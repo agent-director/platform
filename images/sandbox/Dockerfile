@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-FROM ghcr.io/astral-sh/uv:0.12.23-trixie-slim@sha256:cb8750e12902fdaca60c1e48a796d19c02e6c2037ca801f322689fa97f0a44f2 AS robyn-wheel
+FROM ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040 AS robyn-wheel
 # renovate: datasource=python-version depName=python
 ARG PYTHON_VERSION=3.14.8
 # TODO: Remove robyn-wheel stage once upstream sparckles/Robyn publishes >0.88.0 with PR #1422 cp314 aarch64 wheels.
@@ -23,7 +23,7 @@ RUN uv python install "${PYTHON_VERSION}" && \
       rm -rf /tmp/robyn-build /root/.cargo /root/.cache; \
     fi
 
-FROM ghcr.io/astral-sh/uv:0.12.23-trixie-slim@sha256:cb8750e12902fdaca60c1e48a796d19c02e6c2037ca801f322689fa97f0a44f2 AS builder
+FROM ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040 AS builder
 # renovate: datasource=python-version depName=python
 ARG PYTHON_VERSION=3.14.8
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR=/opt/python

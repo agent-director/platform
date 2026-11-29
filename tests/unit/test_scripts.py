@@ -164,7 +164,11 @@ class ScriptHarness:
         (bin_dir / "mise").chmod(0o755)
         chart_dir = directory / "charts/platform/charts"
         chart_dir.mkdir(parents=True)
-        (chart_dir / "temporal-1.7.0.tgz").write_bytes(b"stub")
+        chart_yaml_src = REPO_ROOT / "charts/platform/Chart.yaml"
+        shutil.copy(chart_yaml_src, directory / "charts/platform/Chart.yaml")
+        chart_meta = yaml.safe_load(chart_yaml_src.read_text(encoding="utf-8"))
+        for dep in chart_meta.get("dependencies", []):
+            (chart_dir / f"{dep['name']}-{dep['version']}.tgz").write_bytes(b"stub")
         shutil.copy(
             REPO_ROOT / "charts/postgres-operator-values.yaml",
             directory / "charts/postgres-operator-values.yaml",

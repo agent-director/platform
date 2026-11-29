@@ -242,6 +242,8 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     )
     for rel_path, expected_dep, expected_count in (
         ("Makefile", "checkov", 1),
+        (".github/workflows/infra-ci.yml", "github/gh-actions-lock", 1),
+        (".github/workflows/verify-actions-lock.yml", "github/gh-actions-lock", 1),
         ("tools/scripts/deploy.sh", "zalando/postgres-operator", 1),
         ("images/agent-substrate/Dockerfile", "agent-substrate/substrate", 1),
         ("images/mcp-server/Dockerfile", "python", 1),

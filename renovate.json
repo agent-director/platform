@@ -73,6 +73,13 @@
       "groupName": "pnpm"
     },
     {
+      "matchPackageNames": [
+        "uv",
+        "ghcr.io/astral-sh/uv"
+      ],
+      "groupName": "uv"
+    },
+    {
       "matchManagers": [
         "custom.regex"
       ],

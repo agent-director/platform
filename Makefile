@@ -139,7 +139,12 @@ lint-helm: check-helm-deps
 	@$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate > /dev/null
 
 check-helm-deps:
-	@if [[ ! -f charts/platform/charts/temporal-1.7.0.tgz ]]; then \
+	@TEMPORAL_CHART_VERSION=$$(awk '/name:[[:space:]]*temporal$$/{found=1; next} found && /version:/{gsub(/["'\'']/, "", $$2); print $$2; exit}' charts/platform/Chart.yaml); \
+	if [[ -z "$$TEMPORAL_CHART_VERSION" ]]; then \
+	  echo "ERROR: Could not parse temporal dependency version from charts/platform/Chart.yaml" >&2; \
+	  exit 1; \
+	fi; \
+	if [[ ! -f "charts/platform/charts/temporal-$$TEMPORAL_CHART_VERSION.tgz" ]]; then \
 	  $(RUN) helm repo add temporal https://go.temporal.io/helm-charts --force-update; \
 	  $(RUN) helm dependency build charts/platform --skip-refresh; \
 	fi
@@ -181,7 +186,7 @@ scan-local:
 	MISE="$(MISE)" ./tools/scripts/scan-images.sh scan-local "$(IMAGE)"
 
 actions-lock:
-	gh actions-lock --no-migrate-local-actions
+	gh actions-lock --ignore-local-actions
 
 verify-actions-lock:
-	gh actions-lock --verify --no-migrate-local-actions
+	gh actions-lock --verify --ignore-local-actions
