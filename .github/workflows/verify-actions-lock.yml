@@ -7,19 +7,20 @@ on:
   pull_request:
     paths:
       - '.github/workflows/**'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/**'
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install gh-actions-lock extension
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh extension install github/gh-actions-lock --pin v0.1.6
-
-      - name: Verify Lockfile
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: make verify-actions-lock
+      - uses: github/gh-actions-lock@verify/v0.5.1
+        with:
+          args: --verify --fail-on-warning

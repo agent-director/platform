@@ -51,7 +51,10 @@ jobs:
       - name: Install gh-actions-lock extension
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh extension install github/gh-actions-lock --pin v0.1.6
+        run: |
+          # renovate: datasource=github-releases depName=github/gh-actions-lock
+          GH_ACTIONS_LOCK_VERSION=v0.5.1
+          gh extension install github/gh-actions-lock --pin "${GH_ACTIONS_LOCK_VERSION}"
 
       - name: Run Nx gates (lint, format, typecheck, test, build)
         run: make nx-ci

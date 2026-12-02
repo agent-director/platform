@@ -440,7 +440,10 @@ deploy() {
     local platform_args=() substrate_args=()
     build_substrate_options
     build_platform_options
-    if [[ ! -f charts/platform/charts/temporal-1.7.0.tgz ]]; then
+    local temporal_chart_version
+    temporal_chart_version=$(awk '/name:[[:space:]]*temporal$/{found=1; next} found && /version:/{gsub(/["'\'']/, "", $2); print $2; exit}' charts/platform/Chart.yaml)
+    [[ -n "$temporal_chart_version" ]] || fail "Could not parse temporal dependency version from charts/platform/Chart.yaml"
+    if [[ ! -f "charts/platform/charts/temporal-${temporal_chart_version}.tgz" ]]; then
         run helm repo add temporal https://go.temporal.io/helm-charts --force-update
         run helm dependency build charts/platform --skip-refresh
     fi

@@ -242,6 +242,7 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     )
     for rel_path, expected_dep, expected_count in (
         ("Makefile", "checkov", 1),
+        (".github/workflows/infra-ci.yml", "github/gh-actions-lock", 1),
         ("tools/scripts/deploy.sh", "zalando/postgres-operator", 1),
         ("images/agent-substrate/Dockerfile", "agent-substrate/substrate", 1),
         ("images/mcp-server/Dockerfile", "python", 1),
@@ -255,6 +256,14 @@ def test_updater_callers_stage_selected_output_sets() -> None:
             for m in match_regex.finditer((ROOT / rel_path).read_text())
         ]
         assert matches.count(expected_dep) == expected_count, rel_path
+    verify_action_rule = next(
+        r
+        for r in renovate["packageRules"]
+        if r.get("matchManagers") == ["github-actions"]
+        and r.get("matchPackageNames") == ["github/gh-actions-lock"]
+    )
+    assert verify_action_rule["overrideDatasource"] == "github-tags"
+    assert verify_action_rule["versioning"].startswith("regex:^verify/v")
     env_match = match_regex.search(
         "# renovate: datasource=python-version depName=python\nENV PYTHON_VERSION=3.14.8\n"
     )

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-FROM ghcr.io/astral-sh/uv:0.12.23-trixie-slim@sha256:cb8750e12902fdaca60c1e48a796d19c02e6c2037ca801f322689fa97f0a44f2 AS builder
+FROM ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040 AS builder
 
 # renovate: datasource=python-version depName=python
 ARG PYTHON_VERSION=3.14.8
@@ -10,7 +10,8 @@ COPY apps/core/pyproject.toml ./apps/core/pyproject.toml
 COPY apps/sandbox-exec/pyproject.toml ./apps/sandbox-exec/pyproject.toml
 COPY libs/contracts/pyproject.toml ./libs/contracts/pyproject.toml
 RUN uv sync --locked --python "${PYTHON_VERSION}" --package agent-director-core --no-install-workspace --no-dev && \
-    rm -rf /opt/python/*/lib/python*/site-packages/pip* /opt/python/*/lib/python*/site-packages/setuptools* /opt/python/*/bin/pip*
+    rm -rf /opt/python/*/lib/python*/site-packages/pip* /opt/python/*/lib/python*/site-packages/setuptools* /opt/python/*/bin/pip* \
+      /app/.venv/lib/python*/site-packages/temporalio/bridge/sdk-core/Cargo.lock
 
 FROM gcr.io/distroless/cc-debian13@sha256:159783207c2cd44c2aa5715961d13c8612368ac9bd450f887e3f08fc8ea461e3
 WORKDIR /app
