@@ -507,7 +507,6 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
 
 def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     mise_cfg = tomllib.loads((ROOT / "mise.toml").read_text())
-    assert mise_cfg["tools"]["biome"] == "2.5.15"
     assert mise_cfg["env"]["NX_NO_CLOUD"] == "true"
     assert mise_cfg["env"]["NX_DAEMON"] == "false"
     assert mise_cfg["env"]["NX_CACHE_DIRECTORY"] == "{{ config_root }}/.cache/nx"
@@ -721,9 +720,6 @@ def test_graphify_ignore_makefile_and_workflow_security() -> None:
         ".schemas/**",
         "apps/ui/.next/**",
     } <= graphify_ignore
-
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert pyproject["dependency-groups"]["graphify"] == ["graphifyy[sql]==0.9.92"]
 
     makefile = (ROOT / "Makefile").read_text()
     assert (

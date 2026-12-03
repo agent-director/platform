@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -489,7 +490,12 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         "--repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
         in commands[operator]
     )
-    assert "--version 2.0.3" in commands[operator]
+    deploy_script = (REPO_ROOT / "tools/scripts/deploy.sh").read_text()
+    version_match = re.search(
+        r"^POSTGRES_OPERATOR_VERSION=(\S+)$", deploy_script, re.MULTILINE
+    )
+    assert version_match is not None
+    assert f"--version {version_match.group(1)}" in commands[operator]
 
 
 def test_cluster_context_mismatch_fails_before_any_tool(harness: ScriptHarness) -> None:
