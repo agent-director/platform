@@ -3,7 +3,7 @@ FROM docker.io/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dc
 
 # Single source of truth for upstream tracking
 # renovate: datasource=github-tags depName=agent-substrate/substrate
-ARG AGENT_SUBSTRATE_VERSION=v0.4.0
+ARG AGENT_SUBSTRATE_VERSION=v1.0.1
 
 WORKDIR /build
 # Clone the upstream agent-substrate repository
