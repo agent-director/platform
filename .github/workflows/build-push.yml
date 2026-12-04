@@ -5,6 +5,7 @@ name: Build and Push Images
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group: {}
   push:
     branches: [main]
   workflow_dispatch: {}
@@ -54,4 +55,20 @@ jobs:
       dockerfile: ${{ matrix.component.path }}
       target: ${{ matrix.component.target }}
       image: ghcr.io/${{ github.repository_owner }}/${{ matrix.component.name }}
-      push_image: ${{ github.event_name != 'pull_request' }}
+      push_image: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+
+  images-gate:
+    needs: [setup, build-and-push]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify image builds and scans passed
+        env:
+          SETUP_RESULT: ${{ needs.setup.result }}
+          BUILD_RESULT: ${{ needs.build-and-push.result }}
+        run: |
+          if [ "$SETUP_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
+            echo "Image gate failed: setup=$SETUP_RESULT build-and-push=$BUILD_RESULT" >&2
+            exit 1
+          fi
