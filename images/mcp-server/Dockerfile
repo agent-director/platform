@@ -2,7 +2,7 @@
 # To be replaced with actual multi-stage builds in the next epic.
 FROM ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040 AS builder
 # renovate: datasource=python-version depName=python
-ARG PYTHON_VERSION=3.14.8
+ARG PYTHON_VERSION=3.14.10
 ENV UV_PYTHON_INSTALL_DIR=/opt/python
 WORKDIR /app
 RUN uv venv --python "${PYTHON_VERSION}" /app/.venv && \
