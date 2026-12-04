@@ -697,7 +697,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert "merge_group" in build_triggers
     assert (
         build_push["jobs"]["build-and-push"]["with"]["push_image"]
-        == "${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}"
+        == "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}"
     )
     assert build_push["jobs"]["images-gate"]["needs"] == ["setup", "build-and-push"]
     steps = workflow["jobs"]["scan-and-lint"]["steps"]
