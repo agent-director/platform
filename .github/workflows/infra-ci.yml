@@ -4,7 +4,8 @@ name: Infra CI & Security
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group: {}
   # Pushes to main only seed the Nx task cache that pull requests restore.
   push:
     branches: [main]
@@ -68,10 +69,9 @@ jobs:
         run: make scan-iac
 
   kind-integration:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     needs: scan-and-lint
-    environment: e2e-tests
     env:
       CLUSTER_NAME: platform-ci-${{ github.run_id }}-${{ github.run_attempt }}
       GH_USER: ${{ github.actor }}

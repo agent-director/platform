@@ -683,9 +683,23 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     triggers = workflow.get("on", workflow.get(True))  # YAML 1.1 parses `on` as True
     assert triggers["push"] == {"branches": ["main"]}
     assert "pull_request" in triggers
+    assert "ready_for_review" in triggers["pull_request"]["types"]
+    assert "merge_group" in triggers
+    assert "environment" not in workflow["jobs"]["kind-integration"]
     assert workflow["jobs"]["kind-integration"]["if"] == (
-        "github.event_name == 'pull_request'"
+        "github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)"
     )
+
+    build_push = yaml.safe_load(
+        (ROOT / ".github/workflows/build-push.yml").read_text(encoding="utf-8")
+    )
+    build_triggers = build_push.get("on", build_push.get(True))
+    assert "merge_group" in build_triggers
+    assert (
+        build_push["jobs"]["build-and-push"]["with"]["push_image"]
+        == "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}"
+    )
+    assert build_push["jobs"]["images-gate"]["needs"] == ["setup", "build-and-push"]
     steps = workflow["jobs"]["scan-and-lint"]["steps"]
     commands = [step["run"] for step in steps if "run" in step]
     assert "make nx-ci" in commands
