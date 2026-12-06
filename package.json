@@ -9,6 +9,6 @@
   },
   "devDependencies": {
     "nx": "24.0.6",
-    "nx-mcp": "0.25.0"
+    "nx-mcp": "0.25.4"
   }
 }
