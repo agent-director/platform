@@ -1,16 +1,18 @@
-FROM caddy:2.11.7-builder@sha256:c2fc374fd352439d76e1777b28d97d9f6d9c1dd86116db9227460374d46097d5 AS builder
+FROM caddy:2.11.9-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS builder
+
+# renovate: datasource=go depName=github.com/tailscale/caddy-tailscale
+ARG CADDY_TAILSCALE_VERSION=v0.0.0-20261209051128-6aee672bb174
+# renovate: datasource=go depName=github.com/corazawaf/coraza-caddy/v2
+ARG CORAZA_CADDY_VERSION=v2.7.0
+# renovate: datasource=go depName=github.com/mholt/caddy-ratelimit
+ARG CADDY_RATELIMIT_VERSION=v0.1.0
+
 # hadolint ignore=DL3018
 RUN apk add --no-cache mailcap && \
-    mv /usr/local/go/bin/go /usr/local/go/bin/go.real && \
-    echo '#!/bin/sh' > /usr/local/go/bin/go && \
-    echo 'if echo "$*" | grep -q "build"; then /usr/local/go/bin/go.real get golang.org/x/net@v0.63.0 github.com/go-jose/go-jose/v4@v4.1.6 && /usr/local/go/bin/go.real mod tidy; fi' >> /usr/local/go/bin/go && \
-    echo 'exec /usr/local/go/bin/go.real "$@"' >> /usr/local/go/bin/go && \
-    chmod +x /usr/local/go/bin/go && \
     xcaddy build --output /usr/bin/caddy \
-    --with github.com/tailscale/caddy-tailscale \
-    --with github.com/corazawaf/coraza-caddy/v2 \
-    --with github.com/mholt/caddy-ratelimit && \
-    mv /usr/local/go/bin/go.real /usr/local/go/bin/go
+    --with "github.com/tailscale/caddy-tailscale@${CADDY_TAILSCALE_VERSION}" \
+    --with "github.com/corazawaf/coraza-caddy/v2@${CORAZA_CADDY_VERSION}" \
+    --with "github.com/mholt/caddy-ratelimit@${CADDY_RATELIMIT_VERSION}"
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 RUN /usr/bin/caddy version && /usr/bin/caddy list-modules | grep tailscale && /usr/bin/caddy list-modules | grep "\.waf" && /usr/bin/caddy list-modules | grep rate_limit
 
