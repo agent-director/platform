@@ -245,6 +245,21 @@ def test_updater_callers_stage_selected_output_sets() -> None:
         (".github/workflows/infra-ci.yml", "github/gh-actions-lock", 1),
         ("tools/scripts/deploy.sh", "zalando/postgres-operator", 1),
         ("images/agent-substrate/Dockerfile", "agent-substrate/substrate", 1),
+        (
+            "images/caddy-tailscale/Dockerfile",
+            "github.com/tailscale/caddy-tailscale",
+            1,
+        ),
+        (
+            "images/caddy-tailscale/Dockerfile",
+            "github.com/corazawaf/coraza-caddy/v2",
+            1,
+        ),
+        (
+            "images/caddy-tailscale/Dockerfile",
+            "github.com/mholt/caddy-ratelimit",
+            1,
+        ),
         ("images/mcp-server/Dockerfile", "python", 1),
         ("images/platform-worker/Dockerfile", "python", 1),
         ("images/relay/Dockerfile", "python", 1),

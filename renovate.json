@@ -109,6 +109,34 @@
       ],
       "groupName": "python",
       "allowedVersions": "<3.15"
+    },
+    {
+      "description": [
+        "custom.regex updates ARG versions without rewriting Go module major-version paths (/v2, /v3); cap plugins at their current module path boundary using regex predicates so v0.0.0-* pseudo-versions are not filtered out by semver prerelease rules."
+      ],
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "images/caddy-tailscale/Dockerfile"
+      ],
+      "matchPackageNames": [
+        "github.com/corazawaf/coraza-caddy/v2"
+      ],
+      "allowedVersions": "/^v?2\\./"
+    },
+    {
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "images/caddy-tailscale/Dockerfile"
+      ],
+      "matchPackageNames": [
+        "github.com/tailscale/caddy-tailscale",
+        "github.com/mholt/caddy-ratelimit"
+      ],
+      "allowedVersions": "/^v?[01]\\./"
     }
   ],
   "customManagers": [
