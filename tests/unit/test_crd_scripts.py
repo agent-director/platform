@@ -296,6 +296,42 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     assert {"python", "python/cpython", "docker.io/library/python"} <= set(
         python_rule.get("matchPackageNames", [])
     )
+    caddy_dockerfile = (ROOT / "images/caddy-tailscale/Dockerfile").read_text()
+    caddy_versions = {
+        m.group("depName"): m.group("currentValue")
+        for m in match_regex.finditer(caddy_dockerfile)
+    }
+    for dep_name, allowed_sample, rejected_samples in (
+        (
+            "github.com/tailscale/caddy-tailscale",
+            "v1.0.0",
+            ("v2.0.0",),
+        ),
+        (
+            "github.com/mholt/caddy-ratelimit",
+            "v1.0.0",
+            ("v2.0.0",),
+        ),
+        (
+            "github.com/corazawaf/coraza-caddy/v2",
+            "v2.8.0",
+            ("v1.0.0", "v3.0.0"),
+        ),
+    ):
+        plugin_rule = next(
+            r
+            for r in renovate["packageRules"]
+            if r.get("matchManagers") == ["custom.regex"]
+            and r.get("matchFileNames") == ["images/caddy-tailscale/Dockerfile"]
+            and dep_name in r.get("matchPackageNames", [])
+        )
+        allowed_versions = plugin_rule["allowedVersions"]
+        assert allowed_versions.startswith("/") and allowed_versions.endswith("/")
+        allowed_regex = re.compile(allowed_versions[1:-1])
+        assert allowed_regex.search(caddy_versions[dep_name]) is not None, dep_name
+        assert allowed_regex.search(allowed_sample) is not None, dep_name
+        for rejected in rejected_samples:
+            assert allowed_regex.search(rejected) is None, (dep_name, rejected)
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/update-schemas.yml").read_text()
     )
