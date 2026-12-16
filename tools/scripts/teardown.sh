@@ -41,4 +41,5 @@ run jq -e --arg uid "$UID_ACTUAL" --arg server "$SERVER_ACTUAL" \
     '.uid == $uid and .server == $server' "$MARKER" > /dev/null || fail 'Current kind backend cluster identity differs from the creation marker; refusing deletion.'
 run kind delete cluster --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
 rm -f "$MARKER" "$ROOT/.cache/kind/$CLUSTER_NAME-config.yaml" "$KUBECONFIG"
+rm -rf "$ROOT/.cache/kind/$CLUSTER_NAME-certs.d"
 printf 'Owned kind cluster %s is absent. No Helm releases or namespaces were uninstalled.\n' "$CLUSTER_NAME"

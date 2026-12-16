@@ -388,8 +388,27 @@ def test_successful_creation_owns_only_dedicated_kubeconfig_and_binds_loopback(
     assert marker["kubeconfig"] == str(expected)
     assert marker["created"] is True
     assert global_config.read_text() == "global-context-unchanged"
-    config = (harness.root / ".cache/kind/owned-unit-config.yaml").read_text()
-    assert 'apiServerAddress: "127.0.0.1"' in config
+    config = yaml.safe_load(
+        (harness.root / ".cache/kind/owned-unit-config.yaml").read_text()
+    )
+    assert config["networking"]["apiServerAddress"] == "127.0.0.1"
+    certs_dir = harness.root / ".cache/kind/owned-unit-certs.d/docker.io"
+    hosts_toml = (certs_dir / "hosts.toml").read_text(encoding="utf-8")
+    assert 'server = "https://registry-1.docker.io"' in hosts_toml
+    assert '[host."https://mirror.gcr.io"]' in hosts_toml
+    assert 'capabilities = ["pull", "resolve"]' in hosts_toml
+    assert config["nodes"] == [
+        {
+            "role": "control-plane",
+            "extraMounts": [
+                {
+                    "hostPath": str(certs_dir),
+                    "containerPath": "/etc/containerd/certs.d/docker.io",
+                    "readOnly": True,
+                }
+            ],
+        }
+    ]
 
 
 def test_check_cluster_rejects_non_loopback_api_server(harness: ScriptHarness) -> None:
@@ -427,9 +446,13 @@ def test_teardown_deletes_only_the_named_owned_kind_cluster(
     harness: ScriptHarness,
 ) -> None:
     harness.own_cluster()
+    certs_dir = harness.root / ".cache/kind/owned-unit-certs.d/docker.io"
+    certs_dir.mkdir(parents=True, exist_ok=True)
+    (certs_dir / "hosts.toml").write_text("", encoding="utf-8")
     result = harness.run("teardown.sh", "owned-unit")
     assert result.returncode == 0, result.stderr
     assert not harness.marker.exists()
+    assert not (harness.root / ".cache/kind/owned-unit-certs.d").exists()
     deletions = [command for command in harness.commands if "delete cluster" in command]
     assert len(deletions) == 1
     assert "--name owned-unit" in deletions[0]

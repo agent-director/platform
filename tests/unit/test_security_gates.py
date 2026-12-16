@@ -712,6 +712,31 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert str(nx_cache["uses"]).startswith("actions/cache@")
     assert "github.sha" in nx_cache["with"]["key"]
 
+    kind_steps = workflow["jobs"]["kind-integration"]["steps"]
+    kind_commands = [step["run"] for step in kind_steps if "run" in step]
+    mirror_idx = next(
+        i
+        for i, cmd in enumerate(kind_commands)
+        if "/etc/docker/daemon.json" in cmd and "https://mirror.gcr.io" in cmd
+    )
+    cluster_up_idx = kind_commands.index("make cluster-up")
+    assert mirror_idx < cluster_up_idx
+
+    reusable_build = yaml.safe_load(
+        (ROOT / ".github/workflows/_build-scan-push.yml").read_text(encoding="utf-8")
+    )
+    buildx_step = next(
+        step
+        for step in reusable_build["jobs"]["build-scan-push"]["steps"]
+        if str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
+    )
+    assert (
+        "image=mirror.gcr.io/moby/buildkit:buildx-stable-1"
+        in buildx_step["with"]["driver-opts"]
+    )
+    buildkitd_config = tomllib.loads(buildx_step["with"]["buildkitd-config-inline"])
+    assert buildkitd_config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
+
 
 def test_graphify_ignore_makefile_and_workflow_security() -> None:
     graphify_ignore = {
