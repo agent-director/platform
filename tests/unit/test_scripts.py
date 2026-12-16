@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any, TextIO, cast
 
@@ -393,10 +394,20 @@ def test_successful_creation_owns_only_dedicated_kubeconfig_and_binds_loopback(
     )
     assert config["networking"]["apiServerAddress"] == "127.0.0.1"
     certs_dir = harness.root / ".cache/kind/owned-unit-certs.d/docker.io"
-    hosts_toml = (certs_dir / "hosts.toml").read_text(encoding="utf-8")
-    assert 'server = "https://registry-1.docker.io"' in hosts_toml
-    assert '[host."https://mirror.gcr.io"]' in hosts_toml
-    assert 'capabilities = ["pull", "resolve"]' in hosts_toml
+    hosts_toml = tomllib.loads((certs_dir / "hosts.toml").read_text(encoding="utf-8"))
+    assert hosts_toml["server"] == "https://registry-1.docker.io"
+    assert hosts_toml["host"]["https://mirror.gcr.io"]["capabilities"] == [
+        "pull",
+        "resolve",
+    ]
+    assert len(config["containerdConfigPatches"]) == 1
+    containerd_patch = tomllib.loads(config["containerdConfigPatches"][0])
+    assert (
+        containerd_patch["plugins"]["io.containerd.grpc.v1.cri"]["registry"][
+            "config_path"
+        ]
+        == "/etc/containerd/certs.d"
+    )
     assert config["nodes"] == [
         {
             "role": "control-plane",
@@ -449,10 +460,16 @@ def test_teardown_deletes_only_the_named_owned_kind_cluster(
     certs_dir = harness.root / ".cache/kind/owned-unit-certs.d/docker.io"
     certs_dir.mkdir(parents=True, exist_ok=True)
     (certs_dir / "hosts.toml").write_text("", encoding="utf-8")
+    sibling_hosts = (
+        harness.root / ".cache/kind/other-cluster-certs.d/docker.io/hosts.toml"
+    )
+    sibling_hosts.parent.mkdir(parents=True, exist_ok=True)
+    sibling_hosts.write_text("", encoding="utf-8")
     result = harness.run("teardown.sh", "owned-unit")
     assert result.returncode == 0, result.stderr
     assert not harness.marker.exists()
     assert not (harness.root / ".cache/kind/owned-unit-certs.d").exists()
+    assert sibling_hosts.exists()
     deletions = [command for command in harness.commands if "delete cluster" in command]
     assert len(deletions) == 1
     assert "--name owned-unit" in deletions[0]

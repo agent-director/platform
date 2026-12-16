@@ -101,7 +101,8 @@ jobs:
 
       - name: Configure Docker Hub mirror
         run: |
-          if [ -f /etc/docker/daemon.json ]; then
+          set -euo pipefail
+          if [ -s /etc/docker/daemon.json ]; then
             sudo jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
           else
             printf '{"registry-mirrors":["https://mirror.gcr.io"]}\n' | sudo tee /etc/docker/daemon.json.tmp >/dev/null

@@ -211,6 +211,10 @@ cluster_up() {
         '  apiServerAddress: "127.0.0.1"' \
         'featureGates:' \
         '  ClusterTrustBundle: true' \
+        'containerdConfigPatches:' \
+        '  - |-' \
+        '    [plugins."io.containerd.grpc.v1.cri".registry]' \
+        '      config_path = "/etc/containerd/certs.d"' \
         'nodes:' \
         '  - role: control-plane' \
         '    extraMounts:' \
