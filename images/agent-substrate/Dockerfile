@@ -1,5 +1,5 @@
 # Builder stage
-FROM docker.io/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS builder
+FROM docker.io/library/golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS builder
 
 # Single source of truth for upstream tracking
 # renovate: datasource=github-tags depName=agent-substrate/substrate
@@ -11,7 +11,7 @@ RUN git clone --depth 1 -b ${AGENT_SUBSTRATE_VERSION} https://github.com/agent-s
 
 # Build the binaries
 # Build the binaries with GOTOOLCHAIN=auto to natively fetch the required Go 1.24+ compiler
-RUN go get golang.org/x/net@v0.63.0 github.com/go-jose/go-jose/v4@v4.1.6 github.com/openfga/openfga@v1.23.0 && go mod tidy && go mod vendor && \
+RUN go get golang.org/x/net@v0.64.0 github.com/go-jose/go-jose/v4@v4.1.6 github.com/openfga/openfga@v1.23.0 && go mod tidy && go mod vendor && \
     GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux go build -o /out/ateapi ./cmd/ateapi && \
     GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux go build -o /out/atecontroller ./cmd/atecontroller
 

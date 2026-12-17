@@ -99,6 +99,17 @@ jobs:
       - name: Set up project dependencies
         run: make setup
 
+      - name: Configure Docker Hub mirror
+        run: |
+          set -euo pipefail
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          else
+            printf '{"registry-mirrors":["https://mirror.gcr.io"]}\n' | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          fi
+          sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
+          sudo systemctl restart docker
+
       - name: Create owned kind cluster
         run: make cluster-up
 

@@ -195,13 +195,32 @@ cluster_up() {
     marker="$ROOT/.cache/kind/$CLUSTER_NAME.json"
     [[ ! -e "$marker" ]] || fail "A stale ownership marker exists at $marker; inspect it before creating a replacement cluster."
     local config="$ROOT/.cache/kind/$CLUSTER_NAME-config.yaml"
+    local certs_dir="$ROOT/.cache/kind/$CLUSTER_NAME-certs.d/docker.io"
+    local host_path_yaml
+    mkdir -p "$certs_dir"
+    printf '%s\n' \
+        'server = "https://registry-1.docker.io"' \
+        '' \
+        '[host."https://mirror.gcr.io"]' \
+        '  capabilities = ["pull", "resolve"]' > "$certs_dir/hosts.toml"
+    host_path_yaml=$(run jq -n --arg p "$certs_dir" '$p')
     printf '%s\n' \
         'kind: Cluster' \
         'apiVersion: kind.x-k8s.io/v1alpha4' \
         'networking:' \
         '  apiServerAddress: "127.0.0.1"' \
         'featureGates:' \
-        '  ClusterTrustBundle: true' > "$config"
+        '  ClusterTrustBundle: true' \
+        'containerdConfigPatches:' \
+        '  - |-' \
+        '    [plugins."io.containerd.grpc.v1.cri".registry]' \
+        '      config_path = "/etc/containerd/certs.d"' \
+        'nodes:' \
+        '  - role: control-plane' \
+        '    extraMounts:' \
+        "      - hostPath: $host_path_yaml" \
+        '        containerPath: /etc/containerd/certs.d/docker.io' \
+        '        readOnly: true' > "$config"
     run kind create cluster --name "$CLUSTER_NAME" --image "$KIND_NODE_IMAGE" --config "$config" --kubeconfig "$KUBECONFIG" --wait "$WAIT_TIMEOUT"
     check_cluster
     uid=$(kube get namespace kube-system -o 'jsonpath={.metadata.uid}')
