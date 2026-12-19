@@ -35,7 +35,7 @@ def test_frontend_serves_page_and_built_assets(
     contract = integration_env.contract
     services = [
         resource
-        for resource in contract.manifest(contract.release, contract.namespace)
+        for resource in integration_env.platform_manifest
         if resource["kind"] == "Service"
         and resource.get("spec", {}).get("selector", {}).get("app") == "frontend"
     ]
@@ -107,9 +107,7 @@ def test_substrate_grpc_listener_presents_valid_tls(
     context.set_alpn_protocols(["h2"])
     if client_certificate:
         contract = integration_env.contract
-        _, _, name = substrate_service(
-            contract.manifest(contract.substrate_release, contract.substrate_namespace)
-        )
+        _, _, name = substrate_service(integration_env.substrate_manifest)
         bundle = tmp_path / "client-bundle.pem"
         bundle.write_text(
             secret_data(contract, contract.substrate_namespace, name)["bundle.pem"]
@@ -139,12 +137,15 @@ def test_substrate_grpc_listener_presents_valid_tls(
 def _substrate_deployment(
     integration_env: IntegrationEnvironment, component: str
 ) -> Resource:
-    contract = integration_env.contract
-    deployments = [
-        resource
-        for resource in contract.manifest(
+    manifest = getattr(integration_env, "substrate_manifest", None)
+    if manifest is None:
+        contract = integration_env.contract
+        manifest = contract.manifest(
             contract.substrate_release, contract.substrate_namespace
         )
+    deployments = [
+        resource
+        for resource in manifest
         if resource["kind"] == "Deployment"
         and resource["spec"]["selector"]["matchLabels"].get(
             "app.kubernetes.io/component"
@@ -358,7 +359,7 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
     integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
 ) -> None:
     contract = integration_env.contract
-    platform = contract.manifest(contract.release, contract.namespace)
+    platform = integration_env.platform_manifest
     pg_resources = [
         resource for resource in platform if resource["kind"] == "postgresql"
     ]
@@ -392,18 +393,6 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
     assert pool_arg is not None, "Expected --postgres-pool-max-conns arg on ateapi"
     pool_max_conns = int(pool_arg.split("=", 1)[1])
 
-    with database_endpoint.connect() as connection:
-        row = connection.execute(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = %s",
-            (substrate_db,),
-        ).fetchone()
-    assert row is not None
-    active_conns = int(row[0])
-    budget = pool_max_conns + 6
-    assert active_conns <= budget, (
-        f"Expected <= {budget} connections for {substrate_db}, got {active_conns}"
-    )
-
     match_labels = api["spec"]["selector"]["matchLabels"]
     selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
     pods = json.loads(
@@ -428,6 +417,18 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
     ]
     assert ready_pods, "Expected at least one Ready ateapi pod"
+
+    with database_endpoint.connect() as connection:
+        row = connection.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = %s",
+            (substrate_db,),
+        ).fetchone()
+    assert row is not None
+    active_conns = int(row[0])
+    budget = (pool_max_conns + 6) * len(ready_pods)
+    assert 1 <= active_conns <= budget, (
+        f"Expected 1..{budget} connections for {substrate_db}, got {active_conns}"
+    )
     pod_status = ready_pods[0].get("status", {})
     start_time_raw = pod_status.get("startTime")
     ready_time_raw = next(

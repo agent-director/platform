@@ -6,10 +6,18 @@ control-plane workloads (`ateapi` with its `objectstore-plugin` native sidecar, 
 
 ## Upgrading from `v0.4.0`
 
-Upgrading an existing `v0.4.0` installation requires a clean uninstall and reinstall:
+Upgrading an existing `v0.4.0` installation requires a clean uninstall, CRD removal, database reset, and reinstall:
 `v1.0.1` removes `v1alpha1` from the served CRD versions (`ate.dev/v1` only) and
 replaces the `ateapi` TLS, `apiconfig.textproto`, `auth.yaml`, and `objectstore-plugin`
 sidecar contracts.
+
+Because Helm neither deletes CRDs on uninstall nor upgrades existing CRDs, uninstall the
+release, delete the existing `ate.dev` CRDs, and reset the `agent_substrate` PostgreSQL
+database before installing `v1.0.1`:
+
+```sh
+kubectl delete crd csidriverconfigs.ate.dev sandboxconfigs.ate.dev workerpools.ate.dev
+```
 
 ## Service, `objectstore-plugin` sidecar, and TLS contract
 

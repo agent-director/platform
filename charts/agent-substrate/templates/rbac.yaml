@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.workloadNamespace }}
+  name: {{ .Values.workloadNamespace | quote }}
   labels:
     {{- include "agent-substrate.labels" . | nindent 4 }}
 
@@ -163,7 +163,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "agent-substrate.fullname" . }}-workload-manager
-  namespace: {{ .Values.workloadNamespace }}
+  namespace: {{ .Values.workloadNamespace | quote }}
   labels:
     {{- include "agent-substrate.labels" . | nindent 4 }}
 rules:
@@ -191,7 +191,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "agent-substrate.fullname" . }}-workload-manager-binding
-  namespace: {{ .Values.workloadNamespace }}
+  namespace: {{ .Values.workloadNamespace | quote }}
   labels:
     {{- include "agent-substrate.labels" . | nindent 4 }}
 roleRef:

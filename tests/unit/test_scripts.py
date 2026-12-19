@@ -850,6 +850,75 @@ def test_substrate_deploy_propagates_custom_snapshot_bucket(
     assert captured["ateapi"]["snapshotLocation"] == "s3://custom-snapshots"
 
 
+def test_substrate_prerender_passes_platform_namespace(
+    substrate_chart_harness: ScriptHarness,
+) -> None:
+    harness = substrate_chart_harness
+    harness.env["PROFILE"] = "kind"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    template_cmd = next(
+        command
+        for command in harness.commands
+        if command.startswith(
+            "helm template substrate-release-unit charts/agent-substrate"
+        )
+    )
+    assert f"--set platformNamespace={harness.env['NAMESPACE']}" in template_cmd
+
+
+def test_substrate_deploy_rejects_missing_rustfs_bucket_init_job(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["PROFILE"] = "kind"
+    manifest_path = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    manifest_docs = [
+        doc
+        for doc in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8"))
+        if not (
+            isinstance(doc, dict)
+            and doc.get("kind") == "Job"
+            and doc.get("metadata", {}).get("labels", {}).get("app")
+            == "rustfs-bucket-init"
+        )
+    ]
+    manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "invalid rustfsSnapshotBucket" in result.stderr
+    assert not any(
+        command.startswith("helm upgrade") and "charts/agent-substrate" in command
+        for command in harness.commands
+    )
+
+
+@pytest.mark.parametrize("bucket_value", ["INVALID_BUCKET!", ""])
+def test_substrate_deploy_rejects_invalid_rustfs_bucket_env(
+    harness: ScriptHarness, bucket_value: str
+) -> None:
+    harness.env["PROFILE"] = "kind"
+    manifest_path = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    manifest_docs = list(yaml.safe_load_all(manifest_path.read_text(encoding="utf-8")))
+    for doc in manifest_docs:
+        if (
+            isinstance(doc, dict)
+            and doc.get("kind") == "Job"
+            and doc.get("metadata", {}).get("labels", {}).get("app")
+            == "rustfs-bucket-init"
+        ):
+            doc["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = (
+                bucket_value
+            )
+    manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "invalid rustfsSnapshotBucket" in result.stderr
+    assert not any(
+        command.startswith("helm upgrade") and "charts/agent-substrate" in command
+        for command in harness.commands
+    )
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 @pytest.mark.parametrize("scoped", [False, True])
 def test_signal_during_forward_spawn_is_deferred_until_child_is_registered(

@@ -435,6 +435,8 @@ class IntegrationEnvironment:
     temporal_task_queue: str
     substrate: SubstrateEndpoint
     forward_manager: ForwardManager = field(repr=False)
+    platform_manifest: list[Resource] = field(default_factory=list, repr=False)
+    substrate_manifest: list[Resource] = field(default_factory=list, repr=False)
 
 
 def secret_data(contract: ClusterContract, namespace: str, name: str) -> dict[str, str]:
@@ -656,6 +658,8 @@ def integration_env(
             temporal_task_queue,
             substrate_endpoint,
             manager,
+            platform,
+            substrate,
         )
     finally:
         try:

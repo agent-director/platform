@@ -50,11 +50,13 @@ spec:
           args:
             - |
               set -e
+              err=""
               for i in $(seq 1 60); do
-                aws s3api head-bucket --bucket="$BUCKET" 2>/dev/null && exit 0
-                aws s3api create-bucket --bucket="$BUCKET" 2>/dev/null && exit 0
+                aws s3api head-bucket --bucket="$BUCKET" --cli-connect-timeout 5 --cli-read-timeout 10 2>/dev/null && exit 0
+                err=$(aws s3api create-bucket --bucket="$BUCKET" --cli-connect-timeout 5 --cli-read-timeout 10 2>&1) && exit 0
                 sleep 2
               done
+              printf '%s\n' "$err" >&2
               exit 1
           env:
             - name: AWS_ACCESS_KEY_ID

@@ -14,10 +14,11 @@ spec:
       app.kubernetes.io/component: atecontroller
   template:
     metadata:
-      {{- if or (and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret)) .Values.podAnnotations }}
+      {{- $tlsChecksum := include "agent-substrate.tlsChecksum" . }}
+      {{- if or $tlsChecksum .Values.podAnnotations }}
       annotations:
-        {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
-        checksum/tls: {{ include "agent-substrate.tlsData" . | sha256sum }}
+        {{- if $tlsChecksum }}
+        checksum/tls: {{ $tlsChecksum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}

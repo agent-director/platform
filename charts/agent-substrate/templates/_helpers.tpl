@@ -152,12 +152,22 @@ The Secret and both rollout checksums must consume the same issued credentials.
       "ca.crt" ($caCert | b64enc)
       "tls.crt" ($tlsCert | b64enc)
       "tls.key" ($tlsKey | b64enc)
-      "jwt.pem" ("{}" | b64enc)
       "empty.json" ("{}" | b64enc)
       "auth.yaml" ($authConfig | toYaml | b64enc) }}
 {{- $_ := set . "_agentSubstrateTLSData" $data }}
 {{- end -}}
 {{- get . "_agentSubstrateTLSData" | toJson -}}
+{{- end -}}
+
+{{- define "agent-substrate.tlsChecksum" -}}
+{{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) -}}
+{{- include "agent-substrate.tlsData" . | sha256sum -}}
+{{- else if .Values.tls.existingBundleSecret -}}
+{{- $bundle := lookup "v1" "Secret" .Release.Namespace .Values.tls.existingBundleSecret -}}
+{{- if and $bundle $bundle.data -}}
+{{- (dict "bundle.pem" (index $bundle.data "bundle.pem") "ca.crt" (index $bundle.data "ca.crt") "auth.yaml" (index $bundle.data "auth.yaml") "empty.json" (index $bundle.data "empty.json")) | toJson | sha256sum -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "agent-substrate.databaseCredential" -}}
@@ -200,7 +210,7 @@ Dynamically resolve Kubernetes API Server Egress CIDRs
 - to:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{ $e.namespace }}
+          kubernetes.io/metadata.name: {{ $e.namespace | quote }}
   ports:
     - protocol: UDP
       port: {{ int $e.port }}
@@ -214,7 +224,7 @@ Dynamically resolve Kubernetes API Server Egress CIDRs
 - to:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{ .Values.otel.egress.namespace }}
+          kubernetes.io/metadata.name: {{ .Values.otel.egress.namespace | quote }}
   ports:
     - protocol: TCP
       port: {{ int .Values.otel.egress.port }}

@@ -303,6 +303,7 @@ build_substrate_options() {
     fi
     if [[ -n "${SUBSTRATE_VALUES:-}" ]]; then substrate_args+=(-f "$SUBSTRATE_VALUES"); fi
     SUBSTRATE_API_PORT=$(run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate "${substrate_args[@]}" \
+        --set "platformNamespace=$NAMESPACE" \
         --show-only templates/deployment-ateapi.yaml | run uv run --locked python -c '
 import sys, yaml
 services = [doc for doc in yaml.safe_load_all(sys.stdin) if doc and doc.get("kind") == "Service" and doc.get("spec", {}).get("selector", {}).get("app.kubernetes.io/component") == "ateapi"]
@@ -460,10 +461,6 @@ json.dump({
         }' > "$TEMPORAL_VALUES_FILE"
         platform_args+=(-f "$TEMPORAL_VALUES_FILE")
     fi
-}
-
-contract_value() {
-    run jq -er --arg key "$1" '.[$key] | select(type == "string" and length > 0)' <<< "$CONTRACT"
 }
 
 deploy() {

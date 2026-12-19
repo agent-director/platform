@@ -231,6 +231,7 @@ def test_full_temporal_uses_v1_sql_datastores_without_hooks(chart_dir: str) -> N
         ({"database.substrateDatabase": "postgres"}, "distinct application database"),
         ({"rustfs.snapshotBucket": "Invalid_Bucket"}, "rustfs.snapshotBucket"),
         ({"rustfs.bucketInit.region": "US_EAST_1"}, "rustfs.bucketInit.region"),
+        ({"rustfs.bucketInit.region": "eu-west-1"}, "rustfs.bucketInit.region"),
     ],
 )
 def test_invalid_profiles_fail(
@@ -338,6 +339,7 @@ def test_substrate_service_tls_database_and_policy_alignment(chart_dir: str) -> 
     apiconfig = resource(documents, "ConfigMap", "raven-agent-substrate-apiconfig")
     assert 'level: "info"' in apiconfig["data"]["apiconfig.textproto"]
     tls_secret = resource(documents, "Secret", "raven-agent-substrate-tls")
+    assert "jwt.pem" not in tls_secret["data"]
     raw_auth_yaml = base64.b64decode(tls_secret["data"]["auth.yaml"]).decode("utf-8")
     assert "actorIdentityJWTProvider" not in raw_auth_yaml
     auth_config = yaml.safe_load(raw_auth_yaml)
@@ -963,6 +965,79 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
             },
             "must not equal the OCP serving-cert Secret name",
         ),
+        (
+            {"workloadNamespace": "kube-system "},
+            "workloadNamespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {"workloadNamespace": "Bad_NS"},
+            "workloadNamespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {
+                "ateapi.spiffe.controllerId": 'spiffe://cluster.local/ns/a/sa/b"\n- "--x=y'
+            },
+            "must start with spiffe:// and contain no whitespace, control characters, quotes, or backslashes",
+        ),
+        (
+            {"tls.ateletClientCredBundlePath": "etc/tls/bundle.pem"},
+            "must start with / and contain no whitespace, control characters, quotes, or backslashes",
+        ),
+        (
+            {"tls.ateletClientCredBundlePath": '/etc/tls/bundle.pem" --x'},
+            "must start with / and contain no whitespace, control characters, quotes, or backslashes",
+        ),
+        (
+            {"otel.egress.namespace": "monitoring\nmatchLabels: {}"},
+            "otel.egress.namespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {"otel.egress.namespace": "Bad_NS"},
+            "otel.egress.namespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {"networkPolicy.dnsEgress[0].namespace": "Bad_NS"},
+            "networkPolicy.dnsEgress[*].namespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {"ateapi.drain.delay": 13},
+            "ateapi.drain.delay and ateapi.drain.timeout must match ^[0-9]+s$",
+        ),
+        (
+            {"ateapi.drain.delay": "13m"},
+            "ateapi.drain.delay and ateapi.drain.timeout must match ^[0-9]+s$",
+        ),
+        (
+            {"otel.egress.port": 0},
+            "otel.egress.port must be an integer between 1 and 65535",
+        ),
+        (
+            {"otel.egress.port": 70000},
+            "otel.egress.port must be an integer between 1 and 65535",
+        ),
+        (
+            {
+                "networkPolicy.dnsEgress[0].namespace": "kube-system",
+                "networkPolicy.dnsEgress[0].port": 0,
+            },
+            "networkPolicy.dnsEgress[*].port must be an integer between 1 and 65535",
+        ),
+        (
+            {"ateapi.spiffe.trustDomain": ""},
+            "ateapi.spiffe.trustDomain and ateapi.spiffe.ateletServiceAccount must be non-empty strings",
+        ),
+        (
+            {"ateapi.spiffe.ateletServiceAccount": ""},
+            "ateapi.spiffe.trustDomain and ateapi.spiffe.ateletServiceAccount must be non-empty strings",
+        ),
+        (
+            {"podAnnotations.checksum/config": "override"},
+            "podAnnotations must not override reserved keys checksum/config or checksum/tls",
+        ),
+        (
+            {"podAnnotations.checksum/tls": "override"},
+            "podAnnotations must not override reserved keys checksum/config or checksum/tls",
+        ),
     ],
 )
 def test_substrate_validation_negative_guards(
@@ -972,3 +1047,13 @@ def test_substrate_validation_negative_guards(
     with pytest.raises(subprocess.CalledProcessError) as captured:
         render(substrate, settings)
     assert error in captured.value.stderr
+
+
+def test_substrate_validation_rejects_string_otel_egress_port(chart_dir: str) -> None:
+    substrate = Path(chart_dir).parent / "agent-substrate"
+    with pytest.raises(subprocess.CalledProcessError) as captured:
+        render(substrate, string_settings={"otel.egress.port": "4317"})
+    assert (
+        "otel.egress.port must be an integer between 1 and 65535"
+        in captured.value.stderr
+    )

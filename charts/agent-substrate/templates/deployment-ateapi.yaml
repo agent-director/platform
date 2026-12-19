@@ -16,8 +16,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-ateapi.yaml") . | sha256sum }}
-        {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
-        checksum/tls: {{ include "agent-substrate.tlsData" . | sha256sum }}
+        {{- $tlsChecksum := include "agent-substrate.tlsChecksum" . }}
+        {{- if $tlsChecksum }}
+        checksum/tls: {{ $tlsChecksum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -125,11 +126,11 @@ spec:
         resources:
           {{- toYaml .Values.ateapi.resources | nindent 10 }}
         args:
-        - "--grpc-listen-addr=0.0.0.0:{{ include "agent-substrate.apiPort" . }}"
+        - {{ printf "--grpc-listen-addr=0.0.0.0:%s" (include "agent-substrate.apiPort" .) | quote }}
         - "--postgres-read-write-connection-string=$(POSTGRES_URL)"
         - "--postgres-owner-connection-string=$(POSTGRES_URL)"
-        - "--postgres-read-write-role={{ .Values.database.user }}"
-        - "--postgres-owner-role={{ .Values.database.user }}"
+        - {{ printf "--postgres-read-write-role=%s" .Values.database.user | quote }}
+        - {{ printf "--postgres-owner-role=%s" .Values.database.user | quote }}
         - "--grpc-server-cred-bundle=/etc/tls/bundle.pem"
         - "--pod-identity-ca-certs=/etc/tls/ca.crt"
         - "--authentication-config=/etc/tls/auth.yaml"
@@ -138,26 +139,27 @@ spec:
         - "--config-file=/etc/ateapi/apiconfig.textproto"
         - "--health-listen-addr=:9091"
         - "--metrics-listen-addr=:9090"
-        - "--atelet-client-cred-bundle={{ .Values.tls.ateletClientCredBundlePath }}"
-        - "--atelet-service-account={{ .Values.ateapi.spiffe.ateletServiceAccount }}"
-        - "--actor-jwt-issuer={{ include "agent-substrate.actorJwtIssuer" . }}"
-        - "--authz-bootstrap-owners={{ include "agent-substrate.bootstrapOwners" . }}"
-        - "--controller-spiffe-id={{ include "agent-substrate.controllerSpiffeId" . }}"
-        - "--api-server-sidecar-spiffe-id={{ include "agent-substrate.apiServerSidecarSpiffeId" . }}"
-        - "--ingress-router-spiffe-id={{ include "agent-substrate.ingressRouterSpiffeId" . }}"
+        - {{ printf "--atelet-client-cred-bundle=%s" .Values.tls.ateletClientCredBundlePath | quote }}
+        - {{ printf "--atelet-service-account=%s" .Values.ateapi.spiffe.ateletServiceAccount | quote }}
+        - {{ printf "--actor-jwt-issuer=%s" (include "agent-substrate.actorJwtIssuer" .) | quote }}
+        - {{ printf "--authz-bootstrap-owners=%s" (include "agent-substrate.bootstrapOwners" .) | quote }}
+        - {{ printf "--controller-spiffe-id=%s" (include "agent-substrate.controllerSpiffeId" .) | quote }}
+        - {{ printf "--api-server-sidecar-spiffe-id=%s" (include "agent-substrate.apiServerSidecarSpiffeId" .) | quote }}
+        - {{ printf "--ingress-router-spiffe-id=%s" (include "agent-substrate.ingressRouterSpiffeId" .) | quote }}
         {{- range (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) }}
-        - "--egress-gateway-spiffe-id={{ . }}"
+        - {{ printf "--egress-gateway-spiffe-id=%s" . | quote }}
         {{- end }}
         - "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock"
-        - "--snapshot-location={{ .Values.ateapi.snapshotLocation }}"
-        - "--drain-delay={{ .Values.ateapi.drain.delay }}"
-        - "--drain-timeout={{ .Values.ateapi.drain.timeout }}"
-        - "--postgres-pool-max-conns={{ .Values.ateapi.postgres.poolMaxConns }}"
+        - {{ printf "--snapshot-location=%s" .Values.ateapi.snapshotLocation | quote }}
+        - {{ printf "--drain-delay=%s" .Values.ateapi.drain.delay | quote }}
+        - {{ printf "--drain-timeout=%s" .Values.ateapi.drain.timeout | quote }}
+        - {{ printf "--postgres-pool-max-conns=%v" .Values.ateapi.postgres.poolMaxConns | quote }}
         startupProbe:
           httpGet:
             path: /healthz
             port: health
           periodSeconds: 5
+          timeoutSeconds: 5
           failureThreshold: 24
         readinessProbe:
           httpGet:
@@ -165,6 +167,7 @@ spec:
             port: health
           initialDelaySeconds: 5
           periodSeconds: 2
+          timeoutSeconds: 3
           failureThreshold: 3
         livenessProbe:
           httpGet:
@@ -172,6 +175,7 @@ spec:
             port: health
           initialDelaySeconds: 10
           periodSeconds: 10
+          timeoutSeconds: 5
         ports:
         - containerPort: {{ include "agent-substrate.apiPort" . }}
           name: grpc
