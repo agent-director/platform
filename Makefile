@@ -44,6 +44,7 @@ help:
 	  'teardown [CLUSTER_NAME=platform-dev] (owned local kind cluster only)'
 
 setup:
+	@mkdir -p .cache
 	$(MISE) install --locked
 	$(RUN) uv sync --locked --all-packages
 	$(RUN) pnpm install --frozen-lockfile

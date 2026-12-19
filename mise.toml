@@ -1,5 +1,5 @@
 # Root toolchain and environment configuration.
-min_version = "2026.11.12"
+min_version = "2026.10.8"
 
 [tools]
 python = "3.14.10"
@@ -24,7 +24,7 @@ biome = "2.5.15"
 [settings]
 lockfile = true
 locked = true
-lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64", "macos-x64"]
+lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 python.uv_venv_auto = "source"
 python.compile = false
 

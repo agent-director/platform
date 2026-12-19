@@ -1067,8 +1067,11 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
 def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
     mise_cfg = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
     min_version = tuple(int(part) for part in mise_cfg["min_version"].split("."))
-    assert min_version >= (2026, 11, 12)
+    assert min_version >= (2026, 10, 8)
     assert mise_cfg["env"]["RIPWIRE_CACHE_DIR"] == "{{ config_root }}/.cache"
+
+    expected_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+    assert mise_cfg["settings"]["lockfile_platforms"] == expected_platforms
 
     tools_cfg = mise_cfg["tools"]
     assert "github:redhat-et/ripwire" in tools_cfg
@@ -1082,26 +1085,21 @@ def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
     assert isinstance(entry, dict)
     assert entry["version"] == ripwire_version
     assert entry["backend"] == "github:redhat-et/ripwire"
+    assert entry.get("unsupported_platforms", []) == []
 
-    for required_platform in ("linux-arm64", "linux-x64", "macos-arm64"):
-        checksum = entry[f"platforms.{required_platform}"]["checksum"]
+    for platform in expected_platforms:
+        checksum = entry[f"platforms.{platform}"]["checksum"]
         assert isinstance(checksum, str) and bool(checksum.strip())
 
-    unsupported = entry.get("unsupported_platforms", [])
-    for platform in mise_cfg["settings"]["lockfile_platforms"]:
-        platform_entry = entry.get(f"platforms.{platform}")
-        platform_checksum = (
-            platform_entry.get("checksum") if isinstance(platform_entry, dict) else None
-        )
-        has_checksum = isinstance(platform_checksum, str) and bool(
-            platform_checksum.strip()
-        )
-        is_unsupported = isinstance(unsupported, list) and platform in unsupported
-        assert bool(has_checksum) != bool(is_unsupported), (
-            f"Platform {platform} must have either a checksum or unsupported_platforms entry, not both or neither"
-        )
-
     makefile_text = (ROOT / "Makefile").read_text(encoding="utf-8")
+    setup_match = re.search(
+        r"^setup:\n((?:\t[^\n]*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
+    )
+    assert setup_match is not None, "Missing Makefile target: setup"
+    setup_lines = [line.lstrip("\t") for line in setup_match.group(1).splitlines()]
+    assert "@mkdir -p .cache" in setup_lines
     phony_targets = {
         token
         for line in re.findall(r"^\.PHONY:\s*(.+)$", makefile_text, flags=re.MULTILINE)
