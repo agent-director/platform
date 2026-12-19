@@ -22,7 +22,6 @@ scan:
     - .mise
     - .nx
     - .venv
-    - graphify-out
     - hack
     - node_modules
     - apps/ui/node_modules

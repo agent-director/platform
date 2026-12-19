@@ -3,7 +3,6 @@ hack/
 .mcp.json
 .cache/
 .nx/
-graphify-out/
 __pycache__/
 *.pyc
 .DS_Store

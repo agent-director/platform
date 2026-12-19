@@ -3,5 +3,4 @@ hack/
 .mcp.json
 .cache/
 .venv/
-graphify-out/
 charts/*/charts/

@@ -2,14 +2,12 @@
 
 import functools
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -174,7 +172,6 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
         "hack",
         ".claude",
         ".nx",
-        "graphify-out",
         "apps/ui/node_modules",
         "apps/ui/.cache",
         "apps/ui/.next",
@@ -209,7 +206,6 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
         ".claude/",
         ".mcp.json",
         ".nx/",
-        "graphify-out/",
         "apps/ui/.next/",
         "apps/ui/next-env.d.ts",
         "apps/ui/tsconfig.tsbuildinfo",
@@ -225,7 +221,6 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
         ".claude",
         ".mcp.json",
         ".nx/",
-        "graphify-out/",
         "hack",
     } <= dockerignore_lines
     assert not any(line.startswith("frontend/") for line in dockerignore_lines)
@@ -530,7 +525,6 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         ".mcp.json",
         ".cache/",
         ".venv/",
-        "graphify-out/",
         "charts/*/charts/",
     } <= nxignore
     assert ".schemas/" not in nxignore
@@ -591,7 +585,6 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/pnpm-lock.yaml",
         "{workspaceRoot}/nx.json",
         "{workspaceRoot}/.nxignore",
-        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.gitignore",
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
@@ -738,53 +731,6 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert buildkitd_config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
 
 
-def test_graphify_ignore_makefile_and_workflow_security() -> None:
-    graphify_ignore = {
-        line.strip()
-        for line in (ROOT / ".graphifyignore").read_text().splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    }
-    assert {
-        "hack/**",
-        ".claude/**",
-        ".mcp.json",
-        ".env*",
-        ".secrets.baseline",
-        ".cache/**",
-        ".venv/**",
-        "**/node_modules/**",
-        ".nx/**",
-        "graphify-out/**",
-        "charts/*/charts/**",
-        ".schemas/**",
-        "apps/ui/.next/**",
-    } <= graphify_ignore
-
-    makefile = (ROOT / "Makefile").read_text()
-    assert (
-        "GRAPHIFY := $(RUN) uv run --locked --only-group graphify graphify" in makefile
-    )
-    assert "GRAPHIFY_BACKEND ?= none" in makefile
-    assert "graphify:" in makefile
-
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/graphify-brain-refresh.yaml").read_text()
-    )
-    assert workflow["concurrency"] == {
-        "group": "graphify-brain-refresh",
-        "cancel-in-progress": False,
-    }
-    assert workflow["permissions"] == {}
-    job = workflow["jobs"]["refresh-brain"]
-    assert job["permissions"] == {"contents": "write"}
-    checkout_step = next(
-        step
-        for step in job["steps"]
-        if str(step.get("uses", "")).startswith("actions/checkout@")
-    )
-    assert checkout_step["with"]["persist-credentials"] is False
-
-
 def test_monorepo_documentation_scopes_and_paths() -> None:
     contributing = (ROOT / "CONTRIBUTING.md").read_text()
     for scope in (
@@ -808,164 +754,6 @@ def test_monorepo_documentation_scopes_and_paths() -> None:
         "tools/scripts",
     ):
         assert module_path in readme
-
-
-def _write_graphify_bundle(
-    bundle_path: Path,
-    *,
-    graph: dict[str, Any] | None = None,
-    metadata: dict[str, Any] | None = None,
-    extra_member_name: str | None = None,
-) -> None:
-    members: dict[str, bytes] = {
-        "graph.json": json.dumps(
-            {"nodes": [{"id": "n1"}], "links": []} if graph is None else graph
-        ).encode(),
-        "metadata.json": json.dumps(
-            {
-                "source_sha": "deadbeef",
-                "graphify_version": "0.9.92",
-                "generated_at": "2026-10-19T00:00:00Z",
-            }
-            if metadata is None
-            else metadata
-        ).encode(),
-    }
-    if extra_member_name is not None:
-        members[extra_member_name] = b"untrusted"
-    with tarfile.open(bundle_path, "w:gz") as archive:
-        for name, payload in members.items():
-            info = tarfile.TarInfo(name=name)
-            info.size = len(payload)
-            archive.addfile(info, io.BytesIO(payload))
-
-
-def _run_fetch_graphify_brain(
-    project_dir: Path, bundle_source: Path | None
-) -> subprocess.CompletedProcess[str]:
-    bin_dir = project_dir.parent / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    gh_stub = bin_dir / "gh"
-    if bundle_source is None:
-        gh_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-    else:
-        gh_stub.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            'out=""\n'
-            "while [[ $# -gt 0 ]]; do\n"
-            '  if [[ "$1" == "--output" ]]; then out="$2"; shift 2; else shift; fi\n'
-            "done\n"
-            f'cp "{bundle_source}" "$out"\n',
-            encoding="utf-8",
-        )
-    gh_stub.chmod(0o755)
-    env = os.environ.copy()
-    env["GRAPHIFY_PROJECT_DIR"] = str(project_dir)
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    return subprocess.run(
-        ["bash", str(ROOT / "tools/scripts/fetch-graphify-brain.sh")],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-@pytest.mark.parametrize(
-    ("case", "should_hydrate"),
-    [
-        ("valid_exact_version", True),
-        ("valid_newer_version", True),
-        ("null_version", False),
-        ("literal_null_string_version", False),
-        ("older_version", False),
-        ("invalid_graph_schema", False),
-        ("path_traversal_member", False),
-        ("download_failure", False),
-    ],
-)
-def test_fetch_graphify_brain_hook_hydrates_valid_bundle_and_fails_open_on_invalid(
-    tmp_path: Path, case: str, should_hydrate: bool
-) -> None:
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    existing = project_dir / "graphify-out"
-    existing.mkdir()
-    (existing / "sentinel.txt").write_text("preserve-me", encoding="utf-8")
-
-    bundle_path: Path | None = tmp_path / "source-bundle.tar.gz"
-    if case == "valid_exact_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(bundle_path)
-    elif case == "valid_newer_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "0.10.0",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "null_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": None,
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "literal_null_string_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "null",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "older_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "0.9.91",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "invalid_graph_schema":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            graph={"nodes": "not-an-array", "links": []},
-        )
-    elif case == "path_traversal_member":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            extra_member_name="../escaped.txt",
-        )
-    elif case == "download_failure":
-        bundle_path = None
-
-    result = _run_fetch_graphify_brain(project_dir, bundle_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    staging_root = project_dir / ".cache/graphify-brain"
-    assert not staging_root.exists() or list(staging_root.iterdir()) == []
-    assert not (project_dir / "escaped.txt").exists()
-
-    if should_hydrate:
-        assert (existing / "graph.json").is_file()
-        assert (existing / "metadata.json").is_file()
-        assert not (existing / "sentinel.txt").exists()
-    else:
-        assert (existing / "sentinel.txt").read_text(encoding="utf-8") == "preserve-me"
 
 
 def test_ui_msw_server_and_handlers_match_dashboard_and_unified_api_contracts() -> None:
