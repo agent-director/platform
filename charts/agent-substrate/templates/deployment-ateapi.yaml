@@ -14,22 +14,27 @@ spec:
       app.kubernetes.io/component: ateapi
   template:
     metadata:
-      {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-ateapi.yaml") . | sha256sum }}
+        {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
         checksum/tls: {{ include "agent-substrate.tlsData" . | sha256sum }}
-      {{- end }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         {{- include "agent-substrate.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: ateapi
     spec:
       automountServiceAccountToken: false
       serviceAccountName: {{ include "agent-substrate.fullname" . }}-api
+      terminationGracePeriodSeconds: {{ .Values.ateapi.terminationGracePeriodSeconds }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+        {{- include "agent-substrate.podSecurityContext" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 
       {{- with .Values.ateapi.nodeSelector }}
       nodeSelector:
@@ -43,6 +48,70 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+      - name: objectstore-plugin
+        image: "{{ .Values.objectstorePlugin.image.repository }}:{{ .Values.objectstorePlugin.image.tag | default .Values.global.image.tag | default "latest" }}"
+        imagePullPolicy: {{ .Values.objectstorePlugin.image.pullPolicy | default "Always" }}
+        restartPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+        resources:
+          {{- toYaml .Values.objectstorePlugin.resources | nindent 10 }}
+        args:
+        - "control"
+        - "--socket=/run/objectstore-plugin/control.sock"
+        startupProbe:
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
+          periodSeconds: 2
+          timeoutSeconds: 5
+          failureThreshold: 30
+        readinessProbe:
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
+          periodSeconds: 15
+          timeoutSeconds: 5
+        env:
+        {{- include "agent-substrate.otelCommonEnv" . | nindent 8 }}
+        - name: ATE_STORAGE_BACKEND
+          value: "s3"
+        - name: AWS_ENDPOINT_URL_S3
+          value: {{ printf "http://%s.%s.svc.cluster.local:%v" (.Values.rustfs.host | default "rustfs") .Values.platformNamespace (.Values.rustfs.port | default 9000) | quote }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.rustfs.secretName | quote }}
+              key: accessKey
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.rustfs.secretName | quote }}
+              key: secretKey
+        - name: AWS_REGION
+          value: "us-east-1"
+        - name: AWS_S3_USE_PATH_STYLE
+          value: "true"
+        volumeMounts:
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
       containers:
       - name: ateapi
         image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default "latest" }}"
@@ -66,57 +135,54 @@ spec:
         - "--authentication-config=/etc/tls/auth.yaml"
         - "--actor-id-ca-pool=/etc/tls/empty.json"
         - "--actor-id-jwt-pool=/etc/tls/empty.json"
+        - "--config-file=/etc/ateapi/apiconfig.textproto"
+        - "--health-listen-addr=:9091"
+        - "--metrics-listen-addr=:9090"
+        - "--atelet-client-cred-bundle={{ .Values.tls.ateletClientCredBundlePath }}"
+        - "--atelet-service-account={{ .Values.ateapi.spiffe.ateletServiceAccount }}"
+        - "--actor-jwt-issuer={{ include "agent-substrate.actorJwtIssuer" . }}"
+        - "--authz-bootstrap-owners={{ include "agent-substrate.bootstrapOwners" . }}"
+        - "--controller-spiffe-id={{ include "agent-substrate.controllerSpiffeId" . }}"
+        - "--api-server-sidecar-spiffe-id={{ include "agent-substrate.apiServerSidecarSpiffeId" . }}"
+        - "--ingress-router-spiffe-id={{ include "agent-substrate.ingressRouterSpiffeId" . }}"
+        {{- range (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) }}
+        - "--egress-gateway-spiffe-id={{ . }}"
+        {{- end }}
+        - "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock"
+        - "--snapshot-location={{ .Values.ateapi.snapshotLocation }}"
+        - "--drain-delay={{ .Values.ateapi.drain.delay }}"
+        - "--drain-timeout={{ .Values.ateapi.drain.timeout }}"
+        - "--postgres-pool-max-conns={{ .Values.ateapi.postgres.poolMaxConns }}"
         startupProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
+          httpGet:
+            path: /healthz
+            port: health
           periodSeconds: 5
           failureThreshold: 24
         readinessProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
-          initialDelaySeconds: 2
-          periodSeconds: 5
-        livenessProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
+          httpGet:
+            path: /readyz
+            port: health
           initialDelaySeconds: 5
+          periodSeconds: 2
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 10
           periodSeconds: 10
         ports:
         - containerPort: {{ include "agent-substrate.apiPort" . }}
           name: grpc
+        - containerPort: 9090
+          name: prometheus
+        - containerPort: 9091
+          name: health
         env:
-        - name: POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: POD_UID
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.uid
-        - name: OTEL_RESOURCE_ATTRIBUTES
-          value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)
-        - name: ATE_STORAGE_BACKEND
-          value: "s3"
-        - name: AWS_ENDPOINT_URL_S3
-          value: {{ printf "http://%s.%s.svc.cluster.local:%v" (.Values.rustfs.host | default "rustfs") .Values.platformNamespace (.Values.rustfs.port | default 9000) | quote }}
-        - name: AWS_ACCESS_KEY_ID
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.rustfs.secretName | quote }}
-              key: accessKey
-        - name: AWS_SECRET_ACCESS_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.rustfs.secretName | quote }}
-              key: secretKey
-        - name: AWS_REGION
-          value: "us-east-1"
-        - name: AWS_S3_USE_PATH_STYLE
-          value: "true"
+        {{- include "agent-substrate.otelCommonEnv" . | nindent 8 }}
+        - name: OTEL_METRICS_EXPORTER
+          value: {{ .Values.otel.metricsExporter | quote }}
         - name: PGPASSWORD
           valueFrom:
             secretKeyRef:
@@ -140,6 +206,11 @@ spec:
         - name: db-trust
           mountPath: /etc/db-trust
           readOnly: true
+        - name: api-config
+          mountPath: /etc/ateapi
+          readOnly: true
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
       volumes:
         - name: sa-token
           projected:
@@ -176,6 +247,13 @@ spec:
             items:
               - key: {{ .Values.database.trustKey | quote }}
                 path: ca.crt
+        - name: objectstore-plugin
+          emptyDir:
+            medium: {{ .Values.objectstorePlugin.socketVolume.medium | quote }}
+            sizeLimit: {{ .Values.objectstorePlugin.socketVolume.sizeLimit | quote }}
+        - name: api-config
+          configMap:
+            name: {{ include "agent-substrate.apiConfigName" . }}
 
 ---
 apiVersion: v1
@@ -229,15 +307,10 @@ spec:
         - protocol: TCP
           port: {{ include "agent-substrate.apiPort" . }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- include "agent-substrate.dnsEgress" . | nindent 4 }}
+    {{- with (include "agent-substrate.otlpEgress" .) }}
+    {{- . | nindent 4 }}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:

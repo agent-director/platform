@@ -256,7 +256,10 @@ def test_substrate_service_tls_database_and_policy_alignment(chart_dir: str) -> 
     assert "--grpc-server-cred-bundle=/etc/tls/bundle.pem" in container["args"]
     assert "--pod-identity-ca-certs=/etc/tls/ca.crt" in container["args"]
     assert container["ports"][0]["containerPort"] == 51159
-    assert container["readinessProbe"]["tcpSocket"]["port"] == 51159
+    assert container["readinessProbe"]["httpGet"] == {
+        "path": "/readyz",
+        "port": "health",
+    }
     assert (
         environment(container)["PGUSER"]["secretKeyRef"]["name"]
         == "sandbox-role.raven-db.credentials.postgresql.acid.zalan.do"
@@ -278,8 +281,10 @@ def test_substrate_service_tls_database_and_policy_alignment(chart_dir: str) -> 
     assert "--postgres-owner-connection-string=$(POSTGRES_URL)" in container["args"]
     assert "--postgres-read-write-role=sandbox_role" in container["args"]
     assert "--postgres-owner-role=sandbox_role" in container["args"]
+    objectstore_plugin = api["initContainers"][0]
+    assert objectstore_plugin["name"] == "objectstore-plugin"
     assert (
-        environment(container)["AWS_ENDPOINT_URL_S3"]
+        environment(objectstore_plugin)["AWS_ENDPOINT_URL_S3"]
         == "http://raven-platform-rustfs.backing.svc.cluster.local:9195"
     )
     controller_deployment = resource(
