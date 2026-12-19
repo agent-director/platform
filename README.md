@@ -12,7 +12,7 @@ The API currently proxies model requests and manages its existing configuration 
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
-| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), container vulnerability scanning (`scan-images.sh`), Graphify bundle hydration (`fetch-graphify-brain.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
+| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
 | `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts). |
 | `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member. |
 | `tests/` | Cross-cutting repository contract unit tests (`tests/unit/`) and live kind integration suite (`tests/integration/`). |
@@ -21,7 +21,7 @@ See [architecture.md](architecture.md) for workspace boundaries, import enforcem
 
 ## Toolchain and dependencies
 
-`mise.toml` and `mise.lock` select the toolchain (including `biome`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`) and the `graphify` tool group (`graphifyy[sql]==0.9.92`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 7 `project.json` descriptors) orchestrates polyglot task caching; and Graphify generates AST code-intelligence graphs (with optional `GRAPHIFY_BACKEND` LLM semantic extraction and community naming when an LLM provider is configured).
+`mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire` via `github:redhat-et/ripwire`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 7 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
 
 From the checkout root:
 
@@ -37,11 +37,13 @@ make nx-graph
 make nx-affected
 make nx-ci
 make ci
-make graphify
-make graphify-fetch
+make map
+make quality-delta
+make quality-panel
+make test-gate
 ```
 
-`make format` invokes the pinned Prek formatter only. `prek.toml` defines 8 `pre-commit-hooks` and 16 `local` hooks (24 configured hooks total: 22 on the default `pre-commit` stage and 2 on the `pre-push`/`manual` stage); `make lint` runs all 22 default-stage hooks in parallel priority tiers (`0` and `1`), and its formatting/fixer hooks may modify files. `make nx-graph` prints the Nx project graph JSON, `make nx-affected` runs affected `lint,format-check,typecheck,test,build` targets across the 7 workspace projects, `make nx-ci` runs every one of those targets with exact-input caching (the CI path; `make typecheck`, `make test`, `make pytest-unit` and `make build-frontend` also run through Nx), `make lint-residual` runs the Prek hooks Nx does not own, `make ci` runs both, `make graphify` extracts and labels the repository graph into `graphify-out/` (respecting `.graphifyignore`), and `make graphify-fetch` hydrates `graphify-out/` from the `graph-latest` release bundle. Setup installs pre-commit and pre-push hooks locally, and skips hook installation when `CI=true`.
+`make format` invokes the pinned Prek formatter only. `prek.toml` defines 8 `pre-commit-hooks` and 16 `local` hooks (24 configured hooks total: 22 on the default `pre-commit` stage and 2 on the `pre-push`/`manual` stage); `make lint` runs all 22 default-stage hooks in parallel priority tiers (`0` and `1`), and its formatting/fixer hooks may modify files. `make nx-graph` prints the Nx project graph JSON, `make nx-affected` runs affected `lint,format-check,typecheck,test,build` targets across the 7 workspace projects, `make nx-ci` runs every one of those targets with exact-input caching (the CI path; `make typecheck`, `make test`, `make pytest-unit` and `make build-frontend` also run through Nx), `make lint-residual` runs the Prek hooks Nx does not own, `make ci` runs both, `make map` builds the Ripwire codebase map in `.cache/ripwire/`, `make quality-delta` computes the quality delta against the base branch, `make quality-panel` renders the Ripwire quality panel, and `make test-gate` runs Ripwire test-impact gating. Setup installs pre-commit and pre-push hooks locally, and skips hook installation when `CI=true`.
 
 For direct commands, use `mise exec --` so tool selection and cache settings match Make and CI:
 
@@ -71,6 +73,6 @@ See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/pl
 
 ## Validation and caches
 
-Project-local tool caches, Nx task cache (`.cache/nx`), and cluster state live under `.cache/`; `.venv`, `apps/ui/.next`, and gitignored `graphify-out/` remain separate. Tracked `.schemas/` and CRDs are versioned validation inputs.
+Project-local tool caches, Nx task cache (`.cache/nx`), Ripwire cache (`.cache/ripwire/`), and cluster state live under `.cache/`; `.venv` and `apps/ui/.next` remain separate. Tracked `.schemas/` and CRDs are versioned validation inputs.
 
 Security gates include Gitleaks secret detection (`make scan-secrets`), Trivy misconfiguration and vulnerability scanning (`make scan-iac` and `make scan-local`), KubeLinter (`make lint-kubernetes`), Kubeconform schema validation (`make check-schema`), and Checkov (`make lint-checkov`). The `charts/platform` Checkov exclusion is intentionally retained for its separately planned compliance work.
