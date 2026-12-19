@@ -299,7 +299,7 @@ wait_deployments() {
 build_substrate_options() {
     substrate_args=(--namespace "$SUBSTRATE_NAMESPACE")
     if [[ -n "$CLUSTER_NAME" ]]; then
-        substrate_args+=(--set ateapi.image.pullPolicy=IfNotPresent --set atecontroller.image.pullPolicy=IfNotPresent)
+        substrate_args+=(--set ateapi.image.pullPolicy=IfNotPresent --set atecontroller.image.pullPolicy=IfNotPresent --set objectstorePlugin.image.pullPolicy=IfNotPresent)
     fi
     if [[ -n "${SUBSTRATE_VALUES:-}" ]]; then substrate_args+=(-f "$SUBSTRATE_VALUES"); fi
     SUBSTRATE_API_PORT=$(run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate "${substrate_args[@]}" \
@@ -358,6 +358,19 @@ substrate_user = [u for u in db_users if u not in {"platform", "langfuse", "temp
 substrate_db = [k for k, v in pg["spec"]["databases"].items() if v == substrate_user][0]
 rustfs_svc = [s for s in by_kind("Service") if s.get("spec", {}).get("selector", {}).get("app") == "rustfs"][0]
 rustfs_secret = [s for s in by_kind("Secret") if s["metadata"]["name"].endswith("-rustfs-auth")][0]["metadata"]["name"]
+rustfs_bucket_jobs = [
+    j for j in by_kind("Job")
+    if ((j.get("metadata") or {}).get("labels") or {}).get("app") == "rustfs-bucket-init"
+]
+rustfs_bucket_containers = (
+    (((rustfs_bucket_jobs[0].get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+    if rustfs_bucket_jobs else []
+)
+rustfs_bucket_env = (
+    {e["name"]: e.get("value", "") for e in (rustfs_bucket_containers[0].get("env") or []) if isinstance(e, dict) and "name" in e}
+    if rustfs_bucket_containers else {}
+)
+rustfs_snapshot_bucket = rustfs_bucket_env.get("BUCKET") or ""
 api_svc = [s for s in by_kind("Service") if s.get("spec", {}).get("selector", {}).get("app") == "unified-api"][0]
 workers_dep = [d for d in by_kind("Deployment") if d.get("spec", {}).get("selector", {}).get("matchLabels", {}).get("app") == "workers"][0]
 worker_env = {e["name"]: e.get("value", "") for e in workers_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
@@ -386,6 +399,7 @@ json.dump({
     "rustfsService": rustfs_svc["metadata"]["name"],
     "rustfsPort": str(rustfs_svc["spec"]["ports"][0]["port"]),
     "rustfsSecret": rustfs_secret,
+    "rustfsSnapshotBucket": rustfs_snapshot_bucket,
     "apiService": api_svc["metadata"]["name"],
     "apiPort": str(api_svc["spec"]["ports"][0]["port"]),
     "temporalService": temporal_svc,
@@ -494,7 +508,7 @@ deploy() {
 
     local db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret
     IFS=$'\t' read -r db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret < <(
-        run jq -er '[.databaseService, .databasePort, .databaseCredentialSecret, .databaseName, .substrateDatabaseCredentialSecret, .substrateDatabaseName, .temporalCredentialSecret, .temporalDatabase, .temporalVisibilityDatabase, .databaseTrustConfigMap, .databaseTrustKey, .rustfsSecret] | if all(.[]; type == "string" and length > 0) then @tsv else error("missing contract field") end' <<< "$CONTRACT"
+        run jq -er 'if (.rustfsSnapshotBucket | type == "string" and test("\\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z")) then [.databaseService, .databasePort, .databaseCredentialSecret, .databaseName, .substrateDatabaseCredentialSecret, .substrateDatabaseName, .temporalCredentialSecret, .temporalDatabase, .temporalVisibilityDatabase, .databaseTrustConfigMap, .databaseTrustKey, .rustfsSecret] | if all(.[]; type == "string" and length > 0) then @tsv else error("missing contract field") end else error("invalid rustfsSnapshotBucket") end' <<< "$CONTRACT"
     )
     kube wait --for=create "postgresql/$db_service" --namespace "$NAMESPACE" --timeout "$WAIT_TIMEOUT"
     wait_sql "$db_cred_secret" "$db_name" "$db_service" "$db_port"
@@ -513,7 +527,7 @@ deploy() {
     copy_resource configmap "$trust"
     SUBSTRATE_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/substrate-values.XXXXXXXX")
     run jq -n --argjson c "$CONTRACT" --arg ns "$NAMESPACE" --arg tag "$IMAGE_TAG" \
-        '{platformNamespace:$ns,global:{image:{tag:$tag}},database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret}}' > "$SUBSTRATE_VALUES_FILE"
+        '{platformNamespace:$ns,global:{image:{tag:$tag}},database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret},ateapi:{snapshotLocation:("s3://"+$c.rustfsSnapshotBucket)}}' > "$SUBSTRATE_VALUES_FILE"
     helm_context upgrade --install "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate \
         -f "$SUBSTRATE_VALUES_FILE" "${substrate_args[@]}" \
         --wait --timeout "$WAIT_TIMEOUT"
