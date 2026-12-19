@@ -13,7 +13,8 @@ sidecar contracts.
 
 Because Helm neither deletes CRDs on uninstall nor upgrades existing CRDs, uninstall the
 release, delete the existing `ate.dev` CRDs, and reset the `agent_substrate` PostgreSQL
-database before installing `v1.0.1`:
+database before installing `v1.0.1` (chart validation also runs a `lookup` fail-fast
+guard that rejects any existing `ate.dev` CRD not serving `v1`):
 
 ```sh
 kubectl delete crd csidriverconfigs.ate.dev sandboxconfigs.ate.dev workerpools.ate.dev
@@ -42,9 +43,11 @@ explicit SPIFFE ID flags (`controllerId`, `apiServerSidecarId`, `egressGatewayId
 
 For local self-signed mode, the chart generates/reuses `<fullname>-tls` (or
 `tls.secretName`) with an Ed25519/PKCS#8 `PRIVATE KEY` followed by the leaf and CA
-certificates (`bundle.pem`). Pod-template checksum annotations roll both `ateapi`
-and `atecontroller` when chart-managed TLS material changes, and `ateapi` passes
-`--pod-identity-ca-certs=/etc/tls/ca.crt`.
+certificates (`bundle.pem`). Pod-template checksum annotations (`checksum/config` and
+`checksum/tls`) roll `ateapi` and `atecontroller` when chart-managed TLS material
+changes or when a `tls.existingBundleSecret` Secret visible to Helm `lookup` changes;
+`podAnnotations` must not override the reserved `checksum/config` or `checksum/tls`
+keys, and `ateapi` passes `--pod-identity-ca-certs=/etc/tls/ca.crt`.
 
 Under chart-managed TLS, SPIFFE URI SANs are absent, so `atecontroller` logs a
 `ListWorkers` retry warning about every 30s and does not sync `WorkerPool`s. Real

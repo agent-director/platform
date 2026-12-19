@@ -39,8 +39,10 @@ namespace.
 When `rustfs.enabled` is `true`, a `post-install,post-upgrade` Helm hook Job
 (`rustfs-bucket-init`, using `rustfs.bucketInit.image` and `rustfs.bucketInit.region`)
 idempotently ensures `rustfs.snapshotBucket` (`substrate-snapshots` by default) exists
-via `head-bucket` / `create-bucket`. `charts/agent-substrate` `ateapi.snapshotLocation`
-must reference this same bucket name.
+via `head-bucket` / `create-bucket`. `rustfs.bucketInit.region` is currently
+constrained to `us-east-1` (matching RustFS and `objectstore-plugin`), and
+`rustfs.snapshotBucket` must be a valid 3–63 character S3 bucket name (`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`).
+`charts/agent-substrate` `ateapi.snapshotLocation` must reference this same bucket name.
 
 ## Ingress
 
