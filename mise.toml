@@ -1,5 +1,5 @@
 # Root toolchain and environment configuration.
-min_version = "2026.10.8"
+min_version = "2026.11.12"
 
 [tools]
 python = "3.14.10"
@@ -19,6 +19,7 @@ jq = "1.8.2"
 kubeconform = "0.8.0"
 trivy = "0.75.0"
 biome = "2.5.15"
+"github:redhat-et/ripwire" = "0.7.2"
 
 [settings]
 lockfile = true
@@ -39,6 +40,7 @@ HELM_CACHE_HOME = "{{ config_root }}/.cache/helm/cache"
 HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
+RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
 pnpm_config_store_dir = "{{ config_root }}/.cache/pnpm/store"
 pnpm_config_cache_dir = "{{ config_root }}/.cache/pnpm/cache"
 pnpm_config_state_dir = "{{ config_root }}/.cache/pnpm/state"

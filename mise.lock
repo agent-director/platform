@@ -60,6 +60,30 @@ url = "https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.5
 url_api = "https://api.github.com/repos/biomejs/biome/releases/assets/601227623"
 provenance = "github-attestations"
 
+[[tools."github:redhat-et/ripwire"]]
+version = "0.7.2"
+backend = "github:redhat-et/ripwire"
+specifiers = ["0.7.2"]
+unsupported_platforms = ["macos-x64"]
+
+[tools."github:redhat-et/ripwire"."platforms.linux-arm64"]
+checksum = "sha256:a8478f73148ea5f7db57792b7a5901abb1d4fdf8a9b8f7c8a7a3dbb9c45867be"
+checksum_source = "mise-versions"
+url = "https://github.com/redhat-et/ripwire/releases/download/v0.7.2/ripwire-0.7.2-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/redhat-et/ripwire/releases/assets/883235092"
+
+[tools."github:redhat-et/ripwire"."platforms.linux-x64"]
+checksum = "sha256:21c024cedf6131c5407b3f1868d81cfee2efb2c1114a587092cee4dc119a6183"
+checksum_source = "mise-versions"
+url = "https://github.com/redhat-et/ripwire/releases/download/v0.7.2/ripwire-0.7.2-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/redhat-et/ripwire/releases/assets/883235085"
+
+[tools."github:redhat-et/ripwire"."platforms.macos-arm64"]
+checksum = "sha256:eb36c589d426136f4827091be282b174449bb3f27e0e471232b06e2237e1fcb9"
+checksum_source = "mise-versions"
+url = "https://github.com/redhat-et/ripwire/releases/download/v0.7.2/ripwire-0.7.2-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/redhat-et/ripwire/releases/assets/883235086"
+
 [[tools.gitleaks]]
 version = "8.30.1"
 backend = "aqua:gitleaks/gitleaks"

@@ -187,14 +187,14 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
     assert pnpm_ws["packages"] == ["apps/ui"]
     assert pnpm_ws["strictDepBuilds"] is True
     assert pnpm_ws["minimumReleaseAge"] == 2880
-    assert pnpm_ws["allowBuilds"] == {"nx": False, "nx-mcp": False, "msw": False}
+    assert pnpm_ws["allowBuilds"] == {"nx": False, "msw": False}
     assert not (ROOT / "apps/ui/pnpm-workspace.yaml").exists()
     assert not (ROOT / "apps/ui/pnpm-lock.yaml").exists()
     assert (ROOT / "pnpm-lock.yaml").is_file()
 
     root_pkg = json.loads((ROOT / "package.json").read_text())
     assert "nx" in root_pkg["devDependencies"]
-    assert "nx-mcp" in root_pkg["devDependencies"]
+    assert "nx-mcp" not in root_pkg["devDependencies"]
     ui_pkg = json.loads((ROOT / "apps/ui/package.json").read_text())
     assert "nx" not in ui_pkg.get("devDependencies", {})
     assert "nx-mcp" not in ui_pkg.get("devDependencies", {})
