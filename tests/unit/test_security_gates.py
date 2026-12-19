@@ -1062,3 +1062,93 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     )
     assert unknown.returncode == 2
     assert "ERROR: Unknown image selection: does-not-exist" in unknown.stderr
+
+
+def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
+    mise_cfg = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    min_version = tuple(int(part) for part in mise_cfg["min_version"].split("."))
+    assert min_version >= (2026, 11, 12)
+    assert mise_cfg["env"]["RIPWIRE_CACHE_DIR"] == "{{ config_root }}/.cache"
+
+    tools_cfg = mise_cfg["tools"]
+    assert "github:redhat-et/ripwire" in tools_cfg
+    ripwire_version = tools_cfg["github:redhat-et/ripwire"]
+    assert isinstance(ripwire_version, str) and bool(ripwire_version.strip())
+
+    mise_lock = tomllib.loads((ROOT / "mise.lock").read_text(encoding="utf-8"))
+    entries = mise_lock["tools"]["github:redhat-et/ripwire"]
+    assert isinstance(entries, list) and len(entries) == 1
+    entry = entries[0]
+    assert isinstance(entry, dict)
+    assert entry["version"] == ripwire_version
+    assert entry["backend"] == "github:redhat-et/ripwire"
+
+    for required_platform in ("linux-arm64", "linux-x64", "macos-arm64"):
+        checksum = entry[f"platforms.{required_platform}"]["checksum"]
+        assert isinstance(checksum, str) and bool(checksum.strip())
+
+    unsupported = entry.get("unsupported_platforms", [])
+    for platform in mise_cfg["settings"]["lockfile_platforms"]:
+        platform_entry = entry.get(f"platforms.{platform}")
+        platform_checksum = (
+            platform_entry.get("checksum") if isinstance(platform_entry, dict) else None
+        )
+        has_checksum = isinstance(platform_checksum, str) and bool(
+            platform_checksum.strip()
+        )
+        is_unsupported = isinstance(unsupported, list) and platform in unsupported
+        assert bool(has_checksum) != bool(is_unsupported), (
+            f"Platform {platform} must have either a checksum or unsupported_platforms entry, not both or neither"
+        )
+
+    makefile_text = (ROOT / "Makefile").read_text(encoding="utf-8")
+    phony_targets = {
+        token
+        for line in re.findall(r"^\.PHONY:\s*(.+)$", makefile_text, flags=re.MULTILINE)
+        for token in line.split()
+    }
+    expected_targets = {
+        "map": "$(RUN) ripwire . --legend=dict --top-k=25",
+        "quality-delta": "$(RUN) ripwire . --quality-delta --legend=dict",
+        "quality-panel": "$(RUN) ripwire . --quality-panel --ignore-tests --limit=15 --legend=dict",
+        "test-gate": "$(RUN) ripwire . --test-gate --legend=dict",
+    }
+    assert set(expected_targets).issubset(phony_targets)
+    for target, expected_cmd in expected_targets.items():
+        match = re.search(
+            rf"^{re.escape(target)}:\n((?:\t[^\n]*\n?)+)",
+            makefile_text,
+            flags=re.MULTILINE,
+        )
+        assert match is not None, f"Missing Makefile target: {target}"
+        recipe_lines = [line.lstrip("\t") for line in match.group(1).splitlines()]
+        assert recipe_lines == ["@mkdir -p .cache", expected_cmd]
+
+    assert not re.search(
+        r"^\s*graphify(?:-fetch)?\s*:", makefile_text, flags=re.MULTILINE
+    )
+    assert not re.search(
+        r"^\s*GRAPHIFY(?:_BACKEND)?\s*[:?]?=", makefile_text, flags=re.MULTILINE
+    )
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "graphify" not in pyproject["dependency-groups"]
+    assert (
+        "graphify-out"
+        not in pyproject["tool"]["pytest"]["ini_options"]["norecursedirs"]
+    )
+    assert "graphify-out/**" not in pyproject["tool"]["pyrefly"]["project-excludes"]
+
+    for removed_path in (
+        ".graphifyignore",
+        ".github/workflows/graphify-brain-refresh.yaml",
+        "tools/scripts/fetch-graphify-brain.sh",
+    ):
+        assert not (ROOT / removed_path).exists(), f"{removed_path} should be removed"
+
+    root_pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    assert "nx-mcp" not in root_pkg["devDependencies"]
+    assert "nx" in root_pkg["devDependencies"]
+
+    pnpm_ws = yaml.safe_load((ROOT / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
+    assert "nx-mcp" not in pnpm_ws["allowBuilds"]
