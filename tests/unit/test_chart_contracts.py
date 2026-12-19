@@ -637,6 +637,45 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
     env = environment(container)
     assert env["BUCKET"] == "substrate-snapshots"
     assert env["AWS_EC2_METADATA_DISABLED"] == "true"
+    assert env["AWS_REGION"] == "us-east-1"
+    assert env["AWS_ENDPOINT_URL"] == (
+        f"http://{RELEASE}-platform-rustfs.{NAMESPACE}.svc.cluster.local:9000"
+    )
+    assert env["HOME"] == "/tmp"
+    assert env["AWS_ACCESS_KEY_ID"] == {
+        "secretKeyRef": {
+            "name": f"{RELEASE}-platform-rustfs-auth",
+            "key": "accessKey",
+        }
+    }
+    assert env["AWS_SECRET_ACCESS_KEY"] == {
+        "secretKeyRef": {
+            "name": f"{RELEASE}-platform-rustfs-auth",
+            "key": "secretKey",
+        }
+    }
+
+    custom_docs = render(
+        Path(chart_dir),
+        {
+            "fullnameOverride": "custom-plat",
+            "rustfs.service.port": 9199,
+            "rustfs.snapshotBucket": "custom-snaps",
+        },
+    )
+    custom_job = resource(custom_docs, "Job", "custom-plat-rustfs-bucket-init")
+    custom_env = environment(custom_job["spec"]["template"]["spec"]["containers"][0])
+    assert custom_env["BUCKET"] == "custom-snaps"
+    assert (
+        custom_env["AWS_ENDPOINT_URL"]
+        == f"http://custom-plat-rustfs.{NAMESPACE}.svc.cluster.local:9199"
+    )
+    assert custom_env["AWS_ACCESS_KEY_ID"] == {
+        "secretKeyRef": {"name": "custom-plat-rustfs-auth", "key": "accessKey"}
+    }
+    assert custom_env["AWS_SECRET_ACCESS_KEY"] == {
+        "secretKeyRef": {"name": "custom-plat-rustfs-auth", "key": "secretKey"}
+    }
 
 
 def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None:
@@ -780,6 +819,7 @@ def test_substrate_otel_egress_and_guards(chart_dir: str) -> None:
             "otel.otlpEndpoint": "http://collector.monitoring.svc:4317",
             "otel.egress.namespace": "monitoring",
             "otel.tracesExporter": "otlp",
+            "otel.metricsExporter": r"prometheus\,otlp",
             "otel.egress.port": 4317,
         },
     )
@@ -798,6 +838,33 @@ def test_substrate_otel_egress_and_guards(chart_dir: str) -> None:
             otlp_docs, "NetworkPolicy", f"raven-agent-substrate-{component}"
         )
         assert expected_rule in policy["spec"]["egress"]
+
+    otlp_api_spec = resource(otlp_docs, "Deployment", "raven-agent-substrate-ateapi")[
+        "spec"
+    ]["template"]["spec"]
+    otlp_api_env = environment(otlp_api_spec["containers"][0])
+    assert otlp_api_env["OTEL_EXPORTER_OTLP_ENDPOINT"] == (
+        "http://collector.monitoring.svc:4317"
+    )
+    assert otlp_api_env["OTEL_TRACES_EXPORTER"] == "otlp"
+    assert otlp_api_env["OTEL_METRICS_EXPORTER"] == "prometheus,otlp"
+
+    otlp_sidecar_env = environment(otlp_api_spec["initContainers"][0])
+    assert otlp_sidecar_env["OTEL_EXPORTER_OTLP_ENDPOINT"] == (
+        "http://collector.monitoring.svc:4317"
+    )
+    assert otlp_sidecar_env["OTEL_TRACES_EXPORTER"] == "otlp"
+
+    otlp_controller_env = environment(
+        resource(otlp_docs, "Deployment", "raven-agent-substrate-atecontroller")[
+            "spec"
+        ]["template"]["spec"]["containers"][0]
+    )
+    assert otlp_controller_env["OTEL_EXPORTER_OTLP_ENDPOINT"] == (
+        "http://collector.monitoring.svc:4317"
+    )
+    assert otlp_controller_env["OTEL_TRACES_EXPORTER"] == "otlp"
+    assert otlp_controller_env["OTEL_METRICS_EXPORTER"] == "prometheus,otlp"
 
 
 @pytest.mark.parametrize(
@@ -901,11 +968,86 @@ def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
                 ],
             } in policy["spec"]["egress"]
 
+    api_service = resource(documents, "Service", "raven-agent-substrate-ateapi")
+    assert (
+        api_service["metadata"]["annotations"][
+            "service.beta.openshift.io/serving-cert-secret-name"
+        ]
+        == "raven-agent-substrate-tls"
+    )
+    for component in ("ateapi", "atecontroller"):
+        deployment = resource(
+            documents, "Deployment", f"raven-agent-substrate-{component}"
+        )
+        tls_volume = next(
+            vol
+            for vol in deployment["spec"]["template"]["spec"]["volumes"]
+            if vol["name"] == "tls"
+        )
+        assert tls_volume["secret"]["secretName"] == "custom-bundle"
+
     api_annotations = resource(documents, "Deployment", "raven-agent-substrate-ateapi")[
         "spec"
     ]["template"]["metadata"]["annotations"]
     assert api_annotations["checksum/config"]
     assert "checksum/tls" not in api_annotations
+
+
+def test_substrate_positive_overrides_contract(chart_dir: str) -> None:
+    substrate = Path(chart_dir).parent / "agent-substrate"
+    custom_issuer = "https://idp.example.com/tenant"
+    documents = render(
+        substrate,
+        {
+            "ateapi.actorJwtIssuer": custom_issuer,
+            "ateapi.authz.bootstrapOwners[0]": "user:alice",
+            "ateapi.authz.bootstrapOwners[1]": "user:bob",
+            "ateapi.spiffe.egressGatewayIds[0]": "spiffe://cluster.local/ns/gw/sa/egress-a",
+            "ateapi.spiffe.egressGatewayIds[1]": "spiffe://cluster.local/ns/gw/sa/egress-b",
+            "podAnnotations.team": "platform",
+        },
+    )
+    api_deploy = resource(documents, "Deployment", "raven-agent-substrate-ateapi")
+    api_container = api_deploy["spec"]["template"]["spec"]["containers"][0]
+    assert f"--actor-jwt-issuer={custom_issuer}" in api_container["args"]
+    assert "--authz-bootstrap-owners=user:alice,user:bob" in api_container["args"]
+    assert (
+        "--egress-gateway-spiffe-id=spiffe://cluster.local/ns/gw/sa/egress-a"
+        in api_container["args"]
+    )
+    assert (
+        "--egress-gateway-spiffe-id=spiffe://cluster.local/ns/gw/sa/egress-b"
+        in api_container["args"]
+    )
+
+    tls_secret = resource(documents, "Secret", "raven-agent-substrate-tls")
+    auth_config = yaml.safe_load(
+        base64.b64decode(tls_secret["data"]["auth.yaml"]).decode("utf-8")
+    )
+    assert auth_config["jwtProviders"][0]["issuer"] == custom_issuer
+
+    controller_deploy = resource(
+        documents, "Deployment", "raven-agent-substrate-atecontroller"
+    )
+    assert api_deploy["spec"]["template"]["metadata"]["annotations"]["team"] == (
+        "platform"
+    )
+    assert controller_deploy["spec"]["template"]["metadata"]["annotations"]["team"] == (
+        "platform"
+    )
+
+    # Verify atecontroller renders podAnnotations cleanly when checksum/tls is omitted.
+    bundle_docs = render(
+        substrate,
+        {
+            "tls.existingBundleSecret": "custom-bundle",
+            "podAnnotations.team": "platform",
+        },
+    )
+    bundle_controller_annotations = resource(
+        bundle_docs, "Deployment", "raven-agent-substrate-atecontroller"
+    )["spec"]["template"]["metadata"]["annotations"]
+    assert bundle_controller_annotations == {"team": "platform"}
 
 
 def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
@@ -1003,6 +1145,22 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
         (
             {"workloadNamespace": "Bad_NS"},
             "workloadNamespace must be a valid DNS label (<= 63 chars)",
+        ),
+        (
+            {"workloadNamespace": NAMESPACE},
+            "workloadNamespace must be a valid DNS label (<= 63 chars) and distinct from Release.Namespace, platformNamespace, ate-system, and kube-system",
+        ),
+        (
+            {"workloadNamespace": "platform"},
+            "workloadNamespace must be a valid DNS label (<= 63 chars) and distinct from Release.Namespace, platformNamespace, ate-system, and kube-system",
+        ),
+        (
+            {"workloadNamespace": "ate-system"},
+            "workloadNamespace must be a valid DNS label (<= 63 chars) and distinct from Release.Namespace, platformNamespace, ate-system, and kube-system",
+        ),
+        (
+            {"workloadNamespace": "kube-system"},
+            "workloadNamespace must be a valid DNS label (<= 63 chars) and distinct from Release.Namespace, platformNamespace, ate-system, and kube-system",
         ),
         (
             {

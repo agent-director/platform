@@ -1,8 +1,11 @@
+import base64
+import hashlib
 import json
 import os
 import re
 import socket
 import ssl
+import subprocess
 import textwrap
 import warnings
 from datetime import datetime
@@ -156,6 +159,36 @@ def _substrate_deployment(
     return deployments[0]
 
 
+def _substrate_pods(
+    integration_env: IntegrationEnvironment, component: str
+) -> tuple[Resource, list[Resource], list[Resource]]:
+    contract = integration_env.contract
+    deployment = _substrate_deployment(integration_env, component)
+    match_labels = deployment["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            selector,
+            "--namespace",
+            contract.substrate_namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    ready_pods = [
+        pod
+        for pod in pods
+        if any(
+            condition.get("type") == "Ready" and condition.get("status") == "True"
+            for condition in pod.get("status", {}).get("conditions", [])
+        )
+    ]
+    return deployment, pods, ready_pods
+
+
 def test_substrate_database_password_stays_out_of_flags_and_logs(
     integration_env: IntegrationEnvironment,
 ) -> None:
@@ -193,31 +226,9 @@ def test_substrate_objectstore_sidecar_and_health_listener(
     integration_env: IntegrationEnvironment,
 ) -> None:
     contract = integration_env.contract
-    api = _substrate_deployment(integration_env, "ateapi")
+    api, pods, ready_pods = _substrate_pods(integration_env, "ateapi")
     api_name = str(api["metadata"]["name"])
-    match_labels = api["spec"]["selector"]["matchLabels"]
-    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
-    pods = json.loads(
-        contract.kubectl(
-            "get",
-            "pods",
-            "--selector",
-            selector,
-            "--namespace",
-            contract.substrate_namespace,
-            "-o",
-            "json",
-        ).stdout
-    )["items"]
     assert pods, "Expected at least one ateapi pod"
-    ready_pods = [
-        pod
-        for pod in pods
-        if any(
-            condition.get("type") == "Ready" and condition.get("status") == "True"
-            for condition in pod.get("status", {}).get("conditions", [])
-        )
-    ]
     assert ready_pods, "Expected at least one Ready ateapi pod"
     init_statuses = ready_pods[0].get("status", {}).get("initContainerStatuses", [])
     sidecar = next(
@@ -262,10 +273,11 @@ def test_substrate_crds_serve_v1_and_admission_policy_enforces(
         assert "v1" in served
         assert "v1alpha1" not in served
 
-    manifest_path = tmp_path / "invalid-sandboxconfig.yaml"
-    manifest_path.write_text(
-        textwrap.dedent(
-            """\
+    dummy_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    cases = (
+        (
+            "invalid-gvisor-smoke",
+            f"""\
             apiVersion: ate.dev/v1
             kind: SandboxConfig
             metadata:
@@ -279,44 +291,267 @@ def test_substrate_crds_serve_v1_and_admission_policy_enforces(
                     amd64:
                       other:
                         url: https://example.invalid/a
-                        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-            """
+                        sha256: "{dummy_sha}"
+            """,
+            "a gvisor SandboxConfig must define a 'gvisor'",
         ),
-        encoding="utf-8",
+        (
+            "invalid-microvm-smoke",
+            f"""\
+            apiVersion: ate.dev/v1
+            kind: SandboxConfig
+            metadata:
+              name: invalid-microvm-smoke
+            spec:
+              sandboxClass: microvm
+              defaultVersion: v1
+              versions:
+                - name: v1
+                  assets:
+                    amd64:
+                      cloud-hypervisor:
+                        url: https://example.invalid/ch
+                        sha256: "{dummy_sha}"
+            """,
+            "a microvm SandboxConfig must define cloud-hypervisor, virtiofsd, kata-kernel, and kata-image",
+        ),
+        (
+            "valid-gvisor-smoke",
+            f"""\
+            apiVersion: ate.dev/v1
+            kind: SandboxConfig
+            metadata:
+              name: valid-gvisor-smoke
+            spec:
+              sandboxClass: gvisor
+              defaultVersion: v1
+              versions:
+                - name: v1
+                  assets:
+                    amd64:
+                      gvisor:
+                        url: https://example.invalid/gvisor.tar.zst
+                        sha256: "{dummy_sha}"
+            """,
+            None,
+        ),
+        (
+            "valid-microvm-smoke",
+            f"""\
+            apiVersion: ate.dev/v1
+            kind: SandboxConfig
+            metadata:
+              name: valid-microvm-smoke
+            spec:
+              sandboxClass: microvm
+              defaultVersion: v1
+              versions:
+                - name: v1
+                  assets:
+                    amd64:
+                      cloud-hypervisor:
+                        url: https://example.invalid/ch
+                        sha256: "{dummy_sha}"
+                      virtiofsd:
+                        url: https://example.invalid/virtiofsd
+                        sha256: "{dummy_sha}"
+                      kata-kernel:
+                        url: https://example.invalid/vmlinux
+                        sha256: "{dummy_sha}"
+                      kata-image:
+                        url: https://example.invalid/rootfs.img
+                        sha256: "{dummy_sha}"
+            """,
+            None,
+        ),
     )
-    result = contract.kubectl(
-        "apply", "--dry-run=server", "-f", str(manifest_path), check=False
+    for case_name, manifest_body, expected_error in cases:
+        manifest_path = tmp_path / f"{case_name}.yaml"
+        manifest_path.write_text(textwrap.dedent(manifest_body), encoding="utf-8")
+        result = contract.kubectl(
+            "apply", "--dry-run=server", "-f", str(manifest_path), check=False
+        )
+        if expected_error is None:
+            assert result.returncode == 0, (
+                f"Expected {case_name} to be admitted, got stderr: {result.stderr}"
+            )
+        else:
+            assert result.returncode != 0, f"Expected {case_name} to be denied"
+            assert expected_error in result.stderr
+
+
+def test_substrate_helm_server_lookup_contracts(
+    integration_env: IntegrationEnvironment, chart_dir: str
+) -> None:
+    """Exercise Helm lookup-gated CRD, retained-TLS, and existingBundleSecret paths."""
+    contract = integration_env.contract
+    substrate_chart = str(Path(chart_dir).parent / "agent-substrate")
+    _, _, live_tls_secret_name = substrate_service(integration_env.substrate_manifest)
+
+    def render_server(
+        *extra_args: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        return run_tool(
+            "helm",
+            "template",
+            contract.substrate_release,
+            substrate_chart,
+            "--namespace",
+            contract.substrate_namespace,
+            "--dry-run=server",
+            "--kube-context",
+            contract.context,
+            "--kubeconfig",
+            contract.kubeconfig,
+            "--set",
+            f"platformNamespace={contract.namespace}",
+            "--set",
+            f"tls.secretName={live_tls_secret_name}",
+            *extra_args,
+            check=check,
+        )
+
+    # Positive v1 CRD lookup and retained chart-managed TLS Secret reuse.
+    retained_render = render_server()
+    retained_docs = parse_resources(retained_render.stdout)
+    rendered_tls_secret = next(
+        doc
+        for doc in retained_docs
+        if doc["kind"] == "Secret" and doc["metadata"]["name"] == live_tls_secret_name
     )
-    assert result.returncode != 0
-    assert "a gvisor SandboxConfig must define a 'gvisor'" in result.stderr
+    live_tls = secret_data(contract, contract.substrate_namespace, live_tls_secret_name)
+    for key in ("tls.crt", "tls.key", "ca.crt"):
+        rendered_value = base64.b64decode(rendered_tls_secret["data"][key]).decode(
+            "utf-8"
+        )
+        assert rendered_value.strip() == live_tls[key].strip(), (
+            f"Expected lookup to retain live {key} instead of rotating it"
+        )
+
+    valid_name = "smoke-bundle-valid"
+    missing_name = "smoke-bundle-missing-key"
+    legacy_name = "smoke-bundle-legacy-auth"
+    temp_secrets = (valid_name, missing_name, legacy_name)
+    valid_bundle = {
+        "bundle.pem": "dummy-bundle",
+        "ca.crt": "dummy-ca",
+        "auth.yaml": "jwtProviders: []\n",
+        "empty.json": "{}",
+    }
+    try:
+        for secret_name in temp_secrets:
+            contract.kubectl(
+                "delete",
+                "secret",
+                secret_name,
+                "--namespace",
+                contract.substrate_namespace,
+                "--ignore-not-found",
+            )
+        contract.kubectl(
+            "create",
+            "secret",
+            "generic",
+            valid_name,
+            "--namespace",
+            contract.substrate_namespace,
+            *(f"--from-literal={k}={v}" for k, v in valid_bundle.items()),
+        )
+        contract.kubectl(
+            "create",
+            "secret",
+            "generic",
+            missing_name,
+            "--namespace",
+            contract.substrate_namespace,
+            "--from-literal=bundle.pem=dummy-bundle",
+            "--from-literal=ca.crt=dummy-ca",
+            "--from-literal=auth.yaml=jwtProviders: []\n",
+        )
+        contract.kubectl(
+            "create",
+            "secret",
+            "generic",
+            legacy_name,
+            "--namespace",
+            contract.substrate_namespace,
+            "--from-literal=bundle.pem=dummy-bundle",
+            "--from-literal=ca.crt=dummy-ca",
+            "--from-literal=auth.yaml=actorIdentityJWTProvider: legacy\n",
+            "--from-literal=empty.json={}",
+        )
+
+        # Valid existingBundleSecret: computes checksum/tls from looked-up Secret data.
+        valid_render = render_server("--set", f"tls.existingBundleSecret={valid_name}")
+        valid_docs = parse_resources(valid_render.stdout)
+        assert not any(
+            doc["kind"] == "Secret" and doc["metadata"]["name"] == live_tls_secret_name
+            for doc in valid_docs
+        )
+        expected_payload = json.dumps(
+            {
+                key: base64.b64encode(value.encode("utf-8")).decode("ascii")
+                for key, value in sorted(valid_bundle.items())
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        expected_checksum = hashlib.sha256(expected_payload).hexdigest()
+        for component in ("ateapi", "atecontroller"):
+            deployment = next(
+                doc
+                for doc in valid_docs
+                if doc["kind"] == "Deployment"
+                and doc["spec"]["selector"]["matchLabels"].get(
+                    "app.kubernetes.io/component"
+                )
+                == component
+            )
+            assert (
+                deployment["spec"]["template"]["metadata"]["annotations"][
+                    "checksum/tls"
+                ]
+                == expected_checksum
+            )
+
+        # Missing required key fails fast via lookup validation.
+        missing_result = render_server(
+            "--set", f"tls.existingBundleSecret={missing_name}", check=False
+        )
+        assert missing_result.returncode != 0
+        assert (
+            "tls.existingBundleSecret is missing required nonempty key empty.json"
+            in missing_result.stderr
+        )
+
+        # Obsolete actorIdentityJWTProvider fails fast via lookup validation.
+        legacy_result = render_server(
+            "--set", f"tls.existingBundleSecret={legacy_name}", check=False
+        )
+        assert legacy_result.returncode != 0
+        assert "obsolete actorIdentityJWTProvider" in legacy_result.stderr
+    finally:
+        for secret_name in temp_secrets:
+            contract.kubectl(
+                "delete",
+                "secret",
+                secret_name,
+                "--namespace",
+                contract.substrate_namespace,
+                "--ignore-not-found",
+                check=False,
+            )
 
 
 def test_substrate_controller_ready_without_panics_or_restarts(
     integration_env: IntegrationEnvironment,
 ) -> None:
     contract = integration_env.contract
-    controller = _substrate_deployment(integration_env, "atecontroller")
+    controller, pods, ready_pods = _substrate_pods(integration_env, "atecontroller")
     controller_name = str(controller["metadata"]["name"])
-    match_labels = controller["spec"]["selector"]["matchLabels"]
-    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
-    pods = json.loads(
-        contract.kubectl(
-            "get",
-            "pods",
-            "--selector",
-            selector,
-            "--namespace",
-            contract.substrate_namespace,
-            "-o",
-            "json",
-        ).stdout
-    )["items"]
     assert len(pods) == 1, "Expected one atecontroller pod"
-    pod = pods[0]
-    assert any(
-        condition.get("type") == "Ready" and condition.get("status") == "True"
-        for condition in pod.get("status", {}).get("conditions", [])
-    ), "atecontroller pod is not Ready"
+    assert len(ready_pods) == 1, "atecontroller pod is not Ready"
+    pod = ready_pods[0]
     container_statuses = pod.get("status", {}).get("containerStatuses", [])
     controller_status = next(
         (entry for entry in container_statuses if entry.get("name") == "atecontroller"),
@@ -358,7 +593,6 @@ def test_platform_snapshot_bucket_init_job_succeeded(
 def test_substrate_ateapi_connection_budget_and_startup_timing(
     integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
 ) -> None:
-    contract = integration_env.contract
     platform = integration_env.platform_manifest
     pg_resources = [
         resource for resource in platform if resource["kind"] == "postgresql"
@@ -376,7 +610,7 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         if owner == substrate_user
     )
 
-    api = _substrate_deployment(integration_env, "ateapi")
+    api, pods, ready_pods = _substrate_pods(integration_env, "ateapi")
     container = next(
         entry
         for entry in api["spec"]["template"]["spec"]["containers"]
@@ -392,30 +626,7 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
     )
     assert pool_arg is not None, "Expected --postgres-pool-max-conns arg on ateapi"
     pool_max_conns = int(pool_arg.split("=", 1)[1])
-
-    match_labels = api["spec"]["selector"]["matchLabels"]
-    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
-    pods = json.loads(
-        contract.kubectl(
-            "get",
-            "pods",
-            "--selector",
-            selector,
-            "--namespace",
-            contract.substrate_namespace,
-            "-o",
-            "json",
-        ).stdout
-    )["items"]
     assert pods
-    ready_pods = [
-        pod
-        for pod in pods
-        if any(
-            condition.get("type") == "Ready" and condition.get("status") == "True"
-            for condition in pod.get("status", {}).get("conditions", [])
-        )
-    ]
     assert ready_pods, "Expected at least one Ready ateapi pod"
 
     with database_endpoint.connect() as connection:
