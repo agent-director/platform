@@ -27,11 +27,11 @@ REPO_ROOT = Path(__file__).absolute().parents[2]
 Resource = dict[str, Any]
 
 
-def run_tool(*arguments: str) -> subprocess.CompletedProcess[str]:
+def run_tool(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["mise", "exec", "--", *arguments],
         cwd=REPO_ROOT,
-        check=True,
+        check=check,
         capture_output=True,
         text=True,
         timeout=180,
@@ -83,7 +83,9 @@ class ClusterContract:
             raise ValueError("Integration PROFILE must be kind or full")
         return contract
 
-    def kubectl(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def kubectl(
+        self, *arguments: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         return run_tool(
             "kubectl",
             "--context",
@@ -91,6 +93,7 @@ class ClusterContract:
             "--kubeconfig",
             self.kubeconfig,
             *arguments,
+            check=check,
         )
 
     def manifest(self, release: str, namespace: str) -> list[Resource]:
@@ -283,6 +286,7 @@ class ForwardManager:
     def start(
         self, namespace: str, service: str, remote_port: str, timeout: float = 30
     ) -> int:
+        target = service if "/" in service else f"service/{service}"
         path = self.directory / f"forward-{len(self.forwards)}.log"
         log = path.open("w", encoding="utf-8")
         process: subprocess.Popen[str] | None = None
@@ -306,7 +310,7 @@ class ForwardManager:
                     "port-forward",
                     "--address",
                     "127.0.0.1",
-                    f"service/{service}",
+                    target,
                     f":{remote_port}",
                     "--pod-running-timeout=30s",
                 ],

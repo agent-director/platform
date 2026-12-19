@@ -56,6 +56,7 @@ def test_substrate_startup_failures_never_include_password_in_pytest_diagnostics
                             "spec": {
                                 "containers": [
                                     {
+                                        "name": "ateapi",
                                         "args": [
                                             "--postgres-read-write-connection-string=$(POSTGRES_URL)",
                                             "--postgres-owner-connection-string=$(POSTGRES_URL)",
@@ -83,10 +84,15 @@ def test_substrate_startup_failures_never_include_password_in_pytest_diagnostics
                 }
             ]
 
-        def kubectl(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def kubectl(
+            self, *arguments: str, check: bool = True
+        ) -> subprocess.CompletedProcess[str]:
+            assert check is True
             assert arguments == (
                 "logs",
                 "deployment/unit-api",
+                "-c",
+                "ateapi",
                 "--namespace",
                 self.substrate_namespace,
             )

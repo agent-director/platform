@@ -1,33 +1,113 @@
 # Agent substrate chart
 
-This chart packages the upstream `v0.4.0` Agent Substrate (`agent-substrate/substrate`)
-control-plane workloads (`ateapi` and `atecontroller`) and version-coupled CRDs.
+This chart packages the upstream `v1.0.1` Agent Substrate (`agent-substrate/substrate`)
+control-plane workloads (`ateapi` with its `objectstore-plugin` native sidecar, and
+`atecontroller`) and version-coupled `ate.dev/v1` CRDs.
 
-## Service and TLS contract
+## Upgrading from `v0.4.0`
+
+Upgrading an existing `v0.4.0` installation requires a clean uninstall and reinstall:
+`v1.0.1` removes `v1alpha1` from the served CRD versions (`ate.dev/v1` only) and
+replaces the `ateapi` TLS, `apiconfig.textproto`, `auth.yaml`, and `objectstore-plugin`
+sidecar contracts.
+
+## Service, `objectstore-plugin` sidecar, and TLS contract
 
 The API Deployment and Service use `<fullname>-ateapi`. `ateapi.service.port`
-drives the gRPC listener, declared container port, Service target, TCP probes,
-controller connection and NetworkPolicies. `fullnameOverride`, release and
-namespace changes are reflected in certificate SANs and the controller's
-`--ateapi-server-name`.
+drives the gRPC listener, declared container port, Service target, controller connection,
+and NetworkPolicies. `fullnameOverride`, release, and namespace changes are reflected
+in certificate SANs and the controller's `--ateapi-server-name`.
+
+`ateapi` runs `objectstore-plugin` as a Kubernetes native sidecar (`initContainer` with
+`restartPolicy: Always`) communicating over a shared memory-backed Unix domain socket
+volume (`objectstorePlugin.socketVolume`). S3 credentials (`rustfs.secretName`) are
+injected via environment variables only into `objectstore-plugin`, keeping them isolated
+from `ateapi`.
+
+`ateapi` renders `apiconfig.textproto` (`--config-file=/etc/ateapi/apiconfig.textproto`)
+for `ateapi.logging.level`, passes `ateapi.snapshotLocation`,
+`ateapi.authz.bootstrapOwners`, `ateapi.actorJwtIssuer`, and `ateapi.spiffe.*` as CLI
+flags, and mounts strict `auth.yaml` (omitting removed `actorIdentityJWTProvider`)
+alongside the TLS bundle. Note that `ateapi.spiffe.trustDomain` applies to the 4
+explicit SPIFFE ID flags (`controllerId`, `apiServerSidecarId`, `egressGatewayIds`,
+`ingressRouterId`), while upstream `v1.0.1` pins `atelet` to `cluster.local`.
 
 For local self-signed mode, the chart generates/reuses `<fullname>-tls` (or
 `tls.secretName`) with an Ed25519/PKCS#8 `PRIVATE KEY` followed by the leaf and CA
 certificates (`bundle.pem`). Pod-template checksum annotations roll both `ateapi`
 and `atecontroller` when chart-managed TLS material changes, and `ateapi` passes
-`--pod-identity-ca-certs=/etc/tls/ca.crt` (live-reloaded in `v0.4.0`).
+`--pod-identity-ca-certs=/etc/tls/ca.crt`.
 
-## Database and network boundaries
+Under chart-managed TLS, SPIFFE URI SANs are absent, so `atecontroller` logs a
+`ListWorkers` retry warning about every 30s and does not sync `WorkerPool`s. Real
+controller↔API sync and worker Pods need `pod-certificate-controller` on Kubernetes
+1.37+ or an external SPIFFE bundle via `tls.existingBundleSecret`.
 
-`database.host`, `port`, `name`, `user`, `credentialSecret`, `trustConfigMap`
-and `trustKey` are explicit inputs. Defaults use the `agent_substrate` role and
-database. Connections verify the server against `/etc/db-trust/ca.crt` with
-`sslmode=verify-full` and pass `--postgres-read-write-connection-string`,
+## `ClusterTrustBundle` prerequisite
+
+`atecontroller` needs `certificates.k8s.io` to serve `clustertrustbundles` (`v1` on
+Kubernetes 1.37+, or `v1beta1` with the feature gate and runtime-config on 1.33–1.36).
+Verify cluster support before deploying `atecontroller`:
+
+```sh
+oc api-resources --api-group=certificates.k8s.io
+oc get --raw /apis/certificates.k8s.io/v1 | jq -r '.resources[].name'
+oc get --raw /apis/certificates.k8s.io/v1beta1 | jq -r '.resources[].name'
+oc get clustertrustbundles
+```
+
+Default OpenShift 4.21/4.22/5.0 clusters do not serve `clustertrustbundles`; real
+`atecontroller` Pod execution requires an OpenShift build on Kubernetes 1.37+. Do not
+enable `CustomNoUpgrade` feature-gate overrides on a production or long-lived
+cluster just to force `v1beta1` `ClusterTrustBundle` APIs.
+
+## Database, connection budget, and network boundaries
+
+`database.host`, `port`, `name`, `user`, `credentialSecret`, `trustConfigMap`, and
+`trustKey` are explicit inputs. Defaults use the `agent_substrate` role and database.
+Connections verify the server against `/etc/db-trust/ca.crt` with `sslmode=verify-full`
+and pass `--postgres-read-write-connection-string`,
 `--postgres-owner-connection-string`, `--postgres-read-write-role`, and
-`--postgres-owner-role`. The URI excludes its password; `pgx` reads the
-Secret-backed `PGPASSWORD` environment variable directly.
+`--postgres-owner-role`. The URI excludes its password; `pgx` reads the Secret-backed
+`PGPASSWORD` environment variable directly.
+
+`ateapi.postgres.poolMaxConns` (default `8`, minimum `4`) caps `ateapi`'s shared
+read/write pool (also used by embedded OpenFGA). `ateapi` holds `poolMaxConns + 6`
+fixed connections (owner 2 + watch 3 + probe 1) against Spilo's `max_connections`.
+
+## Snapshot bucket and admission policy
+
+- **Snapshot bucket parity:** `ateapi.snapshotLocation` (`s3://substrate-snapshots` by
+  default) must reference the same bucket configured in `charts/platform`
+  `rustfs.snapshotBucket`.
+- **Validation policy:** `admissionPolicy.enabled` (`true` by default) installs an
+  `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and binding on
+  `ate.dev/v1` `SandboxConfig` resources; set `admissionPolicy.enabled=false` to
+  disable it.
+
+## Observability (`otel.egress`)
+
+`otel.metricsExporter` (`prometheus`), `otel.tracesExporter` (`none`), and
+`otel.otlpEndpoint` configure telemetry export. Because the chart enforces default-deny
+network policies, chart validation fails fast at render/install time unless
+`otel.egress.namespace` (in-cluster collectors only) is set whenever `otel.otlpEndpoint`
+or an OTLP exporter is configured (with `otel.egress.port`, default `4317`).
+
+## OpenShift 4.22 SNO portability
+
+- Set `podSecurityContext.runAsUser`, `runAsGroup`, and `fsGroup` to `null` for
+  OpenShift `restricted-v2` SCC compatibility.
+- `networkPolicy.dnsEgress` includes both `kube-system:53` and `openshift-dns:5353`.
+- When using `tls.existingBundleSecret`, supply a preassembled Secret containing
+  `bundle.pem`, `ca.crt`, `auth.yaml`, and `empty.json` (and do not collide with
+  `global.tls.useOcpServingCert` serving-cert Secret names).
 
 ## Health probes
 
-- `ateapi` uses TCP startup, readiness, and liveness probes on its configured gRPC port.
-- `atecontroller` exposes its controller-runtime `/metrics` HTTP listener on port `8080` (`metrics`), which is probed directly without KubeLinter or Checkov probe exemptions.
+- `ateapi` uses plain HTTP `/healthz` and `/readyz` probes on its dedicated `:9091`
+  health listener (not exposed on the gRPC `Service`).
+- `objectstore-plugin` is probed as a native sidecar (`initContainer` with
+  `restartPolicy: Always`).
+- `atecontroller` exposes its controller-runtime `/metrics` HTTP listener on port
+  `8080` (`metrics`), which is probed directly without KubeLinter or Checkov probe
+  exemptions.

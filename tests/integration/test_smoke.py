@@ -1,14 +1,20 @@
+import json
 import os
 import re
 import socket
 import ssl
+import textwrap
+import warnings
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
 from tests.integration.conftest import (
+    DatabaseEndpoint,
     IntegrationEnvironment,
+    Resource,
     parse_resources,
     required_value,
     run_tool,
@@ -130,11 +136,11 @@ def test_substrate_grpc_listener_presents_valid_tls(
         assert header[3] == 4
 
 
-def test_substrate_database_password_stays_out_of_flags_and_logs(
-    integration_env: IntegrationEnvironment,
-) -> None:
+def _substrate_deployment(
+    integration_env: IntegrationEnvironment, component: str
+) -> Resource:
     contract = integration_env.contract
-    apis = [
+    deployments = [
         resource
         for resource in contract.manifest(
             contract.substrate_release, contract.substrate_namespace
@@ -143,11 +149,22 @@ def test_substrate_database_password_stays_out_of_flags_and_logs(
         and resource["spec"]["selector"]["matchLabels"].get(
             "app.kubernetes.io/component"
         )
-        == "ateapi"
+        == component
     ]
-    assert len(apis) == 1
-    api = apis[0]
-    container = api["spec"]["template"]["spec"]["containers"][0]
+    assert len(deployments) == 1, f"Expected one {component} Deployment"
+    return deployments[0]
+
+
+def test_substrate_database_password_stays_out_of_flags_and_logs(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    api = _substrate_deployment(integration_env, "ateapi")
+    container = next(
+        entry
+        for entry in api["spec"]["template"]["spec"]["containers"]
+        if entry["name"] == "ateapi"
+    )
     settings = {entry["name"]: entry for entry in container["env"]}
     assert "$(PGPASSWORD)" not in settings["POSTGRES_URL"]["value"]
     assert "$(PGPASSWORD)" not in " ".join(container["args"])
@@ -158,6 +175,8 @@ def test_substrate_database_password_stays_out_of_flags_and_logs(
     logs = contract.kubectl(
         "logs",
         f"deployment/{api['metadata']['name']}",
+        "-c",
+        "ateapi",
         "--namespace",
         contract.substrate_namespace,
     ).stdout
@@ -167,6 +186,272 @@ def test_substrate_database_password_stays_out_of_flags_and_logs(
         pytest.fail("Substrate startup flag log is missing")
     if "PostgreSQL migrations ready" not in logs:
         pytest.fail("Substrate database migration readiness log is missing")
+
+
+def test_substrate_objectstore_sidecar_and_health_listener(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    api = _substrate_deployment(integration_env, "ateapi")
+    api_name = str(api["metadata"]["name"])
+    match_labels = api["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            selector,
+            "--namespace",
+            contract.substrate_namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert pods, "Expected at least one ateapi pod"
+    ready_pods = [
+        pod
+        for pod in pods
+        if any(
+            condition.get("type") == "Ready" and condition.get("status") == "True"
+            for condition in pod.get("status", {}).get("conditions", [])
+        )
+    ]
+    assert ready_pods, "Expected at least one Ready ateapi pod"
+    init_statuses = ready_pods[0].get("status", {}).get("initContainerStatuses", [])
+    sidecar = next(
+        (entry for entry in init_statuses if entry.get("name") == "objectstore-plugin"),
+        None,
+    )
+    assert sidecar is not None, "Expected objectstore-plugin native sidecar status"
+    assert sidecar.get("ready") is True
+    assert sidecar.get("started") is True
+    assert sidecar.get("restartCount") == 0
+
+    with integration_env.forward_manager.scoped_forward(
+        contract.substrate_namespace, f"deployment/{api_name}", "9091"
+    ) as health_port:
+        for path in ("/healthz", "/readyz"):
+            response = httpx.get(f"http://127.0.0.1:{health_port}{path}", timeout=5.0)
+            assert response.status_code == 200
+
+
+def test_substrate_crds_serve_v1_and_admission_policy_enforces(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    contract = integration_env.contract
+    crds = json.loads(
+        contract.kubectl(
+            "get",
+            "crd",
+            "csidriverconfigs.ate.dev",
+            "sandboxconfigs.ate.dev",
+            "workerpools.ate.dev",
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert len(crds) == 3
+    for crd in crds:
+        served = [
+            version["name"]
+            for version in crd["spec"]["versions"]
+            if version.get("served")
+        ]
+        assert "v1" in served
+        assert "v1alpha1" not in served
+
+    manifest_path = tmp_path / "invalid-sandboxconfig.yaml"
+    manifest_path.write_text(
+        textwrap.dedent(
+            """\
+            apiVersion: ate.dev/v1
+            kind: SandboxConfig
+            metadata:
+              name: invalid-gvisor-smoke
+            spec:
+              sandboxClass: gvisor
+              defaultVersion: v1
+              versions:
+                - name: v1
+                  assets:
+                    amd64:
+                      other:
+                        url: https://example.invalid/a
+                        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            """
+        ),
+        encoding="utf-8",
+    )
+    result = contract.kubectl(
+        "apply", "--dry-run=server", "-f", str(manifest_path), check=False
+    )
+    assert result.returncode != 0
+    assert "a gvisor SandboxConfig must define a 'gvisor'" in result.stderr
+
+
+def test_substrate_controller_ready_without_panics_or_restarts(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    controller = _substrate_deployment(integration_env, "atecontroller")
+    controller_name = str(controller["metadata"]["name"])
+    match_labels = controller["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            selector,
+            "--namespace",
+            contract.substrate_namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert len(pods) == 1, "Expected one atecontroller pod"
+    pod = pods[0]
+    assert any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in pod.get("status", {}).get("conditions", [])
+    ), "atecontroller pod is not Ready"
+    container_statuses = pod.get("status", {}).get("containerStatuses", [])
+    controller_status = next(
+        (entry for entry in container_statuses if entry.get("name") == "atecontroller"),
+        None,
+    )
+    assert controller_status is not None
+    assert controller_status.get("restartCount") == 0
+
+    logs = contract.kubectl(
+        "logs",
+        f"deployment/{controller_name}",
+        "--namespace",
+        contract.substrate_namespace,
+    ).stdout
+    assert "panic:" not in logs.lower()
+    assert not re.search(r'(?i)(?:level=fatal|"level"\s*:\s*"fatal"|\bFATAL\b)', logs)
+
+
+def test_platform_snapshot_bucket_init_job_succeeded(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    jobs = json.loads(
+        contract.kubectl(
+            "get",
+            "job",
+            "-l",
+            f"app=rustfs-bucket-init,app.kubernetes.io/instance={contract.release}",
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert jobs, "Expected rustfs-bucket-init Job in platform namespace"
+    assert any((job.get("status") or {}).get("succeeded") == 1 for job in jobs)
+
+
+def test_substrate_ateapi_connection_budget_and_startup_timing(
+    integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
+) -> None:
+    contract = integration_env.contract
+    platform = contract.manifest(contract.release, contract.namespace)
+    pg_resources = [
+        resource for resource in platform if resource["kind"] == "postgresql"
+    ]
+    assert len(pg_resources) == 1
+    pg_spec = pg_resources[0]["spec"]
+    substrate_user = next(
+        user
+        for user in pg_spec["users"]
+        if user not in {"platform", "langfuse", "temporal"}
+    )
+    substrate_db = next(
+        db_name
+        for db_name, owner in pg_spec["databases"].items()
+        if owner == substrate_user
+    )
+
+    api = _substrate_deployment(integration_env, "ateapi")
+    container = next(
+        entry
+        for entry in api["spec"]["template"]["spec"]["containers"]
+        if entry["name"] == "ateapi"
+    )
+    pool_arg = next(
+        (
+            arg
+            for arg in container["args"]
+            if arg.startswith("--postgres-pool-max-conns=")
+        ),
+        None,
+    )
+    assert pool_arg is not None, "Expected --postgres-pool-max-conns arg on ateapi"
+    pool_max_conns = int(pool_arg.split("=", 1)[1])
+
+    with database_endpoint.connect() as connection:
+        row = connection.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = %s",
+            (substrate_db,),
+        ).fetchone()
+    assert row is not None
+    active_conns = int(row[0])
+    budget = pool_max_conns + 6
+    assert active_conns <= budget, (
+        f"Expected <= {budget} connections for {substrate_db}, got {active_conns}"
+    )
+
+    match_labels = api["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            selector,
+            "--namespace",
+            contract.substrate_namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert pods
+    ready_pods = [
+        pod
+        for pod in pods
+        if any(
+            condition.get("type") == "Ready" and condition.get("status") == "True"
+            for condition in pod.get("status", {}).get("conditions", [])
+        )
+    ]
+    assert ready_pods, "Expected at least one Ready ateapi pod"
+    pod_status = ready_pods[0].get("status", {})
+    start_time_raw = pod_status.get("startTime")
+    ready_time_raw = next(
+        (
+            condition.get("lastTransitionTime")
+            for condition in pod_status.get("conditions", [])
+            if condition.get("type") == "Ready" and condition.get("status") == "True"
+        ),
+        None,
+    )
+    assert start_time_raw and ready_time_raw
+    ready_seconds = (
+        datetime.fromisoformat(ready_time_raw) - datetime.fromisoformat(start_time_raw)
+    ).total_seconds()
+    print(
+        f"ateapi time-to-Ready: {ready_seconds:.2f}s "
+        f"(active_conns={active_conns}, budget={budget})"
+    )
+    if ready_seconds > 60.0:
+        warnings.warn(
+            f"ateapi time-to-Ready exceeded 60s ({ready_seconds:.2f}s); "
+            "consider raising ateapi.resources.limits.cpu in values.yaml",
+            stacklevel=1,
+        )
 
 
 def test_rendered_caddy_config_with_built_plugin_image(

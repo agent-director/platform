@@ -34,6 +34,14 @@ Only public database CA material in `<release>-db-trust` is mounted or copied to
 consumers; `<release>-db-tls` and its private key remain in the platform
 namespace.
 
+## RustFS snapshot bucket
+
+When `rustfs.enabled` is `true`, a `post-install,post-upgrade` Helm hook Job
+(`rustfs-bucket-init`, using `rustfs.bucketInit.image` and `rustfs.bucketInit.region`)
+idempotently ensures `rustfs.snapshotBucket` (`substrate-snapshots` by default) exists
+via `head-bucket` / `create-bucket`. `charts/agent-substrate` `ateapi.snapshotLocation`
+must reference this same bucket name.
+
 ## Ingress
 
 Caddy authenticates through its Tailscale plugin and **overwrites**

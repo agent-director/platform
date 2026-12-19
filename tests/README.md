@@ -36,7 +36,9 @@ The default `kind` profile runs the pinned Temporal CLI dev server **inside Kube
 
 The successful read-only database readiness connection is retained until session teardown. Each SQL test gets its own scoped forward within the shared signal-aware session registry: libpq TLS connection closure can terminate a shared kubectl tunnel ([upstream issue](https://github.com/kubernetes/kubectl/issues/1746)).
 
-Coverage includes authenticated database queries, real Temporal SDK execution against the deployed worker, API health, standalone frontend rendering/static assets, deployment discovery and validated substrate TLS identity.
+Coverage includes authenticated database queries, real Temporal SDK execution against the deployed worker, API health, standalone frontend rendering/static assets, deployment discovery, validated substrate TLS identity, `objectstore-plugin` native sidecar status, `ateapi` `:9091` `/healthz`+`/readyz` probes, `ate.dev/v1` CRD serving and `ValidatingAdmissionPolicy` enforcement, `rustfs-bucket-init` snapshot bucket creation, `ateapi` PostgreSQL pool-cap compliance (`poolMaxConns + 6`), and `atecontroller` readiness without panics or restarts (accepting `ListWorkers` retry warnings under chart-managed TLS).
+
+Unit contract coverage in `tests/unit/test_chart_contracts.py` also verifies the `objectstore-plugin` sidecar, `:9091` probes, `v1`-only CRDs, `ValidatingAdmissionPolicy` toggle, snapshot-bucket parity, `poolMaxConns` cap/validation, opt-in `otel.egress` NetworkPolicy guards, and OpenShift SNO portability.
 
 ## Enforcement and positive controls
 
