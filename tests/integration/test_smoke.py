@@ -399,6 +399,7 @@ def test_substrate_helm_server_lookup_contracts(
             "--namespace",
             contract.substrate_namespace,
             "--dry-run=server",
+            "--is-upgrade",
             "--kube-context",
             contract.context,
             "--kubeconfig",

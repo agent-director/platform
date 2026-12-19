@@ -69,6 +69,7 @@ spec:
         - "--ateapi-ca-file=/etc/tls/ca.crt"
         - "--ateapi-server-name={{ include "agent-substrate.apiDNS" . }}"
         - "--dns-egress-policy={{ .Values.atecontroller.dnsEgressPolicy }}"
+        - {{ printf "--atelet-service-account=%s" .Values.ateapi.spiffe.ateletServiceAccount | quote }}
         ports:
         - containerPort: 8080
           name: metrics

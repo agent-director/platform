@@ -26,8 +26,10 @@ def render(
     chart: Path,
     settings: Mapping[str, str | int | bool | None] | None = None,
     string_settings: Mapping[str, str] | None = None,
+    *,
+    namespace: str = NAMESPACE,
 ) -> list[Manifest]:
-    command = ["helm", "template", RELEASE, str(chart), "--namespace", NAMESPACE]
+    command = ["helm", "template", RELEASE, str(chart), "--namespace", namespace]
     for key, value in (settings or {}).items():
         if value is None:
             serialized = "null"
@@ -397,6 +399,7 @@ def test_substrate_service_tls_database_and_policy_alignment(chart_dir: str) -> 
     assert "initContainers" not in controller_pod
     controller = controller_pod["containers"][0]
     assert "--dns-egress-policy=enforce-in-atunnel" in controller["args"]
+    assert "--atelet-service-account=atelet" in controller["args"]
     controller_env = environment(controller)
     assert controller_env["OTEL_METRICS_EXPORTER"] == "prometheus"
     assert controller_env["OTEL_TRACES_EXPORTER"] == "none"
@@ -991,6 +994,10 @@ def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
     ]["template"]["metadata"]["annotations"]
     assert api_annotations["checksum/config"]
     assert "checksum/tls" not in api_annotations
+    controller_pod_metadata = resource(
+        documents, "Deployment", "raven-agent-substrate-atecontroller"
+    )["spec"]["template"]["metadata"]
+    assert "annotations" not in controller_pod_metadata
 
 
 def test_substrate_positive_overrides_contract(chart_dir: str) -> None:
@@ -1002,6 +1009,7 @@ def test_substrate_positive_overrides_contract(chart_dir: str) -> None:
             "ateapi.actorJwtIssuer": custom_issuer,
             "ateapi.authz.bootstrapOwners[0]": "user:alice",
             "ateapi.authz.bootstrapOwners[1]": "user:bob",
+            "ateapi.spiffe.ateletServiceAccount": "custom-atelet",
             "ateapi.spiffe.egressGatewayIds[0]": "spiffe://cluster.local/ns/gw/sa/egress-a",
             "ateapi.spiffe.egressGatewayIds[1]": "spiffe://cluster.local/ns/gw/sa/egress-b",
             "podAnnotations.team": "platform",
@@ -1011,6 +1019,7 @@ def test_substrate_positive_overrides_contract(chart_dir: str) -> None:
     api_container = api_deploy["spec"]["template"]["spec"]["containers"][0]
     assert f"--actor-jwt-issuer={custom_issuer}" in api_container["args"]
     assert "--authz-bootstrap-owners=user:alice,user:bob" in api_container["args"]
+    assert "--atelet-service-account=custom-atelet" in api_container["args"]
     assert (
         "--egress-gateway-spiffe-id=spiffe://cluster.local/ns/gw/sa/egress-a"
         in api_container["args"]
@@ -1029,6 +1038,10 @@ def test_substrate_positive_overrides_contract(chart_dir: str) -> None:
     controller_deploy = resource(
         documents, "Deployment", "raven-agent-substrate-atecontroller"
     )
+    controller_container = controller_deploy["spec"]["template"]["spec"]["containers"][
+        0
+    ]
+    assert "--atelet-service-account=custom-atelet" in controller_container["args"]
     assert api_deploy["spec"]["template"]["metadata"]["annotations"]["team"] == (
         "platform"
     )
@@ -1132,11 +1145,35 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
             "ateapi.terminationGracePeriodSeconds must be an integer",
         ),
         (
+            {"global.tls.useOcpServingCert": True},
+            "OpenShift serving-cert mode requires tls.existingBundleSecret",
+        ),
+        (
             {
                 "global.tls.useOcpServingCert": True,
                 "tls.existingBundleSecret": "raven-agent-substrate-tls",
             },
             "must not equal the OCP serving-cert Secret name",
+        ),
+        (
+            {"global.apiServerPorts": None},
+            "global.apiServerPorts must list at least one allowed API-server listener port",
+        ),
+        (
+            {"database.port": 0},
+            "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535",
+        ),
+        (
+            {"database.port": True},
+            "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535",
+        ),
+        (
+            {"rustfs.port": 70000},
+            "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535",
+        ),
+        (
+            {"global.apiServerPorts[0]": 70000},
+            "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535",
         ),
         (
             {"workloadNamespace": "kube-system "},
@@ -1246,3 +1283,20 @@ def test_substrate_validation_rejects_string_otel_egress_port(chart_dir: str) ->
         "otel.egress.port must be an integer between 1 and 65535"
         in captured.value.stderr
     )
+
+
+def test_substrate_validation_rejects_string_database_port(chart_dir: str) -> None:
+    substrate = Path(chart_dir).parent / "agent-substrate"
+    with pytest.raises(subprocess.CalledProcessError) as captured:
+        render(substrate, string_settings={"database.port": "5432"})
+    assert (
+        "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535"
+        in captured.value.stderr
+    )
+
+
+def test_substrate_validation_rejects_ate_system_namespace(chart_dir: str) -> None:
+    substrate = Path(chart_dir).parent / "agent-substrate"
+    with pytest.raises(subprocess.CalledProcessError) as captured:
+        render(substrate, namespace="ate-system")
+    assert "DEPLOYMENT REJECTED (Security Constraint)" in captured.value.stderr
