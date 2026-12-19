@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 import yaml
@@ -190,7 +191,11 @@ def test_full_temporal_uses_v1_sql_datastores_without_hooks(chart_dir: str) -> N
         assert expected in rendered_config
     assert "existingSecret:" not in rendered_config
     assert "driver: sql" not in rendered_config
-    jobs = [doc for doc in documents if doc["kind"] == "Job"]
+    jobs = [
+        doc
+        for doc in documents
+        if doc["kind"] == "Job" and "temporal" in doc["metadata"]["name"]
+    ]
     assert len(jobs) == 2
     assert all(
         "helm.sh/hook" not in job["metadata"].get("annotations", {}) for job in jobs
@@ -216,6 +221,8 @@ def test_full_temporal_uses_v1_sql_datastores_without_hooks(chart_dir: str) -> N
         ({"database.port": 5544}, "Spilo listener"),
         ({"database.substrateUser": "postgres"}, "distinct non-system SQL role"),
         ({"database.substrateDatabase": "postgres"}, "distinct application database"),
+        ({"rustfs.snapshotBucket": "Invalid_Bucket"}, "rustfs.snapshotBucket"),
+        ({"rustfs.bucketInit.region": "US_EAST_1"}, "rustfs.bucketInit.region"),
     ],
 )
 def test_invalid_profiles_fail(
@@ -431,3 +438,67 @@ def test_chart_values_use_renovate_compatible_image_mappings(chart_dir: str) -> 
     for values_file in sorted(charts_root.glob("*/values*.yaml")):
         rel = f"{values_file.parent.name}/{values_file.name}"
         check_images(yaml.safe_load(values_file.read_text()), rel)
+
+
+def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    jobs = [
+        doc
+        for doc in documents
+        if doc["kind"] == "Job"
+        and doc["metadata"]["name"] == f"{RELEASE}-platform-rustfs-bucket-init"
+    ]
+    assert len(jobs) == 1
+    job = jobs[0]
+    annotations = job["metadata"]["annotations"]
+    assert annotations["helm.sh/hook"] == "post-install,post-upgrade"
+    assert annotations["helm.sh/hook-delete-policy"] == "before-hook-creation"
+
+    expected_labels = {
+        "app": "rustfs-bucket-init",
+        "app.kubernetes.io/instance": RELEASE,
+    }
+    assert job["metadata"]["labels"] == expected_labels
+    pod_template = job["spec"]["template"]
+    assert pod_template["metadata"]["labels"] == expected_labels
+
+    pod_spec = pod_template["spec"]
+    assert pod_spec["automountServiceAccountToken"] is False
+    container = pod_spec["containers"][0]
+    security_context = container["securityContext"]
+    assert security_context["readOnlyRootFilesystem"] is True
+    assert security_context["allowPrivilegeEscalation"] is False
+    assert security_context["capabilities"]["drop"] == ["ALL"]
+
+    assert "@sha256:" in container["image"]
+    assert not container["image"].endswith(":latest")
+
+    env = environment(container)
+    assert env["BUCKET"] == "substrate-snapshots"
+    assert env["AWS_EC2_METADATA_DISABLED"] == "true"
+
+
+def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"rustfs.enabled": False})
+    jobs = [
+        doc
+        for doc in documents
+        if doc["kind"] == "Job" and "rustfs-bucket-init" in doc["metadata"]["name"]
+    ]
+    assert jobs == []
+
+
+def test_substrate_snapshot_location_matches_platform_rustfs_bucket(
+    chart_dir: str,
+) -> None:
+    charts_root = Path(chart_dir).parent
+    platform_values = yaml.safe_load(
+        (charts_root / "platform" / "values.yaml").read_text()
+    )
+    substrate_values = yaml.safe_load(
+        (charts_root / "agent-substrate" / "values.yaml").read_text()
+    )
+    assert (
+        urlparse(substrate_values["ateapi"]["snapshotLocation"]).netloc
+        == platform_values["rustfs"]["snapshotBucket"]
+    )

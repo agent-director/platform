@@ -1,0 +1,87 @@
+{{- if .Values.rustfs.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-bucket-init") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs-bucket-init") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "0"
+    ignore-check.kube-linter.io/no-liveness-probe: "Run-to-completion hook Job has no long-lived process to probe."
+    ignore-check.kube-linter.io/no-readiness-probe: "Run-to-completion hook Job does not receive traffic."
+spec:
+  backoffLimit: 10
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs-bucket-init") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: create-bucket
+          image: "{{ .Values.rustfs.bucketInit.image.repository }}:{{ .Values.rustfs.bucketInit.image.tag }}"
+          imagePullPolicy: {{ .Values.rustfs.bucketInit.image.pullPolicy }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              for i in $(seq 1 60); do
+                aws s3api head-bucket --bucket="$BUCKET" 2>/dev/null && exit 0
+                aws s3api create-bucket --bucket="$BUCKET" 2>/dev/null && exit 0
+                sleep 2
+              done
+              exit 1
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
+                  key: accessKey
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
+                  key: secretKey
+            - name: AWS_REGION
+              value: {{ .Values.rustfs.bucketInit.region | quote }}
+            - name: AWS_ENDPOINT_URL
+              value: {{ include "platform.httpURL" (dict "root" . "component" "rustfs") | quote }}
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+            - name: HOME
+              value: "/tmp"
+            - name: BUCKET
+              value: {{ .Values.rustfs.snapshotBucket | quote }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}
