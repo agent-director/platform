@@ -28,19 +28,22 @@ def _synthetic_token() -> str:
 
 @functools.cache
 def _tool_binary(tool: str) -> str:
+    if shutil.which("mise") is not None:
+        result = subprocess.run(
+            ["mise", "which", tool],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        resolved = result.stdout.strip()
+        if result.returncode == 0 and resolved and Path(resolved).is_file():
+            return resolved
     executable = shutil.which(tool)
-    if executable is not None and Path(executable).is_file():
-        return executable
-    result = subprocess.run(
-        ["mise", "exec", "--", "which", tool],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
+    assert executable is not None and Path(executable).is_file(), (
+        f"Missing tool: {tool}"
     )
-    resolved = result.stdout.strip()
-    assert Path(resolved).is_file(), result.stdout + result.stderr
-    return resolved
+    return executable
 
 
 @pytest.fixture(scope="session")
@@ -1150,3 +1153,116 @@ def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
 
     pnpm_ws = yaml.safe_load((ROOT / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
     assert "nx-mcp" not in pnpm_ws["allowBuilds"]
+
+
+def test_ripwire_makefile_targets_execute_and_propagate_exit_codes(
+    tmp_path: Path,
+) -> None:
+    ripwire_bin = _tool_binary("ripwire")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+
+    shutil.copy2(ROOT / "Makefile", repo / "Makefile")
+    (repo / "pkg").mkdir()
+    (repo / "pkg/math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n\n"
+        "def multiply(a: int, b: int) -> int:\n"
+        "    return a * b\n",
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests/test_math_ops.py").write_text(
+        "from pkg.math_ops import add\n\n\n"
+        "def test_add() -> None:\n"
+        "    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_mise = bin_dir / "mise"
+    fake_mise.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [[ "${1:-}" == "exec" && "${2:-}" == "--" && "${3:-}" == "ripwire" ]]; then\n'
+        "  shift 3\n"
+        '  exec "$REAL_RIPWIRE" "$@"\n'
+        "fi\n"
+        'echo "unexpected mise invocation: $*" >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_mise.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "REAL_RIPWIRE": ripwire_bin,
+        "RIPWIRE_CACHE_DIR": str(repo / ".cache"),
+    }
+
+    def _run_make(target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["make", "-C", str(repo), f"MISE={fake_mise}", target],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert not (repo / ".cache").exists()
+
+    map_proc = _run_make("map")
+    assert map_proc.returncode == 0, map_proc.stdout + map_proc.stderr
+    assert (repo / ".cache/ripwire").is_dir()
+    assert "math_ops.py" in map_proc.stdout
+
+    panel_proc = _run_make("quality-panel")
+    assert panel_proc.returncode == 0, panel_proc.stdout + panel_proc.stderr
+    assert "<quality_panel" in panel_proc.stdout
+    assert "test_math_ops.py" not in panel_proc.stdout
+
+    delta_proc = _run_make("quality-delta")
+    assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    assert "<quality-delta" in delta_proc.stdout
+
+    clean_gate = _run_make("test-gate")
+    assert clean_gate.returncode == 0, clean_gate.stdout + clean_gate.stderr
+
+    (repo / "pkg/math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b + 0\n\n\n"
+        "def multiply(a: int, b: int) -> int:\n"
+        "    return a * b + 1\n",
+        encoding="utf-8",
+    )
+    # Ripwire exits 4 on open test obligations; GNU Make maps non-zero recipe exits to 2.
+    direct_gate = subprocess.run(
+        [ripwire_bin, ".", "--test-gate", "--legend=dict"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct_gate.returncode == 4, direct_gate.stdout + direct_gate.stderr
+
+    dirty_gate = _run_make("test-gate")
+    assert dirty_gate.returncode == 2, dirty_gate.stdout + dirty_gate.stderr
+    assert "<test-gate" in dirty_gate.stdout
+    assert "test_math_ops.py" in dirty_gate.stdout
+    assert "Error 4" in dirty_gate.stderr
