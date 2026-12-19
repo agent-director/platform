@@ -13,7 +13,7 @@ The API currently proxies model requests and manages its existing configuration 
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
 | `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), container vulnerability scanning (`scan-images.sh`), Graphify bundle hydration (`fetch-graphify-brain.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
-| `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate v0.4.0 deployment and connection contracts). |
+| `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts). |
 | `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member. |
 | `tests/` | Cross-cutting repository contract unit tests (`tests/unit/`) and live kind integration suite (`tests/integration/`). |
 

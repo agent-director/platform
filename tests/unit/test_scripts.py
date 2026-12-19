@@ -115,6 +115,15 @@ case "$command" in
           printf '%s' "$$" > "$FAKE_DEPLOY_PID_FILE"
           exec sleep 30
         fi
+        if [[ -n "${FAKE_SUBSTRATE_VALUES_CAPTURE:-}" && " $* " == *' charts/agent-substrate '* ]]; then
+          args=("$@")
+          for ((i=0; i<${#args[@]}; i++)); do
+            if [[ "${args[$i]}" == -f && $((i + 1)) -lt ${#args[@]} ]]; then
+              cp "${args[$((i + 1))]}" "$FAKE_SUBSTRATE_VALUES_CAPTURE"
+              break
+            fi
+          done
+        fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
         ;;
       *) exit 93 ;;
@@ -214,6 +223,7 @@ class ScriptHarness:
             "FAIL_STAGE",
             "FAKE_HELM",
             "FAKE_TEST_PID_FILE",
+            "FAKE_SUBSTRATE_VALUES_CAPTURE",
         ):
             self.env.pop(key, None)
         manifest_docs: list[dict[str, Any]] = [
@@ -251,6 +261,30 @@ class ScriptHarness:
                 "spec": {
                     "selector": {"app": "rustfs"},
                     "ports": [{"port": 19000}],
+                },
+            },
+            {
+                "kind": "Job",
+                "metadata": {
+                    "name": "release-unit-platform-rustfs-bucket-init",
+                    "labels": {"app": "rustfs-bucket-init"},
+                },
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "create-bucket",
+                                    "env": [
+                                        {
+                                            "name": "BUCKET",
+                                            "value": "substrate-snapshots",
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    }
                 },
             },
             {
@@ -756,7 +790,10 @@ def test_substrate_chart_port_owns_script_and_workers_egress(
     substrate_chart_harness: ScriptHarness, port: int | None
 ) -> None:
     harness = substrate_chart_harness
+    assert harness.env["CLUSTER_NAME"]
     harness.env["PROFILE"] = "kind"
+    capture = harness.root / "captured-substrate-values.json"
+    harness.env["FAKE_SUBSTRATE_VALUES_CAPTURE"] = str(capture)
     expected_port = 50051 if port is None else port
     if port is not None:
         override = harness.root / "substrate-values.yaml"
@@ -781,6 +818,105 @@ def test_substrate_chart_port_owns_script_and_workers_egress(
         if command.startswith("helm upgrade --install substrate-release-unit")
     )
     assert f"ateapi.service.port={expected_port}" in substrate_upgrade
+    for component in ("ateapi", "atecontroller", "objectstorePlugin"):
+        assert f"--set {component}.image.pullPolicy=IfNotPresent" in substrate_upgrade
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["ateapi"]["snapshotLocation"] == "s3://substrate-snapshots"
+
+
+def test_substrate_deploy_propagates_custom_snapshot_bucket(
+    substrate_chart_harness: ScriptHarness,
+) -> None:
+    harness = substrate_chart_harness
+    harness.env["PROFILE"] = "kind"
+    manifest_path = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    manifest_docs = list(yaml.safe_load_all(manifest_path.read_text(encoding="utf-8")))
+    for doc in manifest_docs:
+        if (
+            isinstance(doc, dict)
+            and doc.get("kind") == "Job"
+            and doc.get("metadata", {}).get("labels", {}).get("app")
+            == "rustfs-bucket-init"
+        ):
+            doc["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = (
+                "custom-snapshots"
+            )
+    manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+    capture = harness.root / "captured-substrate-values.json"
+    harness.env["FAKE_SUBSTRATE_VALUES_CAPTURE"] = str(capture)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["ateapi"]["snapshotLocation"] == "s3://custom-snapshots"
+
+
+def test_substrate_prerender_passes_platform_namespace(
+    substrate_chart_harness: ScriptHarness,
+) -> None:
+    harness = substrate_chart_harness
+    harness.env["PROFILE"] = "kind"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    template_cmd = next(
+        command
+        for command in harness.commands
+        if command.startswith(
+            "helm template substrate-release-unit charts/agent-substrate"
+        )
+    )
+    assert f"--set platformNamespace={harness.env['NAMESPACE']}" in template_cmd
+
+
+def test_substrate_deploy_rejects_missing_rustfs_bucket_init_job(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["PROFILE"] = "kind"
+    manifest_path = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    manifest_docs = [
+        doc
+        for doc in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8"))
+        if not (
+            isinstance(doc, dict)
+            and doc.get("kind") == "Job"
+            and doc.get("metadata", {}).get("labels", {}).get("app")
+            == "rustfs-bucket-init"
+        )
+    ]
+    manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "invalid rustfsSnapshotBucket" in result.stderr
+    assert not any(
+        command.startswith("helm upgrade") and "charts/agent-substrate" in command
+        for command in harness.commands
+    )
+
+
+@pytest.mark.parametrize("bucket_value", ["INVALID_BUCKET!", ""])
+def test_substrate_deploy_rejects_invalid_rustfs_bucket_env(
+    harness: ScriptHarness, bucket_value: str
+) -> None:
+    harness.env["PROFILE"] = "kind"
+    manifest_path = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    manifest_docs = list(yaml.safe_load_all(manifest_path.read_text(encoding="utf-8")))
+    for doc in manifest_docs:
+        if (
+            isinstance(doc, dict)
+            and doc.get("kind") == "Job"
+            and doc.get("metadata", {}).get("labels", {}).get("app")
+            == "rustfs-bucket-init"
+        ):
+            doc["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = (
+                bucket_value
+            )
+    manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "invalid rustfsSnapshotBucket" in result.stderr
+    assert not any(
+        command.startswith("helm upgrade") and "charts/agent-substrate" in command
+        for command in harness.commands
+    )
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
@@ -892,4 +1028,5 @@ def test_relocated_tools_scripts_root_and_image_matrix_discovery() -> None:
     )
     matrix = json.loads(result.stdout)
     assert "component" in matrix
-    assert len(matrix["component"]) == 9
+    assert len(matrix["component"]) == 10
+    assert "objectstore-plugin" in {item["name"] for item in matrix["component"]}

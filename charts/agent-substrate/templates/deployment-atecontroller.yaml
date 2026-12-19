@@ -14,9 +14,15 @@ spec:
       app.kubernetes.io/component: atecontroller
   template:
     metadata:
-      {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
+      {{- $tlsChecksum := include "agent-substrate.tlsChecksum" . }}
+      {{- if or $tlsChecksum .Values.podAnnotations }}
       annotations:
-        checksum/tls: {{ include "agent-substrate.tlsData" . | sha256sum }}
+        {{- if $tlsChecksum }}
+        checksum/tls: {{ $tlsChecksum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "agent-substrate.selectorLabels" . | nindent 8 }}
@@ -24,12 +30,12 @@ spec:
     spec:
       automountServiceAccountToken: false
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+        {{- include "agent-substrate.podSecurityContext" . | nindent 8 }}
       serviceAccountName: {{ include "agent-substrate.fullname" . }}-controller
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 
       {{- with .Values.atecontroller.nodeSelector }}
       nodeSelector:
@@ -62,6 +68,8 @@ spec:
         - "--ateapi-client-cert=/etc/tls/bundle.pem"
         - "--ateapi-ca-file=/etc/tls/ca.crt"
         - "--ateapi-server-name={{ include "agent-substrate.apiDNS" . }}"
+        - "--dns-egress-policy={{ .Values.atecontroller.dnsEgressPolicy }}"
+        - {{ printf "--atelet-service-account=%s" .Values.ateapi.spiffe.ateletServiceAccount | quote }}
         ports:
         - containerPort: 8080
           name: metrics
@@ -78,20 +86,9 @@ spec:
           initialDelaySeconds: 5
           periodSeconds: 10
         env:
-        - name: POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: POD_UID
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.uid
-        - name: OTEL_RESOURCE_ATTRIBUTES
-          value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)
+        {{- include "agent-substrate.otelCommonEnv" . | nindent 8 }}
+        - name: OTEL_METRICS_EXPORTER
+          value: {{ .Values.otel.metricsExporter | quote }}
         volumeMounts:
         - name: sa-token
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
@@ -145,15 +142,10 @@ spec:
     - Egress
   ingress: []
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- include "agent-substrate.dnsEgress" . | nindent 4 }}
+    {{- with (include "agent-substrate.otlpEgress" .) }}
+    {{- . | nindent 4 }}
+    {{- end }}
     {{- $apiPeers := include "agent-substrate.apiServerEgress" . }}
     {{- if $apiPeers }}
     - to:

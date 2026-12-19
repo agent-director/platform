@@ -14,22 +14,28 @@ spec:
       app.kubernetes.io/component: ateapi
   template:
     metadata:
-      {{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) }}
       annotations:
-        checksum/tls: {{ include "agent-substrate.tlsData" . | sha256sum }}
-      {{- end }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-ateapi.yaml") . | sha256sum }}
+        {{- $tlsChecksum := include "agent-substrate.tlsChecksum" . }}
+        {{- if $tlsChecksum }}
+        checksum/tls: {{ $tlsChecksum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         {{- include "agent-substrate.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: ateapi
     spec:
       automountServiceAccountToken: false
       serviceAccountName: {{ include "agent-substrate.fullname" . }}-api
+      terminationGracePeriodSeconds: {{ .Values.ateapi.terminationGracePeriodSeconds }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+        {{- include "agent-substrate.podSecurityContext" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 
       {{- with .Values.ateapi.nodeSelector }}
       nodeSelector:
@@ -43,10 +49,11 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      containers:
-      - name: ateapi
-        image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default "latest" }}"
-        imagePullPolicy: {{ .Values.ateapi.image.pullPolicy | default "Always" }}
+      initContainers:
+      - name: objectstore-plugin
+        image: "{{ .Values.objectstorePlugin.image.repository }}:{{ .Values.objectstorePlugin.image.tag | default .Values.global.image.tag | default "latest" }}"
+        imagePullPolicy: {{ .Values.objectstorePlugin.image.pullPolicy | default "Always" }}
+        restartPolicy: Always
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -54,51 +61,37 @@ spec:
             drop:
               - ALL
         resources:
-          {{- toYaml .Values.ateapi.resources | nindent 10 }}
+          {{- toYaml .Values.objectstorePlugin.resources | nindent 10 }}
         args:
-        - "--grpc-listen-addr=0.0.0.0:{{ include "agent-substrate.apiPort" . }}"
-        - "--postgres-read-write-connection-string=$(POSTGRES_URL)"
-        - "--postgres-owner-connection-string=$(POSTGRES_URL)"
-        - "--postgres-read-write-role={{ .Values.database.user }}"
-        - "--postgres-owner-role={{ .Values.database.user }}"
-        - "--grpc-server-cred-bundle=/etc/tls/bundle.pem"
-        - "--pod-identity-ca-certs=/etc/tls/ca.crt"
-        - "--authentication-config=/etc/tls/auth.yaml"
-        - "--actor-id-ca-pool=/etc/tls/empty.json"
-        - "--actor-id-jwt-pool=/etc/tls/empty.json"
+        - "control"
+        - "--socket=/run/objectstore-plugin/control.sock"
         startupProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
-          periodSeconds: 5
-          failureThreshold: 24
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
+          periodSeconds: 2
+          timeoutSeconds: 5
+          failureThreshold: 30
         readinessProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
-          initialDelaySeconds: 2
-          periodSeconds: 5
-        livenessProbe:
-          tcpSocket:
-            port: {{ include "agent-substrate.apiPort" . }}
-          initialDelaySeconds: 5
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
           periodSeconds: 10
-        ports:
-        - containerPort: {{ include "agent-substrate.apiPort" . }}
-          name: grpc
+          timeoutSeconds: 5
+        livenessProbe:
+          exec:
+            command:
+            - /usr/local/bin/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/control.sock
+          periodSeconds: 15
+          timeoutSeconds: 5
         env:
-        - name: POD_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: POD_UID
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.uid
-        - name: OTEL_RESOURCE_ATTRIBUTES
-          value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)
+        {{- include "agent-substrate.otelCommonEnv" . | nindent 8 }}
         - name: ATE_STORAGE_BACKEND
           value: "s3"
         - name: AWS_ENDPOINT_URL_S3
@@ -117,6 +110,83 @@ spec:
           value: "us-east-1"
         - name: AWS_S3_USE_PATH_STYLE
           value: "true"
+        volumeMounts:
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
+      containers:
+      - name: ateapi
+        image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default "latest" }}"
+        imagePullPolicy: {{ .Values.ateapi.image.pullPolicy | default "Always" }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+        resources:
+          {{- toYaml .Values.ateapi.resources | nindent 10 }}
+        args:
+        - {{ printf "--grpc-listen-addr=0.0.0.0:%s" (include "agent-substrate.apiPort" .) | quote }}
+        - "--postgres-read-write-connection-string=$(POSTGRES_URL)"
+        - "--postgres-owner-connection-string=$(POSTGRES_URL)"
+        - {{ printf "--postgres-read-write-role=%s" .Values.database.user | quote }}
+        - {{ printf "--postgres-owner-role=%s" .Values.database.user | quote }}
+        - "--grpc-server-cred-bundle=/etc/tls/bundle.pem"
+        - "--pod-identity-ca-certs=/etc/tls/ca.crt"
+        - "--authentication-config=/etc/tls/auth.yaml"
+        - "--actor-id-ca-pool=/etc/tls/empty.json"
+        - "--actor-id-jwt-pool=/etc/tls/empty.json"
+        - "--config-file=/etc/ateapi/apiconfig.textproto"
+        - "--health-listen-addr=:9091"
+        - "--metrics-listen-addr=:9090"
+        - {{ printf "--atelet-client-cred-bundle=%s" .Values.tls.ateletClientCredBundlePath | quote }}
+        - {{ printf "--atelet-service-account=%s" .Values.ateapi.spiffe.ateletServiceAccount | quote }}
+        - {{ printf "--actor-jwt-issuer=%s" (include "agent-substrate.actorJwtIssuer" .) | quote }}
+        - {{ printf "--authz-bootstrap-owners=%s" (include "agent-substrate.bootstrapOwners" .) | quote }}
+        - {{ printf "--controller-spiffe-id=%s" (include "agent-substrate.controllerSpiffeId" .) | quote }}
+        - {{ printf "--api-server-sidecar-spiffe-id=%s" (include "agent-substrate.apiServerSidecarSpiffeId" .) | quote }}
+        - {{ printf "--ingress-router-spiffe-id=%s" (include "agent-substrate.ingressRouterSpiffeId" .) | quote }}
+        {{- range (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) }}
+        - {{ printf "--egress-gateway-spiffe-id=%s" . | quote }}
+        {{- end }}
+        - "--objectstore-plugin-socket=/run/objectstore-plugin/control.sock"
+        - {{ printf "--snapshot-location=%s" .Values.ateapi.snapshotLocation | quote }}
+        - {{ printf "--drain-delay=%s" .Values.ateapi.drain.delay | quote }}
+        - {{ printf "--drain-timeout=%s" .Values.ateapi.drain.timeout | quote }}
+        - {{ printf "--postgres-pool-max-conns=%v" .Values.ateapi.postgres.poolMaxConns | quote }}
+        startupProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 24
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+          initialDelaySeconds: 5
+          periodSeconds: 2
+          timeoutSeconds: 3
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+        ports:
+        - containerPort: {{ include "agent-substrate.apiPort" . }}
+          name: grpc
+        - containerPort: 9090
+          name: prometheus
+        - containerPort: 9091
+          name: health
+        env:
+        {{- include "agent-substrate.otelCommonEnv" . | nindent 8 }}
+        - name: OTEL_METRICS_EXPORTER
+          value: {{ .Values.otel.metricsExporter | quote }}
         - name: PGPASSWORD
           valueFrom:
             secretKeyRef:
@@ -140,6 +210,11 @@ spec:
         - name: db-trust
           mountPath: /etc/db-trust
           readOnly: true
+        - name: api-config
+          mountPath: /etc/ateapi
+          readOnly: true
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
       volumes:
         - name: sa-token
           projected:
@@ -176,6 +251,13 @@ spec:
             items:
               - key: {{ .Values.database.trustKey | quote }}
                 path: ca.crt
+        - name: objectstore-plugin
+          emptyDir:
+            medium: {{ .Values.objectstorePlugin.socketVolume.medium | quote }}
+            sizeLimit: {{ .Values.objectstorePlugin.socketVolume.sizeLimit | quote }}
+        - name: api-config
+          configMap:
+            name: {{ include "agent-substrate.apiConfigName" . }}
 
 ---
 apiVersion: v1
@@ -229,15 +311,10 @@ spec:
         - protocol: TCP
           port: {{ include "agent-substrate.apiPort" . }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- include "agent-substrate.dnsEgress" . | nindent 4 }}
+    {{- with (include "agent-substrate.otlpEgress" .) }}
+    {{- . | nindent 4 }}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:

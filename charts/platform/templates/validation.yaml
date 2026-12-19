@@ -39,3 +39,11 @@
 {{- if ne (int .Values.database.port) 5432 -}}
 {{- fail "database.port must be 5432: the Zalando Spilo listener is not configurable through this PostgreSQL CR" -}}
 {{- end -}}
+{{- if .Values.rustfs.enabled -}}
+{{- if or (kindIs "invalid" .Values.rustfs.snapshotBucket) (not (kindIs "string" .Values.rustfs.snapshotBucket)) (not (regexMatch "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" .Values.rustfs.snapshotBucket)) -}}
+{{- fail "rustfs.snapshotBucket must be a valid S3 bucket name (3-63 lowercase alphanumeric or hyphen characters, starting and ending with alphanumeric)" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" .Values.rustfs.bucketInit.region)) (ne .Values.rustfs.bucketInit.region "us-east-1") -}}
+{{- fail "rustfs.bucketInit.region must be \"us-east-1\": RustFS and objectstore-plugin currently use us-east-1" -}}
+{{- end -}}
+{{- end -}}
