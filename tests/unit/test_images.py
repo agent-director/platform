@@ -104,6 +104,11 @@ def test_repository_inventory_exports_substrate_and_frontend_correctly() -> None
     images = {image["name"]: image for image in image_definitions()}
     assert images["ateapi"]["target"] == "ateapi"
     assert images["atecontroller"]["target"] == "atecontroller"
+    assert images["objectstore-plugin"] == {
+        "name": "objectstore-plugin",
+        "path": "images/agent-substrate/Dockerfile",
+        "target": "objectstore-plugin",
+    }
     assert images["frontend"]["path"] == "images/frontend/Dockerfile"
     assert images["frontend"]["target"] in {"runner", "runtime"}
     assert "agent-substrate" not in images
