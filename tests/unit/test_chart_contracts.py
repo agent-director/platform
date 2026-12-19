@@ -823,6 +823,29 @@ def test_substrate_otel_egress_and_guards(chart_dir: str) -> None:
         ),
         (
             {
+                "otel.metricsExporter": r"prometheus\,OTLP",
+                "otel.egress.namespace": "monitoring",
+            },
+            "otel.otlpEndpoint and otel.egress.namespace must be non-empty",
+        ),
+        (
+            {"otel.metricsExporter": ""},
+            "otel.metricsExporter must be non-empty and include prometheus",
+        ),
+        (
+            {"otel.metricsExporter": 123},
+            "otel.metricsExporter must be a non-empty comma-separated string",
+        ),
+        (
+            {"otel.metricsExporter": r"prometheus\,none"},
+            'otel.metricsExporter token "none" must be prometheus or otlp',
+        ),
+        (
+            {"otel.tracesExporter": ""},
+            'otel.tracesExporter ("") must be "none" or "otlp"',
+        ),
+        (
+            {
                 "otel.otlpEndpoint": "http://collector.monitoring.svc:4317",
                 "otel.egress.namespace": "",
             },
@@ -932,6 +955,14 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
             {
                 "ateapi.authz.bootstrapOwners[0]": (
                     "user:spiffe://cluster.local/ns/lab-two/sa/raven-agent-substrate-api"
+                )
+            },
+            "system SPIFFE identity",
+        ),
+        (
+            {
+                "ateapi.authz.bootstrapOwners[0]": (
+                    "spiffe://cluster.local/ns/lab-two/sa/atelet"
                 )
             },
             "system SPIFFE identity",

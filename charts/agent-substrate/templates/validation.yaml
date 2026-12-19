@@ -55,7 +55,9 @@
 {{- if or (not (hasPrefix "/" .Values.tls.ateletClientCredBundlePath)) (regexMatch "[[:space:][:cntrl:]\"\\\\]" .Values.tls.ateletClientCredBundlePath) -}}
 {{- fail (printf "tls.ateletClientCredBundlePath (%q) must start with / and contain no whitespace, control characters, quotes, or backslashes" .Values.tls.ateletClientCredBundlePath) -}}
 {{- end -}}
-{{- $systemSpiffeIds := concat (list (include "agent-substrate.controllerSpiffeId" .) (include "agent-substrate.apiServerSidecarSpiffeId" .) (include "agent-substrate.ingressRouterSpiffeId" .)) (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) -}}
+{{- $ateletClusterLocal := printf "spiffe://cluster.local/ns/%s/sa/%s" .Release.Namespace .Values.ateapi.spiffe.ateletServiceAccount -}}
+{{- $ateletTrustDomain := printf "spiffe://%s/ns/%s/sa/%s" .Values.ateapi.spiffe.trustDomain .Release.Namespace .Values.ateapi.spiffe.ateletServiceAccount -}}
+{{- $systemSpiffeIds := concat (list (include "agent-substrate.controllerSpiffeId" .) (include "agent-substrate.apiServerSidecarSpiffeId" .) (include "agent-substrate.ingressRouterSpiffeId" .) $ateletClusterLocal $ateletTrustDomain) (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) -}}
 {{- range $owner := .Values.ateapi.authz.bootstrapOwners -}}
 {{- if not (kindIs "string" $owner) -}}
 {{- fail "ateapi.authz.bootstrapOwners entries must be non-empty strings" -}}
@@ -83,17 +85,30 @@
 {{- if ne .Values.atecontroller.dnsEgressPolicy "enforce-in-atunnel" -}}
 {{- fail "atecontroller.dnsEgressPolicy must be enforce-in-atunnel" -}}
 {{- end -}}
+{{- if not (kindIs "string" .Values.otel.metricsExporter) -}}
+{{- fail "otel.metricsExporter must be a non-empty comma-separated string containing prometheus (and optionally otlp)" -}}
+{{- end -}}
 {{- $metricsExporters := list -}}
-{{- if .Values.otel.metricsExporter -}}
+{{- if not (trim .Values.otel.metricsExporter) -}}
+{{- fail "otel.metricsExporter must be non-empty and include prometheus (empty enables upstream default OTLP push)" -}}
+{{- end -}}
 {{- range $exp := splitList "," .Values.otel.metricsExporter -}}
-{{- $metricsExporters = append $metricsExporters (trim $exp) -}}
+{{- $tok := trim $exp | lower -}}
+{{- $metricsExporters = append $metricsExporters $tok -}}
 {{- end -}}
 {{- if not (has "prometheus" $metricsExporters) -}}
-{{- fail "otel.metricsExporter must include prometheus when non-empty" -}}
+{{- fail "otel.metricsExporter must include prometheus" -}}
+{{- end -}}
+{{- range $tok := $metricsExporters -}}
+{{- if not (has $tok (list "prometheus" "otlp")) -}}
+{{- fail (printf "otel.metricsExporter token %q must be prometheus or otlp" $tok) -}}
 {{- end -}}
 {{- end -}}
-{{- if not (has .Values.otel.tracesExporter (list "" "none" "otlp")) -}}
-{{- fail (printf "otel.tracesExporter (%q) must be one of \"\", \"none\", or \"otlp\"" .Values.otel.tracesExporter) -}}
+{{- if not (kindIs "string" .Values.otel.tracesExporter) -}}
+{{- fail "otel.tracesExporter must be a string (\"none\" or \"otlp\")" -}}
+{{- end -}}
+{{- if not (has .Values.otel.tracesExporter (list "none" "otlp")) -}}
+{{- fail (printf "otel.tracesExporter (%q) must be \"none\" or \"otlp\" (empty enables upstream default OTLP push)" .Values.otel.tracesExporter) -}}
 {{- end -}}
 {{- $otlpPortStr := toString .Values.otel.egress.port -}}
 {{- if or (kindIs "bool" .Values.otel.egress.port) (kindIs "invalid" .Values.otel.egress.port) (kindIs "string" .Values.otel.egress.port) (not (regexMatch "^[0-9]+$" $otlpPortStr)) (lt (int .Values.otel.egress.port) 1) (gt (int .Values.otel.egress.port) 65535) -}}
@@ -163,12 +178,13 @@
 {{- if .Values.tls.existingBundleSecret -}}
 {{- $bundle := lookup "v1" "Secret" .Release.Namespace .Values.tls.existingBundleSecret -}}
 {{- if $bundle -}}
+{{- $bundleData := default (dict) $bundle.data -}}
 {{- range $key := list "bundle.pem" "ca.crt" "auth.yaml" "empty.json" -}}
-{{- if not (get $bundle.data $key) -}}
+{{- if not (get $bundleData $key) -}}
 {{- fail (printf "tls.existingBundleSecret is missing required nonempty key %s" $key) -}}
 {{- end -}}
 {{- end -}}
-{{- if contains "actorIdentityJWTProvider" (get $bundle.data "auth.yaml" | b64dec) -}}
+{{- if contains "actorIdentityJWTProvider" (get $bundleData "auth.yaml" | b64dec) -}}
 {{- fail "tls.existingBundleSecret auth.yaml contains obsolete actorIdentityJWTProvider which is rejected by agent-substrate v1.0.1" -}}
 {{- end -}}
 {{- end -}}

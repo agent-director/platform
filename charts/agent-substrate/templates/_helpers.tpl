@@ -133,7 +133,15 @@ The Secret and both rollout checksums must consume the same issued credentials.
 {{- $caCert := "" }}
 {{- $tlsCert := "" }}
 {{- $tlsKey := "" }}
-{{- if and $secret (hasPrefix (printf "-----BEGIN %s-----" "PRIVATE KEY") (index $secret.data "tls.key" | default "" | b64dec | trim)) }}
+{{- $retainedValid := false }}
+{{- if and $secret $secret.data }}
+{{- if and (index $secret.data "tls.crt") (index $secret.data "tls.key") (index $secret.data "ca.crt") }}
+{{- if hasPrefix (printf "-----BEGIN %s-----" "PRIVATE KEY") (index $secret.data "tls.key" | b64dec | trim) }}
+{{- $retainedValid = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $retainedValid }}
 {{- $retained := buildCustomCert (index $secret.data "tls.crt") (index $secret.data "tls.key") }}
 {{- $caCert = index $secret.data "ca.crt" | b64dec }}
 {{- $tlsCert = $retained.Cert }}
