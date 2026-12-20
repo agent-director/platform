@@ -12,7 +12,7 @@ NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,repo-tests
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).
 NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform kube-linter checkov
 # renovate: datasource=pypi depName=checkov
-CHECKOV_VERSION ?= 3.3.26
+CHECKOV_VERSION ?= 3.4.14
 KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location default -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 CLUSTER_NAME ?= platform-dev
 KUBE_CONTEXT ?= $(if $(CLUSTER_NAME),kind-$(CLUSTER_NAME),)
