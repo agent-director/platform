@@ -187,9 +187,19 @@ def test_betterleaks_inline_allow_marker_suppresses_only_the_marked_line(
     assert {finding["File"] for finding in findings} == {"unmarked.txt"}
 
 
-def test_dev_temporal_makefile_target_binds_loopback() -> None:
+def _assert_mise_tool_locked(tool_name: str) -> str:
     mise_tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
-    assert mise_tools["github:temporalio/cli"] == "1.9.1"
+    version = mise_tools.get(tool_name)
+    assert isinstance(version, str) and bool(version.strip()), tool_name
+    mise_lock = tomllib.loads((ROOT / "mise.lock").read_text())["tools"]
+    entries = mise_lock[tool_name]
+    assert isinstance(entries, list) and len(entries) == 1
+    assert entries[0]["version"] == version
+    return version
+
+
+def test_dev_temporal_makefile_target_binds_loopback() -> None:
+    _assert_mise_tool_locked("github:temporalio/cli")
     dev_temporal = subprocess.run(
         ["make", "-n", "dev-temporal"],
         cwd=ROOT,
@@ -227,8 +237,8 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
         }
     )
 
+    _assert_mise_tool_locked("betterleaks")
     mise_tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
-    assert mise_tools["betterleaks"] == "1.9.0"
     assert "gitleaks" not in mise_tools
 
     kube_linter = yaml.safe_load((ROOT / ".kube-linter.yaml").read_text())["checks"]
