@@ -995,6 +995,8 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     def policy(component: str) -> Manifest:
         return resource(documents, "NetworkPolicy", workload(component))
 
+    default_dns_ports = {("UDP", 53), ("TCP", 53), ("UDP", 5353), ("TCP", 5353)}
+
     litellm_policy = policy("litellm-netpol")
     assert allowed_workloads(documents, litellm_policy, "ingress", 4000) == {
         api,
@@ -1002,12 +1004,11 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     }
     assert allowed_workloads(documents, litellm_policy, "egress", 3000) == {langfuse}
     assert allowed_namespaces(litellm_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(litellm_policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(litellm_policy) == {443}
     assert egress_ports_to(litellm_policy, DATABASE_SELECTOR) == set()
     assert policy_ports(litellm_policy, "ingress") == {("TCP", 4000)}
-    assert policy_ports(litellm_policy, "egress") == {
-        ("UDP", 53),
-        ("TCP", 53),
+    assert policy_ports(litellm_policy, "egress") == default_dns_ports | {
         ("TCP", 3000),
         ("TCP", 443),
     }
@@ -1020,11 +1021,10 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     }
     assert egress_ports_to(langfuse_policy, DATABASE_SELECTOR) == {5432}
     assert allowed_namespaces(langfuse_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(langfuse_policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(langfuse_policy) == set()
     assert policy_ports(langfuse_policy, "ingress") == {("TCP", 3000)}
-    assert policy_ports(langfuse_policy, "egress") == {
-        ("UDP", 53),
-        ("TCP", 53),
+    assert policy_ports(langfuse_policy, "egress") == default_dns_ports | {
         ("TCP", 5432),
     }
 
@@ -1040,6 +1040,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     }
     assert egress_ports_to(api_policy, DATABASE_SELECTOR) == {5432}
     assert allowed_namespaces(api_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(api_policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(api_policy) == {443}
     assert policy_ports(api_policy, "ingress") == {("TCP", 8000)}
 
@@ -1053,6 +1054,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     }
     assert allowed_namespaces(workers_policy, "egress", 50051) == {"agent-substrate"}
     assert allowed_namespaces(workers_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(workers_policy, "egress", 5353) == {"openshift-dns"}
 
     temporal_policy = policy("temporal-netpol")
     pods = pod_templates(documents)
@@ -1084,10 +1086,11 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
                 assert servers <= reachable, (name, port)
     assert egress_ports_to(temporal_policy, DATABASE_SELECTOR) == {5432}
     assert allowed_namespaces(temporal_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(temporal_policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(temporal_policy) == set()
     # Exact surface: any extra port, protocol or peer kind widens the policy.
     ring = {("TCP", port) for port in (7233, *TEMPORAL_RING_PORTS)}
-    dns_and_database = {("UDP", 53), ("TCP", 53), ("TCP", 5432)}
+    dns_and_database = default_dns_ports | {("TCP", 5432)}
     assert policy_ports(temporal_policy, "ingress") == ring
     assert policy_ports(temporal_policy, "egress") == ring | dns_and_database
     assert peer_kinds(temporal_policy, "ingress") == {"podSelector"}
@@ -1095,6 +1098,28 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         "podSelector",
         "namespaceSelector",
     }
+
+    custom_dns_docs = render(
+        Path(chart_dir),
+        json_settings={
+            "networkPolicy.dnsEgress": [{"namespace": "coredns-custom", "port": 1053}]
+        },
+    )
+    for policy_name in (
+        "tailscale-egress",
+        "unified-api-ingress",
+        "litellm-netpol",
+        "langfuse-netpol",
+        "workers-netpol",
+        "temporal-netpol",
+        "rustfs-bucket-init-netpol",
+    ):
+        custom_policy = resource(
+            custom_dns_docs, "NetworkPolicy", workload(policy_name)
+        )
+        assert allowed_namespaces(custom_policy, "egress", 1053) == {"coredns-custom"}
+        assert allowed_namespaces(custom_policy, "egress", 53) == set()
+        assert allowed_namespaces(custom_policy, "egress", 5353) == set()
 
 
 def test_temporal_dev_network_policy_contract(chart_dir: str) -> None:
@@ -1169,14 +1194,31 @@ BAD_PORTS = (0, 65536)
 BAD_DNS_LABELS = ("Bad_Name", "-leading", "trailing-", "")
 
 
-def rejected(chart: str, key: str, *values: Setting) -> list[Any]:
+def rejected(chart: str, key: str, *values: Setting) -> list[tuple[str, str, Setting]]:
+    return [(chart, key, value) for value in values]
+
+
+def _batch_invalid_values(
+    cases: Sequence[tuple[str, str, Setting]],
+) -> list[Any]:
+    """Pack non-overlapping invalid overrides per chart into grouped helm calls."""
+    batches_by_chart: dict[str, list[dict[str, Setting]]] = {}
+    for chart, key, value in cases:
+        chart_batches = batches_by_chart.setdefault(chart, [])
+        for batch in chart_batches:
+            if key not in batch:
+                batch[key] = value
+                break
+        else:
+            chart_batches.append({key: value})
     return [
-        pytest.param(chart, key, value, id=f"{chart}:{key}={str(value)[:24]}")
-        for value in values
+        pytest.param(chart, batch, id=f"{chart}-invalid-batch-{index}")
+        for chart, chart_batches in batches_by_chart.items()
+        for index, batch in enumerate(chart_batches, start=1)
     ]
 
 
-INVALID_VALUES: list[Any] = [
+INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
     *(c for port in PLATFORM_PORTS for c in rejected(PLATFORM, port, *BAD_PORTS)),
     *(c for port in SUBSTRATE_PORTS for c in rejected(SUBSTRATE, port, *BAD_PORTS)),
     *rejected(PLATFORM, "database.port", 5544),
@@ -1185,6 +1227,8 @@ INVALID_VALUES: list[Any] = [
     *rejected(PLATFORM, "rustfs.substrateNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(PLATFORM, "rustfs.snapshotBucket", "Invalid_Bucket", "ab", "a" * 64),
     *rejected(PLATFORM, "rustfs.bucketInit.region", "US_EAST_1", "eu-west-1"),
+    *rejected(PLATFORM, "networkPolicy.dnsEgress[0].namespace", "Bad_NS"),
+    *rejected(PLATFORM, "networkPolicy.dnsEgress[0].port", 0, 65536),
     *rejected(
         PLATFORM,
         "database.substrateUser",
@@ -1216,6 +1260,8 @@ INVALID_VALUES: list[Any] = [
     ),
     *rejected(SUBSTRATE, "platformNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(SUBSTRATE, "workloadNamespace", *BAD_DNS_LABELS, "a" * 64),
+    *rejected(SUBSTRATE, "objectstorePlugin.socketVolume.medium", "Disk", "HugePages-"),
+    *rejected(SUBSTRATE, "objectstorePlugin.socketVolume.sizeLimit", ""),
     *rejected(
         PLATFORM,
         "temporal.server.config.namespaces.retention",
@@ -1231,6 +1277,7 @@ INVALID_VALUES: list[Any] = [
         "abc",
     ),
 ]
+INVALID_VALUE_BATCHES = _batch_invalid_values(INVALID_VALUE_CASES)
 
 ACCEPTED_BOUNDARY_VALUES: list[Any] = [
     pytest.param(PLATFORM, {p: 1 for p in PLATFORM_PORTS}, id="platform-ports-min"),
@@ -1257,6 +1304,15 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
         },
         id="platform-maximum-length-names",
     ),
+    pytest.param(
+        PLATFORM,
+        {
+            "rustfs.enabled": False,
+            "rustfs.snapshotBucket": "",
+            "rustfs.bucketInit.region": "eu-west-1",
+        },
+        id="platform-rustfs-disabled-skips-bucket-and-region-bounds",
+    ),
     *(
         pytest.param(
             PLATFORM,
@@ -1279,17 +1335,38 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
         {"platformNamespace": "a" * 63, "workloadNamespace": "b" * 63},
         id="substrate-maximum-length-namespaces",
     ),
+    pytest.param(
+        SUBSTRATE,
+        {
+            "podSecurityContext.seccompProfile": None,
+            "ateapi.image.tag": "",
+            "otel.egress.namespace": None,
+            "objectstorePlugin.socketVolume.medium": "",
+            "objectstorePlugin.socketVolume.sizeLimit": "1Mi",
+        },
+        id="substrate-nullable-and-empty-fallback-values",
+    ),
+    pytest.param(
+        SUBSTRATE,
+        {"objectstorePlugin.socketVolume.medium": "HugePages-2Mi"},
+        id="substrate-socket-volume-hugepages-medium",
+    ),
 ]
 
 
-@pytest.mark.parametrize("chart,key,value", INVALID_VALUES)
+def _json_pointer(key: str) -> str:
+    return "/" + re.sub(r"\[(\d+)\]", r"/\1", key).replace(".", "/")
+
+
+@pytest.mark.parametrize("chart,batch", INVALID_VALUE_BATCHES)
 def test_values_schema_rejects_out_of_contract_values(
-    chart_dir: str, chart: str, key: str, value: Setting
+    chart_dir: str, chart: str, batch: dict[str, Setting]
 ) -> None:
-    stderr = render_error(chart_path(chart_dir, chart), {key: value})
-    pointer = "/" + key.replace(".", "/")
+    stderr = render_error(chart_path(chart_dir, chart), batch)
     assert SCHEMA_ERROR in stderr
-    assert f"at '{pointer}'" in stderr
+    for key in batch:
+        pointer = _json_pointer(key)
+        assert f"at '{pointer}'" in stderr, (key, stderr)
 
 
 @pytest.mark.parametrize("chart,settings", ACCEPTED_BOUNDARY_VALUES)
@@ -1868,6 +1945,7 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
         workload("rustfs")
     }
     assert allowed_namespaces(init_netpol, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(init_netpol, "egress", 5353) == {"openshift-dns"}
     custom_netpol = resource(
         custom_docs, "NetworkPolicy", "custom-plat-rustfs-bucket-init-netpol"
     )
@@ -2115,6 +2193,13 @@ def test_substrate_otel_egress_and_guards(chart_dir: str) -> None:
             {
                 "otel.otlpEndpoint": "http://collector.monitoring.svc:4317",
                 "otel.egress.namespace": "",
+            },
+            "otel.egress.namespace must be non-empty when otel.otlpEndpoint is set",
+        ),
+        (
+            {
+                "otel.otlpEndpoint": "http://collector.monitoring.svc:4317",
+                "otel.egress.namespace": None,
             },
             "otel.egress.namespace must be non-empty when otel.otlpEndpoint is set",
         ),

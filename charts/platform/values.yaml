@@ -8,6 +8,13 @@ adminAllowlist:
   - "admin@example.com"
 imagePullSecrets: []
 
+networkPolicy:
+  dnsEgress:
+    - namespace: kube-system
+      port: 53
+    - namespace: openshift-dns
+      port: 5353
+
 database:
   teamId: agent-director
   version: "18"

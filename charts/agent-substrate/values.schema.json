@@ -32,7 +32,7 @@
       "required": ["repository", "pullPolicy"],
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
         "pullPolicy": {
           "type": "string",
           "enum": ["Always", "IfNotPresent", "Never"]
@@ -129,7 +129,7 @@
     "podSecurityContext": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["runAsNonRoot", "seccompProfile"],
+      "required": ["runAsNonRoot"],
       "properties": {
         "runAsNonRoot": { "type": "boolean" },
         "runAsUser": { "type": ["integer", "null"], "minimum": 0 },
@@ -177,7 +177,10 @@
           "additionalProperties": false,
           "required": ["medium", "sizeLimit"],
           "properties": {
-            "medium": { "type": "string" },
+            "medium": {
+              "type": "string",
+              "pattern": "^(|Memory|HugePages(-[0-9]+[KMGTPE]i)?)$"
+            },
             "sizeLimit": { "type": "string", "minLength": 1 }
           }
         }
@@ -401,10 +404,11 @@
         "egress": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["namespace", "port"],
+          "required": ["port"],
           "properties": {
             "namespace": {
               "oneOf": [
+                { "type": "null" },
                 { "const": "" },
                 { "$ref": "#/definitions/dnsLabel" }
               ]

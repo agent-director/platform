@@ -2,6 +2,12 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
     "resourceQuantities": {
       "type": "object",
       "additionalProperties": false,
@@ -51,6 +57,7 @@
     "nameOverride",
     "adminAllowlist",
     "imagePullSecrets",
+    "networkPolicy",
     "database",
     "rustfs",
     "secrets",
@@ -89,6 +96,25 @@
     "imagePullSecrets": {
       "type": "array",
       "items": { "type": "object" }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dnsEgress"],
+      "properties": {
+        "dnsEgress": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["namespace", "port"],
+            "properties": {
+              "namespace": { "$ref": "#/definitions/dnsLabel" },
+              "port": { "$ref": "#/definitions/port" }
+            }
+          }
+        }
+      }
     },
     "database": {
       "type": "object",
@@ -186,19 +212,33 @@
           "maxLength": 63,
           "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
         },
-        "snapshotBucket": {
-          "type": "string",
-          "minLength": 3,
-          "maxLength": 63,
-          "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
-        },
+        "snapshotBucket": { "type": "string" },
         "bucketInit": {
           "type": "object",
           "additionalProperties": false,
           "required": ["image", "region"],
           "properties": {
             "image": { "$ref": "#/definitions/imageWithPullPolicy" },
-            "region": { "type": "string", "const": "us-east-1" }
+            "region": { "type": "string" }
+          }
+        }
+      },
+      "if": {
+        "properties": { "enabled": { "const": true } },
+        "required": ["enabled"]
+      },
+      "then": {
+        "properties": {
+          "snapshotBucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+          },
+          "bucketInit": {
+            "properties": {
+              "region": { "type": "string", "const": "us-east-1" }
+            }
           }
         }
       }

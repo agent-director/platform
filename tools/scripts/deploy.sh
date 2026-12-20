@@ -12,8 +12,8 @@ POSTGRES_OPERATOR_VERSION=2.0.3
 # renovate: datasource=docker depName=kindest/node
 KIND_NODE_IMAGE="kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 
-CLUSTER_NAME=${CLUSTER_NAME:-platform-dev}
-KUBE_CONTEXT=${KUBE_CONTEXT:-kind-$CLUSTER_NAME}
+CLUSTER_NAME=${CLUSTER_NAME-platform-dev}
+KUBE_CONTEXT=${KUBE_CONTEXT:-${CLUSTER_NAME:+kind-$CLUSTER_NAME}}
 if [[ -n "$CLUSTER_NAME" ]]; then
     # Never let kind update the user's global kubeconfig/current context.
     export KUBECONFIG="$ROOT/.cache/clusters/$CLUSTER_NAME/kubeconfig"

@@ -86,6 +86,17 @@ def _scan_git(
     return result, json.loads(report.read_text())
 
 
+def _init_temp_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+
+
+def _stage_file(repo: Path, rel_path: str, content: str) -> None:
+    path = repo / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", rel_path], cwd=repo, check=True)
+
+
 @pytest.mark.parametrize(
     "filename",
     [
@@ -99,11 +110,8 @@ def _scan_git(
 def test_betterleaks_inherited_rules_detect_first_party_and_baseline_lookalikes(
     tmp_path: Path, filename: str, betterleaks_binary: str
 ) -> None:
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
-    path = tmp_path / filename
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("token = " + _synthetic_token() + "\n")
-    subprocess.run(["git", "add", filename], cwd=tmp_path, check=True)
+    _init_temp_git_repo(tmp_path)
+    _stage_file(tmp_path, filename, "token = " + _synthetic_token() + "\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert any(
@@ -149,18 +157,16 @@ def test_betterleaks_inherited_rules_detect_first_party_and_baseline_lookalikes(
 def test_betterleaks_git_mode_ignores_untracked_and_gitignored_files(
     tmp_path: Path, betterleaks_binary: str
 ) -> None:
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
-    (tmp_path / ".gitignore").write_text(".cache/\n.venv/\nnode_modules/\n")
+    _init_temp_git_repo(tmp_path)
+    _stage_file(tmp_path, ".gitignore", ".cache/\n.venv/\nnode_modules/\n")
     for untracked in (".cache/test.env", ".venv/config.txt", "untracked.txt"):
         p = tmp_path / untracked
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("token = " + _synthetic_token() + "\n")
-    subprocess.run(["git", "add", ".gitignore"], cwd=tmp_path, check=True)
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert findings == []
-    (tmp_path / "first-party.txt").write_text("token = " + _synthetic_token() + "\n")
-    subprocess.run(["git", "add", "first-party.txt"], cwd=tmp_path, check=True)
+    _stage_file(tmp_path, "first-party.txt", "token = " + _synthetic_token() + "\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert any(finding["File"].endswith("first-party.txt") for finding in findings)
@@ -169,18 +175,34 @@ def test_betterleaks_git_mode_ignores_untracked_and_gitignored_files(
 def test_betterleaks_inline_allow_marker_suppresses_only_the_marked_line(
     tmp_path: Path, betterleaks_binary: str
 ) -> None:
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    _init_temp_git_repo(tmp_path)
     line = "token = " + _synthetic_token()
-    (tmp_path / "marked.txt").write_text(line + "  # betterleaks:allow\n")
-    subprocess.run(["git", "add", "marked.txt"], cwd=tmp_path, check=True)
+    _stage_file(tmp_path, "marked.txt", line + "  # betterleaks:allow\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert findings == []
-    (tmp_path / "unmarked.txt").write_text(line + "\n")
-    subprocess.run(["git", "add", "unmarked.txt"], cwd=tmp_path, check=True)
+    _stage_file(tmp_path, "unmarked.txt", line + "\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert {finding["File"] for finding in findings} == {"unmarked.txt"}
+
+
+def test_dev_temporal_makefile_target_binds_loopback() -> None:
+    mise_tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
+    assert mise_tools["github:temporalio/cli"] == "1.9.1"
+    dev_temporal = subprocess.run(
+        ["make", "-n", "dev-temporal"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "temporal server start-dev" in dev_temporal
+    assert "--ip 127.0.0.1" in dev_temporal
+    assert "--port 7233" in dev_temporal
+    assert "--ui-port 8233" in dev_temporal
+    assert "--db-filename .cache/temporal/dev.db" in dev_temporal
+    assert "0.0.0.0" not in dev_temporal
 
 
 def test_scanner_policy_preserves_complementary_enforcement() -> None:
@@ -207,21 +229,7 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
 
     mise_tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
     assert mise_tools["betterleaks"] == "1.9.0"
-    assert mise_tools["github:temporalio/cli"] == "1.9.1"
     assert "gitleaks" not in mise_tools
-    dev_temporal = subprocess.run(
-        ["make", "-n", "dev-temporal"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert "temporal server start-dev" in dev_temporal
-    assert "--ip 127.0.0.1" in dev_temporal
-    assert "--port 7233" in dev_temporal
-    assert "--ui-port 8233" in dev_temporal
-    assert "--db-filename .cache/temporal/dev.db" in dev_temporal
-    assert "0.0.0.0" not in dev_temporal
 
     kube_linter = yaml.safe_load((ROOT / ".kube-linter.yaml").read_text())["checks"]
     assert kube_linter["addAllBuiltIn"] is True
@@ -603,26 +611,41 @@ def _run_checkov_helm(
     return result, reports
 
 
-def test_checkov_helm_charts_clean_and_violation_positive_control(
-    tmp_path: Path,
-) -> None:
+def _prepare_checkov_workspace(tmp_path: Path, charts: tuple[str, ...]) -> None:
     shutil.copy2(ROOT / ".checkov.yaml", tmp_path / ".checkov.yaml")
-    _copy_chart(tmp_path, "platform")
-    _copy_chart(tmp_path, "agent-substrate")
+    for chart in charts:
+        _copy_chart(tmp_path, chart)
 
-    for args in (
-        ("-d", "charts"),
-        ("-d", "charts/platform", "--var-file", "charts/platform/values-kind.yaml"),
-    ):
-        result, reports = _run_checkov_helm(tmp_path, *args)
-        assert result.returncode == 0, result.stdout + result.stderr
-        passed = sum(report["summary"]["passed"] for report in reports)
-        failed = sum(report["summary"]["failed"] for report in reports)
-        parsing_errors = sum(report["summary"]["parsing_errors"] for report in reports)
-        assert passed > 0
-        assert failed == 0
-        assert parsing_errors == 0
 
+@pytest.mark.parametrize(
+    ("charts", "args"),
+    [
+        pytest.param(
+            ("platform", "agent-substrate"), ("-d", "charts"), id="default-charts"
+        ),
+        pytest.param(
+            ("platform",),
+            ("-d", "charts/platform", "--var-file", "charts/platform/values-kind.yaml"),
+            id="platform-kind",
+        ),
+    ],
+)
+def test_checkov_helm_charts_pass_cleanly(
+    tmp_path: Path, charts: tuple[str, ...], args: tuple[str, ...]
+) -> None:
+    _prepare_checkov_workspace(tmp_path, charts)
+    result, reports = _run_checkov_helm(tmp_path, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    passed = sum(report["summary"]["passed"] for report in reports)
+    failed = sum(report["summary"]["failed"] for report in reports)
+    parsing_errors = sum(report["summary"]["parsing_errors"] for report in reports)
+    assert passed > 0
+    assert failed == 0
+    assert parsing_errors == 0
+
+
+def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
+    _prepare_checkov_workspace(tmp_path, ("platform",))
     frontend_tpl = tmp_path / "charts/platform/templates/frontend.yaml"
     original = frontend_tpl.read_text()
     assert "runAsUser: 65532" in original
@@ -641,47 +664,64 @@ def test_checkov_helm_charts_clean_and_violation_positive_control(
     assert "CKV_K8S_40" in failed_check_ids
 
 
-def test_github_workflows_pin_all_uses_to_full_commit_shas() -> None:
+def _workflow_files() -> list[Path]:
     workflows_dir = ROOT / ".github/workflows"
-    workflow_files = sorted(
-        [*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")]
-    )
-    assert workflow_files
-    actions_lock = yaml.safe_load(
-        (workflows_dir / "actions.lock").read_text(encoding="utf-8")
-    )
-    locked_workflows = actions_lock["workflows"]
-    locked_deps = actions_lock["dependencies"]
-    sha1_re = re.compile(r"^sha1-[0-9a-f]{40}$")
-    for wf_path in workflow_files:
+    files = sorted([*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")])
+    assert files
+    return files
+
+
+def _workflow_external_uses(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    refs: list[tuple[str, str]] = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        job_uses = job.get("uses")
+        if job_uses and not str(job_uses).startswith("./"):
+            refs.append((job_name, str(job_uses)))
+        for step in job.get("steps") or ():
+            step_uses = step.get("uses")
+            if step_uses and not str(step_uses).startswith("./"):
+                refs.append((job_name, str(step_uses)))
+    return refs
+
+
+def test_github_workflows_restrict_permissions() -> None:
+    for wf_path in _workflow_files():
         doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
         assert "permissions" in doc, f"Missing top-level permissions in {wf_path.name}"
         assert doc["permissions"] != "write-all", wf_path.name
         assert isinstance(doc["permissions"], dict), wf_path.name
-        wf_rel = f".github/workflows/{wf_path.name}"
-        wf_locked_refs = set(locked_workflows.get(wf_rel, ()))
         for job_name, job in (doc.get("jobs") or {}).items():
             if "permissions" in job:
                 assert job["permissions"] != "write-all", f"{wf_path.name}:{job_name}"
                 assert isinstance(job["permissions"], dict), (
                     f"{wf_path.name}:{job_name}"
                 )
-            for step in job.get("steps") or ():
-                if "uses" in step:
-                    uses = str(step["uses"])
-                    if uses.startswith("./"):
-                        continue
-                    repo_path, _, ref = uses.partition("@")
-                    repo_root = "/".join(repo_path.split("/")[:2])
-                    lock_key = f"{repo_root}@{ref}"
-                    assert lock_key in wf_locked_refs, (
-                        f"Action {uses!r} ({lock_key}) missing from actions.lock for {wf_rel}:{job_name}"
-                    )
-                    dep = locked_deps[lock_key]
-                    assert sha1_re.fullmatch(str(dep.get("commit", ""))), (
-                        f"Action {lock_key} missing immutable 40-char SHA in actions.lock"
-                    )
-                    assert dep.get("owner_id") and dep.get("repo_id"), lock_key
+
+
+def test_github_workflows_lock_all_external_actions_in_actions_lock() -> None:
+    actions_lock = yaml.safe_load(
+        (ROOT / ".github/workflows/actions.lock").read_text(encoding="utf-8")
+    )
+    locked_workflows = actions_lock["workflows"]
+    locked_deps = actions_lock["dependencies"]
+    sha1_re = re.compile(r"^sha1-[0-9a-f]{40}$")
+    for wf_path in _workflow_files():
+        doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        wf_rel = f".github/workflows/{wf_path.name}"
+        wf_locked_refs = set(locked_workflows.get(wf_rel, ()))
+        for job_name, uses in _workflow_external_uses(doc):
+            repo_path, _, ref = uses.partition("@")
+            repo_root = "/".join(repo_path.split("/")[:2])
+            lock_key = f"{repo_root}@{ref}"
+            assert lock_key in wf_locked_refs, (
+                f"Action {uses!r} ({lock_key}) missing from actions.lock for {wf_rel}:{job_name}"
+            )
+            dep = locked_deps[lock_key]
+            assert dep.get("ref") == ref, f"Mismatched ref for {lock_key}: {dep}"
+            assert sha1_re.fullmatch(str(dep.get("commit", ""))), (
+                f"Action {lock_key} missing immutable 40-char SHA in actions.lock"
+            )
+            assert dep.get("owner_id") and dep.get("repo_id"), lock_key
 
 
 def test_hook_installation_and_parallel_priority_tiers() -> None:

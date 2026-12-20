@@ -570,6 +570,28 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
     assert "--wait --wait-for-jobs" in commands[platform]
 
 
+def test_non_kind_deploy_omits_local_pull_policy_overrides(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["CLUSTER_NAME"] = ""
+    harness.env["KUBE_CONTEXT"] = "prod-cluster"
+    harness.env["PROFILE"] = "full"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    platform_cmd = next(
+        cmd
+        for cmd in harness.commands
+        if "helm upgrade --install release-unit charts/platform" in cmd
+    )
+    substrate_cmd = next(
+        cmd
+        for cmd in harness.commands
+        if "helm upgrade --install substrate-release-unit charts/agent-substrate" in cmd
+    )
+    assert "pullPolicy=IfNotPresent" not in platform_cmd
+    assert "pullPolicy=IfNotPresent" not in substrate_cmd
+
+
 def test_cluster_context_mismatch_fails_before_any_tool(harness: ScriptHarness) -> None:
     harness.env["KUBE_CONTEXT"] = "kind-unrelated"
     assert harness.run("deploy.sh", "deploy").returncode != 0

@@ -36,15 +36,9 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -106,15 +100,9 @@ spec:
   ingress: []
   {{- end }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     {{- if .Values.litellm.enabled }}
     - to:
         - podSelector:
@@ -192,15 +180,9 @@ spec:
   ingress: []
   {{- end }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     {{- if .Values.langfuse.enabled }}
     - to:
         - podSelector:
@@ -254,15 +236,9 @@ spec:
   ingress: []
   {{- end }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     - to:
         - podSelector:
             matchLabels:
@@ -339,15 +315,9 @@ spec:
           port: {{ include "platform.temporalPort" . }}
     {{- end }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
     - to:
         - podSelector:
             matchLabels:

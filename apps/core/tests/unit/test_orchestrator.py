@@ -528,3 +528,67 @@ async def test_replayer_detects_incompatible_signal_handler_modification() -> No
             WorkflowHistory.from_json(workflow_id, text),
             raise_on_replay_failure=True,
         )
+
+
+def test_regenerate_replay_fixtures_normalize_is_deterministic_and_idempotent() -> None:
+    import importlib.util
+
+    script_path = Path(__file__).parents[1] / "regenerate_replay_fixtures.py"
+    spec = importlib.util.spec_from_file_location(
+        "regenerate_replay_fixtures", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    uid_a = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    uid_b = "11111111-2222-4333-8444-555555555555"
+    raw = json.dumps(
+        {
+            "events": [
+                {
+                    "eventId": "1",
+                    "eventTime": "2026-12-19T12:34:56Z",
+                    "workflowExecutionStartedEventAttributes": {
+                        "originalExecutionRunId": uid_a,
+                        "firstExecutionRunId": uid_a,
+                    },
+                },
+                {
+                    "eventId": "2",
+                    "eventTime": "2026-12-19T12:34:59Z",
+                    "workflowTaskCompletedEventAttributes": {
+                        "identity": "4291@dev-laptop.local",
+                        "binaryChecksum": "abc123deadbeef",
+                        "historySizeBytes": "9876",
+                        "meteringMetadata": {
+                            "nonfirstLocalActivityExecutionAttempts": 1
+                        },
+                        "sdkMetadata": {
+                            "coreUsedFlags": [3, 1, 2],
+                            "langUsedFlags": [5, 2],
+                            "sdkVersion": "1.38.0",
+                        },
+                        "runId": uid_b,
+                    },
+                },
+            ]
+        }
+    )
+
+    normalized = module.normalize(raw)
+    assert module.normalize(normalized) == normalized
+    parsed = json.loads(normalized)
+    ev1, ev2 = parsed["events"]
+    assert ev1["eventTime"] == "2026-01-01T00:00:01Z"
+    assert ev2["eventTime"] == "2026-01-01T00:00:02Z"
+    attrs1 = ev1["workflowExecutionStartedEventAttributes"]
+    assert attrs1["originalExecutionRunId"] == "00000000-0000-4000-8000-000000000001"
+    assert attrs1["firstExecutionRunId"] == "00000000-0000-4000-8000-000000000001"
+    attrs2 = ev2["workflowTaskCompletedEventAttributes"]
+    assert attrs2["identity"] == "replay-fixture"
+    assert attrs2["binaryChecksum"] == "0" * 32
+    assert attrs2["historySizeBytes"] == "0"
+    assert attrs2["sdkMetadata"]["coreUsedFlags"] == [1, 2, 3]
+    assert attrs2["sdkMetadata"]["langUsedFlags"] == [2, 5]
+    assert attrs2["runId"] == "00000000-0000-4000-8000-000000000002"

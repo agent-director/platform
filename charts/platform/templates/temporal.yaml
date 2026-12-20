@@ -436,7 +436,7 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - >-
-              temporal operator cluster health && (temporal operator namespace describe --namespace {{ .Values.workers.temporalNamespace | quote }} || temporal operator namespace create --namespace {{ .Values.workers.temporalNamespace | quote }} --retention {{ .Values.temporal.server.config.namespaces.retention | quote }})
+              temporal operator cluster health && (temporal operator namespace describe --namespace "$TEMPORAL_NAMESPACE" || temporal operator namespace create --namespace "$TEMPORAL_NAMESPACE" --retention "$TEMPORAL_RETENTION")
           securityContext:
             {{- include "platform.temporalContainerSecurityContext" . | nindent 12 }}
           resources:
@@ -444,6 +444,10 @@ spec:
           env:
             - name: TEMPORAL_ADDRESS
               value: {{ include "platform.temporalAddress" . | quote }}
+            - name: TEMPORAL_NAMESPACE
+              value: {{ .Values.workers.temporalNamespace | quote }}
+            - name: TEMPORAL_RETENTION
+              value: {{ .Values.temporal.server.config.namespaces.retention | quote }}
             - name: HOME
               value: /tmp
             - name: USER

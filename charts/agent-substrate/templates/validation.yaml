@@ -37,11 +37,12 @@
 {{- fail (printf "otel.metricsExporter token %q must be prometheus or otlp" $tok) -}}
 {{- end -}}
 {{- end -}}
-{{- if and .Values.otel.otlpEndpoint (not (trim .Values.otel.egress.namespace)) -}}
+{{- $otelEgressNamespace := .Values.otel.egress.namespace | default "" | trim -}}
+{{- if and .Values.otel.otlpEndpoint (not $otelEgressNamespace) -}}
 {{- fail "otel.egress.namespace must be non-empty when otel.otlpEndpoint is set" -}}
 {{- end -}}
 {{- if or (eq .Values.otel.tracesExporter "otlp") (has "otlp" $metricsExporters) -}}
-{{- if or (not (trim .Values.otel.otlpEndpoint)) (not (trim .Values.otel.egress.namespace)) -}}
+{{- if or (not (trim .Values.otel.otlpEndpoint)) (not $otelEgressNamespace) -}}
 {{- fail "otel.otlpEndpoint and otel.egress.namespace must be non-empty when OTLP exporter is enabled" -}}
 {{- end -}}
 {{- end -}}

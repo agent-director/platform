@@ -199,3 +199,18 @@ Generate a stable, collision-free Tailscale hostname.
 {{- printf "%s-platform-%s" .Release.Namespace (trunc 4 (sha256sum .Release.Name)) }}
 {{- end }}
 {{- end }}
+
+{{- define "platform.dnsEgress" -}}
+{{- range $i, $e := .Values.networkPolicy.dnsEgress -}}
+{{- if $i }}{{ "\n" }}{{ end -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $e.namespace | quote }}
+  ports:
+    - protocol: UDP
+      port: {{ int $e.port }}
+    - protocol: TCP
+      port: {{ int $e.port }}
+{{- end -}}
+{{- end -}}
