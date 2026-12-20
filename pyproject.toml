@@ -18,6 +18,7 @@ dev = [
     "pyrefly==1.5.2",
     "cryptography",
     "kubernetes",
+    "psycopg[binary]>=3.2.0",
     "types-PyYAML",
     "pytest-xdist==3.8.0",
 ]

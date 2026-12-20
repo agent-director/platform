@@ -27,8 +27,7 @@ jobs:
             .cache/pnpm
             .cache/prek
             .cache/helm
-            charts/platform/charts
-          key: project-cache-${{ runner.os }}-${{ hashFiles('uv.lock', 'pnpm-lock.yaml', 'prek.toml', 'charts/platform/Chart.lock') }}
+          key: project-cache-${{ runner.os }}-${{ hashFiles('uv.lock', 'pnpm-lock.yaml', 'prek.toml') }}
           restore-keys: |
             project-cache-${{ runner.os }}-
 
