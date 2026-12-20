@@ -8,6 +8,6 @@
     "typecheck": "pnpm --filter platform-ui run typecheck"
   },
   "devDependencies": {
-    "nx": "24.0.6"
+    "nx": "24.1.1"
   }
 }
