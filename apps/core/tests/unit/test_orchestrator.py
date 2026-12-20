@@ -1,13 +1,20 @@
 import asyncio
+import base64
+import json
+import re
 import signal
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pydantic import ValidationError
-from temporalio.client import WorkflowFailureError
+from temporalio import workflow
+from temporalio.client import WorkflowFailureError, WorkflowHistory
+from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from temporalio.worker import Replayer, Worker
 from typing_extensions import override
 
 from orchestrator.temporal_worker import (
@@ -378,3 +385,210 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
             signal.SIGTERM,
         }
     assert not worker.is_running
+
+
+@workflow.defn(name="AgentWorkflow", sandboxed=True)
+class AlteredAgentWorkflow:
+    @workflow.run
+    async def run(self, input_data: JobInput) -> str:
+        await workflow.sleep(1)
+        return await workflow.execute_activity(
+            execute_block,
+            input_data,
+            start_to_close_timeout=timedelta(minutes=10),
+            retry_policy=RetryPolicy(non_retryable_error_types=["ValueError"]),
+        )
+
+
+@workflow.defn(name="AgentWorkflow", sandboxed=True)
+class AlteredSignalAgentWorkflow:
+    def __init__(self) -> None:
+        self.status = "started"
+
+    @workflow.run
+    async def run(self, job_input: JobInput) -> str:
+        result = await workflow.execute_activity(
+            execute_block,
+            job_input,
+            start_to_close_timeout=timedelta(minutes=10),
+            retry_policy=RetryPolicy(non_retryable_error_types=["ValueError"]),
+        )
+        if self.status in ["started", "processing"]:
+            self.status = result
+        return self.status
+
+    @workflow.signal
+    async def update_status(self, new_status: str) -> None:
+        await workflow.sleep(1)
+        self.status = new_status
+
+
+EXPECTED_HISTORY_FIXTURES = {
+    "agent_workflow_ci_history.json",
+    "agent_workflow_pm_history.json",
+    "agent_workflow_signal_history.json",
+    "ci_pipeline_workflow_history.json",
+    "pm_standup_workflow_history.json",
+}
+
+
+def _load_history_fixture(name: str) -> tuple[str, str]:
+    path = Path(__file__).parent / "fixtures" / name
+    return path.stem, path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("fixture", sorted(EXPECTED_HISTORY_FIXTURES))
+def test_history_fixtures_are_normalized(fixture: str) -> None:
+    """Fixtures carry no per-run or per-machine values (see regenerate_replay_fixtures)."""
+    _, text = _load_history_fixture(fixture)
+    assert not re.search(r"\d+@\S+", text), "worker pid@hostname identity"
+    assert set(re.findall(r'"identity": "([^"]*)"', text)) == {"replay-fixture"}
+    run_ids = set(
+        re.findall(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text
+        )
+    )
+    assert run_ids
+    assert all(run_id.startswith("00000000-0000-4000-8000-") for run_id in run_ids)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    for event in json.loads(text)["events"]:
+        expected = base + timedelta(seconds=int(event["eventId"]))
+        assert event["eventTime"] == expected.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_all_workflows_are_sandboxed() -> None:
+    for cls in (AgentWorkflow, CIPipelineWorkflow, PMStandupWorkflow):
+        assert workflow._Definition.must_from_class(cls).sandboxed is True
+
+
+@pytest.mark.asyncio
+async def test_replayer_validates_committed_workflow_histories() -> None:
+    fixtures_dir = Path(__file__).parent / "fixtures"
+    fixture_files = sorted(fixtures_dir.glob("*_history.json"))
+    assert {path.name for path in fixture_files} == EXPECTED_HISTORY_FIXTURES
+    replayer = Replayer(
+        workflows=[AgentWorkflow, CIPipelineWorkflow, PMStandupWorkflow]
+    )
+    for fixture_path in fixture_files:
+        history = WorkflowHistory.from_json(
+            fixture_path.stem, fixture_path.read_text(encoding="utf-8")
+        )
+        assert len(history.events) > 0
+        await replayer.replay_workflow(history, raise_on_replay_failure=True)
+
+
+@pytest.mark.asyncio
+async def test_replayer_detects_incompatible_workflow_modification() -> None:
+    history = WorkflowHistory.from_json(
+        *_load_history_fixture("agent_workflow_ci_history.json")
+    )
+    replayer = Replayer(workflows=[AlteredAgentWorkflow])
+    with pytest.raises(workflow.NondeterminismError):
+        await replayer.replay_workflow(history, raise_on_replay_failure=True)
+
+
+@pytest.mark.parametrize(
+    "new_status,expected",
+    [
+        ("started", "started"),
+        ("processing", "processing"),
+        ("paused", "paused"),
+        ("waiting_on_human", "waiting_on_human"),
+        ("bogus", "started"),
+        ("", "started"),
+    ],
+)
+def test_update_status_signal_accepts_only_known_statuses(
+    new_status: str, expected: str
+) -> None:
+    instance = AgentWorkflow()
+    instance.update_status(new_status)
+    assert instance.status == expected
+
+
+def test_signal_history_fixture_exercises_update_status_handler() -> None:
+    _, text = _load_history_fixture("agent_workflow_signal_history.json")
+    events = json.loads(text)["events"]
+    signals = [
+        event["workflowExecutionSignaledEventAttributes"]["signalName"]
+        for event in events
+        if event["eventType"] == "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
+    ]
+    assert signals == ["update_status"]
+    result = events[-1]["workflowExecutionCompletedEventAttributes"]["result"]
+    assert base64.b64decode(result["payloads"][0]["data"]) == b'"paused"'
+
+
+@pytest.mark.asyncio
+async def test_replayer_detects_incompatible_signal_handler_modification() -> None:
+    workflow_id, text = _load_history_fixture("agent_workflow_signal_history.json")
+    replayer = Replayer(workflows=[AlteredSignalAgentWorkflow])
+    with pytest.raises(workflow.NondeterminismError):
+        await replayer.replay_workflow(
+            WorkflowHistory.from_json(workflow_id, text),
+            raise_on_replay_failure=True,
+        )
+
+
+def test_regenerate_replay_fixtures_normalize_is_deterministic_and_idempotent() -> None:
+    import importlib.util
+
+    script_path = Path(__file__).parents[1] / "regenerate_replay_fixtures.py"
+    spec = importlib.util.spec_from_file_location(
+        "regenerate_replay_fixtures", script_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    uid_a = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    uid_b = "11111111-2222-4333-8444-555555555555"
+    raw = json.dumps(
+        {
+            "events": [
+                {
+                    "eventId": "1",
+                    "eventTime": "2026-12-19T12:34:56Z",
+                    "workflowExecutionStartedEventAttributes": {
+                        "originalExecutionRunId": uid_a,
+                        "firstExecutionRunId": uid_a,
+                    },
+                },
+                {
+                    "eventId": "2",
+                    "eventTime": "2026-12-19T12:34:59Z",
+                    "workflowTaskCompletedEventAttributes": {
+                        "identity": "4291@dev-laptop.local",
+                        "binaryChecksum": "abc123deadbeef",
+                        "historySizeBytes": "9876",
+                        "meteringMetadata": {
+                            "nonfirstLocalActivityExecutionAttempts": 1
+                        },
+                        "sdkMetadata": {
+                            "coreUsedFlags": [3, 1, 2],
+                            "langUsedFlags": [5, 2],
+                            "sdkVersion": "1.38.0",
+                        },
+                        "runId": uid_b,
+                    },
+                },
+            ]
+        }
+    )
+
+    normalized = module.normalize(raw)
+    assert module.normalize(normalized) == normalized
+    parsed = json.loads(normalized)
+    ev1, ev2 = parsed["events"]
+    assert ev1["eventTime"] == "2026-01-01T00:00:01Z"
+    assert ev2["eventTime"] == "2026-01-01T00:00:02Z"
+    attrs1 = ev1["workflowExecutionStartedEventAttributes"]
+    assert attrs1["originalExecutionRunId"] == "00000000-0000-4000-8000-000000000001"
+    assert attrs1["firstExecutionRunId"] == "00000000-0000-4000-8000-000000000001"
+    attrs2 = ev2["workflowTaskCompletedEventAttributes"]
+    assert attrs2["identity"] == "replay-fixture"
+    assert attrs2["binaryChecksum"] == "0" * 32
+    assert attrs2["historySizeBytes"] == "0"
+    assert attrs2["sdkMetadata"]["coreUsedFlags"] == [1, 2, 3]
+    assert attrs2["sdkMetadata"]["langUsedFlags"] == [2, 5]
+    assert attrs2["runId"] == "00000000-0000-4000-8000-000000000002"

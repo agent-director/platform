@@ -74,10 +74,11 @@ cluster just to force `v1beta1` `ClusterTrustBundle` APIs.
 
 ## Database, connection budget, and network boundaries
 
-`database.host`, `port`, `name`, `user`, `credentialSecret`, `trustConfigMap`, and
-`trustKey` are explicit inputs. Defaults use the `agent_substrate` role and database.
-Connections verify the server against `/etc/db-trust/ca.crt` with `sslmode=verify-full`
-and pass `--postgres-read-write-connection-string`,
+`charts/agent-substrate/values.schema.json` strictly validates all chart inputs, types,
+port bounds, and DNS labels before rendering. `database.host`, `port`, `name`, `user`,
+`credentialSecret`, `trustConfigMap`, and `trustKey` are explicit inputs. Defaults use
+the `agent_substrate` role and database. Connections verify the server against
+`/etc/db-trust/ca.crt` with `sslmode=verify-full` and pass `--postgres-read-write-connection-string`,
 `--postgres-owner-connection-string`, `--postgres-read-write-role`, and
 `--postgres-owner-role`. The URI excludes its password; `pgx` reads the Secret-backed
 `PGPASSWORD` environment variable directly.

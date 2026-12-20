@@ -3,4 +3,3 @@ hack/
 .mcp.json
 .cache/
 .venv/
-charts/*/charts/

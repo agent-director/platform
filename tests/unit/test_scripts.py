@@ -79,7 +79,7 @@ case "$command" in
       *' get secret '*)
         if [[ -n "${FAKE_MISSING_SECRET:-}" && "$args" == *" $FAKE_MISSING_SECRET "* ]]; then
           printf '%s' '{"data":{}}'
-        else printf '%s' '{"data":{"username":"cGxhdGZvcm1fdGVzdA==","password":"c3ludGhldGljLXRlc3QtdmFsdWU="},"metadata":{"name":"credential"}}'; fi # gitleaks:allow
+        else printf '%s' '{"data":{"username":"cGxhdGZvcm1fdGVzdA==","password":"c3ludGhldGljLXRlc3QtdmFsdWU="},"metadata":{"name":"credential"}}'; fi # betterleaks:allow
         ;;
       *' get deployments '*) printf '%s' '{"items":[{"metadata":{"name":"controller-unit"}}]}' ;;
       *' get pods '*) printf '%s' '{"items":[{"metadata":{"name":"db-unit"},"status":{"phase":"Running"}}]}' ;;
@@ -103,7 +103,6 @@ case "$command" in
     ;;
   helm)
     case "$1" in
-      repo|dependency) [[ "${FAIL_STAGE:-}" != dependencies ]] || exit 49 ;;
       template)
         if [[ "$3" == charts/agent-substrate ]]; then
           if [[ -n "${FAKE_HELM:-}" ]]; then exec "$FAKE_HELM" "$@"; fi
@@ -173,13 +172,7 @@ class ScriptHarness:
         bin_dir.mkdir()
         (bin_dir / "mise").write_text(FAKE_MISE, encoding="utf-8")
         (bin_dir / "mise").chmod(0o755)
-        chart_dir = directory / "charts/platform/charts"
-        chart_dir.mkdir(parents=True)
-        chart_yaml_src = REPO_ROOT / "charts/platform/Chart.yaml"
-        shutil.copy(chart_yaml_src, directory / "charts/platform/Chart.yaml")
-        chart_meta = yaml.safe_load(chart_yaml_src.read_text(encoding="utf-8"))
-        for dep in chart_meta.get("dependencies", []):
-            (chart_dir / f"{dep['name']}-{dep['version']}.tgz").write_bytes(b"stub")
+        (directory / "charts").mkdir(parents=True, exist_ok=True)
         shutil.copy(
             REPO_ROOT / "charts/postgres-operator-values.yaml",
             directory / "charts/postgres-operator-values.yaml",
@@ -570,6 +563,33 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
     )
     assert version_match is not None
     assert f"--version {version_match.group(1)}" in commands[operator]
+    for component in ("unifiedApi", "frontend", "workers", "caddyTailscale"):
+        assert f"--set {component}.image.pullPolicy=IfNotPresent" in commands[platform]
+    # The Temporal schema and namespace Jobs are not hooks, so a failed Job must
+    # fail the release instead of leaving it deployed without a namespace.
+    assert "--wait --wait-for-jobs" in commands[platform]
+
+
+def test_non_kind_deploy_omits_local_pull_policy_overrides(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["CLUSTER_NAME"] = ""
+    harness.env["KUBE_CONTEXT"] = "prod-cluster"
+    harness.env["PROFILE"] = "full"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    platform_cmd = next(
+        cmd
+        for cmd in harness.commands
+        if "helm upgrade --install release-unit charts/platform" in cmd
+    )
+    substrate_cmd = next(
+        cmd
+        for cmd in harness.commands
+        if "helm upgrade --install substrate-release-unit charts/agent-substrate" in cmd
+    )
+    assert "pullPolicy=IfNotPresent" not in platform_cmd
+    assert "pullPolicy=IfNotPresent" not in substrate_cmd
 
 
 def test_cluster_context_mismatch_fails_before_any_tool(harness: ScriptHarness) -> None:

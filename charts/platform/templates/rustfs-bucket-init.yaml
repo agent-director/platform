@@ -86,4 +86,27 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-bucket-init-netpol") }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs-bucket-init") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.port" (dict "root" . "component" "rustfs") }}
 {{- end }}
