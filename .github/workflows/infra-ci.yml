@@ -59,6 +59,9 @@ jobs:
       - name: Run Nx gates (lint, format, typecheck, test, build)
         run: make nx-ci
 
+      - name: Smoke-test locked PEP 723 script execution
+        run: mise exec -- uv run --locked tools/scripts/update-crds.py --help
+
       - name: Run remaining commit gates
         env:
           GH_TOKEN: ${{ github.token }}

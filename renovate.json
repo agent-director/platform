@@ -66,7 +66,7 @@
       "groupName": "update-crds-deps",
       "automerge": false,
       "prBodyNotes": [
-        "Updating `tools/scripts/update-crds.py` changes its SHA-256 digest and invalidates `tools/scripts/update-crds.py.lock`. Before merging, run `mise exec -- uv lock --script tools/scripts/update-crds.py` to refresh the lockfile; after merging, update the pinned SHA-256 in `khepri-deps/renovate` (`.github/scripts/verified-scripts.json`)."
+        "Updating PEP 723 dependencies in `tools/scripts/update-crds.py` makes `tools/scripts/update-crds.py.lock` stale and changes the script's SHA-256 digest. Before merging, run `mise exec -- uv lock --script tools/scripts/update-crds.py` to refresh the lockfile; after merging, update the pinned SHA-256 in `khepri-deps/renovate` (`.github/scripts/verified-scripts.json`)."
       ]
     },
     {

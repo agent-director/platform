@@ -231,20 +231,6 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     assert "charts/agent-substrate/crds/*.yaml" in rule["fileFilters"]
     assert ".schemas/**/*.json" in rule["fileFilters"]
     assert rule["executionMode"] == "update"
-    pep723_patterns = renovate.get("pep723", {}).get("managerFilePatterns", [])
-    assert any(
-        re.search(pattern.strip("/"), "tools/scripts/update-crds.py") is not None
-        for pattern in pep723_patterns
-    )
-    pep723_rule = next(
-        r
-        for r in renovate["packageRules"]
-        if r.get("matchManagers") == ["pep723"]
-        and "tools/scripts/update-crds.py" in r.get("matchFileNames", [])
-    )
-    assert pep723_rule["automerge"] is False
-    assert pep723_rule["groupName"] == "update-crds-deps"
-    assert "postUpgradeTasks" not in pep723_rule
     isolation = next(r for r in substrate_rules if "groupName" in r)
     assert isolation["matchPackageNames"] == ["agent-substrate/substrate"]
     assert isolation["groupName"] == "agent-substrate"
@@ -382,8 +368,28 @@ def test_all_operation_validates_all_inputs_before_writing(
     assert chart.read_text() == 'name: agent-substrate\nappVersion: "0.3.0"\n'
 
 
+def test_renovate_isolates_update_crds_pep723_deps() -> None:
+    renovate = json.loads((ROOT / "renovate.json").read_text())
+    pep723_patterns = renovate.get("pep723", {}).get("managerFilePatterns", [])
+    assert any(
+        re.search(pattern.strip("/"), "tools/scripts/update-crds.py") is not None
+        for pattern in pep723_patterns
+    )
+    pep723_rule = next(
+        r
+        for r in renovate["packageRules"]
+        if r.get("matchManagers") == ["pep723"]
+        and "tools/scripts/update-crds.py" in r.get("matchFileNames", [])
+    )
+    assert pep723_rule["automerge"] is False
+    assert pep723_rule["groupName"] == "update-crds-deps"
+    assert "postUpgradeTasks" not in pep723_rule
+
+
 def test_update_crds_pep723_metadata_and_lockfile_stay_in_sync() -> None:
-    script = (ROOT / "tools/scripts/update-crds.py").read_text()
+    script_path = ROOT / "tools/scripts/update-crds.py"
+    script = script_path.read_text()
+    assert script.startswith("#!/usr/bin/env -S uv run --script\n")
     match = re.search(r"^# /// script\n((?:#(?: .*)?\n)*)# ///$", script, re.MULTILINE)
     assert match is not None, (
         "tools/scripts/update-crds.py must declare PEP 723 metadata"
@@ -396,22 +402,40 @@ def test_update_crds_pep723_metadata_and_lockfile_stay_in_sync() -> None:
     assert metadata["requires-python"] == ">=3.11"
     dependencies = metadata.get("dependencies", [])
     assert isinstance(dependencies, list)
-    pyyaml_pins = [
-        pin
-        for dep in dependencies
-        if isinstance(dep, str)
-        and (pin := re.fullmatch(r"pyyaml==(\d+\.\d+\.\d+)", dep)) is not None
-    ]
-    assert len(pyyaml_pins) == 1
-    expected_version = pyyaml_pins[0].group(1)
+    assert len(dependencies) == 1
+    assert re.fullmatch(r"pyyaml==\d+\.\d+\.\d+", str(dependencies[0])) is not None
 
     lockfile_path = ROOT / "tools/scripts/update-crds.py.lock"
     assert lockfile_path.is_file()
     lockdata = tomllib.loads(lockfile_path.read_text())
-    assert lockdata["requires-python"] == metadata["requires-python"]
-    assert lockdata["manifest"]["requirements"] == [
-        {"name": "pyyaml", "specifier": f"=={expected_version}"}
-    ]
     packages = {pkg["name"]: pkg for pkg in lockdata["package"]}
-    assert packages["pyyaml"]["version"] == expected_version
-    assert packages["pyyaml"]["wheels"]
+    assert set(packages) == {"pyyaml"}
+    for pkg in lockdata["package"]:
+        assert pkg["wheels"]
+        for artifact in (pkg["sdist"], *pkg["wheels"]):
+            assert artifact["url"].startswith(
+                "https://files.pythonhosted.org/packages/"
+            )
+            assert re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["hash"]) is not None
+
+    uv_executable = shutil.which("uv")
+    assert uv_executable is not None
+    result = subprocess.run(
+        [uv_executable, "lock", "--check", "--offline", "--script", str(script_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_infra_ci_smoke_tests_locked_update_crds() -> None:
+    infra_ci = yaml.safe_load((ROOT / ".github/workflows/infra-ci.yml").read_text())
+    scan_commands = [
+        step.get("run", "") for step in infra_ci["jobs"]["scan-and-lint"]["steps"]
+    ]
+    assert any(
+        "uv run --locked tools/scripts/update-crds.py --help" in cmd
+        for cmd in scan_commands
+    )
