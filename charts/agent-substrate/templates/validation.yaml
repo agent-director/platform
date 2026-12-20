@@ -1,24 +1,192 @@
 {{- if eq .Release.Namespace "ate-system" }}
 {{- fail "DEPLOYMENT REJECTED (Security Constraint): The agent-substrate control plane must NOT be deployed into the 'ate-system' namespace. 'ate-system' is reserved strictly for isolated upstream components like the Egress MITM secret. Please deploy into a dedicated control plane namespace." }}
 {{- end }}
+{{- if not (kindIs "string" .Values.workloadNamespace) -}}
+{{- fail "workloadNamespace must be a string" -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.workloadNamespace)) (gt (len .Values.workloadNamespace) 63) (eq .Values.workloadNamespace .Release.Namespace) (eq .Values.workloadNamespace .Values.platformNamespace) (eq .Values.workloadNamespace "ate-system") (eq .Values.workloadNamespace "kube-system") -}}
+{{- fail "workloadNamespace must be a valid DNS label (<= 63 chars) and distinct from Release.Namespace, platformNamespace, ate-system, and kube-system" -}}
+{{- end -}}
 {{- if and .Values.global.tls.useOcpServingCert (not .Values.tls.existingBundleSecret) -}}
 {{- fail "OpenShift serving-cert mode requires tls.existingBundleSecret with preassembled bundle.pem, ca.crt, auth.yaml and empty.json; a two-key serving Secret is insufficient" -}}
+{{- end -}}
+{{- if and .Values.global.tls.useOcpServingCert (eq .Values.tls.existingBundleSecret (include "agent-substrate.tlsSecret" .)) -}}
+{{- fail "tls.existingBundleSecret must not equal the OCP serving-cert Secret name when global.tls.useOcpServingCert is true" -}}
 {{- end -}}
 {{- if not .Values.global.apiServerPorts -}}
 {{- fail "global.apiServerPorts must list at least one allowed API-server listener port" -}}
 {{- end -}}
 {{- range $port := concat (list .Values.ateapi.service.port .Values.database.port .Values.rustfs.port) .Values.global.apiServerPorts -}}
-{{- if or (lt (int $port) 1) (gt (int $port) 65535) -}}
-{{- fail "Substrate listener, backing-service and API-server ports must be between 1 and 65535" -}}
+{{- $portStr := toString $port -}}
+{{- if or (kindIs "bool" $port) (kindIs "invalid" $port) (kindIs "string" $port) (not (regexMatch "^[0-9]+$" $portStr)) (lt (int $port) 1) (gt (int $port) 65535) -}}
+{{- fail "Substrate listener, backing-service and API-server ports must be integers between 1 and 65535" -}}
+{{- end -}}
+{{- end -}}
+{{- if or (eq (int .Values.ateapi.service.port) 9090) (eq (int .Values.ateapi.service.port) 9091) -}}
+{{- fail "ateapi.service.port must not collide with hardcoded internal metrics (9090) or health (9091) ports" -}}
+{{- end -}}
+{{- if not (has .Values.ateapi.logging.level (list "debug" "info" "warn" "error")) -}}
+{{- fail (printf "ateapi.logging.level (%q) must be one of debug, info, warn, error" .Values.ateapi.logging.level) -}}
+{{- end -}}
+{{- if or (not (kindIs "string" .Values.ateapi.spiffe.trustDomain)) (not (kindIs "string" .Values.ateapi.spiffe.ateletServiceAccount)) -}}
+{{- fail "ateapi.spiffe.trustDomain and ateapi.spiffe.ateletServiceAccount must be non-empty strings without whitespace, control characters, quotes, or backslashes" -}}
+{{- end -}}
+{{- if or (not (trim .Values.ateapi.spiffe.trustDomain)) (not (trim .Values.ateapi.spiffe.ateletServiceAccount)) (regexMatch "[[:space:][:cntrl:]\"\\\\]" .Values.ateapi.spiffe.trustDomain) (regexMatch "[[:space:][:cntrl:]\"\\\\]" .Values.ateapi.spiffe.ateletServiceAccount) -}}
+{{- fail "ateapi.spiffe.trustDomain and ateapi.spiffe.ateletServiceAccount must be non-empty strings without whitespace, control characters, quotes, or backslashes" -}}
+{{- end -}}
+{{- range $id := list .Values.ateapi.spiffe.controllerId .Values.ateapi.spiffe.apiServerSidecarId .Values.ateapi.spiffe.ingressRouterId -}}
+{{- if not (kindIs "string" $id) -}}
+{{- fail "ateapi.spiffe overrides must be strings" -}}
+{{- end -}}
+{{- if and (ne $id "") (or (not (hasPrefix "spiffe://" $id)) (regexMatch "[[:space:][:cntrl:]\"\\\\]" $id)) -}}
+{{- fail (printf "ateapi.spiffe override %q must start with spiffe:// and contain no whitespace, control characters, quotes, or backslashes" $id) -}}
+{{- end -}}
+{{- end -}}
+{{- range $id := .Values.ateapi.spiffe.egressGatewayIds -}}
+{{- if not (kindIs "string" $id) -}}
+{{- fail "ateapi.spiffe.egressGatewayIds entries must be strings starting with spiffe://" -}}
+{{- end -}}
+{{- if or (not (hasPrefix "spiffe://" $id)) (regexMatch "[[:space:][:cntrl:]\"\\\\]" $id) -}}
+{{- fail (printf "ateapi.spiffe.egressGatewayIds entry %q must be a non-empty string starting with spiffe:// without whitespace, control characters, quotes, or backslashes" $id) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (kindIs "string" .Values.tls.ateletClientCredBundlePath) -}}
+{{- fail "tls.ateletClientCredBundlePath must be a non-empty string starting with /" -}}
+{{- end -}}
+{{- if or (not (hasPrefix "/" .Values.tls.ateletClientCredBundlePath)) (regexMatch "[[:space:][:cntrl:]\"\\\\]" .Values.tls.ateletClientCredBundlePath) -}}
+{{- fail (printf "tls.ateletClientCredBundlePath (%q) must start with / and contain no whitespace, control characters, quotes, or backslashes" .Values.tls.ateletClientCredBundlePath) -}}
+{{- end -}}
+{{- $ateletClusterLocal := printf "spiffe://cluster.local/ns/%s/sa/%s" .Release.Namespace .Values.ateapi.spiffe.ateletServiceAccount -}}
+{{- $ateletTrustDomain := printf "spiffe://%s/ns/%s/sa/%s" .Values.ateapi.spiffe.trustDomain .Release.Namespace .Values.ateapi.spiffe.ateletServiceAccount -}}
+{{- $systemSpiffeIds := concat (list (include "agent-substrate.controllerSpiffeId" .) (include "agent-substrate.apiServerSidecarSpiffeId" .) (include "agent-substrate.ingressRouterSpiffeId" .) $ateletClusterLocal $ateletTrustDomain) (include "agent-substrate.egressGatewaySpiffeIds" . | fromJsonArray) -}}
+{{- range $owner := .Values.ateapi.authz.bootstrapOwners -}}
+{{- if not (kindIs "string" $owner) -}}
+{{- fail "ateapi.authz.bootstrapOwners entries must be non-empty strings" -}}
+{{- end -}}
+{{- if or (not (trim $owner)) (regexMatch "[[:space:][:cntrl:]\",\\\\]" $owner) -}}
+{{- fail "ateapi.authz.bootstrapOwners entries must not contain commas or newlines, whitespace, control characters, quotes, or backslashes" -}}
+{{- end -}}
+{{- $normalized := $owner | trim | trimPrefix "user:" | trim -}}
+{{- if has $normalized $systemSpiffeIds -}}
+{{- fail (printf "ateapi.authz.bootstrapOwners must not grant global:root ownership to system SPIFFE identity %q" $normalized) -}}
+{{- end -}}
+{{- end -}}
+{{- $issuer := include "agent-substrate.actorJwtIssuer" . -}}
+{{- if or (not (hasPrefix "https://" $issuer)) (regexMatch "[[:space:][:cntrl:]\"'\\\\@?#]" $issuer) (not (regexMatch "^https://[^/:]+" $issuer)) -}}
+{{- fail (printf "ateapi.actorJwtIssuer (%q) must be an https:// URL with a non-empty host and no whitespace, control characters, quotes, backslashes, @, ?, or #" $issuer) -}}
+{{- end -}}
+{{- if not (kindIs "string" .Values.ateapi.snapshotLocation) -}}
+{{- fail "ateapi.snapshotLocation must be a string" -}}
+{{- end -}}
+{{- $snapshotLoc := .Values.ateapi.snapshotLocation -}}
+{{- $snapshotPath := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*" $snapshotLoc "" -}}
+{{- if or (regexMatch "[[:space:][:cntrl:]?#\"\\\\]" $snapshotLoc) (not (regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]+" $snapshotLoc)) (regexMatch "(?i)/(atespaces)(/|$)" $snapshotPath) -}}
+{{- fail (printf "ateapi.snapshotLocation (%q) must be a valid scheme://bucket URI without whitespace, control characters, quotes, backslashes, ?, #, or an atespaces path segment" $snapshotLoc) -}}
+{{- end -}}
+{{- if ne .Values.atecontroller.dnsEgressPolicy "enforce-in-atunnel" -}}
+{{- fail "atecontroller.dnsEgressPolicy must be enforce-in-atunnel" -}}
+{{- end -}}
+{{- if not (kindIs "string" .Values.otel.metricsExporter) -}}
+{{- fail "otel.metricsExporter must be a non-empty comma-separated string containing prometheus (and optionally otlp)" -}}
+{{- end -}}
+{{- $metricsExporters := list -}}
+{{- if not (trim .Values.otel.metricsExporter) -}}
+{{- fail "otel.metricsExporter must be non-empty and include prometheus (empty enables upstream default OTLP push)" -}}
+{{- end -}}
+{{- range $exp := splitList "," .Values.otel.metricsExporter -}}
+{{- $tok := trim $exp | lower -}}
+{{- $metricsExporters = append $metricsExporters $tok -}}
+{{- end -}}
+{{- if not (has "prometheus" $metricsExporters) -}}
+{{- fail "otel.metricsExporter must include prometheus" -}}
+{{- end -}}
+{{- range $tok := $metricsExporters -}}
+{{- if not (has $tok (list "prometheus" "otlp")) -}}
+{{- fail (printf "otel.metricsExporter token %q must be prometheus or otlp" $tok) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (kindIs "string" .Values.otel.tracesExporter) -}}
+{{- fail "otel.tracesExporter must be a string (\"none\" or \"otlp\")" -}}
+{{- end -}}
+{{- if not (has .Values.otel.tracesExporter (list "none" "otlp")) -}}
+{{- fail (printf "otel.tracesExporter (%q) must be \"none\" or \"otlp\" (empty enables upstream default OTLP push)" .Values.otel.tracesExporter) -}}
+{{- end -}}
+{{- $otlpPortStr := toString .Values.otel.egress.port -}}
+{{- if or (kindIs "bool" .Values.otel.egress.port) (kindIs "invalid" .Values.otel.egress.port) (kindIs "string" .Values.otel.egress.port) (not (regexMatch "^[0-9]+$" $otlpPortStr)) (lt (int .Values.otel.egress.port) 1) (gt (int .Values.otel.egress.port) 65535) -}}
+{{- fail "otel.egress.port must be an integer between 1 and 65535" -}}
+{{- end -}}
+{{- if not (kindIs "invalid" .Values.otel.egress.namespace) -}}
+{{- if not (kindIs "string" .Values.otel.egress.namespace) -}}
+{{- fail "otel.egress.namespace must be a string" -}}
+{{- end -}}
+{{- if and (ne .Values.otel.egress.namespace "") (or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.otel.egress.namespace)) (gt (len .Values.otel.egress.namespace) 63)) -}}
+{{- fail "otel.egress.namespace must be a valid DNS label (<= 63 chars)" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.otel.otlpEndpoint (or (kindIs "invalid" .Values.otel.egress.namespace) (not (trim (toString .Values.otel.egress.namespace)))) -}}
+{{- fail "otel.egress.namespace must be non-empty when otel.otlpEndpoint is set" -}}
+{{- end -}}
+{{- if or (eq .Values.otel.tracesExporter "otlp") (has "otlp" $metricsExporters) -}}
+{{- if or (kindIs "invalid" .Values.otel.otlpEndpoint) (not (trim (toString .Values.otel.otlpEndpoint))) (kindIs "invalid" .Values.otel.egress.namespace) (not (trim (toString .Values.otel.egress.namespace))) -}}
+{{- fail "otel.otlpEndpoint and otel.egress.namespace must be non-empty when OTLP exporter is enabled" -}}
+{{- end -}}
+{{- end -}}
+{{- $poolStr := toString .Values.ateapi.postgres.poolMaxConns -}}
+{{- if or (kindIs "bool" .Values.ateapi.postgres.poolMaxConns) (kindIs "invalid" .Values.ateapi.postgres.poolMaxConns) (kindIs "string" .Values.ateapi.postgres.poolMaxConns) (not (regexMatch "^[0-9]+$" $poolStr)) (lt (int .Values.ateapi.postgres.poolMaxConns) 4) -}}
+{{- fail "ateapi.postgres.poolMaxConns must be an integer >= 4" -}}
+{{- end -}}
+{{- if or (not (kindIs "string" .Values.ateapi.drain.delay)) (not (kindIs "string" .Values.ateapi.drain.timeout)) -}}
+{{- fail "ateapi.drain.delay and ateapi.drain.timeout must match ^[0-9]+s$" -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9]+s$" .Values.ateapi.drain.delay)) (not (regexMatch "^[0-9]+s$" .Values.ateapi.drain.timeout)) -}}
+{{- fail "ateapi.drain.delay and ateapi.drain.timeout must match ^[0-9]+s$" -}}
+{{- end -}}
+{{- $drainDelay := trimSuffix "s" .Values.ateapi.drain.delay | int -}}
+{{- $drainTimeout := trimSuffix "s" .Values.ateapi.drain.timeout | int -}}
+{{- $graceStr := toString .Values.ateapi.terminationGracePeriodSeconds -}}
+{{- if or (kindIs "bool" .Values.ateapi.terminationGracePeriodSeconds) (kindIs "invalid" .Values.ateapi.terminationGracePeriodSeconds) (kindIs "string" .Values.ateapi.terminationGracePeriodSeconds) (not (regexMatch "^[0-9]+$" $graceStr)) (lt (int .Values.ateapi.terminationGracePeriodSeconds) (add $drainDelay $drainTimeout 5)) -}}
+{{- fail "ateapi.terminationGracePeriodSeconds must be an integer >= ateapi.drain.delay + ateapi.drain.timeout + 5" -}}
+{{- end -}}
+{{- range $dns := .Values.networkPolicy.dnsEgress -}}
+{{- if not (kindIs "string" $dns.namespace) -}}
+{{- fail "networkPolicy.dnsEgress entries must specify a string namespace" -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $dns.namespace)) (gt (len $dns.namespace) 63) -}}
+{{- fail "networkPolicy.dnsEgress[*].namespace must be a valid DNS label (<= 63 chars)" -}}
+{{- end -}}
+{{- $dnsPortStr := toString $dns.port -}}
+{{- if or (kindIs "bool" $dns.port) (kindIs "invalid" $dns.port) (kindIs "string" $dns.port) (not (regexMatch "^[0-9]+$" $dnsPortStr)) (lt (int $dns.port) 1) (gt (int $dns.port) 65535) -}}
+{{- fail "networkPolicy.dnsEgress[*].port must be an integer between 1 and 65535" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (kindIs "map" .Values.podAnnotations) (or (hasKey .Values.podAnnotations "checksum/config") (hasKey .Values.podAnnotations "checksum/tls")) -}}
+{{- fail "podAnnotations must not override reserved keys checksum/config or checksum/tls" -}}
+{{- end -}}
+{{- range $crdName := list "csidriverconfigs.ate.dev" "sandboxconfigs.ate.dev" "workerpools.ate.dev" -}}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" $crdName -}}
+{{- if $crd -}}
+{{- $hasV1 := false -}}
+{{- range $v := $crd.spec.versions -}}
+{{- if and (eq $v.name "v1") $v.served -}}
+{{- $hasV1 = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $hasV1 -}}
+{{- fail (printf "Existing CRD %s does not serve ate.dev/v1 (likely left over from v0.4.0); delete the stale ate.dev CRDs (kubectl delete crd csidriverconfigs.ate.dev sandboxconfigs.ate.dev workerpools.ate.dev) before reinstalling" $crdName) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.tls.existingBundleSecret -}}
 {{- $bundle := lookup "v1" "Secret" .Release.Namespace .Values.tls.existingBundleSecret -}}
 {{- if $bundle -}}
+{{- $bundleData := default (dict) $bundle.data -}}
 {{- range $key := list "bundle.pem" "ca.crt" "auth.yaml" "empty.json" -}}
-{{- if not (get $bundle.data $key) -}}
+{{- if not (get $bundleData $key) -}}
 {{- fail (printf "tls.existingBundleSecret is missing required nonempty key %s" $key) -}}
 {{- end -}}
+{{- end -}}
+{{- if contains "actorIdentityJWTProvider" (get $bundleData "auth.yaml" | b64dec) -}}
+{{- fail "tls.existingBundleSecret auth.yaml contains obsolete actorIdentityJWTProvider which is rejected by agent-substrate v1.0.1" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

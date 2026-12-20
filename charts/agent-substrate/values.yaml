@@ -7,6 +7,40 @@ global:
   tls:
     useOcpServingCert: false
 
+imagePullSecrets: []
+podAnnotations: {}
+
+# Set runAsUser, runAsGroup, and fsGroup to null for OpenShift restricted-v2 SCC.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+networkPolicy:
+  dnsEgress:
+    - namespace: kube-system
+      port: 53
+    - namespace: openshift-dns
+      port: 5353
+
+objectstorePlugin:
+  image:
+    repository: ghcr.io/agent-director/objectstore-plugin
+    pullPolicy: Always
+  resources:
+    limits:
+      cpu: 200m
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  socketVolume:
+    medium: Memory
+    sizeLimit: 1Mi
+
 ateapi:
   replicaCount: 1
   service:
@@ -17,10 +51,35 @@ ateapi:
   resources:
     limits:
       cpu: 200m
-      memory: 256Mi
+      memory: 512Mi
     requests:
       cpu: 100m
       memory: 128Mi
+  logging:
+    level: "info"
+  authz:
+    bootstrapOwners: []
+  actorJwtIssuer: ""
+  # Bucket host must equal rustfs.snapshotBucket in charts/platform/values.yaml.
+  snapshotLocation: "s3://substrate-snapshots"
+  # Sizes ateapi's shared read/write pool (also used by embedded OpenFGA).
+  # Upstream defaults to max(4, runtime.NumCPU()), where NumCPU reflects host cores;
+  # ateapi holds poolMaxConns + 6 fixed connections (owner 2 + watch 3 + probe 1)
+  # against Spilo's max_connections (100). Minimum supported value is 4.
+  postgres:
+    poolMaxConns: 8
+  # trustDomain applies to the 4 explicit SPIFFE ID flags below; upstream v1.0.1 pins atelet to cluster.local.
+  spiffe:
+    trustDomain: "cluster.local"
+    controllerId: ""
+    apiServerSidecarId: ""
+    egressGatewayIds: []
+    ingressRouterId: ""
+    ateletServiceAccount: "atelet"
+  drain:
+    delay: "13s"
+    timeout: "15s"
+  terminationGracePeriodSeconds: 40
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -30,6 +89,7 @@ atecontroller:
   image:
     repository: ghcr.io/agent-director/atecontroller
     pullPolicy: Always
+  dnsEgressPolicy: "enforce-in-atunnel"
   resources:
     limits:
       cpu: 200m
@@ -61,6 +121,20 @@ tls:
   # Supply a preassembled Secret with bundle.pem, ca.crt, auth.yaml, empty.json.
   # bundle.pem: PKCS#8 PRIVATE KEY, leaf certificate, then CA certificates.
   existingBundleSecret: ""
+  ateletClientCredBundlePath: "/etc/tls/bundle.pem"
+
+# egress is the opt-in NetworkPolicy peer for an in-cluster OTLP collector Service;
+# the chart's default-deny policy otherwise drops OTLP traffic silently.
+otel:
+  metricsExporter: "prometheus"
+  tracesExporter: "none"
+  otlpEndpoint: ""
+  egress:
+    namespace: ""
+    port: 4317
+
+admissionPolicy:
+  enabled: true
 
 platformNamespace: platform
 

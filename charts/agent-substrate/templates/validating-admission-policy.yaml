@@ -1,0 +1,32 @@
+{{- if .Values.admissionPolicy.enabled }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "agent-substrate.admissionPolicyName" . }}
+  labels:
+    {{- include "agent-substrate.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["ate.dev"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["sandboxconfigs"]
+  validations:
+    - expression: "object.spec.sandboxClass != 'gvisor' || object.spec.versions.all(v, has(v.assets) && size(v.assets) > 0 && v.assets.all(arch, 'gvisor' in v.assets[arch]))"
+      message: "a gvisor SandboxConfig must define a 'gvisor' (release tarball) asset for every architecture of every version under spec.versions[].assets"
+    - expression: "object.spec.sandboxClass != 'microvm' || object.spec.versions.all(v, has(v.assets) && size(v.assets) > 0 && v.assets.all(arch, ['cloud-hypervisor', 'virtiofsd', 'kata-kernel', 'kata-image'].all(name, name in v.assets[arch])))"
+      message: "a microvm SandboxConfig must define cloud-hypervisor, virtiofsd, kata-kernel, and kata-image assets for every architecture of every version under spec.versions[].assets"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "agent-substrate.admissionPolicyName" . }}
+  labels:
+    {{- include "agent-substrate.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "agent-substrate.admissionPolicyName" . }}
+  validationActions: ["Deny"]
+{{- end }}

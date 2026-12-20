@@ -69,6 +69,58 @@ If release name contains chart name it will be used as a full name.
 {{- define "agent-substrate.credentialSecret" -}}
 {{- default (include "agent-substrate.tlsSecret" .) .Values.tls.existingBundleSecret -}}
 {{- end -}}
+{{- define "agent-substrate.apiConfigName" -}}
+{{- include "agent-substrate.resourceName" (dict "root" . "component" "apiconfig") -}}
+{{- end -}}
+{{- define "agent-substrate.admissionPolicyName" -}}
+{{- include "agent-substrate.resourceName" (dict "root" . "component" "sandboxconfig-assets") -}}
+{{- end -}}
+{{- define "agent-substrate.actorJwtIssuer" -}}
+{{- if .Values.ateapi.actorJwtIssuer -}}
+{{- .Values.ateapi.actorJwtIssuer -}}
+{{- else -}}
+{{- printf "https://%s.%s.svc" (include "agent-substrate.resourceName" (dict "root" . "component" "idp")) .Release.Namespace -}}
+{{- end -}}
+{{- end -}}
+{{- define "agent-substrate.bootstrapOwners" -}}
+{{- if .Values.ateapi.authz.bootstrapOwners -}}
+{{- .Values.ateapi.authz.bootstrapOwners | join "," -}}
+{{- else -}}
+{{- printf "system:serviceaccount:%s:%s-admin" .Release.Namespace (include "agent-substrate.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+{{- define "agent-substrate.controllerSpiffeId" -}}
+{{- default (printf "spiffe://%s/ns/%s/sa/%s-controller" .Values.ateapi.spiffe.trustDomain .Release.Namespace (include "agent-substrate.fullname" .)) .Values.ateapi.spiffe.controllerId -}}
+{{- end -}}
+{{- define "agent-substrate.apiServerSidecarSpiffeId" -}}
+{{- default (printf "spiffe://%s/ns/%s/sa/%s-api" .Values.ateapi.spiffe.trustDomain .Release.Namespace (include "agent-substrate.fullname" .)) .Values.ateapi.spiffe.apiServerSidecarId -}}
+{{- end -}}
+{{- define "agent-substrate.egressGatewaySpiffeIds" -}}
+{{- if .Values.ateapi.spiffe.egressGatewayIds -}}
+{{- .Values.ateapi.spiffe.egressGatewayIds | toJson -}}
+{{- else -}}
+{{- list (printf "spiffe://%s/ns/%s/sa/atenet-egress" .Values.ateapi.spiffe.trustDomain .Release.Namespace) | toJson -}}
+{{- end -}}
+{{- end -}}
+{{- define "agent-substrate.ingressRouterSpiffeId" -}}
+{{- default (printf "spiffe://%s/ns/%s/sa/atenet-router" .Values.ateapi.spiffe.trustDomain .Release.Namespace) .Values.ateapi.spiffe.ingressRouterId -}}
+{{- end -}}
+{{- define "agent-substrate.podSecurityContext" -}}
+runAsNonRoot: {{ .Values.podSecurityContext.runAsNonRoot }}
+{{- if not (kindIs "invalid" .Values.podSecurityContext.runAsUser) }}
+runAsUser: {{ int .Values.podSecurityContext.runAsUser }}
+{{- end }}
+{{- if not (kindIs "invalid" .Values.podSecurityContext.runAsGroup) }}
+runAsGroup: {{ int .Values.podSecurityContext.runAsGroup }}
+{{- end }}
+{{- if not (kindIs "invalid" .Values.podSecurityContext.fsGroup) }}
+fsGroup: {{ int .Values.podSecurityContext.fsGroup }}
+{{- end }}
+{{- with .Values.podSecurityContext.seccompProfile }}
+seccompProfile:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
 {{/*
 Resolve chart-managed TLS data once per render. Helm shares this chart's root
 context across its templates; cache there, not in persisted/user-supplied Values.
@@ -81,7 +133,15 @@ The Secret and both rollout checksums must consume the same issued credentials.
 {{- $caCert := "" }}
 {{- $tlsCert := "" }}
 {{- $tlsKey := "" }}
-{{- if and $secret (hasPrefix (printf "-----BEGIN %s-----" "PRIVATE KEY") (index $secret.data "tls.key" | default "" | b64dec | trim)) }}
+{{- $retainedValid := false }}
+{{- if and $secret $secret.data }}
+{{- if and (index $secret.data "tls.crt") (index $secret.data "tls.key") (index $secret.data "ca.crt") }}
+{{- if hasPrefix (printf "-----BEGIN %s-----" "PRIVATE KEY") (index $secret.data "tls.key" | b64dec | trim) }}
+{{- $retainedValid = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $retainedValid }}
 {{- $retained := buildCustomCert (index $secret.data "tls.crt") (index $secret.data "tls.key") }}
 {{- $caCert = index $secret.data "ca.crt" | b64dec }}
 {{- $tlsCert = $retained.Cert }}
@@ -94,17 +154,28 @@ The Secret and both rollout checksums must consume the same issued credentials.
 {{- $tlsCert = $cert.Cert }}
 {{- $tlsKey = $cert.Key }}
 {{- end }}
+{{- $authConfig := dict "jwtProviders" (list (dict "name" "cluster-idp" "issuer" (include "agent-substrate.actorJwtIssuer" .) "audiences" (list "agent-substrate") "certificateAuthorityFile" "/etc/tls/ca.crt")) }}
 {{- $data := dict
       "bundle.pem" (printf "%s\n%s\n%s" $tlsKey $tlsCert $caCert | b64enc)
       "ca.crt" ($caCert | b64enc)
       "tls.crt" ($tlsCert | b64enc)
       "tls.key" ($tlsKey | b64enc)
-      "jwt.pem" ("{}" | b64enc)
       "empty.json" ("{}" | b64enc)
-      "auth.yaml" ("actorIdentityJWTProvider: \"dummy\"\njwtProviders:\n- name: \"dummy\"\n  issuer: \"https://dummy\"\n  audiences: [\"dummy\"]\n" | b64enc) }}
+      "auth.yaml" ($authConfig | toYaml | b64enc) }}
 {{- $_ := set . "_agentSubstrateTLSData" $data }}
 {{- end -}}
 {{- get . "_agentSubstrateTLSData" | toJson -}}
+{{- end -}}
+
+{{- define "agent-substrate.tlsChecksum" -}}
+{{- if and (not .Values.global.tls.useOcpServingCert) (not .Values.tls.existingBundleSecret) -}}
+{{- include "agent-substrate.tlsData" . | sha256sum -}}
+{{- else if .Values.tls.existingBundleSecret -}}
+{{- $bundle := lookup "v1" "Secret" .Release.Namespace .Values.tls.existingBundleSecret -}}
+{{- if and $bundle $bundle.data -}}
+{{- (dict "bundle.pem" (index $bundle.data "bundle.pem") "ca.crt" (index $bundle.data "ca.crt") "auth.yaml" (index $bundle.data "auth.yaml") "empty.json" (index $bundle.data "empty.json")) | toJson | sha256sum -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "agent-substrate.databaseCredential" -}}
@@ -140,3 +211,53 @@ Dynamically resolve Kubernetes API Server Egress CIDRs
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- define "agent-substrate.dnsEgress" -}}
+{{- range $i, $e := .Values.networkPolicy.dnsEgress -}}
+{{- if $i }}{{ "\n" }}{{ end -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $e.namespace | quote }}
+  ports:
+    - protocol: UDP
+      port: {{ int $e.port }}
+    - protocol: TCP
+      port: {{ int $e.port }}
+{{- end -}}
+{{- end -}}
+
+{{- define "agent-substrate.otlpEgress" -}}
+{{- if and .Values.otel.otlpEndpoint .Values.otel.egress.namespace -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ .Values.otel.egress.namespace | quote }}
+  ports:
+    - protocol: TCP
+      port: {{ int .Values.otel.egress.port }}
+{{- end -}}
+{{- end -}}
+
+{{- define "agent-substrate.otelCommonEnv" -}}
+- name: POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+- name: POD_UID
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.uid
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)
+- name: OTEL_TRACES_EXPORTER
+  value: {{ .Values.otel.tracesExporter | quote }}
+{{- if .Values.otel.otlpEndpoint }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ .Values.otel.otlpEndpoint | quote }}
+{{- end }}
+{{- end -}}
