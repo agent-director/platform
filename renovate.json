@@ -3,6 +3,11 @@
   "description": [
     "Managed by khepri-deps/renovate — global config provides weekly Monday schedule, 14-day release cooldown, and vulnerability alert bypass."
   ],
+  "pep723": {
+    "managerFilePatterns": [
+      "/^tools/scripts/.*\\.py$/"
+    ]
+  },
   "packageRules": [
     {
       "matchDatasources": [
@@ -38,7 +43,7 @@
       ],
       "postUpgradeTasks": {
         "commands": [
-          "mise exec -- uv run --locked tools/scripts/update-crds.py all"
+          "khepri-run-verified-script tools/scripts/update-crds.py all"
         ],
         "fileFilters": [
           "charts/agent-substrate/Chart.yaml",
@@ -47,6 +52,22 @@
         ],
         "executionMode": "update"
       }
+    },
+    {
+      "description": [
+        "tools/scripts/update-crds.py is SHA-256 pinned in khepri-deps/renovate; isolate PEP 723 dependency bumps with manual review so update-crds.py.lock and the central verified-scripts.json hash are updated together."
+      ],
+      "matchManagers": [
+        "pep723"
+      ],
+      "matchFileNames": [
+        "tools/scripts/update-crds.py"
+      ],
+      "groupName": "update-crds-deps",
+      "automerge": false,
+      "prBodyNotes": [
+        "Updating PEP 723 dependencies in `tools/scripts/update-crds.py` makes `tools/scripts/update-crds.py.lock` stale and changes the script's SHA-256 digest. Before merging, run `mise exec -- uv lock --script tools/scripts/update-crds.py` to refresh the lockfile; after merging, update the pinned SHA-256 in `khepri-deps/renovate` (`.github/scripts/verified-scripts.json`)."
+      ]
     },
     {
       "description": [
