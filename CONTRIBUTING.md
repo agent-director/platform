@@ -28,8 +28,8 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 ### Scopes
 - `workspace`: Python `uv` workspaces, `pnpm` workspace configuration, lockfiles
 - `layout`: Repository directory structure and package relocations
-- `nx`: Nx build graph (`nx.json`, `project.json`), task orchestration, `nx-mcp`
-- `dx`: Developer experience, Graphify code intelligence, editor/MCP tooling
+- `nx`: Nx build graph (`nx.json`, `project.json`), task orchestration
+- `dx`: Developer experience, Ripwire code intelligence, editor/MCP tooling
 - `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`)
 - `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks
 - `sandbox-exec`: In-sandbox Robyn execution daemon (`apps/sandbox-exec`)
@@ -71,10 +71,10 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `fetch-graphify-brain.sh`, `images.py`, `update-crds.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `update-crds.py`).
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s, cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
-Root `mise.toml` and `mise.lock` select the toolchain (including `biome`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
+Root `mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
 
 ## Tooling & Execution
 
@@ -85,7 +85,7 @@ Use `mise exec --` (or `make` targets) so commands have the same selected tools,
 - CI parity: `make ci` (`make nx-ci` then `make lint-residual`)
 - Format only: `make format` (pinned Prek formatting hook); `ruff format --check` runs as the Nx `format-check` target
 - Nx owns `lint`, `format-check`, `typecheck`, `test` and `build` as exact-input cached tasks. `make typecheck`, `make test`, `make pytest-unit` (without `PYTEST_ARGS`), `make build-frontend`, `make nx-ci` and `make nx-affected` run through Nx; pass `--skip-nx-cache` to `nx` to force a fresh run. Prek still owns the fixers and the gates Nx does not cover; CI runs `make lint-residual`, which skips the hooks (`NX_OWNED_HOOKS` in the `Makefile`) that Nx already runs.
-- Code intelligence: `make graphify` (or `make graphify-fetch`)
+- Code intelligence: `make map`, `make quality-delta`, `make quality-panel`, `make test-gate`
 
 `prek.toml` configures 8 `pre-commit-hooks` (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`) and 16 `local` hooks (`actions-lock`, `check-helm-deps`, `ruff`, `ruff-format`, `biome`, `gitleaks`, `actionlint`, `hadolint`, `checkov`, `kube-linter`, `typecheck`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`) — 24 configured hooks total (22 on the default `pre-commit` stage and 2, `trivy-fs` and `trivy-ci-parity`, on the `pre-push`/`manual` stage) across parallel priority tiers (`0`: `trailing-whitespace`, `end-of-file-fixer`, `actions-lock`, `check-helm-deps`, `ruff`; `1`: `ruff-format`, `biome`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`, `actionlint`, `hadolint`, `typecheck`, `gitleaks`, `checkov`, `kube-linter`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`).
 

@@ -4,7 +4,6 @@ packages:
 strictDepBuilds: true
 allowBuilds:
   nx: false
-  nx-mcp: false
   msw: false
 minimumReleaseAge: 2880
 minimumReleaseAgeExclude:

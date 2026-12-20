@@ -11,9 +11,6 @@ importers:
       nx:
         specifier: 24.0.6
         version: 24.0.6
-      nx-mcp:
-        specifier: 0.25.0
-        version: 0.25.0
 
   apps/ui:
     dependencies:
@@ -863,10 +860,6 @@ packages:
   npm-run-path@4.0.1:
     resolution: {integrity: sha512-S48WzZW777zhNIrn7gxOlISNAqi9ZC/uQFnRdbeIHhZhCA6UqpkOT8T1G7BvfdgP4Er8gF4sUbaS0i7QvIfCWw==}
     engines: {node: '>=8'}
-
-  nx-mcp@0.25.0:
-    resolution: {integrity: sha512-pSERsq6Cz1Yz5kddGZgTw8Cr3lyA4+YYEh4VLCYr1dfgBTzY3PtLs2uXr4O0W49ipvnM+v6lfKniyDurrVX4UA==}
-    hasBin: true
 
   nx@24.0.6:
     resolution: {integrity: sha512-d/8V/yPOqAYPjtbwydBrzlksQ72eWr+Hw5TJoMuyIwF5KJH0xr2OCCzUlxIAxpe20cZKDk5ftGEspZ2Si7wgsg==}
@@ -1734,8 +1727,6 @@ snapshots:
   npm-run-path@4.0.1:
     dependencies:
       path-key: 3.1.1
-
-  nx-mcp@0.25.0: {}
 
   nx@24.0.6:
     dependencies:

@@ -43,7 +43,6 @@
         "{workspaceRoot}/pnpm-lock.yaml",
         "{workspaceRoot}/nx.json",
         "{workspaceRoot}/.nxignore",
-        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.gitignore",
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",

@@ -11,8 +11,6 @@ NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,repo-tests
 # Prek hooks whose checks are owned by cached Nx targets; `lint-residual` skips them in CI.
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).
 NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform kube-linter checkov
-GRAPHIFY := $(RUN) uv run --locked --only-group graphify graphify
-GRAPHIFY_BACKEND ?= none
 # renovate: datasource=pypi depName=checkov
 CHECKOV_VERSION ?= 3.3.26
 KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location default -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
@@ -33,7 +31,7 @@ PYTEST_ARGS ?=
 export CLUSTER_NAME KUBE_CONTEXT KUBECONFIG NAMESPACE RELEASE_NAME SUBSTRATE_NAMESPACE
 export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE
 
-.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci graphify graphify-fetch
+.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate
 .PHONY: cluster-up cluster-down check-cluster deploy teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube check-helm-deps update-schemas check-schema
 .PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local actions-lock verify-actions-lock
@@ -46,6 +44,7 @@ help:
 	  'teardown [CLUSTER_NAME=platform-dev] (owned local kind cluster only)'
 
 setup:
+	@mkdir -p .cache
 	$(MISE) install --locked
 	$(RUN) uv sync --locked --all-packages
 	$(RUN) pnpm install --frozen-lockfile
@@ -94,21 +93,21 @@ nx-ci:
 
 ci: nx-ci lint-residual
 
-graphify:
-	@if [[ "$(GRAPHIFY_BACKEND)" != "none" ]]; then \
-	  GRAPHIFY_BACKEND="$(GRAPHIFY_BACKEND)" $(GRAPHIFY) extract . --backend "$(GRAPHIFY_BACKEND)" && \
-	  GRAPHIFY_BACKEND="$(GRAPHIFY_BACKEND)" $(GRAPHIFY) cluster-only . --no-viz --backend "$(GRAPHIFY_BACKEND)"; \
-	else \
-	  if [[ -f graphify-out/graph.json && -f graphify-out/manifest.json ]]; then \
-	    GRAPHIFY_BACKEND=none $(GRAPHIFY) update .; \
-	  else \
-	    GRAPHIFY_BACKEND=none $(GRAPHIFY) extract . --code-only; \
-	  fi && \
-	  GRAPHIFY_BACKEND=none $(GRAPHIFY) cluster-only . --no-viz --no-label; \
-	fi
+map:
+	@mkdir -p .cache
+	$(RUN) ripwire . --legend=dict --top-k=25
 
-graphify-fetch:
-	./tools/scripts/fetch-graphify-brain.sh
+quality-delta:
+	@mkdir -p .cache
+	$(RUN) ripwire . --quality-delta --legend=dict
+
+quality-panel:
+	@mkdir -p .cache
+	$(RUN) ripwire . --quality-panel --ignore-tests --limit=15 --legend=dict
+
+test-gate:
+	@mkdir -p .cache
+	$(RUN) ripwire . --test-gate --legend=dict
 
 cluster-up:
 	./tools/scripts/deploy.sh cluster-up

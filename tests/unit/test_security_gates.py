@@ -2,14 +2,12 @@
 
 import functools
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -30,19 +28,22 @@ def _synthetic_token() -> str:
 
 @functools.cache
 def _tool_binary(tool: str) -> str:
+    if shutil.which("mise") is not None:
+        result = subprocess.run(
+            ["mise", "which", tool],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        resolved = result.stdout.strip()
+        if result.returncode == 0 and resolved and Path(resolved).is_file():
+            return resolved
     executable = shutil.which(tool)
-    if executable is not None and Path(executable).is_file():
-        return executable
-    result = subprocess.run(
-        ["mise", "exec", "--", "which", tool],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
+    assert executable is not None and Path(executable).is_file(), (
+        f"Missing tool: {tool}"
     )
-    resolved = result.stdout.strip()
-    assert Path(resolved).is_file(), result.stdout + result.stderr
-    return resolved
+    return executable
 
 
 @pytest.fixture(scope="session")
@@ -174,7 +175,6 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
         "hack",
         ".claude",
         ".nx",
-        "graphify-out",
         "apps/ui/node_modules",
         "apps/ui/.cache",
         "apps/ui/.next",
@@ -187,14 +187,14 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
     assert pnpm_ws["packages"] == ["apps/ui"]
     assert pnpm_ws["strictDepBuilds"] is True
     assert pnpm_ws["minimumReleaseAge"] == 2880
-    assert pnpm_ws["allowBuilds"] == {"nx": False, "nx-mcp": False, "msw": False}
+    assert pnpm_ws["allowBuilds"] == {"nx": False, "msw": False}
     assert not (ROOT / "apps/ui/pnpm-workspace.yaml").exists()
     assert not (ROOT / "apps/ui/pnpm-lock.yaml").exists()
     assert (ROOT / "pnpm-lock.yaml").is_file()
 
     root_pkg = json.loads((ROOT / "package.json").read_text())
     assert "nx" in root_pkg["devDependencies"]
-    assert "nx-mcp" in root_pkg["devDependencies"]
+    assert "nx-mcp" not in root_pkg["devDependencies"]
     ui_pkg = json.loads((ROOT / "apps/ui/package.json").read_text())
     assert "nx" not in ui_pkg.get("devDependencies", {})
     assert "nx-mcp" not in ui_pkg.get("devDependencies", {})
@@ -209,7 +209,6 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
         ".claude/",
         ".mcp.json",
         ".nx/",
-        "graphify-out/",
         "apps/ui/.next/",
         "apps/ui/next-env.d.ts",
         "apps/ui/tsconfig.tsbuildinfo",
@@ -225,7 +224,6 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
         ".claude",
         ".mcp.json",
         ".nx/",
-        "graphify-out/",
         "hack",
     } <= dockerignore_lines
     assert not any(line.startswith("frontend/") for line in dockerignore_lines)
@@ -530,7 +528,6 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         ".mcp.json",
         ".cache/",
         ".venv/",
-        "graphify-out/",
         "charts/*/charts/",
     } <= nxignore
     assert ".schemas/" not in nxignore
@@ -591,7 +588,6 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/pnpm-lock.yaml",
         "{workspaceRoot}/nx.json",
         "{workspaceRoot}/.nxignore",
-        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.gitignore",
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
@@ -738,53 +734,6 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert buildkitd_config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
 
 
-def test_graphify_ignore_makefile_and_workflow_security() -> None:
-    graphify_ignore = {
-        line.strip()
-        for line in (ROOT / ".graphifyignore").read_text().splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    }
-    assert {
-        "hack/**",
-        ".claude/**",
-        ".mcp.json",
-        ".env*",
-        ".secrets.baseline",
-        ".cache/**",
-        ".venv/**",
-        "**/node_modules/**",
-        ".nx/**",
-        "graphify-out/**",
-        "charts/*/charts/**",
-        ".schemas/**",
-        "apps/ui/.next/**",
-    } <= graphify_ignore
-
-    makefile = (ROOT / "Makefile").read_text()
-    assert (
-        "GRAPHIFY := $(RUN) uv run --locked --only-group graphify graphify" in makefile
-    )
-    assert "GRAPHIFY_BACKEND ?= none" in makefile
-    assert "graphify:" in makefile
-
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/graphify-brain-refresh.yaml").read_text()
-    )
-    assert workflow["concurrency"] == {
-        "group": "graphify-brain-refresh",
-        "cancel-in-progress": False,
-    }
-    assert workflow["permissions"] == {}
-    job = workflow["jobs"]["refresh-brain"]
-    assert job["permissions"] == {"contents": "write"}
-    checkout_step = next(
-        step
-        for step in job["steps"]
-        if str(step.get("uses", "")).startswith("actions/checkout@")
-    )
-    assert checkout_step["with"]["persist-credentials"] is False
-
-
 def test_monorepo_documentation_scopes_and_paths() -> None:
     contributing = (ROOT / "CONTRIBUTING.md").read_text()
     for scope in (
@@ -808,164 +757,6 @@ def test_monorepo_documentation_scopes_and_paths() -> None:
         "tools/scripts",
     ):
         assert module_path in readme
-
-
-def _write_graphify_bundle(
-    bundle_path: Path,
-    *,
-    graph: dict[str, Any] | None = None,
-    metadata: dict[str, Any] | None = None,
-    extra_member_name: str | None = None,
-) -> None:
-    members: dict[str, bytes] = {
-        "graph.json": json.dumps(
-            {"nodes": [{"id": "n1"}], "links": []} if graph is None else graph
-        ).encode(),
-        "metadata.json": json.dumps(
-            {
-                "source_sha": "deadbeef",
-                "graphify_version": "0.9.92",
-                "generated_at": "2026-10-19T00:00:00Z",
-            }
-            if metadata is None
-            else metadata
-        ).encode(),
-    }
-    if extra_member_name is not None:
-        members[extra_member_name] = b"untrusted"
-    with tarfile.open(bundle_path, "w:gz") as archive:
-        for name, payload in members.items():
-            info = tarfile.TarInfo(name=name)
-            info.size = len(payload)
-            archive.addfile(info, io.BytesIO(payload))
-
-
-def _run_fetch_graphify_brain(
-    project_dir: Path, bundle_source: Path | None
-) -> subprocess.CompletedProcess[str]:
-    bin_dir = project_dir.parent / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    gh_stub = bin_dir / "gh"
-    if bundle_source is None:
-        gh_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-    else:
-        gh_stub.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            'out=""\n'
-            "while [[ $# -gt 0 ]]; do\n"
-            '  if [[ "$1" == "--output" ]]; then out="$2"; shift 2; else shift; fi\n'
-            "done\n"
-            f'cp "{bundle_source}" "$out"\n',
-            encoding="utf-8",
-        )
-    gh_stub.chmod(0o755)
-    env = os.environ.copy()
-    env["GRAPHIFY_PROJECT_DIR"] = str(project_dir)
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    return subprocess.run(
-        ["bash", str(ROOT / "tools/scripts/fetch-graphify-brain.sh")],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-@pytest.mark.parametrize(
-    ("case", "should_hydrate"),
-    [
-        ("valid_exact_version", True),
-        ("valid_newer_version", True),
-        ("null_version", False),
-        ("literal_null_string_version", False),
-        ("older_version", False),
-        ("invalid_graph_schema", False),
-        ("path_traversal_member", False),
-        ("download_failure", False),
-    ],
-)
-def test_fetch_graphify_brain_hook_hydrates_valid_bundle_and_fails_open_on_invalid(
-    tmp_path: Path, case: str, should_hydrate: bool
-) -> None:
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    existing = project_dir / "graphify-out"
-    existing.mkdir()
-    (existing / "sentinel.txt").write_text("preserve-me", encoding="utf-8")
-
-    bundle_path: Path | None = tmp_path / "source-bundle.tar.gz"
-    if case == "valid_exact_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(bundle_path)
-    elif case == "valid_newer_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "0.10.0",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "null_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": None,
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "literal_null_string_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "null",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "older_version":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            metadata={
-                "source_sha": "deadbeef",
-                "graphify_version": "0.9.91",
-                "generated_at": "2026-10-19T00:00:00Z",
-            },
-        )
-    elif case == "invalid_graph_schema":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            graph={"nodes": "not-an-array", "links": []},
-        )
-    elif case == "path_traversal_member":
-        assert bundle_path is not None
-        _write_graphify_bundle(
-            bundle_path,
-            extra_member_name="../escaped.txt",
-        )
-    elif case == "download_failure":
-        bundle_path = None
-
-    result = _run_fetch_graphify_brain(project_dir, bundle_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    staging_root = project_dir / ".cache/graphify-brain"
-    assert not staging_root.exists() or list(staging_root.iterdir()) == []
-    assert not (project_dir / "escaped.txt").exists()
-
-    if should_hydrate:
-        assert (existing / "graph.json").is_file()
-        assert (existing / "metadata.json").is_file()
-        assert not (existing / "sentinel.txt").exists()
-    else:
-        assert (existing / "sentinel.txt").read_text(encoding="utf-8") == "preserve-me"
 
 
 def test_ui_msw_server_and_handlers_match_dashboard_and_unified_api_contracts() -> None:
@@ -1274,3 +1065,204 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     )
     assert unknown.returncode == 2
     assert "ERROR: Unknown image selection: does-not-exist" in unknown.stderr
+
+
+def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
+    mise_cfg = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    min_version = tuple(int(part) for part in mise_cfg["min_version"].split("."))
+    assert min_version >= (2026, 10, 8)
+    assert mise_cfg["env"]["RIPWIRE_CACHE_DIR"] == "{{ config_root }}/.cache"
+
+    expected_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
+    assert mise_cfg["settings"]["lockfile_platforms"] == expected_platforms
+
+    tools_cfg = mise_cfg["tools"]
+    assert "github:redhat-et/ripwire" in tools_cfg
+    ripwire_version = tools_cfg["github:redhat-et/ripwire"]
+    assert isinstance(ripwire_version, str) and bool(ripwire_version.strip())
+
+    mise_lock = tomllib.loads((ROOT / "mise.lock").read_text(encoding="utf-8"))
+    entries = mise_lock["tools"]["github:redhat-et/ripwire"]
+    assert isinstance(entries, list) and len(entries) == 1
+    entry = entries[0]
+    assert isinstance(entry, dict)
+    assert entry["version"] == ripwire_version
+    assert entry["backend"] == "github:redhat-et/ripwire"
+    assert entry.get("unsupported_platforms", []) == []
+
+    for platform in expected_platforms:
+        checksum = entry[f"platforms.{platform}"]["checksum"]
+        assert isinstance(checksum, str) and bool(checksum.strip())
+
+    makefile_text = (ROOT / "Makefile").read_text(encoding="utf-8")
+    setup_match = re.search(
+        r"^setup:\n((?:\t[^\n]*\n?)+)",
+        makefile_text,
+        flags=re.MULTILINE,
+    )
+    assert setup_match is not None, "Missing Makefile target: setup"
+    setup_lines = [line.lstrip("\t") for line in setup_match.group(1).splitlines()]
+    assert "@mkdir -p .cache" in setup_lines
+    phony_targets = {
+        token
+        for line in re.findall(r"^\.PHONY:\s*(.+)$", makefile_text, flags=re.MULTILINE)
+        for token in line.split()
+    }
+    expected_targets = {
+        "map": "$(RUN) ripwire . --legend=dict --top-k=25",
+        "quality-delta": "$(RUN) ripwire . --quality-delta --legend=dict",
+        "quality-panel": "$(RUN) ripwire . --quality-panel --ignore-tests --limit=15 --legend=dict",
+        "test-gate": "$(RUN) ripwire . --test-gate --legend=dict",
+    }
+    assert set(expected_targets).issubset(phony_targets)
+    for target, expected_cmd in expected_targets.items():
+        match = re.search(
+            rf"^{re.escape(target)}:\n((?:\t[^\n]*\n?)+)",
+            makefile_text,
+            flags=re.MULTILINE,
+        )
+        assert match is not None, f"Missing Makefile target: {target}"
+        recipe_lines = [line.lstrip("\t") for line in match.group(1).splitlines()]
+        assert recipe_lines == ["@mkdir -p .cache", expected_cmd]
+
+    assert not re.search(
+        r"^\s*graphify(?:-fetch)?\s*:", makefile_text, flags=re.MULTILINE
+    )
+    assert not re.search(
+        r"^\s*GRAPHIFY(?:_BACKEND)?\s*[:?]?=", makefile_text, flags=re.MULTILINE
+    )
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "graphify" not in pyproject["dependency-groups"]
+    assert (
+        "graphify-out"
+        not in pyproject["tool"]["pytest"]["ini_options"]["norecursedirs"]
+    )
+    assert "graphify-out/**" not in pyproject["tool"]["pyrefly"]["project-excludes"]
+
+    for removed_path in (
+        ".graphifyignore",
+        ".github/workflows/graphify-brain-refresh.yaml",
+        "tools/scripts/fetch-graphify-brain.sh",
+    ):
+        assert not (ROOT / removed_path).exists(), f"{removed_path} should be removed"
+
+    root_pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    assert "nx-mcp" not in root_pkg["devDependencies"]
+    assert "nx" in root_pkg["devDependencies"]
+
+    pnpm_ws = yaml.safe_load((ROOT / "pnpm-workspace.yaml").read_text(encoding="utf-8"))
+    assert "nx-mcp" not in pnpm_ws["allowBuilds"]
+
+
+def test_ripwire_makefile_targets_execute_and_propagate_exit_codes(
+    tmp_path: Path,
+) -> None:
+    ripwire_bin = _tool_binary("ripwire")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+
+    shutil.copy2(ROOT / "Makefile", repo / "Makefile")
+    (repo / "pkg").mkdir()
+    (repo / "pkg/math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n\n"
+        "def multiply(a: int, b: int) -> int:\n"
+        "    return a * b\n",
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests/test_math_ops.py").write_text(
+        "from pkg.math_ops import add\n\n\n"
+        "def test_add() -> None:\n"
+        "    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_mise = bin_dir / "mise"
+    fake_mise.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [[ "${1:-}" == "exec" && "${2:-}" == "--" && "${3:-}" == "ripwire" ]]; then\n'
+        "  shift 3\n"
+        '  exec "$REAL_RIPWIRE" "$@"\n'
+        "fi\n"
+        'echo "unexpected mise invocation: $*" >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_mise.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "REAL_RIPWIRE": ripwire_bin,
+        "RIPWIRE_CACHE_DIR": str(repo / ".cache"),
+    }
+
+    def _run_make(target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["make", "-C", str(repo), f"MISE={fake_mise}", target],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert not (repo / ".cache").exists()
+
+    map_proc = _run_make("map")
+    assert map_proc.returncode == 0, map_proc.stdout + map_proc.stderr
+    assert (repo / ".cache/ripwire").is_dir()
+    assert "math_ops.py" in map_proc.stdout
+
+    panel_proc = _run_make("quality-panel")
+    assert panel_proc.returncode == 0, panel_proc.stdout + panel_proc.stderr
+    assert "<quality_panel" in panel_proc.stdout
+    assert "test_math_ops.py" not in panel_proc.stdout
+
+    delta_proc = _run_make("quality-delta")
+    assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    assert "<quality-delta" in delta_proc.stdout
+
+    clean_gate = _run_make("test-gate")
+    assert clean_gate.returncode == 0, clean_gate.stdout + clean_gate.stderr
+
+    (repo / "pkg/math_ops.py").write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b + 0\n\n\n"
+        "def multiply(a: int, b: int) -> int:\n"
+        "    return a * b + 1\n",
+        encoding="utf-8",
+    )
+    # Ripwire exits 4 on open test obligations; GNU Make maps non-zero recipe exits to 2.
+    direct_gate = subprocess.run(
+        [ripwire_bin, ".", "--test-gate", "--legend=dict"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct_gate.returncode == 4, direct_gate.stdout + direct_gate.stderr
+
+    dirty_gate = _run_make("test-gate")
+    assert dirty_gate.returncode == 2, dirty_gate.stdout + dirty_gate.stderr
+    assert "<test-gate" in dirty_gate.stdout
+    assert "test_math_ops.py" in dirty_gate.stdout
+    assert "Error 4" in dirty_gate.stderr

@@ -21,9 +21,6 @@ dev = [
     "types-PyYAML",
     "pytest-xdist==3.8.0",
 ]
-graphify = [
-    "graphifyy[sql]==0.9.92",
-]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "tools"]
@@ -33,7 +30,7 @@ testpaths = [
     "apps/sandbox-exec/tests/unit",
     "libs/contracts/tests/unit",
 ]
-norecursedirs = ["tests/integration", "node_modules", ".nx", "graphify-out"]
+norecursedirs = ["tests/integration", "node_modules", ".nx"]
 timeout = 120
 cache_dir = ".cache/pytest"
 asyncio_default_fixture_loop_scope = "function"
@@ -74,7 +71,7 @@ agent-director-contracts = { workspace = true }
 preset = "strict"
 permissive-ignores = false
 type-ignore-unknown-tag-behavior = "no-effect"
-project-excludes = [".cache/**", ".venv/**", "node_modules/**", "apps/ui/**", "graphify-out/**"]
+project-excludes = [".cache/**", ".venv/**", "node_modules/**", "apps/ui/**"]
 python-interpreter-path = ".venv/bin/python"
 search-path = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "tools", "tools/scripts"]
 check-unannotated-defs = true

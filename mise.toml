@@ -19,11 +19,12 @@ jq = "1.8.2"
 kubeconform = "0.8.0"
 trivy = "0.75.0"
 biome = "2.5.15"
+"github:redhat-et/ripwire" = "0.7.2"
 
 [settings]
 lockfile = true
 locked = true
-lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64", "macos-x64"]
+lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 python.uv_venv_auto = "source"
 python.compile = false
 
@@ -39,6 +40,7 @@ HELM_CACHE_HOME = "{{ config_root }}/.cache/helm/cache"
 HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
+RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
 pnpm_config_store_dir = "{{ config_root }}/.cache/pnpm/store"
 pnpm_config_cache_dir = "{{ config_root }}/.cache/pnpm/cache"
 pnpm_config_state_dir = "{{ config_root }}/.cache/pnpm/state"
