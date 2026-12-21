@@ -1,0 +1,819 @@
+"""Unit tests for tools/scripts/release.py on fixture trees and fixture git repos."""
+
+import difflib
+import json
+import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from scripts import release
+from scripts.release import GitCommit, WorkingTree, read_versions, version_files
+
+ROOT = Path(__file__).absolute().parents[2]
+ZERO = "0.0.0"
+VERSION_LINE = re.compile(r'[+-]\s*"?(app)?[Vv]ersion"?\s*[:=].*')
+
+
+def write(root: Path, path: str, text: str) -> None:
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+
+
+def make_tree(
+    root: Path, version: str = ZERO, *, root_package_version: bool = True
+) -> None:
+    """A workspace with 4 uv projects (one via a glob), 2 npm packages and 2 charts."""
+    write(
+        root,
+        "pyproject.toml",
+        f'[project]\nname = "ws"\nversion = "{version}"\n\n'
+        '[tool.uv.workspace]\nmembers = ["apps/core", "libs/*"]\n',
+    )
+    write(
+        root,
+        "apps/core/pyproject.toml",
+        f'[project]\nname = "core"\nversion = "{version}"\n'
+        'dependencies = [\n    "x",\n]\n\n'
+        '[project.optional-dependencies]\ndev = ["y"]\n\n'
+        '[tool.other]\nversion = "9.9.9"\n',
+    )
+    for name in ("a", "b"):
+        write(
+            root,
+            f"libs/{name}/pyproject.toml",
+            f'[project]\nname = "{name}"\nversion = "{version}"\n',
+        )
+    write(root, "libs/notes/README.md", "not a uv project\n")
+    root_package: dict[str, object] = {"name": "ws", "private": True}
+    if root_package_version:
+        root_package["version"] = version
+    root_package["scripts"] = {"build": "echo"}
+    write(root, "package.json", json.dumps(root_package, indent=2) + "\n")
+    write(
+        root,
+        "pnpm-workspace.yaml",
+        "packages:\n  - apps/ui\n\nminimumReleaseAgeExclude:\n  - next@16.4.5\n",
+    )
+    write(
+        root,
+        "apps/ui/package.json",
+        json.dumps({"name": "ui", "version": version, "private": True}, indent=2)
+        + "\n",
+    )
+    write(root, "next@16.4.5/package.json", "{}\n")
+    write(
+        root,
+        "charts/platform/Chart.yaml",
+        "apiVersion: v2\nname: platform\ntype: application\n"
+        f'version: {version}\nappVersion: "{version}"\n'
+        'annotations:\n  agent-director.io/olm-schema-ref: "abc"\n',
+    )
+    write(
+        root,
+        "charts/substrate/Chart.yaml",
+        "apiVersion: v2\nname: substrate\ntype: application\n"
+        f'version: {version}\nappVersion: "{version}"\n',
+    )
+
+
+def version_values(root: Path) -> set[str | None]:
+    return set(read_versions(WorkingTree(root)).values())
+
+
+@pytest.fixture
+def git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def commit(root: Path, subject: str, body: str = "") -> str:
+    message = f"{subject}\n\n{body}" if body else subject
+    git(root, "commit", "--allow-empty", "-m", message)
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path: Path, git_env: None) -> Path:
+    """A fixture git repository at the baseline version, with one commit."""
+    # tmp_path sits inside this worktree, so only its own .git keeps git away from the real repository.
+    git(tmp_path, "init", "-b", "main")
+    make_tree(tmp_path)
+    git(tmp_path, "add", ".")
+    commit(tmp_path, "chore: baseline")
+    return tmp_path
+
+
+class FakeRunner:
+    def __init__(self, *returncodes: int) -> None:
+        self.calls: list[list[str]] = []
+        self._returncodes = list(returncodes)
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        returncode = self._returncodes.pop(0) if self._returncodes else 0
+        stderr = "boom\n::error::injected" if returncode else ""
+        return subprocess.CompletedProcess(list(argv), returncode, "", stderr)
+
+
+# --- parse_version and error output ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "parsed"),
+    [("0.0.0", (0, 0, 0)), ("1.20.3", (1, 20, 3)), ("10.0.100", (10, 0, 100))],
+)
+def test_parse_version_accepts_strict_versions(
+    text: str, parsed: tuple[int, int, int]
+) -> None:
+    assert release.parse_version(text) == parsed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "1.2",
+        "1.2.3.4",
+        "v1.2.3",
+        " 1.2.3",
+        "1.2.3 ",
+        "01.2.3",
+        "1.2.3-rc1",
+        "1.2.3+build",
+        "1.2.3\n",
+        "1.2.3\nextra",
+        "1.2.x",
+        "١.2.3",
+    ],
+)
+def test_parse_version_rejects_everything_else(text: str) -> None:
+    with pytest.raises(ValueError, match="strict X.Y.Z"):
+        release.parse_version(text)
+
+
+@pytest.mark.parametrize("command", ["bump", "validate"])
+def test_version_argument_errors_are_usage_errors(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main([command, "1.2.3\n"], root=tmp_path)
+    assert raised.value.code == 2
+    assert "strict X.Y.Z" in capsys.readouterr().err
+
+
+def test_one_line_escapes_control_characters() -> None:
+    assert release.one_line("a\nb\r\x1b[0m::x") == "a\\nb\\r\\x1b[0m::x"
+    assert release.one_line("plain text") == "plain text"
+
+
+def test_operational_errors_exit_1_on_one_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert release.main(["check"], root=tmp_path) == 1
+    error = capsys.readouterr().err
+    assert error.startswith("release: ")
+    assert error.count("\n") == 1
+
+
+# --- Source ------------------------------------------------------------------
+
+
+def test_source_implementations_agree(repo: Path) -> None:
+    working = WorkingTree(repo)
+    committed = GitCommit(repo, "HEAD")
+    for pattern in ("libs/*/pyproject.toml", "charts/*/Chart.yaml", "package.json"):
+        assert working.glob(pattern) == committed.glob(pattern)
+    assert working.glob("libs/*/pyproject.toml") == [
+        "libs/a/pyproject.toml",
+        "libs/b/pyproject.toml",
+    ]
+    for path in ("pyproject.toml", "apps/core", "libs/a/pyproject.toml", "nope"):
+        assert working.exists(path) == committed.exists(path)
+    assert not working.exists("apps/core")
+    assert working.read_bytes("package.json") == committed.read_bytes("package.json")
+
+
+def test_source_glob_matches_segment_by_segment(tmp_path: Path) -> None:
+    for path in ("a/b/c.txt", "a/c.txt", "a/b/d/c.txt", "x/b/c.txt"):
+        write(tmp_path, path, "")
+    assert WorkingTree(tmp_path).glob("a/*/c.txt") == ["a/b/c.txt"]
+    assert WorkingTree(tmp_path).glob("*/b/c.txt") == ["a/b/c.txt", "x/b/c.txt"]
+    assert release.match_files(["a/b/c.txt", "a/c.txt"], "a/*/c.txt") == ["a/b/c.txt"]
+
+
+def test_source_read_text_keeps_crlf(repo: Path) -> None:
+    (repo / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+    git(repo, "add", "crlf.txt")
+    commit(repo, "chore: crlf")
+    for source in (WorkingTree(repo), GitCommit(repo, "HEAD")):
+        assert source.read_bytes("crlf.txt") == b"a\r\nb\r\n"
+        assert source.read_text("crlf.txt") == "a\r\nb\r\n"
+
+
+def test_source_git_commit_reads_the_commit_not_the_tree(repo: Path) -> None:
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=repo) == 0
+    git(repo, "add", "-A")
+    commit(repo, "chore(release): 1.2.3")
+    assert set(read_versions(GitCommit(repo, "HEAD~1")).values()) == {ZERO}
+    assert set(read_versions(GitCommit(repo, "HEAD")).values()) == {"1.2.3"}
+    assert version_values(repo) == {"1.2.3"}
+
+
+def test_source_missing_file_is_an_operational_error(repo: Path) -> None:
+    for source in (WorkingTree(repo), GitCommit(repo, "HEAD")):
+        with pytest.raises(FileNotFoundError):
+            source.read_bytes("missing.txt")
+
+
+def test_source_git_commit_rejects_option_like_revisions(repo: Path) -> None:
+    with pytest.raises(ValueError, match="invalid revision"):
+        GitCommit(repo, "--output=x")
+
+
+# --- version_files -----------------------------------------------------------
+
+
+def test_version_files_discovers_every_field(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    assert [(f.path, f.kind, f.key) for f in version_files(WorkingTree(tmp_path))] == [
+        ("apps/core/pyproject.toml", "pyproject", "project.version"),
+        ("apps/ui/package.json", "package-json", "version"),
+        ("charts/platform/Chart.yaml", "chart", "appVersion"),
+        ("charts/platform/Chart.yaml", "chart", "version"),
+        ("charts/substrate/Chart.yaml", "chart", "appVersion"),
+        ("charts/substrate/Chart.yaml", "chart", "version"),
+        ("libs/a/pyproject.toml", "pyproject", "project.version"),
+        ("libs/b/pyproject.toml", "pyproject", "project.version"),
+        ("package.json", "package-json", "version"),
+        ("pyproject.toml", "pyproject", "project.version"),
+    ]
+
+
+def test_version_files_ignores_decoy_lists_in_the_pnpm_workspace(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    paths = {f.path for f in version_files(WorkingTree(tmp_path))}
+    assert "next@16.4.5/package.json" not in paths
+
+
+def test_version_files_agrees_between_sources(repo: Path) -> None:
+    assert version_files(GitCommit(repo, "HEAD")) == version_files(WorkingTree(repo))
+
+
+@pytest.mark.parametrize(
+    ("member_file", "content", "message"),
+    [
+        (
+            "pyproject.toml",
+            '[project]\nversion = "0.0.0"\n[tool.uv.workspace]\nmembers = ["apps/gone"]\n',
+            "'apps/gone'",
+        ),
+        (
+            "pyproject.toml",
+            '[project]\nversion = "0.0.0"\n[tool.uv.workspace]\nmembers = ["gone/*"]\n',
+            "'gone/*'",
+        ),
+        (
+            "pyproject.toml",
+            '[project]\nversion = "0.0.0"\n[tool.uv.workspace]\nmembers = ["../out"]\n',
+            "outside the repository",
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - apps/gone\n",
+            "'apps/gone'",
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  - /abs\n",
+            "outside the repository",
+        ),
+    ],
+)
+def test_version_files_fails_closed_on_unresolvable_members(
+    tmp_path: Path, member_file: str, content: str, message: str
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, member_file, content)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        version_files(WorkingTree(tmp_path))
+
+
+def test_version_files_expands_pnpm_globs_and_stops_at_the_next_key(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "tools/one/package.json", "{}\n")
+    write(tmp_path, "tools/two/package.json", "{}\n")
+    write(tmp_path, "tools/empty/README.md", "")
+    write(
+        tmp_path,
+        "pnpm-workspace.yaml",
+        "# comment\npackages:\n  - apps/ui\n\n  # inner\n  - tools/*\nallowBuilds:\n  - apps/gone\n",
+    )
+    paths = {f.path for f in version_files(WorkingTree(tmp_path))}
+    assert {
+        "apps/ui/package.json",
+        "tools/one/package.json",
+        "tools/two/package.json",
+    } <= paths
+    assert "tools/empty/package.json" not in paths
+
+
+# --- read_versions and check -------------------------------------------------
+
+
+def test_read_versions_reads_every_kind(tmp_path: Path) -> None:
+    make_tree(tmp_path, "1.2.3")
+    values = read_versions(WorkingTree(tmp_path))
+    assert len(values) == 10
+    assert set(values.values()) == {"1.2.3"}
+
+
+def test_read_versions_treats_a_missing_key_as_none(tmp_path: Path) -> None:
+    make_tree(tmp_path, root_package_version=False)
+    write(tmp_path, "libs/a/pyproject.toml", '[project]\nname = "a"\n')
+    write(tmp_path, "charts/substrate/Chart.yaml", "apiVersion: v2\nversion: 0.0.0\n")
+    missing = {
+        (field.path, field.key)
+        for field, value in read_versions(WorkingTree(tmp_path)).items()
+        if value is None
+    }
+    assert missing == {
+        ("package.json", "version"),
+        ("libs/a/pyproject.toml", "project.version"),
+        ("charts/substrate/Chart.yaml", "appVersion"),
+    }
+
+
+def test_read_versions_rejects_duplicate_chart_keys(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    chart = tmp_path / "charts/platform/Chart.yaml"
+    chart.write_text(chart.read_text() + 'appVersion: "0.0.0"\n')
+    with pytest.raises(ValueError, match="charts/platform/Chart.yaml:appVersion"):
+        read_versions(WorkingTree(tmp_path))
+
+
+def test_read_versions_rejects_duplicate_json_keys_and_non_strings(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "apps/ui/package.json", '{"version": "0.0.0", "version": "1.0.0"}')
+    with pytest.raises(ValueError, match="duplicate key 'version'"):
+        read_versions(WorkingTree(tmp_path))
+    write(tmp_path, "apps/ui/package.json", '{"version": 1}')
+    with pytest.raises(ValueError, match="not a string"):
+        read_versions(WorkingTree(tmp_path))
+
+
+def test_check_passes_when_every_field_is_equal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path)
+    assert release.main(["check"], root=tmp_path) == 0
+    assert release.main(["check", "--version", ZERO], root=tmp_path) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_check_names_a_divergent_field(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path)
+    chart = tmp_path / "charts/platform/Chart.yaml"
+    chart.write_text(
+        chart.read_text().replace('appVersion: "0.0.0"', 'appVersion: "1.0.1"')
+    )
+    assert release.main(["check"], root=tmp_path) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 10
+    assert "charts/platform/Chart.yaml:appVersion=1.0.1" in lines
+    assert "pyproject.toml:project.version=0.0.0" in lines
+    assert release.main(["check", "--version", ZERO], root=tmp_path) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "charts/platform/Chart.yaml:appVersion=1.0.1"
+    ]
+
+
+def test_check_reports_a_missing_key_as_a_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path, root_package_version=False)
+    assert release.main(["check"], root=tmp_path) == 1
+    assert "package.json:version=<missing>" in capsys.readouterr().out.splitlines()
+    assert release.main(["check", "--version", ZERO], root=tmp_path) == 1
+    assert capsys.readouterr().out.splitlines() == ["package.json:version=<missing>"]
+
+
+def test_check_json_lists_every_field_even_on_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path, root_package_version=False)
+    assert release.main(["check", "--format", "json"], root=tmp_path) == 1
+    output = capsys.readouterr().out
+    assert output.count("\n") == 1
+    fields = json.loads(output)
+    assert len(fields) == 10
+    assert {
+        "path": "package.json",
+        "kind": "package-json",
+        "key": "version",
+        "value": None,
+    } in fields
+    assert {
+        "path": "pyproject.toml",
+        "kind": "pyproject",
+        "key": "project.version",
+        "value": ZERO,
+    } in fields
+
+
+def test_check_escapes_untrusted_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "apps/ui/package.json", json.dumps({"version": "1\n::error::x"}))
+    assert release.main(["check"], root=tmp_path) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert "apps/ui/package.json:version=1\\n::error::x" in lines
+    assert not any(line.startswith("::") for line in lines)
+
+
+# --- bump --------------------------------------------------------------------
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
+def changed_lines(before: dict[str, bytes], after: dict[str, bytes]) -> list[str]:
+    changed: list[str] = []
+    for path, old in before.items():
+        diff = difflib.unified_diff(
+            old.decode().splitlines(),
+            after[path].decode().splitlines(),
+            lineterm="",
+            n=0,
+        )
+        changed += [
+            line
+            for line in diff
+            if line[:1] in "+-" and not line.startswith(("+++", "---"))
+        ]
+    return changed
+
+
+def test_bump_sets_every_field_and_changes_only_version_lines(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    before = snapshot(tmp_path)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 0
+    assert version_values(tmp_path) == {"1.2.3"}
+    after = snapshot(tmp_path)
+    assert after.keys() == before.keys()
+    lines = changed_lines(before, after)
+    assert len(lines) == 2 * 10
+    assert all(VERSION_LINE.fullmatch(line) for line in lines)
+    assert b'version = "9.9.9"' in after["apps/core/pyproject.toml"]
+
+
+def test_bump_inserts_the_root_package_version_after_private(tmp_path: Path) -> None:
+    make_tree(tmp_path, root_package_version=False)
+    assert release.main(["bump", "0.0.0", "--no-lock"], root=tmp_path) == 0
+    assert list(json.loads((tmp_path / "package.json").read_text())) == [
+        "name",
+        "private",
+        "version",
+        "scripts",
+    ]
+    assert version_values(tmp_path) == {ZERO}
+
+
+def test_bump_may_lower_the_version(tmp_path: Path) -> None:
+    make_tree(tmp_path, "1.0.1")
+    assert release.main(["bump", ZERO, "--no-lock"], root=tmp_path) == 0
+    assert version_values(tmp_path) == {ZERO}
+
+
+def test_bump_to_the_current_version_writes_nothing(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    before = snapshot(tmp_path)
+    assert release.main(["bump", ZERO, "--no-lock"], root=tmp_path) == 0
+    assert snapshot(tmp_path) == before
+
+
+def test_bump_keeps_file_modes_and_leaves_no_temporary_files(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o640)
+    names = {path.name for path in tmp_path.rglob("*")}
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 0
+    assert (tmp_path / "pyproject.toml").stat().st_mode & 0o777 == 0o640
+    assert {path.name for path in tmp_path.rglob("*")} == names
+
+
+def test_bump_refuses_symlinked_targets_before_writing_anything(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    elsewhere = tmp_path / "elsewhere.toml"
+    elsewhere.write_text('[project]\nname = "a"\nversion = "0.0.0"\n')
+    (tmp_path / "libs/a/pyproject.toml").unlink()
+    (tmp_path / "libs/a/pyproject.toml").symlink_to(elsewhere)
+    before = snapshot(tmp_path)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 1
+    assert snapshot(tmp_path) == before
+    assert (tmp_path / "libs/a/pyproject.toml").is_symlink()
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("libs/a/pyproject.toml", '[project]\nname = "a"\n'),
+        ("libs/a/pyproject.toml", '[tool.x]\nversion = "0.0.0"\n'),
+        ("charts/platform/Chart.yaml", "apiVersion: v2\nversion: 0.0.0\n"),
+    ],
+)
+def test_bump_fails_when_a_version_line_cannot_be_found(
+    tmp_path: Path, path: str, content: str
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, path, content)
+    before = snapshot(tmp_path)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 1
+    assert snapshot(tmp_path) == before
+
+
+def test_bump_locks_and_checks_the_lock(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    runner = FakeRunner()
+    assert release.main(["bump", "1.2.3"], root=tmp_path, runner=runner) == 0
+    assert runner.calls == [["uv", "lock"], ["uv", "lock", "--check"]]
+    skipped = FakeRunner()
+    assert (
+        release.main(["bump", "1.2.4", "--no-lock"], root=tmp_path, runner=skipped) == 0
+    )
+    assert skipped.calls == []
+
+
+@pytest.mark.parametrize(
+    ("codes", "failed"), [((1,), "uv lock"), ((0, 1), "uv lock --check")]
+)
+def test_bump_names_the_failed_command(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    codes: tuple[int, ...],
+    failed: str,
+) -> None:
+    make_tree(tmp_path)
+    assert (
+        release.main(["bump", "1.2.3"], root=tmp_path, runner=FakeRunner(*codes)) == 1
+    )
+    error = capsys.readouterr().err
+    assert f"`{failed}` failed" in error
+    assert error.count("\n") == 1
+
+
+def test_render_bump_is_pure_and_covers_every_version_file(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    before = snapshot(tmp_path)
+    rendered = release.render_bump(WorkingTree(tmp_path), "4.5.6")
+    assert snapshot(tmp_path) == before
+    assert set(rendered) == {f.path for f in version_files(WorkingTree(tmp_path))}
+    assert rendered["charts/platform/Chart.yaml"].decode().count("4.5.6") == 2
+
+
+def test_render_bump_of_the_real_tree_changes_only_version_lines() -> None:
+    source = WorkingTree(ROOT)
+    rendered = release.render_bump(source, "9.9.9")
+    before = {path: source.read_bytes(path) for path in rendered}
+    lines = changed_lines(before, rendered)
+    assert lines
+    assert all(VERSION_LINE.fullmatch(line) for line in lines)
+
+
+# --- validate and suggest ----------------------------------------------------
+
+
+def tag(root: Path, name: str) -> None:
+    git(root, "tag", name)
+
+
+def validate(root: Path, *args: str) -> int:
+    return release.main(["validate", *args], root=root)
+
+
+def test_validate_requires_x_above_every_release_tag(repo: Path) -> None:
+    tag(repo, "v0.0.1")
+    assert validate(repo, "0.0.1") == 1
+    assert validate(repo, "0.0.0") == 1
+    assert validate(repo, "0.0.2") == 0
+
+
+def test_validate_without_tags_requires_more_than_the_baseline(repo: Path) -> None:
+    assert validate(repo, "0.0.0") == 1
+    assert validate(repo, "0.0.1") == 0
+
+
+def test_validate_ignores_non_release_tags(repo: Path) -> None:
+    for name in ("graph-latest", "v1.0.0-rc1", "v01.0.0", "v1.0", "release-9.9.9"):
+        tag(repo, name)
+    assert validate(repo, "0.0.1") == 0
+
+
+def test_validate_compares_against_the_version_in_the_files(repo: Path) -> None:
+    assert release.main(["bump", "1.0.0", "--no-lock"], root=repo) == 0
+    assert validate(repo, "1.0.0") == 1
+    assert validate(repo, "0.9.0") == 1
+    assert validate(repo, "1.0.1") == 0
+
+
+def test_validate_rejects_a_version_that_was_already_prepared(repo: Path) -> None:
+    commit(repo, "chore(release): 0.0.2 (#7)")
+    commit(repo, 'Revert "chore(release): 0.0.2 (#7)"')
+    assert validate(repo, "0.0.2") == 1
+    assert validate(repo, "0.0.3") == 0
+
+
+@pytest.mark.parametrize(
+    "subject", ["chore(release): 0.0.2", "chore(release): 0.0.2 (#12)"]
+)
+def test_validate_matches_the_prepared_subject_with_or_without_a_pr_number(
+    repo: Path, subject: str
+) -> None:
+    commit(repo, subject)
+    assert validate(repo, "0.0.2") == 1
+
+
+def test_validate_prepared_rule_follows_the_first_parent_chain_only(repo: Path) -> None:
+    git(repo, "checkout", "-b", "side")
+    commit(repo, "chore(release): 0.0.2")
+    git(repo, "checkout", "main")
+    commit(repo, "chore: on main")
+    git(repo, "merge", "--no-ff", "side", "-m", "Merge side")
+    assert validate(repo, "0.0.2") == 0
+
+
+def test_validate_tag_order_only_skips_the_file_and_prepared_rules(repo: Path) -> None:
+    assert release.main(["bump", "0.0.2", "--no-lock"], root=repo) == 0
+    commit(repo, "chore(release): 0.0.2 (#7)")
+    tag(repo, "v0.0.1")
+    assert validate(repo, "0.0.2") == 1
+    assert validate(repo, "0.0.2", "--tag-order-only") == 0
+    assert validate(repo, "0.0.1", "--tag-order-only") == 1
+    tag(repo, "v0.0.3")
+    assert validate(repo, "0.0.2", "--tag-order-only") == 1
+
+
+def suggest(repo: Path, capsys: pytest.CaptureFixture[str]) -> list[str]:
+    capsys.readouterr()
+    assert release.main(["suggest"], root=repo) == 0
+    return capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("subject", "body", "expected"),
+    [
+        ("feat(api): adds a thing", "", "suggested bump: minor (0.1.0)"),
+        ("fix: repairs a thing", "", "suggested bump: patch (0.0.1)"),
+        ("perf: speeds a thing", "", "suggested bump: patch (0.0.1)"),
+        ("chore(deps): update dependency x", "", "suggested bump: patch (0.0.1)"),
+        ("chore(ci): tweak", "", "suggested bump: none"),
+        ("docs: words", "", "suggested bump: none"),
+        ("feat!: reshapes", "", "suggested bump: minor (0.1.0)"),
+        ("fix(api)!: reshapes", "", "suggested bump: minor (0.1.0)"),
+        ("refactor: moves", "BREAKING CHANGE: gone", "suggested bump: minor (0.1.0)"),
+        ("refactor: moves", "BREAKING-CHANGE: gone", "suggested bump: minor (0.1.0)"),
+        ("refactor: BREAKING CHANGE: not a footer", "", "suggested bump: none"),
+    ],
+)
+def test_suggest_classifies_commits_below_1_0_0(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    subject: str,
+    body: str,
+    expected: str,
+) -> None:
+    commit(repo, subject, body)
+    assert suggest(repo, capsys)[-1] == expected
+
+
+def test_suggest_bumps_major_for_breaking_changes_from_1_0_0(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tag(repo, "v1.2.3")
+    commit(repo, "feat!: reshapes")
+    commit(repo, "fix: small")
+    assert suggest(repo, capsys)[-1] == "suggested bump: major (2.0.0)"
+
+
+def test_suggest_takes_the_highest_level_after_the_latest_tag(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "feat!: before the tag")
+    tag(repo, "v0.1.0")
+    tag(repo, "v0.0.9")
+    commit(repo, "fix: one")
+    commit(repo, "feat: two")
+    lines = suggest(repo, capsys)
+    assert lines[-1] == "suggested bump: minor (0.2.0)"
+    assert lines[-2] == "commits since v0.1.0: 2"
+    assert not any("before the tag" in line for line in lines)
+
+
+def test_suggest_covers_the_whole_history_without_a_tag(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "fix: one")
+    lines = suggest(repo, capsys)
+    assert "commits since the beginning: 2" in lines
+    assert lines[-1] == "suggested bump: patch (0.0.1)"
+
+
+def test_suggest_wraps_untrusted_subjects_in_a_stop_commands_block(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "fix: ::set-output name=x::y")
+    first = suggest(repo, capsys)
+    start = next(
+        i for i, line in enumerate(first) if line.startswith("::stop-commands::")
+    )
+    token = first[start].removeprefix("::stop-commands::")
+    end = first.index(f"::{token}::")
+    block = first[start + 1 : end]
+    assert any("::set-output name=x::y" in line for line in block)
+    outside = first[:start] + first[end + 1 :]
+    assert not any(line.startswith("::") for line in outside)
+    second = suggest(repo, capsys)
+    assert second[0] != first[start]
+
+
+def test_changes_follow_the_first_parent_chain_and_keep_bodies(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-b", "side")
+    commit(repo, "feat: on the side")
+    git(repo, "checkout", "main")
+    commit(repo, "fix: on main", "BREAKING CHANGE: details\nsecond line")
+    git(repo, "merge", "--no-ff", "side", "-m", "Merge side")
+    found = release.changes(repo, None, "HEAD")
+    assert [c.subject for c in found] == [
+        "Merge side",
+        "fix: on main",
+        "chore: baseline",
+    ]
+    assert found[1].body.startswith("BREAKING CHANGE: details\nsecond line")
+    assert found[2].sha == base
+    assert all(release.SHA40.fullmatch(c.sha) for c in found)
+
+
+# --- Nx inputs ---------------------------------------------------------------
+
+
+def expand_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]*)\}", pattern)
+    if match is None:
+        return [pattern]
+    return [
+        expanded
+        for option in match[1].split(",")
+        for expanded in expand_braces(
+            pattern[: match.start()] + option + pattern[match.end() :]
+        )
+    ]
+
+
+def test_release_versions_input_covers_version_files() -> None:
+    inputs = json.loads((ROOT / "nx.json").read_text())["namedInputs"][
+        "releaseVersions"
+    ]
+    patterns = [
+        expanded
+        for entry in inputs
+        for expanded in expand_braces(entry.removeprefix("{workspaceRoot}/"))
+    ]
+    uncovered = [
+        field.path
+        for field in version_files(WorkingTree(ROOT))
+        if not any(release.match_files([field.path], pattern) for pattern in patterns)
+    ]
+    assert uncovered == []
+    tests = json.loads((ROOT / "tests/project.json").read_text())
+    assert "releaseVersions" in tests["targets"]["test"]["inputs"]

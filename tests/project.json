@@ -57,7 +57,8 @@
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
-        "{workspaceRoot}/tools/toolkit-template/**/*"
+        "{workspaceRoot}/tools/toolkit-template/**/*",
+        "releaseVersions"
       ]
     }
   }

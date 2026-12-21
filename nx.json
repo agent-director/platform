@@ -23,6 +23,16 @@
       "{workspaceRoot}/pnpm-lock.yaml",
       "{workspaceRoot}/mise.toml",
       "{workspaceRoot}/mise.lock"
+    ],
+    "releaseVersions": [
+      "{workspaceRoot}/pyproject.toml",
+      "{workspaceRoot}/package.json",
+      "{workspaceRoot}/pnpm-workspace.yaml",
+      "{workspaceRoot}/uv.lock",
+      "{workspaceRoot}/{apps,libs,tools}/*/pyproject.toml",
+      "{workspaceRoot}/{apps,libs,tools}/*/package.json",
+      "{workspaceRoot}/charts/*/Chart.yaml",
+      "{workspaceRoot}/images/*/Dockerfile"
     ]
   },
   "targetDefaults": {

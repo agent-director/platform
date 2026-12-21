@@ -1,0 +1,602 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Discover, check, bump and validate the platform's lockstep release version."""
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, cast
+
+ROOT = Path(__file__).resolve().parents[2]
+SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+
+# Anchored per line; the captured group is the value, so a bump replaces only it.
+CHART_PATTERNS = {
+    "version": re.compile(r"^version: (\S+)$", re.MULTILINE),
+    "appVersion": re.compile(r'^appVersion: "([^"\n]*)"$', re.MULTILINE),
+}
+PYPROJECT_VERSION = re.compile(r'^version = "([^"\n]*)"$', re.MULTILINE)
+PROJECT_HEADER = re.compile(r"^\[project\][ \t]*$", re.MULTILINE)
+TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
+PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
+
+CONVENTIONAL_SUBJECT = re.compile(
+    r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
+)
+BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+
+Bump = Literal["major", "minor", "patch"]
+Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+Handler = Callable[[argparse.Namespace, Path, Runner], int]
+
+
+class ReleaseError(ValueError):
+    """An operational failure that is reported on one line and exits 1."""
+
+
+def one_line(text: str) -> str:
+    """Escape CR, LF and other control characters.
+
+    The Actions runner parses workflow commands from stdout and stderr, so
+    untrusted text must never start a new line.
+    """
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+
+
+def run_tool(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run a mise-pinned tool from the repository root without raising on failure."""
+    return subprocess.run(
+        ["mise", "exec", "--", *argv],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def git_bytes(root: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise ReleaseError(f"git {args[0]} failed: {detail}")
+    return result.stdout
+
+
+def git(root: Path, *args: str) -> str:
+    return git_bytes(root, *args).decode("utf-8")
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    match = SEMVER.fullmatch(text)
+    if match is None:
+        raise ValueError(f"not a strict X.Y.Z version: {text!r}")
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
+
+
+def version_argument(text: str) -> str:
+    try:
+        parse_version(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return text
+
+
+# --- Sources and versions ---------------------------------------------------
+
+
+class Source(ABC):
+    """Read-only view of a repository tree; paths are repo-relative POSIX."""
+
+    @abstractmethod
+    def read_bytes(self, path: str) -> bytes: ...
+
+    @abstractmethod
+    def glob(self, pattern: str) -> list[str]:
+        """Sorted files matching ``pattern`` segment by segment (no ``**``)."""
+
+    @abstractmethod
+    def exists(self, path: str) -> bool: ...
+
+    def read_text(self, path: str) -> str:
+        # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
+        return self.read_bytes(path).decode("utf-8")
+
+
+def match_files(files: Sequence[str], pattern: str) -> list[str]:
+    # PurePosixPath.match anchors on the right and full_match needs Python 3.13.
+    segments = pattern.split("/")
+    return sorted(
+        file
+        for file in files
+        if len(parts := file.split("/")) == len(segments)
+        and all(
+            fnmatch.fnmatchcase(part, segment)
+            for part, segment in zip(parts, segments, strict=True)
+        )
+    )
+
+
+class WorkingTree(Source):
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def read_bytes(self, path: str) -> bytes:
+        return (self.root / path).read_bytes()
+
+    def glob(self, pattern: str) -> list[str]:
+        return sorted(
+            match.relative_to(self.root).as_posix()
+            for match in self.root.glob(pattern)
+            if match.is_file()
+        )
+
+    def exists(self, path: str) -> bool:
+        return (self.root / path).is_file()
+
+
+class GitCommit(Source):
+    def __init__(self, root: Path, sha: str) -> None:
+        # A leading dash would be read as a git option.
+        if sha.startswith("-"):
+            raise ValueError(f"invalid revision {sha!r}")
+        self.root = root
+        self.sha = sha
+        self._files: list[str] | None = None
+
+    def _tree(self) -> list[str]:
+        if self._files is None:
+            listing = git_bytes(
+                self.root, "ls-tree", "-r", "--name-only", "-z", self.sha
+            )
+            self._files = sorted(
+                name for name in listing.decode("utf-8").split("\0") if name
+            )
+        return self._files
+
+    def read_bytes(self, path: str) -> bytes:
+        if path not in self._tree():
+            raise FileNotFoundError(f"{path} is not in {self.sha}")
+        return git_bytes(self.root, "show", f"{self.sha}:{path}")
+
+    def glob(self, pattern: str) -> list[str]:
+        return match_files(self._tree(), pattern)
+
+    def exists(self, path: str) -> bool:
+        return path in self._tree()
+
+
+@dataclass(frozen=True, order=True)
+class VersionField:
+    path: str
+    kind: str  # "pyproject", "package-json" or "chart"
+    key: str  # "project.version", "version" or "appVersion"
+
+
+def lookup(data: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(data, dict) or key not in data:
+            return None
+        data = cast(dict[str, object], data)[key]
+    return data
+
+
+def load_toml(source: Source, path: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(source.read_text(path))
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def load_json_object(path: str, text: str) -> dict[str, Any]:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{path}: duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    data = json.loads(text, object_pairs_hook=reject_duplicates)
+    if isinstance(data, dict):
+        return cast(dict[str, Any], data)
+    raise ValueError(f"{path}: expected a JSON object")
+
+
+def pnpm_packages(text: str) -> list[str]:
+    """List the top-level ``packages:`` entries; other lists are ignored."""
+    packages: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        if not in_block:
+            in_block = line.rstrip() == "packages:"
+        elif not line.strip() or line.lstrip().startswith("#"):
+            continue
+        elif (entry := PNPM_PACKAGE.fullmatch(line)) is not None:
+            packages.append(entry[1])
+        else:
+            break
+    return packages
+
+
+def member_files(
+    source: Source, entries: Sequence[str], filename: str, workspace: str
+) -> list[str]:
+    files: list[str] = []
+    for entry in entries:
+        directory = PurePosixPath(entry)
+        if directory.is_absolute() or ".." in directory.parts:
+            raise ValueError(f"{workspace} member {entry!r} is outside the repository")
+        matches = source.glob(f"{directory}/{filename}")
+        if not matches:
+            raise ValueError(f"{workspace} member {entry!r} has no {filename}")
+        files.extend(matches)
+    return files
+
+
+def version_files(source: Source) -> list[VersionField]:
+    fields = {
+        VersionField("pyproject.toml", "pyproject", "project.version"),
+        VersionField("package.json", "package-json", "version"),
+    }
+    configured = lookup(
+        load_toml(source, "pyproject.toml"), "tool", "uv", "workspace", "members"
+    )
+    members: list[str] = []
+    if isinstance(configured, list) and all(isinstance(m, str) for m in configured):
+        members = cast(list[str], configured)
+    elif configured is not None:
+        raise ValueError("pyproject.toml: tool.uv.workspace.members must be strings")
+    for path in member_files(source, members, "pyproject.toml", "uv"):
+        fields.add(VersionField(path, "pyproject", "project.version"))
+    if source.exists("pnpm-workspace.yaml"):
+        packages = pnpm_packages(source.read_text("pnpm-workspace.yaml"))
+        for path in member_files(source, packages, "package.json", "pnpm"):
+            fields.add(VersionField(path, "package-json", "version"))
+    for path in source.glob("charts/*/Chart.yaml"):
+        fields.add(VersionField(path, "chart", "version"))
+        fields.add(VersionField(path, "chart", "appVersion"))
+    return sorted(fields)
+
+
+def single_match(
+    pattern: re.Pattern[str], text: str, what: str
+) -> re.Match[str] | None:
+    matches = list(pattern.finditer(text))
+    if len(matches) > 1:
+        raise ValueError(f"{what}: found {len(matches)} matches, expected one")
+    return matches[0] if matches else None
+
+
+def read_version(source: Source, field: VersionField) -> str | None:
+    text = source.read_text(field.path)
+    value: object
+    if field.kind == "pyproject":
+        value = lookup(load_toml(source, field.path), "project", "version")
+    elif field.kind == "package-json":
+        value = load_json_object(field.path, text).get("version")
+    else:
+        match = single_match(
+            CHART_PATTERNS[field.key], text, f"{field.path}:{field.key}"
+        )
+        value = match[1] if match else None
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field.path}:{field.key} is not a string")
+    return value
+
+
+def read_versions(source: Source) -> dict[VersionField, str | None]:
+    """Map every discovered field to its value; a missing key reads as None."""
+    return {field: read_version(source, field) for field in version_files(source)}
+
+
+def replace_group(match: re.Match[str], text: str, value: str) -> str:
+    start, end = match.span(1)
+    return text[:start] + value + text[end:]
+
+
+def bump_pyproject(path: str, text: str, version: str) -> str:
+    header = PROJECT_HEADER.search(text)
+    if header is None:
+        raise ValueError(f"{path}: no [project] table")
+    following = TABLE_HEADER.search(text, header.end())
+    table_end = following.start() if following else len(text)
+    matches = list(PYPROJECT_VERSION.finditer(text, header.end(), table_end))
+    if len(matches) != 1:
+        raise ValueError(f"{path}: expected one version line in [project]")
+    return replace_group(matches[0], text, version)
+
+
+def bump_package_json(path: str, text: str, version: str) -> str:
+    data = load_json_object(path, text)
+    if "version" in data:
+        data["version"] = version
+    else:
+        # Rebuild the dict so the new key lands after "private" (or last).
+        rebuilt: dict[str, Any] = {}
+        for key, value in data.items():
+            rebuilt[key] = value
+            if key == "private":
+                rebuilt["version"] = version
+        rebuilt.setdefault("version", version)
+        data = rebuilt
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def bump_chart(path: str, key: str, text: str, version: str) -> str:
+    match = single_match(CHART_PATTERNS[key], text, f"{path}:{key}")
+    if match is None:
+        raise ValueError(f"{path}: no {key} line to bump")
+    return replace_group(match, text, version)
+
+
+def render_bump(source: Source, version: str) -> dict[str, bytes]:
+    """New bytes of every version file (not uv.lock) with all fields set to ``version``."""
+    parse_version(version)
+    texts: dict[str, str] = {}
+    for field in version_files(source):
+        text = texts.get(field.path)
+        if text is None:
+            text = source.read_text(field.path)
+        if field.kind == "pyproject":
+            text = bump_pyproject(field.path, text, version)
+        elif field.kind == "package-json":
+            text = bump_package_json(field.path, text, version)
+        else:
+            text = bump_chart(field.path, field.key, text, version)
+        texts[field.path] = text
+    return {path: text.encode("utf-8") for path, text in texts.items()}
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    os.replace(temporary, path)
+
+
+def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
+    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored."""
+    tags: list[tuple[tuple[int, int, int], str]] = []
+    for tag in git(root, "tag", "--list", "v*").split("\n"):
+        if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
+            tags.append((parse_version(tag[1:]), tag))
+    return sorted(tags)
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+    subject: str
+    body: str
+
+
+def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
+    """First-parent commits in ``previous_tag..ref`` (all of ``ref`` without a tag), newest first."""
+    revisions = f"{previous_tag}..{ref}" if previous_tag else ref
+    output = git(
+        root, "log", "--first-parent", "-z", "--format=%H%x00%s%x00%b", revisions
+    )
+    fields = output.split("\0")
+    if fields[-1] == "":
+        fields.pop()
+    if len(fields) % 3 or not all(SHA40.fullmatch(sha) for sha in fields[::3]):
+        raise ReleaseError("unexpected git log output")
+    return [Commit(*fields[index : index + 3]) for index in range(0, len(fields), 3)]
+
+
+def commit_bump(commit: Commit) -> Bump | None:
+    subject = CONVENTIONAL_SUBJECT.match(commit.subject)
+    if BREAKING_FOOTER.search(commit.body) or (subject and subject["breaking"]):
+        return "major"
+    if subject is None:
+        return None
+    if subject["type"] == "feat":
+        return "minor"
+    if subject["type"] in {"fix", "perf"} or (
+        subject["type"] == "chore" and subject["scope"] == "deps"
+    ):
+        return "patch"
+    return None
+
+
+def apply_bump(base: tuple[int, int, int], level: Bump) -> str:
+    major, minor, patch = base
+    if level == "major":
+        return f"{major + 1}.0.0"
+    if level == "minor":
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"
+
+
+# --- Commands ---------------------------------------------------------------
+
+
+def format_field(field: VersionField, value: str | None) -> str:
+    shown = "<missing>" if value is None else value
+    return one_line(f"{field.path}:{field.key}={shown}")
+
+
+def command_check(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    values = read_versions(WorkingTree(root))
+    expected = cast(str | None, args.version)
+    if expected is None:
+        consistent = None not in values.values() and len(set(values.values())) == 1
+    else:
+        consistent = all(value == expected for value in values.values())
+    if args.format == "json":
+        print(
+            json.dumps(
+                [
+                    {
+                        "path": field.path,
+                        "kind": field.kind,
+                        "key": field.key,
+                        "value": value,
+                    }
+                    for field, value in values.items()
+                ],
+                separators=(",", ":"),
+            )
+        )
+    elif not consistent:
+        for field, value in values.items():
+            if expected is None or value != expected:
+                print(format_field(field, value))
+    return 0 if consistent else 1
+
+
+def command_bump(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    source = WorkingTree(root)
+    changed = {
+        path: data
+        for path, data in render_bump(source, args.version).items()
+        if data != source.read_bytes(path)
+    }
+    for path in changed:
+        if (root / path).is_symlink():
+            raise ValueError(f"refusing to write through symlink {path}")
+    for path, data in changed.items():
+        write_atomic(root / path, data)
+    if not args.no_lock:
+        for argv in (["uv", "lock"], ["uv", "lock", "--check"]):
+            result = runner(argv)
+            if result.returncode != 0:
+                raise ReleaseError(
+                    f"`{' '.join(argv)}` failed: {result.stderr.strip()}"
+                )
+    return 0
+
+
+def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    version = parse_version(args.version)
+    tags = version_tags(root)
+    latest = tags[-1] if tags else ((0, 0, 0), "the 0.0.0 baseline")
+    if version <= latest[0]:
+        raise ValueError(f"{args.version} must be greater than {latest[1]}")
+    if args.tag_order_only:
+        return 0
+    files = [
+        parse_version(value)
+        for value in read_versions(WorkingTree(root)).values()
+        if value is not None
+    ]
+    if files and version <= max(files):
+        raise ValueError(
+            f"{args.version} must be greater than the version in the files "
+            f"({'.'.join(map(str, max(files)))})"
+        )
+    prepared = re.compile(
+        rf"chore\(release\): {re.escape(args.version)}( \(#[0-9]+\))?"
+    )
+    subjects = git(root, "log", "--first-parent", "-z", "--format=%s", "HEAD")
+    if any(prepared.fullmatch(subject) for subject in subjects.split("\0")):
+        raise ValueError(
+            f"{args.version} was already prepared; choose a higher version"
+        )
+    return 0
+
+
+def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    tags = version_tags(root)
+    base, previous_tag = tags[-1] if tags else ((0, 0, 0), None)
+    commits = changes(root, previous_tag, "HEAD")
+    levels = [commit_bump(commit) for commit in commits]
+    order: list[Bump] = ["patch", "minor", "major"]
+    level = max((lv for lv in levels if lv), key=order.index, default=None)
+    # Below 1.0.0 a breaking change bumps MINOR.
+    if level == "major" and base[0] == 0:
+        level = "minor"
+    # Subjects are untrusted: the stop-commands block hides workflow commands in them.
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}")
+    for commit, commit_level in zip(commits, levels, strict=True):
+        print(f"{commit.sha[:7]} [{commit_level or 'none'}] {commit.subject}")
+    print(f"::{token}::")
+    print(f"commits since {previous_tag or 'the beginning'}: {len(commits)}")
+    if level is None:
+        print("suggested bump: none")
+    else:
+        print(f"suggested bump: {level} ({apply_bump(base, level)})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="release.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    check = commands.add_parser(
+        "check", help="report version fields that differ (exit 1 on any mismatch)"
+    )
+    check.add_argument("--version", type=version_argument, help="expected X.Y.Z")
+    check.add_argument("--format", choices=["text", "json"], default="text")
+    check.set_defaults(run=command_check)
+
+    bump = commands.add_parser("bump", help="set every version field and uv.lock")
+    bump.add_argument("version", type=version_argument)
+    bump.add_argument(
+        "--no-lock", action="store_true", help="skip `uv lock` and `uv lock --check`"
+    )
+    bump.set_defaults(run=command_bump)
+
+    validate = commands.add_parser(
+        "validate", help="check that X is a valid next release"
+    )
+    validate.add_argument("version", type=version_argument)
+    validate.add_argument(
+        "--tag-order-only",
+        action="store_true",
+        help="only require X to exceed every v* tag",
+    )
+    validate.set_defaults(run=command_validate)
+
+    suggest = commands.add_parser(
+        "suggest", help="suggest the next bump from commits since the latest tag"
+    )
+    suggest.set_defaults(run=command_suggest)
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    root: Path = ROOT,
+    runner: Runner = run_tool,
+) -> int:
+    args = build_parser().parse_args(argv)
+    handler: Handler = args.run
+    try:
+        return handler(args, root, runner)
+    except (ValueError, OSError) as error:
+        print(f"release: {one_line(str(error))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
