@@ -426,7 +426,7 @@ def validate_tree(root: Path, shown_root: str) -> tuple[int, list[tuple[str, str
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m contracts.validate",
+        prog="python -P -m contracts.validate",
         description="Validate a toolkit's definition files.",
     )
     parser.add_argument(

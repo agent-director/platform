@@ -80,7 +80,7 @@ Always pass `-P` (Python 3.11 or later). Without it, Python puts the current dir
 Beyond the field rules in the models, the validator enforces:
 
 - a slug is unique within its kind;
-- node keys are unique within a workflow, every edge joins existing node keys, and a workflow cannot contain itself;
+- node keys are unique within a workflow, every edge joins existing node keys, and a workflow cannot contain itself directly. A cycle that runs through several workflows is not detected;
 - every reference to another definition resolves, as described above. Each missing definition is reported once per file.
 
 The validator treats files as untrusted:

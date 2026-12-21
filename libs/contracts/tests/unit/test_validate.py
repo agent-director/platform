@@ -771,15 +771,18 @@ def test_the_documented_command_ignores_modules_planted_in_the_working_directory
     assert "planted yaml.py ran" in unsafe.stderr
 
 
-def test_the_command_is_documented_with_the_flag_that_protects_the_import_path() -> (
-    None
-):
+def test_the_command_is_documented_with_the_flag_that_protects_the_import_path(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     readme = Path(contracts.__file__).resolve().parents[1] / "README.md"
     command = "python -P -m contracts.validate"
     assert command in readme.read_text(encoding="utf-8")
     assert contracts.validate.__doc__ is not None
     assert command in contracts.validate.__doc__
     assert "python -m contracts.validate" not in readme.read_text(encoding="utf-8")
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    assert command in capsys.readouterr().out
 
 
 def _workflow_with_edge(edge: dict[str, str]) -> str:
