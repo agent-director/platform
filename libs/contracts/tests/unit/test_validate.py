@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import contracts
+import contracts.validate
 from contracts.validate import MAX_NODES, _sanitize, main
 
 FIXTURES = Path(__file__).parent / "fixtures" / "definitions"
@@ -180,9 +181,9 @@ PLAIN_SCALARS = [
 def _hostile_cases() -> list[tuple[str, bytes, str]]:
     nesting = b"a: " + b"[" * 65 + b"]" * 65 + b"\n"
     return [
-        ("alias", b"a: &x [1]\nb: *x\n", r"line \d+: aliases are not allowed"),
+        ("alias", b"a: &x [1]\nb: *x\n", r"line 2: aliases are not allowed"),
         ("duplicate-key", b"slug: a\nslug: b\n", r"line 2: duplicate key"),
-        ("nesting-65", nesting, r"line \d+: nesting is too deep"),
+        ("nesting-65", nesting, r"line 1: nesting is too deep"),
         ("nesting-3000", b"[" * 3000, r"line 1: nesting is too deep"),
         ("merge-key", b"<<: {slug: a}\n", r"line 1: keys must be strings"),
         ("integer-key", b"1: a\n", r"line 1: keys must be strings"),
@@ -231,8 +232,35 @@ def _hostile_cases() -> list[tuple[str, bytes, str]]:
             )
             for name, value, kind in PLAIN_SCALARS
         ],
-        ("unclosed-flow", b"a: [\n", r"invalid YAML at line \d+"),
-        ("two-documents", b"a: 1\n---\nb: 2\n", r"invalid YAML at line \d+"),
+        (
+            "nul-value",
+            b'slug: "a\\0b"\n',
+            r"line 1: text contains an invalid character",
+        ),
+        (
+            "nul-key",
+            b'"\\x00": 1\n',
+            r"line 1: text contains an invalid character",
+        ),
+        (
+            "float-overflow",
+            b"a: 1.0e+999\n",
+            r"line 1: number is too large, or quote the value",
+        ),
+        (
+            "negative-float-overflow",
+            b"a: -1.0e+999\n",
+            r"line 1: number is too large, or quote the value",
+        ),
+        # PyYAML raises ValueError, not YAMLError, for these.
+        ("unicode-escape-out-of-range", b'slug: "\\UFFFFFFFF"\n', r"invalid YAML"),
+        (
+            "yaml-directive-with-huge-version",
+            b"%YAML 1." + b"9" * 5000 + b"\n---\na: 1\n",
+            r"invalid YAML",
+        ),
+        ("unclosed-flow", b"a: [\n", r"invalid YAML at line 2"),
+        ("two-documents", b"a: 1\n---\nb: 2\n", r"invalid YAML at line 2"),
         ("empty-file", b"", r"top level must be a mapping"),
         ("scalar-document", b"hello\n", r"top level must be a mapping"),
         ("list-document", b"- a\n", r"top level must be a mapping"),
@@ -323,17 +351,6 @@ def test_pydantic_errors_are_one_line_each_without_the_value(
     assert f"{shown}: name: Field required" in lines
     assert f"{shown}: prompt_prefix: Field required" in lines
     assert len(lines) == 3
-
-
-def test_errors_per_file_are_capped_at_fifty(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    extras = {f"extra{i}": 1 for i in range(60)}
-    _write(tmp_path, {"variants/v.yaml": _variant(**extras)})
-    code, lines = _run(capsys, tmp_path)
-    assert code == 1
-    assert len(lines) == 51
-    assert lines[-1] == f"{tmp_path}/variants/v.yaml: and 10 more errors"
 
 
 # Layout rules
@@ -657,11 +674,12 @@ def test_secret_shaped_input_never_appears_in_the_output(
         assert json.loads(out)["valid"] is False
 
 
-@pytest.mark.parametrize("pad", range(150, 195, 5))
+@pytest.mark.parametrize("pad", range(145, 180, 5))
 def test_redaction_runs_before_truncation(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, pad: int
 ) -> None:
-    """A token that straddles the 500 character cut must not leave a prefix."""
+    """A token near the start of a long location is cut by shortening, so it must
+    already have been redacted when the location is shortened."""
     secret = _github_token()
     model = {
         "schema_version": 1,
@@ -671,7 +689,9 @@ def test_redaction_runs_before_truncation(
             {
                 "provider": "p",
                 "upstream_model": "u",
-                "extra_body": {"a" * 250: {"a" * pad + "-" + secret: {"api_key": 1}}},
+                "extra_body": {
+                    "a" * 100 + "-" + secret: {"b" * 250: {"c" * pad: {"api_key": 1}}}
+                },
             }
         ],
     }
@@ -679,8 +699,10 @@ def test_redaction_runs_before_truncation(
     code, lines = _run(capsys, tmp_path)
     assert code == 1
     assert len(lines) == 1
-    assert "forbidden secret-like key" in lines[0]
-    assert secret[:10] not in lines[0]
+    prefix = f"{tmp_path}/logical_models/m.yaml: "
+    message = lines[0].removeprefix(prefix)
+    assert "forbidden secret-like key" in message
+    assert "xxxx" not in message
 
 
 # Running as a module
@@ -713,6 +735,89 @@ def test_module_entry_point_runs_as_a_subprocess(tmp_path: Path) -> None:
     assert "Traceback" not in bad.stdout
 
 
+def test_the_documented_command_ignores_modules_planted_in_the_working_directory(
+    tmp_path: Path,
+) -> None:
+    package_root = str(Path(contracts.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": package_root}
+    workdir = tmp_path / "checkout"
+    workdir.mkdir()
+    (workdir / "yaml.py").write_text("raise SystemExit('planted yaml.py ran')\n")
+
+    def run(*flags: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                *flags,
+                "-m",
+                "contracts.validate",
+                str(FIXTURES / "good"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=workdir,
+            env=env,
+            timeout=60,
+        )
+
+    safe = run("-P")
+    assert (safe.returncode, safe.stderr) == (0, "")
+    assert SUCCESS.fullmatch(safe.stdout.strip())
+    # Without -P the planted module is imported first, which is why the command
+    # is documented with it.
+    unsafe = run()
+    assert unsafe.returncode != 0
+    assert "planted yaml.py ran" in unsafe.stderr
+
+
+def test_the_command_is_documented_with_the_flag_that_protects_the_import_path() -> (
+    None
+):
+    readme = Path(contracts.__file__).resolve().parents[1] / "README.md"
+    command = "python -P -m contracts.validate"
+    assert command in readme.read_text(encoding="utf-8")
+    assert contracts.validate.__doc__ is not None
+    assert command in contracts.validate.__doc__
+    assert "python -m contracts.validate" not in readme.read_text(encoding="utf-8")
+
+
+def _workflow_with_edge(edge: dict[str, str]) -> str:
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "slug": "w",
+            "name": "W",
+            "nodes": [{"key": "a", "kind": "block", "block": "b"}],
+            "edges": [edge],
+        }
+    )
+
+
+def test_an_edge_is_written_from_and_never_from_underscore(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    files: dict[str, str | bytes] = {"requires.yaml": _requires(blocks=["b"])}
+    _write(
+        tmp_path,
+        {**files, "workflows/w.yaml": _workflow_with_edge({"from": "a", "to": "a"})},
+    )
+    code, lines = _run(capsys, tmp_path)
+    assert (code, len(lines)) == (0, 1)
+
+    _write(
+        tmp_path,
+        {"workflows/w.yaml": _workflow_with_edge({"from_": "a", "to": "a"})},
+    )
+    code, lines = _run(capsys, tmp_path)
+    shown = f"{tmp_path}/workflows/w.yaml"
+    assert code == 1
+    assert sorted(lines) == [
+        f"{shown}: edges.0.from: Field required",
+        f"{shown}: edges.0.from_: Extra inputs are not permitted",
+    ]
+
+
 # Plain scalars, long locations and the node limit
 
 _MODEL_TEXT = (
@@ -736,6 +841,9 @@ def _model_file(value: str) -> str:
         "False",
         "FALSE",
         "-2.5e+3",
+        "1.7e+308",
+        "-1.7e+308",
+        '"1.0e+999"',
         ".5",
         "0",
         "7",
@@ -1015,10 +1123,10 @@ def test_the_cap_is_per_file(
     assert lines.count(f"{tmp_path}/variants/b.yaml: and 10 more errors") == 1
 
 
-def test_the_cap_covers_reference_and_load_errors_alike(
+def test_unexpected_entries_are_reported_one_line_per_path_and_not_capped_together(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Directory-level errors in one file never exceed the cap either."""
+    """The cap is per file, and each stray entry is a path of its own."""
     files: dict[str, str | bytes] = {f"stray{i}.txt": "x" for i in range(60)}
     _write(tmp_path, files)
     code, lines = _run(capsys, tmp_path)

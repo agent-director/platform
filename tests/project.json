@@ -56,7 +56,8 @@
         "{workspaceRoot}/architecture.md",
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
-        "{workspaceRoot}/.schemas/**/*"
+        "{workspaceRoot}/.schemas/**/*",
+        "{workspaceRoot}/tools/toolkit-template/**/*"
       ]
     }
   }

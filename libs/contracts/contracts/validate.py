@@ -1,6 +1,11 @@
 """Validate a toolkit's definition files.
 
-Usage: ``python -m contracts.validate DIR [--format text|json]``
+Usage: ``python -P -m contracts.validate DIR [--format text|json]``
+
+Run it with ``-P`` (Python 3.11 or later). Without it, Python puts the current
+directory first on the import path, so a ``yaml.py`` or ``contracts`` package in
+the toolkit being checked would run inside the validator and could decide the
+result.
 
 ``DIR`` holds one directory per definition kind (``integrations``,
 ``logical_models``, ``instruction_profiles``, ``variants``, ``agents``,
@@ -21,6 +26,7 @@ error.
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Hashable, Sequence
@@ -57,7 +63,7 @@ _BOOL_TAG = "tag:yaml.org,2002:bool"
 _INT_TAG = "tag:yaml.org,2002:int"
 _FLOAT_TAG = "tag:yaml.org,2002:float"
 
-_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_INVALID_CHARACTER = re.compile(r"[\x00\ud800-\udfff]")
 _BOOLEANS = frozenset({"true", "True", "TRUE", "false", "False", "FALSE"})
 _DECIMAL_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
 _DECIMAL_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
@@ -74,7 +80,7 @@ def _scalar_problem(node: yaml.ScalarNode) -> str | None:
     ``1_000``, ``0x1f``, ``1:30``, ``.inf``) must be quoted.
     """
     value = node.value
-    if _SURROGATE.search(value):
+    if _INVALID_CHARACTER.search(value):
         return "text contains an invalid character"
     tag = node.tag
     if tag == _TIMESTAMP_TAG:
@@ -89,6 +95,8 @@ def _scalar_problem(node: yaml.ScalarNode) -> str | None:
         tag == _FLOAT_TAG and _DECIMAL_FLOAT.fullmatch(value) is None
     ):
         return "use a plain decimal number, or quote the value"
+    if tag == _FLOAT_TAG and math.isinf(float(value)):
+        return "number is too large, or quote the value"
     return None
 
 
@@ -278,7 +286,7 @@ class _Run:
             return
         model_type = RequiresManifest if kind == "requires" else DEFINITION_KINDS[kind]
         try:
-            model = model_type.model_validate(document)
+            model = model_type.model_validate(document, by_alias=True, by_name=False)
         except ValidationError as exc:
             errors = exc.errors(
                 include_url=False, include_context=False, include_input=False

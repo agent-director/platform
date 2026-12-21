@@ -2,6 +2,7 @@
 
 from contracts.definitions import (
     DEFINITION_KINDS,
+    ENDPOINT_IP_HOST_PATTERN,
     ENDPOINT_URL_PATTERN,
     AgentDefinition,
     AgentInstructionProfile,
@@ -51,6 +52,7 @@ from contracts.schemas import (
 
 __all__ = [
     "DEFINITION_KINDS",
+    "ENDPOINT_IP_HOST_PATTERN",
     "ENDPOINT_URL_PATTERN",
     "AgentDefinition",
     "AgentInstructionProfile",

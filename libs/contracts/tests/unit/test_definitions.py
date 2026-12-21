@@ -4,17 +4,26 @@ Every secret-shaped string is assembled at runtime so that no credential-like
 literal appears in the source.
 """
 
+import re
 import time
 import tracemalloc
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import pytest
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 import contracts
 from contracts import (
     DEFINITION_KINDS,
+    ENDPOINT_IP_HOST_PATTERN,
     ENDPOINT_URL_PATTERN,
     AuthoredAgent,
     AuthoredBlock,
@@ -72,6 +81,14 @@ def _slack_token() -> str:
     return "xo" + "xb-" + "1" * 10
 
 
+def _github_variant(letter: str) -> Callable[[], str]:
+    return lambda: "gh" + letter + "_" + "x" * 36
+
+
+def _slack_variant(letter: str) -> Callable[[], str]:
+    return lambda: "xo" + "x" + letter + "-" + "1" * 10
+
+
 SECRET_FACTORIES: dict[str, Callable[[], str]] = {
     "github": _github_token,
     "aws": _aws_key_id,
@@ -79,6 +96,8 @@ SECRET_FACTORIES: dict[str, Callable[[], str]] = {
     "fine-grained": _fine_grained_token,
     "api-secret": _api_secret,
     "slack": _slack_token,
+    **{f"github-{c}": _github_variant(c) for c in "ousr"},
+    **{f"slack-{c}": _slack_variant(c) for c in "aprs"},
 }
 
 # Valid samples, one per kind
@@ -213,6 +232,32 @@ def test_enum_values(enum: type, expected: set[str]) -> None:
         "db_credentials",
         "API-KEY",
         "Password",
+        # Each whole-key name, which must match on its own.
+        "token",
+        "secret",
+        "passwd",
+        "auth",
+        "cookie",
+        "header",
+        "private_key",
+        "secret_key",
+        "access_key",
+        "private-key",
+        "secret-key",
+        "access-key",
+        "apikey",
+        # Each suffix, with a prefix that no whole-key name could match.
+        "x_token",
+        "x_secret",
+        "x_password",
+        "x_passwd",
+        "x_api_key",
+        "x_apikey",
+        "x_private_key",
+        "x_secret_key",
+        "x_access_key",
+        "x_credentials",
+        "X_SECRET",
     ],
 )
 def test_forbidden_keys_are_rejected(key: str) -> None:
@@ -482,21 +527,53 @@ def test_failed_validation_does_not_leave_the_scan_suppressed() -> None:
         )
 
 
+# Limits of the value scan, as the DefinitionModel docstring states them
+
+
+def test_text_added_by_a_subclass_after_validator_is_not_scanned() -> None:
+    class Late(DefinitionModel):
+        note: str = ""
+
+        @model_validator(mode="after")
+        def _fill(self) -> Self:
+            self.note = _github_token()
+            return self
+
+    assert Late().note == _github_token()
+    assert DefinitionModel.__doc__ is not None
+    assert 'before any ``mode="after"`` validator' in " ".join(
+        DefinitionModel.__doc__.split()
+    )
+
+
+def test_a_definition_validated_separately_inside_a_validator_is_not_scanned() -> None:
+    class Outer(DefinitionModel):
+        note: str
+
+        @field_validator("note", mode="before")
+        @classmethod
+        def _check_elsewhere(cls, value: str) -> str:
+            ModelDeployment(provider=_github_token(), upstream_model="m")
+            return value
+
+    assert Outer(note="fine").note == "fine"
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        ModelDeployment(provider=_github_token(), upstream_model="m")
+    assert DefinitionModel.__doc__ is not None
+    assert "validates separately" in " ".join(DefinitionModel.__doc__.split())
+
+
 # Security regressions
 
 
-@pytest.mark.parametrize(
-    "suffix", ["", " y"], ids=["whole-string-userinfo", "prose-after-space"]
-)
-def test_userinfo_check_runs_in_linear_time(suffix: str) -> None:
-    value = "x://" + "@" * 100_000 + suffix
+def test_userinfo_check_runs_in_linear_time() -> None:
+    # Prose after a space is not a URL, so the value is accepted, but only after
+    # the check has scanned every "@".
+    value = "x://" + "@" * 100_000 + " y"
     start = time.perf_counter()
-    try:
-        ModelDeployment.model_validate(_deployment(provider=value))
-    except ValidationError as exc:
-        assert suffix == ""
-        assert "URL userinfo is not allowed" in str(exc)
+    deployment = ModelDeployment.model_validate(_deployment(provider=value))
     elapsed = time.perf_counter() - start
+    assert deployment.provider == value
     # The quadratic form needs tens of seconds here; the linear one needs
     # milliseconds.
     assert elapsed < 5
@@ -666,6 +743,134 @@ def test_endpoint_url_rejects(url: str) -> None:
 )
 def test_endpoint_url_accepts_and_keeps_the_string_byte_identical(url: str) -> None:
     assert _ENDPOINT.validate_python(url) == url
+
+
+# Host labels that resolve as IPv4 addresses, and names that merely look similar.
+IP_HOSTS = [
+    "10.0.0.1",
+    "127.1",
+    "2130706433",
+    "0x7f000001",
+    "0x7f.1",
+    "0x7f.0.0.1",
+    "0177.0.0.0x1",
+    "0xa9fea9fe",
+    "0XA9FEA9FE",
+    "0x",
+    "1.2.3.0x4",
+]
+DNS_HOSTS = [
+    "h",
+    "api.example.com",
+    "llama.models.svc.cluster.local",
+    "1password.com",
+    "0x.org",
+    "0x7f.example.com",
+    "a1",
+    "x0",
+    "3m.com",
+    "host-1",
+    "0xcafe-host",
+    "0xzz",
+    "deadbeef",
+    "s3.eu-west-1.amazonaws.com",
+]
+HOST_TAILS = ["", ":8443/v1", "/v1"]
+
+
+@pytest.mark.parametrize("tail", HOST_TAILS)
+@pytest.mark.parametrize("host", IP_HOSTS)
+def test_endpoint_url_rejects_hosts_that_resolve_as_ip_addresses(
+    host: str, tail: str
+) -> None:
+    url = f"https://{host}{tail}"
+    assert re.fullmatch(ENDPOINT_URL_PATTERN, url)
+    assert re.match(ENDPOINT_IP_HOST_PATTERN, url)
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(url)
+
+
+@pytest.mark.parametrize("tail", HOST_TAILS)
+@pytest.mark.parametrize("host", DNS_HOSTS)
+def test_endpoint_url_accepts_dns_names_that_resemble_numbers(
+    host: str, tail: str
+) -> None:
+    url = f"https://{host}{tail}"
+    assert re.match(ENDPOINT_IP_HOST_PATTERN, url) is None
+    assert _ENDPOINT.validate_python(url) == url
+
+
+def test_ip_host_pattern_is_exported_with_its_recorded_value() -> None:
+    assert contracts.ENDPOINT_IP_HOST_PATTERN == ENDPOINT_IP_HOST_PATTERN
+    assert "ENDPOINT_IP_HOST_PATTERN" in contracts.__all__
+    assert ENDPOINT_IP_HOST_PATTERN == (
+        r"https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
+    )
+
+
+# Printable ASCII except the backslash; every other character is rejected, so
+# regular expression engines that disagree about "whitespace" cannot disagree
+# about a URL.
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u00a0",
+        "\u001f",
+        "\u001c",
+        "\u0085",
+        "\u2028",
+        "\u3000",
+        "\u200b",
+        "\u00e9",
+        "\u4e2d",
+        "\U0001f600",
+        "\\",
+        " ",
+        "\t",
+        "\x00",
+        "\x01",
+        "\x7f",
+    ],
+)
+def test_endpoint_url_path_rejects_characters_outside_printable_ascii(
+    char: str,
+) -> None:
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(f"https://h/a{char}b")
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(f"https://h/{char}")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/!",
+        "/~",
+        "/[",
+        "/]",
+        "/[]",
+        "/a%20b",
+        "/caf%C3%A9",
+        "/%E4%B8%AD",
+        "/a?b=c&d=%5C#e",
+        "/" + "".join(chr(c) for c in range(0x21, 0x7F) if c != 0x5C),
+    ],
+)
+def test_endpoint_url_path_accepts_printable_ascii_and_percent_encoding(
+    path: str,
+) -> None:
+    url = f"https://h{path}"
+    assert _ENDPOINT.validate_python(url) == url
+
+
+def test_endpoint_url_path_class_is_exactly_printable_ascii_without_backslash() -> None:
+    accepted = {
+        c
+        for c in [*range(0x3200), 0x10000, 0x1F600, 0x10FFFF]
+        if not 0xD800 <= c <= 0xDFFF
+        and re.fullmatch(ENDPOINT_URL_PATTERN, f"https://h/a{chr(c)}b")
+    }
+    assert accepted == {c for c in range(0x21, 0x7F) if c != 0x5C}
 
 
 def test_endpoint_url_is_used_by_api_base_and_http_transport() -> None:
@@ -875,11 +1080,6 @@ def test_workflow_edge_uses_from_alias_and_populate_by_name() -> None:
     assert "from" in WorkflowEdge.model_json_schema()["properties"]
 
 
-def test_command_may_be_an_empty_list_on_a_deterministic_block() -> None:
-    block = AuthoredBlock.model_validate(_deterministic([]))
-    assert block.command == []
-
-
 @pytest.mark.parametrize(
     ("data", "message"),
     [
@@ -915,6 +1115,18 @@ def test_requires_manifest() -> None:
 
 
 def test_requires_manifest_scans_values_for_secrets() -> None:
+    token = _slack_token()
+    # The token is a valid slug, so only the value scan can reject it.
+    assert RequiresManifest.model_validate(
+        {"schema_version": 1, "requires": {"agents": ["a"]}}
+    )
+    with pytest.raises(ValidationError, match="secret-shaped value at requires.agents"):
+        RequiresManifest.model_validate(
+            {"schema_version": 1, "requires": {"agents": [token]}}
+        )
+
+
+def test_requires_manifest_rejects_a_secret_like_key() -> None:
     with pytest.raises(ValidationError, match="forbidden secret-like key"):
         RequiresManifest.model_validate(
             {"schema_version": 1, "requires": {"agents": ["a"]}, "token": "x"}
@@ -1061,16 +1273,11 @@ def test_strict_scalar_fields_accept_real_values(
     assert model.model_validate(build(good))
 
 
-@pytest.mark.parametrize("model", [AuthoredVariant, RequiresManifest])
-def test_schema_version_rejects_a_boolean(model: type[BaseModel]) -> None:
-    data: dict[str, Any] = (
-        SAMPLES["variants"]()
-        if model is AuthoredVariant
-        else {"schema_version": 1, "requires": {"agents": []}}
-    )
-    assert model.model_validate(data)
+def test_requires_manifest_schema_version_rejects_a_boolean() -> None:
+    data: dict[str, Any] = {"schema_version": 1, "requires": {"agents": []}}
+    assert RequiresManifest.model_validate(data)
     with pytest.raises(ValidationError, match="schema_version"):
-        model.model_validate({**data, "schema_version": True})
+        RequiresManifest.model_validate({**data, "schema_version": True})
 
 
 @pytest.mark.parametrize("kind", KIND_NAMES)

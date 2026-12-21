@@ -190,9 +190,13 @@ class DefinitionModel(GuardedModel):
 
     Adds a scan of every string value for credential-shaped tokens, such as
     access tokens and private key headers. The scan runs once, over the whole
-    tree, when the outermost definition finishes validating. A subclass can set
-    ``__value_scan__`` to False to skip it; the key rule, URL rule and length
-    caps still apply.
+    tree, after field validation of the outermost definition and before any
+    ``mode="after"`` validator declared on a subclass. A subclass validator
+    must therefore not introduce new text. A definition that a ``before`` or
+    field validator validates separately is not scanned on its own; it is
+    covered only if it is stored in the outer definition. A subclass can set
+    ``__value_scan__`` to False to skip the scan; the key rule, URL rule and
+    length caps still apply.
     """
 
     __value_scan__: ClassVar[bool] = True
@@ -219,14 +223,28 @@ class DefinitionModel(GuardedModel):
 ENDPOINT_URL_PATTERN = (
     r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
-    r"(?::[0-9]{1,5})?(?:/[^\s\\]*)?"
+    r"(?::[0-9]{1,5})?(?:/[!-\[\]-~]*)?"
 )
+"""The shape of an endpoint URL, to be used with a full match.
+
+The path holds printable ASCII except the backslash, so that every regular
+expression engine agrees on what it accepts; other characters must be
+percent-encoded.
+"""
+
+ENDPOINT_IP_HOST_PATTERN = r"https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
+"""Matches, from the start of a URL, a host whose last label is a number.
+
+Decimal, hexadecimal and short forms such as ``127.1`` or ``0x7f000001`` resolve
+as IPv4 addresses, so an endpoint URL that matches this is rejected.
+"""
+
 _ENDPOINT_URL = re.compile(ENDPOINT_URL_PATTERN)
-_IP_LITERAL_HOST = re.compile(r"https://[0-9.]+(?::|/|$)")
+_IP_HOST = re.compile(ENDPOINT_IP_HOST_PATTERN)
 
 
 def _check_endpoint_url(value: str) -> str:
-    if _ENDPOINT_URL.fullmatch(value) is None or _IP_LITERAL_HOST.match(value):
+    if _ENDPOINT_URL.fullmatch(value) is None or _IP_HOST.match(value):
         raise ValueError(
             "must be an https URL with a DNS host name, an optional port and "
             "no credentials"

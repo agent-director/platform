@@ -1,3 +1,4 @@
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -83,3 +84,9 @@ def test_template_install_tools_match_mise_pins() -> None:
         pinned = shell_pin(text, variable)
         assert pinned is not None, f"install-tools.sh does not set {variable}"
         assert pinned == mise_tools[tool]
+
+
+def test_template_files_are_inputs_of_the_cached_test_target() -> None:
+    project = json.loads((ROOT / "tests/project.json").read_text())
+    inputs = project["targets"]["test"]["inputs"]
+    assert "{workspaceRoot}/tools/toolkit-template/**/*" in inputs
