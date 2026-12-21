@@ -1,0 +1,13 @@
+schema_version: 1
+slug: main
+name: Main
+nodes:
+  - key: first
+    kind: block
+    block: ask
+  - key: second
+    kind: block
+    block: run-tests
+edges:
+  - from: first
+    to: second

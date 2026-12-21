@@ -1,0 +1,198 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "WorkflowEdge": {
+      "additionalProperties": false,
+      "description": "A directed edge between two nodes of a workflow, named by node key.\n\nIn YAML the source is written `from`.",
+      "properties": {
+        "condition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Condition"
+        },
+        "from": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "From",
+          "type": "string"
+        },
+        "to": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "title": "WorkflowEdge",
+      "type": "object"
+    },
+    "WorkflowNode": {
+      "additionalProperties": false,
+      "description": "A step in a workflow that runs a block or another workflow.\n\nA `block` node sets `block` and no `workflow`; a `workflow` node sets\n`workflow` and no `block`.",
+      "oneOf": [
+        {
+          "properties": {
+            "block": {
+              "not": {
+                "type": "null"
+              }
+            },
+            "kind": {
+              "const": "block"
+            },
+            "workflow": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "kind",
+            "block"
+          ]
+        },
+        {
+          "properties": {
+            "block": {
+              "type": "null"
+            },
+            "kind": {
+              "const": "workflow"
+            },
+            "workflow": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "workflow"
+          ]
+        }
+      ],
+      "properties": {
+        "block": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Block"
+        },
+        "key": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Key",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/WorkflowNodeKind"
+        },
+        "parameter_overrides": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "default": {},
+          "title": "Parameter Overrides",
+          "type": "object"
+        },
+        "workflow": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow"
+        }
+      },
+      "required": [
+        "key",
+        "kind"
+      ],
+      "title": "WorkflowNode",
+      "type": "object"
+    },
+    "WorkflowNodeKind": {
+      "description": "What a workflow node runs.",
+      "enum": [
+        "block",
+        "workflow"
+      ],
+      "title": "WorkflowNodeKind",
+      "type": "string"
+    }
+  },
+  "$id": "https://agent-director.github.io/platform/schemas/v1/workflow.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A workflow definition file.",
+  "properties": {
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "edges": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/WorkflowEdge"
+      },
+      "title": "Edges",
+      "type": "array"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/WorkflowNode"
+      },
+      "title": "Nodes",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "nodes",
+    "schema_version"
+  ],
+  "title": "AuthoredWorkflow",
+  "type": "object"
+}

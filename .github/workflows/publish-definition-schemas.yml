@@ -1,0 +1,49 @@
+# This workflow is managed by gh actions-lock.
+
+name: Publish Definition Schemas
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'libs/contracts/schemas/**'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.DEFINITION_SCHEMAS_PAGES == 'enabled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/configure-pages@v6.0.0
+
+      - name: Stage schemas
+        run: |
+          mkdir -p _site
+          cp -R libs/contracts/schemas _site/schemas
+          touch _site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v5.0.0
+        with:
+          path: _site
+          include-hidden-files: true
+
+      - id: deployment
+        uses: actions/deploy-pages@v5.0.1

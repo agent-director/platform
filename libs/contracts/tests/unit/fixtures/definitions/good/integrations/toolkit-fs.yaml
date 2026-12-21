@@ -1,0 +1,7 @@
+schema_version: 1
+slug: toolkit-fs
+name: Toolkit filesystem
+kind: sandbox_mcp
+transport:
+  kind: stdio
+  command: ["toolkit-mcp-server", "--root", "/workspace"]

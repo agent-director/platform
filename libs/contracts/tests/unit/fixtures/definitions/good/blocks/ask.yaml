@@ -1,0 +1,15 @@
+schema_version: 1
+slug: ask
+name: Ask
+block_kind: llm
+agent: helper
+integrations: [toolkit-fs]
+contract:
+  inputs:
+    type: object
+    properties:
+      token:
+        type: string
+  outputs:
+    type: object
+  required_inputs: [token]

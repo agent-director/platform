@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "ModelDeployment": {
+      "additionalProperties": false,
+      "description": "One upstream deployment that serves a logical model.",
+      "properties": {
+        "api_base": {
+          "anyOf": [
+            {
+              "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::[0-9]{1,5})?(?:/[^\\s\\\\]*)?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Base"
+        },
+        "cache_enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Enabled"
+        },
+        "extra_body": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "default": {},
+          "title": "Extra Body",
+          "type": "object"
+        },
+        "provider": {
+          "title": "Provider",
+          "type": "string"
+        },
+        "upstream_model": {
+          "title": "Upstream Model",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "upstream_model"
+      ],
+      "title": "ModelDeployment",
+      "type": "object"
+    }
+  },
+  "$id": "https://agent-director.github.io/platform/schemas/v1/logical-model.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A logical model definition file.",
+  "properties": {
+    "cache_enabled": {
+      "default": true,
+      "title": "Cache Enabled",
+      "type": "boolean"
+    },
+    "deployments": {
+      "items": {
+        "$ref": "#/$defs/ModelDeployment"
+      },
+      "title": "Deployments",
+      "type": "array"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "deployments",
+    "schema_version"
+  ],
+  "title": "AuthoredLogicalModel",
+  "type": "object"
+}

@@ -1,0 +1,10 @@
+schema_version: 1
+slug: helper
+name: Helper
+logical_model: default
+default_tool_scope:
+  tools: [read_file]
+instruction_profiles:
+  - profile: identity
+    priority: 10
+variants: [concise]

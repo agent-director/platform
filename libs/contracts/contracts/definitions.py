@@ -1,0 +1,578 @@
+"""Canonical schemas for toolkit definitions.
+
+A toolkit describes its integrations, models, instruction profiles, variants,
+agents, blocks and workflows as YAML files. Each file is validated against the
+``Authored*`` model for its kind, and the same models back the exported JSON
+Schemas. The models are the authoritative definition; a JSON Schema check is a
+partial pre-check.
+
+Definitions are untrusted input. Every model rejects unknown fields, secret-like
+keys and URLs that embed credentials, and the authoring models also reject
+values shaped like well-known credentials.
+"""
+
+import re
+from collections.abc import Iterator, Mapping
+from contextvars import ContextVar
+from typing import Annotated, Any, ClassVar, Literal, Self, TypeVar
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ModelWrapValidatorHandler,
+    StringConstraints,
+    WithJsonSchema,
+    model_validator,
+)
+
+from contracts.enums import (
+    BlockKind,
+    InstructionCategory,
+    IntegrationKind,
+    TransportKind,
+    WorkflowNodeKind,
+)
+
+_T = TypeVar("_T")
+
+# Secret guard
+
+_FORBIDDEN_KEY = re.compile(
+    r"^(token|secret|password|passwd|api[_-]?key|auth|authorization|cookie"
+    r"|headers?|private[_-]?key|secret[_-]?key|access[_-]?key)$",
+    re.IGNORECASE,
+)
+_FORBIDDEN_KEY_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_private_key",
+    "_secret_key",
+    "_access_key",
+    "_credentials",
+)
+_USERINFO = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#\s@]*@\S*")
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+
+# A path is a chain of (parent, part) links so that a rendered string is only
+# built when an error is raised.
+_Path = tuple[Any, str] | None
+
+
+def _render_path(path: _Path) -> str:
+    parts: list[str] = []
+    while path is not None:
+        path, part = path
+        parts.append(part)
+    return "".join(reversed(parts)).lstrip(".") or "<root>"
+
+
+def is_forbidden_key(key: str) -> bool:
+    """Return True when a mapping key names a credential."""
+    return _FORBIDDEN_KEY.search(key) is not None or key.lower().endswith(
+        _FORBIDDEN_KEY_SUFFIXES
+    )
+
+
+def _walk(root: object) -> Iterator[tuple[_Path, str | None, object]]:
+    """Yield ``(path, checked_key, value)`` for every node under ``root``.
+
+    ``checked_key`` is the mapping key or explicitly set field name that leads to
+    the value, or None when the key is not subject to the key rule. The
+    ``inputs`` and ``outputs`` of a ``BlockContract`` instance hold JSON Schema
+    property names, so keys below them are not checked.
+    """
+    stack: list[tuple[_Path, str | None, object, bool]] = [(None, None, root, True)]
+    while stack:
+        path, key, value, checked = stack.pop()
+        yield path, key if checked else None, value
+        if isinstance(value, BaseModel):
+            exempt = (
+                frozenset({"inputs", "outputs"})
+                if isinstance(value, BlockContract)
+                else frozenset()
+            )
+            for name, item in value:
+                stack.append(
+                    (
+                        (path, f".{name}"),
+                        name if name in value.model_fields_set else None,
+                        item,
+                        checked and name not in exempt,
+                    )
+                )
+        elif isinstance(value, Mapping):
+            for k, item in value.items():
+                stack.append(
+                    (
+                        (path, f".{k}"),
+                        k if isinstance(k, str) else None,
+                        item,
+                        checked,
+                    )
+                )
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for index, item in enumerate(value):
+                stack.append(((path, f"[{index}]"), None, item, checked))
+
+
+def guard_keys_and_urls(value: _T) -> _T:
+    """Reject secret-like keys and URL userinfo anywhere under ``value``.
+
+    Messages name the location and the rule, never the offending value.
+    """
+    for path, key, item in _walk(value):
+        if key is not None and is_forbidden_key(key):
+            raise ValueError(f"forbidden secret-like key at {_render_path(path)}")
+        if isinstance(item, str) and _USERINFO.fullmatch(item.strip()):
+            raise ValueError(f"URL userinfo is not allowed at {_render_path(path)}")
+    return value
+
+
+def scan_secret_values(value: object) -> None:
+    """Raise ValueError when any string under ``value`` looks like a credential."""
+    for path, _, item in _walk(value):
+        if isinstance(item, str) and any(
+            pattern.search(item) for pattern in _SECRET_VALUE_PATTERNS
+        ):
+            raise ValueError(f"secret-shaped value at {_render_path(path)}")
+
+
+class GuardedModel(BaseModel):
+    """Base for models that must never carry credentials.
+
+    Unknown fields are rejected. A mapping key that names a credential (for
+    example ``api_key``, ``Authorization`` or ``db_credentials``) is rejected at
+    any depth, and so is a string that is a URL with embedded credentials. Keys
+    such as ``node_key`` and ``idempotency_key`` are accepted.
+
+    Validation errors from this model omit the rejected input. A plain
+    ``BaseModel`` that wraps it still echoes input in its own errors, and
+    ``ValidationError.errors()`` includes input unless asked not to. Objects the
+    guard cannot iterate, such as dataclass instances, are not inspected.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_forbidden_keys(cls, data: object) -> object:
+        if isinstance(data, Mapping):
+            for key in data:
+                if isinstance(key, str) and is_forbidden_key(key):
+                    raise ValueError(f"forbidden secret-like key at {key}")
+        return data
+
+    @model_validator(mode="after")
+    def _guard(self) -> Self:
+        return guard_keys_and_urls(self)
+
+
+_validating: ContextVar[bool] = ContextVar("definition_validating", default=False)
+
+
+class DefinitionModel(GuardedModel):
+    """Base for toolkit definitions.
+
+    Adds a scan of every string value for credential-shaped tokens, such as
+    access tokens and private key headers. The scan runs once, over the whole
+    tree, when the outermost definition finishes validating. A subclass can set
+    ``__value_scan__`` to False to skip it; the key rule, URL rule and length
+    caps still apply.
+    """
+
+    __value_scan__: ClassVar[bool] = True
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _scan_values(
+        cls, data: object, handler: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        if _validating.get():
+            return handler(data)
+        token = _validating.set(True)
+        try:
+            model = handler(data)
+        finally:
+            _validating.reset(token)
+        if cls.__value_scan__:
+            scan_secret_values(model)
+        return model
+
+
+# Field types
+
+ENDPOINT_URL_PATTERN = (
+    r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"(?::[0-9]{1,5})?(?:/[^\s\\]*)?"
+)
+_ENDPOINT_URL = re.compile(ENDPOINT_URL_PATTERN)
+_IP_LITERAL_HOST = re.compile(r"https://[0-9.]+(?::|/|$)")
+
+
+def _check_endpoint_url(value: str) -> str:
+    if _ENDPOINT_URL.fullmatch(value) is None or _IP_LITERAL_HOST.match(value):
+        raise ValueError(
+            "must be an https URL with a DNS host name, an optional port and "
+            "no credentials"
+        )
+    return value
+
+
+EndpointUrlStr = Annotated[
+    str,
+    AfterValidator(_check_endpoint_url),
+    WithJsonSchema({"type": "string", "pattern": f"^{ENDPOINT_URL_PATTERN}$"}),
+]
+"""An https URL with a DNS host name, kept exactly as written."""
+
+JsonPassthrough = Annotated[dict[str, JsonValue], AfterValidator(guard_keys_and_urls)]
+"""A JSON object that is passed through unchanged but still screened for secrets."""
+
+Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+_CommandArg = Annotated[str, Field(max_length=4096)]
+_Command = Annotated[list[_CommandArg], Field(max_length=64)]
+_Description = Annotated[str, Field(max_length=2048)]
+_LongText = Annotated[str, Field(max_length=65536)]
+
+
+def _reject_bool(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("must be the integer 1")  # noqa: TRY004
+    return value
+
+
+_SchemaVersion = Annotated[Literal[1], BeforeValidator(_reject_bool)]
+
+
+def _set(name: str) -> dict[str, Any]:
+    return {"required": [name], "properties": {name: {"not": {"type": "null"}}}}
+
+
+def _unset(name: str) -> dict[str, Any]:
+    return {"properties": {name: {"type": "null"}}}
+
+
+def _when(discriminator: str, value: str) -> dict[str, Any]:
+    return {
+        "properties": {discriminator: {"const": value}},
+        "required": [discriminator],
+    }
+
+
+def _branch(
+    discriminator: str, value: str, present: str, absent: str
+) -> dict[str, Any]:
+    return {
+        "required": [discriminator, present],
+        "properties": {
+            discriminator: {"const": value},
+            present: {"not": {"type": "null"}},
+            absent: {"type": "null"},
+        },
+    }
+
+
+# Value objects
+
+
+class IntegrationTransport(DefinitionModel):
+    """How a client reaches an integration.
+
+    A `stdio` transport sets `command` and no `url`; an `http` transport sets
+    `url` and no `command`.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "oneOf": [
+                _branch("kind", "stdio", "command", "url"),
+                _branch("kind", "http", "url", "command"),
+            ]
+        }
+    )
+
+    kind: TransportKind = Field(strict=False)
+    command: _Command | None = None
+    url: EndpointUrlStr | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> Self:
+        if self.kind == TransportKind.stdio:
+            if self.command is None or self.url is not None:
+                raise ValueError("a stdio transport sets command and not url")
+        elif self.url is None or self.command is not None:
+            raise ValueError("an http transport sets url and not command")
+        return self
+
+
+class BlockContract(DefinitionModel):
+    """The inputs a block accepts and the outputs it produces.
+
+    `inputs` and `outputs` are JSON Schema objects. Property names inside them
+    are free-form and are not subject to the secret-key rule; string values
+    still are.
+    """
+
+    inputs: dict[str, JsonValue]
+    outputs: dict[str, JsonValue]
+    required_inputs: list[str] = []
+
+
+class ToolScope(DefinitionModel):
+    """The tools an agent may call."""
+
+    tools: list[str]
+
+
+class ModelDeployment(DefinitionModel):
+    """One upstream deployment that serves a logical model."""
+
+    provider: str
+    upstream_model: str
+    api_base: EndpointUrlStr | None = None
+    cache_enabled: bool | None = Field(default=None, strict=True)
+    extra_body: JsonPassthrough = {}
+
+
+class AgentInstructionProfile(DefinitionModel):
+    """An instruction profile attached to an agent, with its priority."""
+
+    profile: Slug
+    priority: int = Field(strict=True)
+
+
+class WorkflowNode(DefinitionModel):
+    """A step in a workflow that runs a block or another workflow.
+
+    A `block` node sets `block` and no `workflow`; a `workflow` node sets
+    `workflow` and no `block`.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "oneOf": [
+                _branch("kind", "block", "block", "workflow"),
+                _branch("kind", "workflow", "workflow", "block"),
+            ]
+        }
+    )
+
+    key: Slug
+    kind: WorkflowNodeKind = Field(strict=False)
+    block: Slug | None = None
+    workflow: Slug | None = None
+    parameter_overrides: JsonPassthrough = {}
+
+    @model_validator(mode="after")
+    def _one_target(self) -> Self:
+        if self.kind == WorkflowNodeKind.block:
+            if self.block is None or self.workflow is not None:
+                raise ValueError("a block node sets block and not workflow")
+        elif self.workflow is None or self.block is not None:
+            raise ValueError("a workflow node sets workflow and not block")
+        return self
+
+
+class WorkflowEdge(DefinitionModel):
+    """A directed edge between two nodes of a workflow, named by node key.
+
+    In YAML the source is written `from`.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_: Slug = Field(alias="from")
+    to: Slug
+    condition: str | None = None
+
+
+# Definitions
+
+
+class DefinitionBase(DefinitionModel):
+    """Fields shared by every definition kind."""
+
+    slug: Slug
+    name: str
+    description: _Description | None = None
+
+
+class IntegrationDefinition(DefinitionBase):
+    """A tool server that blocks can require."""
+
+    kind: IntegrationKind = Field(strict=False)
+    transport: IntegrationTransport
+
+
+class LogicalModelDefinition(DefinitionBase):
+    """A named model that agents use, backed by ordered upstream deployments."""
+
+    cache_enabled: bool = Field(default=True, strict=True)
+    deployments: list[ModelDeployment]
+
+
+class InstructionProfileDefinition(DefinitionBase):
+    """A reusable block of instruction text for one prompt category."""
+
+    category: InstructionCategory = Field(strict=False)
+    body: _LongText
+
+
+class VariantDefinition(DefinitionBase):
+    """A prompt prefix that changes how an agent behaves."""
+
+    prompt_prefix: _LongText
+
+
+class AgentDefinition(DefinitionBase):
+    """A model with a tool scope, instruction profiles and variants."""
+
+    logical_model: Slug
+    default_tool_scope: ToolScope
+    instruction_profiles: list[AgentInstructionProfile] = []
+    variants: list[Slug] = []
+
+
+class BlockDefinition(DefinitionBase):
+    """A unit of work in a workflow.
+
+    An `llm` block must name an `agent`. A `deterministic` block must set
+    `command`, and no other kind may set it. `command` and `inline_script` run
+    only inside the platform's sandbox.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "allOf": [
+                {
+                    "if": _when("block_kind", "llm"),
+                    "then": _set("agent"),
+                },
+                {
+                    "if": _when("block_kind", "deterministic"),
+                    "then": _set("command"),
+                    "else": _unset("command"),
+                },
+            ]
+        }
+    )
+
+    block_kind: BlockKind = Field(strict=False)
+    agent: Slug | None = None
+    contract: BlockContract
+    workspace_mode: str | None = None
+    command: _Command | None = None
+    inline_script: _LongText | None = None
+    override_logical_model: Slug | None = None
+    override_instructions: str | None = None
+    integrations: list[Slug] = []
+
+    @model_validator(mode="after")
+    def _kind_requirements(self) -> Self:
+        if self.block_kind == BlockKind.llm and self.agent is None:
+            raise ValueError("an llm block sets agent")
+        if (self.block_kind == BlockKind.deterministic) != (self.command is not None):
+            raise ValueError("only a deterministic block sets command, and it must")
+        return self
+
+
+class WorkflowDefinition(DefinitionBase):
+    """A graph of nodes joined by edges."""
+
+    nodes: list[WorkflowNode]
+    edges: list[WorkflowEdge] = []
+
+    @model_validator(mode="after")
+    def _graph_is_consistent(self) -> Self:
+        keys = [node.key for node in self.nodes]
+        if len(set(keys)) != len(keys):
+            raise ValueError("node keys must be unique")
+        known = set(keys)
+        for edge in self.edges:
+            if edge.from_ not in known or edge.to not in known:
+                raise ValueError("every edge must join existing node keys")
+        if any(node.workflow == self.slug for node in self.nodes):
+            raise ValueError("a workflow cannot contain itself")
+        return self
+
+
+KindName = Literal[
+    "integrations",
+    "logical_models",
+    "instruction_profiles",
+    "variants",
+    "agents",
+    "blocks",
+    "workflows",
+]
+
+
+class RequiresManifest(DefinitionModel):
+    """Definitions a toolkit uses but does not define, listed by kind and slug."""
+
+    schema_version: _SchemaVersion
+    requires: dict[KindName, list[Slug]]
+
+
+# Authoring files
+
+
+class AuthoringEnvelope(BaseModel):
+    """Adds the `schema_version` that every authored file starts with."""
+
+    schema_version: _SchemaVersion
+
+
+class AuthoredIntegration(AuthoringEnvelope, IntegrationDefinition):
+    """An integration definition file."""
+
+
+class AuthoredLogicalModel(AuthoringEnvelope, LogicalModelDefinition):
+    """A logical model definition file."""
+
+
+class AuthoredInstructionProfile(AuthoringEnvelope, InstructionProfileDefinition):
+    """An instruction profile definition file."""
+
+
+class AuthoredVariant(AuthoringEnvelope, VariantDefinition):
+    """A variant definition file."""
+
+
+class AuthoredAgent(AuthoringEnvelope, AgentDefinition):
+    """An agent definition file."""
+
+
+class AuthoredBlock(AuthoringEnvelope, BlockDefinition):
+    """A block definition file."""
+
+
+class AuthoredWorkflow(AuthoringEnvelope, WorkflowDefinition):
+    """A workflow definition file."""
+
+
+DEFINITION_KINDS: Mapping[str, type[AuthoringEnvelope]] = {
+    "integrations": AuthoredIntegration,
+    "logical_models": AuthoredLogicalModel,
+    "instruction_profiles": AuthoredInstructionProfile,
+    "variants": AuthoredVariant,
+    "agents": AuthoredAgent,
+    "blocks": AuthoredBlock,
+    "workflows": AuthoredWorkflow,
+}

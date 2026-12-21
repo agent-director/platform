@@ -1,0 +1,154 @@
+{
+  "$defs": {
+    "IntegrationKind": {
+      "description": "Where an integration's server runs.",
+      "enum": [
+        "platform_mcp",
+        "sandbox_mcp"
+      ],
+      "title": "IntegrationKind",
+      "type": "string"
+    },
+    "IntegrationTransport": {
+      "additionalProperties": false,
+      "description": "How a client reaches an integration.\n\nA `stdio` transport sets `command` and no `url`; an `http` transport sets\n`url` and no `command`.",
+      "oneOf": [
+        {
+          "properties": {
+            "command": {
+              "not": {
+                "type": "null"
+              }
+            },
+            "kind": {
+              "const": "stdio"
+            },
+            "url": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ]
+        },
+        {
+          "properties": {
+            "command": {
+              "type": "null"
+            },
+            "kind": {
+              "const": "http"
+            },
+            "url": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ]
+        }
+      ],
+      "properties": {
+        "command": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Command"
+        },
+        "kind": {
+          "$ref": "#/$defs/TransportKind"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::[0-9]{1,5})?(?:/[^\\s\\\\]*)?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "IntegrationTransport",
+      "type": "object"
+    },
+    "TransportKind": {
+      "description": "How a client reaches an integration.",
+      "enum": [
+        "stdio",
+        "http"
+      ],
+      "title": "TransportKind",
+      "type": "string"
+    }
+  },
+  "$id": "https://agent-director.github.io/platform/schemas/v1/integration.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An integration definition file.",
+  "properties": {
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "kind": {
+      "$ref": "#/$defs/IntegrationKind"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    },
+    "transport": {
+      "$ref": "#/$defs/IntegrationTransport"
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "kind",
+    "transport",
+    "schema_version"
+  ],
+  "title": "AuthoredIntegration",
+  "type": "object"
+}

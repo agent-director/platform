@@ -1,0 +1,1081 @@
+"""Tests for the toolkit definition models, the secret guard and the enums.
+
+Every secret-shaped string is assembled at runtime so that no credential-like
+literal appears in the source.
+"""
+
+import time
+import tracemalloc
+from collections.abc import Callable
+from typing import Any, cast
+
+import pytest
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
+import contracts
+from contracts import (
+    DEFINITION_KINDS,
+    ENDPOINT_URL_PATTERN,
+    AuthoredAgent,
+    AuthoredBlock,
+    AuthoredInstructionProfile,
+    AuthoredIntegration,
+    AuthoredLogicalModel,
+    AuthoredVariant,
+    AuthoredWorkflow,
+    AuthoringEnvelope,
+    BlockContract,
+    BlockDefinition,
+    BlockKind,
+    DefinitionBase,
+    DefinitionModel,
+    EndpointUrlStr,
+    GuardedModel,
+    InstructionCategory,
+    IntegrationDefinition,
+    IntegrationKind,
+    IntegrationTransport,
+    LogicalModelDefinition,
+    ModelDeployment,
+    RequiresManifest,
+    TransportKind,
+    WorkflowEdge,
+    WorkflowNodeKind,
+    is_forbidden_key,
+    scan_secret_values,
+)
+
+# Secret-shaped strings, built at runtime
+
+
+def _github_token() -> str:
+    return "gh" + "p_" + "x" * 36
+
+
+def _aws_key_id() -> str:
+    return "AK" + "IA" + "A" * 16
+
+
+def _pem_header() -> str:
+    return "-----BEGIN " + "RSA PRIVATE KEY-----"
+
+
+def _fine_grained_token() -> str:
+    return "github" + "_pat_" + "A" * 22
+
+
+def _api_secret() -> str:
+    return "s" + "k-" + "a" * 20
+
+
+def _slack_token() -> str:
+    return "xo" + "xb-" + "1" * 10
+
+
+SECRET_FACTORIES: dict[str, Callable[[], str]] = {
+    "github": _github_token,
+    "aws": _aws_key_id,
+    "pem": _pem_header,
+    "fine-grained": _fine_grained_token,
+    "api-secret": _api_secret,
+    "slack": _slack_token,
+}
+
+# Valid samples, one per kind
+
+SAMPLES: dict[str, Callable[[], dict[str, Any]]] = {
+    "integrations": lambda: {
+        "schema_version": 1,
+        "slug": "github",
+        "name": "GitHub",
+        "kind": "platform_mcp",
+        "transport": {"kind": "http", "url": "https://api.example.com/mcp"},
+    },
+    "logical_models": lambda: {
+        "schema_version": 1,
+        "slug": "default-model",
+        "name": "Default model",
+        "deployments": [
+            {
+                "provider": "openai",
+                "upstream_model": "m1",
+                "api_base": "https://llama.models.svc.cluster.local:8443/v1",
+                "extra_body": {"seed_key": 1},
+            }
+        ],
+    },
+    "instruction_profiles": lambda: {
+        "schema_version": 1,
+        "slug": "identity-core",
+        "name": "Identity",
+        "category": "identity",
+        "body": "You are careful.",
+    },
+    "variants": lambda: {
+        "schema_version": 1,
+        "slug": "terse",
+        "name": "Terse",
+        "prompt_prefix": "Be brief.",
+    },
+    "agents": lambda: {
+        "schema_version": 1,
+        "slug": "reviewer",
+        "name": "Reviewer",
+        "logical_model": "default-model",
+        "default_tool_scope": {"tools": ["read"]},
+        "instruction_profiles": [{"profile": "identity-core", "priority": 1}],
+        "variants": ["terse"],
+    },
+    "blocks": lambda: {
+        "schema_version": 1,
+        "slug": "review-code",
+        "name": "Review code",
+        "block_kind": "llm",
+        "agent": "reviewer",
+        "contract": {
+            "inputs": {"properties": {"token": {"type": "string"}}},
+            "outputs": {},
+            "required_inputs": ["token"],
+        },
+    },
+    "workflows": lambda: {
+        "schema_version": 1,
+        "slug": "main-flow",
+        "name": "Main flow",
+        "nodes": [
+            {"key": "a", "kind": "block", "block": "review-code"},
+            {"key": "b", "kind": "workflow", "workflow": "other-flow"},
+        ],
+        "edges": [{"from": "a", "to": "b"}],
+    },
+}
+
+KIND_NAMES = sorted(SAMPLES)
+
+
+def _strict(cls: type[BaseModel]) -> type[BaseModel]:
+    return cast(
+        "type[BaseModel]",
+        type(
+            f"Strict{cls.__name__}", (cls,), {"model_config": ConfigDict(strict=True)}
+        ),
+    )
+
+
+def _block(**overrides: Any) -> dict[str, Any]:
+    return {**SAMPLES["blocks"](), **overrides}
+
+
+def _deployment(**overrides: Any) -> dict[str, Any]:
+    return {"provider": "p", "upstream_model": "m", **overrides}
+
+
+def _model_with(**deployment: Any) -> dict[str, Any]:
+    return {**SAMPLES["logical_models"](), "deployments": [_deployment(**deployment)]}
+
+
+def _deterministic(command: list[str]) -> dict[str, Any]:
+    return _block(block_kind="deterministic", agent=None, command=command)
+
+
+# Enums
+
+
+@pytest.mark.parametrize(
+    ("enum", "expected"),
+    [
+        (IntegrationKind, {"platform_mcp", "sandbox_mcp"}),
+        (TransportKind, {"stdio", "http"}),
+        (
+            InstructionCategory,
+            {"identity", "domain", "imperatives", "behaviors", "tools"},
+        ),
+        (BlockKind, {"llm", "deterministic", "decision"}),
+        (WorkflowNodeKind, {"block", "workflow"}),
+    ],
+)
+def test_enum_values(enum: type, expected: set[str]) -> None:
+    assert {member.value for member in enum} == expected
+    assert {member.name for member in enum} == expected
+
+
+# Key rule
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api_key",
+        "Authorization",
+        "github_token",
+        "headers",
+        "client_secret_key",
+        "db_credentials",
+        "API-KEY",
+        "Password",
+    ],
+)
+def test_forbidden_keys_are_rejected(key: str) -> None:
+    assert is_forbidden_key(key)
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        ModelDeployment.model_validate(_deployment(extra_body={key: "v"}))
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "node_key",
+        "seed_key",
+        "payload_object_key",
+        "state_object_key",
+        "idempotency_key",
+        "tokens_used",
+    ],
+)
+def test_ordinary_keys_are_accepted(key: str) -> None:
+    assert not is_forbidden_key(key)
+    deployment = ModelDeployment.model_validate(_deployment(extra_body={key: "v"}))
+    assert deployment.extra_body == {key: "v"}
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"outer": {"api_key": "v"}},
+        {"outer": [{"inner": {"Authorization": "v"}}]},
+        {"outer": [[{"github_token": "v"}]]},
+    ],
+)
+def test_forbidden_keys_are_rejected_at_any_depth(extra_body: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        ModelDeployment.model_validate(_deployment(extra_body=extra_body))
+
+
+def test_forbidden_top_level_key_gets_the_guard_message_not_extra() -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key at api_key"):
+        IntegrationTransport.model_validate(
+            {"kind": "http", "url": "https://h", "api_key": "v"}
+        )
+
+
+def test_guarded_model_forbids_extra_and_is_mutable() -> None:
+    class Plain(GuardedModel):
+        name: str
+
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        Plain.model_validate({"name": "n", "other": 1})
+    plain = Plain(name="n")
+    plain.name = "m"
+    assert plain.name == "m"
+
+
+# Exemption for JSON Schema property names
+
+
+def _inputs_with_token_property() -> dict[str, Any]:
+    return {"properties": {"token": {"type": "string"}, "api_key": {}}}
+
+
+def test_token_input_property_is_accepted_in_block_contract() -> None:
+    contract = BlockContract.model_validate(
+        {"inputs": _inputs_with_token_property(), "outputs": {"password": {}}}
+    )
+    assert contract.inputs["properties"] == _inputs_with_token_property()["properties"]
+
+
+@pytest.mark.parametrize("model", [BlockDefinition, AuthoredBlock])
+def test_token_input_property_is_accepted_through_the_outer_validator(
+    model: type[BaseModel],
+) -> None:
+    data = _block(contract={"inputs": _inputs_with_token_property(), "outputs": {}})
+    if model is BlockDefinition:
+        data = _bare(data)
+    assert model.model_validate(data)
+
+
+def test_token_input_property_is_accepted_in_a_container_holding_blocks() -> None:
+    class Container(GuardedModel):
+        blocks: list[BlockDefinition]
+
+    block = _block(contract={"inputs": _inputs_with_token_property(), "outputs": {}})
+    del block["schema_version"]
+    assert Container.model_validate({"blocks": [block, block]}).blocks
+
+
+def test_exemption_does_not_cover_other_fields_of_the_contract() -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        BlockContract.model_validate({"inputs": {}, "outputs": {}, "headers": {}})
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        AuthoredBlock.model_validate(
+            _block(contract={"inputs": {}, "outputs": {}, "headers": {}})
+        )
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"contract": {"inputs": {"api_key": "v"}}},
+        {"inputs": {"api_key": "v"}},
+        {"outputs": [{"api_key": "v"}]},
+    ],
+)
+def test_exemption_is_anchored_to_the_block_contract_not_to_a_path(
+    extra_body: dict[str, Any],
+) -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        ModelDeployment.model_validate(_deployment(extra_body=extra_body))
+
+
+def test_exemption_does_not_cover_a_plain_mapping_named_inputs() -> None:
+    class Holder(GuardedModel):
+        inputs: dict[str, Any]
+
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        Holder.model_validate({"inputs": {"api_key": "v"}})
+
+
+def test_values_inside_contract_inputs_are_still_screened() -> None:
+    userinfo = "https://u:p@h"
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        AuthoredBlock.model_validate(
+            _block(contract={"inputs": {"properties": {"x": userinfo}}, "outputs": {}})
+        )
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        AuthoredBlock.model_validate(
+            _block(
+                contract={
+                    "inputs": {"properties": {"x": {"default": _github_token()}}},
+                    "outputs": {},
+                }
+            )
+        )
+
+
+# Value scan
+
+
+def test_guarded_model_accepts_a_token_shaped_value_but_definition_rejects() -> None:
+    class KeyOnly(GuardedModel):
+        note: str
+
+    class Scanned(DefinitionModel):
+        note: str
+
+    token = _github_token()
+    assert KeyOnly(note=token).note == token
+    with pytest.raises(ValidationError, match="secret-shaped value at note"):
+        Scanned(note=token)
+
+
+@pytest.mark.parametrize(
+    "value", ["task-runner", "risk-tier", "disk-cache", "sk-short"]
+)
+def test_value_scan_has_no_substring_false_positives(value: str) -> None:
+    scan_secret_values(value)
+    scan_secret_values({"a": [value]})
+    assert AuthoredBlock.model_validate(_deterministic(["echo", value]))
+
+
+@pytest.mark.parametrize("name", sorted(SECRET_FACTORIES))
+def test_scan_secret_values_rejects_each_pattern_with_path(name: str) -> None:
+    secret = SECRET_FACTORIES[name]()
+    with pytest.raises(ValueError, match=r"secret-shaped value at a\[1\]\.b") as info:
+        scan_secret_values({"a": ["ok", {"b": f"prefix {secret} suffix"}]})
+    assert secret not in str(info.value)
+
+
+@pytest.mark.parametrize("name", sorted(SECRET_FACTORIES))
+def test_value_scan_rejects_secrets_in_command_and_inline_script(name: str) -> None:
+    secret = SECRET_FACTORIES[name]()
+    with pytest.raises(ValidationError, match=r"secret-shaped value at command\[1\]"):
+        AuthoredBlock.model_validate(_deterministic(["run", secret]))
+    with pytest.raises(ValidationError, match="secret-shaped value at inline_script"):
+        AuthoredBlock.model_validate(
+            _deterministic(["run"]) | {"inline_script": secret}
+        )
+    with pytest.raises(ValidationError, match="secret-shaped value at transport"):
+        AuthoredIntegration.model_validate(
+            SAMPLES["integrations"]()
+            | {"transport": {"kind": "stdio", "command": ["srv", secret]}}
+        )
+
+
+# Scan opt-out for an outer subclass
+
+
+class _ImportLogicalModel(LogicalModelDefinition):
+    __value_scan__ = False
+
+
+class _ImportIntegration(IntegrationDefinition):
+    __value_scan__ = False
+
+
+class _PlainWrapper(BaseModel):
+    deployment: ModelDeployment
+
+
+def _token_payload() -> dict[str, Any]:
+    return {
+        "slug": "m",
+        "name": "M",
+        "deployments": [
+            _deployment(provider=_github_token(), extra_body={"note": _github_token()})
+        ],
+    }
+
+
+def test_scan_off_outer_subclass_accepts_tokens_in_nested_unchanged_types() -> None:
+    token = _github_token()
+    model = _ImportLogicalModel.model_validate(_token_payload())
+    assert model.deployments[0].extra_body == {"note": token}
+    integration = _ImportIntegration.model_validate(
+        {
+            "slug": "i",
+            "name": "I",
+            "kind": "platform_mcp",
+            "transport": {"kind": "stdio", "command": ["srv", token]},
+        }
+    )
+    assert integration.transport.command == ["srv", token]
+
+
+def test_scan_off_outer_subclass_still_applies_key_url_and_caps() -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        _ImportLogicalModel.model_validate(
+            {**_token_payload(), "deployments": [_deployment(extra_body={"token": 1})]}
+        )
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        _ImportLogicalModel.model_validate(
+            {**_token_payload(), "deployments": [_deployment(provider="https://u:p@h")]}
+        )
+    with pytest.raises(ValidationError, match="at most 2048"):
+        _ImportLogicalModel.model_validate(
+            {**_token_payload(), "description": "x" * 2049}
+        )
+    with pytest.raises(ValidationError, match="https URL"):
+        _ImportLogicalModel.model_validate(
+            {**_token_payload(), "deployments": [_deployment(api_base="http://h")]}
+        )
+
+
+def test_same_payload_is_rejected_by_the_normal_class() -> None:
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        LogicalModelDefinition.model_validate(_token_payload())
+
+
+def test_nested_deployment_inside_a_plain_wrapper_is_its_own_outermost() -> None:
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        _PlainWrapper.model_validate({"deployment": _token_payload()["deployments"][0]})
+
+
+def test_failed_validation_does_not_leave_the_scan_suppressed() -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        LogicalModelDefinition.model_validate(
+            {**_token_payload(), "deployments": [_deployment(extra_body={"token": 1})]}
+        )
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        ModelDeployment.model_validate(_deployment(provider=_github_token()))
+    with pytest.raises(ValidationError, match="secret-shaped value"):
+        _PlainWrapper.model_validate(
+            {"deployment": _deployment(provider=_aws_key_id())}
+        )
+
+
+# Security regressions
+
+
+@pytest.mark.parametrize(
+    "suffix", ["", " y"], ids=["whole-string-userinfo", "prose-after-space"]
+)
+def test_userinfo_check_runs_in_linear_time(suffix: str) -> None:
+    value = "x://" + "@" * 100_000 + suffix
+    start = time.perf_counter()
+    try:
+        ModelDeployment.model_validate(_deployment(provider=value))
+    except ValidationError as exc:
+        assert suffix == ""
+        assert "URL userinfo is not allowed" in str(exc)
+    elapsed = time.perf_counter() - start
+    # The quadratic form needs tens of seconds here; the linear one needs
+    # milliseconds.
+    assert elapsed < 5
+
+
+def test_walker_memory_is_bounded_for_a_long_key_over_a_wide_list() -> None:
+    long_key = "k" * 40_000
+    payload = _deployment(extra_body={long_key: list(range(20_000))})
+    tracemalloc.start()
+    try:
+        deployment = ModelDeployment.model_validate(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert cast("list[Any]", deployment.extra_body[long_key]) == list(range(20_000))
+    # Eager path strings would need about 800 MB.
+    assert peak < 100 * 1024 * 1024
+
+
+def _first(data: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """Return ``data`` with ``fields`` first, so a long repr still shows them."""
+    return {**fields, **{k: v for k, v in data.items() if k not in fields}}
+
+
+def _rejections(secret: str) -> dict[str, dict[str, Any]]:
+    base = SAMPLES["logical_models"]()
+    return {
+        "forbidden-key": {
+            **base,
+            "deployments": [_deployment(extra_body={"api_key": secret})],
+        },
+        "value-scan": _first(base, name=secret),
+        "userinfo": _first(base, name=f"x://u:{secret}@h"),
+    }
+
+
+def _bare(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if k != "schema_version"}
+
+
+def _assert_no_secret(exc: ValidationError, secret: str) -> None:
+    # Pydantic shortens long inputs, so a fragment is checked as well as the
+    # whole value.
+    for text in (str(exc), repr(exc)):
+        assert secret not in text
+        assert secret[:8] not in text
+
+
+@pytest.mark.parametrize("rejection", ["forbidden-key", "value-scan", "userinfo"])
+@pytest.mark.parametrize("variant", ["authored", "strict-subclass"])
+def test_rejection_messages_never_contain_the_secret(
+    rejection: str, variant: str
+) -> None:
+    secret = _github_token()
+    data = _rejections(secret)[rejection]
+    model: type[BaseModel] = (
+        AuthoredLogicalModel
+        if variant == "authored"
+        else _strict(LogicalModelDefinition)
+    )
+    if variant != "authored":
+        data = _bare(data)
+    with pytest.raises(ValidationError) as info:
+        model.model_validate(data)
+    _assert_no_secret(info.value, secret)
+
+
+@pytest.mark.parametrize("rejection", ["forbidden-key", "value-scan", "userinfo"])
+def test_rejection_messages_omit_the_secret_for_a_top_level_model(
+    rejection: str,
+) -> None:
+    secret = _github_token()
+    top = {
+        "forbidden-key": {"api_key": secret, "provider": "p", "upstream_model": "m"},
+        "value-scan": {"provider": secret, "upstream_model": "m"},
+        "userinfo": {"provider": f"x://u:{secret}@h", "upstream_model": "m"},
+    }[rejection]
+    with pytest.raises(ValidationError) as info:
+        ModelDeployment.model_validate(top)
+    _assert_no_secret(info.value, secret)
+
+
+def test_guarded_model_hides_input_in_errors() -> None:
+    assert GuardedModel.model_config["hide_input_in_errors"] is True
+    assert GuardedModel.__doc__ is not None
+    assert "plain" in GuardedModel.__doc__
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://u:p@h",
+        "https://u:p@h\n",
+        " https://u:p@h",
+        "\thttps://u:p@h \n",
+        "\n\nhttps://u:p@h/path?q=1\r\n",
+    ],
+)
+def test_whitespace_around_url_userinfo_does_not_bypass_the_check(value: str) -> None:
+    with pytest.raises(
+        ValidationError, match="URL userinfo is not allowed at provider"
+    ):
+        ModelDeployment.model_validate(_deployment(provider=value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        " https://example.com/docs ",
+        "see https://example.com or mail a@b.com",
+        "--dsn=postgres://u:p@h/db",
+        "user@example.com",
+        "https://example.com/a@b",
+    ],
+)
+def test_prose_and_plain_urls_are_accepted_and_kept_unchanged(value: str) -> None:
+    assert ModelDeployment.model_validate(_deployment(provider=value)).provider == value
+
+
+def test_userinfo_is_rejected_in_a_schema_less_string_anywhere() -> None:
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        ModelDeployment.model_validate(
+            _deployment(extra_body={"a": [{"b": "postgres://u:p@h/db"}]})
+        )
+
+
+# Endpoint URLs
+
+_ENDPOINT = TypeAdapter(EndpointUrlStr)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com",
+        "http://localhost:4000",
+        "http://llama.models.svc:8080/v1",
+        "https://10.0.0.1",
+        "https://10.0.0.1:8443/v1",
+        "https://[::1]",
+        "file:///etc/passwd",
+        "https://u:p@h",
+        "https://h\\@x",
+        "gopher://h",
+        "https://h\n",
+        " https://h",
+        "https://h:123456",
+        "https://-h.example",
+        "https://",
+        "https://h/ path",
+    ],
+)
+def test_endpoint_url_rejects(url: str) -> None:
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://h",
+        "https://llama.models.svc.cluster.local:8443/v1",
+        "https://api.example.com/v1",
+        "https://h/",
+        "https://example.com/a?b=c#d",
+    ],
+)
+def test_endpoint_url_accepts_and_keeps_the_string_byte_identical(url: str) -> None:
+    assert _ENDPOINT.validate_python(url) == url
+
+
+def test_endpoint_url_is_used_by_api_base_and_http_transport() -> None:
+    with pytest.raises(ValidationError, match="https URL"):
+        ModelDeployment.model_validate(_deployment(api_base="http://h"))
+    with pytest.raises(ValidationError, match="https URL"):
+        IntegrationTransport.model_validate({"kind": "http", "url": "http://h"})
+    assert (
+        ModelDeployment.model_validate(_deployment(api_base="https://h")).api_base
+        == "https://h"
+    )
+
+
+def test_endpoint_url_pattern_is_unanchored_and_exported_schema_pattern_is_anchored() -> (
+    None
+):
+    assert not ENDPOINT_URL_PATTERN.startswith("^")
+    assert not ENDPOINT_URL_PATTERN.endswith("$")
+    pattern = _ENDPOINT.json_schema()["pattern"]
+    assert pattern == f"^{ENDPOINT_URL_PATTERN}$"
+    assert contracts.ENDPOINT_URL_PATTERN == ENDPOINT_URL_PATTERN
+
+
+# Per-kind models
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_valid_sample_passes_for_every_kind(kind: str) -> None:
+    model = DEFINITION_KINDS[kind].model_validate(SAMPLES[kind]())
+    assert model.schema_version == 1
+    assert cast("DefinitionBase", model).slug == SAMPLES[kind]()["slug"]
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_unknown_key_is_rejected_for_every_kind(kind: str) -> None:
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        DEFINITION_KINDS[kind].model_validate({**SAMPLES[kind](), "surprise": 1})
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_authored_file_requires_schema_version_one(kind: str) -> None:
+    missing = {k: v for k, v in SAMPLES[kind]().items() if k != "schema_version"}
+    with pytest.raises(ValidationError, match="schema_version"):
+        DEFINITION_KINDS[kind].model_validate(missing)
+    with pytest.raises(ValidationError, match="schema_version"):
+        DEFINITION_KINDS[kind].model_validate({**SAMPLES[kind](), "schema_version": 2})
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_unauthored_definition_has_no_schema_version(kind: str) -> None:
+    authored = DEFINITION_KINDS[kind]
+    base = next(b for b in authored.__mro__[1:] if issubclass(b, DefinitionBase))
+    assert "schema_version" not in base.model_fields
+    assert "schema_version" in authored.model_fields
+    assert "schema_version" not in BlockDefinition.model_fields
+    with pytest.raises(ValidationError, match="schema_version"):
+        base.model_validate(SAMPLES[kind]())
+
+
+def test_definition_kinds_maps_directory_names_to_authored_models() -> None:
+    assert dict(DEFINITION_KINDS) == {
+        "integrations": AuthoredIntegration,
+        "logical_models": AuthoredLogicalModel,
+        "instruction_profiles": AuthoredInstructionProfile,
+        "variants": AuthoredVariant,
+        "agents": AuthoredAgent,
+        "blocks": AuthoredBlock,
+        "workflows": AuthoredWorkflow,
+    }
+    assert all(issubclass(m, AuthoringEnvelope) for m in DEFINITION_KINDS.values())
+    assert set(DEFINITION_KINDS) == set(SAMPLES)
+
+
+@pytest.mark.parametrize(
+    ("kind", "mutation", "message"),
+    [
+        (
+            "integrations",
+            {"transport": {"kind": "stdio", "command": ["s"], "url": "https://h"}},
+            "a stdio transport sets command and not url",
+        ),
+        (
+            "integrations",
+            {"transport": {"kind": "stdio"}},
+            "a stdio transport sets command and not url",
+        ),
+        (
+            "integrations",
+            {"transport": {"kind": "http", "url": "https://h", "command": ["s"]}},
+            "an http transport sets url and not command",
+        ),
+        (
+            "integrations",
+            {"transport": {"kind": "http"}},
+            "an http transport sets url and not command",
+        ),
+        ("integrations", {"kind": "bogus"}, "Input should be"),
+        ("instruction_profiles", {"category": "bogus"}, "Input should be"),
+        ("blocks", {"block_kind": "bogus"}, "Input should be"),
+        ("blocks", {"agent": None}, "an llm block sets agent"),
+        (
+            "blocks",
+            {"block_kind": "deterministic", "agent": None},
+            "only a deterministic block sets command, and it must",
+        ),
+        (
+            "blocks",
+            {"block_kind": "decision", "agent": None, "command": ["x"]},
+            "only a deterministic block sets command, and it must",
+        ),
+        (
+            "workflows",
+            {"nodes": [{"key": "a", "kind": "block"}]},
+            "a block node sets block and not workflow",
+        ),
+        (
+            "workflows",
+            {"nodes": [{"key": "a", "kind": "block", "block": "b", "workflow": "w"}]},
+            "a block node sets block and not workflow",
+        ),
+        (
+            "workflows",
+            {"nodes": [{"key": "a", "kind": "workflow"}]},
+            "a workflow node sets workflow and not block",
+        ),
+        (
+            "workflows",
+            {
+                "nodes": [
+                    {"key": "a", "kind": "workflow", "workflow": "w", "block": "b"}
+                ]
+            },
+            "a workflow node sets workflow and not block",
+        ),
+        (
+            "workflows",
+            {"edges": [{"from": "a", "to": "missing"}]},
+            "every edge must join existing node keys",
+        ),
+        (
+            "workflows",
+            {"edges": [{"from": "missing", "to": "a"}]},
+            "every edge must join existing node keys",
+        ),
+        (
+            "workflows",
+            {
+                "nodes": [
+                    {"key": "a", "kind": "block", "block": "x"},
+                    {"key": "a", "kind": "block", "block": "y"},
+                ],
+                "edges": [],
+            },
+            "node keys must be unique",
+        ),
+        (
+            "workflows",
+            {
+                "slug": "loop",
+                "nodes": [{"key": "a", "kind": "workflow", "workflow": "loop"}],
+                "edges": [],
+            },
+            "a workflow cannot contain itself",
+        ),
+    ],
+)
+def test_each_mirrored_check_rejects_a_bad_sample(
+    kind: str, mutation: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        DEFINITION_KINDS[kind].model_validate({**SAMPLES[kind](), **mutation})
+
+
+@pytest.mark.parametrize(
+    "slug", ["Upper", "-lead", "has space", "has_underscore", "", "a" * 64, "é"]
+)
+def test_slug_rejects_bad_values_in_every_slug_field(slug: str) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        AuthoredVariant.model_validate({**SAMPLES["variants"](), "slug": slug})
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        AuthoredAgent.model_validate({**SAMPLES["agents"](), "logical_model": slug})
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        AuthoredWorkflow.model_validate(
+            {
+                **SAMPLES["workflows"](),
+                "nodes": [{"key": slug, "kind": "block", "block": "b"}],
+                "edges": [],
+            }
+        )
+
+
+@pytest.mark.parametrize("slug", ["a", "0", "a-b", "a" * 63, "9-lives"])
+def test_slug_accepts_good_values(slug: str) -> None:
+    assert AuthoredVariant.model_validate({**SAMPLES["variants"](), "slug": slug})
+
+
+def test_workflow_edge_uses_from_alias_and_populate_by_name() -> None:
+    by_alias = WorkflowEdge.model_validate({"from": "a", "to": "b"})
+    by_name = WorkflowEdge.model_validate({"from_": "a", "to": "b"})
+    assert by_alias == by_name
+    assert by_alias.from_ == "a"
+    assert by_alias.model_dump(by_alias=True) == {
+        "from": "a",
+        "to": "b",
+        "condition": None,
+    }
+    assert "from" in WorkflowEdge.model_json_schema()["properties"]
+
+
+def test_command_may_be_an_empty_list_on_a_deterministic_block() -> None:
+    block = AuthoredBlock.model_validate(_deterministic([]))
+    assert block.command == []
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (
+            {"schema_version": 1, "requires": {"unknown_kind": ["a"]}},
+            "requires",
+        ),
+        (
+            {"schema_version": 1, "requires": {"agents": ["Bad Slug"]}},
+            "String should match pattern",
+        ),
+        ({"schema_version": 2, "requires": {"agents": []}}, "schema_version"),
+        ({"requires": {"agents": []}}, "schema_version"),
+        ({"schema_version": 1}, "requires"),
+        (
+            {"schema_version": 1, "requires": {"agents": []}, "extra": 1},
+            "Extra inputs are not permitted",
+        ),
+    ],
+)
+def test_requires_manifest_rejects_bad_input(
+    data: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        RequiresManifest.model_validate(data)
+
+
+def test_requires_manifest() -> None:
+    manifest = RequiresManifest.model_validate(
+        {"schema_version": 1, "requires": {"logical_models": ["platform-default"]}}
+    )
+    assert manifest.requires == {"logical_models": ["platform-default"]}
+
+
+def test_requires_manifest_scans_values_for_secrets() -> None:
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        RequiresManifest.model_validate(
+            {"schema_version": 1, "requires": {"agents": ["a"]}, "token": "x"}
+        )
+
+
+# Length caps, counted in characters
+
+_CHAR = "é"
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "limit"),
+    [
+        ("variants", "description", 2048),
+        ("variants", "prompt_prefix", 65536),
+        ("instruction_profiles", "body", 65536),
+        ("blocks", "inline_script", 65536),
+    ],
+)
+def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None:
+    sample = SAMPLES[kind]()
+    if kind == "blocks":
+        sample = _deterministic(["run"])
+    model = DEFINITION_KINDS[kind]
+    assert model.model_validate({**sample, field: _CHAR * limit})
+    with pytest.raises(ValidationError, match=f"at most {limit} characters"):
+        model.model_validate({**sample, field: _CHAR * (limit + 1)})
+
+
+@pytest.mark.parametrize("empty", [[], [""]])
+def test_command_accepts_empty_list_and_empty_element(empty: list[str]) -> None:
+    assert AuthoredBlock.model_validate(_deterministic(empty)).command == empty
+
+
+def _stdio_integration(command: list[str]) -> dict[str, Any]:
+    return SAMPLES["integrations"]() | {
+        "transport": {"kind": "stdio", "command": command}
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "build"),
+    [(AuthoredBlock, _deterministic), (AuthoredIntegration, _stdio_integration)],
+    ids=["block-command", "transport-command"],
+)
+def test_command_caps_apply_to_element_length_and_element_count(
+    model: type[BaseModel], build: Callable[[list[str]], dict[str, Any]]
+) -> None:
+    assert model.model_validate(build([_CHAR * 4096] * 64))
+    with pytest.raises(ValidationError, match="at most 4096 characters"):
+        model.model_validate(build([_CHAR * 4097]))
+    with pytest.raises(ValidationError, match="at most 64 items"):
+        model.model_validate(build(["a"] * 65))
+
+
+# Strict subclasses accept YAML-shaped dicts
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_strict_subclass_of_each_kind_accepts_yaml_shaped_dicts(kind: str) -> None:
+    authored = DEFINITION_KINDS[kind]
+    assert _strict(authored).model_validate(SAMPLES[kind]())
+    base = next(b for b in authored.__mro__[1:] if issubclass(b, DefinitionBase))
+    bare = _bare(SAMPLES[kind]())
+    assert _strict(base).model_validate(bare)
+
+
+def test_strict_block_definition_validates_string_enum_values() -> None:
+    class S(BlockDefinition):
+        model_config = ConfigDict(strict=True)
+
+    data = _bare(SAMPLES["blocks"]())
+    assert S.model_validate(data).block_kind is BlockKind.llm
+
+
+def test_nested_strict_override_of_deployments_accepts_yaml_shaped_dicts() -> None:
+    class StrictDeployment(ModelDeployment):
+        model_config = ConfigDict(strict=True)
+
+    class StrictModel(LogicalModelDefinition):
+        model_config = ConfigDict(strict=True)
+        deployments: list[StrictDeployment]  # pyrefly: ignore[bad-override]
+
+    data = _bare(SAMPLES["logical_models"]())
+    model = StrictModel.model_validate(data)
+    assert isinstance(model.deployments[0], StrictDeployment)
+    with pytest.raises(ValidationError, match="Input should be a valid boolean"):
+        StrictModel.model_validate({**data, "cache_enabled": "yes"})
+
+
+# Strict scalars: YAML 1.1 style coercions are not accepted
+
+
+def _agent_with_priority(value: object) -> dict[str, Any]:
+    sample = SAMPLES["agents"]()
+    sample["instruction_profiles"] = [{"profile": "identity-core", "priority": value}]
+    return sample
+
+
+def _model_with_cache(value: object) -> dict[str, Any]:
+    return {**SAMPLES["logical_models"](), "cache_enabled": value}
+
+
+def _deployment_with_cache(value: object) -> dict[str, Any]:
+    sample = SAMPLES["logical_models"]()
+    sample["deployments"] = [_deployment(cache_enabled=value)]
+    return sample
+
+
+@pytest.mark.parametrize(
+    ("model", "build", "bad", "message"),
+    [
+        (AuthoredAgent, _agent_with_priority, "7", "valid integer"),
+        (AuthoredAgent, _agent_with_priority, True, "valid integer"),
+        (AuthoredLogicalModel, _model_with_cache, "off", "valid boolean"),
+        (AuthoredLogicalModel, _model_with_cache, 0, "valid boolean"),
+        (AuthoredLogicalModel, _deployment_with_cache, "off", "valid boolean"),
+        (AuthoredLogicalModel, _deployment_with_cache, 0, "valid boolean"),
+    ],
+)
+def test_strict_scalar_fields_reject_coercible_values(
+    model: type[BaseModel],
+    build: Callable[[object], dict[str, Any]],
+    bad: object,
+    message: str,
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        model.model_validate(build(bad))
+
+
+@pytest.mark.parametrize(
+    ("model", "build", "good"),
+    [
+        (AuthoredAgent, _agent_with_priority, 7),
+        (AuthoredLogicalModel, _model_with_cache, False),
+        (AuthoredLogicalModel, _deployment_with_cache, None),
+        (AuthoredLogicalModel, _deployment_with_cache, False),
+    ],
+)
+def test_strict_scalar_fields_accept_real_values(
+    model: type[BaseModel], build: Callable[[object], dict[str, Any]], good: object
+) -> None:
+    assert model.model_validate(build(good))
+
+
+@pytest.mark.parametrize("model", [AuthoredVariant, RequiresManifest])
+def test_schema_version_rejects_a_boolean(model: type[BaseModel]) -> None:
+    data: dict[str, Any] = (
+        SAMPLES["variants"]()
+        if model is AuthoredVariant
+        else {"schema_version": 1, "requires": {"agents": []}}
+    )
+    assert model.model_validate(data)
+    with pytest.raises(ValidationError, match="schema_version"):
+        model.model_validate({**data, "schema_version": True})
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_every_authored_model_rejects_boolean_schema_version(kind: str) -> None:
+    with pytest.raises(ValidationError, match="schema_version"):
+        DEFINITION_KINDS[kind].model_validate(
+            {**SAMPLES[kind](), "schema_version": True}
+        )
