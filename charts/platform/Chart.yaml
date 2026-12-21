@@ -2,7 +2,7 @@ apiVersion: v2
 name: platform
 description: Unified multi-agent control plane
 type: application
-version: 0.1.1
-appVersion: "1.0.0"
+version: 0.0.0
+appVersion: "0.0.0"
 annotations:
   agent-director.io/olm-schema-ref: "5359e60525288af86885e14d89e3210878f87274"

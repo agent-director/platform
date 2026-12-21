@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml==6.0.4"]
 # ///
-"""Update version-matched CRDs, kubeconform validation schemas, and substrate chart appVersion."""
+"""Update version-matched CRDs, kubeconform validation schemas, and substrate chart upstream-version annotation."""
 
 import argparse
 import copy
@@ -24,7 +24,9 @@ POSTGRES_OPERATOR_VERSION = re.compile(
     r"^POSTGRES_OPERATOR_VERSION=(v?\d+\.\d+\.\d+(?:-[\w.-]+)?)$", re.MULTILINE
 )
 SUBSTRATE_CRD_NAME = re.compile(r"ate\.dev_[a-z0-9_.-]+\.yaml\Z")
-CHART_APP_VERSION = re.compile(r'^appVersion: "[^"\n]*"$', re.MULTILINE)
+CHART_UPSTREAM_VERSION = re.compile(
+    r'^  agent-director\.io/upstream-version: "[^"\n]*"$', re.MULTILINE
+)
 
 
 def read_url(url: str) -> bytes:
@@ -158,11 +160,15 @@ def substrate_outputs(root: Path) -> dict[Path, str]:
         raise ValueError(f"Missing exact AGENT_SUBSTRATE_VERSION in {dockerfile}")
     version = match.group(1)
     chart = root / "charts/agent-substrate/Chart.yaml"
-    chart_metadata, count = CHART_APP_VERSION.subn(
-        f'appVersion: "{version.removeprefix("v")}"', chart.read_text()
+    chart_metadata, count = CHART_UPSTREAM_VERSION.subn(
+        f'  agent-director.io/upstream-version: "{version.removeprefix("v")}"',
+        chart.read_text(),
     )
     if count != 1:
-        raise ValueError(f"Expected exactly one quoted appVersion in {chart}")
+        raise ValueError(
+            "Expected exactly one quoted agent-director.io/upstream-version "
+            f"annotation in {chart}"
+        )
     api_url = (
         "https://api.github.com/repos/agent-substrate/substrate/contents/"
         f"manifests/ate-install/generated?ref={version}"

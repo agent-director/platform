@@ -1,6 +1,6 @@
 [project]
 name = "agent-director-contracts"
-version = "0.1.0"
+version = "0.0.0"
 description = "Shared Pydantic v2 contract schemas across Agent Director services"
 requires-python = ">=3.11"
 dependencies = [
