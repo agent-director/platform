@@ -26,14 +26,20 @@ ROOT = Path(__file__).resolve().parents[2]
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 
-# Anchored per line; the captured group is the value, so a bump replaces only it.
+# Chart values must be in exactly this form (unquoted version, quoted appVersion);
+# the captured group is the value, so a bump replaces only it.
 CHART_PATTERNS = {
-    "version": re.compile(r"^version: (\S+)$", re.MULTILINE),
+    "version": re.compile(r"^version: ([^\s\"'#]+)$", re.MULTILINE),
     "appVersion": re.compile(r'^appVersion: "([^"\n]*)"$', re.MULTILINE),
 }
+CHART_FORMS = {"version": "`version: X.Y.Z`", "appVersion": '`appVersion: "X.Y.Z"`'}
+# Any top-level line that mentions the key, whatever its quoting or comments.
+CHART_KEYS = {key: re.compile(rf"^{key}\s*:", re.MULTILINE) for key in CHART_PATTERNS}
 PYPROJECT_VERSION = re.compile(r'^version = "([^"\n]*)"$', re.MULTILINE)
 PROJECT_HEADER = re.compile(r"^\[project\][ \t]*$", re.MULTILINE)
 TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
+PNPM_HEADER = re.compile(r"packages:[ \t]*(#.*)?")
+PNPM_KEY = re.compile(r"""["']?packages["']?\s*:""")
 PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
 
 CONVENTIONAL_SUBJECT = re.compile(
@@ -223,18 +229,31 @@ def load_json_object(path: str, text: str) -> dict[str, Any]:
 
 
 def pnpm_packages(text: str) -> list[str]:
-    """List the top-level ``packages:`` entries; other lists are ignored."""
+    """List the top-level ``packages:`` block entries; other lists are ignored.
+
+    Any other form of the ``packages`` key (inline list, quoted key, anchor) or an
+    empty block raises, because dropping the packages would hide their versions.
+    """
     packages: list[str] = []
+    seen_header = False
     in_block = False
     for line in text.splitlines():
-        if not in_block:
-            in_block = line.rstrip() == "packages:"
-        elif not line.strip() or line.lstrip().startswith("#"):
+        if PNPM_HEADER.fullmatch(line):
+            if seen_header:
+                raise ValueError("pnpm-workspace.yaml: more than one packages key")
+            seen_header = in_block = True
+        elif PNPM_KEY.match(line):
+            raise ValueError(
+                "pnpm-workspace.yaml: unsupported form of the packages key"
+            )
+        elif not in_block or not line.strip() or line.lstrip().startswith("#"):
             continue
         elif (entry := PNPM_PACKAGE.fullmatch(line)) is not None:
             packages.append(entry[1])
         else:
-            break
+            in_block = False
+    if seen_header and not packages:
+        raise ValueError("pnpm-workspace.yaml: the packages key lists no packages")
     return packages
 
 
@@ -278,13 +297,23 @@ def version_files(source: Source) -> list[VersionField]:
     return sorted(fields)
 
 
-def single_match(
-    pattern: re.Pattern[str], text: str, what: str
-) -> re.Match[str] | None:
-    matches = list(pattern.finditer(text))
-    if len(matches) > 1:
-        raise ValueError(f"{what}: found {len(matches)} matches, expected one")
-    return matches[0] if matches else None
+def chart_value_match(path: str, key: str, text: str) -> re.Match[str] | None:
+    """The one line holding a chart key; None only when the key is truly absent.
+
+    Counting every top-level mention first means a second line in another quoting
+    is a duplicate, and a lone line in an unsupported form is an error rather than
+    a missing key.
+    """
+    what = f"{path}:{key}"
+    mentions = len(CHART_KEYS[key].findall(text))
+    if mentions == 0:
+        return None
+    if mentions > 1:
+        raise ValueError(f"{what}: found {mentions} lines, expected one")
+    match = CHART_PATTERNS[key].search(text)
+    if match is None:
+        raise ValueError(f"{what}: unsupported form, expected {CHART_FORMS[key]}")
+    return match
 
 
 def read_version(source: Source, field: VersionField) -> str | None:
@@ -295,9 +324,7 @@ def read_version(source: Source, field: VersionField) -> str | None:
     elif field.kind == "package-json":
         value = load_json_object(field.path, text).get("version")
     else:
-        match = single_match(
-            CHART_PATTERNS[field.key], text, f"{field.path}:{field.key}"
-        )
+        match = chart_value_match(field.path, field.key, text)
         value = match[1] if match else None
     if value is not None and not isinstance(value, str):
         raise ValueError(f"{field.path}:{field.key} is not a string")
@@ -343,7 +370,7 @@ def bump_package_json(path: str, text: str, version: str) -> str:
 
 
 def bump_chart(path: str, key: str, text: str, version: str) -> str:
-    match = single_match(CHART_PATTERNS[key], text, f"{path}:{key}")
+    match = chart_value_match(path, key, text)
     if match is None:
         raise ValueError(f"{path}: no {key} line to bump")
     return replace_group(match, text, version)

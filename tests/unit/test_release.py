@@ -237,6 +237,40 @@ def test_source_git_commit_reads_the_commit_not_the_tree(repo: Path) -> None:
     assert version_values(repo) == {"1.2.3"}
 
 
+def test_source_git_commit_lists_the_files_of_its_own_commit(repo: Path) -> None:
+    write(repo, "charts/extra/Chart.yaml", 'version: 0.0.0\nappVersion: "0.0.0"\n')
+    git(repo, "add", "-A")
+    commit(repo, "feat: adds a chart")
+    before, after = GitCommit(repo, "HEAD~1"), GitCommit(repo, "HEAD")
+    assert not before.exists("charts/extra/Chart.yaml")
+    assert "charts/extra/Chart.yaml" not in before.glob("charts/*/Chart.yaml")
+    assert "charts/extra/Chart.yaml" in after.glob("charts/*/Chart.yaml")
+    assert after.exists("charts/extra/Chart.yaml")
+    assert {f.path for f in version_files(after)} - {
+        f.path for f in version_files(before)
+    } == {"charts/extra/Chart.yaml"}
+    with pytest.raises(FileNotFoundError):
+        before.read_bytes("charts/extra/Chart.yaml")
+
+
+def test_run_tool_runs_the_command_through_mise_from_the_repository_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 7, "out", "err")
+
+    monkeypatch.setattr(release.subprocess, "run", fake_run)
+    result = release.run_tool(["crane", "digest", "ref"])
+    assert result.returncode == 7
+    [(argv, kwargs)] = calls
+    assert argv == ["mise", "exec", "--", "crane", "digest", "ref"]
+    assert kwargs["cwd"] == release.ROOT
+    assert kwargs["check"] is False
+
+
 def test_source_missing_file_is_an_operational_error(repo: Path) -> None:
     for source in (WorkingTree(repo), GitCommit(repo, "HEAD")):
         with pytest.raises(FileNotFoundError):
@@ -318,6 +352,48 @@ def test_version_files_fails_closed_on_unresolvable_members(
         version_files(WorkingTree(tmp_path))
 
 
+def test_version_files_accepts_a_comment_after_the_pnpm_packages_key(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "pnpm-workspace.yaml", "packages: # ours\n  - apps/ui\n")
+    assert "apps/ui/package.json" in {
+        f.path for f in version_files(WorkingTree(tmp_path))
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "packages: [apps/ui]\n",
+        "packages: []\n",
+        '"packages":\n  - apps/ui\n',
+        "'packages':\n  - apps/ui\n",
+        "packages :\n  - apps/ui\n",
+        "packages:\n",
+        "packages:\nother:\n  - apps/ui\n",
+        "packages: &anchor\n  - apps/ui\n",
+    ],
+)
+def test_version_files_fails_closed_on_pnpm_packages_it_cannot_parse(
+    tmp_path: Path, content: str
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "pnpm-workspace.yaml", content)
+    with pytest.raises(ValueError, match="pnpm-workspace.yaml"):
+        version_files(WorkingTree(tmp_path))
+
+
+def test_version_files_allows_a_pnpm_workspace_without_packages(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    write(tmp_path, "pnpm-workspace.yaml", "allowBuilds:\n  nx: false\n")
+    assert "apps/ui/package.json" not in {
+        f.path for f in version_files(WorkingTree(tmp_path))
+    }
+
+
 def test_version_files_expands_pnpm_globs_and_stops_at_the_next_key(
     tmp_path: Path,
 ) -> None:
@@ -371,6 +447,62 @@ def test_read_versions_rejects_duplicate_chart_keys(tmp_path: Path) -> None:
     chart.write_text(chart.read_text() + 'appVersion: "0.0.0"\n')
     with pytest.raises(ValueError, match="charts/platform/Chart.yaml:appVersion"):
         read_versions(WorkingTree(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("key", "extra"),
+    [
+        ("appVersion", "appVersion: 1.0.1"),
+        ("appVersion", "appVersion : '1.0.1'"),
+        ("version", 'version: "1.0.1" # x'),
+        ("version", "version:   1.0.1"),
+    ],
+)
+def test_chart_keys_in_a_second_form_are_duplicates(
+    tmp_path: Path, key: str, extra: str
+) -> None:
+    make_tree(tmp_path)
+    chart = tmp_path / "charts/platform/Chart.yaml"
+    chart.write_text(chart.read_text() + extra + "\n")
+    with pytest.raises(ValueError, match=f"charts/platform/Chart.yaml:{key}"):
+        read_versions(WorkingTree(tmp_path))
+    assert release.main(["check"], root=tmp_path) == 1
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "line"),
+    [
+        ("appVersion", "appVersion: 0.0.0"),
+        ("appVersion", 'appVersion: "0.0.0" # pinned'),
+        ("version", 'version: "0.0.0"'),
+        ("version", "version: 0.0.0 # pinned"),
+        ("version", "version:"),
+    ],
+)
+def test_a_lone_chart_key_in_an_unsupported_form_is_an_error_not_missing(
+    tmp_path: Path, key: str, line: str
+) -> None:
+    make_tree(tmp_path)
+    chart = tmp_path / "charts/platform/Chart.yaml"
+    chart.write_text(
+        "\n".join(
+            line if row.startswith(f"{key}:") else row
+            for row in chart.read_text().splitlines()
+        )
+        + "\n"
+    )
+    with pytest.raises(ValueError, match=f"charts/platform/Chart.yaml:{key}"):
+        read_versions(WorkingTree(tmp_path))
+    with pytest.raises(ValueError, match=f"charts/platform/Chart.yaml:{key}"):
+        release.render_bump(WorkingTree(tmp_path), "1.2.3")
+
+
+def test_indented_chart_keys_are_not_top_level_keys(tmp_path: Path) -> None:
+    make_tree(tmp_path)
+    chart = tmp_path / "charts/platform/Chart.yaml"
+    chart.write_text(chart.read_text() + "  version: 9.9.9\n  appVersion: 9.9.9\n")
+    assert version_values(tmp_path) == {ZERO}
 
 
 def test_read_versions_rejects_duplicate_json_keys_and_non_strings(
@@ -643,6 +775,26 @@ def test_validate_compares_against_the_version_in_the_files(repo: Path) -> None:
     assert release.main(["bump", "1.0.0", "--no-lock"], root=repo) == 0
     assert validate(repo, "1.0.0") == 1
     assert validate(repo, "0.9.0") == 1
+    assert validate(repo, "1.0.1") == 0
+
+
+def test_validate_orders_tags_numerically_not_textually(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tag(repo, "v0.9.0")
+    tag(repo, "v0.10.0")
+    commit(repo, "fix: after the latest tag")
+    assert validate(repo, "0.9.1") == 1
+    assert validate(repo, "0.9.1", "--tag-order-only") == 1
+    assert validate(repo, "0.10.1") == 0
+    assert suggest(repo, capsys)[-2] == "commits since v0.10.0: 1"
+
+
+def test_validate_uses_the_highest_version_in_a_mixed_tree(repo: Path) -> None:
+    make_tree(repo, root_package_version=False)
+    write(repo, "libs/a/pyproject.toml", '[project]\nname = "a"\nversion = "1.0.0"\n')
+    assert validate(repo, "0.5.0") == 1
+    assert validate(repo, "1.0.0") == 1
     assert validate(repo, "1.0.1") == 0
 
 
