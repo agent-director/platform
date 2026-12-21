@@ -132,6 +132,7 @@
             "type": "string"
           },
           "maxItems": 64,
+          "minItems": 1,
           "type": "array"
         },
         {
@@ -180,6 +181,7 @@
       "type": "array"
     },
     "name": {
+      "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"
     },

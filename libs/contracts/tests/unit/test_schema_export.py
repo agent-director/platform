@@ -10,7 +10,7 @@ import pytest
 
 import contracts.definitions
 import contracts.enums
-from contracts.definitions import ENDPOINT_URL_PATTERN
+from contracts.definitions import ENDPOINT_IP_HOST_PATTERN, ENDPOINT_URL_PATTERN
 from contracts.export_schemas import ID_BASE, SCHEMA_DIALECT, main, render
 
 COMMITTED = Path(__file__).resolve().parents[2] / "schemas" / "v1"
@@ -164,11 +164,25 @@ def test_endpoint_url_pattern_is_anchored_in_the_schema_only() -> None:
     ]
     expected = f"^{ENDPOINT_URL_PATTERN}$"
     for field in (api_base, url):
-        patterns = _patterns(field)
-        assert patterns == [expected]
-        assert patterns[0].startswith("^")
-        assert patterns[0].endswith("$")
+        branch = field["anyOf"][0]
+        assert branch["pattern"] == expected
+        assert branch["pattern"].startswith("^")
+        assert branch["pattern"].endswith("$")
+        assert sorted(_patterns(field)) == sorted(
+            [expected, f"^{ENDPOINT_IP_HOST_PATTERN}"]
+        )
     assert not ENDPOINT_URL_PATTERN.startswith("^")
+
+
+def test_ip_host_rule_is_exported_as_a_not_pattern_on_both_url_fields() -> None:
+    api_base = _load("logical-model.json")["$defs"]["ModelDeployment"]["properties"][
+        "api_base"
+    ]
+    url = _load("integration.json")["$defs"]["IntegrationTransport"]["properties"][
+        "url"
+    ]
+    for field in (api_base, url):
+        assert field["anyOf"][0]["not"] == {"pattern": f"^{ENDPOINT_IP_HOST_PATTERN}"}
 
 
 def test_length_caps_are_exported() -> None:

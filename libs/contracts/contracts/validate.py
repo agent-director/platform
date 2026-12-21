@@ -67,6 +67,12 @@ _INVALID_CHARACTER = re.compile(r"[\x00\ud800-\udfff]")
 _BOOLEANS = frozenset({"true", "True", "TRUE", "false", "False", "FALSE"})
 _DECIMAL_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
 _DECIMAL_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
+# Plain text that a YAML 1.2 reader takes as a number although PyYAML does not.
+_YAML12_NUMBER = re.compile(
+    r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+"
+    r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+)
+_NUMBER_MESSAGE = "use a plain decimal number, or quote the value"
 
 
 class _LoadError(yaml.MarkedYAMLError):
@@ -86,6 +92,8 @@ def _scalar_problem(node: yaml.ScalarNode) -> str | None:
     if tag == _TIMESTAMP_TAG:
         return "dates must be quoted"
     if tag == _STR_TAG:
+        if node.style is None and _YAML12_NUMBER.fullmatch(value):
+            return _NUMBER_MESSAGE
         return None
     if len(value) > MAX_SCALAR_CHARS:
         return "non-string scalar is too long"
@@ -94,7 +102,7 @@ def _scalar_problem(node: yaml.ScalarNode) -> str | None:
     if (tag == _INT_TAG and _DECIMAL_INT.fullmatch(value) is None) or (
         tag == _FLOAT_TAG and _DECIMAL_FLOAT.fullmatch(value) is None
     ):
-        return "use a plain decimal number, or quote the value"
+        return _NUMBER_MESSAGE
     if tag == _FLOAT_TAG and math.isinf(float(value)):
         return "number is too large, or quote the value"
     return None
@@ -434,6 +442,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
+    if not args.directory:
+        parser.error("DIR must not be empty")
 
     shown_root = str(args.directory).rstrip("/") or "/"
     files, errors = validate_tree(Path(args.directory), shown_root)

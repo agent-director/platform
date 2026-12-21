@@ -4,11 +4,13 @@ Every secret-shaped string is assembled at runtime so that no credential-like
 literal appears in the source.
 """
 
+import json
+import math
 import re
 import time
 import tracemalloc
 from collections.abc import Callable
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 import pytest
 from pydantic import (
@@ -44,10 +46,12 @@ from contracts import (
     IntegrationDefinition,
     IntegrationKind,
     IntegrationTransport,
+    JsonPassthrough,
     LogicalModelDefinition,
     ModelDeployment,
     RequiresManifest,
     TransportKind,
+    WorkflowDefinition,
     WorkflowEdge,
     WorkflowNodeKind,
     is_forbidden_key,
@@ -800,6 +804,62 @@ def test_endpoint_url_accepts_dns_names_that_resemble_numbers(
     assert _ENDPOINT.validate_python(url) == url
 
 
+@pytest.mark.parametrize("port", ["1", "80", "443", "8443", "9999", "10000", "65535"])
+def test_endpoint_url_accepts_ports_up_to_65535(port: str) -> None:
+    url = f"https://h:{port}/v1"
+    assert _ENDPOINT.validate_python(url) == url
+    assert _ENDPOINT.validate_python(f"https://h:{port}") == f"https://h:{port}"
+
+
+@pytest.mark.parametrize(
+    "port", ["0", "00", "0443", "00080", "65536", "70000", "99999", "100000", ""]
+)
+def test_endpoint_url_rejects_ports_outside_1_to_65535(port: str) -> None:
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(f"https://h:{port}")
+    with pytest.raises(ValidationError, match="https URL with a DNS host name"):
+        _ENDPOINT.validate_python(f"https://h:{port}/v1")
+
+
+def test_endpoint_url_port_pattern_accepts_exactly_1_to_65535() -> None:
+    accepted = {
+        n
+        for n in range(100_000)
+        if re.fullmatch(ENDPOINT_URL_PATTERN, f"https://h:{n}")
+    }
+    assert accepted == set(range(1, 65536))
+
+
+def test_exported_schema_pattern_enforces_the_port_range_and_ip_rule() -> None:
+    schema = _ENDPOINT.json_schema()
+    shape = schema["pattern"]
+    ip = schema["not"]["pattern"]
+    assert re.search(shape, "https://h:65535")
+    assert not re.search(shape, "https://h:65536")
+    assert not re.search(shape, "https://h:0443")
+    assert re.search(ip, "https://0x7f000001/v1")
+    assert re.search(ip, "https://127.1:8443")
+    assert not re.search(ip, "https://0x.org")
+
+
+@pytest.mark.parametrize("tail", HOST_TAILS)
+@pytest.mark.parametrize("host", IP_HOSTS)
+def test_exported_schema_rejects_every_ip_host(host: str, tail: str) -> None:
+    schema = _ENDPOINT.json_schema()
+    url = f"https://{host}{tail}"
+    assert re.search(schema["pattern"], url)
+    assert re.search(schema["not"]["pattern"], url)
+
+
+@pytest.mark.parametrize("tail", HOST_TAILS)
+@pytest.mark.parametrize("host", DNS_HOSTS)
+def test_exported_schema_accepts_every_dns_host(host: str, tail: str) -> None:
+    schema = _ENDPOINT.json_schema()
+    url = f"https://{host}{tail}"
+    assert re.search(schema["pattern"], url)
+    assert re.search(schema["not"]["pattern"], url) is None
+
+
 def test_ip_host_pattern_is_exported_with_its_recorded_value() -> None:
     assert contracts.ENDPOINT_IP_HOST_PATTERN == ENDPOINT_IP_HOST_PATTERN
     assert "ENDPOINT_IP_HOST_PATTERN" in contracts.__all__
@@ -1157,9 +1217,8 @@ def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None
         model.model_validate({**sample, field: _CHAR * (limit + 1)})
 
 
-@pytest.mark.parametrize("empty", [[], [""]])
-def test_command_accepts_empty_list_and_empty_element(empty: list[str]) -> None:
-    assert AuthoredBlock.model_validate(_deterministic(empty)).command == empty
+def test_command_accepts_an_empty_element() -> None:
+    assert AuthoredBlock.model_validate(_deterministic([""])).command == [""]
 
 
 def _stdio_integration(command: list[str]) -> dict[str, Any]:
@@ -1177,10 +1236,196 @@ def test_command_caps_apply_to_element_length_and_element_count(
     model: type[BaseModel], build: Callable[[list[str]], dict[str, Any]]
 ) -> None:
     assert model.model_validate(build([_CHAR * 4096] * 64))
+    assert model.model_validate(build(["x"]))
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        model.model_validate(build([]))
     with pytest.raises(ValidationError, match="at most 4096 characters"):
         model.model_validate(build([_CHAR * 4097]))
     with pytest.raises(ValidationError, match="at most 64 items"):
         model.model_validate(build(["a"] * 65))
+
+
+# Content that must not be empty
+
+BLANK_NAMES = ["", " ", "\t", "\r", "\n", " \t\r\n ", "   \n"]
+
+
+@pytest.mark.parametrize("name", BLANK_NAMES)
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_blank_name_is_rejected_by_every_authored_kind(kind: str, name: str) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        DEFINITION_KINDS[kind].model_validate({**SAMPLES[kind](), "name": name})
+
+
+@pytest.mark.parametrize("name", BLANK_NAMES)
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_blank_name_is_rejected_by_the_shared_definition_models(
+    kind: str, name: str
+) -> None:
+    authored = DEFINITION_KINDS[kind]
+    base = next(b for b in authored.__mro__[1:] if issubclass(b, DefinitionBase))
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        base.model_validate({**_bare(SAMPLES[kind]()), "name": name})
+
+
+@pytest.mark.parametrize("name", ["a", " a ", "\ta\n", "Main flow", "\u00a0", "\u3000"])
+def test_a_name_with_a_visible_or_unusual_character_is_accepted(name: str) -> None:
+    assert AuthoredVariant.model_validate({**SAMPLES["variants"](), "name": name})
+
+
+def test_name_pattern_has_the_same_meaning_in_python_and_the_exported_schema() -> None:
+    pattern = AuthoredVariant.model_json_schema()["properties"]["name"]["pattern"]
+    assert pattern == r"[^ \t\r\n]"
+    for blank in BLANK_NAMES:
+        assert re.search(pattern, blank) is None
+    assert re.search(pattern, " \u00a0 ") is not None
+
+
+def test_a_logical_model_needs_a_deployment() -> None:
+    sample: dict[str, Any] = {**SAMPLES["logical_models"](), "deployments": []}
+    for model in (AuthoredLogicalModel, LogicalModelDefinition):
+        with pytest.raises(ValidationError, match="at least 1 item"):
+            model.model_validate(_bare(sample))
+
+
+def test_a_workflow_needs_a_node() -> None:
+    sample: dict[str, Any] = {**SAMPLES["workflows"](), "nodes": [], "edges": []}
+    for model in (AuthoredWorkflow, WorkflowDefinition):
+        with pytest.raises(ValidationError, match="at least 1 item"):
+            model.model_validate(_bare(sample))
+
+
+@pytest.mark.parametrize("model", [AuthoredBlock, BlockDefinition])
+def test_a_deterministic_block_needs_a_command_element(model: type[BaseModel]) -> None:
+    def build(command: list[str]) -> dict[str, Any]:
+        data = _deterministic(command)
+        return _bare(data) if model is BlockDefinition else data
+
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        model.model_validate(build([]))
+    assert model.model_validate(build(["run"]))
+
+
+def test_the_transport_model_needs_a_command_element() -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        IntegrationTransport.model_validate({"kind": "stdio", "command": []})
+
+
+# Edges are written `from` on the way out as well as on the way in
+
+
+def test_a_default_dump_of_an_edge_writes_from() -> None:
+    edge = WorkflowEdge.model_validate({"from": "a", "to": "b"})
+    expected = {"from": "a", "to": "b", "condition": None}
+    assert edge.model_dump() == expected
+    assert json.loads(edge.model_dump_json()) == expected
+    assert edge.model_dump(by_alias=False) == {
+        "from_": "a",
+        "to": "b",
+        "condition": None,
+    }
+
+
+@pytest.mark.parametrize("mode", ["python", "json"])
+def test_a_default_dump_of_a_workflow_passes_the_validator(mode: str) -> None:
+    workflow = AuthoredWorkflow.model_validate(SAMPLES["workflows"]())
+    dumped = workflow.model_dump(mode=cast("Literal['python', 'json']", mode))
+    assert dumped["edges"] == [{"from": "a", "to": "b", "condition": None}]
+    again = AuthoredWorkflow.model_validate(dumped, by_alias=True, by_name=False)
+    assert again == workflow
+    assert json.loads(workflow.model_dump_json())["edges"][0]["from"] == "a"
+
+
+def test_python_construction_with_the_field_name_still_works() -> None:
+    edge = WorkflowEdge.model_validate({"from_": "a", "to": "b"})
+    assert edge.from_ == "a"
+    workflow = AuthoredWorkflow.model_validate(
+        {**SAMPLES["workflows"](), "edges": [{"from_": "a", "to": "b"}]}
+    )
+    assert workflow.edges[0].from_ == "a"
+
+
+# Numbers that JSON cannot hold
+
+
+def _non_finite(value: float) -> list[tuple[str, dict[str, Any], str]]:
+    inputs = {"properties": {"api_key": {"default": [1, {"deep": value}]}}}
+    return [
+        (
+            "extra_body",
+            _model_with(extra_body={"a": [1, {"b": value}]}),
+            "a[1].b",
+        ),
+        (
+            "parameter_overrides",
+            {
+                **SAMPLES["workflows"](),
+                "nodes": [
+                    {
+                        "key": "a",
+                        "kind": "block",
+                        "block": "b",
+                        "parameter_overrides": {"x": value},
+                    }
+                ],
+                "edges": [],
+            },
+            "x",
+        ),
+        (
+            "inputs",
+            _block(contract={"inputs": inputs, "outputs": {}}),
+            "properties.api_key.default[1].deep",
+        ),
+        (
+            "outputs",
+            _block(contract={"inputs": {}, "outputs": {"limit": value}}),
+            "limit",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize(
+    "where", ["extra_body", "parameter_overrides", "inputs", "outputs"]
+)
+def test_non_finite_numbers_are_rejected_anywhere_in_free_form_values(
+    where: str, value: float
+) -> None:
+    case = next(c for c in _non_finite(value) if c[0] == where)
+    model = {
+        "extra_body": AuthoredLogicalModel,
+        "parameter_overrides": AuthoredWorkflow,
+        "inputs": AuthoredBlock,
+        "outputs": AuthoredBlock,
+    }[where]
+    with pytest.raises(ValidationError) as info:
+        model.model_validate(case[1])
+    messages = [e["msg"] for e in info.value.errors(include_input=False)]
+    assert messages == [f"Value error, non-finite number at {case[2]}"]
+
+
+def test_a_non_finite_number_is_rejected_by_the_free_form_types_alone() -> None:
+    with pytest.raises(ValidationError, match="non-finite number"):
+        TypeAdapter(JsonPassthrough).validate_python({"a": math.nan})
+    with pytest.raises(ValidationError, match="non-finite number"):
+        BlockContract.model_validate({"inputs": {"a": math.inf}, "outputs": {}})
+
+
+def test_a_key_only_guarded_model_does_not_judge_number_values() -> None:
+    class Event(GuardedModel):
+        payload: dict[str, Any]
+
+    assert math.isnan(Event(payload={"x": math.nan}).payload["x"])
+
+
+def test_finite_numbers_and_exempt_input_keys_are_still_accepted() -> None:
+    contract = {
+        "inputs": {"properties": {"token": {"default": 1.5}}},
+        "outputs": {"x": -0.0},
+    }
+    assert AuthoredBlock.model_validate(_block(contract=contract))
+    assert AuthoredLogicalModel.model_validate(_model_with(extra_body={"a": 1e300}))
 
 
 # Strict subclasses accept YAML-shaped dicts
@@ -1271,6 +1516,29 @@ def test_strict_scalar_fields_accept_real_values(
     model: type[BaseModel], build: Callable[[object], dict[str, Any]], good: object
 ) -> None:
     assert model.model_validate(build(good))
+
+
+@pytest.mark.parametrize("value", [-(2**31), -1, 0, 2**31 - 1])
+def test_priority_accepts_the_32_bit_signed_range(value: int) -> None:
+    assert AuthoredAgent.model_validate(_agent_with_priority(value))
+
+
+@pytest.mark.parametrize("value", [-(2**31) - 1, 2**31, 2**63, 10**30])
+def test_priority_rejects_values_outside_the_32_bit_signed_range(value: int) -> None:
+    with pytest.raises(
+        ValidationError, match=r"greater than or equal to|less than or equal to"
+    ):
+        AuthoredAgent.model_validate(_agent_with_priority(value))
+
+
+def test_priority_bounds_are_exported() -> None:
+    profile = AuthoredAgent.model_json_schema()["$defs"]["AgentInstructionProfile"]
+    assert profile["properties"]["priority"] == {
+        "maximum": 2**31 - 1,
+        "minimum": -(2**31),
+        "title": "Priority",
+        "type": "integer",
+    }
 
 
 def test_requires_manifest_schema_version_rejects_a_boolean() -> None:

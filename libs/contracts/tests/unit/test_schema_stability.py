@@ -41,8 +41,9 @@ MODELS: dict[str, type[BaseModel]] = {
 _PATTERN_NAMES = {
     "^[a-z0-9][a-z0-9-]{0,62}$": "slug",
     f"^{ENDPOINT_URL_PATTERN}$": "endpoint-url",
+    r"[^ \t\r\n]": "name",
 }
-_LIMITS = ("maxLength", "minLength", "maxItems", "minItems")
+_LIMITS = ("maxLength", "minLength", "maxItems", "minItems", "minimum", "maximum")
 
 
 def _resolve(schema: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
@@ -74,6 +75,8 @@ def _describe(
         if "pattern" in branch:
             pattern = branch["pattern"]
             words.append(f"pattern={_PATTERN_NAMES.get(pattern, pattern)}")
+        if "not" in branch:
+            words.append(f"not-pattern={branch['not']['pattern']}")
         words += [f"{key}={branch[key]}" for key in _LIMITS if key in branch]
     if node.get("default") is not None:
         words.append(f"default={json.dumps(node['default'])}")
@@ -118,6 +121,10 @@ def field_table(name: str) -> dict[str, str]:
     return found
 
 
+# The exported rule that rejects IP address hosts, written out so that a change
+# to the constant is a deliberate edit here.
+IP_HOST_NOT = r"^https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
+
 PINNED: dict[str, dict[str, str]] = {
     "agent": {
         "default_tool_scope": "object required",
@@ -126,10 +133,12 @@ PINNED: dict[str, dict[str, str]] = {
         "description": "string maxLength=2048 nullable",
         "instruction_profiles": "array default=[]",
         "instruction_profiles[]": "object",
-        "instruction_profiles[].priority": "integer required",
+        "instruction_profiles[].priority": (
+            "integer minimum=-2147483648 maximum=2147483647 required"
+        ),
         "instruction_profiles[].profile": "string pattern=slug required",
         "logical_model": "string pattern=slug required",
-        "name": "string required",
+        "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
         "variants": "array default=[]",
@@ -138,7 +147,7 @@ PINNED: dict[str, dict[str, str]] = {
     "block": {
         "agent": "string pattern=slug nullable",
         "block_kind": "string enum=decision,deterministic,llm required",
-        "command": "array maxItems=64 nullable",
+        "command": "array maxItems=64 minItems=1 nullable",
         "command[]": "string maxLength=4096",
         "contract": "object required",
         "contract.inputs": "object required",
@@ -149,7 +158,7 @@ PINNED: dict[str, dict[str, str]] = {
         "inline_script": "string maxLength=65536 nullable",
         "integrations": "array default=[]",
         "integrations[]": "string pattern=slug",
-        "name": "string required",
+        "name": "string pattern=name required",
         "override_instructions": "string nullable",
         "override_logical_model": "string pattern=slug nullable",
         "schema_version": "integer const=1 required",
@@ -160,33 +169,37 @@ PINNED: dict[str, dict[str, str]] = {
         "body": "string maxLength=65536 required",
         "category": "string enum=behaviors,domain,identity,imperatives,tools required",
         "description": "string maxLength=2048 nullable",
-        "name": "string required",
+        "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },
     "integration": {
         "description": "string maxLength=2048 nullable",
         "kind": "string enum=platform_mcp,sandbox_mcp required",
-        "name": "string required",
+        "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
         "transport": "object required",
-        "transport.command": "array maxItems=64 nullable",
+        "transport.command": "array maxItems=64 minItems=1 nullable",
         "transport.command[]": "string maxLength=4096",
         "transport.kind": "string enum=http,stdio required",
-        "transport.url": "string pattern=endpoint-url nullable",
+        "transport.url": (
+            "string pattern=endpoint-url not-pattern=" + IP_HOST_NOT + " nullable"
+        ),
     },
     "logical-model": {
         "cache_enabled": "boolean default=true",
-        "deployments": "array required",
+        "deployments": "array minItems=1 required",
         "deployments[]": "object",
-        "deployments[].api_base": "string pattern=endpoint-url nullable",
+        "deployments[].api_base": (
+            "string pattern=endpoint-url not-pattern=" + IP_HOST_NOT + " nullable"
+        ),
         "deployments[].cache_enabled": "boolean nullable",
         "deployments[].extra_body": "object default={}",
         "deployments[].provider": "string required",
         "deployments[].upstream_model": "string required",
         "description": "string maxLength=2048 nullable",
-        "name": "string required",
+        "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },
@@ -201,7 +214,7 @@ PINNED: dict[str, dict[str, str]] = {
     },
     "variant": {
         "description": "string maxLength=2048 nullable",
-        "name": "string required",
+        "name": "string pattern=name required",
         "prompt_prefix": "string maxLength=65536 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
@@ -213,8 +226,8 @@ PINNED: dict[str, dict[str, str]] = {
         "edges[].condition": "string nullable",
         "edges[].from": "string pattern=slug required",
         "edges[].to": "string pattern=slug required",
-        "name": "string required",
-        "nodes": "array required",
+        "name": "string pattern=name required",
+        "nodes": "array minItems=1 required",
         "nodes[]": "object",
         "nodes[].block": "string pattern=slug nullable",
         "nodes[].key": "string pattern=slug required",

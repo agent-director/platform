@@ -5,6 +5,8 @@
       "description": "An instruction profile attached to an agent, with its priority.",
       "properties": {
         "priority": {
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "title": "Priority",
           "type": "integer"
         },
@@ -75,6 +77,7 @@
       "type": "string"
     },
     "name": {
+      "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"
     },

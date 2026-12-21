@@ -11,6 +11,7 @@ keys and URLs that embed credentials, and the authoring models also reject
 values shaped like well-known credentials.
 """
 
+import math
 import re
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
@@ -223,9 +224,12 @@ class DefinitionModel(GuardedModel):
 ENDPOINT_URL_PATTERN = (
     r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
-    r"(?::[0-9]{1,5})?(?:/[!-\[\]-~]*)?"
+    r"(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}"
+    r"|655[0-2][0-9]|6553[0-5]))?(?:/[!-\[\]-~]*)?"
 )
 """The shape of an endpoint URL, to be used with a full match.
+
+The port, when present, is 1 to 65535 without leading zeros.
 
 The path holds printable ASCII except the backslash, so that every regular
 expression engine agrees on what it accepts; other characters must be
@@ -255,16 +259,36 @@ def _check_endpoint_url(value: str) -> str:
 EndpointUrlStr = Annotated[
     str,
     AfterValidator(_check_endpoint_url),
-    WithJsonSchema({"type": "string", "pattern": f"^{ENDPOINT_URL_PATTERN}$"}),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "pattern": f"^{ENDPOINT_URL_PATTERN}$",
+            "not": {"pattern": f"^{ENDPOINT_IP_HOST_PATTERN}"},
+        }
+    ),
 ]
 """An https URL with a DNS host name, kept exactly as written."""
 
-JsonPassthrough = Annotated[dict[str, JsonValue], AfterValidator(guard_keys_and_urls)]
+
+def _require_finite(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Reject NaN and infinity, which JSON cannot hold."""
+    for path, _, item in _walk(value):
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError(f"non-finite number at {_render_path(path)}")
+    return value
+
+
+_JsonObject = Annotated[dict[str, JsonValue], AfterValidator(_require_finite)]
+
+JsonPassthrough = Annotated[_JsonObject, AfterValidator(guard_keys_and_urls)]
 """A JSON object that is passed through unchanged but still screened for secrets."""
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+Name = Annotated[str, StringConstraints(pattern=r"[^ \t\r\n]")]
+"""A display name: at least one character other than space, tab or line breaks."""
+
 _CommandArg = Annotated[str, Field(max_length=4096)]
-_Command = Annotated[list[_CommandArg], Field(max_length=64)]
+_Command = Annotated[list[_CommandArg], Field(min_length=1, max_length=64)]
 _Description = Annotated[str, Field(max_length=2048)]
 _LongText = Annotated[str, Field(max_length=65536)]
 
@@ -347,8 +371,8 @@ class BlockContract(DefinitionModel):
     still are.
     """
 
-    inputs: dict[str, JsonValue]
-    outputs: dict[str, JsonValue]
+    inputs: _JsonObject
+    outputs: _JsonObject
     required_inputs: list[str] = []
 
 
@@ -372,7 +396,7 @@ class AgentInstructionProfile(DefinitionModel):
     """An instruction profile attached to an agent, with its priority."""
 
     profile: Slug
-    priority: int = Field(strict=True)
+    priority: int = Field(strict=True, ge=-(2**31), le=2**31 - 1)
 
 
 class WorkflowNode(DefinitionModel):
@@ -413,7 +437,7 @@ class WorkflowEdge(DefinitionModel):
     In YAML the source is written `from`.
     """
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
     from_: Slug = Field(alias="from")
     to: Slug
@@ -427,7 +451,7 @@ class DefinitionBase(DefinitionModel):
     """Fields shared by every definition kind."""
 
     slug: Slug
-    name: str
+    name: Name
     description: _Description | None = None
 
 
@@ -442,7 +466,7 @@ class LogicalModelDefinition(DefinitionBase):
     """A named model that agents use, backed by ordered upstream deployments."""
 
     cache_enabled: bool = Field(default=True, strict=True)
-    deployments: list[ModelDeployment]
+    deployments: Annotated[list[ModelDeployment], Field(min_length=1)]
 
 
 class InstructionProfileDefinition(DefinitionBase):
@@ -513,7 +537,7 @@ class BlockDefinition(DefinitionBase):
 class WorkflowDefinition(DefinitionBase):
     """A graph of nodes joined by edges."""
 
-    nodes: list[WorkflowNode]
+    nodes: Annotated[list[WorkflowNode], Field(min_length=1)]
     edges: list[WorkflowEdge] = []
 
     @model_validator(mode="after")

@@ -17,7 +17,7 @@ import pytest
 
 import contracts
 import contracts.validate
-from contracts.validate import MAX_NODES, _sanitize, main
+from contracts.validate import MAX_NODES, _load_yaml, _sanitize, main
 
 FIXTURES = Path(__file__).parent / "fixtures" / "definitions"
 SUCCESS = re.compile(r"(\d+) file\(s\) valid")
@@ -161,6 +161,17 @@ def test_usage_error_exits_two() -> None:
     assert info.value.code == 2
 
 
+def test_an_empty_directory_argument_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        main([""])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "DIR must not be empty" in captured.err
+
+
 # Hostile file contents
 
 
@@ -175,6 +186,16 @@ PLAIN_SCALARS = [
     ("base-60", "1:30", "number"),
     ("inf", ".inf", "number"),
     ("nan", ".nan", "number"),
+    # PyYAML reads these as text; a YAML 1.2 reader reads them as numbers.
+    ("exponent-no-point", "1e5", "number"),
+    ("exponent-negative-no-point", "1e-3", "number"),
+    ("exponent-unsigned", "1.0e5", "number"),
+    ("signed-leading-point", "-.5", "number"),
+    ("octal-prefix", "0o17", "number"),
+    ("leading-zero-digit-8", "08", "number"),
+    ("exponent-capital", "1E5", "number"),
+    ("positive-leading-point", "+.5", "number"),
+    ("exponent-after-point", "5.e3", "number"),
 ]
 
 
@@ -837,6 +858,19 @@ def _model_file(value: str) -> str:
     "value",
     [
         *[f'"{text}"' for _, text, _ in PLAIN_SCALARS],
+        *[f"'{text}'" for _, text, _ in PLAIN_SCALARS],
+        "1.2.3",
+        "3m-tool",
+        "v1.0",
+        "e5",
+        "1e",
+        "0x",
+        "0xZZ",
+        "0o8",
+        "1.2.3.4",
+        "10.0.0.1",
+        "'2026-01-01'",
+        '"2026-01-01"',
         "true",
         "false",
         "True",
@@ -897,6 +931,27 @@ def test_scalar_rejection_applies_to_keys_and_flow_collections(
             "or quote the value"
         ),
     ]
+
+
+@pytest.mark.parametrize("text", ["1e5", "1e-3", "0o17", "08", "-.5"])
+def test_plain_strings_that_yaml_1_2_reads_as_numbers_are_rejected_as_keys(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+) -> None:
+    _write(tmp_path, {"variants/a.yaml": f"{{{text}: 1}}\n"})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        (
+            f"{tmp_path}/variants/a.yaml: line 1: use a plain decimal number, "
+            "or quote the value"
+        )
+    ]
+
+
+@pytest.mark.parametrize("text", ["1e5", "08", "0o17", "-.5"])
+def test_quoted_number_like_strings_are_kept_as_text_and_as_keys(text: str) -> None:
+    assert _load_yaml(f"a: '{text}'\n".encode()) == {"a": text}
+    assert _load_yaml(f'"{text}": 1\n'.encode()) == {text: 1}
 
 
 def _flow_list(count: int) -> str:
