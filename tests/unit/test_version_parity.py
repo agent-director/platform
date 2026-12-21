@@ -4,9 +4,10 @@ import re
 import tomllib
 from pathlib import Path
 
-from scripts.release import SEMVER, WorkingTree, read_versions
+from scripts.release import SEMVER, VersionField, WorkingTree, read_versions
 
 ROOT = Path(__file__).absolute().parents[2]
+ROOT_VERSION = VersionField("pyproject.toml", "pyproject", "project.version")
 
 
 def _glob_dirs(entries: list[str]) -> list[str]:
@@ -43,9 +44,11 @@ def _pnpm_packages() -> list[str]:
 def test_every_version_field_has_one_semver_value() -> None:
     values = read_versions(WorkingTree(ROOT))
     distinct = {value for value in values.values()}
-    assert len(distinct) == 1, {
-        f"{field.path}:{field.key}": value for field, value in values.items()
-    }
+    # A string, because pytest abbreviates a long dict and would hide divergent files.
+    listing = "\n".join(
+        f"{field.path}:{field.key}={value}" for field, value in values.items()
+    )
+    assert len(distinct) == 1, f"versions differ:\n{listing}"
     [version] = distinct
     assert version is not None
     assert SEMVER.fullmatch(version)
@@ -68,7 +71,7 @@ def test_discovery_covers_every_versioned_file() -> None:
 
 
 def test_uv_lock_carries_the_version_of_every_workspace_package() -> None:
-    [version] = set(read_versions(WorkingTree(ROOT)).values())
+    version = read_versions(WorkingTree(ROOT))[ROOT_VERSION]
     names = {"agent-director"}
     for member in _uv_members():
         names.add(

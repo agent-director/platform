@@ -456,6 +456,10 @@ def test_read_versions_rejects_duplicate_chart_keys(tmp_path: Path) -> None:
         ("appVersion", "appVersion : '1.0.1'"),
         ("version", 'version: "1.0.1" # x'),
         ("version", "version:   1.0.1"),
+        ("version", "version : 1.0.1"),
+        ("appVersion", '"appVersion": "1.0.1"'),
+        ("version", "'version': 1.0.1"),
+        ("version", '"version" : 1.0.1'),
     ],
 )
 def test_chart_keys_in_a_second_form_are_duplicates(
@@ -478,6 +482,9 @@ def test_chart_keys_in_a_second_form_are_duplicates(
         ("version", 'version: "0.0.0"'),
         ("version", "version: 0.0.0 # pinned"),
         ("version", "version:"),
+        ("appVersion", 'appVersion : "0.0.0"'),
+        ("appVersion", '"appVersion": "0.0.0"'),
+        ("version", "'version': 0.0.0"),
     ],
 )
 def test_a_lone_chart_key_in_an_unsupported_form_is_an_error_not_missing(

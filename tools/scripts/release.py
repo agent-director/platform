@@ -33,8 +33,12 @@ CHART_PATTERNS = {
     "appVersion": re.compile(r'^appVersion: "([^"\n]*)"$', re.MULTILINE),
 }
 CHART_FORMS = {"version": "`version: X.Y.Z`", "appVersion": '`appVersion: "X.Y.Z"`'}
-# Any top-level line that mentions the key, whatever its quoting or comments.
-CHART_KEYS = {key: re.compile(rf"^{key}\s*:", re.MULTILINE) for key in CHART_PATTERNS}
+# Any top-level line that mentions the key, whether the key is quoted or not and
+# whatever follows the colon.
+CHART_KEYS = {
+    key: re.compile(rf"""^["']?{key}["']?\s*:""", re.MULTILINE)
+    for key in CHART_PATTERNS
+}
 PYPROJECT_VERSION = re.compile(r'^version = "([^"\n]*)"$', re.MULTILINE)
 PROJECT_HEADER = re.compile(r"^\[project\][ \t]*$", re.MULTILINE)
 TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
