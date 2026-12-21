@@ -88,9 +88,8 @@
         "image": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tag"],
           "properties": {
-            "tag": { "type": "string", "minLength": 1 }
+            "tag": { "type": "string" }
           }
         },
         "apiServerCIDRs": {

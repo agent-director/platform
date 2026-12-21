@@ -1,6 +1,6 @@
 global:
   image:
-    tag: local
+    tag: ""
   apiServerCIDRs: []
   # Include Service and translated endpoint listener ports (kind defaults).
   apiServerPorts: [443, 6443]
