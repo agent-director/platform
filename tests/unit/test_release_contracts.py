@@ -1,6 +1,7 @@
 """Contracts for release-managed artifacts: image tags, image labels and workflows."""
 
 import re
+import shlex
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -19,10 +20,10 @@ from tests.unit.test_chart_contracts import (
 
 ROOT = Path(__file__).absolute().parents[2]
 FIRST_PARTY = "ghcr.io/agent-director/"
-UPSTREAM_VERSION_LABEL = (
-    'LABEL io.agent-director.upstream-version="${AGENT_SUBSTRATE_VERSION}"'
-)
-STATUS_LABEL = re.compile(r'^LABEL io\.agent-director\.status="([^"]*)"$', re.MULTILINE)
+STATUS_KEY = "io.agent-director.status"
+UPSTREAM_VERSION_KEY = "io.agent-director.upstream-version"
+UPSTREAM_VERSION_LABEL = f'LABEL {UPSTREAM_VERSION_KEY}="${{AGENT_SUBSTRATE_VERSION}}"'
+PLACEHOLDER_LABEL = f'LABEL {STATUS_KEY}="placeholder"'
 PLATFORM_KIND_PROFILE = "values-kind.yaml"
 
 
@@ -104,28 +105,70 @@ def test_rendered_first_party_images_use_the_chart_app_version(
     assert [image for image in images if image.endswith((":latest", ":"))] == []
 
 
-def test_image_tag_override_still_wins(chart_dir: str) -> None:
-    platform = chart_path(chart_dir, "platform")
-    api_images = [
-        image
-        for image in rendered_images(
-            render(platform, {"unifiedApi.image.tag": "local"})
-        )
-        if image.startswith(f"{FIRST_PARTY}unified-api:")
-    ]
-    assert api_images == [f"{FIRST_PARTY}unified-api:local"]
+def enabling_settings(values: dict[str, Any], paths: list[str]) -> dict[str, bool]:
+    """Settings that switch on every component on the way to the given image paths."""
+    settings: dict[str, bool] = {}
+    for path in paths:
+        node: Any = values
+        parts = path.split(".")
+        for depth, part in enumerate(parts, start=1):
+            node = node[part]
+            if isinstance(node, dict) and node.get("enabled") is False:
+                settings[".".join(parts[:depth]) + ".enabled"] = True
+    return settings
 
+
+def test_every_declared_platform_image_defaults_to_app_version_once_enabled(
+    chart_dir: str,
+) -> None:
+    """A component that is off by default must not hide an empty or stale tag."""
+    platform = chart_path(chart_dir, "platform")
+    values = chart_values(platform)
+    paths = [path for path, _ in first_party_mappings(values)]
+    declared = {image["repository"] for _, image in first_party_mappings(values)}
+    first_party = [
+        image
+        for image in rendered_images(render(platform, enabling_settings(values, paths)))
+        if image.startswith(FIRST_PARTY)
+    ]
+    assert {image.rpartition(":")[0] for image in first_party} == declared
+    version = app_version(platform)
+    assert [image for image in first_party if not image.endswith(f":{version}")] == []
+
+
+def test_platform_image_tag_override_reaches_every_first_party_image(
+    chart_dir: str,
+) -> None:
+    """deploy.sh and CI pin images through <component>.image.tag, so no image may ignore it."""
+    platform = chart_path(chart_dir, "platform")
+    values = chart_values(platform)
+    paths = [path for path, _ in first_party_mappings(values)]
+    declared = {image["repository"] for _, image in first_party_mappings(values)}
+    settings = {
+        **enabling_settings(values, paths),
+        **{f"{path}.tag": "override" for path in paths},
+    }
+    first_party = [
+        image
+        for image in rendered_images(render(platform, settings))
+        if image.startswith(FIRST_PARTY)
+    ]
+    assert {image.rpartition(":")[0] for image in first_party} == declared
+    assert [image for image in first_party if not image.endswith(":override")] == []
+
+
+def test_substrate_image_tag_override_reaches_every_first_party_image(
+    chart_dir: str,
+) -> None:
     substrate = chart_path(chart_dir, "agent-substrate")
-    images = rendered_images(render(substrate, {"global.image.tag": "local"}))
-    first_party = [image for image in images if image.startswith(FIRST_PARTY)]
-    assert first_party
-    assert [image for image in first_party if not image.endswith(":local")] == []
-    # Every first-party repository the substrate values declare is rendered.
     declared = {
         image["repository"]
         for _, image in first_party_mappings(chart_values(substrate))
     }
+    images = rendered_images(render(substrate, {"global.image.tag": "override"}))
+    first_party = [image for image in images if image.startswith(FIRST_PARTY)]
     assert {image.rpartition(":")[0] for image in first_party} == declared
+    assert [image for image in first_party if not image.endswith(":override")] == []
 
 
 def stage_blocks(dockerfile: str) -> dict[str, str]:
@@ -143,6 +186,53 @@ def exported_stage(image: dict[str, str]) -> str:
     return blocks[image["target"]] if image["target"] else list(blocks.values())[-1]
 
 
+def logical_lines(text: str) -> list[str]:
+    """Dockerfile instructions with line continuations joined and comments dropped."""
+    lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        if not pending and (not raw.strip() or raw.lstrip().startswith("#")):
+            continue
+        if raw.rstrip().endswith("\\"):
+            pending += raw.rstrip()[:-1] + " "
+            continue
+        lines.append((pending + raw).strip())
+        pending = ""
+    return lines
+
+
+def labels(text: str) -> list[tuple[str, str]]:
+    """Every key=value pair of every LABEL instruction, in any quoting or grouping."""
+    pairs: list[tuple[str, str]] = []
+    for line in logical_lines(text):
+        if line.upper().startswith("LABEL "):
+            for token in shlex.split(line[len("LABEL ") :]):
+                key, _, value = token.partition("=")
+                pairs.append((key, value))
+    return pairs
+
+
+def mentioning(text: str, key: str) -> list[str]:
+    return [line for line in logical_lines(text) if key in line]
+
+
+def test_label_parser_reads_every_spelling() -> None:
+    text = (
+        "FROM scratch\n"
+        "LABEL a=b\n"
+        'LABEL a="b c" k=v\n'
+        "LABEL x=y \\\n  z='w'\n"
+        "# LABEL ignored=yes\n"
+    )
+    assert labels(text) == [
+        ("a", "b"),
+        ("a", "b c"),
+        ("k", "v"),
+        ("x", "y"),
+        ("z", "w"),
+    ]
+
+
 def test_substrate_exports_label_upstream_version() -> None:
     images = [
         image
@@ -152,22 +242,32 @@ def test_substrate_exports_label_upstream_version() -> None:
     assert images
     for image in images:
         stage = exported_stage(image)
-        lines = stage.splitlines()
-        assert "ARG AGENT_SUBSTRATE_VERSION" in lines, image["name"]
-        assert UPSTREAM_VERSION_LABEL in lines, image["name"]
+        assert "ARG AGENT_SUBSTRATE_VERSION" in stage.splitlines(), image["name"]
+        # Exactly one line, in the canonical spelling: the last label would win, and a
+        # hardcoded value would break the single source of the upstream version.
+        assert mentioning(stage, UPSTREAM_VERSION_KEY) == [UPSTREAM_VERSION_LABEL], (
+            image["name"]
+        )
 
 
 def test_placeholder_labels() -> None:
+    dockerfiles = {
+        image["name"]: (ROOT / image["path"]).read_text()
+        for image in image_definitions(ROOT)
+    }
     placeholders = {
         image["name"]
         for image in image_definitions(ROOT)
-        if STATUS_LABEL.findall(exported_stage(image)) == ["placeholder"]
+        if (STATUS_KEY, "placeholder") in labels(exported_stage(image))
     }
     # When a placeholder graduates to a real image, update this set deliberately.
     assert placeholders == {"mcp-server", "relay"}
     statuses = {
-        status
-        for dockerfile in (ROOT / "images").glob("*/Dockerfile")
-        for status in STATUS_LABEL.findall(dockerfile.read_text())
+        value
+        for text in dockerfiles.values()
+        for key, value in labels(text)
+        if key == STATUS_KEY
     }
     assert statuses == {"placeholder"}
+    for name, text in dockerfiles.items():
+        assert set(mentioning(text, STATUS_KEY)) <= {PLACEHOLDER_LABEL}, name
