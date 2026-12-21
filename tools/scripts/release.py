@@ -7,6 +7,8 @@
 
 import argparse
 import fnmatch
+import functools
+import importlib.util
 import json
 import os
 import re
@@ -17,10 +19,10 @@ import sys
 import tempfile
 import tomllib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -50,6 +52,8 @@ CONVENTIONAL_SUBJECT = re.compile(
     r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
 )
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+
+MAX_MATRIX_ENTRIES = 250
 
 Bump = Literal["major", "minor", "patch"]
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -466,6 +470,65 @@ def apply_bump(base: tuple[int, int, int], level: Bump) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
+# --- Images -----------------------------------------------------------------
+
+
+class ImagesModule(Protocol):
+    def image_definitions_from(
+        self, dockerfiles: Iterable[tuple[str, str]]
+    ) -> list[dict[str, str]]: ...
+
+
+@functools.cache
+def images_module() -> ImagesModule:
+    # Loaded by path: `import images` fails under pytest (`tools` is on the path, not
+    # `tools/scripts`), and `from scripts import images` fails when run as a script.
+    spec = importlib.util.spec_from_file_location(
+        "images", Path(__file__).with_name("images.py")
+    )
+    if spec is None or spec.loader is None:
+        raise ReleaseError("cannot load images.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return cast(ImagesModule, module)
+
+
+def images_at(source: Source) -> list[dict[str, str]]:
+    """The images defined by ``images/*/Dockerfile`` in ``source``, ordered by path."""
+    return images_module().image_definitions_from(
+        (path, source.read_text(path)) for path in source.glob("images/*/Dockerfile")
+    )
+
+
+def first_parent(root: Path, ref: str) -> list[str]:
+    """First-parent commits reachable from ``ref``, newest first."""
+    return git(root, "rev-list", "--first-parent", ref).split()
+
+
+def build_matrix(root: Path, after: str, before: str | None) -> list[dict[str, str]]:
+    """One entry per commit and image; ``before=None`` builds only ``after``.
+
+    Every first-parent commit in ``before..after`` is built, because a merge-queue
+    batch lands several commits in one push. A ``before`` that is not on the first-parent
+    chain of ``after`` (all zeros, unknown, rewritten history) builds only ``after``.
+    """
+    commits = [after]
+    if before is not None:
+        chain = first_parent(root, after)
+        if before in chain:
+            commits = list(reversed(chain[: chain.index(before)]))
+    entries = [
+        {"commit": sha, **image}
+        for sha in commits
+        for image in images_at(GitCommit(root, sha))
+    ]
+    if len(entries) > MAX_MATRIX_ENTRIES:
+        raise ReleaseError(
+            f"{len(entries)} build entries exceed the limit of {MAX_MATRIX_ENTRIES}"
+        )
+    return entries
+
+
 # --- Commands ---------------------------------------------------------------
 
 
@@ -578,6 +641,20 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
     return 0
 
 
+def command_build_matrix(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    entries = build_matrix(root, args.after, None if args.single else args.before)
+    print(json.dumps({"include": entries}, separators=(",", ":")))
+    return 0
+
+
+def sha_argument(text: str) -> str:
+    if SHA40.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(
+            f"not a 40-character lowercase hex SHA: {text!r}"
+        )
+    return text
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="release.py", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -611,6 +688,24 @@ def build_parser() -> argparse.ArgumentParser:
         "suggest", help="suggest the next bump from commits since the latest tag"
     )
     suggest.set_defaults(run=command_suggest)
+
+    matrix = commands.add_parser(
+        "build-matrix",
+        help="print the {commit, name, path, target} build matrix as JSON",
+    )
+    matrix.add_argument("--after", type=sha_argument, required=True)
+    scope = matrix.add_mutually_exclusive_group(required=True)
+    scope.add_argument(
+        "--before",
+        type=sha_argument,
+        help="build every first-parent commit in BEFORE..AFTER",
+    )
+    scope.add_argument(
+        "--single",
+        action="store_true",
+        help="build only AFTER, without reading history (shallow clones)",
+    )
+    matrix.set_defaults(run=command_build_matrix)
     return parser
 
 

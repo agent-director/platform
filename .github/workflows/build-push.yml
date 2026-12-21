@@ -10,23 +10,32 @@ on:
     branches: [main]
   workflow_dispatch: {}
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
   setup:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      # A push builds every first-parent commit since the previous push.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name != 'push' && 1 || 0 }}
+          persist-credentials: false
 
+      # This job decides what the attested build builds, so it never restores a cache.
       - name: Set up mise
         uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
 
       - name: Warm and cache Trivy vulnerability databases
+        if: github.event_name != 'push'
         uses: actions/cache@v6.1.0
         with:
           path: .cache/trivy
@@ -36,29 +45,75 @@ jobs:
 
       - name: Ensure Trivy vulnerability databases are current
         run: |
+          set -euo pipefail
           mise exec -- trivy image --config trivy.yaml --download-db-only
           mise exec -- trivy image --config trivy.yaml --download-java-db-only
 
-      - name: Discover exported runtime images
-        id: set-matrix
+      # The build legs of a push share this download instead of fetching both
+      # databases each. After 7 days use "Re-run all jobs".
+      - name: Package the Trivy vulnerability databases
+        if: github.event_name == 'push'
         run: |
-          MATRIX=$(make -s image-matrix)
-          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tar -cf "$RUNNER_TEMP/trivy-db.tar" -C .cache/trivy db java-db
 
-  build-and-push:
+      - name: Upload the Trivy vulnerability databases
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: trivy-db
+          path: ${{ runner.temp }}/trivy-db.tar
+          retention-days: 7
+          overwrite: true
+
+      - name: Discover images to build
+        id: set-matrix
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT_NAME == push ]]; then
+            matrix=$(mise exec -- uv run --no-project tools/scripts/release.py build-matrix --before "$BEFORE" --after "$GITHUB_SHA")
+          else
+            matrix=$(mise exec -- uv run --no-project tools/scripts/release.py build-matrix --after "$GITHUB_SHA" --single)
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build-scan:
     needs: setup
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_build-scan.yml
+    with:
+      dockerfile: ${{ matrix.path }}
+      target: ${{ matrix.target }}
+      image: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+
+  build-push:
+    needs: setup
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/_build-scan-push.yml
     with:
-      dockerfile: ${{ matrix.component.path }}
-      target: ${{ matrix.component.target }}
-      image: ghcr.io/${{ github.repository_owner }}/${{ matrix.component.name }}
-      push_image: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
+      commit: ${{ matrix.commit }}
+      dockerfile: ${{ matrix.path }}
+      target: ${{ matrix.target }}
+      image: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
 
   images-gate:
-    needs: [setup, build-and-push]
+    needs: [setup, build-scan, build-push]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     permissions: {}
@@ -66,9 +121,16 @@ jobs:
       - name: Verify image builds and scans passed
         env:
           SETUP_RESULT: ${{ needs.setup.result }}
-          BUILD_RESULT: ${{ needs.build-and-push.result }}
+          SCAN_RESULT: ${{ needs.build-scan.result }}
+          PUSH_RESULT: ${{ needs.build-push.result }}
         run: |
-          if [ "$SETUP_RESULT" != "success" ] || [ "$BUILD_RESULT" != "success" ]; then
-            echo "Image gate failed: setup=$SETUP_RESULT build-and-push=$BUILD_RESULT" >&2
-            exit 1
+          set -euo pipefail
+          # Exactly one of the two build paths runs, and it must have succeeded.
+          if [[ $SETUP_RESULT == success ]] && {
+            [[ $SCAN_RESULT == success && $PUSH_RESULT == skipped ]] ||
+            [[ $SCAN_RESULT == skipped && $PUSH_RESULT == success ]]
+          }; then
+            exit 0
           fi
+          echo "Image gate failed: setup=$SETUP_RESULT build-scan=$SCAN_RESULT build-push=$PUSH_RESULT" >&2
+          exit 1

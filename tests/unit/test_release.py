@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import release
+from scripts import images, release
 from scripts.release import GitCommit, WorkingTree, read_versions, version_files
 
 ROOT = Path(__file__).absolute().parents[2]
@@ -976,3 +976,224 @@ def test_release_versions_input_covers_version_files() -> None:
     assert uncovered == []
     tests = json.loads((ROOT / "tests/project.json").read_text())
     assert "releaseVersions" in tests["targets"]["test"]["inputs"]
+
+
+# --- images_at and build-matrix ----------------------------------------------
+
+DOCKERFILE = "FROM scratch\n"
+TWO_TARGETS = "FROM scratch AS one\nFROM scratch AS two\n"
+ZEROS = "0" * 40
+
+
+def add_image(root: Path, name: str, text: str = DOCKERFILE) -> None:
+    write(root, f"images/{name}/Dockerfile", text)
+    git(root, "add", ".")
+
+
+@pytest.fixture
+def image_repo(repo: Path) -> Path:
+    add_image(repo, "alpha")
+    add_image(repo, "beta", TWO_TARGETS)
+    commit(repo, "feat: adds images")
+    return repo
+
+
+def head(root: Path) -> str:
+    return git(root, "rev-parse", "HEAD")
+
+
+def matrix(
+    root: Path, capsys: pytest.CaptureFixture[str], *args: str
+) -> list[dict[str, str]]:
+    capsys.readouterr()
+    assert release.main(["build-matrix", *args], root=root) == 0
+    output = capsys.readouterr().out
+    assert output.count("\n") == 1
+    include = json.loads(output)["include"]
+    assert isinstance(include, list)
+    return include
+
+
+def test_images_at_reads_the_images_of_one_commit(image_repo: Path) -> None:
+    add_image(image_repo, "gamma")
+    commit(image_repo, "feat: adds gamma")
+    before = release.images_at(GitCommit(image_repo, "HEAD~1"))
+    after = release.images_at(GitCommit(image_repo, "HEAD"))
+    assert [i["name"] for i in before] == ["alpha", "one", "two"]
+    assert [i["name"] for i in after] == ["alpha", "one", "two", "gamma"]
+    assert all(set(i) == {"name", "path", "target"} for i in after)
+
+
+def test_images_at_sorts_by_path_not_by_string(tmp_path: Path) -> None:
+    for name in ("a-b", "a", "a.b"):
+        write(tmp_path, f"images/{name}/Dockerfile", DOCKERFILE)
+    names = [i["name"] for i in release.images_at(WorkingTree(tmp_path))]
+    assert names == ["a", "a-b", "a.b"]
+
+
+def test_images_at_the_working_tree_equals_image_definitions() -> None:
+    assert release.images_at(WorkingTree(ROOT)) == images.image_definitions(ROOT)
+
+
+def test_build_matrix_builds_every_first_parent_commit_in_order(
+    image_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = head(image_repo)
+    commits = [commit(image_repo, f"fix: change {n}") for n in range(3)]
+    entries = matrix(image_repo, capsys, "--before", before, "--after", commits[-1])
+    names = [i["name"] for i in release.images_at(GitCommit(image_repo, "HEAD"))]
+    assert [(e["commit"], e["name"]) for e in entries] == [
+        (c, n) for c in commits for n in names
+    ]
+    assert all(set(e) == {"commit", "name", "path", "target"} for e in entries)
+
+
+def test_build_matrix_single_is_one_commit_without_history(
+    image_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    after = commit(image_repo, "fix: one")
+    entries = matrix(image_repo, capsys, "--after", after, "--single")
+    assert {e["commit"] for e in entries} == {after}
+    assert len(entries) == 3
+
+
+def test_build_matrix_single_works_in_a_shallow_clone(
+    image_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    after = commit(image_repo, "fix: one")
+    clone = tmp_path_factory.mktemp("shallow")
+    git(clone, "clone", "--depth", "1", f"file://{image_repo}", ".")
+    entries = matrix(clone, capsys, "--after", after, "--single")
+    assert {e["commit"] for e in entries} == {after}
+
+
+def test_build_matrix_single_never_walks_history(
+    image_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    after = commit(image_repo, "fix: one")
+    seen: list[str] = []
+    original = release.git_bytes
+
+    def spy(root: Path, *args: str) -> bytes:
+        seen.append(args[0])
+        return original(root, *args)
+
+    monkeypatch.setattr(release, "git_bytes", spy)
+    assert (
+        release.main(["build-matrix", "--after", after, "--single"], root=image_repo)
+        == 0
+    )
+    assert set(seen) <= {"ls-tree", "show"}
+
+
+@pytest.mark.parametrize("before", [ZEROS, "1" * 40])
+def test_build_matrix_without_a_usable_before_builds_only_after(
+    image_repo: Path, capsys: pytest.CaptureFixture[str], before: str
+) -> None:
+    commit(image_repo, "fix: one")
+    after = commit(image_repo, "fix: two")
+    entries = matrix(image_repo, capsys, "--before", before, "--after", after)
+    assert {e["commit"] for e in entries} == {after}
+
+
+def test_build_matrix_with_a_non_ancestor_before_builds_only_after(
+    image_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    git(image_repo, "checkout", "-b", "side")
+    side = commit(image_repo, "fix: side")
+    git(image_repo, "checkout", "main")
+    after = commit(image_repo, "fix: main")
+    entries = matrix(image_repo, capsys, "--before", side, "--after", after)
+    assert {e["commit"] for e in entries} == {after}
+
+
+def test_build_matrix_ignores_a_before_off_the_first_parent_chain(
+    image_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    git(image_repo, "checkout", "-b", "side")
+    side = commit(image_repo, "fix: side")
+    git(image_repo, "checkout", "main")
+    commit(image_repo, "fix: main")
+    git(image_repo, "merge", "--no-ff", "side", "-m", "Merge side")
+    after = head(image_repo)
+    # side is an ancestor of after, but a first-parent walk never reaches it.
+    entries = matrix(image_repo, capsys, "--before", side, "--after", after)
+    assert {e["commit"] for e in entries} == {after}
+
+
+def test_build_matrix_includes_a_new_image_only_from_its_commit(
+    image_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = head(image_repo)
+    first = commit(image_repo, "fix: first")
+    add_image(image_repo, "gamma")
+    second = commit(image_repo, "feat: gamma")
+    entries = matrix(image_repo, capsys, "--before", before, "--after", second)
+    assert [(e["commit"], e["name"]) for e in entries if e["name"] == "gamma"] == [
+        (second, "gamma")
+    ]
+    assert {e["commit"] for e in entries} == {first, second}
+
+
+def test_build_matrix_rejects_more_than_250_entries(
+    image_repo: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for number in range(30):
+        add_image(image_repo, f"extra-{number:02}")
+    before = commit(image_repo, "feat: many images")
+    for number in range(8):
+        commit(image_repo, f"fix: {number}")
+    after = head(image_repo)
+    capsys.readouterr()
+    assert (
+        release.main(
+            ["build-matrix", "--before", before, "--after", after], root=image_repo
+        )
+        == 1
+    )
+    assert "250" in capsys.readouterr().err
+    assert (
+        release.main(["build-matrix", "--after", after, "--single"], root=image_repo)
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "bad", ["abc", "G" * 40, "a" * 39, "a" * 41, "a" * 40 + "\n", "A" * 40, ""]
+)
+def test_build_matrix_arguments_must_be_full_lowercase_shas(
+    image_repo: Path, bad: str
+) -> None:
+    for argv in (
+        ["build-matrix", "--after", bad, "--single"],
+        ["build-matrix", "--before", bad, "--after", head(image_repo)],
+        ["build-matrix", "--before", head(image_repo), "--after", bad],
+    ):
+        with pytest.raises(SystemExit) as raised:
+            release.main(argv, root=image_repo)
+        assert raised.value.code == 2
+
+
+def test_build_matrix_needs_before_or_single(image_repo: Path) -> None:
+    for argv in (
+        ["build-matrix", "--after", head(image_repo)],
+        ["build-matrix", "--after", head(image_repo), "--single", "--before", ZEROS],
+    ):
+        with pytest.raises(SystemExit) as raised:
+            release.main(argv, root=image_repo)
+        assert raised.value.code == 2
+
+
+def test_first_parent_lists_the_chain_newest_first(repo: Path) -> None:
+    git(repo, "checkout", "-b", "side")
+    commit(repo, "fix: side")
+    git(repo, "checkout", "main")
+    main_commit = commit(repo, "fix: main")
+    git(repo, "merge", "--no-ff", "side", "-m", "Merge side")
+    chain = release.first_parent(repo, "HEAD")
+    assert chain[0] == head(repo)
+    assert chain[1] == main_commit
+    assert len(chain) == 3

@@ -271,3 +271,101 @@ def test_placeholder_labels() -> None:
     assert statuses == {"placeholder"}
     for name, text in dockerfiles.items():
         assert set(mentioning(text, STATUS_KEY)) <= {PLACEHOLDER_LABEL}, name
+
+
+# --- Workflow-wide contracts -------------------------------------------------
+
+WORKFLOWS = ROOT / ".github/workflows"
+# Workflows that build, release or scan images. Patterns that match no file yet are
+# skipped, so each later workflow joins these contracts when it is added.
+IMAGE_WORKFLOWS = (
+    "build-push.yml",
+    "_build-scan.yml",
+    "_build-scan-push.yml",
+    "release-*.yml",
+    "image-security-scan.yml",
+)
+MISE_WORKFLOWS = (
+    "build-push.yml",
+    "_build-scan-push.yml",
+    "release-*.yml",
+    "image-security-scan.yml",
+)
+NO_CACHE_WORKFLOWS = (
+    "_build-scan-push.yml",
+    "release-*.yml",
+    "image-security-scan.yml",
+)
+
+
+def discover(patterns: tuple[str, ...]) -> list[Path]:
+    return sorted({path for pattern in patterns for path in WORKFLOWS.glob(pattern)})
+
+
+def workflow_steps(path: Path) -> list[dict[str, Any]]:
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return [step for job in workflow["jobs"].values() for step in job.get("steps", ())]
+
+
+def uses_action(step: dict[str, Any], action: str) -> bool:
+    return str(step.get("uses", "")).startswith(action)
+
+
+def test_workflow_discovery_finds_the_image_pipeline() -> None:
+    names = {path.name for path in discover(IMAGE_WORKFLOWS)}
+    assert {"build-push.yml", "_build-scan.yml", "_build-scan-push.yml"} <= names
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_checkouts_do_not_persist_credentials(path: Path) -> None:
+    checkouts = [s for s in workflow_steps(path) if uses_action(s, "actions/checkout@")]
+    assert [
+        s
+        for s in checkouts
+        if s.get("with", {}).get("persist-credentials") is not False
+    ] == []
+
+
+@pytest.mark.parametrize("path", discover(MISE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_workflows_disable_mise_cache(path: Path) -> None:
+    # The action's default is true.
+    mise = [s for s in workflow_steps(path) if uses_action(s, "jdx/mise-action@")]
+    assert [s for s in mise if s.get("with", {}).get("cache") is not False] == []
+
+
+@pytest.mark.parametrize("path", discover(NO_CACHE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_workflows_use_no_actions_cache(path: Path) -> None:
+    assert [s for s in workflow_steps(path) if uses_action(s, "actions/cache")] == []
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_run_blocks_never_expand_expressions(path: Path) -> None:
+    """Values reach scripts through env:, never by expression text inside the script."""
+    runs = [s["run"] for s in workflow_steps(path) if "run" in s]
+    assert [run for run in runs if "${{" in run] == []
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_multi_line_run_blocks_fail_on_pipeline_errors(path: Path) -> None:
+    """Without pipefail a failure on the left of a pipe is silently ignored."""
+    runs = [s["run"] for s in workflow_steps(path) if "run" in s]
+    unsafe = [
+        run
+        for run in runs
+        if "\n" in run.strip() and not run.startswith("set -euo pipefail\n")
+    ]
+    assert unsafe == []
+
+
+def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
+    """grep accepts a multi-line value when any one line matches."""
+    runs = [
+        step["run"]
+        for name in ("_build-scan-push.yml", "build-push.yml")
+        for step in workflow_steps(WORKFLOWS / name)
+        if "run" in step
+    ]
+    assert not any("grep" in run for run in runs)
+    validations = [run for run in runs if "=~" in run]
+    assert any(r"^[0-9a-f]{40}$" in run for run in validations)
+    assert sum(r"^sha256:[0-9a-f]{64}$" in run for run in validations) == 2
