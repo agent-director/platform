@@ -1065,28 +1065,35 @@ def after_a_reverted_higher_release_commit(repo: Path) -> None:
     commit(repo, "fix: one")
 
 
-@pytest.mark.parametrize(
-    ("history", "expected"),
-    [
-        (after_no_release, "patch (0.0.1)"),
-        (after_a_normal_release, "patch (0.0.2)"),
-        (after_a_skipped_version, "patch (0.0.3)"),
-        (after_a_skipped_version_and_a_feature, "minor (0.1.1)"),
-        (after_a_reverted_release_commit, "patch (0.0.2)"),
-        (after_two_reverted_release_commits, "patch (0.0.3)"),
-        # Only the prepared version itself is refused: 0.0.1 is still free.
-        (after_a_reverted_higher_release_commit, "patch (0.0.1)"),
-    ],
-    ids=[
-        "no tags",
-        "normal release",
-        "skipped version",
-        "skipped minor",
-        "reverted release commit",
-        "two reverted release commits",
-        "reverted higher release commit",
-    ],
-)
+SUGGEST_HISTORIES = [
+    pytest.param(after_no_release, "patch (0.0.1)", id="no tags"),
+    pytest.param(after_a_normal_release, "patch (0.0.2)", id="normal release"),
+    pytest.param(after_a_skipped_version, "patch (0.0.3)", id="skipped version"),
+    pytest.param(
+        after_a_skipped_version_and_a_feature, "minor (0.1.1)", id="skipped minor"
+    ),
+    pytest.param(
+        after_a_reverted_release_commit, "patch (0.0.2)", id="reverted release commit"
+    ),
+    pytest.param(
+        after_two_reverted_release_commits,
+        "patch (0.0.3)",
+        id="two reverted release commits",
+    ),
+    # Only the prepared version itself is refused: 0.0.1 is still free.
+    pytest.param(
+        after_a_reverted_higher_release_commit,
+        "patch (0.0.1)",
+        id="reverted higher release commit",
+    ),
+]
+
+
+def suggested_line(suggestion: str) -> str:
+    return f"Suggested bump when this release was prepared: {suggestion}"
+
+
+@pytest.mark.parametrize(("history", "expected"), SUGGEST_HISTORIES)
 def test_suggest_never_prints_a_version_that_validate_refuses(
     repo: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1098,7 +1105,36 @@ def test_suggest_never_prints_a_version_that_validate_refuses(
     assert line == f"suggested bump: {expected}"
     version = line.split("(")[1].rstrip(")")
     assert validate(repo, version) == 0
-    assert suggest_markdown(repo, capsys)[0][-1] == f"Suggested bump: {expected}"
+    assert suggest_markdown(repo, capsys)[0][-1] == suggested_line(expected)
+
+
+@pytest.mark.parametrize(("history", "expected"), SUGGEST_HISTORIES)
+@pytest.mark.parametrize("prepared", ["suggested", "higher"])
+def test_suggest_reads_the_committed_versions_not_a_bumped_working_tree(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    history: Callable[[Path], None],
+    expected: str,
+    prepared: str,
+) -> None:
+    # Release Prepare bumps the files and then builds the pull request body in the same
+    # checkout. The bump is not committed there, and the suggestion must not move
+    # past it.
+    history(repo)
+    version = expected.split("(")[1].rstrip(")")
+    major, minor, patch = release.parse_version(version)
+    target = version if prepared == "suggested" else f"{major}.{minor}.{patch + 5}"
+    assert release.main(["bump", target, "--no-lock"], root=repo) == 0
+    assert git(repo, "status", "--porcelain")
+    assert suggest(repo, capsys)[-1] == f"suggested bump: {expected}"
+    assert suggest_markdown(repo, capsys)[0][-1] == suggested_line(expected)
+
+
+def test_validate_still_reads_the_working_tree(repo: Path) -> None:
+    # Release Prepare validates a clean checkout; the bumped files are then refused.
+    assert release.main(["bump", "0.0.1", "--no-lock"], root=repo) == 0
+    assert validate(repo, "0.0.1") == 1
+    assert validate(repo, "0.0.2") == 0
 
 
 def test_suggest_wraps_untrusted_subjects_in_a_stop_commands_block(
@@ -1154,7 +1190,7 @@ def test_suggest_markdown_has_no_stop_commands_markers(
     assert not any("::" in line for line in lines)
     assert err == ""
     assert lines[0] == "## Commits"
-    assert lines[-1] == "Suggested bump: minor (0.1.0)"
+    assert lines[-1] == suggested_line("minor (0.1.0)")
 
 
 def test_suggest_markdown_puts_every_subject_in_a_code_span(
@@ -1258,7 +1294,7 @@ def test_suggest_markdown_names_the_previous_tag_and_each_level(
         "none",
         "patch",
     ]
-    assert lines[-1] == "Suggested bump: patch (0.1.1)"
+    assert lines[-1] == suggested_line("patch (0.1.1)")
     assert not any("before the tag" in line for line in lines)
 
 
@@ -1270,7 +1306,7 @@ def test_suggest_markdown_caps_a_long_history(
     lines, _ = suggest_markdown(repo, capsys)
     assert sum(line.startswith("- ") for line in lines) == release.FIRST_RELEASE_CHANGES
     assert "...and 21 more" in lines
-    assert lines[-1] == "Suggested bump: patch (0.0.1)"
+    assert lines[-1] == suggested_line("patch (0.0.1)")
 
 
 def test_suggest_rejects_an_unknown_format(repo: Path) -> None:
@@ -5049,6 +5085,85 @@ def test_build_status_reports_a_run_that_failed_before_any_build_leg(
     out = run_build_status(repo, capsys, chain[2], build_api([run], {7: [jobs]}))[1]
     shown = "`setup`" if jobs else "no job"
     assert out.startswith(f"build failed in {shown}; re-run failed jobs on run 7")
+
+
+# A matrix job that never started is listed as one job: by its id when the job has no
+# name, or with the expressions of its name unrendered.
+SKIPPED_MATRIX_NAMES = [
+    "build-push",
+    "build-push (${{ matrix.commit }}, ${{ matrix.name }})",
+]
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("name", SKIPPED_MATRIX_NAMES, ids=["plain", "unrendered"])
+def test_build_status_names_a_run_whose_setup_failed_so_the_build_was_skipped(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    jobs = [
+        build_job("setup", "failure"),
+        build_job(name, "skipped"),
+        build_job("images-gate", "failure"),
+    ]
+    api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: [jobs]})
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, err) == (0, "")
+    assert out == (
+        "build failed in `setup`, `images-gate`; re-run failed jobs on run 7 (all "
+        "jobs if it is older than 7 days); if the scan fails again, this version "
+        "can't be released\n"
+    )
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("name", SKIPPED_MATRIX_NAMES, ids=["plain", "unrendered"])
+@pytest.mark.parametrize("conclusion", ["cancelled", "skipped"])
+def test_build_status_names_a_run_whose_build_legs_never_started(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    conclusion: str,
+) -> None:
+    jobs = [build_job("setup"), build_job(name, conclusion)]
+    api = build_api([build_run(chain[2], 7, conclusion="cancelled")], {7: [jobs]})
+    out = run_build_status(repo, capsys, chain[2], api)[1]
+    if conclusion == "cancelled":
+        assert out.startswith(f"build failed in {release.md_code(name)}; re-run ")
+        assert "failed jobs on run 7" in out
+    else:
+        assert out.startswith("build failed in no job; re-run failed jobs on run 7")
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("name", SKIPPED_MATRIX_NAMES, ids=["plain", "unrendered"])
+def test_build_status_still_blames_a_skip_directive_when_a_skipped_job_is_listed(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    # The legs that did start build another commit, and the skipped job adds none.
+    jobs = [build_job("setup"), build_job(name, "skipped"), leg(chain[3])]
+    api = build_api([build_run(chain[3], 7, conclusion="success")], {7: [jobs]})
+    assert run_build_status(repo, capsys, chain[2], api)[1] == no_build(chain[2])
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("name", SKIPPED_MATRIX_NAMES, ids=["plain", "unrendered"])
+def test_build_status_ignores_a_skipped_job_beside_the_legs_of_the_commit(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    jobs = [build_job(name, "skipped"), leg(chain[2], "relay", "failure")]
+    api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: [jobs]})
+    out = run_build_status(repo, capsys, chain[2], api)[1]
+    assert out.startswith(f"build failed in `build-push ({chain[2]}, relay) / build`;")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_does_not_count_a_skipped_leg_that_names_the_commit(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    jobs = [leg(chain[2], "relay", "skipped"), leg(chain[3], "relay")]
+    api = build_api([build_run(chain[3], 7, conclusion="success")], {7: [jobs]})
+    assert run_build_status(repo, capsys, chain[2], api)[1] == no_build(chain[2])
 
 
 @pytest.mark.usefixtures("platform_repository")

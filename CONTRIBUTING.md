@@ -136,7 +136,7 @@ Versions follow SemVer. While the version is `0.x`, any bump may break. `0.1.0` 
 
 The version must be above every `v*` tag and above the version in the files. It must not have been prepared before, even if that attempt was reverted.
 
-`release.py suggest` reads the conventional commits since the latest tag and prints the bump they imply. It also prints the next version that `validate` accepts. That version skips a version that was already prepared. The suggestion is a hint. You choose the version.
+`release.py suggest` reads the conventional commits since the latest tag and prints the bump they imply. It also prints the next version that `validate` accepts. That version skips a version that was already prepared. The suggestion is a hint. You choose the version. It reads the version files of `HEAD`, as `validate` reads a clean checkout. The pull request body that Release Prepare generates ends with the suggestion marked as the one made when the release was prepared, because the body stays in the squash commit message. When you prepared the suggested version, that line names the version in the pull request title.
 
 ```sh
 mise exec -- uv run --no-project tools/scripts/release.py suggest
@@ -180,8 +180,8 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 | Situation | What to do |
 |---|---|
 | The build is still running | Wait for it to finish, then dispatch promote again. |
-| A build job failed | Re-run the failed jobs of the build run (all jobs after 7 days), then dispatch promote again. If the scan fails again, the version cannot be released: prepare the next version. |
-| No push run built the release commit | A CI skip directive in the push is a likely cause. Prepare the next version. |
+| A build job failed, `setup` failed, or the build jobs were skipped or cancelled | `build-status` names the run. Re-run the failed jobs of that run (all jobs after 7 days), then dispatch promote again. If the scan fails again, the version cannot be released: prepare the next version. |
+| No push run built the release commit | No run covers the commit, so a CI skip directive in the push is a likely cause. Prepare the next version. |
 | Verify failed | Fix the cause and dispatch promote again. If it fails for the same reason every time, skip that version and prepare the next one. Never prepare the same version twice. |
 | The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
 | A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |

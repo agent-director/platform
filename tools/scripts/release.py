@@ -1362,7 +1362,9 @@ def build_status(root: Path, sha: str, runner: Runner) -> str:
     That run builds ``sha`` only if the push it belongs to started before ``sha``: a
     push that a CI skip directive suppressed leaves its commits unbuilt, and the next
     push builds only its own. A finished run built ``sha`` when one of its build legs
-    names it.
+    names it. A run that stopped before its legs started, because ``setup`` failed or
+    the legs were skipped or cancelled, is named with the way to re-run it: only a
+    commit that no run could have built is put down to a skip directive.
     """
     repository = github_repository()
     chain = first_parent(root, MAIN_REF)
@@ -1395,9 +1397,18 @@ def build_status(root: Path, sha: str, runner: Runner) -> str:
     if as_text(run.get("status")) in UNFINISHED_RUN:
         return f"build still running, wait for run {run_id}, then re-dispatch"
     jobs = run_jobs(runner, repository, run_id)
-    legs = [job for job in jobs if job[0].startswith(BUILD_LEG)]
+    # A leg names the commit it builds. A matrix job that never started is listed as one
+    # job with no commit in its name (its id, or its name with the expressions
+    # unrendered), and a skipped job built nothing: neither tells which commits the
+    # run covers.
+    legs = [
+        job
+        for job in jobs
+        if job[0].startswith(BUILD_LEG) and job[1] != "skipped" and SHA40.search(job[0])
+    ]
     mine = [job for job in legs if sha in job[0]]
-    # A run that failed before its build legs started has none: it built nothing.
+    # A run that failed before its build legs started has none: the failed jobs it
+    # does list say where it stopped, and re-running them is the way on.
     if (legs and not mine) or (not legs and run.get("conclusion") == "success"):
         return unbuilt
     names = [name for name, conclusion in mine or jobs if conclusion not in PASSING_JOB]
@@ -1878,11 +1889,11 @@ def command_bump(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
-def file_versions(root: Path) -> list[tuple[int, int, int]]:
-    """The versions the files of the working tree hold."""
+def file_versions(source: Source) -> list[tuple[int, int, int]]:
+    """The versions the version files of ``source`` hold."""
     return [
         parse_version(value)
-        for value in read_versions(WorkingTree(root)).values()
+        for value in read_versions(source).values()
         if value is not None
     ]
 
@@ -1909,7 +1920,7 @@ def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> in
         raise ValueError(f"{args.version} must be greater than {latest[1]}")
     if args.tag_order_only:
         return 0
-    files = file_versions(root)
+    files = file_versions(WorkingTree(root))
     if files and version <= max(files):
         raise ValueError(
             f"{args.version} must be greater than the version in the files "
@@ -1929,9 +1940,13 @@ def usable_version(
 
     ``validate`` also refuses a version that is not above the files, and one that
     was prepared before: after a skipped or reverted release the newest tag is behind both.
+    The files are those of HEAD, which is what ``validate`` reads on a clean checkout.
+    Release Prepare runs ``suggest`` after ``bump`` has written the version it prepares
+    into the working tree; that version is not committed yet, and the suggestion must
+    not move past it.
     """
     major, minor, patch = parse_version(apply_bump(base, level))
-    files = file_versions(root)
+    files = file_versions(GitCommit(root, "HEAD"))
     if files and (major, minor, patch) <= max(files):
         major, minor, patch = max(files)
         patch += 1
@@ -1974,7 +1989,11 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
         ]
         if len(shown) < len(commits):
             lines.append(f"...and {len(commits) - len(shown)} more")
-        body = f"{heading}\n\n" + "\n".join(lines) + f"\n\nSuggested bump: {suggestion}"
+        # The body outlives the pull request as the squash commit message, so the line
+        # says what the suggestion was when this release was prepared, not what the
+        # next one should be.
+        closing = f"Suggested bump when this release was prepared: {suggestion}"
+        body = f"{heading}\n\n" + "\n".join(lines) + f"\n\n{closing}"
         print(defuse_ci_skips(body))
         return 0
     # Subjects are untrusted: the stop-commands block hides workflow commands in them.
