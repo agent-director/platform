@@ -38,6 +38,20 @@ def _is_local(host: str) -> bool:
     return all(_is_local_entry(entry.strip()) for entry in host.split(","))
 
 
+def effective_sslmode(environ: Mapping[str, str]) -> str:
+    """The explicit ``PGSSLMODE``, else ``verify-full`` for any non-local host.
+
+    An empty result means libpq's own default applies, which is only the case for
+    a socket directory or a loopback host.
+    """
+    explicit = environ.get("PGSSLMODE", "")
+    if explicit:
+        return explicit
+    if not _is_local(environ.get("PGHOST", "")):
+        return "verify-full"
+    return ""
+
+
 def database_url(environ: Mapping[str, str]) -> URL:
     """Build the connection URL from ``PG*`` variables, failing closed on TLS."""
     if "DATABASE_URL" in environ:
@@ -59,11 +73,9 @@ def database_url(environ: Mapping[str, str]) -> URL:
         raise ValueError("PGPORT must be between 1 and 65535")
 
     query: dict[str, str] = {}
-    sslmode = environ.get("PGSSLMODE", "")
+    sslmode = effective_sslmode(environ)
     if sslmode:
         query["sslmode"] = sslmode
-    elif not _is_local(host):
-        query["sslmode"] = "verify-full"
     if environ.get("PGSSLROOTCERT"):
         query["sslrootcert"] = environ["PGSSLROOTCERT"]
     query["connect_timeout"] = environ.get("PGCONNECT_TIMEOUT") or "10"

@@ -20,7 +20,9 @@
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py`, and the linear `versions/` chain |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`) and the head helpers |
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `acquire_migration_lock`, `LockTimeout` |
-| `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `NoBackupConfigured` |
+| `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
+| `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
+| `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/cli.py` | The `director-db` console script |
 | `agent_director_db/SCHEMA_HEAD` | One line: the head revision id, rewritten by `director-db revision` |
 | `tests/unit/conftest.py` | PostgreSQL 18 session server, per-worker databases, and the function-scoped `fresh_db`, `migrated_db` and `scratch_db` fixtures |
@@ -33,7 +35,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 
 | Command | Behaviour |
 |---|---|
-| `director-db upgrade [--lock-timeout SECONDS]` | Wait for the database and the app and probe roles, take the migration lock, and apply pending revisions. Default timeout 120 s |
+| `director-db upgrade [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Wait for the database and the app and probe roles, take the migration lock, back up, and apply pending revisions. Default lock timeout 120 s, default dump budget 600 s |
 | `director-db current` | Print the stored revision, or `none` |
 | `director-db check` | Exit 0 only when the schema is at head |
 | `director-db heads` | Print the revision heads; opens no database connection |
@@ -47,7 +49,7 @@ Under the lock it decides between three cases:
 
 - **Fresh install** (no `alembic_version`, and `public` holds only extension members): no backup, apply the whole chain.
 - **Up to date**: nothing to apply.
-- **Pending revisions** on a managed schema: call the backup hook with `(from, to)` first, and abort if it raises. The default hook refuses.
+- **Pending revisions** on a managed schema: call the backup hook with `(from, to)` first, and abort if it raises. `upgrade` passes a `LazyBackupHook` that builds the real backup (see below) only at this point; there is no flag to skip it.
 
 An `alembic_version` table that is missing or empty beside objects that no revision created (a table, view, sequence, function or type that is not an extension member) is refused with `UnmanagedSchemaError` (exit 1) rather than migrated without a backup. Extension members are recognised through `pg_depend`, which covers Spilo's `pg_stat_statements`, `pg_stat_kcache` and `set_user`.
 
@@ -56,6 +58,50 @@ Alembic runs on a second connection that the runner hands over untouched, one tr
 Every revision is forward-only: `downgrade()` raises. The only rollback is restoring the pre-migration dump. The migrator must reach PostgreSQL directly, not through a transaction-mode pooler, because session-level advisory locks do not survive one.
 
 Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`.
+
+## Pre-migration backup
+
+Before pending revisions touch a managed schema, `upgrade` takes a verified dump, encrypts it on the node, and uploads it to a write-only bucket. `upgrade` prints the usual `outcome=` line and then one summary line: `migrated <from> -> <to>; backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>`, or `fresh install; no backup`, or `up to date`. Copy the summary line off-cluster: the restore procedure needs the object key and both digests.
+
+| Variable | Meaning |
+|---|---|
+| `DB_BACKUP_S3_ENDPOINT` | `https://` endpoint of the object store, with no credentials, path, query or fragment |
+| `AWS_CA_BUNDLE` | Absolute path of the mounted trust bundle; the client always verifies TLS against it |
+| `DB_BACKUP_AGE_RECIPIENTS` | Comma- or newline-separated `age1…` X25519 recipients; at least one, and keep at least two (operator and recovery) |
+| `DB_BACKUP_BUCKET` | S3 bucket name (3 to 63 characters) |
+| `DB_BACKUP_SCRATCH_DIR` | Absolute, existing, writable directory (the pod's `emptyDir`) |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | The PutObject-only writer identity; region defaults to `us-east-1` |
+
+A missing variable names itself and exits 1 before any DDL. The `PG*` variables reach `pg_dump` and `pg_restore` through an allowlist of `PATH` and `PG*` only, with the same `verify-full` default for non-local hosts as the engine; the password never appears in argv.
+
+The sequence is fixed:
+
+1. Compare `pg_dump --version` with the server's major version; an older client refuses.
+2. Remove stale `backup-<id>` directories from the scratch directory, then create a fresh `0700` one.
+3. `pg_dump --format=custom --schema=public --compress=zstd:3` (the file is `0600`), so Spilo's helper schemas never enter the dump. A test fails if any non-extension `platform` object exists outside `public` or any large object exists. The dump is snapshot-consistent and runs while the advisory lock is held and the API is stopped by `Recreate`.
+4. `pg_restore --list` must exit 0 and list `public.alembic_version`; nothing that fails is ever encrypted or uploaded.
+5. Encrypt with age, then unlink the plaintext at once. Plaintext exists on node disk only briefly.
+6. Upload with a single `PutObject` of the open file: `ChecksumSHA256` and `Content-MD5` come from the same read pass, and success requires the server to echo the SHA-256 we sent. A bare 2xx is never trusted. Every attempt uses a fresh key, `<database>/<from>_to_<to>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`.
+7. Remove the per-run directory, whatever happened.
+
+The dump budget (`--dump-timeout`) bounds `pg_dump` and `pg_restore --list`; on expiry the command exits 1 before any DDL. Dumps are limited to 5 GiB (a single request). Dumps hold personal data and audit metadata; retention is a bucket lifecycle rule owned by the retention work.
+
+### Keys
+
+Generate each identity off-cluster with `age-keygen -pq=false` (the post-quantum `age1pq1…` form is rejected) and keep the private key out of the cluster. Rotating recipients affects only future dumps. If every identity is lost, existing dumps cannot be restored.
+
+### Restore (the only rollback)
+
+Never run `pg_restore --clean` over the live database: it removes only what the dump contains, leaves newer objects behind, and the next `upgrade` then fails with "already exists". Never `DROP SCHEMA public CASCADE`: that would drop Spilo's extension objects. Restore into a recreated database instead:
+
+1. Select the object by the key in the summary line. Decrypt to a file, never a pipe: `age -d -i key.txt -o restore.dump <object>.dump.age`. Check the exit status, then check `sha256(<object>.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the summary line.
+2. Stop writers: scale unified-api and the workers to 0.
+3. As the cluster superuser (an operator-only Secret) run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
+4. Filter the archive: `pg_restore -l restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > restore.list`.
+5. As the owner, with `PGUSER=platform` and no `--role`: `pg_restore -L restore.list --no-owner --exit-on-error -d platform restore.dump`. Do not pass `--no-privileges`; the dump carries the table and schema grants.
+6. Scale back up. The migrator re-asserts the baseline grants and applies any revision newer than the dump.
+
+`libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump.
 
 ## Running the database tests
 
@@ -66,4 +112,4 @@ mise install --locked
 mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit -n 0 -q
 ```
 
-The fixture starts a server on `127.0.0.1` at an ephemeral port with data under `.cache/pytest/pg18/<run-id>/`, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, and probe roles. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+The fixture starts a server on `127.0.0.1` at an ephemeral port with data under `.cache/pytest/pg18/<run-id>/`, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, and probe roles, plus `superuser` (the `initdb` superuser), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.

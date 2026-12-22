@@ -48,6 +48,7 @@ _RUN_STASH = pytest.StashKey[_Run]()
 class PgServer:
     host: str
     port: int
+    bin_dir: Path
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class DbEnv:
     owner: Mapping[str, str]
     app: Mapping[str, str]
     probe: Mapping[str, str]
+    superuser: Mapping[str, str]
 
 
 def _includes_db_tests(config: pytest.Config) -> bool:
@@ -262,6 +264,7 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     server["host"] = "127.0.0.1"
     server["port"] = str(port)
+    server["bin_dir"] = str(bin_dir)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -290,7 +293,9 @@ def pg_server(request: pytest.FixtureRequest) -> PgServer:
             "PostgreSQL test server was not started; run pytest with libs/db/tests "
             f"in its arguments after `{_INSTALL_HINT}`"
         )
-    server = PgServer(host=info["host"], port=int(info["port"]))
+    server = PgServer(
+        host=info["host"], port=int(info["port"]), bin_dir=Path(info["bin_dir"])
+    )
     with _admin_connection(server.port) as connection:
         row = connection.execute("SHOW server_version_num").fetchone()
         assert row is not None
@@ -334,6 +339,7 @@ def _db_env(server: PgServer, database: str) -> DbEnv:
         owner=pg_env(server, database, "platform"),
         app=pg_env(server, database, "platform_app"),
         probe=pg_env(server, database, "platform_probe"),
+        superuser=pg_env(server, database, "postgres"),
     )
 
 
@@ -480,5 +486,6 @@ def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
         owner=pg_env(pg_server, database, "platform"),
         app=pg_env(pg_server, database, "platform_app"),
         probe=pg_env(pg_server, database, "platform_probe"),
+        superuser=pg_env(pg_server, database, "postgres"),
     )
     drop_database(pg_server, database)

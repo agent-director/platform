@@ -16,6 +16,10 @@ director-db = "agent_director_db.cli:main"
 
 [project.optional-dependencies]
 ops = [
+    "boto3==1.45.0",
+    "botocore==1.45.0",
+    "cryptography==51.0.1",
+    "pyrage==1.4.0",
     "ruamel.yaml==0.19.1",
 ]
 

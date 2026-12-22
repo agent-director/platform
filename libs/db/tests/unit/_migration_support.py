@@ -27,6 +27,22 @@ class DbEnv(Protocol):
     @property
     def probe(self) -> Mapping[str, str]: ...
 
+    @property
+    def superuser(self) -> Mapping[str, str]: ...
+
+
+class PgServer(Protocol):
+    """The shape of the ``PgServer`` that the ``pg_server`` fixture yields."""
+
+    @property
+    def host(self) -> str: ...
+
+    @property
+    def port(self) -> int: ...
+
+    @property
+    def bin_dir(self) -> Path: ...
+
 
 TEST_REVISION_TEMPLATE = '''\
 """test revision {rev_id}"""

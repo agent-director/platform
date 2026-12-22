@@ -18,7 +18,11 @@ import alembic.command
 from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import migrate
-from agent_director_db.backup_types import NoBackupConfigured
+from agent_director_db.backup_types import (
+    DEFAULT_DUMP_TIMEOUT_S,
+    BackupHook,
+    LazyBackupHook,
+)
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout
 
@@ -58,15 +62,41 @@ def _current_revision(environ: Mapping[str, str]) -> str | None:
         engine.dispose()
 
 
+def _summary(result: migrate.UpgradeResult, bucket: str | None) -> str:
+    if result.outcome == migrate.UpgradeOutcome.FRESH_INSTALL:
+        return "fresh install; no backup"
+    if result.outcome == migrate.UpgradeOutcome.UP_TO_DATE:
+        return "up to date"
+    receipt = result.backup
+    if receipt is None or bucket is None:
+        return f"migrated {result.from_rev} -> {result.to_rev}; no backup receipt"
+    return (
+        f"migrated {result.from_rev} -> {result.to_rev}; "
+        f"backup s3://{bucket}/{receipt.key} "
+        f"sha256(cipher)={receipt.cipher_sha256} sha256(plain)={receipt.plain_sha256}"
+    )
+
+
 def _cmd_upgrade(args: argparse.Namespace) -> int:
+    bucket: list[str] = []
+
+    def build_backup() -> BackupHook:
+        # Imported here so runs that need no backup never load the ops extra.
+        from agent_director_db import backup
+
+        hook, config = backup.build_hook(os.environ, dump_timeout_s=args.dump_timeout)
+        bucket.append(config.bucket)
+        return hook
+
     result = migrate.upgrade(
         os.environ,
         lock_timeout_s=args.lock_timeout,
-        backup=NoBackupConfigured(),
+        backup=LazyBackupHook(build_backup),
     )
     sys.stdout.write(
         f"outcome={result.outcome} from={result.from_rev or 'none'} to={result.to_rev}\n"
     )
+    sys.stdout.write(f"{_summary(result, bucket[0] if bucket else None)}\n")
     return EXIT_OK
 
 
@@ -165,6 +195,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="how long to wait for the database and the migration lock "
         f"(default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    upgrade.add_argument(
+        "--dump-timeout",
+        type=float,
+        default=DEFAULT_DUMP_TIMEOUT_S,
+        metavar="SECONDS",
+        help="time budget for pg_dump and for pg_restore --list "
+        f"(default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry, before any DDL",
     )
     upgrade.set_defaults(handler=_cmd_upgrade)
 
