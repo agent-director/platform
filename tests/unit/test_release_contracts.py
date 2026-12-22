@@ -4404,3 +4404,76 @@ def test_image_security_scan_issue_job_runs_vuln_issue_through_the_workflow_ref_
 ) -> None:
     run = issue_run(tmp_path, uv_rc=3)
     assert all(in_tree_of(run, call) for call in run.calls)
+
+
+# --- CONTRIBUTING ------------------------------------------------------------
+
+CONTRIBUTING = ROOT / "CONTRIBUTING.md"
+RELEASE_NOTES_FIXTURE = ROOT / "tests/unit/fixtures/release/notes.md"
+CLI_SECTION = "### `release.py` commands"
+VERIFY_SECTION = "### Verifying images"
+NOTES_VERIFY_SECTION = "## Verify"
+
+
+def markdown_section(text: str, heading: str) -> str:
+    """The lines under ``heading`` up to the next heading of its level or a higher one."""
+    level = len(heading) - len(heading.lstrip("#"))
+    lines = text.splitlines()
+    start = lines.index(heading) + 1
+    body: list[str] = []
+    in_fence = False
+    for line in lines[start:]:
+        if line.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and re.match(rf"#{{1,{level}}} ", line):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def shell_blocks(text: str) -> list[str]:
+    return re.findall(r"```sh\n(.*?)\n```", text, flags=re.DOTALL)
+
+
+def with_placeholders(text: str) -> str:
+    """Replace what differs between releases; a digest goes first, as it holds a SHA-sized run."""
+    text = re.sub(r"sha256:[0-9a-f]{64}", "<digest>", text)
+    text = re.sub(r"\b[0-9a-f]{40}\b", "<sha>", text)
+    text = re.sub(r"(ghcr\.io/agent-director/)[a-z0-9._-]+", r"\1<name>", text)
+    return re.sub(r"v[0-9]+\.[0-9]+\.[0-9]+", "vX.Y.Z", text)
+
+
+def parser_commands() -> list[str]:
+    """The commands listed in the parser's help, in order."""
+    # Python 3.14 colours help when FORCE_COLOR is set, as Nx does.
+    help_text = re.sub(r"\x1b\[[0-9;]*m", "", release.build_parser().format_help())
+    listing = help_text.split("positional arguments:")[1].split("options:")[0]
+    return re.findall(r"^    ([a-z][a-z-]*)(?: |$)", listing, flags=re.MULTILINE)
+
+
+def test_contributing_lists_release_cli() -> None:
+    contributing = CONTRIBUTING.read_text(encoding="utf-8")
+    assert contributing.splitlines().count("## Cutting a release") == 1
+
+    commands = parser_commands()
+    assert len(commands) == len(set(commands)) > 0
+    documented = re.findall(
+        r"^- `([a-z][a-z-]*)`:",
+        markdown_section(contributing, CLI_SECTION),
+        flags=re.MULTILINE,
+    )
+    assert documented == commands
+
+
+def test_contributing_gives_the_verification_commands_of_the_release_notes() -> None:
+    contributing = CONTRIBUTING.read_text(encoding="utf-8")
+    notes = RELEASE_NOTES_FIXTURE.read_text(encoding="utf-8")
+    from_notes = [
+        with_placeholders(block)
+        for block in shell_blocks(markdown_section(notes, NOTES_VERIFY_SECTION))
+    ]
+    assert len(from_notes) == 3
+    assert shell_blocks(markdown_section(contributing, VERIFY_SECTION)) == from_notes
+    # A branch of the same name as the tag must never be able to answer.
+    assert "commits/tags/vX.Y.Z" in contributing
+    assert "commits/v" not in contributing

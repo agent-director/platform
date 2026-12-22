@@ -15,6 +15,7 @@ Unit tests are organized across four workspace test roots configured in root `py
 - `apps/sandbox-exec/tests/unit/`: Robyn in-sandbox execution daemon and constant-time Bearer token auth boundary (`test_daemon.py`).
 - `libs/contracts/tests/unit/`: Shared Pydantic v2 contract schemas and round-trip JSON schema serialization (`test_contracts.py`), toolkit definition models, secret guard and endpoint URL rules (`test_definitions.py`), the definition validator CLI over good and bad fixture trees (`test_validate.py`), JSON Schema export and the committed schemas (`test_schema_export.py`), and a pinned table of every exported field and of the refused credential names, which fails when a field's type, limits, enum values or required status, or one of those names, changes (`test_schema_stability.py`).
 - `tests/unit/`: Cross-cutting repository contracts including static AST import boundaries, per-package `pyproject.toml` dependency hermeticity, Nx project-graph layering, and OpenAPI ↔ MSW contract alignment (`test_module_boundaries.py`), lifecycle script safety/failure cleanup (`test_scripts.py`, `test_crd_scripts.py`), Helm chart rendering/profiles, `values.schema.json` contract tests (`test_chart_contracts.py`), ingress, and OLM/substrate schemas (`test_images.py`, `test_ingress.py`, `test_olm_schemas.py`, `test_database_fixtures.py`, `test_substrate_log_safety.py`), Checkov/Betterleaks/scanner/hook/Nx positive controls (`test_security_gates.py`), toolkit template tool pins that must match `uv.lock` and `mise.toml` (`test_toolkit_template_pins.py`), and the schema publishing workflow's concurrency group and main-only deploy (`test_publish_definition_schemas_workflow.py`).
+- Release tests in `tests/unit/`: `release.py` over fixture trees and throwaway git repositories (`test_release.py`), the lockstep version of every discovered version file (`test_version_parity.py`), and contracts for first-party image tags and labels, the integration registry mode, the release, build and scan workflows, and the commands in CONTRIBUTING.md (`test_release_contracts.py`). The workflow tests run the steps that hold an App token under stubs and assert that the token reaches no output, log, file or argument. They use stubs and fake runners in place of GitHub and the registry.
 
 ### Regenerating Replayer history fixtures
 
@@ -41,6 +42,14 @@ make teardown
 ```
 
 Integration consumes an existing selected cluster; it does not create or destroy one itself. Creation/deletion use a dedicated `.cache/clusters/<name>/kubeconfig`, bind the API server strictly to `127.0.0.1`, and verify worktree ownership.
+
+`IMAGE_SOURCE` chooses where the images come from:
+
+- `build` (the default) builds every discovered image from the working tree.
+- `local` reuses images that are already in the local Docker store. `BUILD_IMAGES=false` means the same.
+- `registry` runs released images. It needs `IMAGE_DIGESTS_FILE`, a file of `name<TAB>sha256:<digest>` lines that names every discovered image exactly once, and `IMAGE_TAG=X.Y.Z`. It pulls `$IMAGE_REGISTRY/<name>@<digest>` for `IMAGE_PLATFORM` (`IMAGE_REGISTRY` defaults to `ghcr.io/agent-director`, and `IMAGE_PLATFORM` to `linux/amd64`; `linux/arm64` is the other value). It reads the expected config digest from the registry with `crane manifest`, tags the pulled image locally, and loads it into kind. It never reads `GH_PAT` or `GITHUB_TOKEN`, so no in-cluster pull secret is created. Every input is checked before any cluster work starts.
+
+After the suite passes, the script writes `.cache/integration/exercised-images.tsv`, one `name<TAB>exercised|not-exercised` line per discovered image. `release.py exercised` builds it from the pods that ran, the node image lists and the `CADDY_IMAGE` used by the tests. In registry mode it also requires every running image's config digest to match the expected one. An image whose pods are gone when the snapshot is taken reads as not exercised. The release notes list those images.
 
 The default `kind` profile runs the pinned Temporal CLI dev server **inside Kubernetes**. Session fixtures own random loopback forwards, wait for functional readiness and clean only their own children on success, failure and interruption.
 

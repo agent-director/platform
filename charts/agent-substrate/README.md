@@ -4,6 +4,14 @@ This chart packages the upstream `v1.0.1` Agent Substrate (`agent-substrate/subs
 control-plane workloads (`ateapi` with its `objectstore-plugin` native sidecar, and
 `atecontroller`) and version-coupled `ate.dev/v1` CRDs.
 
+## Versions and image tags
+
+`version` and `appVersion` in `Chart.yaml` are the platform release version, as in every chart of this repository. They are not the upstream version. The upstream version is recorded in the chart annotation `agent-director.io/upstream-version` (`1.0.1`) and in the OCI label `io.agent-director.upstream-version` of the images (`v1.0.1`). `AGENT_SUBSTRATE_VERSION` in `images/agent-substrate/Dockerfile` is its single source, and `tools/scripts/update-crds.py` writes the annotation.
+
+An image tag resolves in this order: the component's `image.tag`, then `global.image.tag`, then `.Chart.AppVersion`. Both tags default to empty, so the images are the ones of the release that the chart belongs to. The release also tags the three substrate images (`ateapi`, `atecontroller` and `objectstore-plugin`) `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`.
+
+Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set global.image.tag=<tag>`, because the tag that `appVersion` names may not exist. `deploy.sh` passes `global.image.tag` for this reason.
+
 ## Upgrading from `v0.4.0`
 
 Upgrading an existing `v0.4.0` installation requires a clean uninstall, CRD removal, database reset, and reinstall:

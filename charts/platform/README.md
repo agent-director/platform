@@ -22,6 +22,14 @@ so single-pass Helm convergence succeeds alongside the `postgresql` CR.
 CLI development server (`temporalDev.enabled: true`, `temporal.enabled: false`) while
 keeping application workloads, workers, and Langfuse enabled by default.
 
+## Image tags
+
+The four first-party images (`unifiedApi`, `frontend`, `workers` and `caddyTailscale`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
+
+Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set unifiedApi.image.tag=<tag>` for each of the four images. On `main`, `appVersion` is the last prepared version, or `0.0.0` before the first release, and an image with that tag may not exist or may be older than the templates. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
+
+The schema (`values.schema.json`, `definitions.firstPartyImage`) accepts these four images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to that definition. Third-party images keep their pinned tags and digests.
+
 ## Endpoint and credential contract
 
 `platform.resourceName`, `serviceName`, `serviceDNS` and `port` helpers own
