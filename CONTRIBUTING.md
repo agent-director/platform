@@ -106,7 +106,7 @@ Run every release workflow from `main`. They skip any other ref. [ADR 009](docs/
 
 ### Repository settings
 
-An administrator sets these up once, before the first release.
+An administrator sets these up once. Release Prepare needs items 1 to 3. Release Promote needs items 1, 2, 4 and 5. Item 9 comes after the first promote.
 
 1. Create two GitHub Apps. Both are private, owned by the `agent-director` organization, installed on `agent-director/platform` only, and have no webhooks.
    - `agent-director-release-prepare` has Contents read and write, Pull requests read and write, and Metadata read. It is never a bypass actor of the tag ruleset, so it cannot create `v*` tags.
@@ -154,9 +154,9 @@ mise exec -- uv run --no-project tools/scripts/release.py suggest
 
 2. Review the draft, mark it ready, and merge it through the merge queue. Marking it ready starts the full CI. The squash title must stay `chore(release): X.Y.Z (#N)`, because promote finds the release commit by that subject.
 
-   Never put a CI skip directive in the title or the body of a release pull request. The directives are `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` and `[actions skip]`. A squash merge copies the pull request body into the commit message, and GitHub starts no workflows for a push whose message holds one. The images of that release would then never be built. The only recovery is to prepare the next version. The generated body already changes these directives in commit subjects to the same words in parentheses. Do not add one by hand.
+   Never put a CI skip directive in the title or the body of any pull request, not only a release pull request. The merge queue can land another pull request in the same push as the release commit. The directives are `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` and `[actions skip]`. A squash merge copies the pull request body into the commit message, and GitHub starts no workflows for a push whose message holds one. The images of that release would then never be built. The only recovery is to prepare the next version. The generated body already changes these directives in commit subjects to the same words in parentheses. Do not add one by hand.
 
-3. Wait for the `Build and Push Images` push run that contains the release commit to succeed. The merge queue can land several commits in one push, and every first-parent commit of the push is built. Each build job is named `build-push (<sha>, <image>)`, and `release.py build-status` reads the commit from that name, so do not rename the job. If a job fails for a transient reason, use "Re-run failed jobs" on that run. After 7 days use "Re-run all jobs", because the shared vulnerability database artifact has expired.
+3. Wait for the `Build and Push Images` push run that contains the release commit to succeed. The merge queue can land several commits in one push, and every first-parent commit of the push is built. Each build job is named `build-push (<sha>, <image>)`, and `release.py build-status` reads the commit from that name, so do not rename the job. If a job fails for a transient reason, use "Re-run failed jobs" on that run. After 7 days use "Re-run all jobs", because the shared vulnerability database artifact has expired. Never re-run that build once promote has started to tag images for the version. A re-run moves `:<sha>` to a new digest, and promote then refuses the version.
 
 4. Dispatch Release Promote with the same version:
 
@@ -175,7 +175,7 @@ mise exec -- uv run --no-project tools/scripts/release.py suggest
 
 ### When a step fails
 
-Dispatch the workflow again. Never use "Re-run" on a release workflow, because that reuses the inputs and artifacts of the earlier attempt. Never revert a release commit to retry its version.
+Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Promote or Image Security Scan, because a re-run keeps the workflow commit of the first attempt. Only `Build and Push Images` may be re-run. Never revert a release commit to retry its version.
 
 | Situation | What to do |
 |---|---|
@@ -184,7 +184,9 @@ Dispatch the workflow again. Never use "Re-run" on a release workflow, because t
 | No push run built the release commit | A CI skip directive in the push is a likely cause. Prepare the next version. |
 | Verify failed | Fix the cause and dispatch promote again. If it fails for the same reason every time, skip that version and prepare the next one. Never prepare the same version twice. |
 | The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
-| A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. |
+| A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |
+| Release Prepare says that `main` moved | Dispatch it again. |
+| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. |
 | Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
 | The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
 | The Release is already published | Promote refuses. Prepare the next version. |
@@ -234,7 +236,7 @@ Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every ve
 
 ### Pinned tools
 
-Each workflow that sets up mise pins the version in the `version` input of `jdx/mise-action`, and Renovate updates it.
+Each workflow that sets up mise pins the version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in every workflow by hand.
 
 The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
 
