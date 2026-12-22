@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import re
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -4791,3 +4792,1014 @@ def test_build_status_needs_a_full_sha(sha: str) -> None:
     with pytest.raises(SystemExit) as raised:
         release.main(["build-status", sha], runner=FakeApi())
     assert raised.value.code == 2
+
+
+# --- scan-targets ------------------------------------------------------------------
+
+
+def labels_for(name: str, sha: str) -> dict[str, str]:
+    labels = {REVISION: sha}
+    if name.startswith("ate"):
+        labels[UPSTREAM] = "v1.0.1"
+    if name == "relay":
+        labels[STATUS] = "placeholder"
+    return labels
+
+
+def release_digest(name: str, version: str) -> str:
+    return image_digest(f"{name}@{version}")
+
+
+class ScanRunner:
+    """Sends crane to a fake registry and gh to fake attestations."""
+
+    def __init__(self) -> None:
+        self.registry = FakeRegistry()
+        self.gh = FakeGh({})
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return (self.registry if argv[0] == "crane" else self.gh)(argv)
+
+    def publish_main(self, names: Sequence[str], sha: str) -> None:
+        for name in names:
+            digest = image_digest(name)
+            self.registry.tags[f"{REGISTRY_PREFIX}/{name}:{sha}"] = digest
+            self.registry.labels[digest] = labels_for(name, sha)
+
+    def publish_release(
+        self, names: Sequence[str], version: str, commit: str, source: str | None = None
+    ) -> None:
+        for name in names:
+            digest = release_digest(name, version)
+            self.registry.tags[f"{REGISTRY_PREFIX}/{name}:{version}"] = digest
+            self.registry.labels[digest] = labels_for(name, commit)
+            self.gh.results[name] = [
+                attestation(name, source or commit, subject_digest=digest)
+            ]
+
+    def digest_lookups(self) -> list[str]:
+        return [call[2] for call in self.registry.calls if call[1] == "digest"]
+
+
+@pytest.fixture
+def scan_repo(plan_repo: Path) -> Path:
+    """A repository whose origin/main is the commit that defines the four plan images."""
+    git(plan_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return plan_repo
+
+
+def advance_main(root: Path, subject: str) -> str:
+    sha = commit(root, subject)
+    git(root, "update-ref", "refs/remotes/origin/main", sha)
+    return sha
+
+
+def scan_targets(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    runner: ScanRunner,
+    *flags: str,
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(["scan-targets", *flags], root=root, runner=runner)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def scan_outputs(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runner: ScanRunner,
+) -> tuple[int, dict[str, str], str]:
+    output = root / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    code, out, err = scan_targets(root, capsys, runner, "--github-output")
+    assert out == ""
+    written: dict[str, str] = {}
+    if output.exists():
+        for line in output.read_text().splitlines():
+            key, _, value = line.partition("=")
+            written[key] = value
+    return code, written, err
+
+
+def target(name: str, digest: str, scope: str) -> dict[str, str]:
+    return {
+        "name": name,
+        "repository": f"{REGISTRY_PREFIX}/{name}",
+        "digest": digest,
+        "scope": scope,
+    }
+
+
+def test_scan_targets_without_a_release_scans_the_main_images(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sha = head(scan_repo)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, sha)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, err) == (0, "")
+    assert written.keys() == {
+        "matrix",
+        "has_targets",
+        "has_release",
+        "version",
+        "release_names",
+    }
+    assert json.loads(written["matrix"]) == {
+        "target": [target(name, image_digest(name), "main") for name in PLAN_NAMES]
+    }
+    assert " " not in written["matrix"]
+    assert (written["has_targets"], written["has_release"]) == ("true", "false")
+    assert (written["version"], written["release_names"]) == ("", "[]")
+    assert runner.digest_lookups() == [
+        f"{REGISTRY_PREFIX}/{n}:{sha}" for n in PLAN_NAMES
+    ]
+
+
+def test_scan_targets_prints_only_the_matrix_without_the_flag(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = scan_repo / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, head(scan_repo))
+    code, out, err = scan_targets(scan_repo, capsys, runner)
+    assert (code, err, output.exists()) == (0, "", False)
+    assert out.count("\n") == 1
+    assert [t["name"] for t in json.loads(out)["target"]] == PLAN_NAMES
+
+
+def test_scan_targets_adds_the_latest_release_at_its_own_digests(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    later = advance_main(scan_repo, "fix: a later change")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, later)
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, err) == (0, "")
+    assert json.loads(written["matrix"])["target"] == [
+        *[target(n, image_digest(n), "main") for n in PLAN_NAMES],
+        *[target(n, release_digest(n, "0.0.1"), "release") for n in PLAN_NAMES],
+    ]
+    assert (written["has_targets"], written["has_release"]) == ("true", "true")
+    assert written["version"] == "0.0.1"
+    assert json.loads(written["release_names"]) == PLAN_NAMES
+    assert " " not in written["release_names"]
+    assert f"{REGISTRY_PREFIX}/ateapi:0.0.1" in runner.digest_lookups()
+    # Every release digest was also checked against its attestation.
+    assert sorted(
+        call[3].rsplit("/", 1)[1].split("@")[0]
+        for call in runner.gh.calls
+        if call[:3] == ["gh", "attestation", "verify"]
+    ) == sorted(PLAN_NAMES)
+
+
+def test_scan_targets_follow_the_images_of_each_commit(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The release names come from the tag's commit, the main names from main's."""
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    write(scan_repo, "images/extra/Dockerfile", DOCKERFILE)
+    (scan_repo / "images/relay/Dockerfile").unlink()
+    git(scan_repo, "add", "-A", "images")
+    later = advance_main(scan_repo, "feat: swaps an image")
+    runner = ScanRunner()
+    main_names = ["ateapi", "atecontroller", "extra", "unified-api"]
+    runner.publish_main(main_names, later)
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    targets = json.loads(written["matrix"])["target"]
+    assert [t["name"] for t in targets if t["scope"] == "main"] == main_names
+    # An image added after the tag is no release target; a removed one still is.
+    assert json.loads(written["release_names"]) == PLAN_NAMES
+    assert "extra" not in written["release_names"]
+    assert "relay" in written["release_names"]
+
+
+def test_scan_targets_do_not_read_the_checkout(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sha = head(scan_repo)
+    git(scan_repo, "checkout", "-q", "-b", "elsewhere")
+    write(scan_repo, "images/other/Dockerfile", DOCKERFILE)
+    git(scan_repo, "add", ".")
+    commit(scan_repo, "feat: only on another branch")
+    runner = ScanRunner()
+    # The registry has an image for the checkout's extra Dockerfile too, so only the
+    # choice of tree decides whether it is scanned.
+    runner.publish_main([*PLAN_NAMES, "other"], sha)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert [t["name"] for t in json.loads(written["matrix"])["target"]] == PLAN_NAMES
+
+
+def test_scan_targets_name_the_main_branch_by_its_full_ref(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sha = head(scan_repo)
+    older = commit(scan_repo, "fix: a tag points here")
+    git(scan_repo, "tag", "origin/main", older)
+    git(scan_repo, "update-ref", "refs/remotes/origin/main", sha)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, sha)
+    code, _, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert runner.digest_lookups()[0].endswith(f":{sha}")
+
+
+def test_scan_targets_need_origin_main(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = ScanRunner()
+    code, out, err = scan_targets(plan_repo, capsys, runner)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ") and runner.registry.calls == []
+
+
+def test_scan_targets_skip_a_main_image_the_registry_does_not_have(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sha = head(scan_repo)
+    runner = ScanRunner()
+    runner.publish_main([n for n in PLAN_NAMES if n != "relay"], sha)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert [t["name"] for t in json.loads(written["matrix"])["target"]] == [
+        "ateapi",
+        "atecontroller",
+        "unified-api",
+    ]
+    assert err.count("\n") == 1 and "relay" in err and "skipped" in err
+
+
+def test_scan_targets_without_any_image_report_no_targets(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, ScanRunner())
+    assert code == 0
+    assert json.loads(written["matrix"]) == {"target": []}
+    assert (written["has_targets"], written["has_release"]) == ("false", "false")
+    assert err.count("skipped") == len(PLAN_NAMES)
+
+
+def test_scan_targets_with_a_release_have_targets_when_main_has_no_images(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    advance_main(scan_repo, "fix: unbuilt")
+    runner = ScanRunner()
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert (written["has_targets"], written["has_release"]) == ("true", "true")
+    assert {t["scope"] for t in json.loads(written["matrix"])["target"]} == {"release"}
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error: GET x: UNAUTHORIZED: authentication required\n",
+        "Error: GET x: DENIED: denied\n",
+        "dial tcp: lookup ghcr.io: no such host\n",
+        "",
+    ],
+)
+def test_scan_targets_fail_on_any_registry_error_but_a_missing_manifest(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stderr: str,
+) -> None:
+    sha = head(scan_repo)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, sha)
+    runner.registry.failures[f"{REGISTRY_PREFIX}/relay:{sha}"] = (1, stderr)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert err.startswith("release: ") and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("digest", ["sha256:abc", image_digest("relay") + "\nx", ""])
+def test_scan_targets_reject_a_malformed_digest(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    digest: str,
+) -> None:
+    sha = head(scan_repo)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, sha)
+    runner.registry.tags[f"{REGISTRY_PREFIX}/relay:{sha}"] = digest
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+
+
+def test_scan_targets_reject_a_release_without_its_version_tag(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, released)
+    runner.publish_release([n for n in PLAN_NAMES if n != "relay"], "0.0.1", released)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "relay" in err and "0.0.1" in err
+
+
+@pytest.mark.parametrize("how", ["revision", "attestation", "attested commit"])
+def test_scan_targets_reject_a_release_tag_that_does_not_belong_to_its_commit(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    """A moved release tag, or one nobody attested, must not reach the scan."""
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, released)
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    digest = release_digest("unified-api", "0.0.1")
+    if how == "revision":
+        runner.registry.labels[digest] = labels_for("unified-api", "f" * 40)
+    elif how == "attestation":
+        runner.gh.failing.add("unified-api")
+    else:
+        # Attested at a commit that is not on origin/main.
+        runner.gh.results["unified-api"] = [
+            attestation("unified-api", "e" * 40, subject_digest=digest)
+        ]
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "unified-api" in err
+
+
+def test_scan_targets_take_the_highest_release_by_version_not_by_text(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    for name in ("v0.0.9", "v0.0.10", "v0.0.2", "graph-latest", "v1.0.0-rc1", "v1.0"):
+        git(scan_repo, "tag", name)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, released)
+    runner.publish_release(PLAN_NAMES, "0.0.10", released)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert written["version"] == "0.0.10"
+
+
+def test_scan_targets_resolve_a_release_tag_only_through_the_tag_namespace(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    other = advance_main(scan_repo, "fix: a branch named like the tag")
+    git(scan_repo, "branch", "v0.0.1", other)
+    # `v0.0.1` alone would resolve to this ref before it looked at refs/tags.
+    git(scan_repo, "update-ref", "refs/v0.0.1", other)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, other)
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert written["has_release"] == "true"
+
+
+def test_a_branch_named_like_a_version_is_not_a_release(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sha = head(scan_repo)
+    git(scan_repo, "branch", "v0.0.1")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, sha)
+    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written["has_release"]) == (0, "false")
+
+
+def test_scan_targets_need_github_output_for_their_flag(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, head(scan_repo))
+    code, out, err = scan_targets(scan_repo, capsys, runner, "--github-output")
+    assert (code, out) == (1, "")
+    assert "GITHUB_OUTPUT" in err
+
+
+def test_scan_targets_take_no_arguments() -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main(["scan-targets", "extra"], runner=ScanRunner())
+    assert raised.value.code == 2
+
+
+# --- vuln-issue ----------------------------------------------------------------------
+
+ISSUE_NAMES = ["relay", "unified-api"]
+
+
+def vulnerability(
+    cve: str,
+    package: str = "libx",
+    severity: str = "HIGH",
+    fixed: str | None = "1.2.4",
+    installed: str = "1.2.3",
+) -> dict[str, object]:
+    found: dict[str, object] = {
+        "VulnerabilityID": cve,
+        "PkgName": package,
+        "InstalledVersion": installed,
+        "Severity": severity,
+    }
+    if fixed is not None:
+        found["FixedVersion"] = fixed
+    return found
+
+
+def trivy_result(
+    cls: str, *vulnerabilities: dict[str, object], target: str = "t"
+) -> dict[str, object]:
+    return {"Target": target, "Class": cls, "Vulnerabilities": list(vulnerabilities)}
+
+
+def trivy_report(*results: dict[str, object]) -> dict[str, object]:
+    return {"SchemaVersion": 2, "ArtifactName": "x", "Results": list(results)}
+
+
+def write_report(reports: Path, name: str, report: object) -> Path:
+    directory = reports / f"report-release-{name}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "report.json"
+    path.write_text(report if isinstance(report, str) else json.dumps(report))
+    return path
+
+
+def clean_reports(tmp_path: Path, names: Sequence[str] = ISSUE_NAMES) -> Path:
+    reports = tmp_path / "reports"
+    for name in names:
+        write_report(reports, name, trivy_report())
+    return reports
+
+
+def run_vuln_issue(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    reports: Path,
+    *,
+    expected: object = ISSUE_NAMES,
+    version: str = "0.0.1",
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(
+        [
+            "vuln-issue",
+            "--reports",
+            str(reports),
+            "--expected",
+            expected if isinstance(expected, str) else json.dumps(expected),
+            "--version",
+            version,
+            "--out",
+            str(tmp_path / "issue.md"),
+        ],
+        root=tmp_path,
+    )
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def issue_text(tmp_path: Path) -> str:
+    return (tmp_path / "issue.md").read_text()
+
+
+def test_vuln_issue_lists_only_the_fixable_finding(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(
+            trivy_result(
+                "lang-pkgs",
+                vulnerability("CVE-2026-1", "left-pad", "HIGH", installed="1.0.0"),
+                vulnerability("CVE-2026-2", "unfixed", "CRITICAL", fixed=None),
+                vulnerability("CVE-2026-3", "empty", "CRITICAL", fixed=""),
+            )
+        ),
+    )
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports)
+    assert (code, out, err) == (0, "", "")
+    text = issue_text(tmp_path)
+    assert text.splitlines()[0] == "# Fixable vulnerabilities in release v0.0.1"
+    assert "CVE-2026-1" in text and "left-pad" in text
+    assert "CVE-2026-2" not in text and "CVE-2026-3" not in text
+    # An image without a fixable finding has no table.
+    assert "unified-api" not in text
+    assert text.endswith("\n") and not text.endswith("\n\n")
+
+
+def test_vuln_issue_names_the_remediation_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(trivy_result("lang-pkgs", vulnerability("CVE-1"))),
+    )
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    text = issue_text(tmp_path)
+    assert "Release Prepare" in text and "`release.py suggest`" in text
+    assert "roll-forward" in text and "no backport" in text
+
+
+GATING = [
+    ("lang-pkgs", "HIGH", True),
+    ("lang-pkgs", "CRITICAL", True),
+    ("lang-pkgs", "MEDIUM", False),
+    ("lang-pkgs", "LOW", False),
+    ("lang-pkgs", "UNKNOWN", False),
+    ("lang-pkgs", "high", False),
+    ("secret", "HIGH", True),
+    ("os-pkgs", "CRITICAL", True),
+    # The PR gate leaves fixable OS HIGH findings advisory, and so does the issue.
+    ("os-pkgs", "HIGH", False),
+    ("os-pkgs", "MEDIUM", False),
+]
+
+
+@pytest.mark.parametrize(("cls", "severity", "listed"), GATING)
+def test_vuln_issue_gates_each_class_at_its_own_severity(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    cls: str,
+    severity: str,
+    listed: bool,
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(trivy_result(cls, vulnerability("CVE-9", severity=severity))),
+    )
+    code, _, _ = run_vuln_issue(tmp_path, capsys, reports)
+    assert code == (0 if listed else 3)
+    assert (tmp_path / "issue.md").exists() == listed
+
+
+def test_vuln_issue_reads_a_class_by_the_result_it_sits_in(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(
+            trivy_result("os-pkgs", vulnerability("CVE-OS-HIGH", severity="HIGH")),
+            trivy_result("lang-pkgs", vulnerability("CVE-LIB-HIGH", severity="HIGH")),
+            trivy_result("os-pkgs", vulnerability("CVE-OS-CRIT", severity="CRITICAL")),
+        ),
+    )
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    text = issue_text(tmp_path)
+    assert "CVE-LIB-HIGH" in text and "CVE-OS-CRIT" in text
+    assert "CVE-OS-HIGH" not in text
+
+
+def test_vuln_issue_orders_findings_by_severity_then_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(
+            trivy_result(
+                "lang-pkgs",
+                vulnerability("CVE-2", severity="HIGH"),
+                vulnerability("CVE-3", severity="CRITICAL"),
+                vulnerability("CVE-1", severity="HIGH"),
+            )
+        ),
+    )
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    ids = re.findall(r"CVE-\d", issue_text(tmp_path))
+    assert ids == ["CVE-3", "CVE-1", "CVE-2"]
+
+
+def test_vuln_issue_has_one_table_per_image_in_the_expected_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = tmp_path / "reports"
+    for name in ISSUE_NAMES:
+        write_report(
+            reports,
+            name,
+            trivy_report(trivy_result("lang-pkgs", vulnerability(f"CVE-{name}"))),
+        )
+    assert run_vuln_issue(tmp_path, capsys, reports, expected=ISSUE_NAMES[::-1])[0] == 0
+    lines = issue_text(tmp_path).splitlines()
+    headings = [line for line in lines if line.startswith("## ")]
+    assert headings == ["## `unified-api`", "## `relay`"]
+    header = "| CVE | package | installed | fixed | severity |"
+    assert (
+        lines.count(header) == 2 and lines.count("| --- | --- | --- | --- | --- |") == 2
+    )
+
+
+def test_vuln_issue_puts_every_untrusted_value_in_a_code_span(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hostile = "@octocat https://example.com/x #123 | `tick` \n::error::x"
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(
+            trivy_result(
+                "lang-pkgs",
+                vulnerability(hostile, hostile, "HIGH", hostile, hostile),
+            )
+        ),
+    )
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    rows = [
+        line for line in issue_text(tmp_path).splitlines() if line.startswith("| `")
+    ]
+    assert len(rows) == 1
+    cells = table_cells(rows[0])
+    assert len(cells) == 5
+    for cell in cells[:4]:
+        assert normalized(hostile) in code_span_content(unescape_pipes(cell))
+    assert cells[4] == "`HIGH`"
+    assert "\r" not in issue_text(tmp_path)
+
+
+def unclosed_span(line: str) -> bool:
+    """True when a backtick run is left without a closing run of the same length."""
+    runs = [len(run) for run in re.findall(r"`+", line)]
+    pending: int | None = None
+    for run in runs:
+        if pending is None:
+            pending = run
+        elif run == pending:
+            pending = None
+    return pending is not None
+
+
+def oversized_report(count: int, package: str = "p@user") -> dict[str, object]:
+    return trivy_report(
+        trivy_result(
+            "lang-pkgs",
+            *[
+                vulnerability(
+                    f"CVE-2026-{index:06d}",
+                    f"{package}-{index}-{'x' * 80}",
+                    "CRITICAL" if index % 2 else "HIGH",
+                    installed="1.0.0",
+                )
+                for index in range(count)
+            ],
+        )
+    )
+
+
+@pytest.mark.parametrize("count", [1, 100, 300, 400, 450, 600, 3000])
+def test_vuln_issue_truncates_only_between_complete_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], count: int
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(reports, "relay", oversized_report(count))
+    write_report(reports, "unified-api", oversized_report(count, "q@user"))
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    text = issue_text(tmp_path)
+    assert len(text) <= 60_000
+    lines = text.splitlines()
+    assert [line for line in lines if unclosed_span(line)] == []
+    rows = [line for line in lines if line.startswith("| `")]
+    assert all(len(table_cells(row)) == 5 for row in rows)
+    shown = len(rows)
+    assert 0 < shown <= 2 * count
+    if shown < 2 * count:
+        # The truncation line is the last line, apart from a blank one before it, and it
+        # says how many findings are not listed.
+        assert lines[-2] == "" and lines[-1].startswith("Truncated")
+        assert f"{2 * count - shown} more" in lines[-1]
+        assert not lines[-1].startswith("|")
+    else:
+        assert not any(line.startswith("Truncated") for line in lines)
+
+
+def test_vuln_issue_truncation_keeps_the_images_it_reached_whole(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(reports, "relay", oversized_report(2000))
+    write_report(reports, "unified-api", oversized_report(5))
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    text = issue_text(tmp_path)
+    # The first image fills the body, so the second has no heading without a row.
+    assert "## `unified-api`" not in text
+    assert text.count("## ") == 1
+
+
+def test_vuln_issue_does_not_list_a_row_that_alone_exceeds_the_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    huge = "p@user " + "y" * 70_000
+    write_report(
+        reports,
+        "relay",
+        trivy_report(trivy_result("lang-pkgs", vulnerability("CVE-1", huge))),
+    )
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 0
+    text = issue_text(tmp_path)
+    assert len(text) <= 60_000
+    assert "yyyy" not in text and "## `relay`" not in text
+    assert "1 more" in text.splitlines()[-1]
+    assert [line for line in text.splitlines() if unclosed_span(line)] == []
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        trivy_report(),
+        {"SchemaVersion": 2},
+        trivy_report(trivy_result("os-pkgs")),
+        trivy_report({"Target": "t", "Class": "lang-pkgs", "Vulnerabilities": None}),
+        trivy_report({"Target": "t", "Class": "lang-pkgs"}),
+    ],
+    ids=["no findings", "no results", "empty result", "null list", "no list"],
+)
+def test_vuln_issue_reports_no_fixable_finding_as_exit_3(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], report: object
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(reports, "relay", report)
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports)
+    assert (code, out, err) == (3, "", "")
+    assert not (tmp_path / "issue.md").exists()
+
+
+@pytest.mark.parametrize("missing", ["directory", "file"])
+def test_vuln_issue_exits_2_when_an_expected_report_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    reports = clean_reports(tmp_path)
+    if missing == "file":
+        (reports / "report-release-relay/report.json").unlink()
+    else:
+        shutil.rmtree(reports / "report-release-relay")
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports)
+    assert (code, out) == (2, "")
+    assert err.startswith("release: ") and "relay" in err and err.count("\n") == 1
+    assert not (tmp_path / "issue.md").exists()
+
+
+def test_vuln_issue_exits_2_when_no_report_directory_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, _ = run_vuln_issue(tmp_path, capsys, tmp_path / "nowhere")
+    assert code == 2
+
+
+def test_vuln_issue_does_not_need_a_report_nobody_expects(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path, ["relay"])
+    write_report(reports, "other", "not even json")
+    assert run_vuln_issue(tmp_path, capsys, reports, expected=["relay"])[0] == 3
+
+
+def report_with(vulnerability: dict[str, object]) -> str:
+    return json.dumps(trivy_report(trivy_result("lang-pkgs", vulnerability)))
+
+
+MALFORMED_REPORTS = [
+    "",
+    "not json",
+    "null",
+    "[]",
+    "{}",
+    '{"SchemaVersion": "2"}',
+    '{"SchemaVersion": true}',
+    '{"SchemaVersion": 2.5}',
+    '{"Results": []}',
+    '{"SchemaVersion": 2, "Results": {}}',
+    '{"SchemaVersion": 2, "Results": ["x"]}',
+    '{"SchemaVersion": 2, "Results": [{"Vulnerabilities": {}}]}',
+    '{"SchemaVersion": 2, "Results": [{"Vulnerabilities": ["x"]}]}',
+    '{"SchemaVersion": 2, "Results": [{"Class": 3, "Vulnerabilities": []}]}',
+    '{"SchemaVersion": 2, "SchemaVersion": 2}',
+    report_with({"PkgName": "p", "Severity": "HIGH", "FixedVersion": "1"}),
+    report_with({"VulnerabilityID": "CVE-1", "Severity": "HIGH", "FixedVersion": "1"}),
+    report_with(
+        {"VulnerabilityID": "CVE-1", "PkgName": "p", "Severity": 3, "FixedVersion": "1"}
+    ),
+    report_with(
+        {
+            "VulnerabilityID": "CVE-1",
+            "PkgName": "p",
+            "Severity": "HIGH",
+            "FixedVersion": 1,
+        }
+    ),
+    "[" * 100_000,
+    chr(0xFEFF) + '{"SchemaVersion": 2}',
+]
+
+
+@pytest.mark.parametrize("report", MALFORMED_REPORTS)
+def test_vuln_issue_exits_1_for_a_malformed_report_never_3(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], report: str
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(reports, "relay", report)
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ") and err.count("\n") == 1
+    assert not (tmp_path / "issue.md").exists()
+
+
+def test_vuln_issue_exits_1_for_a_report_that_is_not_utf8(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    (reports / "report-release-relay/report.json").write_bytes(b'{"x": "\xff"}')
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 1
+
+
+def test_vuln_issue_a_malformed_report_wins_over_a_clean_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(reports, "unified-api", "{}")
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 1
+
+
+@pytest.mark.parametrize("kind", ["file link", "dangling file link", "directory link"])
+def test_vuln_issue_refuses_a_report_reached_through_a_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    reports = clean_reports(tmp_path)
+    real = write_report(
+        tmp_path / "elsewhere",
+        "relay",
+        trivy_report(trivy_result("lang-pkgs", vulnerability("CVE-LINK"))),
+    )
+    directory = reports / "report-release-relay"
+    if kind == "directory link":
+        shutil.rmtree(directory)
+        directory.symlink_to(real.parent)
+    else:
+        (directory / "report.json").unlink()
+        (directory / "report.json").symlink_to(
+            real if kind == "file link" else tmp_path / "nowhere"
+        )
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports)
+    assert (code, out) == (1, "")
+    assert "relay" in err
+    assert not (tmp_path / "issue.md").exists()
+
+
+def test_vuln_issue_refuses_a_report_that_is_a_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    (reports / "report-release-relay/report.json").unlink()
+    (reports / "report-release-relay/report.json").mkdir()
+    assert run_vuln_issue(tmp_path, capsys, reports)[0] == 1
+
+
+def test_vuln_issue_refuses_a_report_directory_that_is_a_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = tmp_path / "real-reports"
+    clean_reports(tmp_path / "real-parent", ISSUE_NAMES)
+    (tmp_path / "real-parent/reports").rename(real)
+    link = tmp_path / "reports"
+    link.symlink_to(real)
+    assert run_vuln_issue(tmp_path, capsys, link)[0] == 1
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        "[]",
+        "{}",
+        '"relay"',
+        "null",
+        "not json",
+        "",
+        '["relay", "relay"]',
+        '["Relay"]',
+        '["../relay"]',
+        '["relay/x"]',
+        '["relay\\n"]',
+        "[1]",
+        '["relay", 2]',
+        '[""]',
+        '["-x"]',
+    ],
+)
+def test_vuln_issue_rejects_an_expected_list_that_is_not_image_names(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], expected: str
+) -> None:
+    """An empty list would close the issue with nothing scanned, so it is an error."""
+    reports = clean_reports(tmp_path)
+    code, out, err = run_vuln_issue(tmp_path, capsys, reports, expected=expected)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ")
+    assert not (tmp_path / "issue.md").exists()
+
+
+def test_vuln_issue_needs_a_strict_version(tmp_path: Path) -> None:
+    reports = clean_reports(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        release.main(
+            [
+                "vuln-issue",
+                "--reports",
+                str(reports),
+                "--expected",
+                '["relay"]',
+                "--version",
+                "v0.0.1",
+                "--out",
+                str(tmp_path / "issue.md"),
+            ]
+        )
+    assert raised.value.code == 2
+
+
+def test_vuln_issue_cannot_write_into_a_missing_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reports = clean_reports(tmp_path)
+    write_report(
+        reports,
+        "relay",
+        trivy_report(trivy_result("lang-pkgs", vulnerability("CVE-1"))),
+    )
+    capsys.readouterr()
+    code = release.main(
+        [
+            "vuln-issue",
+            "--reports",
+            str(reports),
+            "--expected",
+            '["relay"]',
+            "--version",
+            "0.0.1",
+            "--out",
+            str(tmp_path / "missing/issue.md"),
+        ]
+    )
+    assert code == 1
+
+
+def test_gated_severities_are_what_the_issue_threshold_names() -> None:
+    assert release.GATED_SEVERITIES == {
+        "library": frozenset({"HIGH", "CRITICAL"}),
+        "os": frozenset({"CRITICAL"}),
+    }

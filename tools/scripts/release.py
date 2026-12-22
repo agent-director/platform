@@ -1511,6 +1511,278 @@ def read_exercised(path: Path, names: Iterable[str]) -> dict[str, bool]:
     return result
 
 
+# --- Scan --------------------------------------------------------------------
+
+# The findings the pull request gate blocks on (scan-images.sh), by report class:
+# library packages at HIGH and CRITICAL, OS packages at CRITICAL only.
+GATED_SEVERITIES: dict[str, frozenset[str]] = {
+    "library": frozenset({"HIGH", "CRITICAL"}),
+    "os": frozenset({"CRITICAL"}),
+}
+SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+ISSUE_TITLE = "Fixable vulnerabilities in release"
+ISSUE_BODY_LIMIT = 60_000
+ISSUE_HEADER = (
+    "| CVE | package | installed | fixed | severity |",
+    "| --- | --- | --- | --- | --- |",
+)
+REMEDIATION = (
+    "Once `main` carries the fix, dispatch Release Prepare with the next version that "
+    "`release.py suggest` reports. Releases are roll-forward only, so there is no "
+    "backport to the affected version."
+)
+# Distinct exit codes of vuln-issue; every other non-zero code is an error to a caller.
+NO_FIXABLE_FINDINGS = 3
+REPORT_MISSING = 2
+
+
+@dataclass(frozen=True)
+class ScanTarget:
+    name: str
+    digest: str
+    scope: Literal["main", "release"]
+
+
+def commit_of(root: Path, ref: str) -> str:
+    """The commit a fully qualified ref names."""
+    sha = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+    if SHA40.fullmatch(sha) is None:
+        raise ReleaseError(f"{ref} resolves to {one_line(sha[:100])!r}")
+    return sha
+
+
+def main_scan_targets(root: Path, runner: Runner) -> list[ScanTarget]:
+    """The images of main's head at the digests of their ``:<sha>`` tags.
+
+    The images are those the commit defines, so one the registry does not have yet is
+    skipped; any other registry error fails the command.
+    """
+    sha = commit_of(root, MAIN_REF)
+    targets: list[ScanTarget] = []
+    for definition in images_at(GitCommit(root, sha)):
+        name = definition["name"]
+        digest = crane_digest(runner, f"{REGISTRY}/{name}:{sha}")
+        if digest is None:
+            print(
+                f"release: warning: {name} has no :{sha} image; skipped",
+                file=sys.stderr,
+            )
+        else:
+            targets.append(ScanTarget(name, digest, "main"))
+    return targets
+
+
+def release_scan_targets(
+    root: Path, runner: Runner
+) -> tuple[str, list[ScanTarget]] | None:
+    """The version and images of the newest release tag, None before the first release.
+
+    The images are those of the tag's commit, and each digest passes the checks promote
+    makes, so a tag that was moved cannot send an unrelated image to the scan.
+    """
+    tags = version_tags(root)
+    if not tags:
+        return None
+    tag = tags[-1][1]
+    version = tag.removeprefix("v")
+    commit = commit_of(root, f"refs/tags/{tag}")
+    plan = image_plan(root, commit, runner, tag=version)
+    verify_attestations(root, commit, plan, runner)
+    return version, [ScanTarget(image.name, image.digest, "release") for image in plan]
+
+
+@dataclass(frozen=True)
+class Finding:
+    cve: str
+    package: str
+    installed: str
+    fixed: str
+    severity: str
+
+
+def expected_names(text: str) -> list[str]:
+    """The image names of ``--expected``: a non-empty JSON array of distinct names.
+
+    An empty list is an error, because "nothing was expected" would read as a clean scan.
+    """
+    try:
+        data: object = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"--expected is not JSON: {error}") from error
+    names = cast(list[object], data) if isinstance(data, list) else []
+    valid = [
+        name
+        for name in names
+        if isinstance(name, str) and images_module().IMAGE_NAME.fullmatch(name)
+    ]
+    if not names or len(valid) != len(names) or len(set(valid)) != len(valid):
+        raise ReleaseError(
+            "--expected must be a non-empty array of distinct image names"
+        )
+    return valid
+
+
+def read_report(reports: Path, name: str) -> dict[str, Any] | None:
+    """The Trivy report of a release image, None when it is absent.
+
+    A link is never followed: the directory and the file must be what the artifact
+    download made them.
+    """
+    directory = reports / f"report-release-{name}"
+    try:
+        directory_mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(directory_mode):
+        raise ReleaseError(f"{name}: its report directory is not a directory")
+    path = directory / "report.json"
+    try:
+        file_mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(file_mode):
+        raise ReleaseError(f"{name}: its report is not a regular file")
+    try:
+        return load_json_object(name, path.read_text(encoding="utf-8"))
+    except RecursionError as error:
+        raise ReleaseError(f"{name}: its report is nested too deeply") from error
+
+
+def strict_objects(value: object, what: str) -> list[dict[str, Any]]:
+    """A list of JSON objects; ``None`` stands for an empty list."""
+    if value is None:
+        return []
+    items = cast(list[object], value) if isinstance(value, list) else None
+    if items is None or not all(isinstance(item, dict) for item in items):
+        raise ReleaseError(f"{what} is not a list of objects")
+    return cast(list[dict[str, Any]], items)
+
+
+def string_field(item: dict[str, Any], key: str, what: str, required: bool) -> str:
+    value = item.get(key)
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or (required and not value):
+        raise ReleaseError(f"{what}: {key} is not a text")
+    return value
+
+
+def fixable_findings(name: str, report: dict[str, Any]) -> list[Finding]:
+    """The findings of a Trivy report that have a fix and are at a gated severity.
+
+    Anything that is not a Trivy report raises: only a report that was read in full can
+    mean "no fixable findings".
+    """
+    version = report.get("SchemaVersion")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ReleaseError(f"{name}: its report is not a Trivy report")
+    found: list[Finding] = []
+    for result in strict_objects(report.get("Results"), f"{name}: Results"):
+        cls = result.get("Class", "")
+        if not isinstance(cls, str):
+            raise ReleaseError(f"{name}: a result has a Class that is not a text")
+        gated = GATED_SEVERITIES["os" if cls == "os-pkgs" else "library"]
+        for item in strict_objects(
+            result.get("Vulnerabilities"), f"{name}: Vulnerabilities"
+        ):
+            what = f"{name}: a vulnerability"
+            finding = Finding(
+                string_field(item, "VulnerabilityID", what, True),
+                string_field(item, "PkgName", what, True),
+                string_field(item, "InstalledVersion", what, False),
+                string_field(item, "FixedVersion", what, False),
+                string_field(item, "Severity", what, True),
+            )
+            if finding.severity in gated and finding.fixed:
+                found.append(finding)
+    return sorted(
+        found,
+        key=lambda f: (
+            SEVERITY_ORDER.index(f.severity)
+            if f.severity in SEVERITY_ORDER
+            else len(SEVERITY_ORDER),
+            f.cve,
+            f.package,
+            f.installed,
+        ),
+    )
+
+
+def finding_row(finding: Finding) -> str:
+    cells = (
+        finding.cve,
+        finding.package,
+        finding.installed,
+        finding.fixed,
+        finding.severity,
+    )
+    return f"| {' | '.join(md_code(cell, table=True) for cell in cells)} |"
+
+
+def omitted_line(count: int) -> str:
+    verb = "finding is" if count == 1 else "findings are"
+    return (
+        f"Truncated at {ISSUE_BODY_LIMIT:,} characters: {count} more {verb} not listed; "
+        "see code scanning for all of them."
+    )
+
+
+def render_issue(version: str, findings: dict[str, list[Finding]]) -> str:
+    """The issue body: one table per image with findings, at most ``ISSUE_BODY_LIMIT``.
+
+    The limit is met by leaving out whole rows, never by cutting text: a cut inside a code
+    span would leave the rest of the untrusted text live Markdown.
+    """
+    gated = ", ".join(
+        f"{label} {' and '.join(sorted(GATED_SEVERITIES[key], key=SEVERITY_ORDER.index))}"
+        for key, label in (("library", "library packages"), ("os", "OS packages"))
+    )
+    head = [
+        f"# {ISSUE_TITLE} v{version}",
+        "",
+        f"Findings with a fix at the gated severities: {gated}.",
+        "",
+        REMEDIATION,
+    ]
+    sections = [
+        (["", f"## {md_code(name)}", "", *ISSUE_HEADER], [finding_row(f) for f in rows])
+        for name, rows in findings.items()
+    ]
+    everything = [
+        *head,
+        *(line for header, rows in sections for line in (*header, *rows)),
+    ]
+    full = "\n".join(everything) + "\n"
+    if len(full) <= ISSUE_BODY_LIMIT:
+        return full
+    total = sum(len(rows) for _, rows in sections)
+    # Room for the blank line and the closing line, which are written last.
+    budget = ISSUE_BODY_LIMIT - len(omitted_line(total)) - 2
+    lines = list(head)
+    used = sum(len(line) + 1 for line in lines)
+    shown = 0
+    full_table = True
+    for header, rows in sections:
+        # A table has a header and a row at least.
+        block = [*header, rows[0]]
+        cost = sum(len(line) + 1 for line in block)
+        if used + cost > budget:
+            break
+        lines.extend(block)
+        used += cost
+        shown += 1
+        for row in rows[1:]:
+            if used + len(row) + 1 > budget:
+                full_table = False
+                break
+            lines.append(row)
+            used += len(row) + 1
+            shown += 1
+        if not full_table:
+            break
+    return "\n".join([*lines, "", omitted_line(total - shown)]) + "\n"
+
+
 # --- Commands ---------------------------------------------------------------
 
 
@@ -1751,6 +2023,64 @@ def command_build_status(args: argparse.Namespace, root: Path, runner: Runner) -
     return 0
 
 
+def command_scan_targets(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    release = release_scan_targets(root, runner)
+    version, release_targets = release if release else ("", [])
+    targets = [*main_scan_targets(root, runner), *release_targets]
+    matrix = json.dumps(
+        {
+            "target": [
+                {
+                    "name": target.name,
+                    "repository": f"{REGISTRY}/{target.name}",
+                    "digest": target.digest,
+                    "scope": target.scope,
+                }
+                for target in targets
+            ]
+        },
+        separators=(",", ":"),
+    )
+    if not args.github_output:
+        print(matrix)
+        return 0
+    write_github_output(
+        {
+            "matrix": matrix,
+            "has_targets": "true" if targets else "false",
+            "has_release": "true" if release else "false",
+            "version": version,
+            "release_names": json.dumps(
+                [target.name for target in release_targets], separators=(",", ":")
+            ),
+        }
+    )
+    return 0
+
+
+def command_vuln_issue(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    names = expected_names(args.expected)
+    reports = cast(Path, args.reports)
+    if reports.is_symlink():
+        raise ReleaseError("the reports directory is a link")
+    findings: dict[str, list[Finding]] = {}
+    missing: list[str] = []
+    for name in names:
+        report = read_report(reports, name)
+        if report is None:
+            missing.append(name)
+        elif found := fixable_findings(name, report):
+            findings[name] = found
+    if missing:
+        # Exit 2 means the scan is incomplete; 3 would close the issue on it.
+        print(f"release: no report for {', '.join(missing)}", file=sys.stderr)
+        return REPORT_MISSING
+    if not findings:
+        return NO_FIXABLE_FINDINGS
+    args.out.write_text(render_issue(args.version, findings), encoding="utf-8")
+    return 0
+
+
 BRANCH_NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
@@ -1935,6 +2265,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status.add_argument("sha", type=sha_argument)
     status.set_defaults(run=command_build_status)
+
+    targets = commands.add_parser(
+        "scan-targets",
+        help="print the images the daily scan covers: main's head and the newest release",
+    )
+    targets.add_argument(
+        "--github-output",
+        action="store_true",
+        help="append matrix, has_targets, has_release, version and release_names "
+        "to $GITHUB_OUTPUT instead of printing the matrix",
+    )
+    targets.set_defaults(run=command_scan_targets)
+
+    issue = commands.add_parser(
+        "vuln-issue",
+        help="write the issue body of the fixable findings in a release's scan reports "
+        "(exit 3: none; exit 2: an expected report is missing)",
+    )
+    issue.add_argument("--reports", type=Path, required=True)
+    issue.add_argument(
+        "--expected", required=True, help="JSON array of the release image names"
+    )
+    issue.add_argument("--version", type=version_argument, required=True)
+    issue.add_argument("--out", type=Path, required=True)
+    issue.set_defaults(run=command_vuln_issue)
     return parser
 
 

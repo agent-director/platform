@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts import release
 from scripts.images import image_definitions
 from tests.unit.test_chart_contracts import (
     Manifest,
@@ -319,13 +320,15 @@ def uses_action(step: dict[str, Any], action: str) -> bool:
 
 RELEASE_WORKFLOWS = ("release-*.yml",)
 MAIN_REF = "github.ref == 'refs/heads/main'"
-# Workflows that exist once their plan task has landed; each later one is added here.
+# Every workflow the discovery-based contracts are written for must exist, so a rename
+# cannot leave one outside them.
 REQUIRED_WORKFLOWS = {
     "build-push.yml",
     "_build-scan.yml",
     "_build-scan-push.yml",
     "release-prepare.yml",
     "release-promote.yml",
+    "image-security-scan.yml",
 }
 
 
@@ -398,7 +401,7 @@ MISE_PREFIX = "mise exec -- "
 SCRIPT_PREFIX = f"{MISE_PREFIX}uv run --no-project tools/scripts/"
 UNWRAPPED_TOOL = re.compile(
     rf"(?<!{re.escape(MISE_PREFIX)})(?<![\w./-])"
-    r"(?:gh (?:api|pr|release|attestation|run|issue)"
+    r"(?:gh (?:api|pr|release|attestation|run|issue|label)"
     r"|crane (?:auth|digest|tag|config|manifest)"
     r"|trivy (?:image|fs|convert)"
     r"|uv (?:run|sync|lock)"
@@ -415,13 +418,23 @@ def test_pinned_tools_and_the_release_script_run_through_mise(path: Path) -> Non
     assert [run for run in runs if UNWRAPPED_SCRIPT.search(run)] == []
 
 
-@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+SCAN_NAME = "image-security-scan.yml"
+
+
+@pytest.mark.parametrize(
+    "path", discover((*RELEASE_WORKFLOWS, SCAN_NAME)), ids=lambda p: p.name
+)
 def test_release_jobs_run_only_on_main_and_time_out(path: Path) -> None:
     jobs = workflow_jobs(path)
     assert jobs
     for name, job in jobs.items():
-        # A status function would drop the implicit success() of the gate.
-        assert job.get("if") == MAIN_REF, name
+        condition: str = job.get("if") or ""
+        if path.name == SCAN_NAME:
+            # The scan's jobs also depend on what the job before them found.
+            assert condition.split(" && ")[0] == MAIN_REF, name
+        else:
+            # A status function would drop the implicit success() of the gate.
+            assert condition == MAIN_REF, name
         assert isinstance(job.get("timeout-minutes"), int), name
 
 
@@ -537,8 +550,16 @@ def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
                 continue
             where = f"{path.name}:{name}:{step.get('name')}"
             inputs = step["with"]
-            # One named artifact into one fresh directory: no pattern, no merging.
-            assert set(inputs) == {"name", "path"}, where
+            pattern = "pattern" in inputs
+            if pattern:
+                # Several artifacts into one directory. Without merging, the action
+                # unpacks a single match into the path itself and several into one
+                # directory each, so the layout would depend on how many matched.
+                assert set(inputs) == {"pattern", "path", "merge-multiple"}, where
+                assert inputs["merge-multiple"] is True, where
+            else:
+                # One named artifact into one fresh directory.
+                assert set(inputs) == {"name", "path"}, where
             target = DOWNLOAD_PATH.fullmatch(inputs["path"])
             assert target is not None, where
             directory = target[1]
@@ -549,6 +570,17 @@ def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
             for later in steps[index + 1 :]:
                 code = code_lines(later.get("run", ""))
                 for file in reads.findall(code):
+                    if pattern:
+                        # The directory goes to release.py vuln-issue only, which reads
+                        # the named reports and refuses links (see test_release.py).
+                        line = next(ln for ln in code.splitlines() if file in ln)
+                        assert file == f"$RUNNER_TEMP/{directory}", (where, file)
+                        assert (
+                            f'{SCRIPT_PREFIX}release.py vuln-issue --reports "{file}" '
+                            in line
+                        ), (where, line)
+                        files[file] = str(later.get("name"))
+                        continue
                     # Only a named file, never the directory or a pattern in it.
                     assert re.fullmatch(
                         rf"\$RUNNER_TEMP/{re.escape(directory)}/[A-Za-z0-9._-]+", file
@@ -595,8 +627,10 @@ def test_release_artifacts_are_overwritable_and_kept_for_30_days(path: Path) -> 
         assert step["with"]["retention-days"] == 30, step["name"]
 
 
-@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
-def test_release_workflows_pass_a_repository_to_every_gh_pr_and_release(
+@pytest.mark.parametrize(
+    "path", discover((*RELEASE_WORKFLOWS, SCAN_NAME)), ids=lambda p: p.name
+)
+def test_release_workflows_pass_a_repository_to_every_gh_call_that_needs_one(
     path: Path,
 ) -> None:
     """The workspace may not be a git repository, so gh cannot infer one."""
@@ -605,7 +639,7 @@ def test_release_workflows_pass_a_repository_to_every_gh_pr_and_release(
         for step in workflow_steps(path)
         if "run" in step
         for line in code_lines(step["run"]).splitlines()
-        if re.search(r"gh (pr|release) ", line)
+        if re.search(r"gh (pr|release|issue|label) ", line)
     ]
     assert lines
     assert [line for line in lines if '--repo "$GITHUB_REPOSITORY"' not in line] == []
@@ -3674,10 +3708,15 @@ def tar_of(tmp_path: Path, names: Sequence[str]) -> Path:
     return archive
 
 
-def extract_databases(tmp_path: Path, place: Callable[[Path], None]) -> StepRun:
+EXTRACTING_WORKFLOWS = ["_build-scan-push.yml", SCAN_NAME]
+
+
+def extract_databases(
+    tmp_path: Path, workflow: str, place: Callable[[Path], None]
+) -> StepRun:
     step = next(
         step
-        for step in workflow_steps(WORKFLOWS / "_build-scan-push.yml")
+        for step in workflow_steps(WORKFLOWS / workflow)
         if step.get("name") == "Extract the Trivy vulnerability databases"
     )
     directory = tmp_path / "temp/trivy-db"
@@ -3686,22 +3725,24 @@ def extract_databases(tmp_path: Path, place: Callable[[Path], None]) -> StepRun:
     return run_script(tmp_path, step, [], {})
 
 
+@pytest.mark.parametrize("workflow", EXTRACTING_WORKFLOWS)
 def test_the_downloaded_vulnerability_databases_are_extracted_from_a_regular_file(
-    tmp_path: Path,
+    tmp_path: Path, workflow: str
 ) -> None:
     archive = tar_of(tmp_path, ["db/trivy.db", "java-db/metadata.json"])
 
     def place(target: Path) -> None:
         shutil.copy(archive, target)
 
-    run = extract_databases(tmp_path, place)
+    run = extract_databases(tmp_path, workflow, place)
     assert (run.returncode, run.stderr) == (0, "")
     assert (run.workspace / ".cache/trivy/db/trivy.db").is_file()
 
 
+@pytest.mark.parametrize("workflow", EXTRACTING_WORKFLOWS)
 @pytest.mark.parametrize("kind", ["link", "dangling", "directory", "missing"])
 def test_the_downloaded_vulnerability_databases_are_refused_unless_a_regular_file(
-    tmp_path: Path, kind: str
+    tmp_path: Path, workflow: str, kind: str
 ) -> None:
     archive = tar_of(tmp_path, ["db/trivy.db", "java-db/metadata.json"])
 
@@ -3713,7 +3754,787 @@ def test_the_downloaded_vulnerability_databases_are_refused_unless_a_regular_fil
         elif kind == "directory":
             target.mkdir()
 
-    run = extract_databases(tmp_path, place)
+    run = extract_databases(tmp_path, workflow, place)
     assert run.returncode == 1
     assert "not a regular file" in run.stderr
     assert not (run.workspace / ".cache").exists()
+
+
+# --- Image security scan workflow ----------------------------------------------------
+
+SCAN = WORKFLOWS / SCAN_NAME
+SCAN_IMAGES = ROOT / "tools/scripts/scan-images.sh"
+SCAN_JOBS = ["targets", "scan", "issue"]
+SCAN_PLAN_NAMES = ["relay", "unified-api"]
+RELEASE_NAMES_ENV = '["relay","unified-api"]'
+
+
+def scan_steps(job: str) -> list[dict[str, Any]]:
+    return workflow_jobs(SCAN)[job]["steps"]
+
+
+def scan_step(job: str, name: str) -> dict[str, Any]:
+    (step,) = (step for step in scan_steps(job) if step.get("name") == name)
+    return step
+
+
+def run_scan(
+    tmp_path: Path,
+    job: str,
+    name: str,
+    rules: Sequence[dict[str, Any]] = (),
+    /,
+    **options: Any,
+) -> StepRun:
+    """Run one step of the scan workflow; files and temp_files are options, the rest env."""
+    files: dict[str, str] | None = options.pop("files", None)
+    temp_files: dict[str, str] | None = options.pop("temp_files", None)
+    return run_script(
+        tmp_path,
+        scan_step(job, name),
+        rules,
+        options,
+        files=files,
+        temp_files=temp_files,
+    )
+
+
+def test_image_security_scan_runs_daily_and_by_hand_with_no_default_permissions() -> (
+    None
+):
+    workflow = yaml.safe_load(SCAN.read_text(encoding="utf-8"))
+    assert workflow[True] == {
+        "schedule": [{"cron": "17 6 * * *"}],
+        "workflow_dispatch": {},
+    }
+    assert workflow["permissions"] == {}
+    assert workflow["concurrency"] == {
+        "group": "image-security-scan",
+        "cancel-in-progress": False,
+    }
+    assert list(workflow["jobs"]) == SCAN_JOBS
+
+
+def test_image_security_scan_contract() -> None:
+    jobs = workflow_jobs(SCAN)
+    text = SCAN.read_text(encoding="utf-8")
+    permissions = {name: job["permissions"] for name, job in jobs.items()}
+    assert permissions == {
+        "targets": {"contents": "read", "packages": "read", "attestations": "read"},
+        "scan": {"contents": "read", "packages": "read", "security-events": "write"},
+        "issue": {"contents": "read", "issues": "write"},
+    }
+    # Each write permission sits on one job, and nothing can write packages.
+    assert [
+        n for n, p in permissions.items() if p.get("security-events") == "write"
+    ] == ["scan"]
+    assert [n for n, p in permissions.items() if p.get("issues") == "write"] == [
+        "issue"
+    ]
+    assert "packages: write" not in text and "write-all" not in text
+    assert [s for s in workflow_steps(SCAN) if uses_action(s, "actions/cache")] == []
+    checkouts = [s for s in workflow_steps(SCAN) if uses_action(s, "actions/checkout@")]
+    assert len(checkouts) == 3
+    assert all(s["with"]["persist-credentials"] is False for s in checkouts)
+    # Every job is gated on main, and only the issue job outlives a failed scan.
+    assert jobs["targets"]["if"] == MAIN_REF
+    assert jobs["scan"]["if"] == (
+        f"{MAIN_REF} && needs.targets.outputs.has_targets == 'true'"
+    )
+    assert "!cancelled()" in jobs["issue"]["if"]
+    assert jobs["issue"]["if"].startswith(f"{MAIN_REF} && ")
+    assert "needs.targets.outputs.has_release == 'true'" in jobs["issue"]["if"]
+    assert [n for n, j in jobs.items() if "cancelled()" in j["if"]] == ["issue"]
+    assert [n for n, j in jobs.items() if "always()" in j["if"]] == []
+    assert jobs["scan"]["needs"] == "targets"
+    assert jobs["issue"]["needs"] == ["targets", "scan"]
+    assert jobs["scan"]["strategy"] == {
+        "fail-fast": False,
+        "max-parallel": 5,
+        "matrix": "${{ fromJson(needs.targets.outputs.matrix) }}",
+    }
+    assert jobs["targets"]["outputs"] == {
+        key: f"${{{{ steps.targets.outputs.{key} }}}}"
+        for key in ("matrix", "has_targets", "has_release", "version", "release_names")
+    }
+
+
+def test_image_security_scan_credentials_are_step_scoped_and_one_token_deep() -> None:
+    jobs = workflow_jobs(SCAN)
+    for name, job in jobs.items():
+        assert "env" not in job, name
+    holders = [
+        (job, step["name"])
+        for job in jobs
+        for step in scan_steps(job)
+        if "github.token" in yaml.safe_dump(step)
+    ]
+    assert holders == [
+        ("targets", "Log in to GHCR"),
+        ("targets", "Find the images to scan"),
+        ("scan", "Log in to GHCR"),
+        ("issue", "Update the vulnerability issue"),
+    ]
+    text = SCAN.read_text(encoding="utf-8")
+    for forbidden in ("secrets.", "GH_PAT", "GH_USER", "private-key"):
+        assert forbidden not in text
+
+
+def test_image_security_scan_uploads_sarif_per_image_and_scope_with_a_pinned_release() -> (
+    None
+):
+    (upload,) = (
+        s for s in workflow_steps(SCAN) if uses_action(s, "github/codeql-action/")
+    )
+    # A release tag of the action; the repository's other tags name CodeQL bundles.
+    assert re.fullmatch(
+        r"github/codeql-action/upload-sarif@v[0-9]+\.[0-9]+\.[0-9]+", upload["uses"]
+    )
+    assert "bundle" not in upload["uses"]
+    # Only inputs that exist in the pinned version's action.yml.
+    assert upload["with"] == {
+        "sarif_file": "trivy.sarif",
+        "category": "image/${{ matrix.target.name }}/${{ matrix.target.scope }}",
+    }
+    assert [s["name"] for s in scan_steps("scan")][-1] == upload["name"]
+
+
+def test_image_security_scan_reads_no_unvalidated_repository() -> None:
+    text = SCAN.read_text(encoding="utf-8")
+    assert "matrix.target.repository" not in text
+    validate = scan_step("scan", "Validate the scan target")
+    assert validate["env"] == {
+        "NAME": "${{ matrix.target.name }}",
+        "DIGEST": "${{ matrix.target.digest }}",
+        "SCOPE": "${{ matrix.target.scope }}",
+    }
+    run = validate["run"]
+    assert "[[ $NAME =~ ^[a-z0-9][a-z0-9._-]*$ ]]" in run
+    assert "[[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]" in run
+    assert "[[ $SCOPE =~ ^(main|release)$ ]]" in run
+    steps = [s["name"] for s in scan_steps("scan")]
+    assert steps[0] == validate["name"]
+    scan = scan_step("scan", "Scan the image")
+    # The reference is a literal registry plus the validated values from the environment.
+    assert '"ghcr.io/agent-director/$NAME@$DIGEST"' in scan["run"]
+    assert scan["env"] == validate["env"]
+
+
+def trivy_lines(run: str) -> list[str]:
+    return [line for line in code_lines(run).splitlines() if "trivy " in line]
+
+
+def test_image_security_scan_converts_with_exit_code_zero() -> None:
+    """trivy.yaml sets exit-code 1, which a convert inherits, so a finding would fail it."""
+    scan = scan_step("scan", "Scan the image")
+    image, convert = trivy_lines(scan["run"])
+    assert re.search(r"trivy convert\b.* --exit-code 0( |$)", convert)
+    assert "--format sarif --output trivy.sarif" in convert
+    for command in (image, convert):
+        assert "--config trivy.yaml" in command
+    # The scan itself never fails on a finding, and reads the downloaded databases.
+    assert " --exit-code 0 " in image
+    for flag in (
+        "--skip-db-update",
+        "--skip-java-db-update",
+        "--scanners vuln",
+        "--pkg-types os,library",
+        "--severity HIGH,CRITICAL",
+        "--ignore-unfixed",
+        "--format json",
+    ):
+        assert flag in image, flag
+    assert "exit-code: 1" in (ROOT / "trivy.yaml").read_text(encoding="utf-8")
+
+
+def test_image_security_scan_downloads_fresh_databases_once_without_a_cache() -> None:
+    steps = {s["name"]: s for s in scan_steps("targets")}
+    databases = steps["Download the Trivy vulnerability databases"]
+    assert databases["if"] == "steps.targets.outputs.has_targets == 'true'"
+    assert databases["run"].splitlines()[1:] == [
+        f"{MISE_PREFIX}trivy image --config trivy.yaml --download-db-only",
+        f"{MISE_PREFIX}trivy image --config trivy.yaml --download-java-db-only",
+    ]
+    upload = steps["Upload the Trivy vulnerability databases"]
+    assert upload["with"] == {
+        "name": "trivy-db",
+        "path": "${{ runner.temp }}/trivy-db.tar",
+        "if-no-files-found": "error",
+        "retention-days": 1,
+        "overwrite": True,
+    }
+    assert upload["if"] == "steps.targets.outputs.has_targets == 'true'"
+    names = [s["name"] for s in scan_steps("targets")]
+    assert names.index(databases["name"]) < names.index(upload["name"])
+    scan = scan_step("scan", "Scan the image")
+    assert "--download-db-only" not in scan["run"]
+
+
+def test_image_security_scan_reports_travel_in_one_directory_per_image() -> None:
+    upload = scan_step("scan", "Upload the report")
+    assert upload["with"] == {
+        "name": "report-${{ matrix.target.scope }}-${{ matrix.target.name }}",
+        "path": "${{ runner.temp }}/report",
+        "if-no-files-found": "error",
+        "retention-days": 7,
+        "overwrite": True,
+    }
+    # The directory inside the artifact has the artifact's name, whatever the layout of
+    # the download, and vuln-issue reads it by that name.
+    assert (
+        '"$RUNNER_TEMP/report/report-$SCOPE-$NAME"'
+        in (scan_step("scan", "Scan the image")["run"])
+    )
+    download = scan_step("issue", "Download the release reports")
+    assert download["with"] == {
+        "pattern": "report-release-*",
+        "path": "${{ runner.temp }}/reports",
+        "merge-multiple": True,
+    }
+    assert "report-release-<name>" in SCAN.read_text(encoding="utf-8")
+
+
+def test_image_security_scan_issue_commands_use_a_body_file_and_name_the_repository() -> (
+    None
+):
+    run = scan_step("issue", "Update the vulnerability issue")["run"]
+    issue_commands = [
+        line for line in code_lines(run).splitlines() if re.search(r"gh issue ", line)
+    ]
+    assert len(issue_commands) == 4
+    assert [c for c in issue_commands if re.search(r"--body(?!-file)", c)] == []
+    for command in issue_commands:
+        if "issue edit" in command or "issue create" in command:
+            assert '--body-file "$RUNNER_TEMP/issue.md"' in command
+    assert "--jq '.[0].number // empty'" in run
+    assert "--jq '.[0].number'" not in run
+
+
+def test_image_security_scan_issue_job_checks_the_scan_before_it_touches_the_issue() -> (
+    None
+):
+    run = scan_step("issue", "Update the vulnerability issue")["run"]
+    positions = [
+        run.index("[[ $VERSION =~"),
+        run.index("[[ $RELEASE_NAMES =~"),
+        run.index("[[ $SCAN_RESULT != success ]]"),
+        run.index("rc=0\n"),
+        run.index("gh label create"),
+        run.index("gh issue list"),
+        run.index("gh issue edit"),
+    ]
+    assert positions == sorted(positions)
+    assert "rc=$?" in run and run.count("|| rc=$?") == 1
+    assert "0 | 3) ;;" in run
+    default = run[run.index("*)") : run.index("esac")]
+    assert "exit 1" in default and "gh " not in default
+    assert run.index("esac") < run.index("gh label create")
+    assert "gh label create release-vulnerability --repo" in run
+    assert "--force" in run
+
+
+def joined_commands(text: str) -> str:
+    """A script with each backslash-continued command on one line."""
+    return re.sub(r"\\\n\s*", " ", text)
+
+
+def parse_gating_converts(text: str) -> dict[str, frozenset[str]]:
+    """The severities of the blocking `trivy convert` calls of scan-images.sh, by class.
+
+    Only the calls that exit 1 gate; the advisory OS HIGH call exits 0.
+    """
+    classes = {"lib": "library", "os": "os"}
+    gating: dict[str, frozenset[str]] = {}
+    for line in joined_commands(text).splitlines():
+        if "trivy convert" not in line or "--exit-code 1" not in line:
+            continue
+        severity = re.search(r"--severity (\S+)", line)
+        report = re.search(r'"\$(lib|os)_report"', line)
+        assert severity and report, line
+        assert classes[report[1]] not in gating, line
+        gating[classes[report[1]]] = frozenset(severity[1].split(","))
+    return gating
+
+
+def test_gating_thresholds_match_scan_images() -> None:
+    text = SCAN_IMAGES.read_text(encoding="utf-8")
+    assert parse_gating_converts(text) == release.GATED_SEVERITIES
+    # The class split the issue relies on: OS packages are `os-pkgs` and every other
+    # class is a library; only findings with a fix count.
+    commands = joined_commands(text)
+    assert re.search(r'select\(\.Class != "os-pkgs"\).*> "\$lib_report"', commands)
+    assert re.search(r'select\(\.Class == "os-pkgs"\).*> "\$os_report"', commands)
+    assert "ignore-unfixed: true" in (ROOT / "trivy.yaml").read_text(encoding="utf-8")
+
+
+def test_the_gating_parser_follows_the_script() -> None:
+    """A threshold that changes in scan-images.sh must change what the parser reads."""
+    text = SCAN_IMAGES.read_text(encoding="utf-8")
+    assert parse_gating_converts(text)["os"] == frozenset({"CRITICAL"})
+    # The OS HIGH call is advisory: it exits 0 and so is no threshold.
+    assert (
+        'trivy convert --config trivy.yaml --scanners vuln \\\n        --format table --severity HIGH --exit-code 0 "$os_report"'
+        in text
+    )
+    changed = text.replace(
+        "--severity CRITICAL --exit-code 1", "--severity HIGH,CRITICAL --exit-code 1"
+    )
+    assert changed != text
+    assert parse_gating_converts(changed)["os"] == frozenset({"HIGH", "CRITICAL"})
+    gating = parse_gating_converts(text.replace("--exit-code 1", "--exit-code 0"))
+    assert gating == {}
+
+
+# The scan workflow's own scripts, run under stubs.
+
+BAD_NAMES = [
+    "",
+    "Relay",
+    "-relay",
+    "re lay",
+    "../relay",
+    "relay\n::error::x",
+    "relay;id",
+]
+BAD_DIGESTS = [
+    "",
+    "sha256:abc",
+    "sha256:" + "A" * 64,
+    "sha256:" + "a" * 63,
+    "sha256:" + "a" * 65,
+    "sha1:" + "a" * 64,
+    "sha256:" + "a" * 64 + "\n",
+    "sha256:" + "a" * 64 + "\n::error::x",
+]
+BAD_SCOPES = ["", "Main", "mainx", "pre-main", "main\nrelease", "release ", "all"]
+GOOD_DIGEST = "sha256:" + "ab" * 32
+
+
+def validate_target(
+    tmp_path: Path,
+    name: str = "relay",
+    digest: str = GOOD_DIGEST,
+    scope: str = "main",
+) -> StepRun:
+    return run_scan(
+        tmp_path,
+        "scan",
+        "Validate the scan target",
+        NAME=name,
+        DIGEST=digest,
+        SCOPE=scope,
+    )
+
+
+@pytest.mark.parametrize("scope", ["main", "release"])
+@pytest.mark.parametrize("name", ["relay", "unified-api", "a.b_c-1"])
+def test_image_security_scan_accepts_a_valid_target(
+    tmp_path: Path, name: str, scope: str
+) -> None:
+    run = validate_target(tmp_path, name=name, scope=scope)
+    assert (run.returncode, run.stderr, run.calls) == (0, "", [])
+
+
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_image_security_scan_rejects_an_invalid_image_name(
+    tmp_path: Path, name: str
+) -> None:
+    run = validate_target(tmp_path, name=name)
+    assert (run.returncode, run.stderr) == (1, "the image name is not valid\n")
+
+
+@pytest.mark.parametrize("digest", BAD_DIGESTS)
+def test_image_security_scan_rejects_an_invalid_digest(
+    tmp_path: Path, digest: str
+) -> None:
+    run = validate_target(tmp_path, digest=digest)
+    assert (run.returncode, run.stderr) == (
+        1,
+        "the image digest is not a sha256 digest\n",
+    )
+
+
+@pytest.mark.parametrize("scope", BAD_SCOPES)
+def test_image_security_scan_rejects_an_invalid_scope(
+    tmp_path: Path, scope: str
+) -> None:
+    run = validate_target(tmp_path, scope=scope)
+    assert (run.returncode, run.stderr) == (
+        1,
+        "the scope is neither main nor release\n",
+    )
+
+
+@pytest.mark.parametrize("job", ["targets", "scan"])
+def test_image_security_scan_logs_in_with_the_password_on_stdin_only(
+    tmp_path: Path, job: str
+) -> None:
+    run = run_scan(
+        tmp_path,
+        job,
+        "Log in to GHCR",
+        [rule("crane", "auth login")],
+        REGISTRY_PASSWORD=SECRET,
+    )
+    assert run.returncode == 0
+    assert [(c["tool"], c["args"], c["stdin"]) for c in run.calls] == [
+        (
+            "crane",
+            ["auth", "login", "ghcr.io", "-u", "octocat", "--password-stdin"],
+            SECRET + "\n",
+        )
+    ]
+
+
+def test_image_security_scan_finds_the_targets_with_the_token_only_in_the_environment(
+    tmp_path: Path,
+) -> None:
+    run = run_scan(
+        tmp_path,
+        "targets",
+        "Find the images to scan",
+        [rule("uv", "scan-targets")],
+        GH_TOKEN=SECRET,
+    )
+    assert run.returncode == 0
+    assert run.argv("uv") == [[*SCRIPT, "scan-targets", "--github-output"]]
+    assert [c["token_seen"] for c in run.calls] == [True]
+
+
+def test_image_security_scan_packages_both_databases_for_the_legs(
+    tmp_path: Path,
+) -> None:
+    run = run_scan(
+        tmp_path,
+        "targets",
+        "Package the Trivy vulnerability databases",
+        files={".cache/trivy/db/trivy.db": "x", ".cache/trivy/java-db/m.json": "y"},
+    )
+    assert (run.returncode, run.stderr) == (0, "")
+    listing = subprocess.run(
+        ["/usr/bin/tar", "-tf", str(run.temp / "trivy-db.tar")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert sorted(path for path in listing if not path.endswith("/")) == [
+        "db/trivy.db",
+        "java-db/m.json",
+    ]
+
+
+def scan_the_image(tmp_path: Path, scope: str = "release") -> StepRun:
+    # `convert` fails unless it is told to ignore findings, as trivy.yaml makes it.
+    rules = [
+        rule("trivy", "convert --config trivy.yaml --exit-code 0 --format sarif"),
+        rule("trivy", "convert", err="findings", rc=1),
+        rule("trivy", "image"),
+    ]
+    return run_scan(
+        tmp_path,
+        "scan",
+        "Scan the image",
+        rules,
+        NAME="relay",
+        DIGEST=GOOD_DIGEST,
+        SCOPE=scope,
+    )
+
+
+@pytest.mark.parametrize("scope", ["main", "release"])
+def test_image_security_scan_scans_the_registry_digest_and_converts_its_report(
+    tmp_path: Path, scope: str
+) -> None:
+    run = scan_the_image(tmp_path, scope)
+    assert (run.returncode, run.stderr) == (0, "")
+    report = run.temp / f"report/report-{scope}-relay/report.json"
+    image, convert = run.argv("trivy")
+    assert (
+        image[0] == "image"
+        and image[-1] == f"ghcr.io/agent-director/relay@{GOOD_DIGEST}"
+    )
+    assert image[image.index("--output") + 1] == str(report)
+    assert convert[0] == "convert" and convert[-1] == str(report)
+    assert convert[convert.index("--exit-code") + 1] == "0"
+    assert convert[convert.index("--output") + 1] == "trivy.sarif"
+    assert all(in_tree_of(run, call) for call in run.calls)
+
+
+def in_tree_of(run: StepRun, call: dict[str, Any]) -> bool:
+    return Path(call["cwd"]).resolve() == run.workspace.resolve()
+
+
+def test_image_security_scan_stops_when_the_scan_itself_fails(tmp_path: Path) -> None:
+    rules = [rule("trivy", "image", err="denied", rc=1), rule("trivy", "convert")]
+    run = run_scan(
+        tmp_path,
+        "scan",
+        "Scan the image",
+        rules,
+        NAME="relay",
+        DIGEST=GOOD_DIGEST,
+        SCOPE="main",
+    )
+    assert run.returncode == 1
+    assert [c["args"][0] for c in run.calls] == ["image"]
+
+
+def issue_run(
+    tmp_path: Path,
+    *,
+    uv_rc: int | None = 0,
+    open_issue: str = "",
+    scan: str = "success",
+    version: str = "0.0.1",
+    names: str = RELEASE_NAMES_ENV,
+    gh_rules: Sequence[dict[str, Any]] | None = None,
+) -> StepRun:
+    rules: list[dict[str, Any]] = []
+    if uv_rc is not None:
+        rules.append(rule("uv", "vuln-issue", rc=uv_rc))
+    rules += gh_rules or [
+        rule("gh", "label create"),
+        rule("gh", "issue list", out=open_issue),
+        rule("gh", "issue"),
+    ]
+    return run_scan(
+        tmp_path,
+        "issue",
+        "Update the vulnerability issue",
+        rules,
+        GH_TOKEN=SECRET,
+        VERSION=version,
+        RELEASE_NAMES=names,
+        SCAN_RESULT=scan,
+    )
+
+
+def gh_commands(run: StepRun) -> list[list[str]]:
+    return run.argv("gh")
+
+
+TITLE = "Fixable vulnerabilities in release v0.0.1"
+
+
+def issue_list(run: StepRun) -> list[str]:
+    return [
+        "issue",
+        "list",
+        "--repo",
+        REPO,
+        "--label",
+        "release-vulnerability",
+        "--state",
+        "open",
+        "--json",
+        "number",
+        "--jq",
+        ".[0].number // empty",
+    ]
+
+
+def test_image_security_scan_creates_the_issue_when_none_is_open(
+    tmp_path: Path,
+) -> None:
+    run = issue_run(tmp_path, uv_rc=0, open_issue="")
+    assert (run.returncode, run.stderr) == (0, "")
+    issue = str(run.temp / "issue.md")
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "vuln-issue",
+            "--reports",
+            str(run.temp / "reports"),
+            "--expected",
+            RELEASE_NAMES_ENV,
+            "--version",
+            "0.0.1",
+            "--out",
+            issue,
+        ]
+    ]
+    assert gh_commands(run) == [
+        ["label", "create", "release-vulnerability", "--repo", REPO, "--force"],
+        issue_list(run),
+        [
+            "issue",
+            "create",
+            "--repo",
+            REPO,
+            "--label",
+            "release-vulnerability",
+            "--title",
+            TITLE,
+            "--body-file",
+            issue,
+        ],
+    ]
+    # The label exists before anything searches for it or creates an issue with it.
+    assert run.argv("gh")[0][0] == "label"
+    assert all(c["token_seen"] for c in run.calls if c["tool"] == "gh")
+
+
+def test_image_security_scan_edits_the_open_issue(tmp_path: Path) -> None:
+    run = issue_run(tmp_path, uv_rc=0, open_issue="12\n")
+    assert (run.returncode, run.stderr) == (0, "")
+    assert gh_commands(run)[2:] == [
+        [
+            "issue",
+            "edit",
+            "12",
+            "--repo",
+            REPO,
+            "--title",
+            TITLE,
+            "--body-file",
+            str(run.temp / "issue.md"),
+        ]
+    ]
+
+
+def test_image_security_scan_closes_the_open_issue_when_nothing_is_fixable(
+    tmp_path: Path,
+) -> None:
+    run = issue_run(tmp_path, uv_rc=3, open_issue="12\n")
+    assert (run.returncode, run.stderr) == (0, "")
+    (close,) = gh_commands(run)[2:]
+    assert close[:5] == ["issue", "close", "12", "--repo", REPO]
+    assert close[5] == "--comment" and "v0.0.1" in close[6] and len(close) == 7
+
+
+def test_image_security_scan_leaves_no_issue_alone_when_nothing_is_fixable(
+    tmp_path: Path,
+) -> None:
+    run = issue_run(tmp_path, uv_rc=3, open_issue="")
+    assert (run.returncode, run.stderr) == (0, "")
+    assert [c[:2] for c in gh_commands(run)] == [["label", "create"], ["issue", "list"]]
+
+
+@pytest.mark.parametrize("uv_rc", [1, 2, 4, 126, 127, 130, 139])
+def test_image_security_scan_touches_no_issue_after_any_other_exit_code(
+    tmp_path: Path, uv_rc: int
+) -> None:
+    run = issue_run(tmp_path, uv_rc=uv_rc, open_issue="12\n")
+    assert run.returncode == 1
+    assert "left as it is" in run.stderr
+    assert len(run.argv("uv")) == 1
+    assert gh_commands(run) == []
+
+
+@pytest.mark.parametrize("scan", ["failure", "cancelled", "skipped", "", "Success"])
+@pytest.mark.parametrize("uv_rc", [0, 3])
+def test_image_security_scan_touches_no_issue_after_a_scan_that_did_not_succeed(
+    tmp_path: Path, scan: str, uv_rc: int
+) -> None:
+    run = issue_run(tmp_path, uv_rc=uv_rc, open_issue="12\n", scan=scan)
+    assert run.returncode == 1
+    assert "did not succeed" in run.stderr
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "",
+        "1.0",
+        "v0.0.1",
+        "01.0.0",
+        "0.0.1\n",
+        "0.0.1\n::error::x",
+        "0.0.1 ",
+        "0.0.1-rc1",
+    ],
+)
+def test_image_security_scan_validates_the_release_version(
+    tmp_path: Path, version: str
+) -> None:
+    run = issue_run(tmp_path, version=version)
+    assert run.returncode == 1
+    assert run.stderr == "the release version is not a strict X.Y.Z\n"
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        "",
+        "[]",
+        "{}",
+        '"relay"',
+        "relay",
+        '["relay",]',
+        '["Relay"]',
+        "[relay]",
+        '["relay", "unified-api"]',
+        '["relay"]\n',
+        '["relay"]\n::error::x',
+        '["relay","../x"]',
+        '["relay"] ',
+        "[1]",
+        '["relay"],["x"]',
+    ],
+)
+def test_image_security_scan_validates_the_release_names(
+    tmp_path: Path, names: str
+) -> None:
+    run = issue_run(tmp_path, names=names)
+    assert run.returncode == 1
+    assert run.stderr == "the release image names are not a JSON array of names\n"
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    "names", ['["relay"]', '["a.b","c-d","e_f"]', RELEASE_NAMES_ENV]
+)
+def test_image_security_scan_accepts_a_compact_array_of_names(
+    tmp_path: Path, names: str
+) -> None:
+    assert issue_run(tmp_path, uv_rc=3, names=names).returncode == 0
+
+
+@pytest.mark.parametrize("number", ["abc", "1 2", "12\n13", "-1", "12x", "0x1", "1.5"])
+def test_image_security_scan_changes_no_issue_for_an_unexpected_number(
+    tmp_path: Path, number: str
+) -> None:
+    for uv_rc in (0, 3):
+        run = issue_run(tmp_path / str(uv_rc), uv_rc=uv_rc, open_issue=number + "\n")
+        assert run.returncode == 1
+        assert run.stderr == "gh printed an unexpected issue number\n"
+        assert [c[:2] for c in gh_commands(run)] == [
+            ["label", "create"],
+            ["issue", "list"],
+        ]
+
+
+def test_image_security_scan_stops_when_the_label_cannot_be_created(
+    tmp_path: Path,
+) -> None:
+    rules = [rule("gh", "label create", err="HTTP 403", rc=1), rule("gh", "issue")]
+    run = issue_run(tmp_path, uv_rc=0, gh_rules=rules)
+    assert run.returncode == 1
+    assert [c[:2] for c in gh_commands(run)] == [["label", "create"]]
+
+
+@pytest.mark.parametrize(
+    "failing", ["issue list", "issue create", "issue edit", "issue close"]
+)
+def test_image_security_scan_fails_when_gh_fails(tmp_path: Path, failing: str) -> None:
+    uv_rc = 3 if failing == "issue close" else 0
+    number = "" if failing == "issue create" else "12\n"
+    rules = [
+        rule("gh", "label create"),
+        rule(
+            "gh", failing, out=number if failing == "issue list" else "", err="x", rc=1
+        ),
+        rule("gh", "issue list", out=number),
+        rule("gh", "issue"),
+    ]
+    run = issue_run(tmp_path, uv_rc=uv_rc, gh_rules=rules)
+    assert run.returncode == 1
+
+
+def test_image_security_scan_issue_job_runs_vuln_issue_through_the_workflow_ref_tooling(
+    tmp_path: Path,
+) -> None:
+    run = issue_run(tmp_path, uv_rc=3)
+    assert all(in_tree_of(run, call) for call in run.calls)
