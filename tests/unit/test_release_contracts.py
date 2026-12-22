@@ -1,9 +1,12 @@
 """Contracts for release-managed artifacts: image tags, image labels and workflows."""
 
+import json
 import re
 import shlex
 import subprocess
-from collections.abc import Iterator
+import sys
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -313,9 +316,25 @@ def uses_action(step: dict[str, Any], action: str) -> bool:
     return str(step.get("uses", "")).startswith(action)
 
 
+RELEASE_WORKFLOWS = ("release-*.yml",)
+MAIN_REF = "github.ref == 'refs/heads/main'"
+# Workflows that exist once their plan task has landed; each later one is added here.
+REQUIRED_WORKFLOWS = {
+    "build-push.yml",
+    "_build-scan.yml",
+    "_build-scan-push.yml",
+    "release-prepare.yml",
+}
+
+
+def workflow_jobs(path: Path) -> dict[str, dict[str, Any]]:
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return workflow["jobs"]
+
+
 def test_workflow_discovery_finds_the_image_pipeline() -> None:
     names = {path.name for path in discover(IMAGE_WORKFLOWS)}
-    assert {"build-push.yml", "_build-scan.yml", "_build-scan-push.yml"} <= names
+    assert REQUIRED_WORKFLOWS <= names
 
 
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
@@ -359,6 +378,102 @@ def test_multi_line_run_blocks_fail_on_pipeline_errors(path: Path) -> None:
     assert unsafe == []
 
 
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_run_blocks_validate_without_grep(path: Path) -> None:
+    runs = [s["run"] for s in workflow_steps(path) if "run" in s]
+    assert [run for run in runs if re.search(r"\bgrep\b", run)] == []
+
+
+def code_lines(run: str) -> str:
+    return "\n".join(
+        line for line in run.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+MISE_PREFIX = "mise exec -- "
+SCRIPT_PREFIX = f"{MISE_PREFIX}uv run --no-project tools/scripts/"
+UNWRAPPED_TOOL = re.compile(
+    rf"(?<!{re.escape(MISE_PREFIX)})(?<![\w./-])"
+    r"(?:gh (?:api|pr|release|attestation|run|issue)"
+    r"|crane (?:digest|tag|config|manifest))\b"
+)
+UNWRAPPED_SCRIPT = re.compile(rf"(?<!{re.escape(SCRIPT_PREFIX)})release\.py")
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_pinned_tools_and_the_release_script_run_through_mise(path: Path) -> None:
+    """gh and crane come from mise.toml, and release.py runs from the checked-out ref."""
+    runs = [code_lines(s["run"]) for s in workflow_steps(path) if "run" in s]
+    assert [run for run in runs if UNWRAPPED_TOOL.search(run)] == []
+    assert [run for run in runs if UNWRAPPED_SCRIPT.search(run)] == []
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_jobs_run_only_on_main_and_time_out(path: Path) -> None:
+    jobs = workflow_jobs(path)
+    assert jobs
+    for name, job in jobs.items():
+        # A status function would drop the implicit success() of the gate.
+        assert job.get("if") == MAIN_REF, name
+        assert isinstance(job.get("timeout-minutes"), int), name
+
+
+def app_token_ids(job: dict[str, Any]) -> set[str]:
+    return {
+        step["id"]
+        for step in job.get("steps", ())
+        if uses_action(step, "actions/create-github-app-token@")
+    }
+
+
+def mentions_token(value: object, ids: set[str]) -> bool:
+    text = yaml.safe_dump(value)
+    return any(f"steps.{step_id}.outputs.token" in text for step_id in ids)
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_app_tokens_appear_only_in_step_environments(path: Path) -> None:
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    top_level = {key: value for key, value in workflow.items() if key != "jobs"}
+    assert ".outputs.token" not in yaml.safe_dump(top_level)
+    for name, job in workflow["jobs"].items():
+        ids = app_token_ids(job)
+        if not ids:
+            continue
+        where = f"{path.name}:{name}"
+        assert not mentions_token(job.get("env"), ids), where
+        assert not mentions_token(job.get("outputs"), ids), where
+        assert not mentions_token(job.get("if"), ids), where
+        # Steps that upload artifacts would publish whatever they were given.
+        assert not any(
+            uses_action(step, "actions/upload-artifact@") for step in job["steps"]
+        ), where
+        for step in job["steps"]:
+            outside_env = {key: value for key, value in step.items() if key != "env"}
+            assert not mentions_token(outside_env, ids), (where, step.get("name"))
+            for variable in ("GITHUB_ENV", "GITHUB_PATH"):
+                assert variable not in step.get("run", ""), (where, step.get("name"))
+
+
+def version_of(action: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in action.partition("@v")[2].split("."))
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_app_token_steps_authenticate_with_oidc(path: Path) -> None:
+    for job in workflow_jobs(path).values():
+        for step in job.get("steps", ()):
+            if not uses_action(step, "actions/create-github-app-token@"):
+                continue
+            inputs = step.get("with", {})
+            # OIDC needs v3.5.0 and no private key; skipping revocation would leave the token alive.
+            assert version_of(step["uses"]) >= (3, 5, 0)
+            assert inputs["client-id"].startswith("${{ vars.")
+            assert {"private-key", "app-id", "skip-token-revoke"}.isdisjoint(inputs)
+            assert "id-token" in job["permissions"]
+            assert job["permissions"]["id-token"] == "write"
+
+
 def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
     """grep accepts a multi-line value when any one line matches."""
     runs = [
@@ -371,6 +486,800 @@ def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
     validations = [run for run in runs if "=~" in run]
     assert any(r"^[0-9a-f]{40}$" in run for run in validations)
     assert sum(r"^sha256:[0-9a-f]{64}$" in run for run in validations) == 2
+
+
+# --- Release prepare workflow --------------------------------------------------
+
+PREPARE = WORKFLOWS / "release-prepare.yml"
+APP_TOKEN = "${{ steps.app-token.outputs.token }}"
+VERSION_INPUT = "${{ inputs.version }}"
+STEP_NAMES = [
+    "Validate the version",
+    "Checkout",
+    "Set up mise",
+    "Validate the version against the tags and files",
+    "Bump the version files",
+    "Create the prepare token",
+    "Check that main has not moved",
+    "Create the release branch",
+    "Commit the bump",
+    "Require a signed commit",
+    "Open the draft pull request",
+    "Check the pull request changes only version files",
+    "Undo a failed preparation",
+]
+STRICT_VERSION = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+
+
+def prepare_steps() -> list[dict[str, Any]]:
+    return workflow_jobs(PREPARE)["prepare"]["steps"]
+
+
+def prepare_step(name: str) -> dict[str, Any]:
+    (step,) = (step for step in prepare_steps() if step["name"] == name)
+    return step
+
+
+def prepare_run(name: str) -> str:
+    return prepare_step(name)["run"]
+
+
+def test_release_prepare_is_dispatched_by_hand_with_one_version() -> None:
+    workflow = yaml.safe_load(PREPARE.read_text(encoding="utf-8"))
+    # PyYAML reads the key `on` as a boolean.
+    assert workflow[True] == {
+        "workflow_dispatch": {
+            "inputs": {
+                "version": {
+                    "description": "Release version X.Y.Z, higher than every v* tag.",
+                    "required": True,
+                    "type": "string",
+                }
+            }
+        }
+    }
+    assert workflow["permissions"] == {}
+    assert workflow["concurrency"] == {
+        "group": "release-prepare",
+        "cancel-in-progress": False,
+    }
+    assert list(workflow["jobs"]) == ["prepare"]
+
+
+def test_release_prepare_contract() -> None:
+    job = workflow_jobs(PREPARE)["prepare"]
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert job["environment"] == "release-prepare"
+    # The token may only ever be minted inside the step that needs it.
+    assert "env" not in job
+    assert [step["name"] for step in job["steps"]] == STEP_NAMES
+    text = PREPARE.read_text(encoding="utf-8")
+    assert "secrets." not in text
+    assert "github.token" not in text
+    assert "RELEASE_APP_" not in text
+    assert "GITHUB_ENV" not in text
+
+
+def test_release_prepare_validates_the_version_before_anything_else() -> None:
+    first = prepare_steps()[0]
+    assert first["env"] == {"VERSION": VERSION_INPUT}
+    assert STRICT_VERSION in first["run"]
+    assert "=~" in first["run"]
+
+
+def test_release_prepare_checks_out_main_with_its_tags() -> None:
+    (checkout,) = (
+        step for step in prepare_steps() if uses_action(step, "actions/checkout@")
+    )
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+    assert "ref" not in checkout["with"]
+
+
+def test_release_prepare_validates_and_bumps_with_the_workflow_ref_tooling() -> None:
+    validate = prepare_run("Validate the version against the tags and files")
+    assert validate.splitlines()[1:] == [
+        f'{SCRIPT_PREFIX}release.py validate "$VERSION"',
+        f"{SCRIPT_PREFIX}release.py suggest",
+    ]
+    bump = prepare_run("Bump the version files")
+    assert bump.splitlines()[1:] == [
+        f'{SCRIPT_PREFIX}release.py bump "$VERSION"',
+        f'{SCRIPT_PREFIX}release.py check --version "$VERSION"',
+    ]
+    for name in (
+        "Validate the version against the tags and files",
+        "Bump the version files",
+    ):
+        assert prepare_step(name)["env"] == {"VERSION": VERSION_INPUT}
+
+
+def test_release_prepare_token_is_the_prepare_apps_with_two_permissions() -> None:
+    step = prepare_step("Create the prepare token")
+    assert step["id"] == "app-token"
+    assert step["uses"].startswith("actions/create-github-app-token@v3.")
+    # Exactly these inputs: no key, no owner, no other permission (action.yml, v3.5.0).
+    assert step["with"] == {
+        "client-id": "${{ vars.RELEASE_PREPARE_APP_CLIENT_ID }}",
+        "repositories": "platform",
+        "permission-contents": "write",
+        "permission-pull-requests": "write",
+    }
+
+
+def test_release_prepare_gives_the_token_to_the_steps_after_it_only() -> None:
+    steps = prepare_steps()
+    minted = STEP_NAMES.index("Create the prepare token")
+    for index, step in enumerate(steps):
+        token = step.get("env", {}).get("GH_TOKEN")
+        assert token == (APP_TOKEN if index > minted else None), step["name"]
+        assert set(step.get("env", {})) <= {"GH_TOKEN", "VERSION", "OID", "PR_URL"}
+
+
+def test_release_prepare_main_check_uses_the_qualified_branch_endpoint() -> None:
+    run = prepare_run("Check that main has not moved")
+    assert 'commits/heads/main" --jq .sha' in run
+    # `commits/main` could name a tag; the qualified form cannot.
+    assert "commits/main" not in run
+    assert 'current != "$GITHUB_SHA"' in run
+    assert "main moved; dispatch again (do not re-run)" in run
+
+
+def test_release_prepare_branch_step_creates_the_release_branch() -> None:
+    step = prepare_step("Create the release branch")
+    assert step["id"] == "branch"
+    run = step["run"]
+    assert (
+        'gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" '
+        '-f "ref=refs/heads/release-prep/$VERSION" -f "sha=$GITHUB_SHA"'
+    ) in run
+    assert "HTTP 422" in run
+    assert "delete the stale release-prep branch first" in run
+    # Nothing may follow a successful creation but the check that it failed or not.
+    assert STEP_NAMES.index("Create the release branch") == (
+        STEP_NAMES.index("Check that main has not moved") + 1
+    )
+
+
+def test_release_prepare_commit_step_pipes_the_payload_and_checks_the_oid() -> None:
+    step = prepare_step("Commit the bump")
+    assert step["id"] == "commit"
+    run = step["run"]
+    assert run.startswith("set -euo pipefail\n")
+    assert (
+        f'{SCRIPT_PREFIX}release.py commit-payload --base "$GITHUB_SHA" '
+        '--branch "release-prep/$VERSION" --version "$VERSION" '
+        "| mise exec -- gh api graphql --input - "
+        "--jq .data.createCommitOnBranch.commit.oid"
+    ) in run
+    assert r"=~ ^[0-9a-f]{40}$" in run
+    assert 'echo "oid=$oid" >> "$GITHUB_OUTPUT"' in run
+
+
+def test_release_prepare_requires_a_verified_commit_before_the_pull_request() -> None:
+    step = prepare_step("Require a signed commit")
+    assert step["env"]["OID"] == "${{ steps.commit.outputs.oid }}"
+    assert ".commit.verification.verified" in step["run"]
+    assert STEP_NAMES.index("Require a signed commit") < STEP_NAMES.index(
+        "Open the draft pull request"
+    )
+
+
+def test_release_prepare_opens_a_draft_pull_request_with_a_body_outside_the_checkout() -> (
+    None
+):
+    step = prepare_step("Open the draft pull request")
+    assert step["id"] == "pr"
+    run = step["run"]
+    for fragment in (
+        "--draft",
+        "--base main",
+        '--head "release-prep/$VERSION"',
+        '--title "chore(release): $VERSION"',
+        '--body-file "$RUNNER_TEMP/body.md"',
+        f"{SCRIPT_PREFIX}release.py suggest --format markdown",
+        "same version",
+    ):
+        assert fragment in run, fragment
+    assert "body.md" not in run.replace("$RUNNER_TEMP/body.md", "")
+
+
+def test_release_prepare_limits_the_pull_request_to_version_files() -> None:
+    step = prepare_step("Check the pull request changes only version files")
+    assert step["env"]["PR_URL"] == "${{ steps.pr.outputs.url }}"
+    run = step["run"]
+    assert f"{SCRIPT_PREFIX}release.py check --list-files" in run
+    assert "echo uv.lock" in run
+    assert '"$PR_URL" --repo "$GITHUB_REPOSITORY" --name-only' in run
+
+
+def test_release_prepare_cleanup_runs_after_a_failure_once_the_branch_exists() -> None:
+    step = prepare_step("Undo a failed preparation")
+    assert step["if"] == "failure() && steps.branch.outcome == 'success'"
+    assert step["env"]["PR_URL"] == "${{ steps.pr.outputs.url }}"
+    assert STEP_NAMES[-1] == step["name"]
+    run = step["run"]
+    assert 'gh pr close "$PR_URL"' in run
+    assert 'git/refs/heads/release-prep/$VERSION"' in run
+    assert "refs/heads" not in run.replace("git/refs/heads/release-prep/$VERSION", "")
+
+
+# The scripts themselves run under stub tools: the stubs record each call and answer
+# from rules, so what the script does with a result is what is tested.
+STUB_TOOL = """#!__PYTHON__
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+stdin = sys.stdin.read() if "--input" in args else ""
+tool = os.path.basename(sys.argv[0])
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"tool": tool, "args": args, "stdin": stdin}) + "\\n")
+line = " ".join(args)
+with open(os.environ["STUB_RULES"], encoding="utf-8") as handle:
+    rules = json.load(handle)
+for rule in rules:
+    if rule["tool"] == tool and rule["match"] in line:
+        sys.stdout.write(rule.get("out", ""))
+        sys.stderr.write(rule.get("err", ""))
+        sys.exit(rule.get("rc", 0))
+sys.stderr.write(f"unexpected call: {tool} {line}\\n")
+sys.exit(97)
+"""
+STUB_MISE = """#!/bin/bash
+[[ $1 == exec && $2 == -- ]] || exit 90
+shift 2
+tool=$1
+shift
+exec "$STUB_BIN/$tool" "$@"
+"""
+REPO = "agent-director/platform"
+SHA = "a" * 40
+OID = "b" * 40
+PR_URL = f"https://github.com/{REPO}/pull/7"
+SECRET = "ghs_secret_token"
+
+
+@dataclass
+class StepRun:
+    returncode: int
+    stdout: str
+    stderr: str
+    output: str
+    calls: list[dict[str, Any]]
+    workdir: Path
+    temp: Path
+
+    def argv(self, tool: str) -> list[list[str]]:
+        return [call["args"] for call in self.calls if call["tool"] == tool]
+
+
+def rule(
+    tool: str, match: str, out: str = "", err: str = "", rc: int = 0
+) -> dict[str, Any]:
+    return {"tool": tool, "match": match, "out": out, "err": err, "rc": rc}
+
+
+def run_step(
+    tmp_path: Path, name: str, rules: Sequence[dict[str, Any]] = (), **env: str
+) -> StepRun:
+    """Run one step's script with bash against stub tools."""
+    step = prepare_step(name)
+    assert set(env) == set(step.get("env", {})), "set exactly the env the step declares"
+    bin_dir = tmp_path / "bin"
+    workdir = tmp_path / "work"
+    temp = tmp_path / "temp"
+    for directory in (bin_dir, workdir, temp):
+        directory.mkdir()
+    for tool, text in (
+        ("mise", STUB_MISE),
+        ("gh", STUB_TOOL.replace("__PYTHON__", sys.executable)),
+        ("uv", STUB_TOOL.replace("__PYTHON__", sys.executable)),
+    ):
+        (bin_dir / tool).write_text(text, encoding="utf-8")
+        (bin_dir / tool).chmod(0o755)
+    rules_file = tmp_path / "rules.json"
+    rules_file.write_text(json.dumps(list(rules)), encoding="utf-8")
+    log = tmp_path / "calls.log"
+    github_output = tmp_path / "github-output"
+    script = tmp_path / "script.sh"
+    script.write_text(step["run"], encoding="utf-8")
+    result = subprocess.run(
+        ["/bin/bash", "-e", str(script)],
+        cwd=workdir,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "STUB_BIN": str(bin_dir),
+            "STUB_LOG": str(log),
+            "STUB_RULES": str(rules_file),
+            "GITHUB_OUTPUT": str(github_output),
+            "GITHUB_REPOSITORY": REPO,
+            "GITHUB_SHA": SHA,
+            "GITHUB_SERVER_URL": "https://github.com",
+            "RUNNER_TEMP": str(temp),
+            **env,
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    calls = (
+        [json.loads(line) for line in log.read_text().splitlines()]
+        if log.exists()
+        else []
+    )
+    output = github_output.read_text() if github_output.exists() else ""
+    run = StepRun(
+        result.returncode, result.stdout, result.stderr, output, calls, workdir, temp
+    )
+    # The token belongs in the environment: no tool argument, log or output may hold it.
+    assert SECRET not in json.dumps([run.stdout, run.stderr, run.output, calls])
+    return run
+
+
+def no_command_lines(text: str) -> bool:
+    return not any(line.startswith("::") for line in text.splitlines())
+
+
+@pytest.mark.parametrize("version", ["0.0.1", "1.20.300", "10.0.0"])
+def test_release_prepare_accepts_a_strict_version(tmp_path: Path, version: str) -> None:
+    run = run_step(tmp_path, "Validate the version", VERSION=version)
+    assert (run.returncode, run.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "",
+        "1.0",
+        "v0.0.1",
+        "01.0.0",
+        "0.0.1-rc1",
+        "0.0.1 ",
+        " 0.0.1",
+        "0.0.1\n",
+        "0.0.1\nextra",
+        "0.0.1\n::error::injected",
+        "0.0.1; id",
+    ],
+)
+def test_release_prepare_rejects_everything_but_a_strict_version(
+    tmp_path: Path, version: str
+) -> None:
+    run = run_step(tmp_path, "Validate the version", VERSION=version)
+    assert run.returncode == 1
+    assert run.stderr == "version must be a strict X.Y.Z\n"
+
+
+def test_release_prepare_stops_when_validation_fails(tmp_path: Path) -> None:
+    run = run_step(
+        tmp_path,
+        "Validate the version against the tags and files",
+        [rule("uv", "release.py validate", err="no", rc=1)],
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 1
+    assert [argv[-2:] for argv in run.argv("uv")] == [["validate", "0.0.1"]]
+
+
+def test_release_prepare_suggests_after_validating(tmp_path: Path) -> None:
+    run = run_step(
+        tmp_path,
+        "Validate the version against the tags and files",
+        [rule("uv", "release.py ")],
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 0
+    assert [argv[3:] for argv in run.argv("uv")] == [
+        ["validate", "0.0.1"],
+        ["suggest"],
+    ]
+
+
+@pytest.mark.parametrize("failing", ["bump", "check"])
+def test_release_prepare_fails_when_the_bump_or_its_check_fails(
+    tmp_path: Path, failing: str
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Bump the version files",
+        [rule("uv", f"release.py {failing}", rc=1), rule("uv", "release.py ")],
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 1
+
+
+def test_release_prepare_main_check_passes_at_the_dispatched_commit(
+    tmp_path: Path,
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Check that main has not moved",
+        [rule("gh", "commits/heads/main", out=SHA + "\n")],
+        GH_TOKEN=SECRET,
+    )
+    assert run.returncode == 0
+    assert run.argv("gh") == [
+        ["api", f"repos/{REPO}/commits/heads/main", "--jq", ".sha"]
+    ]
+
+
+@pytest.mark.parametrize("current", ["c" * 40 + "\n", "\n", SHA + "x\n"])
+def test_release_prepare_main_check_fails_when_main_moved(
+    tmp_path: Path, current: str
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Check that main has not moved",
+        [rule("gh", "commits/heads/main", out=current)],
+        GH_TOKEN=SECRET,
+    )
+    assert run.returncode == 1
+    assert run.stderr == "main moved; dispatch again (do not re-run)\n"
+
+
+def test_release_prepare_main_check_fails_when_the_api_fails(tmp_path: Path) -> None:
+    run = run_step(
+        tmp_path,
+        "Check that main has not moved",
+        [rule("gh", "commits/heads/main", err="HTTP 500", rc=1)],
+        GH_TOKEN=SECRET,
+    )
+    assert run.returncode == 1
+
+
+def test_release_prepare_creates_the_branch_at_the_dispatched_commit(
+    tmp_path: Path,
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Create the release branch",
+        [rule("gh", "git/refs", out="{}")],
+        GH_TOKEN=SECRET,
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 0
+    assert run.argv("gh") == [
+        [
+            "api",
+            "--method",
+            "POST",
+            f"repos/{REPO}/git/refs",
+            "-f",
+            "ref=refs/heads/release-prep/0.0.1",
+            "-f",
+            f"sha={SHA}",
+        ]
+    ]
+
+
+def test_release_prepare_branch_that_exists_asks_for_its_deletion(
+    tmp_path: Path,
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Create the release branch",
+        [rule("gh", "git/refs", err="gh: Reference already exists (HTTP 422)", rc=1)],
+        GH_TOKEN=SECRET,
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 1
+    assert "delete the stale release-prep branch first" in run.stderr
+
+
+def test_release_prepare_other_branch_failures_print_one_inert_line(
+    tmp_path: Path,
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Create the release branch",
+        [rule("gh", "git/refs", err="boom\r\n::error::injected (HTTP 500)\n", rc=1)],
+        GH_TOKEN=SECRET,
+        VERSION="0.0.1",
+    )
+    assert run.returncode == 1
+    assert "delete the stale" not in run.stderr
+    assert run.stderr.count("\n") == 1
+    assert "\r" not in run.stderr
+    assert no_command_lines(run.stderr)
+
+
+COMMIT_RULES = [
+    rule("uv", "commit-payload", out='{"query":"q"}\n'),
+    rule("gh", "api graphql", out=OID + "\n"),
+]
+
+
+def test_release_prepare_commits_the_payload_and_records_the_oid(
+    tmp_path: Path,
+) -> None:
+    run = run_step(
+        tmp_path, "Commit the bump", COMMIT_RULES, GH_TOKEN=SECRET, VERSION="0.0.1"
+    )
+    assert (run.returncode, run.output) == (0, f"oid={OID}\n")
+    assert run.argv("uv") == [
+        [
+            "run",
+            "--no-project",
+            "tools/scripts/release.py",
+            "commit-payload",
+            "--base",
+            SHA,
+            "--branch",
+            "release-prep/0.0.1",
+            "--version",
+            "0.0.1",
+        ]
+    ]
+    assert run.argv("gh") == [
+        [
+            "api",
+            "graphql",
+            "--input",
+            "-",
+            "--jq",
+            ".data.createCommitOnBranch.commit.oid",
+        ]
+    ]
+    assert [call["stdin"] for call in run.calls if call["tool"] == "gh"] == [
+        '{"query":"q"}\n'
+    ]
+
+
+def test_release_prepare_does_not_commit_when_the_payload_fails(tmp_path: Path) -> None:
+    # The payload tool fails while gh succeeds: only pipefail makes the step fail.
+    rules = [
+        rule("uv", "commit-payload", err="not a bump", rc=1),
+        rule("gh", "api graphql", out=OID + "\n"),
+    ]
+    run = run_step(tmp_path, "Commit the bump", rules, GH_TOKEN=SECRET, VERSION="0.0.1")
+    assert run.returncode != 0
+    assert run.output == ""
+
+
+@pytest.mark.parametrize(
+    "oid",
+    ["null\n", "\n", "B" * 40 + "\n", "b" * 39 + "\n", OID + "\n::set-output x::y\n"],
+)
+def test_release_prepare_rejects_an_invalid_object_id(tmp_path: Path, oid: str) -> None:
+    rules = [rule("uv", "commit-payload", out="{}"), rule("gh", "api graphql", out=oid)]
+    run = run_step(tmp_path, "Commit the bump", rules, GH_TOKEN=SECRET, VERSION="0.0.1")
+    assert run.returncode == 1
+    assert run.output == ""
+    assert run.stderr == "the commit has no valid object ID\n"
+
+
+def test_release_prepare_fails_when_the_graphql_call_fails(tmp_path: Path) -> None:
+    rules = [
+        rule("uv", "commit-payload", out="{}"),
+        rule("gh", "api graphql", err="gh: error", rc=1),
+    ]
+    run = run_step(tmp_path, "Commit the bump", rules, GH_TOKEN=SECRET, VERSION="0.0.1")
+    assert run.returncode == 1
+    assert run.output == ""
+
+
+def test_release_prepare_accepts_only_a_verified_commit(tmp_path: Path) -> None:
+    run = run_step(
+        tmp_path,
+        "Require a signed commit",
+        [rule("gh", f"commits/{OID}", out="true\n")],
+        GH_TOKEN=SECRET,
+        OID=OID,
+    )
+    assert run.returncode == 0
+    assert run.argv("gh") == [
+        ["api", f"repos/{REPO}/commits/{OID}", "--jq", ".commit.verification.verified"]
+    ]
+
+
+@pytest.mark.parametrize("verified", ["false\n", "\n", "null\n", "true\nfalse\n"])
+def test_release_prepare_rejects_an_unverified_commit(
+    tmp_path: Path, verified: str
+) -> None:
+    run = run_step(
+        tmp_path,
+        "Require a signed commit",
+        [rule("gh", "commits/", out=verified)],
+        GH_TOKEN=SECRET,
+        OID=OID,
+    )
+    assert run.returncode == 1
+    assert run.stderr == "GitHub did not sign the release commit\n"
+
+
+PR_RULES = [
+    rule("uv", "suggest --format markdown", out="## Commits\n\nSuggested bump: none\n"),
+    rule("gh", "pr create", out=PR_URL + "\n"),
+]
+
+
+def test_release_prepare_opens_the_pull_request_as_a_draft(tmp_path: Path) -> None:
+    run = run_step(
+        tmp_path,
+        "Open the draft pull request",
+        PR_RULES,
+        GH_TOKEN=SECRET,
+        VERSION="0.0.1",
+    )
+    assert (run.returncode, run.output) == (0, f"url={PR_URL}\n")
+    body = run.temp / "body.md"
+    assert body.read_text() == (
+        "Prepares release 0.0.1. Mark this PR ready, merge it, then dispatch "
+        "Release Promote with the same version.\n\n"
+        "## Commits\n\nSuggested bump: none\n"
+    )
+    # commit-payload would reject a file left in the checkout.
+    assert list(run.workdir.iterdir()) == []
+    assert run.argv("gh") == [
+        [
+            "pr",
+            "create",
+            "--repo",
+            REPO,
+            "--draft",
+            "--base",
+            "main",
+            "--head",
+            "release-prep/0.0.1",
+            "--title",
+            "chore(release): 0.0.1",
+            "--body-file",
+            str(body),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "https://github.com/other/repo/pull/7\n",
+        PR_URL + "/files\n",
+        PR_URL + "x\n",
+        "http://github.com/agent-director/platform/pull/7\n",
+        "\n",
+        "warning\n" + PR_URL + "\n",
+        PR_URL + "\n::set-output name=x::y\n",
+    ],
+)
+def test_release_prepare_records_only_a_pull_request_url_of_this_repository(
+    tmp_path: Path, printed: str
+) -> None:
+    rules = [PR_RULES[0], rule("gh", "pr create", out=printed)]
+    run = run_step(
+        tmp_path, "Open the draft pull request", rules, GH_TOKEN=SECRET, VERSION="0.0.1"
+    )
+    assert run.returncode == 1
+    assert run.output == ""
+    assert run.stderr == "gh printed an unexpected pull request URL\n"
+
+
+def test_release_prepare_does_not_open_a_pull_request_without_a_body(
+    tmp_path: Path,
+) -> None:
+    rules = [rule("uv", "suggest", err="no", rc=1), PR_RULES[1]]
+    run = run_step(
+        tmp_path, "Open the draft pull request", rules, GH_TOKEN=SECRET, VERSION="0.0.1"
+    )
+    assert run.returncode == 1
+    assert run.argv("gh") == []
+
+
+DIFF_RULES = [
+    rule("uv", "check --list-files", out="apps/ui/package.json\npyproject.toml\n")
+]
+
+
+def run_diff(tmp_path: Path, files: str) -> StepRun:
+    return run_step(
+        tmp_path,
+        "Check the pull request changes only version files",
+        [*DIFF_RULES, rule("gh", "pr diff", out=files)],
+        GH_TOKEN=SECRET,
+        PR_URL=PR_URL,
+    )
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        "pyproject.toml\n",
+        "apps/ui/package.json\nuv.lock\n",
+        "apps/ui/package.json\npyproject.toml\nuv.lock\n",
+    ],
+)
+def test_release_prepare_accepts_a_subset_of_the_version_files_and_the_lock(
+    tmp_path: Path, files: str
+) -> None:
+    run = run_diff(tmp_path, files)
+    assert (run.returncode, run.stderr) == (0, "")
+    assert run.argv("gh") == [["pr", "diff", PR_URL, "--repo", REPO, "--name-only"]]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        "",
+        "README.md\n",
+        "pyproject.toml\nREADME.md\n",
+        "pyproject.toml\nuv.lock\nuv.lock.bak\n",
+        "pyproject.toml\n::error::x\n",
+    ],
+)
+def test_release_prepare_rejects_any_other_file_in_the_pull_request(
+    tmp_path: Path, files: str
+) -> None:
+    run = run_diff(tmp_path, files)
+    assert run.returncode == 1
+    assert no_command_lines(run.stderr)
+    assert "\r" not in run.stderr
+
+
+def test_release_prepare_names_unexpected_files_after_a_prefix(tmp_path: Path) -> None:
+    run = run_diff(tmp_path, "pyproject.toml\n::error::x\nREADME.md\n")
+    assert run.stderr.splitlines() == [
+        "unexpected file: ::error::x",
+        "unexpected file: README.md",
+    ]
+
+
+def run_cleanup(tmp_path: Path, url: str, rules: Sequence[dict[str, Any]]) -> StepRun:
+    return run_step(
+        tmp_path,
+        "Undo a failed preparation",
+        rules,
+        GH_TOKEN=SECRET,
+        PR_URL=url,
+        VERSION="0.0.1",
+    )
+
+
+DELETE_ARGV = [
+    "api",
+    "--method",
+    "DELETE",
+    f"repos/{REPO}/git/refs/heads/release-prep/0.0.1",
+]
+
+
+def test_release_prepare_cleanup_closes_its_pull_request_and_deletes_its_branch(
+    tmp_path: Path,
+) -> None:
+    run = run_cleanup(tmp_path, PR_URL, [rule("gh", "pr close"), rule("gh", "DELETE")])
+    assert run.returncode == 0
+    assert run.argv("gh") == [
+        [
+            "pr",
+            "close",
+            PR_URL,
+            "--repo",
+            REPO,
+            "--comment",
+            "release-prepare failed verification; re-dispatch",
+        ],
+        DELETE_ARGV,
+    ]
+
+
+def test_release_prepare_cleanup_closes_no_pull_request_that_was_not_opened(
+    tmp_path: Path,
+) -> None:
+    run = run_cleanup(tmp_path, "", [rule("gh", "DELETE")])
+    assert run.returncode == 0
+    assert run.argv("gh") == [DELETE_ARGV]
+
+
+@pytest.mark.parametrize("failing", ["pr close", "DELETE"])
+def test_release_prepare_cleanup_still_deletes_the_branch_and_reports_failure(
+    tmp_path: Path, failing: str
+) -> None:
+    rules = [rule("gh", failing, err="no", rc=1), rule("gh", "")]
+    run = run_cleanup(tmp_path, PR_URL, rules)
+    assert run.returncode == 1
+    assert run.argv("gh")[-1] == DELETE_ARGV
 
 
 # --- Integration registry mode -------------------------------------------------

@@ -6,6 +6,7 @@
 """Discover, check, bump and validate the platform's lockstep release version."""
 
 import argparse
+import base64
 import fnmatch
 import functools
 import importlib.util
@@ -1108,6 +1109,64 @@ def resolve_release_commit(root: Path, version: str, ref: str) -> str:
     return sha
 
 
+def changed_paths(root: Path) -> list[str]:
+    """Paths of the working tree that differ from HEAD; an untracked file is an error."""
+    status = git_bytes(
+        root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ).decode("utf-8")
+    paths: list[str] = []
+    for entry in filter(None, status.split("\0")):
+        # `XY <path>`
+        code, path = entry[:2], entry[3:]
+        if code == "??":
+            raise ReleaseError(f"untracked file {one_line(path)}")
+        paths.append(path)
+    return paths
+
+
+def commit_payload(root: Path, base: str, branch: str, version: str) -> dict[str, Any]:
+    """The GraphQL request that commits the working tree's version bump onto ``branch``.
+
+    The working tree must be ``base`` plus exactly what `bump <version>` writes,
+    judged by the comparison a release commit has to pass.
+    """
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    if not repository:
+        raise ReleaseError("GITHUB_REPOSITORY is not set")
+    if git(root, "rev-parse", "HEAD").strip() != base:
+        raise ReleaseError(f"HEAD is not {base}")
+    changed = sorted(set(changed_paths(root)))
+    tree = WorkingTree(root)
+    require_version_bump_only(GitCommit(root, base), tree, changed, version)
+    additions = [
+        {"path": path, "contents": base64.b64encode(tree.read_bytes(path)).decode()}
+        for path in changed
+    ]
+    return {
+        "query": (
+            "mutation($input: CreateCommitOnBranchInput!)"
+            "{createCommitOnBranch(input:$input){commit{oid}}}"
+        ),
+        "variables": {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": repository,
+                    "branchName": branch,
+                },
+                "expectedHeadOid": base,
+                "message": {"headline": f"chore(release): {version}"},
+                "fileChanges": {"additions": additions},
+            }
+        },
+    }
+
+
 def tag_plan(version: str, images: Sequence[Image]) -> list[tuple[Image, list[str]]]:
     """The tags each image gets: the version, plus ``<upstream>-platform.<version>``."""
     return [
@@ -1291,6 +1350,10 @@ def format_field(field: VersionField, value: str | None) -> str:
 
 
 def command_check(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    if args.list_files:
+        paths = sorted({field.path for field in version_files(WorkingTree(root))})
+        print("".join(f"{path}\n" for path in paths), end="")
+        return 0
     values = read_versions(WorkingTree(root))
     expected = cast(str | None, args.version)
     if expected is None:
@@ -1378,6 +1441,19 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
     # Below 1.0.0 a breaking change bumps MINOR.
     if level == "major" and base[0] == 0:
         level = "minor"
+    suggestion = "none" if level is None else f"{level} ({apply_bump(base, level)})"
+    if args.format == "markdown":
+        # Every subject sits in a code span, so no marker is needed for the PR body.
+        heading = f"## Commits since {previous_tag}" if previous_tag else "## Commits"
+        shown = commits[:FIRST_RELEASE_CHANGES]
+        lines = [
+            f"- {md_code(commit.subject)} ({commit.sha[:7]}, {commit_level or 'none'})"
+            for commit, commit_level in zip(shown, levels, strict=False)
+        ]
+        if len(shown) < len(commits):
+            lines.append(f"...and {len(commits) - len(shown)} more")
+        print(f"{heading}\n\n" + "\n".join(lines) + f"\n\nSuggested bump: {suggestion}")
+        return 0
     # Subjects are untrusted: the stop-commands block hides workflow commands in them.
     token = secrets.token_hex(16)
     print(f"::stop-commands::{token}")
@@ -1385,10 +1461,7 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
         print(f"{commit.sha[:7]} [{commit_level or 'none'}] {commit.subject}")
     print(f"::{token}::")
     print(f"commits since {previous_tag or 'the beginning'}: {len(commits)}")
-    if level is None:
-        print("suggested bump: none")
-    else:
-        print(f"suggested bump: {level} ({apply_bump(base, level)})")
+    print(f"suggested bump: {suggestion}")
     return 0
 
 
@@ -1473,6 +1546,22 @@ def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
+def command_commit_payload(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    payload = commit_payload(root, args.base, args.branch, args.version)
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
+BRANCH_NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+
+
+def branch_argument(text: str) -> str:
+    """A short branch name: no ``refs/`` prefix, no whitespace or odd characters."""
+    if BRANCH_NAME.fullmatch(text) is None or text.startswith("refs/"):
+        raise argparse.ArgumentTypeError(f"not a short branch name: {text!r}")
+    return text
+
+
 def sha_argument(text: str) -> str:
     if SHA40.fullmatch(text) is None:
         raise argparse.ArgumentTypeError(
@@ -1489,7 +1578,13 @@ def build_parser() -> argparse.ArgumentParser:
         "check", help="report version fields that differ (exit 1 on any mismatch)"
     )
     check.add_argument("--version", type=version_argument, help="expected X.Y.Z")
-    check.add_argument("--format", choices=["text", "json"], default="text")
+    check.add_argument("--format", choices=["text", "json"])
+    check.add_argument(
+        "--list-files",
+        action="store_true",
+        help="print the version-file paths without reading their values "
+        "(not with --version or --format)",
+    )
     check.set_defaults(run=command_check)
 
     bump = commands.add_parser("bump", help="set every version field and uv.lock")
@@ -1512,6 +1607,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     suggest = commands.add_parser(
         "suggest", help="suggest the next bump from commits since the latest tag"
+    )
+    suggest.add_argument(
+        "--format",
+        choices=["text", "markdown"],
+        default="text",
+        help="markdown is a PR-body section; text is for logs",
     )
     suggest.set_defaults(run=command_suggest)
 
@@ -1598,6 +1699,15 @@ def build_parser() -> argparse.ArgumentParser:
     notes.add_argument("--exercised", type=Path, required=True)
     notes.add_argument("--out", type=Path, required=True)
     notes.set_defaults(run=command_notes)
+
+    payload = commands.add_parser(
+        "commit-payload",
+        help="print the GraphQL request that commits the working tree's version bump",
+    )
+    payload.add_argument("--base", type=sha_argument, required=True)
+    payload.add_argument("--branch", type=branch_argument, required=True)
+    payload.add_argument("--version", type=version_argument, required=True)
+    payload.set_defaults(run=command_commit_payload)
     return parser
 
 
@@ -1607,7 +1717,14 @@ def main(
     root: Path = ROOT,
     runner: Runner = run_tool,
 ) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (
+        args.command == "check"
+        and args.list_files
+        and (args.version is not None or args.format is not None)
+    ):
+        parser.error("--list-files excludes --version and --format")
     handler: Handler = args.run
     try:
         return handler(args, root, runner)

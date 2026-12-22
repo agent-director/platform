@@ -1,5 +1,6 @@
 """Unit tests for tools/scripts/release.py on fixture trees and fixture git repos."""
 
+import base64
 import difflib
 import hashlib
 import itertools
@@ -944,6 +945,136 @@ def test_changes_follow_the_first_parent_chain_and_keep_bodies(repo: Path) -> No
     assert found[1].body.startswith("BREAKING CHANGE: details\nsecond line")
     assert found[2].sha == base
     assert all(release.SHA40.fullmatch(c.sha) for c in found)
+
+
+def suggest_markdown(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> tuple[list[str], str]:
+    capsys.readouterr()
+    assert release.main(["suggest", "--format", "markdown"], root=repo) == 0
+    captured = capsys.readouterr()
+    return captured.out.splitlines(), captured.err
+
+
+def test_suggest_markdown_has_no_stop_commands_markers(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "feat: one")
+    lines, err = suggest_markdown(repo, capsys)
+    assert not any("::" in line for line in lines)
+    assert err == ""
+    assert lines[0] == "## Commits"
+    assert lines[-1] == "Suggested bump: minor (0.1.0)"
+
+
+def test_suggest_markdown_puts_every_subject_in_a_code_span(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subjects = [
+        "fix: @user see #1 https://example.com [x](y)",
+        "fix: a | b `tick` ``two``",
+        "fix: ::set-output name=x::y",
+    ]
+    for subject in subjects:
+        commit(repo, subject)
+    lines, _ = suggest_markdown(repo, capsys)
+    bullets = [line for line in lines if line.startswith("- ")]
+    assert len(bullets) == len(subjects) + 1
+    for subject in subjects:
+        (bullet,) = (line for line in bullets if release.md_code(subject) in line)
+        assert bullet.startswith(f"- {release.md_code(subject)} (")
+    # Nothing outside a code span may reach the rendered text.
+    stripped = [
+        re.sub(r"(`+)(?:(?!\1).)+?\1", "", line, flags=re.DOTALL) for line in bullets
+    ]
+    assert not any(re.search(r"[@#:\[]|https?", line) for line in stripped)
+
+
+def test_suggest_markdown_names_the_previous_tag_and_each_level(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "feat!: before the tag")
+    tag(repo, "v0.1.0")
+    commit(repo, "fix: one")
+    commit(repo, "docs: two")
+    lines, _ = suggest_markdown(repo, capsys)
+    assert lines[0] == "## Commits since v0.1.0"
+    assert [line.split("(")[-1].rstrip(")").split(", ")[-1] for line in lines[2:4]] == [
+        "none",
+        "patch",
+    ]
+    assert lines[-1] == "Suggested bump: patch (0.1.1)"
+    assert not any("before the tag" in line for line in lines)
+
+
+def test_suggest_markdown_caps_a_long_history(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The baseline commit and the imported ones.
+    fast_import(repo, release.FIRST_RELEASE_CHANGES + 20)
+    lines, _ = suggest_markdown(repo, capsys)
+    assert sum(line.startswith("- ") for line in lines) == release.FIRST_RELEASE_CHANGES
+    assert "...and 21 more" in lines
+    assert lines[-1] == "Suggested bump: patch (0.0.1)"
+
+
+def test_suggest_rejects_an_unknown_format(repo: Path) -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main(["suggest", "--format", "html"], root=repo)
+    assert raised.value.code == 2
+
+
+def test_check_list_files_prints_the_sorted_unique_version_file_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path)
+    # Every discovered file is named once, although a chart has two fields.
+    defined = [
+        "apps/core/pyproject.toml",
+        "apps/ui/package.json",
+        "charts/platform/Chart.yaml",
+        "charts/substrate/Chart.yaml",
+        "libs/a/pyproject.toml",
+        "libs/b/pyproject.toml",
+        "package.json",
+        "pyproject.toml",
+    ]
+    assert release.main(["check", "--list-files"], root=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert out == "".join(f"{path}\n" for path in defined)
+    fields = len(version_files(WorkingTree(tmp_path)))
+    assert fields > len(defined)
+
+
+def test_check_list_files_does_not_compare_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path, root_package_version=False)
+    write(
+        tmp_path, "libs/a/pyproject.toml", '[project]\nname = "a"\nversion = "9.9.9"\n'
+    )
+    assert release.main(["check", "--list-files"], root=tmp_path) == 0
+    assert "libs/a/pyproject.toml\n" in capsys.readouterr().out.splitlines(True)
+
+
+def test_check_list_files_matches_the_real_tree(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert release.main(["check", "--list-files"], root=ROOT) == 0
+    expected = sorted({field.path for field in read_versions(WorkingTree(ROOT))})
+    assert capsys.readouterr().out.splitlines() == expected
+
+
+@pytest.mark.parametrize(
+    "extra", [["--version", "0.0.1"], ["--format", "json"], ["--format", "text"]]
+)
+def test_check_list_files_excludes_version_and_format(
+    tmp_path: Path, extra: list[str]
+) -> None:
+    make_tree(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        release.main(["check", "--list-files", *extra], root=tmp_path)
+    assert raised.value.code == 2
 
 
 # --- Nx inputs ---------------------------------------------------------------
@@ -2482,6 +2613,260 @@ def test_git_commit_reports_git_file_modes(repo: Path) -> None:
     assert tree.mode("package.json") == "100644"
     assert tree.mode("missing") is None
     assert tree.exists("script") and tree.glob("charts/*/Chart.yaml")
+
+
+# --- commit-payload ------------------------------------------------------------
+
+BRANCH = "release-prep/0.0.1"
+
+
+@pytest.fixture
+def payload_repo(lock_repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose working tree holds the bump to 0.0.1, ready to be committed."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "agent-director/platform")
+    write(lock_repo, ".gitignore", ".cache/\n")
+    write(lock_repo, "README.md", "readme\n")
+    git(lock_repo, "add", ".")
+    commit(lock_repo, "chore: adds a readme")
+    bumped_working_tree(lock_repo)
+    return lock_repo
+
+
+def run_payload(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    base: str | None = None,
+    version: str = "0.0.1",
+    branch: str = BRANCH,
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(
+        [
+            "commit-payload",
+            "--base",
+            base or head(root),
+            "--branch",
+            branch,
+            "--version",
+            version,
+        ],
+        root=root,
+    )
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_commit_payload_is_the_graphql_request_for_the_bump(
+    payload_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run_payload(payload_repo, capsys)
+    assert (code, err) == (0, "")
+    assert out.count("\n") == 1
+    body = json.loads(out)
+    assert set(body) == {"query", "variables"}
+    assert body["query"] == (
+        "mutation($input: CreateCommitOnBranchInput!)"
+        "{createCommitOnBranch(input:$input){commit{oid}}}"
+    )
+    request = body["variables"]["input"]
+    assert request["branch"] == {
+        "repositoryNameWithOwner": "agent-director/platform",
+        "branchName": BRANCH,
+    }
+    assert request["expectedHeadOid"] == head(payload_repo)
+    assert request["message"] == {"headline": "chore(release): 0.0.1"}
+    additions = request["fileChanges"]["additions"]
+    assert set(request["fileChanges"]) == {"additions"}
+    paths = [addition["path"] for addition in additions]
+    assert paths == sorted(paths)
+    version_paths = {f.path for f in version_files(WorkingTree(payload_repo))}
+    assert set(paths) == version_paths | {"uv.lock"}
+    for addition in additions:
+        assert set(addition) == {"path", "contents"}
+        data = base64.b64decode(addition["contents"], validate=True)
+        assert data == (payload_repo / addition["path"]).read_bytes()
+
+
+def test_commit_payload_only_adds_the_files_that_changed(
+    payload_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A version file that already holds the version is not part of the commit.
+    git(payload_repo, "add", "libs/a/pyproject.toml")
+    commit(payload_repo, "chore: sets one package early")
+    _, out, _ = run_payload(payload_repo, capsys)
+    paths = [
+        addition["path"]
+        for addition in json.loads(out)["variables"]["input"]["fileChanges"][
+            "additions"
+        ]
+    ]
+    assert "libs/a/pyproject.toml" not in paths
+    assert "libs/b/pyproject.toml" in paths
+
+
+def test_commit_payload_ignores_ignored_files(
+    payload_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(payload_repo, ".cache/scratch.txt", "x\n")
+    assert run_payload(payload_repo, capsys)[0] == 0
+
+
+def test_commit_payload_requires_the_repository(
+    payload_repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GITHUB_REPOSITORY")
+    code, out, err = run_payload(payload_repo, capsys)
+    assert (code, out) == (1, "")
+    assert "GITHUB_REPOSITORY" in err
+
+
+def test_commit_payload_requires_the_working_tree_to_sit_on_the_base(
+    payload_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(payload_repo)
+    commit(payload_repo, "chore: moves on")
+    code, out, err = run_payload(payload_repo, capsys, base=base)
+    assert (code, out) == (1, "")
+    assert base in err
+
+
+def edit_file(path: str, text: str) -> Callable[[Path], None]:
+    def edit(root: Path) -> None:
+        target = root / path
+        target.write_text(target.read_text() + text)
+
+    return edit
+
+
+def add_untracked(root: Path) -> None:
+    write(root, "new.txt", "x\n")
+
+
+def stage_new_file(root: Path) -> None:
+    write(root, "new.txt", "x\n")
+    git(root, "add", "new.txt")
+
+
+def delete_readme(root: Path) -> None:
+    (root / "README.md").unlink()
+
+
+def revert_bump(root: Path) -> None:
+    git(root, "checkout", "--", ".")
+
+
+def make_executable(root: Path) -> None:
+    (root / "libs/a/pyproject.toml").chmod(0o755)
+
+
+def make_symlink(root: Path) -> None:
+    # In an ignored directory, so that only the link itself is a change.
+    target = root / ".cache/elsewhere"
+    target.parent.mkdir()
+    target.write_bytes((root / "uv.lock").read_bytes())
+    (root / "uv.lock").unlink()
+    (root / "uv.lock").symlink_to(target)
+
+
+def swap_lock(root: Path) -> None:
+    write(root, "uv.lock", lock_text("0.0.1", requests_version="9.9.9"))
+
+
+def add_gitlink(root: Path) -> None:
+    git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/x")
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        edit_file("README.md", "changed\n"),
+        add_untracked,
+        stage_new_file,
+        delete_readme,
+        revert_bump,
+        edit_file("apps/ui/package.json", "\n"),
+        edit_file("libs/a/pyproject.toml", '\n[build-system]\nrequires = ["evil"]\n'),
+        swap_lock,
+        make_executable,
+        make_symlink,
+        add_gitlink,
+    ],
+    ids=[
+        "extra modified file",
+        "untracked file",
+        "staged new file",
+        "deleted file",
+        "empty diff",
+        "edit inside a version file",
+        "build-system edit",
+        "non-version lock change",
+        "executable bit",
+        "symlink",
+        "gitlink",
+    ],
+)
+def test_commit_payload_rejects_a_working_tree_that_is_more_than_the_bump(
+    payload_repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    spoil: Callable[[Path], None],
+) -> None:
+    spoil(payload_repo)
+    code, out, err = run_payload(payload_repo, capsys)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ") and err.count("\n") == 1
+
+
+def test_commit_payload_rejects_a_version_that_differs_from_the_files(
+    payload_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run_payload(payload_repo, capsys, version="0.0.2")
+    assert (code, out) == (1, "")
+    assert "bump 0.0.2" in err
+
+
+def test_commit_payload_shares_the_release_commit_comparison(
+    payload_repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, object, list[str], str]] = []
+
+    def stop(
+        before: release.Source, after: release.Source, changed: Sequence[str], v: str
+    ) -> None:
+        calls.append((before, after, sorted(changed), v))
+        raise release.ReleaseError("compared")
+
+    monkeypatch.setattr(release, "require_version_bump_only", stop)
+    code, _, err = run_payload(payload_repo, capsys)
+    assert (code, err) == (1, "release: compared\n")
+    (before, after, changed, version) = calls[0]
+    assert isinstance(before, GitCommit) and before.sha == head(payload_repo)
+    assert isinstance(after, WorkingTree)
+    assert version == "0.0.1"
+    assert "uv.lock" in changed and "README.md" not in changed
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--base", "abc", "--branch", BRANCH, "--version", "0.0.1"],
+        ["--base", "a" * 40, "--branch", "refs/heads/x", "--version", "0.0.1"],
+        ["--base", "a" * 40, "--branch", "", "--version", "0.0.1"],
+        ["--base", "a" * 40, "--branch", "a b", "--version", "0.0.1"],
+        ["--base", "a" * 40, "--branch", BRANCH, "--version", "1.0"],
+        ["--branch", BRANCH, "--version", "0.0.1"],
+    ],
+)
+def test_commit_payload_arguments_are_usage_errors(
+    payload_repo: Path, argv: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main(["commit-payload", *argv], root=payload_repo)
+    assert raised.value.code == 2
 
 
 # --- images plan -----------------------------------------------------------------
