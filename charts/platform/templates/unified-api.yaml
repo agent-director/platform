@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: unified-api
-          image: "{{ .Values.unifiedApi.image.repository }}:{{ .Values.unifiedApi.image.tag }}"
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.unifiedApi.image "root" $) | quote }}
           imagePullPolicy: {{ .Values.unifiedApi.image.pullPolicy }}
           securityContext:
             readOnlyRootFilesystem: true

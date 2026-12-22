@@ -51,7 +51,7 @@ spec:
       {{- end }}
       containers:
       - name: atecontroller
-        image: "{{ .Values.atecontroller.image.repository }}:{{ .Values.atecontroller.image.tag | default .Values.global.image.tag | default "latest" }}"
+        image: "{{ .Values.atecontroller.image.repository }}:{{ .Values.atecontroller.image.tag | default .Values.global.image.tag | default $.Chart.AppVersion }}"
         imagePullPolicy: {{ .Values.atecontroller.image.pullPolicy | default "Always" }}
         securityContext:
           allowPrivilegeEscalation: false

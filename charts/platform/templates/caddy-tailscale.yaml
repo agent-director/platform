@@ -37,7 +37,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: caddy
-          image: "{{ .Values.caddyTailscale.image.repository }}:{{ .Values.caddyTailscale.image.tag }}"
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.caddyTailscale.image "root" $) | quote }}
           imagePullPolicy: {{ .Values.caddyTailscale.image.pullPolicy }}
           env:
             - name: TS_USERSPACE

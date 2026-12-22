@@ -1813,7 +1813,10 @@ def test_substrate_metadata_matches_selected_source_version(chart_dir: str) -> N
     ).read_text()
     selected = re.search(r"^ARG AGENT_SUBSTRATE_VERSION=(\S+)$", source, re.MULTILINE)
     assert selected is not None
-    assert metadata["appVersion"] == selected.group(1).removeprefix("v")
+    assert metadata["annotations"][
+        "agent-director.io/upstream-version"
+    ] == selected.group(1).removeprefix("v")
+    assert metadata["appVersion"] == metadata["version"]
 
 
 def test_provider_spilo_identity_can_read_group_owned_tls(chart_dir: str) -> None:

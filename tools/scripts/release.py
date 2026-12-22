@@ -1,0 +1,2417 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Release logic of the platform: versions, the image build matrix, promotion and scans."""
+
+import argparse
+import base64
+import fnmatch
+import functools
+import importlib.util
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, Protocol, cast
+
+ROOT = Path(__file__).resolve().parents[2]
+SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+REGISTRY = "ghcr.io/agent-director"
+REPOSITORY = "agent-director/platform"
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/_build-scan-push.yml"
+PLATFORM = "linux/amd64"
+# Git modes of a regular file.
+FILE_MODES = {"100644", "100755"}
+# Spelled out because `origin/main` alone is looked up in refs/tags first, so a tag of
+# that name would replace the branch.
+MAIN_REF = "refs/remotes/origin/main"
+
+# Chart values must be in exactly this form (unquoted version, quoted appVersion);
+# the captured group is the value, so a bump replaces only it.
+CHART_PATTERNS = {
+    "version": re.compile(r"^version: ([^\s\"'#]+)$", re.MULTILINE),
+    "appVersion": re.compile(r'^appVersion: "([^"\n]*)"$', re.MULTILINE),
+}
+CHART_FORMS = {"version": "`version: X.Y.Z`", "appVersion": '`appVersion: "X.Y.Z"`'}
+# Any top-level line that mentions the key, whether the key is quoted or not and
+# whatever follows the colon.
+CHART_KEYS = {
+    key: re.compile(rf"""^["']?{key}["']?\s*:""", re.MULTILINE)
+    for key in CHART_PATTERNS
+}
+PYPROJECT_VERSION = re.compile(r'^version = "([^"\n]*)"$', re.MULTILINE)
+PROJECT_HEADER = re.compile(r"^\[project\][ \t]*$", re.MULTILINE)
+TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
+PNPM_HEADER = re.compile(r"packages:[ \t]*(#.*)?")
+PNPM_KEY = re.compile(r"""["']?packages["']?\s*:""")
+PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
+
+CONVENTIONAL_SUBJECT = re.compile(
+    r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
+)
+BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+CI_SKIP_DIRECTIVE = re.compile(
+    r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE
+)
+
+MAX_MATRIX_ENTRIES = 250
+FIRST_RELEASE_CHANGES = 200
+
+REVISION_LABEL = "org.opencontainers.image.revision"
+STATUS_LABEL = "io.agent-director.status"
+UPSTREAM_LABEL = "io.agent-director.upstream-version"
+SUBSTRATE_DOCKERFILE = "images/agent-substrate/Dockerfile"
+SUBSTRATE_ARG = re.compile(r"^ARG AGENT_SUBSTRATE_VERSION=(\S+)[ \t]*$", re.MULTILINE)
+# The upstream version becomes part of an image tag.
+UPSTREAM_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,99}")
+
+Bump = Literal["major", "minor", "patch"]
+Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+Handler = Callable[[argparse.Namespace, Path, Runner], int]
+
+
+class ReleaseError(ValueError):
+    """An operational failure that is reported on one line and exits 1."""
+
+
+def one_line(text: str) -> str:
+    """Escape CR, LF and other control characters.
+
+    The Actions runner parses workflow commands from stdout and stderr, so
+    untrusted text must never start a new line.
+    """
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
+
+
+def run_tool(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run a mise-pinned tool from the repository root without raising on failure."""
+    return subprocess.run(
+        ["mise", "exec", "--", *argv],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def git_bytes(root: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise ReleaseError(f"git {args[0]} failed: {detail}")
+    return result.stdout
+
+
+def git(root: Path, *args: str) -> str:
+    return git_bytes(root, *args).decode("utf-8")
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    match = SEMVER.fullmatch(text)
+    if match is None:
+        raise ValueError(f"not a strict X.Y.Z version: {text!r}")
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
+
+
+def version_argument(text: str) -> str:
+    try:
+        parse_version(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return text
+
+
+# --- Sources and versions ---------------------------------------------------
+
+
+class Source(ABC):
+    """Read-only view of a repository tree; paths are repo-relative POSIX."""
+
+    @abstractmethod
+    def read_bytes(self, path: str) -> bytes: ...
+
+    @abstractmethod
+    def glob(self, pattern: str) -> list[str]:
+        """Sorted files matching ``pattern`` segment by segment (no ``**``)."""
+
+    @abstractmethod
+    def exists(self, path: str) -> bool: ...
+
+    @abstractmethod
+    def mode(self, path: str) -> str | None:
+        """The git mode of ``path`` (``100644``, ``100755``, ``120000``...), None if absent."""
+
+    def read_text(self, path: str) -> str:
+        # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
+        return self.read_bytes(path).decode("utf-8")
+
+
+def match_files(files: Sequence[str], pattern: str) -> list[str]:
+    # PurePosixPath.match anchors on the right and full_match needs Python 3.13.
+    segments = pattern.split("/")
+    return sorted(
+        file
+        for file in files
+        if len(parts := file.split("/")) == len(segments)
+        and all(
+            fnmatch.fnmatchcase(part, segment)
+            for part, segment in zip(parts, segments, strict=True)
+        )
+    )
+
+
+class WorkingTree(Source):
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def read_bytes(self, path: str) -> bytes:
+        return (self.root / path).read_bytes()
+
+    def glob(self, pattern: str) -> list[str]:
+        return sorted(
+            match.relative_to(self.root).as_posix()
+            for match in self.root.glob(pattern)
+            if match.is_file()
+        )
+
+    def exists(self, path: str) -> bool:
+        return (self.root / path).is_file()
+
+    def mode(self, path: str) -> str | None:
+        try:
+            status = (self.root / path).lstat().st_mode
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(status):
+            return "120000"
+        if stat.S_ISREG(status):
+            return "100755" if status & stat.S_IXUSR else "100644"
+        return f"{stat.S_IFMT(status):o}"
+
+
+@functools.lru_cache(maxsize=2048)
+def commit_blob(root: Path, sha: str, path: str) -> bytes:
+    """A file of a commit, read once: the key is a full SHA, whose content never changes."""
+    return git_bytes(root, "show", f"{sha}:{path}")
+
+
+class GitCommit(Source):
+    def __init__(self, root: Path, sha: str) -> None:
+        # A leading dash would be read as a git option.
+        if sha.startswith("-"):
+            raise ValueError(f"invalid revision {sha!r}")
+        self.root = root
+        self.sha = sha
+        self._modes: dict[str, str] | None = None
+
+    def _tree(self) -> dict[str, str]:
+        """Map every path of the commit to its mode, read once."""
+        if self._modes is None:
+            listing = git_bytes(self.root, "ls-tree", "-r", "-z", self.sha)
+            modes: dict[str, str] = {}
+            for entry in listing.decode("utf-8").split("\0"):
+                # `<mode> <type> <object>\t<path>`
+                fields, tab, path = entry.partition("\t")
+                if tab:
+                    modes[path] = fields.split(" ", 1)[0]
+            self._modes = modes
+        return self._modes
+
+    def read_bytes(self, path: str) -> bytes:
+        if path not in self._tree():
+            raise FileNotFoundError(f"{path} is not in {self.sha}")
+        # A name such as HEAD or a branch can move, so only a full SHA is cached.
+        if SHA40.fullmatch(self.sha):
+            return commit_blob(self.root, self.sha, path)
+        return git_bytes(self.root, "show", f"{self.sha}:{path}")
+
+    def glob(self, pattern: str) -> list[str]:
+        return match_files(sorted(self._tree()), pattern)
+
+    def exists(self, path: str) -> bool:
+        return path in self._tree()
+
+    def mode(self, path: str) -> str | None:
+        return self._tree().get(path)
+
+
+@dataclass(frozen=True, order=True)
+class VersionField:
+    path: str
+    kind: str  # "pyproject", "package-json" or "chart"
+    key: str  # "project.version", "version" or "appVersion"
+
+
+def lookup(data: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(data, dict) or key not in data:
+            return None
+        data = cast(dict[str, object], data)[key]
+    return data
+
+
+def load_toml(source: Source, path: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(source.read_text(path))
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def load_json_object(path: str, text: str) -> dict[str, Any]:
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{path}: duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    data = json.loads(text, object_pairs_hook=reject_duplicates)
+    if isinstance(data, dict):
+        return cast(dict[str, Any], data)
+    raise ValueError(f"{path}: expected a JSON object")
+
+
+def pnpm_packages(text: str) -> list[str]:
+    """List the top-level ``packages:`` block entries; other lists are ignored.
+
+    Any other form of the ``packages`` key (inline list, quoted key, anchor) or an
+    empty block raises, because dropping the packages would hide their versions.
+    """
+    packages: list[str] = []
+    seen_header = False
+    in_block = False
+    for line in text.splitlines():
+        if PNPM_HEADER.fullmatch(line):
+            if seen_header:
+                raise ValueError("pnpm-workspace.yaml: more than one packages key")
+            seen_header = in_block = True
+        elif PNPM_KEY.match(line):
+            raise ValueError(
+                "pnpm-workspace.yaml: unsupported form of the packages key"
+            )
+        elif not in_block or not line.strip() or line.lstrip().startswith("#"):
+            continue
+        elif (entry := PNPM_PACKAGE.fullmatch(line)) is not None:
+            packages.append(entry[1])
+        else:
+            in_block = False
+    if seen_header and not packages:
+        raise ValueError("pnpm-workspace.yaml: the packages key lists no packages")
+    return packages
+
+
+def member_files(
+    source: Source, entries: Sequence[str], filename: str, workspace: str
+) -> list[str]:
+    files: list[str] = []
+    for entry in entries:
+        directory = PurePosixPath(entry)
+        if directory.is_absolute() or ".." in directory.parts:
+            raise ValueError(f"{workspace} member {entry!r} is outside the repository")
+        matches = source.glob(f"{directory}/{filename}")
+        if not matches:
+            raise ValueError(f"{workspace} member {entry!r} has no {filename}")
+        files.extend(matches)
+    return files
+
+
+def version_files(source: Source) -> list[VersionField]:
+    fields = {
+        VersionField("pyproject.toml", "pyproject", "project.version"),
+        VersionField("package.json", "package-json", "version"),
+    }
+    configured = lookup(
+        load_toml(source, "pyproject.toml"), "tool", "uv", "workspace", "members"
+    )
+    members: list[str] = []
+    if isinstance(configured, list) and all(isinstance(m, str) for m in configured):
+        members = cast(list[str], configured)
+    elif configured is not None:
+        raise ValueError("pyproject.toml: tool.uv.workspace.members must be strings")
+    for path in member_files(source, members, "pyproject.toml", "uv"):
+        fields.add(VersionField(path, "pyproject", "project.version"))
+    if source.exists("pnpm-workspace.yaml"):
+        packages = pnpm_packages(source.read_text("pnpm-workspace.yaml"))
+        for path in member_files(source, packages, "package.json", "pnpm"):
+            fields.add(VersionField(path, "package-json", "version"))
+    for path in source.glob("charts/*/Chart.yaml"):
+        fields.add(VersionField(path, "chart", "version"))
+        fields.add(VersionField(path, "chart", "appVersion"))
+    return sorted(fields)
+
+
+def chart_value_match(path: str, key: str, text: str) -> re.Match[str] | None:
+    """The one line holding a chart key; None only when the key is truly absent.
+
+    Counting every top-level mention first means a second line in another quoting
+    is a duplicate, and a lone line in an unsupported form is an error rather than
+    a missing key.
+    """
+    what = f"{path}:{key}"
+    mentions = len(CHART_KEYS[key].findall(text))
+    if mentions == 0:
+        return None
+    if mentions > 1:
+        raise ValueError(f"{what}: found {mentions} lines, expected one")
+    match = CHART_PATTERNS[key].search(text)
+    if match is None:
+        raise ValueError(f"{what}: unsupported form, expected {CHART_FORMS[key]}")
+    return match
+
+
+def read_version(source: Source, field: VersionField) -> str | None:
+    text = source.read_text(field.path)
+    value: object
+    if field.kind == "pyproject":
+        value = lookup(load_toml(source, field.path), "project", "version")
+    elif field.kind == "package-json":
+        value = load_json_object(field.path, text).get("version")
+    else:
+        match = chart_value_match(field.path, field.key, text)
+        value = match[1] if match else None
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{field.path}:{field.key} is not a string")
+    return value
+
+
+def read_versions(source: Source) -> dict[VersionField, str | None]:
+    """Map every discovered field to its value; a missing key reads as None."""
+    return {field: read_version(source, field) for field in version_files(source)}
+
+
+def replace_group(match: re.Match[str], text: str, value: str) -> str:
+    start, end = match.span(1)
+    return text[:start] + value + text[end:]
+
+
+def bump_pyproject(path: str, text: str, version: str) -> str:
+    header = PROJECT_HEADER.search(text)
+    if header is None:
+        raise ValueError(f"{path}: no [project] table")
+    following = TABLE_HEADER.search(text, header.end())
+    table_end = following.start() if following else len(text)
+    matches = list(PYPROJECT_VERSION.finditer(text, header.end(), table_end))
+    if len(matches) != 1:
+        raise ValueError(f"{path}: expected one version line in [project]")
+    return replace_group(matches[0], text, version)
+
+
+def bump_package_json(path: str, text: str, version: str) -> str:
+    data = load_json_object(path, text)
+    if "version" in data:
+        data["version"] = version
+    else:
+        # Rebuild the dict so the new key lands after "private" (or last).
+        rebuilt: dict[str, Any] = {}
+        for key, value in data.items():
+            rebuilt[key] = value
+            if key == "private":
+                rebuilt["version"] = version
+        rebuilt.setdefault("version", version)
+        data = rebuilt
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def bump_chart(path: str, key: str, text: str, version: str) -> str:
+    match = chart_value_match(path, key, text)
+    if match is None:
+        raise ValueError(f"{path}: no {key} line to bump")
+    return replace_group(match, text, version)
+
+
+def render_bump(source: Source, version: str) -> dict[str, bytes]:
+    """New bytes of every version file (not uv.lock) with all fields set to ``version``."""
+    parse_version(version)
+    texts: dict[str, str] = {}
+    for field in version_files(source):
+        text = texts.get(field.path)
+        if text is None:
+            text = source.read_text(field.path)
+        if field.kind == "pyproject":
+            text = bump_pyproject(field.path, text, version)
+        elif field.kind == "package-json":
+            text = bump_package_json(field.path, text, version)
+        else:
+            text = bump_chart(field.path, field.key, text, version)
+        texts[field.path] = text
+    return {path: text.encode("utf-8") for path, text in texts.items()}
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    os.replace(temporary, path)
+
+
+def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
+    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored."""
+    tags: list[tuple[tuple[int, int, int], str]] = []
+    for tag in git(root, "tag", "--list", "v*").split("\n"):
+        if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
+            tags.append((parse_version(tag[1:]), tag))
+    return sorted(tags)
+
+
+def is_newest_release(root: Path, version: str) -> bool:
+    """True when no strict release tag is above ``version``; its own tag may exist."""
+    return all(number <= parse_version(version) for number, _ in version_tags(root))
+
+
+RELEASE_COMMIT = re.compile(r"chore\(release\): (\S+)( \(#[0-9]+\))?")
+
+
+def release_subject(version: str) -> re.Pattern[str]:
+    """The squash-merge subject of a release commit: the PR title plus ` (#N)`."""
+    return re.compile(rf"chore\(release\): {re.escape(version)}( \(#[0-9]+\))?")
+
+
+def previous_tag(root: Path, version: str) -> str | None:
+    """The highest release tag below ``version``, which may itself already be tagged."""
+    below = [
+        tag for number, tag in version_tags(root) if number < parse_version(version)
+    ]
+    return below[-1] if below else None
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+    subject: str
+    body: str
+
+
+def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
+    """First-parent commits in ``previous_tag..ref`` (all of ``ref`` without a tag), newest first."""
+    # The explicit ref form can never mean a branch of the same name.
+    revisions = f"refs/tags/{previous_tag}^{{commit}}..{ref}" if previous_tag else ref
+    output = git(
+        root, "log", "--first-parent", "-z", "--format=%H%x00%s%x00%b", revisions
+    )
+    fields = output.split("\0")
+    if fields[-1] == "":
+        fields.pop()
+    if len(fields) % 3 or not all(SHA40.fullmatch(sha) for sha in fields[::3]):
+        raise ReleaseError("unexpected git log output")
+    return [Commit(*fields[index : index + 3]) for index in range(0, len(fields), 3)]
+
+
+def commit_bump(commit: Commit) -> Bump | None:
+    subject = CONVENTIONAL_SUBJECT.match(commit.subject)
+    if BREAKING_FOOTER.search(commit.body) or (subject and subject["breaking"]):
+        return "major"
+    if subject is None:
+        return None
+    if subject["type"] == "feat":
+        return "minor"
+    if subject["type"] in {"fix", "perf"} or (
+        subject["type"] == "chore" and subject["scope"] == "deps"
+    ):
+        return "patch"
+    return None
+
+
+def apply_bump(base: tuple[int, int, int], level: Bump) -> str:
+    major, minor, patch = base
+    if level == "major":
+        return f"{major + 1}.0.0"
+    if level == "minor":
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"
+
+
+# --- Images -----------------------------------------------------------------
+
+
+class ImagesModule(Protocol):
+    IMAGE_NAME: re.Pattern[str]
+
+    def image_definitions_from(
+        self, dockerfiles: Iterable[tuple[str, str]]
+    ) -> list[dict[str, str]]: ...
+
+
+@functools.cache
+def images_module() -> ImagesModule:
+    # Loaded by path: `import images` fails under pytest (`tools` is on the path, not
+    # `tools/scripts`), and `from scripts import images` fails when run as a script.
+    spec = importlib.util.spec_from_file_location(
+        "images", Path(__file__).with_name("images.py")
+    )
+    if spec is None or spec.loader is None:
+        raise ReleaseError("cannot load images.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return cast(ImagesModule, module)
+
+
+def images_at(source: Source) -> list[dict[str, str]]:
+    """The images defined by ``images/*/Dockerfile`` in ``source``, ordered by path."""
+    return images_module().image_definitions_from(
+        (path, source.read_text(path)) for path in source.glob("images/*/Dockerfile")
+    )
+
+
+def first_parent(root: Path, ref: str) -> list[str]:
+    """First-parent commits reachable from ``ref``, newest first."""
+    return git(root, "rev-list", "--first-parent", ref).split()
+
+
+def build_matrix(root: Path, after: str, before: str | None) -> list[dict[str, str]]:
+    """One entry per commit and image; ``before=None`` builds only ``after``.
+
+    Every first-parent commit in ``before..after`` is built, because a merge-queue
+    batch lands several commits in one push. A ``before`` that is not on the first-parent
+    chain of ``after`` (all zeros, unknown, rewritten history) builds only ``after``.
+    """
+    commits = [after]
+    if before is not None:
+        chain = first_parent(root, after)
+        if before in chain:
+            commits = list(reversed(chain[: chain.index(before)]))
+    entries = [
+        {"commit": sha, **image}
+        for sha in commits
+        for image in images_at(GitCommit(root, sha))
+    ]
+    if len(entries) > MAX_MATRIX_ENTRIES:
+        raise ReleaseError(
+            f"{len(entries)} build entries exceed the limit of {MAX_MATRIX_ENTRIES}"
+        )
+    return entries
+
+
+# --- Exercised images -------------------------------------------------------
+
+# kind names an image it loaded from the local Docker store docker.io/library/<name>.
+LOCAL_ALIAS = "docker.io/library/"
+
+
+def as_object(value: object) -> dict[str, Any]:
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def as_objects(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        as_object(item) for item in cast(list[object], value) if isinstance(item, dict)
+    ]
+
+
+def as_text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        return load_json_object(str(path), path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def image_name(reference: str) -> str | None:
+    """The name of a first-party image reference, or of kind's alias for it."""
+    for prefix in (f"{REGISTRY}/", LOCAL_ALIAS):
+        if reference.startswith(prefix):
+            name = re.split(r"[:@]", reference[len(prefix) :], maxsplit=1)[0]
+            return name if images_module().IMAGE_NAME.fullmatch(name) else None
+    return None
+
+
+def declared_images(pod: dict[str, Any]) -> dict[str, str]:
+    """Map each container and init container name to the image its spec declares."""
+    spec = as_object(pod.get("spec"))
+    return {
+        as_text(container.get("name")): as_text(container.get("image"))
+        for key in ("containers", "initContainers")
+        for container in as_objects(spec.get(key))
+    }
+
+
+def started_images(pods: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(image, imageID)`` of every container and init container that has started.
+
+    containerd reports an image that has lost its tag by its image ID, so a status
+    ``image`` that is an ID is replaced by the image the spec declares for that
+    container. Any other status image is taken as reported.
+    """
+    found: list[tuple[str, str]] = []
+    for pod in as_objects(pods.get("items")):
+        status = as_object(pod.get("status"))
+        declared = declared_images(pod)
+        for key in ("containerStatuses", "initContainerStatuses"):
+            for container in as_objects(status.get(key)):
+                image_id = as_text(container.get("imageID"))
+                if not image_id:
+                    continue
+                image = as_text(container.get("image"))
+                if DIGEST.fullmatch(image):
+                    image = declared.get(as_text(container.get("name")), image)
+                found.append((image, image_id))
+    return found
+
+
+def node_config_digests(files: Sequence[Path]) -> dict[str, str]:
+    """Map every node image reference to its config digest.
+
+    A pod's ``imageID`` is either one of the image's ``repoDigests`` or, on a Docker
+    runtime, the image ID itself, so both are keys.
+    """
+    resolved: dict[str, str] = {}
+    for file in files:
+        for entry in as_objects(read_json_object(file).get("images")):
+            config = as_text(entry.get("id"))
+            if DIGEST.fullmatch(config) is None:
+                raise ReleaseError(f"{file}: an image has no sha256 ID")
+            references = [config, *map(as_text, entry.get("repoDigests") or [])]
+            for reference in references:
+                if resolved.setdefault(reference, config) != config:
+                    raise ReleaseError(f"{reference} has two different image IDs")
+    return resolved
+
+
+def read_expected_digests(path: Path) -> dict[str, str]:
+    """Parse ``name<TAB>sha256:<config digest>`` lines."""
+    expected: dict[str, str] = {}
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        name, tab, digest = line.partition("\t")
+        if (
+            not tab
+            or images_module().IMAGE_NAME.fullmatch(name) is None
+            or DIGEST.fullmatch(digest) is None
+            or name in expected
+        ):
+            raise ReleaseError(f"{path}: invalid or duplicate line {line!r}")
+        expected[name] = digest
+    return expected
+
+
+# --- Images and attestations ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Image:
+    name: str
+    digest: str
+    placeholder: bool
+    upstream: str | None
+
+
+def read_images(path: Path) -> list[Image]:
+    """Parse an image plan; every key and value is checked, duplicates are errors."""
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"{path}: {error}") from error
+    entries = cast(list[object], data) if isinstance(data, list) else []
+    if not entries:
+        raise ReleaseError(f"{path}: expected a non-empty JSON array of images")
+    images: list[Image] = []
+    for entry in entries:
+        item = as_object(entry)
+        name, digest = item.get("name"), item.get("digest")
+        placeholder, upstream = item.get("placeholder"), item.get("upstream")
+        if not (
+            set(item) == {"name", "digest", "placeholder", "upstream"}
+            and isinstance(name, str)
+            and images_module().IMAGE_NAME.fullmatch(name)
+            and isinstance(digest, str)
+            and DIGEST.fullmatch(digest)
+            and isinstance(placeholder, bool)
+            and (
+                upstream is None
+                or (isinstance(upstream, str) and UPSTREAM_VERSION.fullmatch(upstream))
+            )
+        ):
+            raise ReleaseError(f"{path}: invalid image {one_line(repr(entry)[:200])}")
+        images.append(Image(name, digest, placeholder, upstream))
+    if len({image.name for image in images}) != len(images):
+        raise ReleaseError(f"{path}: duplicate image names")
+    return images
+
+
+def crane_digest(runner: Runner, reference: str) -> str | None:
+    """The digest ``reference`` points to; None when the registry has no such manifest."""
+    result = runner(["crane", "digest", reference])
+    if result.returncode != 0:
+        if "MANIFEST_UNKNOWN" in result.stderr:
+            return None
+        raise ReleaseError(f"{reference}: {one_line(result.stderr.strip())}")
+    digest = result.stdout.removesuffix("\n")
+    if DIGEST.fullmatch(digest) is None:
+        raise ReleaseError(f"{reference}: malformed digest {one_line(digest[:100])}")
+    return digest
+
+
+def image_labels(runner: Runner, name: str, digest: str) -> dict[str, str]:
+    reference = f"{REGISTRY}/{name}@{digest}"
+    result = runner(["crane", "config", "--platform", PLATFORM, reference])
+    if result.returncode != 0:
+        raise ReleaseError(f"{reference}: {one_line(result.stderr.strip())}")
+    labels = lookup(load_json_object(reference, result.stdout), "config", "Labels")
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict) or not all(
+        isinstance(value, str) for value in cast(dict[str, object], labels).values()
+    ):
+        raise ReleaseError(f"{reference}: the labels are not a string map")
+    return cast(dict[str, str], labels)
+
+
+def substrate_version(source: Source) -> str:
+    """The upstream version the substrate Dockerfile builds, such as ``v1.0.1``."""
+    found = SUBSTRATE_ARG.findall(source.read_text(SUBSTRATE_DOCKERFILE))
+    if len(found) != 1:
+        raise ReleaseError(
+            f"{SUBSTRATE_DOCKERFILE}: expected one ARG AGENT_SUBSTRATE_VERSION=<value>, "
+            f"found {len(found)}"
+        )
+    return found[0]
+
+
+def image_plan(
+    root: Path, sha: str, runner: Runner, tag: str | None = None
+) -> list[Image]:
+    """Read each image's digest from ``:<tag>`` (default ``:<sha>``) and check its labels.
+
+    The revision label must equal ``sha`` whichever tag is read, which binds the image
+    to the release commit even when it was built inside a merge-queue batch.
+    """
+    source = GitCommit(root, sha)
+    plan: list[Image] = []
+    for definition in images_at(source):
+        name = definition["name"]
+        digest = crane_digest(runner, f"{REGISTRY}/{name}:{tag or sha}")
+        if digest is None:
+            raise ReleaseError(f"{name}: the registry has no :{tag or sha} manifest")
+        labels = image_labels(runner, name, digest)
+        if labels.get(REVISION_LABEL) != sha:
+            raise ReleaseError(
+                f"{name}: revision label is {one_line(repr(labels.get(REVISION_LABEL)))}, "
+                f"expected {sha}"
+            )
+        status = labels.get(STATUS_LABEL)
+        if status is not None and status != "placeholder":
+            raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
+        upstream: str | None = None
+        if definition["path"] == SUBSTRATE_DOCKERFILE:
+            declared = substrate_version(source)
+            label = labels.get(UPSTREAM_LABEL)
+            if label != declared:
+                raise ReleaseError(
+                    f"{name}: upstream-version label is {one_line(repr(label))}, "
+                    f"the Dockerfile declares {declared}"
+                )
+            upstream = declared.removeprefix("v")
+            if UPSTREAM_VERSION.fullmatch(upstream) is None:
+                raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
+        plan.append(Image(name, digest, status is not None, upstream))
+    return plan
+
+
+def attestation_argv(name: str, digest: str) -> list[str]:
+    """`gh attestation verify` pinned to the signer workflow and the main branch."""
+    return [
+        "gh",
+        "attestation",
+        "verify",
+        f"oci://{REGISTRY}/{name}@{digest}",
+        "--repo",
+        REPOSITORY,
+        "--signer-workflow",
+        SIGNER_WORKFLOW,
+        "--source-ref",
+        "refs/heads/main",
+        "--deny-self-hosted-runners",
+        "--predicate-type",
+        "https://slsa.dev/provenance/v1",
+        "--format",
+        "json",
+    ]
+
+
+@dataclass(frozen=True)
+class Attestation:
+    subjects: list[tuple[str, str]]  # (name, sha256 hex)
+    trigger: str
+    source_digest: str
+    workflow_sha: str
+
+
+def gh_version(runner: Runner) -> str:
+    result = runner(["gh", "--version"])
+    lines = result.stdout.splitlines() if result.returncode == 0 else []
+    return one_line(lines[0]) if lines else "gh version unknown"
+
+
+def parse_attestation(result: object, runner: Runner) -> Attestation:
+    """Read the fields every check needs; a missing one means gh's output changed."""
+
+    def missing(*keys: str) -> ReleaseError:
+        return ReleaseError(
+            f"attestation JSON lacks {'.'.join(keys)} ({gh_version(runner)})"
+        )
+
+    def text(*keys: str) -> str:
+        value = lookup(result, *keys)
+        if not isinstance(value, str):
+            raise missing(*keys)
+        return value
+
+    certificate = ("verificationResult", "signature", "certificate")
+    subject_path = ("verificationResult", "statement", "subject")
+    listed = lookup(result, *subject_path)
+    subjects: list[tuple[str, str]] = []
+    for subject in as_objects(listed):
+        name, sha256 = subject.get("name"), lookup(subject, "digest", "sha256")
+        if isinstance(name, str) and isinstance(sha256, str):
+            subjects.append((name, sha256))
+    if not isinstance(listed, list) or not subjects:
+        raise missing(*subject_path)
+    return Attestation(
+        subjects,
+        text(*certificate, "githubWorkflowTrigger"),
+        text(*certificate, "sourceRepositoryDigest"),
+        text(*certificate, "githubWorkflowSHA"),
+    )
+
+
+def attestation_problem(
+    attestation: Attestation, image: Image, sha: str, chain: Sequence[str]
+) -> str | None:
+    """Why this attestation does not bind ``image`` to ``sha``, or None if it does.
+
+    Every check looks at the same attestation: separate fields of different results
+    must never add up to a pass.
+    """
+    if (f"{REGISTRY}/{image.name}", image.digest.removeprefix("sha256:")) not in (
+        attestation.subjects
+    ):
+        return "its subject is not this image"
+    if attestation.trigger != "push":
+        return f"it was made by a {one_line(repr(attestation.trigger))} run"
+    source = attestation.source_digest
+    if SHA40.fullmatch(source) is None:
+        return "its source digest is not a commit SHA"
+    if attestation.workflow_sha != source:
+        return "its workflow SHA differs from its source digest"
+    if source not in chain:
+        return "its source commit is not on the first-parent history of origin/main"
+    if sha not in chain[chain.index(source) :]:
+        return "the release commit is not its source commit or an ancestor of it"
+    return None
+
+
+def verify_attestations(
+    root: Path, sha: str, images: Sequence[Image], runner: Runner
+) -> None:
+    """Require, for every image, an attestation that binds its digest to ``sha``."""
+    chain = first_parent(root, MAIN_REF)
+    for image in images:
+        result = runner(attestation_argv(image.name, image.digest))
+        if result.returncode != 0:
+            raise ReleaseError(
+                f"{image.name}: gh attestation verify failed: "
+                f"{one_line(result.stderr.strip())}"
+            )
+        try:
+            parsed: object = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise ReleaseError(f"{image.name}: gh printed invalid JSON") from error
+        results = cast(list[object], parsed) if isinstance(parsed, list) else []
+        if not results:
+            raise ReleaseError(f"{image.name}: no attestation results")
+        problems: list[str] = []
+        for entry in results:
+            try:
+                attestation = parse_attestation(entry, runner)
+            except ReleaseError as error:
+                raise ReleaseError(f"{image.name}: {error}") from error
+            problem = attestation_problem(attestation, image, sha, chain)
+            if problem is None:
+                break
+            problems.append(problem)
+        else:
+            raise ReleaseError(
+                f"{image.name}: no attestation passes every check: {'; '.join(problems)}"
+            )
+
+
+# --- Promote -----------------------------------------------------------------
+
+
+def write_github_output(values: dict[str, str]) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        raise ReleaseError("GITHUB_OUTPUT is not set")
+    for key, value in values.items():
+        if "\r" in value or "\n" in value:
+            raise ReleaseError(f"output {key} contains a line break")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.writelines(f"{key}={value}\n" for key, value in values.items())
+
+
+def github_repository() -> str:
+    """``owner/name`` from $GITHUB_REPOSITORY, which API paths are built from."""
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    if not repository:
+        raise ReleaseError("GITHUB_REPOSITORY is not set")
+    if REPOSITORY_NAME.fullmatch(repository) is None:
+        raise ReleaseError(f"invalid GITHUB_REPOSITORY {one_line(repr(repository))}")
+    return repository
+
+
+def parent_of(root: Path, sha: str) -> str | None:
+    parents = git(root, "rev-list", "--parents", "-n", "1", sha).split()
+    return parents[1] if len(parents) > 1 else None
+
+
+def lock_delta_is_workspace_versions_only(
+    before: bytes, after: bytes, version: str
+) -> bool:
+    """True when two uv.lock files differ only in the version of workspace packages.
+
+    A version is masked only for a package that is virtual or editable on both sides,
+    its source is compared as it is, and every masked version in ``after`` must be
+    ``version``. Packages are compared by position, so a reordering fails too.
+    """
+    try:
+        old = tomllib.loads(before.decode("utf-8"))
+        new = tomllib.loads(after.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return False
+    old_packages = as_objects(old.pop("package", None))
+    new_packages = as_objects(new.pop("package", None))
+    if len(old_packages) != len(new_packages):
+        return False
+
+    def in_workspace(package: dict[str, Any]) -> bool:
+        source = as_object(package.get("source"))
+        return "virtual" in source or "editable" in source
+
+    for old_package, new_package in zip(old_packages, new_packages, strict=True):
+        # Only ``version`` is ever removed, so name and source are compared as they are.
+        if in_workspace(old_package) and in_workspace(new_package):
+            if new_package.get("version") != version:
+                return False
+            old_package = {k: v for k, v in old_package.items() if k != "version"}
+            new_package = {k: v for k, v in new_package.items() if k != "version"}
+        if old_package != new_package:
+            return False
+    return old == new
+
+
+def require_version_bump_only(
+    before: Source, after: Source, changed: Iterable[str], version: str
+) -> None:
+    """Fail unless ``after`` is exactly what `bump <version>` makes of ``before``.
+
+    ``changed`` lists the paths that differ. Besides the bytes, the sets of version
+    files must match, because a file added or removed together with a rename would
+    otherwise slip through, and every version file and the lock keep their mode: a
+    symlink or an executable file has the bytes of a regular one.
+    """
+    paths = sorted(set(changed))
+    if version_files(before) != version_files(after):
+        raise ReleaseError("the version files differ from those of the base")
+    allowed = {field.path for field in version_files(after)} | {"uv.lock"}
+    stray = [path for path in paths if path not in allowed]
+    if stray:
+        raise ReleaseError(
+            f"changes outside the version files and uv.lock: {one_line(', '.join(stray))}"
+        )
+    if not paths:
+        raise ReleaseError("nothing changed")
+    for path in sorted(allowed):
+        old, new = before.mode(path), after.mode(path)
+        # A lock on one side only is reported with the lock comparison below.
+        if (
+            old is not None
+            and new is not None
+            and (old != new or old not in FILE_MODES)
+        ):
+            raise ReleaseError(
+                f"{path}: file mode {old} became {new}; a release keeps regular files"
+            )
+    for path, expected in render_bump(before, version).items():
+        if after.read_bytes(path) != expected:
+            raise ReleaseError(f"{path} is not what `bump {version}` produces")
+    # Compared whatever ``changed`` says: an untouched lock still holds the old workspace
+    # versions. A tree with no lock on either side has nothing to compare; a lock on one
+    # side only fails in read_bytes.
+    has_lock = before.exists("uv.lock") or after.exists("uv.lock")
+    if has_lock and not lock_delta_is_workspace_versions_only(
+        before.read_bytes("uv.lock"), after.read_bytes("uv.lock"), version
+    ):
+        raise ReleaseError(
+            f"uv.lock differs by more than workspace package versions set to {version}"
+        )
+
+
+def resolve_release_commit(root: Path, version: str, ref: str) -> str:
+    """The first-parent commit of ``ref`` that bumped every version file to ``version``."""
+    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    paths = sorted({field.path for field in version_files(GitCommit(root, ref))})
+    listing = git(
+        root,
+        "--literal-pathspecs",
+        "log",
+        "--first-parent",
+        "-z",
+        "--format=%H%x00%s",
+        ref,
+        "--",
+        *paths,
+    ).split("\0")
+    pattern = release_subject(version)
+    found: list[str] = []
+    for sha, subject in zip(listing[0::2], listing[1::2], strict=False):
+        if pattern.fullmatch(subject) is None:
+            continue
+        if any(
+            value != version for value in read_versions(GitCommit(root, sha)).values()
+        ):
+            continue
+        # A field that is absent in the parent, such as a new workspace member, is
+        # not a change; only a value that is present and different is.
+        parent = parent_of(root, sha)
+        if parent is not None and not any(
+            value not in (None, version)
+            for value in read_versions(GitCommit(root, parent)).values()
+        ):
+            continue
+        found.append(sha)
+    if not found:
+        raise ReleaseError(f"no commit on {ref} released {version}")
+    if len(found) > 1:
+        raise ReleaseError(f"{len(found)} commits on {ref} released {version}: {found}")
+    sha = found[0]
+    parent = parent_of(root, sha)
+    if parent is None:
+        raise ReleaseError(f"{sha} has no parent to compare with")
+    # A .gitmodules `ignore = all` would otherwise hide an added or changed gitlink.
+    changed = git_bytes(
+        root,
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        "--name-only",
+        parent,
+        sha,
+    ).decode("utf-8")
+    require_version_bump_only(
+        GitCommit(root, parent),
+        GitCommit(root, sha),
+        [path for path in changed.split("\0") if path],
+        version,
+    )
+    return sha
+
+
+def changed_paths(root: Path) -> list[str]:
+    """Paths of the working tree that differ from HEAD; an untracked file is an error."""
+    status = git_bytes(
+        root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ).decode("utf-8")
+    paths: list[str] = []
+    for entry in filter(None, status.split("\0")):
+        # `XY <path>`
+        code, path = entry[:2], entry[3:]
+        if code == "??":
+            raise ReleaseError(f"untracked file {one_line(path)}")
+        paths.append(path)
+    return paths
+
+
+def commit_payload(root: Path, base: str, branch: str, version: str) -> dict[str, Any]:
+    """The GraphQL request that commits the working tree's version bump onto ``branch``.
+
+    The working tree must be ``base`` plus exactly what `bump <version>` writes,
+    judged by the comparison a release commit has to pass.
+    """
+    repository = github_repository()
+    if git(root, "rev-parse", "HEAD").strip() != base:
+        raise ReleaseError(f"HEAD is not {base}")
+    changed = sorted(set(changed_paths(root)))
+    tree = WorkingTree(root)
+    require_version_bump_only(GitCommit(root, base), tree, changed, version)
+    additions = [
+        {"path": path, "contents": base64.b64encode(tree.read_bytes(path)).decode()}
+        for path in changed
+    ]
+    return {
+        "query": (
+            "mutation($input: CreateCommitOnBranchInput!)"
+            "{createCommitOnBranch(input:$input){commit{oid}}}"
+        ),
+        "variables": {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": repository,
+                    "branchName": branch,
+                },
+                "expectedHeadOid": base,
+                "message": {"headline": f"chore(release): {version}"},
+                "fileChanges": {"additions": additions},
+            }
+        },
+    }
+
+
+def tag_plan(version: str, images: Sequence[Image]) -> list[tuple[Image, list[str]]]:
+    """The tags each image gets: the version, plus ``<upstream>-platform.<version>``."""
+    return [
+        (
+            image,
+            [version]
+            + ([f"{image.upstream}-platform.{version}"] if image.upstream else []),
+        )
+        for image in images
+    ]
+
+
+def read_tags(
+    plan: Sequence[tuple[Image, str]], runner: Runner
+) -> tuple[list[tuple[Image, str]], list[str]]:
+    """The planned tags that are absent, and what is wrong with the others.
+
+    A tag that points elsewhere or cannot be read is a problem; only MANIFEST_UNKNOWN
+    means a tag is absent.
+    """
+    absent: list[tuple[Image, str]] = []
+    problems: list[str] = []
+    for image, tag in plan:
+        reference = f"{REGISTRY}/{image.name}:{tag}"
+        try:
+            found = crane_digest(runner, reference)
+        except ReleaseError as error:
+            problems.append(str(error))
+            continue
+        if found is None:
+            absent.append((image, tag))
+        elif found != image.digest:
+            problems.append(f"{reference} is {found}, not {image.digest}")
+    return absent, problems
+
+
+def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
+    """Point every planned tag at its image digest, never moving an existing tag.
+
+    The preflight reads every tag first and writes nothing when one is in conflict;
+    every tag is read again once the missing ones are written.
+    """
+    plan = [(image, tag) for image, tags in tag_plan(version, images) for tag in tags]
+    absent, problems = read_tags(plan, runner)
+    if problems:
+        raise ReleaseError(f"nothing was tagged: {'; '.join(problems)}")
+    for image, tag in absent:
+        result = runner(
+            ["crane", "tag", f"{REGISTRY}/{image.name}@{image.digest}", tag]
+        )
+        if result.returncode != 0:
+            raise ReleaseError(
+                f"tagging {image.name}:{tag} failed: {one_line(result.stderr.strip())}"
+            )
+    missing, problems = read_tags(plan, runner)
+    problems += [f"{REGISTRY}/{image.name}:{tag} is absent" for image, tag in missing]
+    if problems:
+        raise ReleaseError(f"tags do not match after tagging: {'; '.join(problems)}")
+
+
+# `gh api` ends its message with the status in parentheses; this is the only answer
+# that means "not found".
+HTTP_NOT_FOUND = re.compile(r"\(HTTP 404\)$", re.MULTILINE)
+BUILD_WORKFLOW = "build-push.yml"
+# Every build leg of a push run is named for the commit it builds, after this job id.
+BUILD_LEG = "build-push"
+# A run in one of these states has not finished.
+UNFINISHED_RUN = {"queued", "in_progress", "waiting", "requested", "pending"}
+# A job that ended in one of these states did not fail the run.
+PASSING_JOB = {"success", "skipped", "neutral"}
+MAX_FAILED_JOBS = 10
+
+
+def gh_get(runner: Runner, path: str, *flags: str) -> str | None:
+    """The output of a GET; None when the API answers HTTP 404, any other failure raises."""
+    result = runner(["gh", "api", path, *flags])
+    if result.returncode == 0:
+        return result.stdout
+    if HTTP_NOT_FOUND.search(result.stderr):
+        return None
+    raise ReleaseError(f"gh api {path} failed: {one_line(result.stderr.strip())}")
+
+
+def tag_state(version: str, commit: str, runner: Runner) -> str:
+    """``absent``, ``resumable``, ``released`` or ``conflict`` for ``vVERSION``.
+
+    The tag resolves only through ``commits/tags/``: a branch of the same name is not
+    covered by the tag ruleset, and the unqualified endpoint could return its commit.
+    """
+    repository = github_repository()
+    tag = f"v{version}"
+    ref = gh_get(runner, f"repos/{repository}/git/ref/tags/{tag}", "--jq", ".ref")
+    release = gh_get(
+        runner, f"repos/{repository}/releases/tags/{tag}", "--jq", ".tag_name"
+    )
+    if release is not None and release.removesuffix("\n") != tag:
+        raise ReleaseError(f"the release of {tag} is named {one_line(repr(release))}")
+    if ref is None:
+        return "absent" if release is None else "released"
+    if ref.removesuffix("\n") != f"refs/tags/{tag}":
+        raise ReleaseError(f"{tag} resolves to the ref {one_line(repr(ref))}")
+    answer = gh_get(runner, f"repos/{repository}/commits/tags/{tag}", "--jq", ".sha")
+    found = (answer or "").removesuffix("\n")
+    if SHA40.fullmatch(found) is None:
+        raise ReleaseError(f"{tag} exists but resolves to no commit")
+    if found != commit:
+        return "conflict"
+    return "resumable" if release is None else "released"
+
+
+def images_equal(first: Sequence[Image], second: Sequence[Image]) -> None:
+    """Fail unless both plans hold the same images with the same fields."""
+    left = {image.name: image for image in first}
+    right = {image.name: image for image in second}
+    problems: list[str] = []
+    for name in sorted(left.keys() | right.keys()):
+        if name not in right:
+            problems.append(f"{name} is only in the first plan")
+        elif name not in left:
+            problems.append(f"{name} is only in the second plan")
+        elif left[name] != right[name]:
+            fields = [
+                key
+                for key, value in asdict(left[name]).items()
+                if value != asdict(right[name])[key]
+            ]
+            problems.append(f"{name} differs in {', '.join(fields)}")
+    if problems:
+        raise ReleaseError(f"the image plans differ: {'; '.join(problems)}")
+
+
+def gh_json(runner: Runner, path: str, *flags: str) -> object:
+    output = gh_get(runner, path, *flags)
+    if output is None:
+        raise ReleaseError(f"gh api {path} found nothing")
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"gh api {path} printed invalid JSON") from error
+
+
+def run_jobs(runner: Runner, repository: str, run_id: int) -> list[tuple[str, object]]:
+    """Name and conclusion of every job of a run; every page of jobs is read."""
+    pages = gh_json(
+        runner,
+        f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
+        "--paginate",
+        "--slurp",
+    )
+    if not isinstance(pages, list):
+        raise ReleaseError(f"the jobs of run {run_id} are not a list of pages")
+    return [
+        (as_text(job.get("name")), job.get("conclusion"))
+        for page in as_objects(pages)
+        for job in as_objects(page.get("jobs"))
+    ]
+
+
+def build_status(root: Path, sha: str, runner: Runner) -> str:
+    """One line on the push build of ``sha``; an operator's hint, never a gate.
+
+    A merge-queue batch is built by one run keyed to the batch head, so the run that
+    matters is the one for the oldest first-parent commit that is ``sha`` or later.
+    That run builds ``sha`` only if the push it belongs to started before ``sha``: a
+    push that a CI skip directive suppressed leaves its commits unbuilt, and the next
+    push builds only its own. A finished run built ``sha`` when one of its build legs
+    names it. A run that stopped before its legs started, because ``setup`` failed or
+    the legs were skipped or cancelled, is named with the way to re-run it: only a
+    commit that no run could have built is put down to a skip directive.
+    """
+    repository = github_repository()
+    chain = first_parent(root, MAIN_REF)
+    candidates = chain[: chain.index(sha) + 1] if sha in chain else []
+    listing = gh_json(
+        runner,
+        f"repos/{repository}/actions/workflows/{BUILD_WORKFLOW}/runs"
+        "?event=push&branch=main&per_page=100",
+    )
+    runs = as_object(listing).get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ReleaseError("the workflow runs are not a list")
+    found: list[tuple[int, int, dict[str, Any]]] = []
+    for run in as_objects(cast(list[object], runs)):
+        head, run_id = run.get("head_sha"), run.get("id")
+        if (
+            isinstance(head, str)
+            and head in candidates
+            and isinstance(run_id, int)
+            and not isinstance(run_id, bool)
+        ):
+            found.append((candidates.index(head), run_id, run))
+    unbuilt = (
+        f"no push run built {sha}; a CI skip directive in the push that carried it "
+        "is a likely cause, so prepare the next higher version instead"
+    )
+    if not found:
+        return unbuilt
+    _, run_id, run = max(found, key=lambda item: item[:2])
+    if as_text(run.get("status")) in UNFINISHED_RUN:
+        return f"build still running, wait for run {run_id}, then re-dispatch"
+    jobs = run_jobs(runner, repository, run_id)
+    # A leg names the commit it builds. A matrix job that never started is listed as one
+    # job with no commit in its name (its id, or its name with the expressions
+    # unrendered), and a skipped job built nothing: neither tells which commits the
+    # run covers.
+    legs = [
+        job
+        for job in jobs
+        if job[0].startswith(BUILD_LEG) and job[1] != "skipped" and SHA40.search(job[0])
+    ]
+    mine = [job for job in legs if sha in job[0]]
+    # A run that failed before its build legs started has none: the failed jobs it
+    # does list say where it stopped, and re-running them is the way on.
+    if (legs and not mine) or (not legs and run.get("conclusion") == "success"):
+        return unbuilt
+    names = [name for name, conclusion in mine or jobs if conclusion not in PASSING_JOB]
+    if mine and not names:
+        return "build succeeded, the image or attestation check itself failed"
+    shown = [md_code(name[:100]) for name in names[:MAX_FAILED_JOBS]]
+    if len(names) > MAX_FAILED_JOBS:
+        shown.append(f"and {len(names) - MAX_FAILED_JOBS} more")
+    return (
+        f"build failed in {', '.join(shown) or 'no job'}; re-run failed jobs on run "
+        f"{run_id} (all jobs if it is older than 7 days); if the scan fails again, "
+        "this version can't be released"
+    )
+
+
+def escape_pipes(text: str) -> str:
+    """Escape ``|`` for a table cell.
+
+    The table parser reads a backslash and the character after it as one unit, so an
+    even run of backslashes before a pipe needs one more; an odd run already escapes it.
+    """
+    escaped: list[str] = []
+    backslashes = 0
+    for char in text:
+        if char == "|" and backslashes % 2 == 0:
+            escaped.append("\\")
+        escaped.append(char)
+        backslashes = backslashes + 1 if char == "\\" else 0
+    return "".join(escaped)
+
+
+def md_code(text: str, table: bool = False) -> str:
+    """``text`` as one inline code span, which GitHub renders without links or mentions.
+
+    Backslash and entity escapes do not stop mentions and issue links; code spans do.
+    """
+    text = "".join(char if char.isprintable() else " " for char in text) or " "
+    if table:
+        text = escape_pipes(text)
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def defuse_ci_skips(text: str) -> str:
+    """Turn each directive that makes GitHub skip workflows into one that does not.
+
+    A squash merge uses the PR body as the commit message, and a push whose message
+    holds a directive starts no workflow. Only the brackets change, so the text stays
+    readable. Apply it to the rendered text: ``md_code`` turns a control character into
+    a space, which can complete a directive.
+    """
+    return CI_SKIP_DIRECTIVE.sub(lambda found: f"({found[1]})", text)
+
+
+def command_lines(argv: Sequence[str]) -> str:
+    """A shell command with each option on its own continued line."""
+    groups: list[list[str]] = []
+    for token in argv:
+        if token.startswith("--") or not groups:
+            groups.append([token])
+        else:
+            groups[-1].append(token)
+    return " \\\n    ".join(" ".join(group) for group in groups)
+
+
+def render_notes(
+    version: str,
+    commit: str,
+    images: Sequence[Image],
+    exercised: dict[str, bool],
+    previous: str | None,
+    commits: Sequence[Commit],
+) -> str:
+    tag = f"v{version}"
+    rows = [
+        "| image | digest | tags | integration |",
+        "| --- | --- | --- | --- |",
+    ]
+    for image, tags in tag_plan(version, images):
+        state = "exercised" if exercised[image.name] else "not-exercised"
+        cells = [
+            md_code(image.name, table=True),
+            md_code(image.digest, table=True),
+            ", ".join(md_code(item, table=True) for item in tags),
+            state,
+        ]
+        rows.append(f"| {' | '.join(cells)} |")
+    blocks = [
+        f"# {tag}",
+        f"Commit: {md_code(commit)}",
+        "## Images\n\n" + "\n".join(rows),
+    ]
+    skipped = [
+        f"- {md_code(image.name)}{' (placeholder)' if image.placeholder else ''}"
+        for image in images
+        if not exercised[image.name]
+    ]
+    if skipped:
+        blocks.append(
+            "## Not exercised by the integration suite\n\n" + "\n".join(skipped)
+        )
+    sample = images[0]
+    reference = f"{REGISTRY}/{sample.name}@{sample.digest}"
+    label = "'.config.Labels[\"" + REVISION_LABEL + "\"]'"
+    blocks.append(
+        "## Verify\n\n"
+        "Resolve the commit from the ruleset-protected tag:\n\n"
+        f"```sh\ngh api repos/{REPOSITORY}/commits/tags/{tag} --jq .sha\n```\n\n"
+        "Verify the attestation of an image, and check that the subject name in its "
+        f"output is {md_code(f'{REGISTRY}/{sample.name}')}:\n\n"
+        f"```sh\n{command_lines(attestation_argv(sample.name, sample.digest))}\n```\n\n"
+        "An attestation alone also passes for older `main` builds, so require the "
+        "image's revision label to equal the commit above:\n\n"
+        f"```sh\ncrane config --platform {PLATFORM} {reference} | jq -r {label}\n```"
+    )
+    heading = f"## Changes since {previous}" if previous else "## Changes"
+    shown = commits if previous else commits[:FIRST_RELEASE_CHANGES]
+    lines = [f"- {md_code(item.subject)} ({item.sha[:7]})" for item in shown]
+    if len(shown) < len(commits):
+        lines.append(f"...and {len(commits) - len(shown)} more")
+    blocks.append(heading + "\n\n" + "\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def read_exercised(path: Path, names: Iterable[str]) -> dict[str, bool]:
+    """Parse ``name<TAB>exercised|not-exercised`` lines; they must cover ``names`` exactly."""
+    states = {"exercised": True, "not-exercised": False}
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    result: dict[str, bool] = {}
+    for line in lines:
+        name, tab, state = line.partition("\t")
+        if not tab or state not in states or name in result:
+            raise ReleaseError(
+                f"{path}: invalid or duplicate line {one_line(repr(line))}"
+            )
+        result[name] = states[state]
+    if set(result) != set(names):
+        raise ReleaseError(f"{path}: its names differ from the images")
+    return result
+
+
+# --- Scan --------------------------------------------------------------------
+
+# The findings the pull request gate blocks on (scan-images.sh), by report class:
+# library packages at HIGH and CRITICAL, OS packages at CRITICAL only.
+GATED_SEVERITIES: dict[str, frozenset[str]] = {
+    "library": frozenset({"HIGH", "CRITICAL"}),
+    "os": frozenset({"CRITICAL"}),
+}
+SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+ISSUE_TITLE = "Fixable vulnerabilities in release"
+ISSUE_BODY_LIMIT = 60_000
+ISSUE_HEADER = (
+    "| CVE | package | installed | fixed | severity |",
+    "| --- | --- | --- | --- | --- |",
+)
+REMEDIATION = (
+    "Once `main` carries the fix, dispatch Release Prepare with the next version that "
+    "`release.py suggest` reports. Releases are roll-forward only, so there is no "
+    "backport to the affected version."
+)
+# Distinct exit codes of vuln-issue; every other non-zero code is an error to a caller.
+NO_FIXABLE_FINDINGS = 3
+REPORT_MISSING = 2
+
+
+@dataclass(frozen=True)
+class ScanTarget:
+    name: str
+    digest: str
+    scope: Literal["main", "release"]
+
+
+def commit_of(root: Path, ref: str) -> str:
+    """The commit a fully qualified ref names."""
+    sha = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+    if SHA40.fullmatch(sha) is None:
+        raise ReleaseError(f"{ref} resolves to {one_line(sha[:100])!r}")
+    return sha
+
+
+def main_scan_targets(root: Path, runner: Runner) -> list[ScanTarget]:
+    """The images of main's head at the digests of their ``:<sha>`` tags.
+
+    The images are those the commit defines, so one the registry does not have yet is
+    skipped; any other registry error fails the command.
+    """
+    sha = commit_of(root, MAIN_REF)
+    targets: list[ScanTarget] = []
+    for definition in images_at(GitCommit(root, sha)):
+        name = definition["name"]
+        digest = crane_digest(runner, f"{REGISTRY}/{name}:{sha}")
+        if digest is None:
+            print(
+                f"release: warning: {name} has no :{sha} image; skipped",
+                file=sys.stderr,
+            )
+        else:
+            targets.append(ScanTarget(name, digest, "main"))
+    return targets
+
+
+def release_scan_targets(
+    root: Path, runner: Runner
+) -> tuple[str, list[ScanTarget]] | None:
+    """The version and images of the newest release tag, None before the first release.
+
+    The images are those of the tag's commit, and each digest passes the checks promote
+    makes, so a tag that was moved cannot send an unrelated image to the scan.
+    """
+    tags = version_tags(root)
+    if not tags:
+        return None
+    tag = tags[-1][1]
+    version = tag.removeprefix("v")
+    commit = commit_of(root, f"refs/tags/{tag}")
+    plan = image_plan(root, commit, runner, tag=version)
+    verify_attestations(root, commit, plan, runner)
+    return version, [ScanTarget(image.name, image.digest, "release") for image in plan]
+
+
+@dataclass(frozen=True)
+class Finding:
+    cve: str
+    package: str
+    installed: str
+    fixed: str
+    severity: str
+
+
+def expected_names(text: str) -> list[str]:
+    """The image names of ``--expected``: a non-empty JSON array of distinct names.
+
+    An empty list is an error, because "nothing was expected" would read as a clean scan.
+    """
+    try:
+        data: object = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"--expected is not JSON: {error}") from error
+    names = cast(list[object], data) if isinstance(data, list) else []
+    valid = [
+        name
+        for name in names
+        if isinstance(name, str) and images_module().IMAGE_NAME.fullmatch(name)
+    ]
+    if not names or len(valid) != len(names) or len(set(valid)) != len(valid):
+        raise ReleaseError(
+            "--expected must be a non-empty array of distinct image names"
+        )
+    return valid
+
+
+def read_report(reports: Path, name: str) -> dict[str, Any] | None:
+    """The Trivy report of a release image, None when it is absent.
+
+    A link is never followed: the directory and the file must be what the artifact
+    download made them.
+    """
+    directory = reports / f"report-release-{name}"
+    try:
+        directory_mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(directory_mode):
+        raise ReleaseError(f"{name}: its report directory is not a directory")
+    path = directory / "report.json"
+    try:
+        file_mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(file_mode):
+        raise ReleaseError(f"{name}: its report is not a regular file")
+    try:
+        return load_json_object(name, path.read_text(encoding="utf-8"))
+    except RecursionError as error:
+        raise ReleaseError(f"{name}: its report is nested too deeply") from error
+
+
+def strict_objects(value: object, what: str) -> list[dict[str, Any]]:
+    """A list of JSON objects; ``None`` stands for an empty list."""
+    if value is None:
+        return []
+    items = cast(list[object], value) if isinstance(value, list) else None
+    if items is None or not all(isinstance(item, dict) for item in items):
+        raise ReleaseError(f"{what} is not a list of objects")
+    return cast(list[dict[str, Any]], items)
+
+
+def string_field(item: dict[str, Any], key: str, what: str, required: bool) -> str:
+    value = item.get(key)
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or (required and not value):
+        raise ReleaseError(f"{what}: {key} is not a text")
+    return value
+
+
+def fixable_findings(name: str, report: dict[str, Any]) -> list[Finding]:
+    """The findings of a Trivy report that have a fix and are at a gated severity.
+
+    Anything that is not a Trivy report raises: only a report that was read in full can
+    mean "no fixable findings".
+    """
+    version = report.get("SchemaVersion")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ReleaseError(f"{name}: its report is not a Trivy report")
+    found: list[Finding] = []
+    for result in strict_objects(report.get("Results"), f"{name}: Results"):
+        cls = result.get("Class", "")
+        if not isinstance(cls, str):
+            raise ReleaseError(f"{name}: a result has a Class that is not a text")
+        gated = GATED_SEVERITIES["os" if cls == "os-pkgs" else "library"]
+        for item in strict_objects(
+            result.get("Vulnerabilities"), f"{name}: Vulnerabilities"
+        ):
+            what = f"{name}: a vulnerability"
+            finding = Finding(
+                string_field(item, "VulnerabilityID", what, True),
+                string_field(item, "PkgName", what, True),
+                string_field(item, "InstalledVersion", what, False),
+                string_field(item, "FixedVersion", what, False),
+                string_field(item, "Severity", what, True),
+            )
+            if finding.severity in gated and finding.fixed:
+                found.append(finding)
+    return sorted(
+        found,
+        key=lambda f: (
+            SEVERITY_ORDER.index(f.severity)
+            if f.severity in SEVERITY_ORDER
+            else len(SEVERITY_ORDER),
+            f.cve,
+            f.package,
+            f.installed,
+        ),
+    )
+
+
+def finding_row(finding: Finding) -> str:
+    cells = (
+        finding.cve,
+        finding.package,
+        finding.installed,
+        finding.fixed,
+        finding.severity,
+    )
+    return f"| {' | '.join(md_code(cell, table=True) for cell in cells)} |"
+
+
+def omitted_line(count: int) -> str:
+    verb = "finding is" if count == 1 else "findings are"
+    return (
+        f"Truncated at {ISSUE_BODY_LIMIT:,} characters: {count} more {verb} not listed; "
+        "see code scanning for all of them."
+    )
+
+
+def render_issue(version: str, findings: dict[str, list[Finding]]) -> str:
+    """The issue body: one table per image with findings, at most ``ISSUE_BODY_LIMIT``.
+
+    The limit is met by leaving out whole rows, never by cutting text: a cut inside a code
+    span would leave the rest of the untrusted text live Markdown.
+    """
+    gated = ", ".join(
+        f"{label} {' and '.join(sorted(GATED_SEVERITIES[key], key=SEVERITY_ORDER.index))}"
+        for key, label in (("library", "library packages"), ("os", "OS packages"))
+    )
+    head = [
+        f"# {ISSUE_TITLE} v{version}",
+        "",
+        f"Findings with a fix at the gated severities: {gated}.",
+        "",
+        REMEDIATION,
+    ]
+    sections = [
+        (["", f"## {md_code(name)}", "", *ISSUE_HEADER], [finding_row(f) for f in rows])
+        for name, rows in findings.items()
+    ]
+    everything = [
+        *head,
+        *(line for header, rows in sections for line in (*header, *rows)),
+    ]
+    full = "\n".join(everything) + "\n"
+    if len(full) <= ISSUE_BODY_LIMIT:
+        return full
+    total = sum(len(rows) for _, rows in sections)
+    # Room for the blank line and the closing line, which are written last.
+    budget = ISSUE_BODY_LIMIT - len(omitted_line(total)) - 2
+    lines = list(head)
+    used = sum(len(line) + 1 for line in lines)
+    shown = 0
+    full_table = True
+    for header, rows in sections:
+        # A table has a header and a row at least.
+        block = [*header, rows[0]]
+        cost = sum(len(line) + 1 for line in block)
+        if used + cost > budget:
+            break
+        lines.extend(block)
+        used += cost
+        shown += 1
+        for row in rows[1:]:
+            if used + len(row) + 1 > budget:
+                full_table = False
+                break
+            lines.append(row)
+            used += len(row) + 1
+            shown += 1
+        if not full_table:
+            break
+    return "\n".join([*lines, "", omitted_line(total - shown)]) + "\n"
+
+
+# --- Commands ---------------------------------------------------------------
+
+
+def format_field(field: VersionField, value: str | None) -> str:
+    shown = "<missing>" if value is None else value
+    return one_line(f"{field.path}:{field.key}={shown}")
+
+
+def command_check(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    if args.list_files:
+        paths = sorted({field.path for field in version_files(WorkingTree(root))})
+        print("".join(f"{path}\n" for path in paths), end="")
+        return 0
+    values = read_versions(WorkingTree(root))
+    expected = cast(str | None, args.version)
+    if expected is None:
+        consistent = None not in values.values() and len(set(values.values())) == 1
+    else:
+        consistent = all(value == expected for value in values.values())
+    if args.format == "json":
+        print(
+            json.dumps(
+                [
+                    {
+                        "path": field.path,
+                        "kind": field.kind,
+                        "key": field.key,
+                        "value": value,
+                    }
+                    for field, value in values.items()
+                ],
+                separators=(",", ":"),
+            )
+        )
+    elif not consistent:
+        for field, value in values.items():
+            if expected is None or value != expected:
+                print(format_field(field, value))
+    return 0 if consistent else 1
+
+
+def command_bump(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    source = WorkingTree(root)
+    changed = {
+        path: data
+        for path, data in render_bump(source, args.version).items()
+        if data != source.read_bytes(path)
+    }
+    for path in changed:
+        if (root / path).is_symlink():
+            raise ValueError(f"refusing to write through symlink {path}")
+    for path, data in changed.items():
+        write_atomic(root / path, data)
+    if not args.no_lock:
+        for argv in (["uv", "lock"], ["uv", "lock", "--check"]):
+            result = runner(argv)
+            if result.returncode != 0:
+                raise ReleaseError(
+                    f"`{' '.join(argv)}` failed: {result.stderr.strip()}"
+                )
+    return 0
+
+
+def file_versions(source: Source) -> list[tuple[int, int, int]]:
+    """The versions the version files of ``source`` hold."""
+    return [
+        parse_version(value)
+        for value in read_versions(source).values()
+        if value is not None
+    ]
+
+
+def prepared_versions(root: Path) -> set[tuple[int, int, int]]:
+    """Versions with a release commit on the first-parent history of HEAD.
+
+    A reverted release commit still counts: its version was prepared once.
+    """
+    subjects = git(root, "log", "--first-parent", "-z", "--format=%s", "HEAD")
+    found = (RELEASE_COMMIT.fullmatch(subject) for subject in subjects.split("\0"))
+    return {
+        parse_version(match[1])
+        for match in found
+        if match and SEMVER.fullmatch(match[1])
+    }
+
+
+def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    version = parse_version(args.version)
+    tags = version_tags(root)
+    latest = tags[-1] if tags else ((0, 0, 0), "the 0.0.0 baseline")
+    if version <= latest[0]:
+        raise ValueError(f"{args.version} must be greater than {latest[1]}")
+    if args.tag_order_only:
+        return 0
+    files = file_versions(WorkingTree(root))
+    if files and version <= max(files):
+        raise ValueError(
+            f"{args.version} must be greater than the version in the files "
+            f"({'.'.join(map(str, max(files)))})"
+        )
+    if version in prepared_versions(root):
+        raise ValueError(
+            f"{args.version} was already prepared; choose a higher version"
+        )
+    return 0
+
+
+def usable_version(
+    root: Path, base: tuple[int, int, int], level: Bump
+) -> tuple[int, int, int]:
+    """The version ``level`` asks for above ``base``, or the first above it that validate accepts.
+
+    ``validate`` also refuses a version that is not above the files, and one that
+    was prepared before: after a skipped or reverted release the newest tag is behind both.
+    The files are those of HEAD, which is what ``validate`` reads on a clean checkout.
+    Release Prepare runs ``suggest`` after ``bump`` has written the version it prepares
+    into the working tree; that version is not committed yet, and the suggestion must
+    not move past it.
+    """
+    major, minor, patch = parse_version(apply_bump(base, level))
+    files = file_versions(GitCommit(root, "HEAD"))
+    if files and (major, minor, patch) <= max(files):
+        major, minor, patch = max(files)
+        patch += 1
+    prepared = prepared_versions(root)
+    while (major, minor, patch) in prepared:
+        patch += 1
+    return major, minor, patch
+
+
+def level_of(base: tuple[int, int, int], version: tuple[int, int, int]) -> Bump:
+    """How far ``version`` is above ``base``."""
+    if version[0] != base[0]:
+        return "major"
+    return "minor" if version[1] != base[1] else "patch"
+
+
+def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    tags = version_tags(root)
+    base, previous_tag = tags[-1] if tags else ((0, 0, 0), None)
+    commits = changes(root, previous_tag, "HEAD")
+    levels = [commit_bump(commit) for commit in commits]
+    order: list[Bump] = ["patch", "minor", "major"]
+    level = max((lv for lv in levels if lv), key=order.index, default=None)
+    # Below 1.0.0 a breaking change bumps MINOR.
+    if level == "major" and base[0] == 0:
+        level = "minor"
+    if level is None:
+        suggestion = "none"
+    else:
+        version = usable_version(root, base, level)
+        suggestion = f"{level_of(base, version)} ({'.'.join(map(str, version))})"
+    if args.format == "markdown":
+        # Every subject sits in a code span, so no marker is needed for the PR body. The
+        # body becomes the squash commit message, hence the skip directives.
+        heading = f"## Commits since {previous_tag}" if previous_tag else "## Commits"
+        shown = commits[:FIRST_RELEASE_CHANGES]
+        lines = [
+            f"- {md_code(commit.subject)} ({commit.sha[:7]}, {commit_level or 'none'})"
+            for commit, commit_level in zip(shown, levels, strict=False)
+        ]
+        if len(shown) < len(commits):
+            lines.append(f"...and {len(commits) - len(shown)} more")
+        # The body outlives the pull request as the squash commit message, so the line
+        # says what the suggestion was when this release was prepared, not what the
+        # next one should be.
+        closing = f"Suggested bump when this release was prepared: {suggestion}"
+        body = f"{heading}\n\n" + "\n".join(lines) + f"\n\n{closing}"
+        print(defuse_ci_skips(body))
+        return 0
+    # Subjects are untrusted: the stop-commands block hides workflow commands in them.
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}")
+    for commit, commit_level in zip(commits, levels, strict=True):
+        print(f"{commit.sha[:7]} [{commit_level or 'none'}] {commit.subject}")
+    print(f"::{token}::")
+    print(f"commits since {previous_tag or 'the beginning'}: {len(commits)}")
+    print(f"suggested bump: {suggestion}")
+    return 0
+
+
+def command_build_matrix(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    entries = build_matrix(root, args.after, None if args.single else args.before)
+    print(json.dumps({"include": entries}, separators=(",", ":")))
+    return 0
+
+
+def command_exercised(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    names = [image["name"] for image in images_at(WorkingTree(root))]
+    expected = read_expected_digests(args.expected) if args.expected else None
+    config_digests = node_config_digests(args.node_images)
+    exercised: set[str] = set()
+    for image, image_id in started_images(read_json_object(args.pods)):
+        name = image_name(image)
+        if name is None or name not in names:
+            continue
+        if expected is not None:
+            config = config_digests.get(image_id)
+            if config is None:
+                raise ReleaseError(f"{name}: image ID {image_id} is not on any node")
+            if name not in expected:
+                raise ReleaseError(f"{name}: no expected digest")
+            if config != expected[name]:
+                raise ReleaseError(
+                    f"{name}: running image {config} is not the expected {expected[name]}"
+                )
+        exercised.add(name)
+    # Checked before the extra images, which would hide a broken pod mapping: the
+    # caller always passes one, and no pod would then reach the digest comparison.
+    if not exercised:
+        raise ReleaseError("no first-party image ran")
+    for reference in args.extra_image:
+        name = image_name(reference)
+        if name is not None and name in names:
+            exercised.add(name)
+    for name in names:
+        print(f"{name}\t{'exercised' if name in exercised else 'not-exercised'}")
+    return 0
+
+
+def command_resolve(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    sha = resolve_release_commit(root, args.version, args.ref)
+    if args.github_output:
+        write_github_output({"commit": sha})
+    print(sha)
+    return 0
+
+
+def command_images(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    plan = image_plan(root, args.sha, runner)
+    print(json.dumps([asdict(image) for image in plan], separators=(",", ":")))
+    return 0
+
+
+def command_verify_attestations(
+    args: argparse.Namespace, root: Path, runner: Runner
+) -> int:
+    verify_attestations(root, args.sha, read_images(args.images), runner)
+    return 0
+
+
+def command_retag(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    retag(args.version, read_images(args.images), runner)
+    return 0
+
+
+def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    images = read_images(args.images)
+    exercised = read_exercised(args.exercised, (image.name for image in images))
+    previous = previous_tag(root, args.version)
+    text = render_notes(
+        args.version,
+        args.commit,
+        images,
+        exercised,
+        previous,
+        changes(root, previous, args.commit),
+    )
+    args.out.write_text(text, encoding="utf-8")
+    return 0
+
+
+def command_commit_payload(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    payload = commit_payload(root, args.base, args.branch, args.version)
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
+def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    state = tag_state(args.version, args.commit, runner)
+    # The state is printed before a refusal, so a caller that captures it always has one.
+    print(state)
+    if state == "released":
+        raise ReleaseError(f"v{args.version} already has a GitHub Release")
+    if state == "conflict":
+        raise ReleaseError(
+            f"v{args.version} points at a commit other than {args.commit}"
+        )
+    if args.github_output:
+        # Resuming an older version must not make it the Latest release.
+        latest = is_newest_release(root, args.version)
+        write_github_output({"state": state, "latest": "true" if latest else "false"})
+    return 0
+
+
+def command_images_equal(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    images_equal(read_images(args.first), read_images(args.second))
+    return 0
+
+
+def command_build_status(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    print(build_status(root, args.sha, runner))
+    return 0
+
+
+def command_scan_targets(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    release = release_scan_targets(root, runner)
+    version, release_targets = release if release else ("", [])
+    targets = [*main_scan_targets(root, runner), *release_targets]
+    matrix = json.dumps(
+        {
+            "target": [
+                {
+                    "name": target.name,
+                    "repository": f"{REGISTRY}/{target.name}",
+                    "digest": target.digest,
+                    "scope": target.scope,
+                }
+                for target in targets
+            ]
+        },
+        separators=(",", ":"),
+    )
+    if not args.github_output:
+        print(matrix)
+        return 0
+    write_github_output(
+        {
+            "matrix": matrix,
+            "has_targets": "true" if targets else "false",
+            "has_release": "true" if release else "false",
+            "version": version,
+            "release_names": json.dumps(
+                [target.name for target in release_targets], separators=(",", ":")
+            ),
+        }
+    )
+    return 0
+
+
+def command_vuln_issue(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    names = expected_names(args.expected)
+    reports = cast(Path, args.reports)
+    if reports.is_symlink():
+        raise ReleaseError("the reports directory is a link")
+    findings: dict[str, list[Finding]] = {}
+    missing: list[str] = []
+    for name in names:
+        report = read_report(reports, name)
+        if report is None:
+            missing.append(name)
+        elif found := fixable_findings(name, report):
+            findings[name] = found
+    if missing:
+        # Exit 2 means the scan is incomplete; 3 would close the issue on it.
+        print(f"release: no report for {', '.join(missing)}", file=sys.stderr)
+        return REPORT_MISSING
+    if not findings:
+        return NO_FIXABLE_FINDINGS
+    args.out.write_text(render_issue(args.version, findings), encoding="utf-8")
+    return 0
+
+
+BRANCH_NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+
+
+def branch_argument(text: str) -> str:
+    """A short branch name: no ``refs/`` prefix, no whitespace or odd characters."""
+    if BRANCH_NAME.fullmatch(text) is None or text.startswith("refs/"):
+        raise argparse.ArgumentTypeError(f"not a short branch name: {text!r}")
+    return text
+
+
+def sha_argument(text: str) -> str:
+    if SHA40.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(
+            f"not a 40-character lowercase hex SHA: {text!r}"
+        )
+    return text
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="release.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    check = commands.add_parser(
+        "check", help="report version fields that differ (exit 1 on any mismatch)"
+    )
+    check.add_argument("--version", type=version_argument, help="expected X.Y.Z")
+    check.add_argument("--format", choices=["text", "json"])
+    check.add_argument(
+        "--list-files",
+        action="store_true",
+        help="print the version-file paths without reading their values "
+        "(not with --version or --format)",
+    )
+    check.set_defaults(run=command_check)
+
+    bump = commands.add_parser("bump", help="set every version field and uv.lock")
+    bump.add_argument("version", type=version_argument)
+    bump.add_argument(
+        "--no-lock", action="store_true", help="skip `uv lock` and `uv lock --check`"
+    )
+    bump.set_defaults(run=command_bump)
+
+    validate = commands.add_parser(
+        "validate", help="check that X is a valid next release"
+    )
+    validate.add_argument("version", type=version_argument)
+    validate.add_argument(
+        "--tag-order-only",
+        action="store_true",
+        help="only require X to exceed every v* tag",
+    )
+    validate.set_defaults(run=command_validate)
+
+    suggest = commands.add_parser(
+        "suggest", help="suggest the next bump from commits since the latest tag"
+    )
+    suggest.add_argument(
+        "--format",
+        choices=["text", "markdown"],
+        default="text",
+        help="markdown is a PR-body section; text is for logs",
+    )
+    suggest.set_defaults(run=command_suggest)
+
+    matrix = commands.add_parser(
+        "build-matrix",
+        help="print the {commit, name, path, target} build matrix as JSON",
+    )
+    matrix.add_argument("--after", type=sha_argument, required=True)
+    scope = matrix.add_mutually_exclusive_group(required=True)
+    scope.add_argument(
+        "--before",
+        type=sha_argument,
+        help="build every first-parent commit in BEFORE..AFTER",
+    )
+    scope.add_argument(
+        "--single",
+        action="store_true",
+        help="build only AFTER, without reading history (shallow clones)",
+    )
+    matrix.set_defaults(run=command_build_matrix)
+
+    exercised = commands.add_parser(
+        "exercised", help="list which images ran in the integration cluster (TSV)"
+    )
+    exercised.add_argument(
+        "--pods", type=Path, required=True, help="`kubectl get pods -A -o json`"
+    )
+    exercised.add_argument(
+        "--node-images",
+        type=Path,
+        action="append",
+        required=True,
+        help="`crictl images -o json` of a node; repeat for every node",
+    )
+    exercised.add_argument(
+        "--expected",
+        type=Path,
+        help="name<TAB>config digest lines; a running image must match",
+    )
+    exercised.add_argument(
+        "--extra-image",
+        action="append",
+        default=[],
+        help="an image the tests use outside the cluster; repeatable",
+    )
+    exercised.set_defaults(run=command_exercised)
+
+    resolve = commands.add_parser(
+        "resolve", help="print the first-parent commit that released X"
+    )
+    resolve.add_argument("version", type=version_argument)
+    resolve.add_argument("--ref", default=MAIN_REF)
+    resolve.add_argument(
+        "--github-output",
+        action="store_true",
+        help="also append commit=<sha> to $GITHUB_OUTPUT",
+    )
+    resolve.set_defaults(run=command_resolve)
+
+    plan = commands.add_parser(
+        "images", help="print the digest plan of a commit's images as JSON"
+    )
+    plan.add_argument("sha", type=sha_argument)
+    plan.set_defaults(run=command_images)
+
+    verify = commands.add_parser(
+        "verify-attestations", help="require a build attestation for every image"
+    )
+    verify.add_argument("sha", type=sha_argument)
+    verify.add_argument("--images", type=Path, required=True)
+    verify.set_defaults(run=command_verify_attestations)
+
+    promote = commands.add_parser(
+        "retag", help="tag every image digest with the version, never moving a tag"
+    )
+    promote.add_argument("--images", type=Path, required=True)
+    promote.add_argument("--version", type=version_argument, required=True)
+    promote.set_defaults(run=command_retag)
+
+    notes = commands.add_parser("notes", help="write the GitHub Release notes")
+    notes.add_argument("version", type=version_argument)
+    notes.add_argument("--commit", type=sha_argument, required=True)
+    notes.add_argument("--images", type=Path, required=True)
+    notes.add_argument("--exercised", type=Path, required=True)
+    notes.add_argument("--out", type=Path, required=True)
+    notes.set_defaults(run=command_notes)
+
+    payload = commands.add_parser(
+        "commit-payload",
+        help="print the GraphQL request that commits the working tree's version bump",
+    )
+    payload.add_argument("--base", type=sha_argument, required=True)
+    payload.add_argument("--branch", type=branch_argument, required=True)
+    payload.add_argument("--version", type=version_argument, required=True)
+    payload.set_defaults(run=command_commit_payload)
+
+    state = commands.add_parser(
+        "tag-state",
+        help="print absent, resumable, released or conflict for the tag of X "
+        "(the last two exit 1)",
+    )
+    state.add_argument("version", type=version_argument)
+    state.add_argument("--commit", type=sha_argument, required=True)
+    state.add_argument(
+        "--github-output",
+        action="store_true",
+        help="also append state=<state> and latest=true|false to $GITHUB_OUTPUT",
+    )
+    state.set_defaults(run=command_tag_state)
+
+    equal = commands.add_parser(
+        "images-equal", help="exit 1 unless two image plans are identical"
+    )
+    equal.add_argument("first", type=Path)
+    equal.add_argument("second", type=Path)
+    equal.set_defaults(run=command_images_equal)
+
+    status = commands.add_parser(
+        "build-status",
+        help="print one line on the push build of a commit (a hint, never a gate)",
+    )
+    status.add_argument("sha", type=sha_argument)
+    status.set_defaults(run=command_build_status)
+
+    targets = commands.add_parser(
+        "scan-targets",
+        help="print the images the daily scan covers: main's head and the newest release",
+    )
+    targets.add_argument(
+        "--github-output",
+        action="store_true",
+        help="append matrix, has_targets, has_release, version and release_names "
+        "to $GITHUB_OUTPUT instead of printing the matrix",
+    )
+    targets.set_defaults(run=command_scan_targets)
+
+    issue = commands.add_parser(
+        "vuln-issue",
+        help="write the issue body of the fixable findings in a release's scan reports "
+        "(exit 3: none; exit 2: an expected report is missing)",
+    )
+    issue.add_argument("--reports", type=Path, required=True)
+    issue.add_argument(
+        "--expected", required=True, help="JSON array of the release image names"
+    )
+    issue.add_argument("--version", type=version_argument, required=True)
+    issue.add_argument("--out", type=Path, required=True)
+    issue.set_defaults(run=command_vuln_issue)
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    root: Path = ROOT,
+    runner: Runner = run_tool,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (
+        args.command == "check"
+        and args.list_files
+        and (args.version is not None or args.format is not None)
+    ):
+        parser.error("--list-files excludes --version and --format")
+    handler: Handler = args.run
+    try:
+        return handler(args, root, runner)
+    except (ValueError, OSError) as error:
+        print(f"release: {one_line(str(error))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

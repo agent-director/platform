@@ -56,15 +56,24 @@ def _setup_deploy_script(root: Path, version: str = "2.0.3") -> Path:
     return script
 
 
+def _chart(upstream_version: str) -> str:
+    return (
+        "name: agent-substrate\n"
+        'appVersion: "0.0.0"\n'
+        "annotations:\n"
+        f'  agent-director.io/upstream-version: "{upstream_version}"\n'
+    )
+
+
 def _setup_substrate(
-    root: Path, version: str = "v0.4.0", app_version: str = "0.3.0"
+    root: Path, version: str = "v0.4.0", upstream_version: str = "0.3.0"
 ) -> Path:
     dockerfile = root / "images/agent-substrate/Dockerfile"
     dockerfile.parent.mkdir(parents=True)
     dockerfile.write_text(f"ARG AGENT_SUBSTRATE_VERSION={version}\n")
     chart = root / "charts/agent-substrate/Chart.yaml"
     chart.parent.mkdir(parents=True)
-    chart.write_text(f'name: agent-substrate\nappVersion: "{app_version}"\n')
+    chart.write_text(_chart(upstream_version))
     return chart
 
 
@@ -188,25 +197,33 @@ def test_substrate_operation_retains_dockerfile_version_and_scopes_outputs(
     }
     assert "?ref=v0.4.0" in urls[0]
     assert "/v0.4.0/" in urls[1]
-    assert chart.read_text() == 'name: agent-substrate\nappVersion: "0.4.0"\n'
+    assert chart.read_text() == _chart("0.4.0")
+    assert 'appVersion: "0.0.0"' in chart.read_text()
     assert not (tmp_path / ".schemas/acid.zalan.do").exists()
 
 
 @pytest.mark.parametrize(
     "metadata",
-    ["name: agent-substrate\n", 'appVersion: "0.3.0"\nappVersion: "0.3.0"\n'],
+    [
+        'name: agent-substrate\nappVersion: "0.3.0"\n',
+        _chart("0.3.0") + '  agent-director.io/upstream-version: "0.3.0"\n',
+        "annotations:\n  agent-director.io/upstream-version: 0.3.0\n",
+    ],
 )
-def test_substrate_operation_requires_single_quoted_app_version(
+def test_substrate_operation_requires_single_quoted_upstream_annotation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: str
 ) -> None:
     chart = _setup_substrate(tmp_path)
     chart.write_text(metadata)
 
     def read_url(_url: str) -> bytes:
-        raise AssertionError("appVersion must be validated before network access")
+        raise AssertionError("the annotation must be validated before network access")
 
     monkeypatch.setattr(CRDS, "read_url", read_url)
-    with pytest.raises(ValueError, match="exactly one quoted appVersion"):
+    with pytest.raises(
+        ValueError,
+        match="exactly one quoted agent-director.io/upstream-version annotation",
+    ):
         CRDS.update(tmp_path, "substrate")
     assert chart.read_text() == metadata
 
@@ -365,7 +382,7 @@ def test_all_operation_validates_all_inputs_before_writing(
     with pytest.raises(ValueError, match="No substrate CRDs"):
         CRDS.update(tmp_path, "all")
     assert not (tmp_path / ".schemas").exists()
-    assert chart.read_text() == 'name: agent-substrate\nappVersion: "0.3.0"\n'
+    assert chart.read_text() == _chart("0.3.0")
 
 
 def test_renovate_isolates_update_crds_pep723_deps() -> None:

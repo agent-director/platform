@@ -51,7 +51,7 @@ spec:
       {{- end }}
       initContainers:
       - name: objectstore-plugin
-        image: "{{ .Values.objectstorePlugin.image.repository }}:{{ .Values.objectstorePlugin.image.tag | default .Values.global.image.tag | default "latest" }}"
+        image: "{{ .Values.objectstorePlugin.image.repository }}:{{ .Values.objectstorePlugin.image.tag | default .Values.global.image.tag | default $.Chart.AppVersion }}"
         imagePullPolicy: {{ .Values.objectstorePlugin.image.pullPolicy | default "Always" }}
         restartPolicy: Always
         securityContext:
@@ -115,7 +115,7 @@ spec:
           mountPath: /run/objectstore-plugin
       containers:
       - name: ateapi
-        image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default "latest" }}"
+        image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default $.Chart.AppVersion }}"
         imagePullPolicy: {{ .Values.ateapi.image.pullPolicy | default "Always" }}
         securityContext:
           allowPrivilegeEscalation: false

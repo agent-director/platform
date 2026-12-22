@@ -1,0 +1,193 @@
+# This workflow is managed by gh actions-lock.
+
+# Opens a draft release PR whose only commit is the version bump, committed through
+# the API so GitHub signs it. The prepare App's token has no tag authority. This job
+# can mint that token at any step, so it runs only main's tooling and never code from
+# another checkout.
+name: Release Prepare
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version X.Y.Z, higher than every v* tag.
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-prepare
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 20
+    steps:
+      - name: Validate the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "version must be a strict X.Y.Z" >&2
+            exit 1
+          fi
+
+      # A full clone includes the tags that `validate` and `suggest` read.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      - name: Validate the version against the tags and files
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py validate "$VERSION"
+          mise exec -- uv run --no-project tools/scripts/release.py suggest
+
+      - name: Bump the version files
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py bump "$VERSION"
+          mise exec -- uv run --no-project tools/scripts/release.py check --version "$VERSION"
+
+      # This App is not a bypass actor of the tag ruleset, so its token cannot create
+      # v* tags. It has no private key: the action authenticates with OIDC.
+      - name: Create the prepare token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_PREPARE_APP_CLIENT_ID }}
+          repositories: platform
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The App has no Workflows permission, so the branch must start at the head
+      # of main: a ref at an older commit could be refused.
+      - name: Check that main has not moved
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          current=$(mise exec -- gh api "repos/$GITHUB_REPOSITORY/commits/heads/main" --jq .sha)
+          if [[ $current != "$GITHUB_SHA" ]]; then
+            echo "main moved; dispatch again (do not re-run)" >&2
+            exit 1
+          fi
+
+      # Last command of the step: the cleanup deletes only a branch this run made.
+      - name: Create the release branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! output=$(mise exec -- gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/heads/release-prep/$VERSION" -f "sha=$GITHUB_SHA" 2>&1); then
+            if [[ $output == *"HTTP 422"* ]]; then
+              echo "release-prep/$VERSION probably exists; delete the stale release-prep branch first" >&2
+            else
+              printf 'creating the release branch failed: %s\n' "${output//[^[:print:]]/ }" >&2
+            fi
+            exit 1
+          fi
+
+      # commit-payload rejects any file the bump did not write, so scratch files go to
+      # RUNNER_TEMP, and only after this step.
+      - name: Commit the bump
+        id: commit
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          oid=$(mise exec -- uv run --no-project tools/scripts/release.py commit-payload --base "$GITHUB_SHA" --branch "release-prep/$VERSION" --version "$VERSION" | mise exec -- gh api graphql --input - --jq .data.createCommitOnBranch.commit.oid)
+          if ! [[ $oid =~ ^[0-9a-f]{40}$ ]]; then
+            echo "the commit has no valid object ID" >&2
+            exit 1
+          fi
+          echo "oid=$oid" >> "$GITHUB_OUTPUT"
+
+      - name: Require a signed commit
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          OID: ${{ steps.commit.outputs.oid }}
+        run: |
+          set -euo pipefail
+          verified=$(mise exec -- gh api "repos/$GITHUB_REPOSITORY/commits/$OID" --jq .commit.verification.verified)
+          if [[ $verified != true ]]; then
+            echo "GitHub did not sign the release commit" >&2
+            exit 1
+          fi
+
+      - name: Open the draft pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n\n' "Prepares release $VERSION. Mark this PR ready, merge it, then dispatch Release Promote with the same version."
+            mise exec -- uv run --no-project tools/scripts/release.py suggest --format markdown
+          } > "$RUNNER_TEMP/body.md"
+          url=$(mise exec -- gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "release-prep/$VERSION" --title "chore(release): $VERSION" --body-file "$RUNNER_TEMP/body.md")
+          number=${url##*/}
+          if [[ $url != "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$number" || ! $number =~ ^[0-9]+$ ]]; then
+            echo "gh printed an unexpected pull request URL" >&2
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Check the pull request changes only version files
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          set -euo pipefail
+          allowed=$({ mise exec -- uv run --no-project tools/scripts/release.py check --list-files; echo uv.lock; } | LC_ALL=C sort -u)
+          changed=$(mise exec -- gh pr diff "$PR_URL" --repo "$GITHUB_REPOSITORY" --name-only | LC_ALL=C sort -u)
+          if [[ -z $changed ]]; then
+            echo "the pull request changes no file" >&2
+            exit 1
+          fi
+          unexpected=$(LC_ALL=C comm -13 <(printf '%s\n' "$allowed") <(printf '%s\n' "$changed"))
+          if [[ -n $unexpected ]]; then
+            while IFS= read -r path; do
+              printf 'unexpected file: %s\n' "${path//[^[:print:]]/?}" >&2
+            done <<< "$unexpected"
+            exit 1
+          fi
+
+      - name: Undo a failed preparation
+        if: failure() && steps.branch.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          status=0
+          if [[ -n $PR_URL ]]; then
+            mise exec -- gh pr close "$PR_URL" --repo "$GITHUB_REPOSITORY" --comment "release-prepare failed verification; re-dispatch" || status=1
+          fi
+          mise exec -- gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/release-prep/$VERSION" || status=1
+          exit "$status"

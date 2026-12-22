@@ -12,7 +12,7 @@ The API currently proxies model requests and manages its existing configuration 
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
-| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
+| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), the release CLI (`release.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
 | `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts). |
 | `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member. |
 | `tests/` | Cross-cutting repository contract unit tests (`tests/unit/`) and live kind integration suite (`tests/integration/`). |
@@ -69,9 +69,20 @@ make teardown
 
 You can also pass an explicit `CLUSTER_NAME=<unique-name>` when running multiple clusters concurrently. Creation uses a worktree-local kubeconfig under `.cache/clusters/<name>/kubeconfig`. Integration builds and loads the exported images, deploys the selected profile, and uses fixture-owned loopback forwards with dynamically selected ports. The Temporal CLI dev server runs **inside kind** behind a Service.
 
+`make test-integration` builds the images from the working tree by default. `IMAGE_SOURCE=local` reuses images that are already in the local Docker store. `IMAGE_SOURCE=registry` runs the images of a release instead: it pulls `ghcr.io/agent-director/<name>@<digest>` for every `name<TAB>digest` line of `IMAGE_DIGESTS_FILE`, and it needs `IMAGE_TAG=X.Y.Z`. It pulls for `IMAGE_PLATFORM` (`linux/amd64` by default, or `linux/arm64`), loads the images into kind, and never reads `GH_PAT` or `GITHUB_TOKEN`. The release workflow uses this mode. See [tests/README.md](tests/README.md).
+
 Teardown destroys only a cluster with verified creation ownership for this worktree. Explicit reuse (`REUSE_CLUSTER=true`) does not create new destruction ownership. Do not delete `.cache` while an owned cluster is still needed: it contains its isolated kubeconfig and ownership record.
 
 See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/platform/README.md) for test and deployment profiles.
+
+## Releases and images
+
+A release has one version, `X.Y.Z`. The git tag `vX.Y.Z`, the chart `version` and `appVersion`, every package version and the tag of every released image all carry it. [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) describes how a release is cut, and [ADR 009](docs/adr/009-release-and-promotion.md) explains why.
+
+- **Images.** Every image that `tools/scripts/images.py` discovers under `images/` is released as `ghcr.io/agent-director/<name>`. One Dockerfile can export several images, as `images/agent-substrate` does. Run `mise exec -- uv run --no-project tools/scripts/images.py --format tsv` to list them. The packages are private until the maintainers make them public after the first release. The Release notes list every image and digest, and flag images that the integration suite did not exercise.
+- **Tags.** Pull `ghcr.io/agent-director/<name>:X.Y.Z`, or better, pull by digest: `ghcr.io/agent-director/<name>@sha256:<digest>`. The substrate images (`ateapi`, `atecontroller` and `objectstore-plugin`) also carry `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`. There are no floating tags such as `latest`, `X.Y` or `X`. CONTRIBUTING.md shows how to verify an image's attestation and revision label.
+- **Charts.** Charts are not published to a registry. Install them from a checkout of the tag `vX.Y.Z`. In the first-party images of both charts, an empty `image.tag` means the chart's `appVersion`, which at a release tag is the release version. A chart checked out from `main` needs an explicit image tag (`unifiedApi.image.tag`, `frontend.image.tag`, `workers.image.tag`, `caddyTailscale.image.tag`, and `global.image.tag` for the substrate chart), because the default tag may not exist. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
+- **Mirrors and forks.** The platform chart's `values.schema.json` accepts its four first-party images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to `definitions.firstPartyImage` in that schema.
 
 ## Validation and caches
 

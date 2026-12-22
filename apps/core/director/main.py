@@ -1,10 +1,15 @@
 import argparse
+import importlib.metadata
 import sys
 
 
 def main(args: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Director CLI for Agent Director")
-    parser.add_argument("--version", action="version", version="0.1.0")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=importlib.metadata.version("agent-director-core"),
+    )
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 

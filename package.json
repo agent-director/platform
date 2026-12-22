@@ -1,6 +1,7 @@
 {
   "name": "agent-director-workspace",
   "private": true,
+  "version": "0.0.0",
   "scripts": {
     "build": "pnpm --filter platform-ui run build",
     "lint": "pnpm --filter platform-ui run lint",

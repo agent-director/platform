@@ -23,6 +23,24 @@ Helm owns cluster names, namespaces, Services and port configuration. Runtime co
 
 Shared image discovery (`tools/scripts/images.py`) identifies exported Docker targets for CI, kind loading and scans. The API/worker/sandbox Dockerfiles use their own per-package runtime builds; no common Python dependency-filled base is introduced. Frontend containers copy the distroless Node runtime into the `pnpm` builder stage so both build and runtime execute the same hardened Node binary.
 
+## CI/CD and release
+
+Images are built once and promoted by digest. [ADR 009](docs/adr/009-release-and-promotion.md) records the decisions. [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) is the operator guide.
+
+**Build.** Pull request and merge-queue runs (`build-push.yml` calling `_build-scan.yml`) build, load and scan each image with no write permission. A push to `main` builds differently, because a merge-queue batch can land several commits in one push. `release.py build-matrix` lists every first-parent commit in `before..after` for every image, and `_build-scan-push.yml` builds each pair once. That workflow is the attestation signer. It checks out the commit and pushes `:<commit>` with SBOM, max-mode provenance and the label `org.opencontainers.image.revision=<commit>`. It then scans the pushed digest. Only a digest that passed the scan reaches the `attest` job, which runs `actions/attest` without a checkout and with `create-storage-record: false`. The attested build restores no cache, because a poisoned cache entry would be signed. The build of the head of the push still writes the BuildKit cache, so pull request builds stay warm. The push `setup` job also saves the vulnerability database cache for pull requests, and restores nothing.
+
+**Binding an image to a commit.** An attestation's source digest is the head of the batch, not the commit the image was built from. So the label ties the image to its commit, and the attestation must name the image's subject, come from `_build-scan-push.yml` on `main` for a `push` event, and have a source commit that is the release commit or a later first-parent commit of `main`.
+
+**Lockstep version.** The platform version is the only version in the repository. Both charts (`version` and `appVersion`), every Python and pnpm package, `uv.lock`, the git tag and every released image tag carry it. `tests/unit/test_version_parity.py` discovers the version files and fails CI when one differs. The baseline is `0.0.0`. `director --version` reads package metadata.
+
+**Release.** `release-prepare.yml` opens a draft pull request whose one commit, signed by GitHub, bumps the version files. After it merges and its images are built, `release-promote.yml` runs three jobs. `resolve` finds the first-parent commit of `main` that set every version to `X.Y.Z` and verifies the attested digests. `verify` rescans the digests with a fresh vulnerability database, then runs the kind integration suite against those exact digests, pulled by digest and loaded with `kind load`. `promote` waits for approval of the `release` environment, which needs a scan no older than 24 hours. It retags the digests with `crane tag`, so the manifests keep their bytes and attestations. It then creates the tag and the GitHub Release with the release App's token, which is the only credential that may create `v*` tags.
+
+**Trust split.** Release logic and the scan policy come from the workflow ref, checked out as `tool/`. The release commit is data, except in `verify`, which runs its setup, cluster and integration scripts because they are part of what is released. It does so only after the last scan. Jobs that can mint an App token or write packages run no code from a release checkout. Each downloaded artifact is unpacked into its own directory outside every checkout, and only the named file is read, as a regular file.
+
+**Vulnerabilities.** The pull request gate blocks library HIGH and CRITICAL findings and OS CRITICAL findings. Promote applies the same thresholds to a fresh scan of each release digest. `image-security-scan.yml` runs daily on the head of `main` and on the newest release, uploads SARIF to code scanning, and keeps one `release-vulnerability` issue for fixable findings in the release.
+
+Some of these paths cannot run until the workflows are on `main`: the attested push build, App federation, the App-signed commit, tag creation through the ruleset, a merge-queue batch of two commits, and the SARIF upload. Each fails closed.
+
 ## Backing-service lifecycle
 
 This change preserves the current chart layout. The upstream Zalando `postgres-operator` (`2.0.3`) is installed directly from its Helm repository using `charts/postgres-operator-values.yaml`. The platform chart owns PostgreSQL/RustFS, application workloads, Langfuse, and the selected Temporal profile. Planned infrastructure extraction is not performed here.

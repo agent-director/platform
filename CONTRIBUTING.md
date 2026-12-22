@@ -42,6 +42,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `scripts`: Repository tooling, schema maintenance and local lifecycle (`tools/scripts`)
 - `tests`: Test suites, fixtures, mock harnesses
 - `git`: Repository plumbing, workflow configurations
+- `release`: Release version bumps; the subject `chore(release): X.Y.Z` is how `release.py resolve` finds a release commit, so use it for nothing else
 - `platform`: Cross-cutting orchestrator, gateway, and infrastructure changes
 
 ### Rules
@@ -71,7 +72,7 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `update-crds.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`).
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s, cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
 Root `mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
@@ -94,6 +95,198 @@ Use `pnpm` from the repository root (`package.json`, `pnpm-workspace.yaml`, and 
 ### Running Tests
 
 We strictly separate our tests across co-located package unit suites (`apps/core/tests/unit/`, `apps/sandbox-exec/tests/unit/`, `libs/contracts/tests/unit/`), cross-cutting repository contract tests (`tests/unit/`), and live cluster integration tests (`tests/integration/`). See [`tests/README.md`](tests/README.md) for the full testing contract and instructions on how to run them locally and in CI.
+
+## Cutting a release
+
+A release turns one commit on `main` into a single platform version `X.Y.Z`. Every image, chart, package, git tag and the GitHub Release carry that version.
+
+Images are built once, when a commit lands on `main`. A release never rebuilds them. It checks the images that were built, gives them the version tag, and creates the git tag and the GitHub Release. Releases only roll forward. There are no maintenance branches and no backports. A fix ships in the next version, together with everything else on `main`.
+
+Run every release workflow from `main`. They skip any other ref. [ADR 009](docs/adr/009-release-and-promotion.md) explains the design.
+
+### Repository settings
+
+An administrator sets these up once. Release Prepare needs items 1 to 3. Release Promote needs items 1, 2, 4 and 5. Item 9 comes after the first promote.
+
+1. Create two GitHub Apps. Both are private, owned by the `agent-director` organization, installed on `agent-director/platform` only, and have no webhooks.
+   - `agent-director-release-prepare` has Contents read and write, Pull requests read and write, and Metadata read. It is never a bypass actor of the tag ruleset, so it cannot create `v*` tags.
+   - `agent-director-release` has Contents read and write, Workflows read and write, and Metadata read. It is the only bypass actor of the tag ruleset. It needs Workflows because GitHub answers 403 to a tag or Release on a commit whose workflow files differ from those on the default branch. That is the normal case once `main` has moved on.
+2. Give each App a workload federation policy (App settings, Credentials, Workload federation). Set the repository to `agent-director/platform`, the branch to `main`, and the event to `workflow_dispatch`. Then set the workflow file and the environment:
+   - prepare App: `.github/workflows/release-prepare.yml` and environment `release-prepare`;
+   - release App: `.github/workflows/release-promote.yml` and environment `release`.
+
+   No private key is stored anywhere. If GitHub generated one, delete your copy. Federation is a GitHub public preview. If GitHub withdraws it, releases stop until the workflows change. The fallback is a private key stored only in the matching environment and passed to `actions/create-github-app-token` as `private-key`.
+3. Create the environment `release-prepare`. Allow deployments from `main` only. Add the variable `RELEASE_PREPARE_APP_CLIENT_ID`, set to the prepare App's client ID (not its App ID).
+4. Create the environment `release`. Require a reviewer and allow deployments from `main` only. Add the variable `RELEASE_APP_CLIENT_ID`, set to the release App's client ID. Leave "Prevent self-review" off while there is one maintainer. Otherwise the person who dispatches a release can never approve it. By default GitHub lets repository administrators bypass the approval. Turn off "Allow administrators to bypass configured protection rules" if the approval must hold for them too.
+
+   GitHub creates a missing environment with no protection, and a job that names it then runs without approval. `resolve` therefore reads the environment through the API before it does anything else, and fails unless it has a "Required reviewers" rule with at least one reviewer and a deployment branch policy. A policy is absent when the environment allows all branches. `resolve` checks only that. It does not check which branches the policy allows or whether administrators can bypass it. `promote` also refuses to run when `RELEASE_APP_CLIENT_ID` is empty.
+5. Create the tag ruleset `release-tags` on `refs/tags/v*` with the rules creation, update, deletion and non-fast-forward. The only bypass actor is the release App, with bypass mode "always". Approving the `release` environment is therefore what gates the tag and the Release.
+6. Leave "Allow GitHub Actions to create and approve pull requests" off.
+7. Link every GHCR image package to `agent-director/platform`. Check any package that was added later.
+8. After any change to `tools/scripts/update-crds.py`, update its SHA-256 in `khepri-deps/renovate`, file `.github/scripts/verified-scripts.json`.
+9. After the first promote succeeds, make every GHCR image package public: package settings, Danger Zone, Change visibility. This cannot be undone, and it exposes every existing tag of the package. Repeat it for each package added later. The last step of promote warns about packages that still need a login.
+
+### Before the first release
+
+The first release is `0.0.1`. Other repositories expect the tag `v0.0.1`. Until the first `v*` tag exists, `release.py suggest` proposes a higher version, because the history holds features. Ignore its suggestion until then. If `0.0.1` cannot be released, prepare `0.0.2`.
+
+Some mechanics cannot run before the workflows are on `main`. Check these, in this order, before you dispatch Release Prepare for the first time. None of them needs a release. The packages are still private, so log `docker` in to `ghcr.io` first with a token that can read packages. `crane` and `gh attestation verify` use that login.
+
+1. The first `Build and Push Images` push run on `main` succeeds, and the scan step of a build leg scans a `@sha256:` reference. Then check one image of that run, where `<sha>` is the head of the push:
+   - `crane digest ghcr.io/agent-director/<name>:<sha>` prints its digest.
+   - Its revision label is `<sha>`. Read it with the `crane config` command in "Verifying images" below.
+   - Its attestation passes the `gh attestation verify` command there. In the output, the subject name is the image, `githubWorkflowTrigger` is `push`, and `sourceRepositoryDigest` is `<sha>`.
+2. Two pull requests that the merge queue lands in one push are both built. Queue two small ones together, then check that the build matrix lists both commits. Check an image of the older commit as above. Its revision label is the older commit, and its `sourceRepositoryDigest` is the head of the push. If the queue lands them separately, try again.
+3. `Image Security Scan` uploads its SARIF reports. Dispatch it only after the build of the head of `main` has succeeded. Otherwise it finds no images, skips the scan, and still ends green. Code scanning then shows a category `image/<name>/main` for each image, and the `issue` job is skipped.
+
+The first release itself is the first use of App federation, of the App-signed commit, and of tag creation through the ruleset. Each of these mechanics fails closed. The `release` environment is not one of them, because GitHub creates it unprotected when it is missing. `resolve` checks it first, as described in item 4 of the repository settings.
+
+### Choosing the version
+
+Versions follow SemVer. While the version is `0.x`, any bump may break. `0.1.0` is a deliberate "usable" milestone, not an automatic step. From `1.0.0`:
+
+- MAJOR is a breaking change to chart values, API contracts or the upgrade path.
+- MINOR is a feature.
+- PATCH is a fix or a dependency bump.
+
+The version must be above every `v*` tag and above the version in the files. It must not have been prepared before, even if that attempt was reverted.
+
+`release.py suggest` reads the conventional commits since the latest tag and prints the bump they imply. It also prints the next version that `validate` accepts. That version skips a version that was already prepared. The suggestion is a hint. You choose the version. It reads the version files of `HEAD`, as `validate` reads a clean checkout. The pull request body that Release Prepare generates ends with the suggestion marked as the one made when the release was prepared, because the body stays in the squash commit message. When you prepared the suggested version, that line names the version in the pull request title.
+
+```sh
+mise exec -- uv run --no-project tools/scripts/release.py suggest
+```
+
+### Release steps
+
+1. Dispatch Release Prepare:
+
+   ```sh
+   gh workflow run release-prepare.yml -f version=X.Y.Z
+   ```
+
+   The workflow checks the version, bumps every version file and `uv.lock`, and checks that `main` has not moved. It creates the branch `release-prep/X.Y.Z`, adds one commit through the API so GitHub signs it, and opens a draft pull request titled `chore(release): X.Y.Z`. Last, it checks that the pull request changes only version files. If any step after the branch fails, it closes the pull request and deletes the branch.
+
+2. Review the draft, mark it ready, and merge it through the merge queue. Marking it ready starts the full CI. The squash title must stay `chore(release): X.Y.Z (#N)`, because promote finds the release commit by that subject.
+
+   Never put a CI skip directive in the title or the body of any pull request, not only a release pull request. The merge queue can land another pull request in the same push as the release commit. The directives are `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` and `[actions skip]`, and a `skip-checks: true` line at the end of the message. A squash merge copies the pull request body into the commit message, and GitHub starts no workflows for a push whose message holds one. The images of that release would then never be built. The only recovery is to prepare the next version. The generated body already changes the bracketed directives in commit subjects to the same words in parentheses. Do not add one by hand.
+
+3. Wait for the `Build and Push Images` push run that contains the release commit to succeed. The merge queue can land several commits in one push, and every first-parent commit of the push is built. Each build job is named `build-push (<sha>, <image>)`, and `release.py build-status` reads the commit from that name, so do not rename the job. If a job fails for a transient reason, use "Re-run failed jobs" on that run. After 7 days use "Re-run all jobs", because the shared vulnerability database artifact has expired. Never re-run that build once promote has started to tag images for the version. A re-run moves `:<sha>` to a new digest, and promote then refuses the version.
+
+4. Dispatch Release Promote with the same version:
+
+   ```sh
+   gh workflow run release-promote.yml -f version=X.Y.Z
+   ```
+
+   It has three jobs.
+   - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies an attestation for that digest and image name. The attestation must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, and its source commit must be the release commit or a later first-parent commit of `main`.
+   - `verify` checks the image plan against the registry again. It then rescans every digest with a freshly downloaded vulnerability database at the full thresholds, using the policy of the workflow ref, and records the scan time. Only after the last scan does it check out the release commit. It starts a kind cluster, pulls the images by digest, loads them with `kind load`, and runs the integration suite. It rebuilds nothing. The release commit's own scripts and charts run here, because they are part of what is released.
+   - `promote` waits for approval of the `release` environment. Approve it within 24 hours of the scan, or the run refuses. It then reads the digests and attestations again, tags each digest `X.Y.Z` (the substrate images also get `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`), writes the release notes, and creates the tag `vX.Y.Z` and the GitHub Release on the release commit with the release App's token. It checks that the tag points at the release commit. A Release is marked Latest only when its version is the highest `v*` tag.
+
+   If an image or attestation is missing, `resolve` adds a one-line hint from `release.py build-status` to the run summary. The hint is not a gate.
+
+5. Make any package named in the visibility warning public. See the repository settings above. This cannot be undone.
+
+### When a step fails
+
+Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Promote or Image Security Scan, because a re-run keeps the workflow commit of the first attempt. Only `Build and Push Images` may be re-run. Never revert a release commit to retry its version.
+
+| Situation | What to do |
+|---|---|
+| The build is still running | Wait for it to finish, then dispatch promote again. |
+| A build job failed, `setup` failed, or the build jobs were skipped or cancelled | `build-status` names the run. Re-run the failed jobs of that run (all jobs after 7 days), then dispatch promote again. If the scan fails again, the version cannot be released: prepare the next version. |
+| No push run built the release commit | No run covers the commit, so a CI skip directive in the push is a likely cause. Prepare the next version. |
+| Verify failed | Fix the cause and dispatch promote again. If it fails for the same reason every time, skip that version and prepare the next one. Never prepare the same version twice. |
+| `resolve` says the release environment cannot be read, has no required reviewer, or has no deployment branch policy | The environment `release` is missing or not set up as in item 4 of the repository settings. If the first message appears for an environment that exists, read the API error above it. Fix the environment, then dispatch promote again. |
+| `promote` says the release App client ID is empty | The variable `RELEASE_APP_CLIENT_ID` is missing from the environment `release`. Add it, then dispatch promote again. |
+| The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
+| A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |
+| Release Prepare says that `main` moved | Dispatch it again. |
+| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. |
+| Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
+| The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
+| The Release is already published | Promote refuses. Prepare the next version. |
+| Release Prepare ran before for this version | A failed run deletes its own branch, but a cancelled run can leave `release-prep/X.Y.Z` behind. Delete that branch, and close its pull request, before you dispatch again. |
+
+### Verifying images
+
+Do not trust the digest table in the Release notes alone. Anyone with `contents: write` on the repository can edit a Release. The notes show the same three checks, which you can run for any image.
+
+Resolve the commit from the tag. The tag is looked up as `commits/tags/vX.Y.Z`. Do not drop the `tags/` part: a bare name under `commits/` can also match a branch of that name, and the tag ruleset does not cover branches.
+
+```sh
+gh api repos/agent-director/platform/commits/tags/vX.Y.Z --jq .sha
+```
+
+Verify the attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/<name>`:
+
+```sh
+gh attestation verify oci://ghcr.io/agent-director/<name>@<digest> \
+    --repo agent-director/platform \
+    --signer-workflow agent-director/platform/.github/workflows/_build-scan-push.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners \
+    --predicate-type https://slsa.dev/provenance/v1 \
+    --format json
+```
+
+An attestation alone also passes for older `main` builds, so require the image's revision label to equal the commit above:
+
+```sh
+crane config --platform linux/amd64 ghcr.io/agent-director/<name>@<digest> | jq -r '.config.Labels["org.opencontainers.image.revision"]'
+```
+
+Pull by digest, with `docker pull ghcr.io/agent-director/<name>@<digest>`, and not by tag. GHCR tags can be written by any job that has `packages: write`.
+
+### Vulnerability response
+
+The pull request gate is unchanged. It blocks library HIGH and CRITICAL findings and OS CRITICAL findings.
+
+The workflow `Image Security Scan` runs every day and can be dispatched by hand. It scans the images of the head of `main` and of the newest release. It uploads a SARIF report per image and scope to code scanning. It keeps one open issue with the label `release-vulnerability` for fixable findings in the newest release. The issue is updated on each run and closed when nothing fixable remains. If the scan fails or is incomplete, the issue is left as it is.
+
+Respond with the next release from `main`, once `main` carries the fix. There is no patch to an old version. GitHub disables scheduled workflows after 60 days without repository activity. If the daily scan stops, enable it again.
+
+### Version files
+
+Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every version field and `uv.lock`. The version files are discovered, not listed: the root and member `pyproject.toml`, the root and workspace `package.json`, and every `charts/*/Chart.yaml` (`version` and `appVersion`). `tests/unit/test_version_parity.py` fails CI when any of them differs. A new workspace package or chart starts at the current version, which `release.py check --format json` prints.
+
+### Pinned tools
+
+The build, release and image scan workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
+
+The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
+
+1. Pick the new release, for example `vX.Y.Z`, and read its digest with `mise exec -- crane digest mirror.gcr.io/moby/buildkit:vX.Y.Z`.
+2. In both workflow files, replace the `image=` line under `driver-opts` of the `docker/setup-buildx-action` step with `image=mirror.gcr.io/moby/buildkit:vX.Y.Z@sha256:<digest>`. The two files must hold the same value. A test in `tests/unit/test_security_gates.py` fails if they differ or if the value is not pinned by both tag and digest.
+
+The SBOM generator image `docker/buildkit-syft-scanner` is pinned by version and digest in the `sbom` input of the `docker/build-push-action` step of `_build-scan-push.yml`. The default `stable-1` tag moves, and the build that `main` signs must not depend on a tag that moves. The pull request build in `_build-scan.yml` attaches no SBOM. Nothing updates this pin automatically. To bump it:
+
+1. Pick the new release, for example `X.Y.Z`, and read its digest with `mise exec -- crane digest docker.io/docker/buildkit-syft-scanner:X.Y.Z`.
+2. Replace the value of `sbom` with `generator=docker/buildkit-syft-scanner:X.Y.Z@sha256:<digest>`. Keep the name free of a registry prefix. That makes it a `docker.io` image, which the builder pulls through the `mirror.gcr.io` mirror of its `buildkitd-config-inline`. A test in `tests/unit/test_security_gates.py` fails if the value is not pinned by both version and digest.
+
+### `release.py` commands
+
+`tools/scripts/release.py` holds all of the release logic. It needs only the Python standard library. Run it with `mise exec -- uv run --no-project tools/scripts/release.py <command>`. A unit test compares this list with the commands the script defines.
+
+- `check`: report the version fields that differ, and exit 1 on a mismatch. `--version X.Y.Z` is the expected version, `--format json` prints every field, and `--list-files` prints the version-file paths.
+- `bump`: set every version field and `uv.lock`.
+- `validate`: check that a version is a valid next release.
+- `suggest`: print the bump implied by the commits since the latest tag, and the next version that `validate` accepts. `--format markdown` is for the pull request body.
+- `build-matrix`: print the commit and image build matrix as JSON.
+- `exercised`: list the images that ran in the integration cluster.
+- `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
+- `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
+- `verify-attestations`: require an attestation for every image of a plan.
+- `retag`: tag every image digest with the version, and never move an existing tag.
+- `notes`: write the GitHub Release notes.
+- `commit-payload`: print the GraphQL request that commits the version bump of the working tree.
+- `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1.
+- `images-equal`: exit 1 unless two image plans are identical.
+- `build-status`: print one line about the push build of a commit. It is a hint, not a gate.
+- `scan-targets`: print the images that the daily scan covers.
+- `vuln-issue`: write the issue body for the fixable findings in a release's scan reports. Exit 3 means there are none. Exit 2 means an expected report is missing.
+
 ## Developer Guidelines
 
 ### Writing Temporal Activities (LLM Invocations)

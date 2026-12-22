@@ -47,6 +47,22 @@
           "enum": ["Always", "IfNotPresent", "Never"]
         }
       }
+    },
+    "firstPartyImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^ghcr\\.io/agent-director/[a-z0-9][a-z0-9._-]*$"
+        },
+        "tag": { "type": "string" },
+        "pullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        }
+      }
     }
   },
   "type": "object",
@@ -272,7 +288,7 @@
       ],
       "properties": {
         "enabled": { "type": "boolean" },
-        "image": { "$ref": "#/definitions/imageWithPullPolicy" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
         "hostname": { "type": "string" },
         "tailnet": { "type": "string" },
         "ephemeral": { "type": "boolean" },
@@ -295,7 +311,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
-        "image": { "$ref": "#/definitions/imageWithPullPolicy" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
         "githubRepo": { "type": "string", "minLength": 1 },
         "service": {
           "type": "object",
@@ -314,7 +330,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
-        "image": { "$ref": "#/definitions/imageWithPullPolicy" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
         "service": {
           "type": "object",
           "additionalProperties": false,
@@ -341,7 +357,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
-        "image": { "$ref": "#/definitions/imageWithPullPolicy" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
         "temporalNamespace": {
           "type": "string",
           "minLength": 1,

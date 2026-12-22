@@ -14,6 +14,7 @@ COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 USER 65532:65532
+LABEL io.agent-director.status="placeholder"
 
 # Keep the container running using native Python (no shell available in distroless)
 ENTRYPOINT ["python", "-c", "import time; print('Microservice stub running...', flush=True); time.sleep(3600000)"]

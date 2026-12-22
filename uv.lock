@@ -23,7 +23,7 @@ overrides = [{ name = "filelock", specifier = ">=4.2.1" }]
 
 [[package]]
 name = "agent-director"
-version = "0.1.0"
+version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "agent-director-contracts" },
@@ -66,7 +66,7 @@ dev = [
 
 [[package]]
 name = "agent-director-contracts"
-version = "0.1.0"
+version = "0.0.0"
 source = { editable = "libs/contracts" }
 dependencies = [
     { name = "pydantic" },
@@ -81,7 +81,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-director-core"
-version = "0.1.0"
+version = "0.0.0"
 source = { editable = "apps/core" }
 dependencies = [
     { name = "agent-director-contracts" },
@@ -108,7 +108,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-director-sandbox-exec"
-version = "0.1.0"
+version = "0.0.0"
 source = { editable = "apps/sandbox-exec" }
 dependencies = [
     { name = "agent-director-contracts" },

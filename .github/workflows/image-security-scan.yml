@@ -1,0 +1,275 @@
+# This workflow is managed by gh actions-lock.
+
+# Scans the images of main's head and of the newest release every day. Every scan leg
+# uploads SARIF to code scanning, and one issue tracks the fixable findings of the release.
+# Scheduled workflows are disabled after 60 days without repository activity.
+name: Image Security Scan
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: image-security-scan
+  cancel-in-progress: false
+
+jobs:
+  targets:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+      has_targets: ${{ steps.targets.outputs.has_targets }}
+      has_release: ${{ steps.targets.outputs.has_release }}
+      version: ${{ steps.targets.outputs.version }}
+      release_names: ${{ steps.targets.outputs.release_names }}
+    steps:
+      # A full clone has the history and tags that scan-targets reads.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      # Writes ~/.docker/config.json, which crane and Trivy read.
+      - name: Log in to GHCR
+        env:
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
+
+      - name: Find the images to scan
+        id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py scan-targets --github-output
+
+      # The legs share one fresh download instead of fetching both databases each. No
+      # cache action: they are always current.
+      - name: Download the Trivy vulnerability databases
+        if: steps.targets.outputs.has_targets == 'true'
+        run: |
+          set -euo pipefail
+          mise exec -- trivy image --config trivy.yaml --download-db-only
+          mise exec -- trivy image --config trivy.yaml --download-java-db-only
+
+      # upload-artifact skips hidden directories, so the databases leave .cache first.
+      - name: Package the Trivy vulnerability databases
+        if: steps.targets.outputs.has_targets == 'true'
+        run: |
+          set -euo pipefail
+          tar -cf "$RUNNER_TEMP/trivy-db.tar" -C .cache/trivy db java-db
+
+      - name: Upload the Trivy vulnerability databases
+        if: steps.targets.outputs.has_targets == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: trivy-db
+          path: ${{ runner.temp }}/trivy-db.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  scan:
+    needs: targets
+    if: github.ref == 'refs/heads/main' && needs.targets.outputs.has_targets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.targets.outputs.matrix) }}
+    steps:
+      # The image reference is built here from a validated name and digest under the
+      # project's registry; the matrix's repository field is never used.
+      - name: Validate the scan target
+        env:
+          NAME: ${{ matrix.target.name }}
+          DIGEST: ${{ matrix.target.digest }}
+          SCOPE: ${{ matrix.target.scope }}
+        run: |
+          set -euo pipefail
+          if ! [[ $NAME =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "the image name is not valid" >&2
+            exit 1
+          fi
+          if ! [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "the image digest is not a sha256 digest" >&2
+            exit 1
+          fi
+          if ! [[ $SCOPE =~ ^(main|release)$ ]]; then
+            echo "the scope is neither main nor release" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      - name: Log in to GHCR
+        env:
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
+
+      # The artifact is unpacked into a directory of its own, and only the named file is
+      # read, as a regular file.
+      - name: Download the Trivy vulnerability databases
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: trivy-db
+          path: ${{ runner.temp }}/trivy-db
+
+      - name: Extract the Trivy vulnerability databases
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/trivy-db/trivy-db.tar" || -L "$RUNNER_TEMP/trivy-db/trivy-db.tar" ]]; then
+            echo "the downloaded vulnerability databases are not a regular file" >&2
+            exit 1
+          fi
+          mkdir -p .cache/trivy
+          tar -xf "$RUNNER_TEMP/trivy-db/trivy-db.tar" -C .cache/trivy
+          test -f .cache/trivy/db/trivy.db
+          test -d .cache/trivy/java-db
+
+      # The report goes to a directory named like its artifact, so the issue job finds it
+      # at <reports>/report-release-<name>/report.json however many artifacts it downloads.
+      - name: Scan the image
+        env:
+          NAME: ${{ matrix.target.name }}
+          DIGEST: ${{ matrix.target.digest }}
+          SCOPE: ${{ matrix.target.scope }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/report/report-$SCOPE-$NAME"
+          mkdir -p "$report"
+          mise exec -- trivy image --config trivy.yaml --skip-db-update --skip-java-db-update --scanners vuln --pkg-types os,library --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 --format json --output "$report/report.json" "ghcr.io/agent-director/$NAME@$DIGEST"
+          # trivy.yaml sets exit-code 1, which would fail a convert that finds anything.
+          mise exec -- trivy convert --config trivy.yaml --exit-code 0 --format sarif --output trivy.sarif "$report/report.json"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: report-${{ matrix.target.scope }}-${{ matrix.target.name }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # The SARIF covers HIGH and CRITICAL for both package types; the issue narrows OS
+      # packages to CRITICAL.
+      - name: Upload the SARIF report
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: image/${{ matrix.target.name }}/${{ matrix.target.scope }}
+
+  issue:
+    needs: [targets, scan]
+    # A failed scan leg must still reach this job, which then leaves the issue alone.
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.targets.outputs.has_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      # Merged into one directory: with a single artifact the action unpacks it into the
+      # path itself, with several into one directory each, and every artifact holds its
+      # own report-release-<name> directory.
+      - name: Download the release reports
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: report-release-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+
+      # Only exit codes 0 and 3 of vuln-issue are an answer. Anything else, and any
+      # scan that did not succeed, leaves the issue untouched: an incomplete scan must
+      # never read as a clean one.
+      - name: Update the vulnerability issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.targets.outputs.version }}
+          RELEASE_NAMES: ${{ needs.targets.outputs.release_names }}
+          SCAN_RESULT: ${{ needs.scan.result }}
+        run: |
+          set -euo pipefail
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "the release version is not a strict X.Y.Z" >&2
+            exit 1
+          fi
+          names='^\["[a-z0-9][a-z0-9._-]*"(,"[a-z0-9][a-z0-9._-]*")*\]$'
+          if ! [[ $RELEASE_NAMES =~ $names ]]; then
+            echo "the release image names are not a JSON array of names" >&2
+            exit 1
+          fi
+          if [[ $SCAN_RESULT != success ]]; then
+            echo "the scan did not succeed; the issue is left as it is" >&2
+            exit 1
+          fi
+          rc=0
+          mise exec -- uv run --no-project tools/scripts/release.py vuln-issue --reports "$RUNNER_TEMP/reports" --expected "$RELEASE_NAMES" --version "$VERSION" --out "$RUNNER_TEMP/issue.md" || rc=$?
+          case $rc in
+            0 | 3) ;;
+            *)
+              echo "vuln-issue failed with exit code $rc; the issue is left as it is" >&2
+              exit 1
+              ;;
+          esac
+          mise exec -- gh label create release-vulnerability --repo "$GITHUB_REPOSITORY" --force
+          number=$(mise exec -- gh issue list --repo "$GITHUB_REPOSITORY" --label release-vulnerability --state open --json number --jq '.[0].number // empty')
+          if ! [[ -z $number || $number =~ ^[0-9]+$ ]]; then
+            echo "gh printed an unexpected issue number" >&2
+            exit 1
+          fi
+          title="Fixable vulnerabilities in release v$VERSION"
+          if [[ $rc -eq 0 ]]; then
+            if [[ -n $number ]]; then
+              mise exec -- gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+            else
+              mise exec -- gh issue create --repo "$GITHUB_REPOSITORY" --label release-vulnerability --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+            fi
+          elif [[ -n $number ]]; then
+            mise exec -- gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "No fixable library HIGH or CRITICAL findings and no fixable OS CRITICAL findings remain in release v$VERSION. See code scanning for the rest."
+          fi

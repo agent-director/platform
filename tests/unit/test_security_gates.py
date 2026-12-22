@@ -8,7 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -965,10 +968,18 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     build_triggers = build_push.get("on", build_push.get(True))
     assert "merge_group" in build_triggers
     assert (
-        build_push["jobs"]["build-and-push"]["with"]["push_image"]
-        == "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}"
+        build_push["jobs"]["build-push"]["if"]
+        == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
     )
-    assert build_push["jobs"]["images-gate"]["needs"] == ["setup", "build-and-push"]
+    assert (
+        build_push["jobs"]["build-scan"]["uses"]
+        == "./.github/workflows/_build-scan.yml"
+    )
+    assert build_push["jobs"]["images-gate"]["needs"] == [
+        "setup",
+        "build-scan",
+        "build-push",
+    ]
     steps = workflow["jobs"]["scan-and-lint"]["steps"]
     commands = [step["run"] for step in steps if "run" in step]
     assert "make nx-ci" in commands
@@ -991,20 +1002,761 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     cluster_up_idx = kind_commands.index("make cluster-up")
     assert mirror_idx < cluster_up_idx
 
-    reusable_build = yaml.safe_load(
-        (ROOT / ".github/workflows/_build-scan-push.yml").read_text(encoding="utf-8")
+    # Both build paths use the same mirrored buildx driver, pinned by version and by
+    # digest: the build that main signs runs in it, and a PR must test that builder.
+    builders: set[str] = set()
+    for workflow_name, job_name in (
+        ("_build-scan.yml", "build-scan"),
+        ("_build-scan-push.yml", "push-scan"),
+    ):
+        reusable_build = yaml.safe_load(
+            (ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8")
+        )
+        buildx_step = next(
+            step
+            for step in reusable_build["jobs"][job_name]["steps"]
+            if str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
+        )
+        (image,) = [
+            line.removeprefix("image=")
+            for line in buildx_step["with"]["driver-opts"].splitlines()
+            if line.startswith("image=")
+        ]
+        assert re.fullmatch(
+            r"mirror\.gcr\.io/moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", image
+        ), workflow_name
+        builders.add(image)
+        buildkitd_config = tomllib.loads(buildx_step["with"]["buildkitd-config-inline"])
+        assert buildkitd_config["registry"]["docker.io"]["mirrors"] == [
+            "mirror.gcr.io"
+        ], workflow_name
+    assert len(builders) == 1, builders
+
+
+# --- Image build, scan and attest pipeline -----------------------------------
+
+MAIN_REF = "github.ref == 'refs/heads/main'"
+STATUS_FUNCTIONS = ("always()", "failure()", "cancelled()", "success()")
+
+
+def _workflow(name: str) -> dict[str, Any]:
+    return yaml.safe_load(
+        (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
     )
-    buildx_step = next(
-        step
-        for step in reusable_build["jobs"]["build-scan-push"]["steps"]
-        if str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
+
+
+def _steps(workflow: dict[str, Any], job: str) -> list[dict[str, Any]]:
+    return list(workflow["jobs"][job]["steps"])
+
+
+def _uses(steps: list[dict[str, Any]], action: str) -> list[dict[str, Any]]:
+    return [s for s in steps if str(s.get("uses", "")).startswith(f"{action}@")]
+
+
+def _index(
+    steps: list[dict[str, Any]], predicate: Callable[[dict[str, Any]], bool]
+) -> int:
+    return next(i for i, step in enumerate(steps) if predicate(step))
+
+
+def test_image_pipeline_workflows_grant_least_privilege() -> None:
+    build_push = _workflow("build-push.yml")
+    build_scan = _workflow("_build-scan.yml")
+    build_scan_push = _workflow("_build-scan-push.yml")
+    for workflow in (build_push, build_scan, build_scan_push):
+        assert workflow["permissions"] == {}
+
+    def write_scopes(permissions: dict[str, str]) -> list[str]:
+        return [scope for scope, level in permissions.items() if level == "write"]
+
+    assert write_scopes(build_scan["jobs"]["build-scan"]["permissions"]) == []
+    assert build_scan["jobs"]["build-scan"]["permissions"] == {"contents": "read"}
+    assert build_push["jobs"]["build-scan"]["permissions"] == {"contents": "read"}
+    assert build_push["jobs"]["setup"]["permissions"] == {"contents": "read"}
+    assert build_push["jobs"]["images-gate"]["permissions"] == {}
+    assert build_push["jobs"]["build-push"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    assert build_scan_push["jobs"]["push-scan"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+    }
+    assert build_scan_push["jobs"]["attest"]["permissions"] == {
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "write",
+    }
+
+
+def test_attestation_runs_only_after_a_scanned_push_and_never_checks_out_code() -> None:
+    jobs = _workflow("_build-scan-push.yml")["jobs"]
+    # No status function: it would drop the implicit success() gate on needs.
+    assert jobs["attest"]["needs"] == "push-scan"
+    assert jobs["attest"]["if"] == MAIN_REF
+    assert jobs["push-scan"]["if"] == MAIN_REF
+    assert "needs" not in jobs["push-scan"]
+    for job in jobs.values():
+        assert not any(fn in job["if"] for fn in STATUS_FUNCTIONS)
+    assert _uses(jobs["attest"]["steps"], "actions/checkout") == []
+    (attest,) = _uses(jobs["attest"]["steps"], "actions/attest")
+    assert attest["with"] == {
+        "subject-name": "${{ inputs.image }}",
+        "subject-digest": "${{ needs.push-scan.outputs.digest }}",
+        "push-to-registry": True,
+        "create-storage-record": False,
+    }
+    build_push = _workflow("build-push.yml")["jobs"]["build-push"]
+    assert build_push["if"] == "github.event_name == 'push' && " + MAIN_REF
+
+
+def test_push_scan_restores_nothing_from_any_cache() -> None:
+    jobs = _workflow("_build-scan-push.yml")["jobs"]
+    for job_name, job in jobs.items():
+        steps = job["steps"]
+        assert [
+            s for s in steps if str(s.get("uses", "")).startswith("actions/cache")
+        ] == []
+        assert not any("cache-from" in s.get("with", {}) for s in steps), job_name
+    push_steps = jobs["push-scan"]["steps"]
+    (mise,) = _uses(push_steps, "jdx/mise-action")
+    assert mise["with"]["cache"] is False
+    (buildx,) = _uses(push_steps, "docker/setup-buildx-action")
+    assert buildx["with"]["cache-binary"] is False
+    (build,) = _uses(push_steps, "docker/build-push-action")
+    # Writing the cache is fine: it seeds PR builds. Restoring it is not. Only the head
+    # of a batch writes, because each commit would overwrite the same scope.
+    assert build["with"]["cache-to"] == (
+        "${{ inputs.commit == github.sha && "
+        "format('type=gha,mode=max,scope={0}', inputs.image) || '' }}"
     )
+
+
+def test_push_scan_builds_once_and_binds_the_image_to_its_commit() -> None:
+    steps = _steps(_workflow("_build-scan-push.yml"), "push-scan")
+    (build,) = _uses(steps, "docker/build-push-action")
+    assert build["id"] == "build"
+    assert build["with"]["context"] == "."
+    assert build["with"]["push"] is True
+    assert build["with"]["tags"] == "${{ inputs.image }}:${{ inputs.commit }}"
+    assert build["with"]["labels"] == (
+        "org.opencontainers.image.revision=${{ inputs.commit }}"
+    )
+    assert build["with"]["provenance"] == "mode=max"
+    (checkout,) = _uses(steps, "actions/checkout")
+    assert checkout["with"] == {
+        "ref": "${{ inputs.commit }}",
+        "fetch-depth": 0,
+        "persist-credentials": False,
+    }
+    scan = next(s for s in steps if s.get("run") == "make scan-image")
+    assert scan["env"] == {
+        "IMAGE_REF": "${{ inputs.image }}@${{ steps.build.outputs.digest }}",
+        "TRIVY_IMAGE_FLAGS": "--skip-db-update --skip-java-db-update",
+    }
+    assert steps.index(scan) > steps.index(build)
+
+
+# `docker.io` is spelled out by Docker's own rules: the builder's registry mirror applies to
+# it, so the generator is pulled the way the builder image and every base image are.
+SBOM_GENERATOR = re.compile(
+    r"generator=docker/buildkit-syft-scanner:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}"
+)
+
+
+def test_every_sbom_is_made_by_a_generator_pinned_by_version_and_digest() -> None:
+    """`sbom: true` runs whatever `stable-1` points at when the build happens.
+
+    The build that main signs must not depend on a tag that moves. The version is not
+    named here: a bump of the pin changes one value in the workflow.
+    """
+    found: list[tuple[str, str]] = []
+    for path in _workflow_files():
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in workflow["jobs"].items():
+            steps = job.get("steps", ())
+            for step in _uses(steps, "docker/build-push-action"):
+                inputs = step.get("with", {})
+                # Another way to switch the attestation on, with the same default scanner.
+                attests = [a for a in str(inputs.get("attests", "")).split() if a]
+                assert not any("sbom" in attest for attest in attests), path.name
+                if "sbom" not in inputs:
+                    continue
+                assert isinstance(inputs["sbom"], str), (path.name, inputs["sbom"])
+                assert SBOM_GENERATOR.fullmatch(inputs["sbom"]), path.name
+                found.append((path.name, job_name))
+                # The reference is a docker.io one, and the builder mirrors docker.io.
+                (buildx,) = _uses(steps, "docker/setup-buildx-action")
+                config = tomllib.loads(buildx["with"]["buildkitd-config-inline"])
+                assert config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
+    # Only the build that main signs produces an SBOM; the pull request build loads its
+    # image and attaches none.
+    assert found == [("_build-scan-push.yml", "push-scan")]
+
+
+def test_push_scan_checks_the_matrix_entry_and_loads_the_database_before_building() -> (
+    None
+):
+    steps = _steps(_workflow("_build-scan-push.yml"), "push-scan")
+    validate = _index(
+        steps, lambda s: "COMMIT" in s.get("env", {}) and "=~" in s.get("run", "")
+    )
+    checkout = _index(
+        steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    matrix = _index(steps, lambda s: "images.py --format tsv" in s.get("run", ""))
+    download = _index(
+        steps, lambda s: str(s.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    extract = _index(steps, lambda s: "trivy-db.tar" in s.get("run", ""))
+    build = _index(steps, lambda s: s.get("id") == "build")
+    assert validate < checkout < matrix < download < extract < build
+    run = steps[extract]["run"]
+    assert "trivy.db" in run and "java-db" in run
+    assert steps[download]["with"]["name"] == "trivy-db"
+    assert "first-parent" in steps[matrix]["run"]
+
+
+def test_attest_validates_the_digest_before_logging_in_or_signing() -> None:
+    steps = _steps(_workflow("_build-scan-push.yml"), "attest")
+    validate = _index(steps, lambda s: "=~" in s.get("run", ""))
+    login = _index(
+        steps, lambda s: str(s.get("uses", "")).startswith("docker/login-action@")
+    )
+    attest = _index(
+        steps, lambda s: str(s.get("uses", "")).startswith("actions/attest@")
+    )
+    assert validate < login < attest
+    assert r"^sha256:[0-9a-f]{64}$" in steps[validate]["run"]
+
+
+def _cache_steps(
+    workflow_name: str,
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Every actions/cache step of a workflow as (job, kind, step).
+
+    The kind is `restore`, `save`, or `both` for the combined action.
+    """
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    for job_name, job in _workflow(workflow_name)["jobs"].items():
+        for step in job.get("steps", ()):
+            action = str(step.get("uses", "")).partition("@")[0]
+            if action == "actions/cache":
+                found.append((job_name, "both", step))
+            elif action in ("actions/cache/restore", "actions/cache/save"):
+                found.append((job_name, action.rpartition("/")[2], step))
+    return found
+
+
+CACHE_WORKFLOWS = (
+    "build-push.yml",
+    "_build-scan.yml",
+    "_build-scan-push.yml",
+    "release-prepare.yml",
+    "release-promote.yml",
+    "image-security-scan.yml",
+)
+NOT_A_PUSH = "github.event_name != 'push'"
+TRIVY_CACHE_PREFIX = "trivy-db-${{ runner.os }}-"
+
+
+def test_no_cache_is_restored_on_a_push_anywhere_in_the_image_pipeline() -> None:
+    restoring = {
+        name: [step for _, kind, step in _cache_steps(name) if kind != "save"]
+        for name in CACHE_WORKFLOWS
+    }
+    # Only the pull request path restores, and only in these two places.
+    assert {name: len(steps) for name, steps in restoring.items() if steps} == {
+        "build-push.yml": 1,
+        "_build-scan.yml": 1,
+    }
+    (warm,) = restoring["build-push.yml"]
+    assert warm["if"] == NOT_A_PUSH
+    # _build-scan.yml has no condition of its own: its only caller does not run on push.
+    callers = [
+        (name, job_name, job)
+        for name in CACHE_WORKFLOWS
+        for job_name, job in _workflow(name)["jobs"].items()
+        if str(job.get("uses", "")).endswith("/_build-scan.yml")
+    ]
+    assert [(name, job_name) for name, job_name, _ in callers] == [
+        ("build-push.yml", "build-scan")
+    ]
+    assert callers[0][2]["if"] == NOT_A_PUSH
+    (restore,) = restoring["_build-scan.yml"]
+    for step in (warm, restore):
+        assert step["with"]["path"] == ".cache/trivy"
+        assert step["with"]["restore-keys"].strip() == TRIVY_CACHE_PREFIX
+    # No step of the signing workflow reads a cache either.
+    assert _cache_steps("_build-scan-push.yml") == []
+
+
+def test_one_save_only_step_keeps_the_trivy_database_warm_for_pull_requests() -> None:
+    saves = [
+        (name, job_name, step)
+        for name in CACHE_WORKFLOWS
+        for job_name, kind, step in _cache_steps(name)
+        if kind == "save"
+    ]
+    assert [(name, job_name) for name, job_name, _ in saves] == [
+        ("build-push.yml", "setup")
+    ]
+    ((_, _, save),) = saves
+    assert save["if"] == "github.event_name == 'push'"
+    assert save["with"] == {
+        "path": ".cache/trivy",
+        "key": f"{TRIVY_CACHE_PREFIX}${{{{ github.run_id }}}}",
+    }
+    # A pull request restores it through the prefix, so the key must start with it.
+    assert save["with"]["key"].startswith(TRIVY_CACHE_PREFIX)
+    steps = _steps(_workflow("build-push.yml"), "setup")
+    names = [s["name"] for s in steps]
+    # After the databases are current, so the cache holds a database that is usable.
+    assert names.index(save["name"]) == (
+        names.index("Ensure Trivy vulnerability databases are current") + 1
+    )
+    assert _cache_steps("_build-scan-push.yml") == []
+
+
+def test_build_push_setup_builds_a_fresh_matrix_from_a_full_checkout_on_push() -> None:
+    build_push = _workflow("build-push.yml")
+    steps = _steps(build_push, "setup")
+    (checkout,) = _uses(steps, "actions/checkout")
+    # `event == 'push' && 0 || 1` would always be 1: 0 is falsy in expressions.
     assert (
-        "image=mirror.gcr.io/moby/buildkit:buildx-stable-1"
-        in buildx_step["with"]["driver-opts"]
+        checkout["with"]["fetch-depth"]
+        == "${{ github.event_name != 'push' && 1 || 0 }}"
     )
-    buildkitd_config = tomllib.loads(buildx_step["with"]["buildkitd-config-inline"])
-    assert buildkitd_config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
+    assert checkout["with"]["persist-credentials"] is False
+    (mise,) = _uses(steps, "jdx/mise-action")
+    assert mise["with"]["cache"] is False
+    matrix_step = next(s for s in steps if s.get("id") == "set-matrix")
+    assert "release.py build-matrix --before" in matrix_step["run"]
+    assert "release.py build-matrix --after" in matrix_step["run"]
+    assert "--single" in matrix_step["run"]
+    assert matrix_step["env"]["BEFORE"] == "${{ github.event.before }}"
+    (upload,) = _uses(steps, "actions/upload-artifact")
+    assert upload["if"] == "github.event_name == 'push'"
+    assert upload["with"]["name"] == "trivy-db"
+    assert upload["with"]["retention-days"] == 7
+    assert upload["with"]["overwrite"] is True
+
+
+def test_image_workflows_use_one_matrix_shape_and_no_removed_inputs() -> None:
+    for path in _workflow_files():
+        text = path.read_text(encoding="utf-8")
+        assert "push_image" not in text, path.name
+        assert "matrix.component" not in text, path.name
+    jobs = _workflow("build-push.yml")["jobs"]
+    for job_name in ("build-scan", "build-push"):
+        with_ = jobs[job_name]["with"]
+        assert with_["dockerfile"] == "${{ matrix.path }}"
+        assert with_["target"] == "${{ matrix.target }}"
+        assert with_["image"] == (
+            "ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}"
+        )
+    assert jobs["build-push"]["with"]["commit"] == "${{ matrix.commit }}"
+    assert jobs["build-push"]["uses"] == "./.github/workflows/_build-scan-push.yml"
+    assert jobs["build-scan"]["if"] == "github.event_name != 'push'"
+
+
+@pytest.mark.parametrize(
+    ("setup", "scan", "push", "passes"),
+    [
+        ("success", "success", "skipped", True),
+        ("success", "skipped", "success", True),
+        ("success", "success", "success", False),
+        ("success", "skipped", "skipped", False),
+        ("success", "failure", "skipped", False),
+        ("success", "skipped", "failure", False),
+        ("success", "cancelled", "skipped", False),
+        ("success", "skipped", "cancelled", False),
+        ("failure", "skipped", "skipped", False),
+        ("skipped", "skipped", "skipped", False),
+        ("cancelled", "success", "skipped", False),
+    ],
+)
+def test_images_gate_passes_only_for_one_successful_build_path(
+    setup: str, scan: str, push: str, passes: bool
+) -> None:
+    gate = _workflow("build-push.yml")["jobs"]["images-gate"]
+    (step,) = gate["steps"]
+    assert set(step["env"]) == {"SETUP_RESULT", "SCAN_RESULT", "PUSH_RESULT"}
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env={
+            "SETUP_RESULT": setup,
+            "SCAN_RESULT": scan,
+            "PUSH_RESULT": push,
+            "PATH": os.environ["PATH"],
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is passes, result.stderr
+
+
+def test_images_gate_cannot_be_skipped_when_a_build_fails() -> None:
+    # GitHub counts a skipped job as passing for a required check, so a gate
+    # that is skipped after a failed build would let the image through.
+    gate = _workflow("build-push.yml")["jobs"]["images-gate"]
+    assert gate["if"] == (
+        "always() && "
+        "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
+    )
+    assert "continue-on-error" not in gate
+    (step,) = gate["steps"]
+    assert "if" not in step
+    assert "continue-on-error" not in step
+
+
+IMAGE_PIPELINE_WORKFLOWS = (
+    "build-push.yml",
+    "_build-scan.yml",
+    "_build-scan-push.yml",
+)
+
+
+def test_image_pipeline_failures_are_never_masked() -> None:
+    for name in IMAGE_PIPELINE_WORKFLOWS:
+        for job_name, job in _workflow(name)["jobs"].items():
+            assert "continue-on-error" not in job, (name, job_name)
+            for step in job.get("steps", ()):
+                assert "continue-on-error" not in step, (name, job_name, step)
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name"),
+    [
+        ("_build-scan-push.yml", "push-scan"),
+        ("_build-scan-push.yml", "attest"),
+        ("_build-scan.yml", "build-scan"),
+    ],
+)
+def test_scan_and_attest_steps_always_run(workflow_name: str, job_name: str) -> None:
+    # A step-level `if` could skip the scan or the signature while the job
+    # still succeeds and promote reads the attestation as "this digest passed".
+    for step in _steps(_workflow(workflow_name), job_name):
+        assert "if" not in step, (workflow_name, job_name, step)
+
+
+def test_matrix_setup_skips_only_the_push_and_pull_request_specific_steps() -> None:
+    steps = _steps(_workflow("build-push.yml"), "setup")
+    assert {s["name"]: s["if"] for s in steps if "if" in s} == {
+        "Warm and cache Trivy vulnerability databases": "github.event_name != 'push'",
+        "Save the Trivy vulnerability databases for pull requests": "github.event_name == 'push'",
+        "Package the Trivy vulnerability databases": "github.event_name == 'push'",
+        "Upload the Trivy vulnerability databases": "github.event_name == 'push'",
+    }
+
+
+# Git stops looking for a repository at ROOT, so a fixture directory without a .git of
+# its own never resolves to this checkout. Nothing else of the outer environment is
+# passed on, so no GIT_DIR or GIT_INDEX_FILE of a calling hook reaches a fixture.
+GIT_ENV = {
+    "GIT_CEILING_DIRECTORIES": os.pathsep.join(
+        dict.fromkeys([str(ROOT), str(ROOT.resolve())])
+    ),
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def _step_named(workflow: dict[str, Any], job: str, name: str) -> dict[str, Any]:
+    (step,) = [s for s in _steps(workflow, job) if s.get("name") == name]
+    return step
+
+
+def _run_step(
+    step: dict[str, Any],
+    cwd: Path,
+    values: dict[str, str],
+    *,
+    runner_env: dict[str, str] | None = None,
+    bin_dir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a step's script as the runner does: `values` is the step's own env."""
+    assert set(step.get("env", {})) == set(values), step["name"]
+    path = os.environ["PATH"]
+    if bin_dir is not None:
+        path = f"{bin_dir}{os.pathsep}{path}"
+    return subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=cwd,
+        env={"PATH": path, **GIT_ENV, **(runner_env or {}), **values},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env={"PATH": os.environ["PATH"], **GIT_ENV},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def test_git_in_a_directory_without_a_repository_never_reaches_the_checkout() -> None:
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix="no-repository-") as name:
+        directory = Path(name)
+
+        def toplevel(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=directory,
+                env={"PATH": os.environ["PATH"], **env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Without the ceiling the directory does resolve to this checkout (control).
+        control = toplevel({k: v for k, v in GIT_ENV.items() if "CEILING" not in k})
+        assert Path(control.stdout.strip()).resolve() == ROOT.resolve()
+        found = toplevel(GIT_ENV)
+        assert found.returncode != 0 and found.stdout == ""
+        with pytest.raises(subprocess.CalledProcessError):
+            _git(directory, "rev-parse", "--show-toplevel")
+
+
+VALID_SHA = "0123456789abcdef0123456789abcdef01234567"
+VALID_DIGEST = "sha256:" + "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name", "step_name", "variable", "valid"),
+    [
+        (
+            "_build-scan-push.yml",
+            "push-scan",
+            "Validate inputs",
+            "COMMIT",
+            VALID_SHA,
+        ),
+        (
+            "_build-scan-push.yml",
+            "push-scan",
+            "Validate the pushed digest",
+            "DIGEST",
+            VALID_DIGEST,
+        ),
+        (
+            "_build-scan-push.yml",
+            "attest",
+            "Validate the digest",
+            "DIGEST",
+            VALID_DIGEST,
+        ),
+    ],
+)
+def test_attested_value_validation_scripts_reject_everything_but_one_exact_value(
+    tmp_path: Path,
+    workflow_name: str,
+    job_name: str,
+    step_name: str,
+    variable: str,
+    valid: str,
+) -> None:
+    step = _step_named(_workflow(workflow_name), job_name, step_name)
+
+    def run(value: str) -> subprocess.CompletedProcess[str]:
+        return _run_step(step, tmp_path, {variable: value})
+
+    assert run(valid).returncode == 0
+    for invalid in (
+        "",
+        valid.upper(),
+        valid[:-1],
+        valid + "0",
+        # grep would accept a multi-line value when one line matches.
+        valid + "\nextra=1",
+        "extra=1\n" + valid,
+    ):
+        result = run(invalid)
+        assert result.returncode == 1, repr(invalid)
+        assert result.stderr.strip(), repr(invalid)
+
+
+MATRIX_ROWS = (
+    "ateapi\timages/agent-substrate/Dockerfile\tateapi\n"
+    "relay\timages/relay/Dockerfile\t"
+)
+
+
+@pytest.fixture
+def matrix_check_repo(tmp_path: Path) -> dict[str, str]:
+    """A repository whose first-parent chain differs from its full history."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "--initial-branch=main")
+
+    def commit(name: str) -> str:
+        (repo / name).write_text(name, encoding="utf-8")
+        _git(repo, "add", name)
+        _git(repo, "commit", "--message", name)
+        return _git(repo, "rev-parse", "HEAD")
+
+    first = commit("first")
+    _git(repo, "checkout", "-b", "side")
+    side = commit("side")
+    _git(repo, "checkout", "main")
+    second = commit("second")
+    _git(repo, "merge", "--no-ff", "--message", "merge", "side")
+    head = _git(repo, "rev-parse", "HEAD")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "mise"
+    # The stub also pins how the script asks for the image list.
+    stub.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "exec -- uv run --no-project tools/scripts/images.py --format tsv" ]'
+        " || exit 97\n"
+        "printf '%s\\n' \"$STUB_ROWS\"\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return {
+        "repo": str(repo),
+        "bin": str(bin_dir),
+        "first": first,
+        "second": second,
+        "side": side,
+        "head": head,
+    }
+
+
+@pytest.mark.parametrize(
+    ("commit", "dockerfile", "image", "target", "accepted"),
+    [
+        ("second", "images/agent-substrate/Dockerfile", "ateapi", "ateapi", True),
+        ("first", "images/relay/Dockerfile", "relay", "", True),
+        ("head", "images/relay/Dockerfile", "ghcr.io/o/relay", "", True),
+        # The registry path is irrelevant, the final name is not.
+        ("second", "images/agent-substrate/Dockerfile", "relay", "ateapi", False),
+        (
+            "second",
+            "images/agent-substrate/Dockerfile",
+            "ateapi",
+            "atecontroller",
+            False,
+        ),
+        ("second", "images/relay/Dockerfile", "ateapi", "ateapi", False),
+        ("second", "images/agent-substrate/Dockerfile", "ateapi", "", False),
+        # Reachable from the head, but only through the merged side branch.
+        ("side", "images/relay/Dockerfile", "relay", "", False),
+        ("0" * 40, "images/relay/Dockerfile", "relay", "", False),
+    ],
+)
+def test_matrix_entry_check_accepts_only_a_real_image_on_the_first_parent_chain(
+    matrix_check_repo: dict[str, str],
+    commit: str,
+    dockerfile: str,
+    image: str,
+    target: str,
+    accepted: bool,
+) -> None:
+    step = _step_named(
+        _workflow("_build-scan-push.yml"),
+        "push-scan",
+        "Check the matrix entry against the repository",
+    )
+    result = _run_step(
+        step,
+        Path(matrix_check_repo["repo"]),
+        {
+            "COMMIT": matrix_check_repo.get(commit, commit),
+            "DOCKERFILE": dockerfile,
+            "IMAGE": image,
+            "TARGET": target,
+        },
+        runner_env={
+            "GITHUB_SHA": matrix_check_repo["head"],
+            "STUB_ROWS": MATRIX_ROWS,
+        },
+        bin_dir=Path(matrix_check_repo["bin"]),
+    )
+    assert (result.returncode == 0) is accepted, result.stderr
+    if not accepted:
+        assert result.returncode == 1, result.stderr
+
+
+def test_trivy_database_artifact_round_trips_between_setup_and_push_scan(
+    tmp_path: Path,
+) -> None:
+    package = _step_named(
+        _workflow("build-push.yml"),
+        "setup",
+        "Package the Trivy vulnerability databases",
+    )
+    extract = _step_named(
+        _workflow("_build-scan-push.yml"),
+        "push-scan",
+        "Extract the Trivy vulnerability databases",
+    )
+
+    def producer(name: str, *, with_java_db: bool) -> Path:
+        root = tmp_path / name
+        (root / ".cache/trivy/db").mkdir(parents=True)
+        (root / ".cache/trivy/db/trivy.db").write_text("db", encoding="utf-8")
+        if with_java_db:
+            (root / ".cache/trivy/java-db").mkdir()
+            (root / ".cache/trivy/java-db/trivy-java.db").write_text(
+                "java", encoding="utf-8"
+            )
+        (root / "temp").mkdir()
+        return root
+
+    def consume(root: Path, archive: Path) -> subprocess.CompletedProcess[str]:
+        (root / "temp/trivy-db").mkdir(parents=True)
+        shutil.copy(archive, root / "temp/trivy-db/trivy-db.tar")
+        return _run_step(
+            extract, root, {}, runner_env={"RUNNER_TEMP": str(root / "temp")}
+        )
+
+    def pack(root: Path) -> subprocess.CompletedProcess[str]:
+        return _run_step(
+            package, root, {}, runner_env={"RUNNER_TEMP": str(root / "temp")}
+        )
+
+    source = producer("source", with_java_db=True)
+    packaged = pack(source)
+    assert packaged.returncode == 0, packaged.stderr
+    archive = source / "temp/trivy-db.tar"
+
+    target = tmp_path / "target"
+    target.mkdir()
+    extracted = consume(target, archive)
+    assert extracted.returncode == 0, extracted.stderr
+    assert (target / ".cache/trivy/db/trivy.db").read_text(encoding="utf-8") == "db"
+    assert (target / ".cache/trivy/java-db/trivy-java.db").is_file()
+
+    # An archive without the Java database must not reach the build.
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    only_db = tmp_path / "only-db.tar"
+    with tarfile.open(only_db, "w") as tar:
+        tar.add(source / ".cache/trivy/db", arcname="db")
+    assert consume(partial, only_db).returncode != 0
+
+    # And a producer that cannot find a database fails before uploading.
+    broken = producer("broken", with_java_db=False)
+    assert pack(broken).returncode != 0
 
 
 def test_monorepo_documentation_scopes_and_paths() -> None:

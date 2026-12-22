@@ -214,3 +214,11 @@ Generate a stable, collision-free Tailscale hostname.
       port: {{ int $e.port }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+First-party image reference; an empty tag resolves to the chart appVersion.
+Call with (dict "image" .Values.<component>.image "root" $).
+*/}}
+{{- define "platform.firstPartyImage" -}}
+{{- printf "%s:%s" .image.repository (.image.tag | default .root.Chart.AppVersion) -}}
+{{- end -}}
