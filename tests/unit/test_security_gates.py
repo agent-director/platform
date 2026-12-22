@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -1326,7 +1327,13 @@ def test_matrix_setup_skips_only_the_push_and_pull_request_specific_steps() -> N
     }
 
 
+# Git stops looking for a repository at ROOT, so a fixture directory without a .git of
+# its own never resolves to this checkout. Nothing else of the outer environment is
+# passed on, so no GIT_DIR or GIT_INDEX_FILE of a calling hook reaches a fixture.
 GIT_ENV = {
+    "GIT_CEILING_DIRECTORIES": os.pathsep.join(
+        dict.fromkeys([str(ROOT), str(ROOT.resolve())])
+    ),
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_SYSTEM": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -1375,6 +1382,31 @@ def _git(cwd: Path, *args: str) -> str:
         check=True,
     )
     return result.stdout.strip()
+
+
+def test_git_in_a_directory_without_a_repository_never_reaches_the_checkout() -> None:
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix="no-repository-") as name:
+        directory = Path(name)
+
+        def toplevel(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=directory,
+                env={"PATH": os.environ["PATH"], **env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Without the ceiling the directory does resolve to this checkout (control).
+        control = toplevel({k: v for k, v in GIT_ENV.items() if "CEILING" not in k})
+        assert Path(control.stdout.strip()).resolve() == ROOT.resolve()
+        found = toplevel(GIT_ENV)
+        assert found.returncode != 0 and found.stdout == ""
+        with pytest.raises(subprocess.CalledProcessError):
+            _git(directory, "rev-parse", "--show-toplevel")
 
 
 VALID_SHA = "0123456789abcdef0123456789abcdef01234567"

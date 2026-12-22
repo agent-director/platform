@@ -5,10 +5,12 @@ import difflib
 import hashlib
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -89,9 +91,35 @@ def version_values(root: Path) -> set[str | None]:
     return set(read_versions(WorkingTree(root)).values())
 
 
-@pytest.fixture
+# Git stops looking for a repository when it reaches this directory, so a fixture
+# directory without a .git of its own can never resolve to the enclosing checkout.
+GIT_CEILING = os.pathsep.join(dict.fromkeys([str(ROOT), str(ROOT.resolve())]))
+
+# Variables with which an outer git command (a hook, for one) points its children at
+# its own repository, index or object store.
+GIT_LOCATION = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
+
+@pytest.fixture(autouse=True)
 def git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    isolate_git(monkeypatch)
+
+
+def isolate_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every git command of a test, ours and release.py's, stays inside its fixture."""
+    for name in GIT_LOCATION:
+        monkeypatch.delenv(name, raising=False)
     for name, value in {
+        "GIT_CEILING_DIRECTORIES": GIT_CEILING,
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -124,6 +152,48 @@ def repo(tmp_path: Path, git_env: None) -> Path:
     git(tmp_path, "add", ".")
     commit(tmp_path, "chore: baseline")
     return tmp_path
+
+
+@pytest.fixture
+def unrepositoried() -> Iterator[Path]:
+    """A directory inside this checkout that holds no repository of its own."""
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix="no-repository-") as name:
+        yield Path(name)
+
+
+def toplevel(directory: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_git_in_a_directory_without_a_repository_never_reaches_the_checkout(
+    unrepositoried: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without the ceiling the directory does resolve to this checkout (control).
+    monkeypatch.delenv("GIT_CEILING_DIRECTORIES")
+    assert Path(toplevel(unrepositoried).stdout.strip()).resolve() == ROOT.resolve()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", GIT_CEILING)
+    found = toplevel(unrepositoried)
+    assert found.returncode != 0 and found.stdout == ""
+    # release.py's own git calls inherit the same environment.
+    with pytest.raises(release.ReleaseError, match="not a git repository"):
+        release.git(unrepositoried, "rev-parse", "--show-toplevel")
+
+
+def test_git_ignores_the_repository_an_outer_command_points_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in GIT_LOCATION:
+        monkeypatch.setenv(name, "/outer")
+    isolate_git(monkeypatch)
+    assert [name for name in GIT_LOCATION if name in os.environ] == []
 
 
 class FakeRunner:
