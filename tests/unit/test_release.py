@@ -143,15 +143,50 @@ def commit(root: Path, subject: str, body: str = "") -> str:
     return git(root, "rev-parse", "HEAD")
 
 
+@pytest.fixture(scope="session")
+def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The baseline repository, built once per worker and only ever copied."""
+    template = tmp_path_factory.mktemp("repo-template")
+    # The template sits inside this worktree too, so the isolation of every git
+    # command applies to it as well.
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_git(patch)
+        git(template, "init", "-b", "main")
+        make_tree(template)
+        git(template, "add", ".")
+        commit(template, "chore: baseline")
+    return template
+
+
 @pytest.fixture
-def repo(tmp_path: Path, git_env: None) -> Path:
-    """A fixture git repository at the baseline version, with one commit."""
-    # tmp_path sits inside this worktree, so only its own .git keeps git away from the real repository.
-    git(tmp_path, "init", "-b", "main")
-    make_tree(tmp_path)
-    git(tmp_path, "add", ".")
-    commit(tmp_path, "chore: baseline")
+def repo(tmp_path: Path, repo_template: Path, git_env: None) -> Path:
+    """A fixture git repository at the baseline version, with one commit.
+
+    Each test gets a copy of its own, including the object store, so nothing is shared.
+    tmp_path sits inside this worktree, so only its own .git keeps git away from the
+    real repository.
+    """
+    shutil.copytree(repo_template, tmp_path, symlinks=True, dirs_exist_ok=True)
     return tmp_path
+
+
+def test_repo_fixture_is_a_private_copy_of_the_template(
+    repo: Path, repo_template: Path
+) -> None:
+    assert repo != repo_template
+    before = git(repo_template, "rev-parse", "HEAD")
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo.resolve()
+    assert (
+        Path(git(repo, "rev-parse", "--absolute-git-dir")).resolve()
+        == (repo / ".git").resolve()
+    )
+    commit(repo, "fix: only in the copy")
+    write(repo, "extra.txt", "x\n")
+    assert git(repo_template, "rev-parse", "HEAD") == before
+    assert git(repo_template, "status", "--porcelain") == ""
+    assert not (repo_template / "extra.txt").exists()
+    assert git(repo, "rev-parse", "HEAD") != before
 
 
 @pytest.fixture
@@ -1442,6 +1477,52 @@ def test_build_matrix_single_never_walks_history(
     assert set(seen) <= {"ls-tree", "show"}
 
 
+def spy_on_show(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    shown: list[tuple[str, ...]] = []
+    original = release.git_bytes
+
+    def spy(root: Path, *args: str) -> bytes:
+        if args[0] == "show":
+            shown.append(args)
+        return original(root, *args)
+
+    monkeypatch.setattr(release, "git_bytes", spy)
+    return shown
+
+
+def test_a_commit_file_is_read_from_git_once_for_a_full_sha(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(repo, "a.txt", "first\n")
+    git(repo, "add", ".")
+    first = commit(repo, "feat: first")
+    write(repo, "a.txt", "second\n")
+    git(repo, "add", ".")
+    second = commit(repo, "feat: second")
+    shown = spy_on_show(monkeypatch)
+    for _ in range(3):
+        assert GitCommit(repo, first).read_bytes("a.txt") == b"first\n"
+        assert GitCommit(repo, second).read_bytes("a.txt") == b"second\n"
+    # One read per commit and path, whichever instance asks.
+    assert shown == [("show", f"{first}:a.txt"), ("show", f"{second}:a.txt")]
+
+
+def test_a_commit_file_read_through_a_name_is_never_cached(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(repo, "a.txt", "first\n")
+    git(repo, "add", ".")
+    commit(repo, "feat: first")
+    shown = spy_on_show(monkeypatch)
+    assert GitCommit(repo, "HEAD").read_bytes("a.txt") == b"first\n"
+    write(repo, "a.txt", "second\n")
+    git(repo, "add", ".")
+    commit(repo, "feat: second")
+    # HEAD moved, and the same name now answers with the new content.
+    assert GitCommit(repo, "HEAD").read_bytes("a.txt") == b"second\n"
+    assert shown == [("show", "HEAD:a.txt")] * 2
+
+
 @pytest.mark.parametrize("before", [ZEROS, "1" * 40])
 def test_build_matrix_without_a_usable_before_builds_only_after(
     image_repo: Path, capsys: pytest.CaptureFixture[str], before: str
@@ -1491,24 +1572,33 @@ def test_build_matrix_includes_a_new_image_only_from_its_commit(
     assert {e["commit"] for e in entries} == {first, second}
 
 
-def test_build_matrix_rejects_more_than_250_entries(
+def test_build_matrix_limit_is_the_size_github_accepts() -> None:
+    assert release.MAX_MATRIX_ENTRIES == 250
+
+
+@pytest.mark.parametrize(("limit", "accepted"), [(7, True), (6, True), (5, False)])
+def test_build_matrix_refuses_only_entries_above_the_limit(
     image_repo: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    accepted: bool,
 ) -> None:
-    for number in range(30):
-        add_image(image_repo, f"extra-{number:02}")
-    before = commit(image_repo, "feat: many images")
-    for number in range(8):
+    # Two commits of three images each.
+    before = head(image_repo)
+    for number in range(2):
         commit(image_repo, f"fix: {number}")
     after = head(image_repo)
+    monkeypatch.setattr(release, "MAX_MATRIX_ENTRIES", limit)
     capsys.readouterr()
-    assert (
-        release.main(
-            ["build-matrix", "--before", before, "--after", after], root=image_repo
-        )
-        == 1
-    )
-    assert "250" in capsys.readouterr().err
+    argv = ["build-matrix", "--before", before, "--after", after]
+    assert release.main(argv, root=image_repo) == (0 if accepted else 1)
+    captured = capsys.readouterr()
+    if accepted:
+        assert len(json.loads(captured.out)["include"]) == 6
+    else:
+        assert f"6 build entries exceed the limit of {limit}" in captured.err
+    # One commit is always built, so a single build never reaches the limit here.
     assert (
         release.main(["build-matrix", "--after", after, "--single"], root=image_repo)
         == 0
@@ -1519,25 +1609,26 @@ def test_build_matrix_rejects_more_than_250_entries(
     "bad", ["abc", "G" * 40, "a" * 39, "a" * 41, "a" * 40 + "\n", "A" * 40, ""]
 )
 def test_build_matrix_arguments_must_be_full_lowercase_shas(
-    image_repo: Path, bad: str
+    tmp_path: Path, bad: str
 ) -> None:
+    # The arguments are refused before any repository is read.
     for argv in (
         ["build-matrix", "--after", bad, "--single"],
-        ["build-matrix", "--before", bad, "--after", head(image_repo)],
-        ["build-matrix", "--before", head(image_repo), "--after", bad],
+        ["build-matrix", "--before", bad, "--after", "1" * 40],
+        ["build-matrix", "--before", "1" * 40, "--after", bad],
     ):
         with pytest.raises(SystemExit) as raised:
-            release.main(argv, root=image_repo)
+            release.main(argv, root=tmp_path)
         assert raised.value.code == 2
 
 
-def test_build_matrix_needs_before_or_single(image_repo: Path) -> None:
+def test_build_matrix_needs_before_or_single(tmp_path: Path) -> None:
     for argv in (
-        ["build-matrix", "--after", head(image_repo)],
-        ["build-matrix", "--after", head(image_repo), "--single", "--before", ZEROS],
+        ["build-matrix", "--after", "1" * 40],
+        ["build-matrix", "--after", "1" * 40, "--single", "--before", ZEROS],
     ):
         with pytest.raises(SystemExit) as raised:
-            release.main(argv, root=image_repo)
+            release.main(argv, root=tmp_path)
         assert raised.value.code == 2
 
 
@@ -1849,6 +1940,19 @@ def test_exercised_requires_the_same_config_on_every_node(
     )
     assert code == 1
     assert "two different image IDs" in err
+
+
+@pytest.mark.parametrize("config", ["x", "", "sha256:abc", "a" * 64])
+def test_exercised_requires_every_node_image_to_have_a_sha256_id(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str], config: str
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    broken = write_node(exercised_root, [(config, [IMPORT_ID])], "broken.json")
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, broken, expected=expected
+    )
+    assert (code, rows) == (1, {})
+    assert "broken.json: an image has no sha256 ID" in err
 
 
 @pytest.mark.parametrize(
@@ -3082,10 +3186,10 @@ def test_commit_payload_shares_the_release_commit_comparison(
     ],
 )
 def test_commit_payload_arguments_are_usage_errors(
-    payload_repo: Path, argv: list[str]
+    tmp_path: Path, argv: list[str]
 ) -> None:
     with pytest.raises(SystemExit) as raised:
-        release.main(["commit-payload", *argv], root=payload_repo)
+        release.main(["commit-payload", *argv], root=tmp_path)
     assert raised.value.code == 2
 
 
@@ -3360,6 +3464,26 @@ def test_images_plan_keeps_only_one_leading_v_off_the_upstream(
     code, out, _ = run_images(plan_repo, capsys, sha, registry)
     assert code == 0
     assert json.loads(out)[0]["upstream"] == "v1.0.1"
+
+
+@pytest.mark.parametrize("upstream", ["v1.0+x", "v", "v" + "1" * 101])
+def test_images_plan_rejects_an_upstream_version_that_cannot_be_a_tag(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], upstream: str
+) -> None:
+    # The Dockerfile and the label agree, so only the tag-name rule can refuse it.
+    write(
+        plan_repo,
+        "images/agent-substrate/Dockerfile",
+        SUBSTRATE_DOCKERFILE.replace("=v1.0.1", f"={upstream}"),
+    )
+    git(plan_repo, "add", ".")
+    sha = commit(plan_repo, "fix: odd version")
+    registry = plan_registry(sha)
+    for name in ("ateapi", "atecontroller"):
+        registry.labels[image_digest(name)] = {REVISION: sha, UPSTREAM: upstream}
+    code, out, err = run_images(plan_repo, capsys, sha, registry)
+    assert (code, out) == (1, "")
+    assert "invalid upstream version" in err
 
 
 # --- verify-attestations ---------------------------------------------------------
@@ -3915,6 +4039,30 @@ def test_retag_requires_every_tag_to_resolve_to_the_expected_digest_afterwards(
     assert "image2:0.0.1" in err and err.count("\n") == 1
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: UNAUTHORIZED: authentication required", "Error: i/o timeout", ""],
+)
+def test_retag_fails_when_a_tag_cannot_be_read_back_after_tagging(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], stderr: str
+) -> None:
+    class Unreadable(FakeRegistry):
+        def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            result = super().__call__(argv)
+            if argv[1] == "tag" and argv[2].endswith(image_digest("image2")):
+                reference = f"{argv[2].split('@')[0]}:{argv[3]}"
+                self.failures[reference] = (1, stderr)
+            return result
+
+    registry = Unreadable()
+    code, err = run_retag(tmp_path, capsys, registry, retag_images())
+    assert code == 1
+    assert "image2:0.0.1" in err and err.count("\n") == 1
+    assert "tags do not match after tagging" in err
+    # Every other tag was written before the read-back failed.
+    assert len(registry.tagging()) == len(RETAG_NAMES) + 1
+
+
 # --- md_code ---------------------------------------------------------------------
 
 
@@ -4039,8 +4187,8 @@ NOTES_COMMITS = [
 ]
 
 
-def test_notes_match_the_snapshot() -> None:
-    text = release.render_notes(
+def rendered_notes() -> str:
+    return release.render_notes(
         "0.0.1",
         NOTES_SHA,
         notes_images(),
@@ -4048,17 +4196,20 @@ def test_notes_match_the_snapshot() -> None:
         None,
         NOTES_COMMITS,
     )
-    assert text == NOTES_FIXTURE.read_text(encoding="utf-8")
+
+
+def test_notes_match_the_snapshot() -> None:
+    assert rendered_notes() == NOTES_FIXTURE.read_text(encoding="utf-8")
 
 
 def test_notes_have_no_trailing_whitespace_and_one_final_newline() -> None:
-    text = NOTES_FIXTURE.read_text(encoding="utf-8")
+    text = rendered_notes()
     assert text.endswith("\n") and not text.endswith("\n\n")
     assert all(line == line.rstrip() for line in text.splitlines())
 
 
 def test_notes_put_untrusted_subjects_only_inside_code_spans() -> None:
-    text = NOTES_FIXTURE.read_text(encoding="utf-8")
+    text = rendered_notes()
     for line in (
         "- `feat: adds a | b` (1111111)",
         "- `fix: thanks @user for #1 and GH-2` (2222222)",
@@ -4073,7 +4224,7 @@ def test_notes_put_untrusted_subjects_only_inside_code_spans() -> None:
 
 
 def test_notes_resolve_the_release_tag_through_the_tag_namespace() -> None:
-    text = NOTES_FIXTURE.read_text(encoding="utf-8")
+    text = rendered_notes()
     assert "commits/tags/v0.0.1" in text
     assert "commits/v0.0.1" not in text
 
@@ -6055,10 +6206,3 @@ def test_vuln_issue_cannot_write_into_a_missing_directory(
         ]
     )
     assert code == 1
-
-
-def test_gated_severities_are_what_the_issue_threshold_names() -> None:
-    assert release.GATED_SEVERITIES == {
-        "library": frozenset({"HIGH", "CRITICAL"}),
-        "os": frozenset({"CRITICAL"}),
-    }

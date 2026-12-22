@@ -207,6 +207,12 @@ class WorkingTree(Source):
         return f"{stat.S_IFMT(status):o}"
 
 
+@functools.lru_cache(maxsize=2048)
+def commit_blob(root: Path, sha: str, path: str) -> bytes:
+    """A file of a commit, read once: the key is a full SHA, whose content never changes."""
+    return git_bytes(root, "show", f"{sha}:{path}")
+
+
 class GitCommit(Source):
     def __init__(self, root: Path, sha: str) -> None:
         # A leading dash would be read as a git option.
@@ -232,6 +238,9 @@ class GitCommit(Source):
     def read_bytes(self, path: str) -> bytes:
         if path not in self._tree():
             raise FileNotFoundError(f"{path} is not in {self.sha}")
+        # A name such as HEAD or a branch can move, so only a full SHA is cached.
+        if SHA40.fullmatch(self.sha):
+            return commit_blob(self.root, self.sha, path)
         return git_bytes(self.root, "show", f"{self.sha}:{path}")
 
     def glob(self, pattern: str) -> list[str]:
@@ -1199,13 +1208,14 @@ def tag_plan(version: str, images: Sequence[Image]) -> list[tuple[Image, list[st
     ]
 
 
-def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
-    """Point every planned tag at its image digest, never moving an existing tag.
+def read_tags(
+    plan: Sequence[tuple[Image, str]], runner: Runner
+) -> tuple[list[tuple[Image, str]], list[str]]:
+    """The planned tags that are absent, and what is wrong with the others.
 
-    The preflight reads every tag first and writes nothing when one points elsewhere or
-    cannot be read; only MANIFEST_UNKNOWN means a tag is absent.
+    A tag that points elsewhere or cannot be read is a problem; only MANIFEST_UNKNOWN
+    means a tag is absent.
     """
-    plan = [(image, tag) for image, tags in tag_plan(version, images) for tag in tags]
     absent: list[tuple[Image, str]] = []
     problems: list[str] = []
     for image, tag in plan:
@@ -1219,6 +1229,17 @@ def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
             absent.append((image, tag))
         elif found != image.digest:
             problems.append(f"{reference} is {found}, not {image.digest}")
+    return absent, problems
+
+
+def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
+    """Point every planned tag at its image digest, never moving an existing tag.
+
+    The preflight reads every tag first and writes nothing when one is in conflict;
+    every tag is read again once the missing ones are written.
+    """
+    plan = [(image, tag) for image, tags in tag_plan(version, images) for tag in tags]
+    absent, problems = read_tags(plan, runner)
     if problems:
         raise ReleaseError(f"nothing was tagged: {'; '.join(problems)}")
     for image, tag in absent:
@@ -1229,15 +1250,8 @@ def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
             raise ReleaseError(
                 f"tagging {image.name}:{tag} failed: {one_line(result.stderr.strip())}"
             )
-    for image, tag in plan:
-        reference = f"{REGISTRY}/{image.name}:{tag}"
-        try:
-            found = crane_digest(runner, reference)
-        except ReleaseError as error:
-            problems.append(str(error))
-            continue
-        if found != image.digest:
-            problems.append(f"{reference} is {found}, not {image.digest}")
+    missing, problems = read_tags(plan, runner)
+    problems += [f"{REGISTRY}/{image.name}:{tag} is absent" for image, tag in missing]
     if problems:
         raise ReleaseError(f"tags do not match after tagging: {'; '.join(problems)}")
 

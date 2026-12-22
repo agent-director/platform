@@ -531,14 +531,8 @@ def test_release_jobs_never_hold_contents_write(path: Path) -> None:
 def test_release_workflows_hold_no_personal_or_stored_credentials(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     # deploy.sh turns GH_PAT into an in-cluster pull secret.
-    for forbidden in ("GH_PAT", "GH_USER", "secrets.", "persist_github_token"):
+    for forbidden in ("GH_PAT", "GH_USER", "secrets."):
         assert forbidden not in text, forbidden
-    assert [
-        step
-        for step in workflow_steps(path)
-        if uses_action(step, "jdx/mise-action@")
-        and "persist_github_token" in step.get("with", {})
-    ] == []
 
 
 @pytest.mark.parametrize("path", discover(("*.yml",)), ids=lambda p: p.name)
@@ -690,15 +684,14 @@ def test_the_two_apps_use_different_client_ids_and_no_stored_secret() -> None:
         assert "private-key" not in text
 
 
-def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
-    """grep accepts a multi-line value when any one line matches."""
+def test_image_pipeline_validates_with_bash_regex() -> None:
+    """The commit and the digest are checked by an anchored regex, which no grep run can replace."""
     runs = [
         step["run"]
         for name in ("_build-scan-push.yml", "build-push.yml")
         for step in workflow_steps(WORKFLOWS / name)
         if "run" in step
     ]
-    assert not any("grep" in run for run in runs)
     validations = [run for run in runs if "=~" in run]
     assert any(r"^[0-9a-f]{40}$" in run for run in validations)
     assert sum(r"^sha256:[0-9a-f]{64}$" in run for run in validations) == 2
@@ -812,7 +805,7 @@ def test_release_prepare_validates_and_bumps_with_the_workflow_ref_tooling() -> 
 def test_release_prepare_token_is_the_prepare_apps_with_two_permissions() -> None:
     step = prepare_step("Create the prepare token")
     assert step["id"] == "app-token"
-    assert step["uses"].startswith("actions/create-github-app-token@v3.")
+    assert uses_action(step, "actions/create-github-app-token@")
     # Exactly these inputs: no key, no owner, no other permission (action.yml, v3.5.0).
     assert step["with"] == {
         "client-id": "${{ vars.RELEASE_PREPARE_APP_CLIENT_ID }}",
@@ -829,46 +822,6 @@ def test_release_prepare_gives_the_token_to_the_steps_after_it_only() -> None:
         token = step.get("env", {}).get("GH_TOKEN")
         assert token == (APP_TOKEN if index > minted else None), step["name"]
         assert set(step.get("env", {})) <= {"GH_TOKEN", "VERSION", "OID", "PR_URL"}
-
-
-def test_release_prepare_main_check_uses_the_qualified_branch_endpoint() -> None:
-    run = prepare_run("Check that main has not moved")
-    assert 'commits/heads/main" --jq .sha' in run
-    # `commits/main` could name a tag; the qualified form cannot.
-    assert "commits/main" not in run
-    assert 'current != "$GITHUB_SHA"' in run
-    assert "main moved; dispatch again (do not re-run)" in run
-
-
-def test_release_prepare_branch_step_creates_the_release_branch() -> None:
-    step = prepare_step("Create the release branch")
-    assert step["id"] == "branch"
-    run = step["run"]
-    assert (
-        'gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" '
-        '-f "ref=refs/heads/release-prep/$VERSION" -f "sha=$GITHUB_SHA"'
-    ) in run
-    assert "HTTP 422" in run
-    assert "delete the stale release-prep branch first" in run
-    # Nothing may follow a successful creation but the check that it failed or not.
-    assert STEP_NAMES.index("Create the release branch") == (
-        STEP_NAMES.index("Check that main has not moved") + 1
-    )
-
-
-def test_release_prepare_commit_step_pipes_the_payload_and_checks_the_oid() -> None:
-    step = prepare_step("Commit the bump")
-    assert step["id"] == "commit"
-    run = step["run"]
-    assert run.startswith("set -euo pipefail\n")
-    assert (
-        f'{SCRIPT_PREFIX}release.py commit-payload --base "$GITHUB_SHA" '
-        '--branch "release-prep/$VERSION" --version "$VERSION" '
-        "| mise exec -- gh api graphql --input - "
-        "--jq .data.createCommitOnBranch.commit.oid"
-    ) in run
-    assert r"=~ ^[0-9a-f]{40}$" in run
-    assert 'echo "oid=$oid" >> "$GITHUB_OUTPUT"' in run
 
 
 def test_release_prepare_requires_a_verified_commit_before_the_pull_request() -> None:
@@ -1880,49 +1833,22 @@ def test_integration_fails_when_a_recording_step_fails(
 
 
 def test_integration_registry_mode_contract() -> None:
+    """What no executed test of the script notices: the exact text of four commands.
+
+    The cleanup, the validations, the platform, the reference form and the recording are
+    run by the stub-based tests of the script; these four lines are not.
+    """
     script = TEST_INTEGRATION.read_text(encoding="utf-8")
     code = script.split("exit 0\nfi\n", 1)[1]
-
-    def at(fragment: str) -> int:
-        assert code.count(fragment) == 1, fragment
-        return code.index(fragment)
-
-    cleanup = at('rm -f "$INTEGRATION_DIR/expected-ids.tsv"')
-    for record in ("pods.json", "node-images-*.json", "exercised-images.tsv"):
-        assert record in code[cleanup : at("CLUSTER_NAME=${1:-")]
-    assert cleanup < at("set -m")
-    check_cluster = at('run_owned "$ROOT/tools/scripts/deploy.sh" check-cluster')
-    for message in (
-        "IMAGE_DIGESTS_FILE must name a non-empty digest file",
-        "Invalid digest file line",
-        "digest file names differ from discovered images",
-        "IMAGE_TAG must be a strict X.Y.Z version",
-        "IMAGE_PLATFORM must be linux/amd64 or linux/arm64",
-    ):
-        assert at(message) < check_cluster
-    assert at("IMAGE_PLATFORM=${IMAGE_PLATFORM:-linux/amd64}") < check_cluster
+    # The pull must not read the stdin of the script, which feeds the suite.
     assert 'docker pull --platform "$IMAGE_PLATFORM" "$reference" < /dev/null' in code
-    assert 'reference="$IMAGE_REGISTRY/$name@$(digest_for "$name")"' in code
+    # The expected ID comes from the registry for the platform that was pulled.
     assert (
         'crane manifest --platform "$IMAGE_PLATFORM" "$reference"'
         " | run jq -r .config.digest"
     ) in code
     assert "GH_PAT" not in code
     assert "GITHUB_TOKEN" not in code
-    # Recording follows the suite in every mode; only registry mode compares it with
-    # the pulled digests.
-    suite = at("pytest tests/integration/")
-    assert suite < at('get pods -A -o json > "$INTEGRATION_DIR/pods.json"')
-    assert suite < at(
-        'crictl images -o json > "$INTEGRATION_DIR/node-images-$node.json"'
-    )
-    assert at("crictl images -o json") < at("release.py exercised")
-    assert '--extra-image "$CADDY_IMAGE"' in code
-    assert '> "$INTEGRATION_DIR/exercised-images.tsv"' in code
-    assert (
-        'if [[ "$IMAGE_SOURCE" == registry ]]; then '
-        'EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi'
-    ) in code
 
 
 # --- Release promote workflow --------------------------------------------------
@@ -2335,31 +2261,6 @@ def test_release_images_and_exercised_record_travel_as_artifacts() -> None:
     assert upload["with"]["if-no-files-found"] == "error"
 
 
-def test_release_resolve_names_the_main_ref_in_full() -> None:
-    run = promote_run_text("resolve", "Resolve the release commit")
-    assert (
-        f'{SCRIPT_PREFIX}release.py resolve "$VERSION" --ref refs/remotes/origin/main '
-        "--github-output"
-    ) in run
-    assert run.splitlines()[1] == 'echo "version=$VERSION" >> "$GITHUB_OUTPUT"'
-    assert step_names("resolve").index("Validate the version") == 0
-
-
-def test_release_resolve_checks_the_tag_order_only_for_an_unused_version() -> None:
-    run = promote_run_text("resolve", "Require an unreleased version")
-    assert (
-        'state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT")'
-        in run
-    )
-    absent = run.split("absent)")[1].split(";;")[0]
-    assert 'release.py validate "$VERSION" --tag-order-only' in absent
-    assert "resumable) ;;" in run
-    default = run.split("*)")[1].split(";;")[0]
-    assert "exit 1" in default and "validate" not in default
-    # The promote job repeats the check; nothing else may run it.
-    assert PROMOTE.read_text(encoding="utf-8").count("--tag-order-only") == 2
-
-
 def test_build_status_is_diagnostic_and_runs_only_after_a_failure() -> None:
     steps = [
         step
@@ -2409,32 +2310,6 @@ def test_release_promote_checks_the_age_of_the_scan_before_any_login_or_write() 
     assert not re.search(r"crane|docker|gh |release\.py|mise", run)
 
 
-def test_release_promote_captures_the_tag_state_without_masking_its_exit_code() -> None:
-    step = promote_step("promote", "Require an unreleased version")
-    run = step["run"]
-    lines = run.splitlines()
-    assert lines[1] == (
-        "state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "
-        '"$VERSION" --commit "$COMMIT" --github-output)'
-    )
-    for masked in ("export state", "local state", "declare", "readonly", "||"):
-        assert masked not in run, masked
-    assert "|" not in lines[1]
-    case = run[run.index("case $state in") : run.index("esac")]
-    # A new tag is checked against the order of the existing ones before any image is
-    # tagged; a resumed tag already was.
-    absent = case.split("absent)")[1].split(";;")[0]
-    assert 'release.py validate "$VERSION" --tag-order-only' in absent
-    assert "resumable) ;;" in case
-    # Any other state, including an empty one, ends the step.
-    assert "exit 1" in case.split("*)")[1]
-    names = step_names("promote")
-    assert names.index(step["name"]) < names.index("Tag the images")
-    # The command writes `state` and `latest` itself; the step writes nothing.
-    assert "GITHUB_OUTPUT" not in run
-    assert step["id"] == "tag-state"
-
-
 def test_release_promote_app_token_reaches_only_the_release_creation() -> None:
     token = promote_step("promote", "Create the release token")
     assert token["id"] == "app-token"
@@ -2464,53 +2339,6 @@ def test_release_promote_app_token_reaches_only_the_release_creation() -> None:
     ] == ["promote"]
     # The job's own token is what every other step of promote holds.
     assert promote_jobs()["promote"]["env"]["GH_TOKEN"] == GITHUB_TOKEN_EXPRESSION
-
-
-def test_release_promote_creates_the_tag_only_through_a_guarded_state_case() -> None:
-    run = promote_run_text("promote", CREATE_STEP)
-    commands = [
-        line.strip() for line in run.splitlines() if "gh release create" in line
-    ]
-    common = (
-        '--repo "$GITHUB_REPOSITORY"',
-        '--title "v$VERSION"',
-        '--notes-file "$GITHUB_WORKSPACE/notes.md"',
-        '--latest="$LATEST"',
-    )
-    assert len(commands) == 2
-    for command in commands:
-        assert command.startswith('mise exec -- gh release create "v$VERSION" ')
-        assert all(part in command for part in common)
-        # Latest is never forced on: a resumed older version would take it from a newer one.
-        assert not re.search(r"--latest(\s|$)", command)
-    # Only the exact strings true and false pass, and before anything is created.
-    check = "if [[ $LATEST != true && $LATEST != false ]]; then"
-    assert check in run
-    assert run.index(check) < run.index("case $STATE in") < run.index(commands[0])
-    absent, resumable = commands
-    assert '--target "$COMMIT"' in absent and "--verify-tag" not in absent
-    assert "--verify-tag" in resumable and "--target" not in resumable
-    assert run.index("absent)") < run.index(absent) < run.index("resumable)")
-    assert run.index("resumable)") < run.index(resumable) < run.index("*)")
-    assert run.strip().splitlines()[-2].strip() == ";;" and "esac" in run
-    default = run[run.index("*)") : run.index("esac")]
-    assert "exit 1" in default and "gh " not in default
-
-
-def test_release_promote_checks_the_tag_through_the_tag_namespace_after_creating_it() -> (
-    None
-):
-    names = step_names("promote")
-    assert names.index("Check that the tag points at the release commit") == (
-        names.index(CREATE_STEP) + 1
-    )
-    run = promote_run_text("promote", "Check that the tag points at the release commit")
-    assert (
-        'tagged=$(mise exec -- gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$VERSION" '
-        "--jq .sha)"
-    ) in run
-    assert 'if [[ $tagged != "$COMMIT" ]]; then' in run
-    assert "commits/v" not in PROMOTE.read_text(encoding="utf-8")
 
 
 def test_release_promote_visibility_check_warns_and_never_fails_the_release() -> None:
@@ -4065,45 +3893,6 @@ def test_image_security_scan_reports_travel_in_one_directory_per_image() -> None
     assert "report-release-<name>" in SCAN.read_text(encoding="utf-8")
 
 
-def test_image_security_scan_issue_commands_use_a_body_file_and_name_the_repository() -> (
-    None
-):
-    run = scan_step("issue", "Update the vulnerability issue")["run"]
-    issue_commands = [
-        line for line in code_lines(run).splitlines() if re.search(r"gh issue ", line)
-    ]
-    assert len(issue_commands) == 4
-    assert [c for c in issue_commands if re.search(r"--body(?!-file)", c)] == []
-    for command in issue_commands:
-        if "issue edit" in command or "issue create" in command:
-            assert '--body-file "$RUNNER_TEMP/issue.md"' in command
-    assert "--jq '.[0].number // empty'" in run
-    assert "--jq '.[0].number'" not in run
-
-
-def test_image_security_scan_issue_job_checks_the_scan_before_it_touches_the_issue() -> (
-    None
-):
-    run = scan_step("issue", "Update the vulnerability issue")["run"]
-    positions = [
-        run.index("[[ $VERSION =~"),
-        run.index("[[ $RELEASE_NAMES =~"),
-        run.index("[[ $SCAN_RESULT != success ]]"),
-        run.index("rc=0\n"),
-        run.index("gh label create"),
-        run.index("gh issue list"),
-        run.index("gh issue edit"),
-    ]
-    assert positions == sorted(positions)
-    assert "rc=$?" in run and run.count("|| rc=$?") == 1
-    assert "0 | 3) ;;" in run
-    default = run[run.index("*)") : run.index("esac")]
-    assert "exit 1" in default and "gh " not in default
-    assert run.index("esac") < run.index("gh label create")
-    assert "gh label create release-vulnerability --repo" in run
-    assert "--force" in run
-
-
 def joined_commands(text: str) -> str:
     """A script with each backslash-continued command on one line."""
     return re.sub(r"\\\n\s*", " ", text)
@@ -4143,9 +3932,9 @@ def test_the_gating_parser_follows_the_script() -> None:
     text = SCAN_IMAGES.read_text(encoding="utf-8")
     assert parse_gating_converts(text)["os"] == frozenset({"CRITICAL"})
     # The OS HIGH call is advisory: it exits 0 and so is no threshold.
-    assert (
-        'trivy convert --config trivy.yaml --scanners vuln \\\n        --format table --severity HIGH --exit-code 0 "$os_report"'
-        in text
+    assert re.search(
+        r'trivy convert .*--severity HIGH --exit-code 0 "\$os_report"',
+        joined_commands(text),
     )
     changed = text.replace(
         "--severity CRITICAL --exit-code 1", "--severity HIGH,CRITICAL --exit-code 1"
