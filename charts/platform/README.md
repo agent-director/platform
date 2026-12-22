@@ -65,3 +65,18 @@ Caddy authenticates through its Tailscale plugin and **overwrites**
 matching the API's identity header and RFC 6648 naming conventions. `/api`, `/api/*`,
 `/v1` and `/v1/*` are routed to the API without stripping their paths; remaining
 requests go to the frontend.
+
+The Coraza WAF enforces the OWASP Core Rule Set using the upstream recommended
+configuration, with these differences:
+
+- Message text sent to `/v1/chat/completions` is exempt, because prompts contain code,
+  shell and SQL. Other fields are inspected, so inline base64 images are rejected.
+- Three rules skip the `config_yaml` field of `/api/config`, because they reject valid
+  LiteLLM settings.
+- Requests may carry 2500 arguments instead of 1000. Every JSON leaf counts as one, so a
+  chat can hold about 1250 plain-text messages, or fewer with content parts or tool calls.
+- Response bodies are not inspected.
+
+Rate limiting (100 requests per 10 seconds per client) and body limits (10 MB for chat,
+1 MB elsewhere) apply before the WAF. Oversized requests get 413, or 500 when sent with
+chunked encoding.
