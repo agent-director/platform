@@ -178,7 +178,7 @@
     },
     {
       "description": [
-        "The platform declares temporalio and nexus-rpc unpinned and only lock maintenance moves them. The toolkit template pins both to the locked versions, and tests/unit/test_toolkit_template_pins.py fails when they drift, so a separate bump of the template pins would break that parity."
+        "The platform declares temporalio and nexus-rpc unpinned and only lock maintenance moves them. The toolkit template pins both to the locked versions, and tests/unit/test_toolkit_template.py fails when they drift, so a separate bump of the template pins would break that parity."
       ],
       "matchManagers": [
         "custom.regex"

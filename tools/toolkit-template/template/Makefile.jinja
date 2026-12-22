@@ -116,8 +116,9 @@ scan-secrets-staged: require-tools
 
 # The authoritative check is the platform validator, run from the platform commit
 # this repository was rendered from. The JSON Schema check that follows is a partial
-# structural pre-check against schemas from the same commit. Both always run, and
-# the target fails when either one fails.
+# structural pre-check against schemas from the same commit; it covers the kind
+# directories and leaves requires.yaml to the first check. Both always run, and the
+# target fails when either one fails.
 validate-definitions:
 	@set -euo pipefail; \
 	if [ ! -d definitions ]; then \

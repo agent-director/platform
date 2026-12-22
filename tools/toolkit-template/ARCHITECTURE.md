@@ -44,9 +44,9 @@ The platform resolves declared references against its catalogue when the toolkit
 ### Two layers of validation
 
 1. `contracts.validate` is authoritative. It checks every file against the platform's Pydantic models, including the credential guard and the limits, then checks that every slug reference resolves. `make validate-definitions` runs it from the platform commit the repository was rendered from.
-2. The JSON Schemas exported from the same models are a partial, structural pre-check. They give editors autocomplete (each sample file starts with a `# yaml-language-server` comment) and let `check-jsonschema` catch most structural mistakes. They cannot express cross-file references, unique slugs, the credential guard or the value scan, so passing them proves little on its own.
+2. The JSON Schemas exported from the same models are a partial, structural pre-check. They give editors autocomplete (each sample file starts with a `# yaml-language-server` comment) and let `check-jsonschema` catch most structural mistakes. They cannot express cross-file references, unique slugs, the credential guard or the value scan, so passing them proves little on its own. `definitions/requires.yaml` is checked by the first layer only.
 
-Both layers read the platform commit recorded in `.copier-answers.yml`, so a later change to the published schemas cannot change what your CI accepts. To validate against a different version, or from a local platform checkout, override the defaults:
+Both layers use the platform commit that the repository was rendered from. The Makefile holds it as `CONTRACTS_REF`, and `copier update` refreshes it, so a later change to the published schemas cannot change what your CI accepts. To validate against a different version, or from a local platform checkout, override the defaults:
 
 ```sh
 make validate-definitions \
@@ -94,9 +94,9 @@ Copier merges template changes into your repository when you run `copier update`
 - New template files under those directories, such as a new sample test or definition, never reach an existing repository. Copy them from a fresh render if you want them.
 - Your code does not follow API changes behind new pins. After an update, read the pin changes in `pyproject.toml` and fix your code by hand; `make test` shows what broke.
 
-`README.md` is still rendered by an update, and is recreated if you deleted it, because `pyproject.toml` names it as the package readme. An existing one is never overwritten. `_skip_if_exists` also stops a second `copier copy` into the same directory from overwriting any of these files. To start without the sample definitions, answer `include_examples=false` when you create the repository: no `definitions/` tree is rendered.
+`README.md` is still rendered by an update, and is recreated if you deleted it, because `pyproject.toml` names it as the package readme. An existing one is never overwritten. The `_skip_if_exists` setting in `copier.yml` also stops a second `copier copy` into the same directory from overwriting any of these files. To start without the sample definitions, answer `include_examples=false` when you create the repository: no `definitions/` tree is rendered.
 
-`pyproject.toml` is shared. The template pins the packages it needs, and the Renovate configuration leaves those pins alone, because they change only through `copier update`. Put your own runtime dependencies in the `toolkit` dependency group, in the block marked for them. The images install that group and leave out `dev`.
+`pyproject.toml` is shared. The template pins the packages it needs, and the generated repository's `renovate.json` leaves those pins alone, because they change only through `copier update`. Put your own runtime dependencies in the `toolkit` dependency group, in the block marked for them. The images install that group and leave out `dev`.
 
 ## Creating and updating a repository
 
@@ -104,11 +104,11 @@ Copier merges template changes into your repository when you run `copier update`
 uvx copier==9.19.1 copy --vcs-ref <commit> git+ssh://git@github.com/agent-director/platform.git <destination>
 ```
 
-Use `gh:agent-director/platform` instead for anonymous access. Copier asks for the project name, slug, description, repository URL, image registry, schema location and whether to include examples. Every answer is validated, and answers containing quotes, line breaks, `$` or other shell and YAML metacharacters are refused.
+Use `gh:agent-director/platform` instead for anonymous access. Copier asks for the project name, slug, description, repository URL, image registry, schema location, which artifacts to include (`include_nexus`, `include_mcp`) and whether to include examples. Every answer is validated, and answers containing quotes, line breaks, `$` or other shell and YAML metacharacters are refused.
 
-The slug becomes the Python distribution name, the package name (with hyphens replaced by underscores) and the image name. It must be 2 to 50 characters, start with a letter, use only lowercase letters and digits separated by single hyphens, and not be a Python keyword, a standard library module name (such as `email` or `platform`) or the name of a package the template depends on or creates. The default image registry is `ghcr.io/` followed by the lowercase owner in the repository URL.
+The slug becomes the Python distribution name, the package name (with hyphens replaced by underscores) and the image name. It must be 2 to 50 characters, start with a letter, use only lowercase letters and digits separated by single hyphens, and not be a Python keyword, a standard library module name (such as `email` or `platform`) or the name of a package that the template creates, depends on directly or commonly pulls in (such as `pydantic`). Any other name that clashes with an installed package shows up as a failing `make lock` or `make test`. The default image registry is `ghcr.io/` followed by the lowercase owner in the repository URL.
 
-First run, in `<destination>`:
+First run, in `<destination>` (leave out `record-history` when `include_nexus` is false):
 
 ```sh
 git init -b main
@@ -118,6 +118,8 @@ git commit -m "feat: initial toolkit"
 git remote add origin git@github.com:<owner>/<repository>.git
 git push -u origin main
 ```
+
+The first `make record-history` or `make test` of the Nexus service downloads Temporal's test server, so it needs network access. `make record-history` runs once: it refuses to overwrite a history unless you pass `FORCE=1`.
 
 Then open the first pull request from a branch. The `uv.lock` file and the histories in `tests/nexus/histories/*.json` must be committed: the images build from the lock file, and the replay test needs a history. `make tools` installs `prek` and `betterleaks` on macOS arm64, Linux x86_64 and Linux arm64 only.
 
@@ -131,6 +133,6 @@ Resolve any conflicts, run `make lock test validate-definitions`, and commit the
 
 Always pass `--vcs-ref <commit>` to `copy` and `update`. Copier records the commit it rendered from in `.copier-answers.yml`, and the validator and the schemas come from that commit. Without `--vcs-ref`, Copier picks the newest `vMAJOR.MINOR.PATCH` tag of the platform, or the latest commit when there is no tag, and the commit you render from is then not the one you chose.
 
-## How this repository is organized
+## How the template is organized
 
 `copier.yml` at the root of the platform repository holds the questions and validators. It points Copier at `tools/toolkit-template/template`, so the platform repository itself is the template source and Copier can record and diff commits. Files in the template without templating have no `.jinja` suffix, so tools such as Hadolint, Ruff and Pyrefly check them as they are. `prek.toml.jinja` keeps the suffix on purpose: a file named `prek.toml` inside the platform repository would be read by the platform's own prek as a nested project and its hooks would run there.

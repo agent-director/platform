@@ -1,0 +1,20 @@
+"""The real activities, run without a server or a workflow."""
+
+from temporalio.testing import ActivityEnvironment
+
+from {{ module_name }}.nexus.activities import MAX_SUMMARY_CHARS, summarize_text
+from {{ module_name }}.nexus.service import SummarizeInput, SummarizeOutput
+
+
+async def test_summarize_text_collapses_whitespace() -> None:
+    result = await ActivityEnvironment().run(
+        summarize_text, SummarizeInput(text="  one\n two\t three ")
+    )
+    assert result == SummarizeOutput(summary="one two three")
+
+
+async def test_summarize_text_limits_the_length() -> None:
+    result = await ActivityEnvironment().run(
+        summarize_text, SummarizeInput(text="x" * (MAX_SUMMARY_CHARS + 1))
+    )
+    assert result == SummarizeOutput(summary="x" * MAX_SUMMARY_CHARS)

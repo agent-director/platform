@@ -108,7 +108,10 @@ project_slug:
     'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or',
     'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
     'nexus_rpc', 'nexusrpc', 'temporalio', 'fastmcp', 'mcp', 'pytest',
-    'pytest_asyncio', 'check_jsonschema', 'uv_build', 'src', 'tests', 'test'
+    'pytest_asyncio', 'check_jsonschema', 'uv_build', 'src', 'tests', 'test',
+    'pydantic', 'pydantic_core', 'pydantic_settings', 'httpx', 'starlette',
+    'uvicorn', 'anyio', 'attr', 'attrs', 'jsonschema', 'google', 'protobuf',
+    'typing_extensions', 'yaml', 'pyyaml', 'rich', 'cryptography'
     ] %}
     {% if not (project_slug | regex_search('\\A[a-z][a-z0-9]*(-[a-z0-9]+)*\\Z'))
     or (project_slug | length) < 2 or (project_slug | length) > 50
@@ -116,9 +119,9 @@ project_slug:
     project_slug must be 2 to 50 characters: lowercase letters and digits separated
     by single hyphens, starting with a letter, and not a name Python or this
     template already uses: a Python keyword, a standard library module such as
-    email or platform, or a package the template depends on or creates (nexus-rpc,
-    temporalio, fastmcp, mcp, pytest, pytest-asyncio, check-jsonschema, uv-build,
-    src, tests). When it is derived from project_name and does not fit, pass
+    email or platform, or a package the template creates, depends on or commonly
+    pulls in (src, tests, temporalio, nexus-rpc, fastmcp, pytest, pydantic and
+    similar). When it is derived from project_name and does not fit, pass
     --data project_slug=<slug>.
     {% endif %}
 
@@ -146,8 +149,9 @@ repo_url:
   help: GitHub URL of the repository this toolkit is published from
   default: "https://github.com/agent-director/{{ project_slug }}"
   validator: >-
-    {% if not (repo_url | regex_search('\\Ahttps://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\Z')) %}
-    repo_url must look like https://github.com/<owner>/<repository>.
+    {% if not (repo_url | regex_search('\\Ahttps://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\Z'))
+    or repo_url.endswith('.git') %}
+    repo_url must look like https://github.com/<owner>/<repository>, without .git.
     {% endif %}
 
 image_registry:

@@ -29,27 +29,11 @@ def requirement_pin(text: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
-def temporalio_pin(text: str) -> str | None:
-    """Return the version in a `temporalio==X` requirement, or None when absent."""
-    return requirement_pin(text, "temporalio")
-
-
 def locked_version(package: str) -> str:
     lock = tomllib.loads((ROOT / "uv.lock").read_text())
     versions = [p["version"] for p in lock["package"] if p["name"] == package]
     assert len(versions) == 1, f"expected one {package} entry in uv.lock"
     return versions[0]
-
-
-def test_temporalio_pin_reads_requirement() -> None:
-    text = 'dependencies = [\n  "temporalio==1.38.0",\n  "pydantic>=2",\n]\n'
-    assert temporalio_pin(text) == "1.38.0"
-    assert temporalio_pin("temporalio==1.38.0; python_version >= '3.14'") == "1.38.0"
-
-
-def test_temporalio_pin_ignores_unpinned_requirement() -> None:
-    assert temporalio_pin('"temporalio>=1.38.0"') is None
-    assert temporalio_pin('"pydantic==2.0"') is None
 
 
 def assert_pin_matches_lock(package: str) -> None:
@@ -66,8 +50,6 @@ def assert_pin_matches_lock(package: str) -> None:
 
 
 def test_template_pins_temporalio_to_locked_version() -> None:
-    if not PYPROJECT_TEMPLATE.exists():
-        pytest.skip(f"{rel(PYPROJECT_TEMPLATE)} does not exist")
     assert_pin_matches_lock("temporalio")
 
 
@@ -76,11 +58,10 @@ def test_requirement_pin_matches_whole_package_names() -> None:
     assert requirement_pin(text, "nexus-rpc") == "1.6.0"
     assert requirement_pin(text, "rpc") == "2.0"
     assert requirement_pin('"x-pytest==1.0"', "pytest") is None
+    assert requirement_pin('"pytest>=9"', "pytest") is None
 
 
 def test_template_pins_nexus_rpc_to_locked_version() -> None:
-    if not PYPROJECT_TEMPLATE.exists():
-        pytest.skip(f"{rel(PYPROJECT_TEMPLATE)} does not exist")
     assert_pin_matches_lock("nexus-rpc")
 
 
@@ -98,8 +79,8 @@ def test_template_files_are_inputs_of_the_cached_test_target() -> None:
 # to the real files. A manager that extracts nothing, or the wrong thing, fails here.
 # ---------------------------------------------------------------------------
 
-PYPROJECT_PATH = "tools/toolkit-template/template/pyproject.toml.jinja"
-CI_PATH = "tools/toolkit-template/template/.github/workflows/ci.yml"
+PYPROJECT_PATH = rel(PYPROJECT_TEMPLATE)
+CI_PATH = rel(CI_TEMPLATE)
 E2E_PATH = "tools/toolkit-template/scripts/e2e.sh"
 INSTALL_TOOLS_PATH = "tools/toolkit-template/template/scripts/install-tools.sh"
 DOCKERFILE_PATHS = (
@@ -277,6 +258,23 @@ def test_installer_pins_match_mise_and_are_read_by_a_manager(
     )
 
 
+def test_every_copier_command_uses_the_same_version() -> None:
+    files = [
+        ROOT / "README.md",
+        ROOT / "tools/toolkit-template/ARCHITECTURE.md",
+        ROOT / E2E_PATH,
+        TEMPLATE / "README.md.jinja",
+    ]
+    versions = {
+        rel(file): set(re.findall(r"copier==([\w.]+)", file.read_text()))
+        for file in files
+    }
+    assert all(versions.values()), f"no copier version in one of {versions}"
+    assert len(set().union(*versions.values())) == 1, (
+        f"use one copier version in all of these files: {versions}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Reserved project slugs: the list in copier.yml must cover every name that a
 # toolkit's module could shadow or collide with.
@@ -362,6 +360,12 @@ def publish_guard_script() -> str:
         if "default branch" in step.get("name", ""):
             script = step["run"]
             assert isinstance(script, str)
+            # The runs below pass the branch name in themselves, so the step must take
+            # it from the event and never paste an expression into the script.
+            assert step["env"] == {
+                "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"
+            }
+            assert "${{" not in script
             return script
     raise AssertionError(f"{rel(CI_TEMPLATE)} has no default-branch step in publish")
 

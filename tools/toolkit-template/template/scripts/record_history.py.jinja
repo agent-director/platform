@@ -51,7 +51,8 @@ def check_history_is_anonymous(raw: str) -> None:
         ("hostname", socket.gethostname()),
         ("home directory", str(Path.home())),
     ):
-        if value and value in raw:
+        # A home directory of `/`, as in some containers, identifies nobody.
+        if value.strip("/") and value in raw:
             raise SystemExit(f"history contains this machine's {label}")
 
 

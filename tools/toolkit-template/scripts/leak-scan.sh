@@ -13,12 +13,11 @@
 # 2 the scan could not run. A directory that is not in a Git work tree, or that
 # lists no files, is an error and never a pass.
 #
-# What it looks for: a `hack/` directory, a name of the form agent-director-<word>
-# that is not one of the public ones below, absolute user home paths, the words
-# roadmap, a capitalised "Tier <digit>", and a maintainer's account name. The patterns are
-# assembled from fragments at run time, so this file does not match itself. The
-# scanner and the root .copier-answers.yml are skipped: the answers file legitimately
-# records where the repository was rendered from.
+# What it looks for: the private notes directory, a name of the form
+# agent-director-<word> that is not one of the public ones below, absolute user home
+# paths, the names of planning documents and their stages, and a maintainer's account
+# name. The scanner itself is skipped, because it holds the patterns, and so is the
+# root .copier-answers.yml, which records where the repository was rendered from.
 #
 # --downstream also reads every line of DIR/.copier-answers.yml, which must record a
 # _src_path that is a gh:, git+ssh:// or relative path. A git+file:// or other local

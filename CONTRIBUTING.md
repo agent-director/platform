@@ -39,7 +39,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `orchestrator`: Temporal workers, workflows, activities
 - `charts`: Helm chart templates, values, dependencies
 - `k8s`: Kubernetes manifests, MCP relay configs
-- `scripts`: Repository tooling, schema maintenance and local lifecycle (`tools/scripts`)
+- `scripts`: Repository tooling, schema maintenance and local lifecycle (`tools/scripts`), and the toolkit template (`copier.yml`, `tools/toolkit-template`)
 - `tests`: Test suites, fixtures, mock harnesses
 - `git`: Repository plumbing, workflow configurations
 - `release`: Release version bumps; the subject `chore(release): X.Y.Z` is how `release.py resolve` finds a release commit, so use it for nothing else
@@ -73,6 +73,7 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`).
+- `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s, cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
 Root `mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
@@ -253,7 +254,7 @@ Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every ve
 
 ### Pinned tools
 
-The build, release and image scan workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
+The build, release, image scan and toolkit template workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
 
 The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
 

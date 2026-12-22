@@ -4,7 +4,7 @@
 
 A toolkit for Agent Director. It ships these artifacts, built from this one repository:
 
-- **Definitions**: YAML files under `definitions/` that describe integrations, models, instruction profiles, variants, agents, blocks and workflows.
+- **Definitions**: YAML files under `definitions/`{{ '' if include_examples else ' (add the directory with your first one)' }} that describe integrations, models, instruction profiles, variants, agents, blocks and workflows.
 {%- if include_mcp %}
 - **An MCP server image**: `{{ image_registry }}/{{ project_slug }}-mcp`, a FastMCP server that speaks stdio.
 {%- endif %}
@@ -29,7 +29,7 @@ Then make a branch, change something, push it and open the first pull request. C
 
 - `make lock` resolves the dependencies into `uv.lock`. A new repository has none, and `make test` refuses to run without it.
 {%- if include_nexus %}
-- `make record-history` runs one Nexus round trip and stores the history of the workflow it starts in `tests/nexus/histories/example.json`. The replay test checks your workflows against it and fails until one exists.
+- `make record-history` runs one Nexus round trip and stores the history of the workflow it starts in `tests/nexus/histories/example.json`. The replay test checks your workflows against it and fails until one exists. The first run downloads Temporal's test server.
 {%- endif %}
 - `make test` runs the tests.
 - `make validate-definitions` validates `definitions/` against the platform contracts.

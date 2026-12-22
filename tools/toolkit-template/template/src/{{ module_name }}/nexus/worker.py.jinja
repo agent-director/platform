@@ -23,8 +23,9 @@ from {{ module_name }}.nexus.workflows import CallerWorkflow, SummarizeWorkflow
 
 TASK_QUEUE = {{ (project_slug ~ "-nexus") | tojson }}
 
-# Everything this worker registers. Add a new workflow here and nowhere else: the
-# tests, the replay check and `scripts/record_history.py` all use these lists.
+# Everything this worker registers. The tests, the replay check and
+# `scripts/record_history.py` register the same WORKFLOWS. They replace ACTIVITIES
+# with stand-ins, so a new activity also needs one in `nexus/roundtrip.py`.
 # `CallerWorkflow` is only a client of the service, but `make test-e2e` starts it on
 # the deployed worker, so the worker registers it too.
 WORKFLOWS = [SummarizeWorkflow, CallerWorkflow]
