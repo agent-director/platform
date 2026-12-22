@@ -448,17 +448,19 @@ capture publish-dev dummy_make publish VERSION=dev
 [ "$CAPTURE_RC" -ne 0 ] || die "make publish VERSION=dev was accepted"
 has_fixed "$CAPTURE_LOG" "Refusing to publish VERSION=dev" || die "make publish VERSION=dev was refused for another reason; see $CAPTURE_LOG"
 [ ! -e "$DUMMY/dist" ] || die "make publish VERSION=dev left a dist/ directory"
-# For a release version it builds once, scans once and only then pushes.
-capture publish-plan dummy_make -n publish VERSION=v0.0.1
-[ "$CAPTURE_RC" -eq 0 ] || die "make -n publish failed; see $CAPTURE_LOG"
-build_line="$(grep -n 'docker build' "$CAPTURE_LOG" | cut -d: -f1)"
-scan_line="$(grep -n 'scan-local.sh' "$CAPTURE_LOG" | cut -d: -f1)"
-push_line="$(grep -n '^[[:space:]]*docker push "' "$CAPTURE_LOG" | cut -d: -f1)"
-for found in "$build_line" "$scan_line" "$push_line"; do
-    [[ "$found" =~ ^[0-9]+$ ]] || die "make -n publish should build once, scan once and push once; see $CAPTURE_LOG"
+# For a release version the last steps are always build, scan, push, also when a scan or
+# a build was asked for earlier on the same command line.
+for goals in publish "scan-local publish" "build-image publish"; do
+    # shellcheck disable=SC2086 # the goals are separate words
+    capture publish-plan dummy_make -n $goals VERSION=v0.0.1
+    [ "$CAPTURE_RC" -eq 0 ] || die "make -n $goals failed; see $CAPTURE_LOG"
+    plan="$(sed -n -e 's/^[[:space:]]*docker build .*/build/p' -e 's/^[[:space:]]*bash scripts\/scan-local.sh .*/scan/p' \
+        -e 's/^[[:space:]]*docker push .*/push/p' "$CAPTURE_LOG" | tr '\n' ' ')"
+    case "$plan" in
+        *"build scan push ") ;;
+        *) die "make $goals must end with build, scan, push, but runs: $plan" ;;
+    esac
 done
-{ [ "$build_line" -lt "$scan_line" ] && [ "$scan_line" -lt "$push_line" ]; } \
-    || die "make publish must build, then scan, then push; see $CAPTURE_LOG"
 note "make publish refuses VERSION=dev, and builds, scans and pushes in that order"
 
 # ---------------------------------------------------------------- 4 negatives

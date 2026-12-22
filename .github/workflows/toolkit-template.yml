@@ -82,5 +82,5 @@ jobs:
       - name: Render, update, test, audit and build the images
         env:
           TOOLKIT_E2E_IMAGES: "1"
-          TOOLKIT_E2E_REMOTE_CONTRACTS: ${{ github.event_name == 'push' && github.repository == 'agent-director/platform' && '1' || '' }}
+          TOOLKIT_E2E_REMOTE_CONTRACTS: ${{ github.event_name != 'pull_request' && github.repository == 'agent-director/platform' && '1' || '' }}
         run: mise exec -- pnpm exec nx run toolkit-template:e2e
