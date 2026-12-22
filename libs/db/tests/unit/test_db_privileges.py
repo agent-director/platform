@@ -1,0 +1,452 @@
+"""Privilege hygiene at head: views, SECURITY DEFINER functions, grants, triggers."""
+
+from collections.abc import Sequence
+from typing import Any
+
+import psycopg
+import pytest
+from _migration_support import ConnectionOp, DbEnv, connect, run_sql
+from sqlalchemy import text
+
+from agent_director_db.engine import create_sync
+from agent_director_db.migrations import helpers
+
+APP = "platform_app"
+PROBE = "platform_probe"
+TABLE_PRIVILEGES = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
+SEQUENCE_PRIVILEGES = ("USAGE", "SELECT", "UPDATE")
+APPEND_ONLY_TABLE = [
+    "CREATE TABLE public.led (id int, note text)",
+    "REVOKE UPDATE, DELETE, TRUNCATE ON public.led FROM platform_app",
+    (
+        "CREATE TRIGGER led_append_only BEFORE UPDATE OR DELETE ON public.led "
+        "FOR EACH ROW EXECUTE FUNCTION public.agent_director_reject_mutation()"
+    ),
+    (
+        "CREATE TRIGGER led_append_only_truncate BEFORE TRUNCATE ON public.led "
+        "FOR EACH STATEMENT EXECUTE FUNCTION public.agent_director_reject_mutation()"
+    ),
+]
+PURGE_FUNCTIONS = {helpers.PURGE_PROJECT_FUNCTION, helpers.PURGE_RUNS_FUNCTION}
+
+_PLATFORM_FUNCTIONS = """
+    SELECT p.oid, p.proname, p.prosecdef, p.proconfig, p.prorettype = 'trigger'::regtype
+    FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                      AND d.objid = p.oid AND d.deptype = 'e')
+"""
+
+_CHECK_FUNCTIONS = """
+    SELECT DISTINCT p.proname
+    FROM pg_constraint k
+    JOIN pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.objid = k.oid
+         AND d.refclassid = 'pg_proc'::regclass
+    JOIN pg_proc p ON p.oid = d.refobjid
+    WHERE k.contype = 'c' AND p.pronamespace = 'public'::regnamespace
+"""
+
+_PUBLIC_EXECUTE = """
+    SELECT EXISTS (
+      SELECT 1 FROM pg_proc p,
+           aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+      WHERE p.oid = %s AND a.grantee = 0 AND a.privilege_type = 'EXECUTE')
+"""
+
+
+def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
+    """Every breach of the privilege model found in the connected database."""
+    problems: list[str] = []
+
+    def rows(query: str, params: Sequence[object] = ()) -> list[tuple[Any, ...]]:
+        return run_sql(connection, query, params).fetchall()
+
+    def flag(query: str, message: str) -> None:
+        for row in rows(query):
+            problems.append(f"{message}: {row[0]}")
+
+    # Views are security_invoker and give the app role SELECT only.
+    flag(
+        "SELECT c.relname FROM pg_class c WHERE c.relkind = 'v' "
+        "AND c.relnamespace = 'public'::regnamespace "
+        "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
+        "AND d.objid = c.oid AND d.deptype = 'e') "
+        "AND NOT coalesce(c.reloptions @> ARRAY['security_invoker=true'], false)",
+        "view is not security_invoker",
+    )
+    for privilege in (
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+    ):
+        flag(
+            "SELECT c.relname FROM pg_class c WHERE c.relkind = 'v' "
+            "AND c.relnamespace = 'public'::regnamespace "
+            "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
+            "AND d.objid = c.oid AND d.deptype = 'e') "
+            f"AND has_table_privilege('{APP}', c.oid, '{privilege}')",
+            f"view grants the app role {privilege}",
+        )
+
+    functions = rows(_PLATFORM_FUNCTIONS)
+    check_functions = {row[0] for row in rows(_CHECK_FUNCTIONS)}
+    for oid, name, secdef, config, is_trigger in functions:
+        if rows(_PUBLIC_EXECUTE, (oid,))[0][0]:
+            problems.append(f"function {name} is executable by PUBLIC")
+        if secdef:
+            if name not in PURGE_FUNCTIONS:
+                problems.append(f"unexpected SECURITY DEFINER function {name}")
+            if not any(str(item).startswith("search_path=") for item in (config or [])):
+                problems.append(
+                    f"SECURITY DEFINER function {name} does not pin search_path"
+                )
+            for role in (APP, PROBE):
+                if scalar_in(
+                    connection,
+                    f"SELECT has_function_privilege('{role}', {oid}, 'EXECUTE')",
+                ):
+                    problems.append(
+                        f"{role} can execute SECURITY DEFINER function {name}"
+                    )
+        app_can = scalar_in(
+            connection, f"SELECT has_function_privilege('{APP}', {oid}, 'EXECUTE')"
+        )
+        if app_can != (name in check_functions) and not secdef:
+            problems.append(
+                f"app EXECUTE on {name} is {app_can} but it is "
+                f"{'' if name in check_functions else 'not '}a CHECK function"
+            )
+        if scalar_in(
+            connection, f"SELECT has_function_privilege('{PROBE}', {oid}, 'EXECUTE')"
+        ):
+            problems.append(f"{PROBE} can execute {name}")
+        if is_trigger:
+            definition = str(rows("SELECT pg_get_functiondef(%s)", (oid,))[0][0])
+            for _, other, *_ in functions:
+                if other != name and f"{other}(" in definition:
+                    problems.append(f"trigger function {name} calls {other}")
+        if name in check_functions:
+            attributes = rows(
+                "SELECT prolang = (SELECT oid FROM pg_language WHERE lanname = 'sql'), "
+                "provolatile = 'i', NOT prosecdef, "
+                "proconfig = ARRAY['search_path=pg_catalog, pg_temp'] "
+                "FROM pg_proc WHERE oid = %s",
+                (oid,),
+            )[0]
+            if not all(attributes):
+                problems.append(
+                    f"CHECK function {name} is not sql/immutable/invoker/pinned"
+                )
+
+    # The probe holds no privilege on any relation except alembic_version.
+    not_extension = (
+        "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
+        "AND d.objid = c.oid AND d.deptype = 'e') "
+    )
+    for privilege in TABLE_PRIVILEGES:
+        flag(
+            "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace "
+            "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relname <> 'alembic_version' "
+            + not_extension
+            + f"AND has_table_privilege('{PROBE}', c.oid, '{privilege}')",
+            f"probe has {privilege} on",
+        )
+    for privilege in SEQUENCE_PRIVILEGES:
+        flag(
+            "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace "
+            "AND c.relkind = 'S' "
+            + not_extension
+            + "AND CASE WHEN c.relkind = 'S' THEN "
+            + f"has_sequence_privilege('{PROBE}', c.oid, '{privilege}') END",
+            f"probe has sequence {privilege} on",
+        )
+
+    # Append-only tables: no table-level UPDATE/DELETE/TRUNCATE for the app role,
+    # both triggers present, and column-level UPDATE only behind a guard trigger.
+    for oid, table in rows(
+        "SELECT DISTINCT c.oid, c.relname FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid = t.tgrelid "
+        "WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace "
+        "AND t.tgname ~ '_append_only(_truncate)?$' ORDER BY 2"
+    ):
+        triggers = rows(
+            "SELECT t.tgtype, p.proname FROM pg_trigger t "
+            "JOIN pg_proc p ON p.oid = t.tgfoid "
+            "WHERE t.tgrelid = %s AND NOT t.tgisinternal",
+            (oid,),
+        )
+        # tgtype bits: ROW 1, BEFORE 2, DELETE 8, UPDATE 16, TRUNCATE 32
+        row_guards = [
+            proname
+            for tgtype, proname in triggers
+            if tgtype & 1 and tgtype & 2 and tgtype & 8 and tgtype & 16
+        ]
+        if not row_guards:
+            problems.append(
+                f"append-only table {table} lacks its BEFORE UPDATE OR DELETE row trigger"
+            )
+        if not any(
+            tgtype & 2 and tgtype & 32 and not tgtype & 1 for tgtype, _ in triggers
+        ):
+            problems.append(
+                f"append-only table {table} lacks its BEFORE TRUNCATE statement trigger"
+            )
+        for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
+            if scalar_in(
+                connection, f"SELECT has_table_privilege('{APP}', {oid}, '{privilege}')"
+            ):
+                problems.append(
+                    f"app role has table-level {privilege} on append-only table {table}"
+                )
+        granted_columns = rows(
+            "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = %s AND a.attnum > 0 "
+            "AND NOT a.attisdropped AND a.attacl IS NOT NULL "
+            f"AND has_column_privilege('{APP}', a.attrelid, a.attnum, 'UPDATE')",
+            (oid,),
+        )
+        if granted_columns and f"agent_director_{table}_guard" not in row_guards:
+            problems.append(
+                f"app role can update columns of append-only table {table} without a guard trigger"
+            )
+    for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+        if scalar_in(
+            connection,
+            f"SELECT has_table_privilege('{APP}', 'public.alembic_version', '{privilege}')",
+        ):
+            problems.append(f"app role has {privilege} on alembic_version")
+        if scalar_in(
+            connection,
+            f"SELECT has_table_privilege('{PROBE}', 'public.alembic_version', '{privilege}')",
+        ):
+            problems.append(f"probe role has {privilege} on alembic_version")
+    for role in (APP, PROBE):
+        if not scalar_in(
+            connection,
+            f"SELECT has_table_privilege('{role}', 'public.alembic_version', 'SELECT')",
+        ):
+            problems.append(f"{role} cannot read alembic_version")
+        if not scalar_in(
+            connection, f"SELECT has_schema_privilege('{role}', 'public', 'USAGE')"
+        ):
+            problems.append(f"{role} lacks USAGE on public")
+
+    # The public schema keeps USAGE for PUBLIC (Spilo's monitoring roles need it) but not CREATE.
+    for privilege, expected in (("CREATE", False), ("USAGE", True)):
+        present = scalar_in(
+            connection,
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a "
+            f"WHERE n.nspname = 'public' AND a.grantee = 0 AND a.privilege_type = '{privilege}')",
+        )
+        if present != expected:
+            problems.append(f"PUBLIC {privilege} on schema public is {present}")
+    return problems
+
+
+def scalar_in(connection: "psycopg.Connection[Any]", query: str) -> Any:
+    row = run_sql(connection, query).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_head_has_no_privilege_violations(migrated_db: DbEnv) -> None:
+    with connect(migrated_db.owner) as connection:
+        assert privilege_violations(connection) == []
+
+
+def test_only_the_reject_function_exists_and_it_is_not_public(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        names = [
+            row[0]
+            for row in connection.execute(
+                _PLATFORM_FUNCTIONS.replace(
+                    "SELECT p.oid, p.proname, p.prosecdef, p.proconfig, "
+                    "p.prorettype = 'trigger'::regtype",
+                    "SELECT p.proname",
+                )
+            ).fetchall()
+        ]
+    assert names == [helpers.REJECT_MUTATION_FUNCTION]
+
+
+def test_new_functions_are_born_without_public_execute(migrated_db: DbEnv) -> None:
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "CREATE FUNCTION public.fresh_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+        )
+        assert privilege_violations(connection) == []
+    with (
+        connect(migrated_db.app) as connection,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        connection.execute("SELECT public.fresh_fn()")
+
+
+def test_probe_cannot_read_anything_but_alembic_version(migrated_db: DbEnv) -> None:
+    with connect(migrated_db.owner) as connection:
+        connection.execute("CREATE TABLE public.private_t (id int)")
+        connection.execute("INSERT INTO public.private_t VALUES (1)")
+    with connect(migrated_db.probe) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM public.alembic_version"
+        ).fetchone() == (1,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("SELECT * FROM public.private_t")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("INSERT INTO public.alembic_version VALUES ('x')")
+
+
+# --- The checker itself must be able to fail -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("setup", "expected"),
+    [
+        (
+            [
+                "CREATE TABLE public.t (id int)",
+                "CREATE VIEW public.bad AS SELECT id FROM public.t",
+            ],
+            "view is not security_invoker: bad",
+        ),
+        (
+            [
+                "CREATE TABLE public.t (id int)",
+                (
+                    "CREATE VIEW public.bad WITH (security_invoker = true) "
+                    "AS SELECT id FROM public.t"
+                ),
+            ],
+            "view grants the app role INSERT: bad",
+        ),
+        (
+            [
+                (
+                    "CREATE FUNCTION public.definer() RETURNS int LANGUAGE sql "
+                    "SECURITY DEFINER AS 'SELECT 1'"
+                )
+            ],
+            "unexpected SECURITY DEFINER function definer",
+        ),
+        (
+            [
+                "CREATE FUNCTION public.open_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.open_fn() TO PUBLIC",
+            ],
+            "function open_fn is executable by PUBLIC",
+        ),
+        (
+            [
+                "CREATE FUNCTION public.app_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.app_fn() TO platform_app",
+            ],
+            "app EXECUTE on app_fn is True but it is not a CHECK function",
+        ),
+        (
+            [
+                "CREATE TABLE public.t (id int)",
+                "GRANT SELECT ON public.t TO platform_probe",
+            ],
+            "probe has SELECT on: t",
+        ),
+        (
+            [
+                "CREATE TABLE public.t (id int)",
+                "GRANT TRIGGER ON public.t TO platform_probe",
+            ],
+            "probe has TRIGGER on: t",
+        ),
+        (
+            [
+                "CREATE SEQUENCE public.s",
+                "GRANT USAGE ON SEQUENCE public.s TO platform_probe",
+            ],
+            "probe has sequence USAGE on: s",
+        ),
+        (
+            [*APPEND_ONLY_TABLE, "GRANT DELETE ON public.led TO platform_app"],
+            "app role has table-level DELETE on append-only table led",
+        ),
+        (
+            [*APPEND_ONLY_TABLE, "GRANT UPDATE (note) ON public.led TO platform_app"],
+            "app role can update columns of append-only table led without a guard trigger",
+        ),
+        (
+            [
+                *APPEND_ONLY_TABLE,
+                "DROP TRIGGER led_append_only_truncate ON public.led",
+            ],
+            "append-only table led lacks its BEFORE TRUNCATE statement trigger",
+        ),
+        (
+            [*APPEND_ONLY_TABLE, "DROP TRIGGER led_append_only ON public.led"],
+            "append-only table led lacks its BEFORE UPDATE OR DELETE row trigger",
+        ),
+        (
+            [
+                "CREATE FUNCTION public.helper() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                (
+                    "CREATE FUNCTION public.trg() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN PERFORM public.helper(); RETURN NEW; END $$"
+                ),
+            ],
+            "trigger function trg calls helper",
+        ),
+        (
+            ["GRANT CREATE ON SCHEMA public TO PUBLIC"],
+            "PUBLIC CREATE on schema public is True",
+        ),
+    ],
+)
+def test_checker_flags_each_violation(
+    migrated_db: DbEnv, setup: list[str], expected: str
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        for statement in setup:
+            run_sql(connection, statement)
+        assert any(
+            expected in problem for problem in privilege_violations(connection)
+        ), privilege_violations(connection)
+
+
+def test_helper_made_objects_pass_the_checker(migrated_db: DbEnv) -> None:
+    with connect(migrated_db.owner) as setup:
+        setup.execute("CREATE TABLE public.base_t (id int primary key, v int)")
+        setup.execute("CREATE TABLE public.ledger (id int primary key)")
+        setup.execute("CREATE TABLE public.docs (id int primary key, state text)")
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        op = ConnectionOp(connection)
+        helpers.create_view(op, "base_v", "SELECT id, v FROM public.base_t")
+        helpers.make_append_only(op, "ledger")
+        helpers.make_append_only(
+            op,
+            "docs",
+            allowed_update=helpers.AllowedUpdate(["state"], "OLD.state = 'open'"),
+        )
+        helpers.make_immutable_columns(op, "base_t", ["id"])
+        helpers.create_check_function(
+            op, "agent_director_pos_ok", "n integer", "SELECT n > 0"
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE public.base_t ADD CONSTRAINT ck_base_t_pos "
+                "CHECK (public.agent_director_pos_ok(v))"
+            )
+        )
+        helpers.create_purge_runs_function(op)
+    engine.dispose()
+    with connect(migrated_db.owner) as connection:
+        assert privilege_violations(connection) == []

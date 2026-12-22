@@ -1,0 +1,750 @@
+"""Alembic environment, helpers, baseline revision, and the drift gates."""
+
+import argparse
+import re
+import warnings
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import alembic.command
+import psycopg
+import psycopg.errors
+import pytest
+from _migration_support import (
+    ConnectionOp,
+    DbEnv,
+    RecordingOp,
+    connect,
+    packaged_head,
+    run_sql,
+    scalar,
+)
+from alembic.runtime.environment import EnvironmentContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Computed,
+    Index,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    text,
+)
+
+import agent_director_db.models  # noqa: F401
+from agent_director_db import migrate
+from agent_director_db.base import NAMING_CONVENTION, Base
+from agent_director_db.engine import create_sync, require_head
+from agent_director_db.migrations import helpers
+
+
+def _error_of(env: Mapping[str, str], statement: str) -> psycopg.Error:
+    with connect(env) as connection, pytest.raises(psycopg.Error) as excinfo:
+        run_sql(connection, statement)
+    return excinfo.value
+
+
+# --- Alembic environment -------------------------------------------------
+
+
+def test_offline_mode_refused() -> None:
+    config = migrate.alembic_config([])
+    with pytest.raises(RuntimeError, match="offline migrations are not supported"):
+        alembic.command.upgrade(config, "head", sql=True)
+
+
+def test_every_revision_is_forward_only_and_the_chain_is_linear() -> None:
+    script = ScriptDirectory.from_config(migrate.alembic_config([]))
+    assert len(script.get_heads()) == 1
+    revisions = list(script.walk_revisions())
+    assert revisions
+    for revision in revisions:
+        with pytest.raises(RuntimeError, match="forward-only"):
+            revision.module.downgrade()
+
+
+def test_new_revisions_render_a_raising_downgrade() -> None:
+    template = (migrate.PACKAGE_DIR / "migrations" / "script.py.mako").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        'raise RuntimeError("forward-only: restore from the pre-migration dump")'
+        in template
+    )
+
+
+def test_upgrade_head_then_check_reports_no_drift(migrated_db: DbEnv) -> None:
+    config = migrate.alembic_config([])
+    config.attributes["environ"] = migrated_db.owner
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        alembic.command.check(config)
+
+
+# --- Baseline revision ---------------------------------------------------
+
+
+def test_head_grants_app_and_probe_roles_and_locks_down_public(
+    migrated_db: DbEnv,
+) -> None:
+    head = packaged_head()
+    app_engine = create_sync(migrated_db.app)
+    try:
+        assert require_head(app_engine, head) is True
+        with (
+            app_engine.connect() as connection,
+            pytest.raises(Exception, match="permission denied for schema public"),
+        ):
+            connection.execute(text("CREATE TABLE x ()"))
+    finally:
+        app_engine.dispose()
+    probe_engine = create_sync(migrated_db.probe)
+    try:
+        assert require_head(probe_engine, head) is True
+    finally:
+        probe_engine.dispose()
+
+
+def test_append_only_helper_blocks_the_app_role_and_the_owner(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE public.ledger (id int primary key, note text)")
+        )
+        connection.execute(text("INSERT INTO public.ledger VALUES (1, 'first')"))
+        helpers.make_append_only(ConnectionOp(connection), "ledger")
+    engine.dispose()
+
+    with connect(migrated_db.app) as connection:
+        connection.execute("INSERT INTO public.ledger VALUES (2, 'second')")
+    for statement in (
+        "UPDATE public.ledger SET note = 'x'",
+        "DELETE FROM public.ledger",
+        "TRUNCATE public.ledger",
+    ):
+        error = _error_of(migrated_db.app, statement)
+        assert isinstance(error, psycopg.errors.InsufficientPrivilege), statement
+
+    update = _error_of(migrated_db.owner, "UPDATE public.ledger SET note = 'x'")
+    assert update.sqlstate == "P0001"
+    assert "append-only" in str(update)
+    truncate = _error_of(migrated_db.owner, "TRUNCATE public.ledger")
+    assert truncate.sqlstate == "P0001"
+    delete = _error_of(migrated_db.owner, "DELETE FROM public.ledger")
+    assert delete.sqlstate == "P0001"
+
+
+def test_allowed_update_permits_only_the_listed_column_under_the_condition(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE public.docs (id int primary key, state text NOT NULL, "
+                "body text NOT NULL, body_len int GENERATED ALWAYS AS (length(body)) STORED)"
+            )
+        )
+        connection.execute(
+            text("INSERT INTO public.docs (id, state, body) VALUES (1, 'open', 'abc')")
+        )
+        connection.execute(
+            text(
+                "INSERT INTO public.docs (id, state, body) VALUES (2, 'closed', 'abc')"
+            )
+        )
+        helpers.make_append_only(
+            ConnectionOp(connection),
+            "docs",
+            allowed_update=helpers.AllowedUpdate(
+                columns=["state"], condition_sql="OLD.state = 'open'"
+            ),
+        )
+    engine.dispose()
+
+    with connect(migrated_db.app) as connection:
+        connection.execute("UPDATE public.docs SET state = 'closed' WHERE id = 1")
+        assert connection.execute(
+            "SELECT state, body_len FROM public.docs WHERE id = 1"
+        ).fetchone() == ("closed", 3)
+
+    changed_body = _error_of(
+        migrated_db.app, "UPDATE public.docs SET body = 'z' WHERE id = 2"
+    )
+    assert isinstance(changed_body, psycopg.errors.InsufficientPrivilege)
+    reopened = _error_of(
+        migrated_db.app, "UPDATE public.docs SET state = 'open' WHERE id = 2"
+    )
+    assert reopened.sqlstate == "P0001"
+    deleted = _error_of(migrated_db.app, "DELETE FROM public.docs WHERE id = 1")
+    assert isinstance(deleted, psycopg.errors.InsufficientPrivilege)
+    owner_body = _error_of(
+        migrated_db.owner, "UPDATE public.docs SET body = 'z' WHERE id = 1"
+    )
+    assert owner_body.sqlstate == "P0001"
+    owner_delete = _error_of(migrated_db.owner, "DELETE FROM public.docs WHERE id = 1")
+    assert owner_delete.sqlstate == "P0001"
+
+
+def test_immutable_columns_reject_changes_and_allow_the_rest(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE public.stamped (id int primary key, owner_ref text, note text)"
+            )
+        )
+        connection.execute(text("INSERT INTO public.stamped VALUES (1, NULL, 'a')"))
+        helpers.make_immutable_columns(
+            ConnectionOp(connection), "stamped", ["owner_ref"]
+        )
+    engine.dispose()
+
+    with connect(migrated_db.app) as connection:
+        connection.execute("UPDATE public.stamped SET note = 'b'")
+        connection.execute("UPDATE public.stamped SET owner_ref = NULL")
+    error = _error_of(migrated_db.app, "UPDATE public.stamped SET owner_ref = 'x'")
+    assert error.sqlstate == "P0001"
+
+
+def test_create_view_is_security_invoker_and_select_only(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE public.base_t (id int primary key, v int)")
+        )
+        helpers.create_view(
+            ConnectionOp(connection), "base_v", "SELECT id, v FROM public.base_t"
+        )
+    engine.dispose()
+
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT reloptions::text FROM pg_class WHERE relname = 'base_v'",
+        )
+        == "{security_invoker=true}"
+    )
+    assert scalar(
+        migrated_db.owner,
+        "SELECT has_table_privilege('platform_app', 'public.base_v', 'SELECT')",
+    )
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT has_table_privilege('platform_app', 'public.base_v', 'INSERT')",
+    )
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT has_table_privilege('platform_app', 'public.base_v', 'UPDATE')",
+    )
+
+
+def test_check_function_is_executable_by_the_app_role_only(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        helpers.create_check_function(
+            ConnectionOp(connection),
+            "agent_director_even_ok",
+            "n integer",
+            "SELECT n % 2 = 0",
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE public.evens (n int, "
+                "CONSTRAINT ck_evens_even CHECK (public.agent_director_even_ok(n)))"
+            )
+        )
+    engine.dispose()
+    with connect(migrated_db.app) as connection:
+        connection.execute("INSERT INTO public.evens VALUES (2)")
+    error = _error_of(migrated_db.app, "INSERT INTO public.evens VALUES (3)")
+    assert isinstance(error, psycopg.errors.CheckViolation)
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT has_function_privilege('platform_probe', "
+        "'public.agent_director_even_ok(integer)', 'EXECUTE')",
+    )
+
+
+# --- Helpers without a database ------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["a'b", 'a"b', "a;b", "a b", "A", "", "a" * 64, "1a"])
+def test_helpers_reject_unsafe_identifiers(bad: str) -> None:
+    op = RecordingOp()
+    calls = [
+        lambda: helpers.make_append_only(op, bad),
+        lambda: helpers.make_immutable_columns(op, "good_table", [bad]),
+        lambda: helpers.make_append_only(
+            op, "good_table", allowed_update=helpers.AllowedUpdate([bad], "true")
+        ),
+        lambda: helpers.create_view(op, bad, "SELECT 1"),
+        lambda: helpers.create_check_function(op, bad, "n integer", "SELECT true"),
+        lambda: helpers.create_purge_project_function(op, [bad, "projects"]),
+        lambda: helpers.quote_literal(bad),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError, match="unsafe|too long"):
+            call()
+    assert op.statements == []
+
+
+def test_roles_are_validated_before_any_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PLATFORM_APP_ROLE", "bad'role")
+    with pytest.raises(ValueError, match="unsafe"):
+        helpers.app_role()
+    monkeypatch.setenv("PLATFORM_PROBE_ROLE", "bad role")
+    with pytest.raises(ValueError, match="unsafe"):
+        helpers.probe_role()
+
+
+def test_roles_default_and_allow_a_hyphen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    monkeypatch.delenv("PLATFORM_PROBE_ROLE", raising=False)
+    assert helpers.app_role() == "platform_app"
+    assert helpers.probe_role() == "platform_probe"
+    monkeypatch.setenv("PLATFORM_APP_ROLE", "platform-app")
+    assert helpers.app_role() == "platform-app"
+    assert helpers.quote_identifier("platform-app") == '"platform-app"'
+
+
+def _x_arguments(*pairs: str) -> EnvironmentContext:
+    config = migrate.alembic_config([])
+    config.cmd_opts = argparse.Namespace(x=list(pairs))
+    return EnvironmentContext(config, ScriptDirectory.from_config(config))
+
+
+def test_x_arguments_override_the_environment_and_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PLATFORM_APP_ROLE", "env_app")
+    monkeypatch.setenv("PLATFORM_PROBE_ROLE", "env_probe")
+    with _x_arguments("app_role=x-app", "probe_role=x_probe"):
+        assert helpers.app_role() == "x-app"
+        assert helpers.probe_role() == "x_probe"
+    with _x_arguments("unrelated=1"):
+        assert helpers.app_role() == "env_app"
+        assert helpers.probe_role() == "env_probe"
+    monkeypatch.delenv("PLATFORM_APP_ROLE")
+    monkeypatch.delenv("PLATFORM_PROBE_ROLE")
+    with _x_arguments():
+        assert helpers.app_role() == "platform_app"
+        assert helpers.probe_role() == "platform_probe"
+
+
+def test_x_argument_roles_are_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    with _x_arguments("app_role=bad'role"), pytest.raises(ValueError, match="unsafe"):
+        helpers.app_role()
+    with _x_arguments("probe_role=Bad"), pytest.raises(ValueError, match="unsafe"):
+        helpers.probe_role()
+
+
+def test_generated_statements_qualify_every_object_with_public() -> None:
+    op = RecordingOp()
+    helpers.make_append_only(op, "ledger")
+    helpers.make_append_only(
+        op, "docs", allowed_update=helpers.AllowedUpdate(["state"], "true")
+    )
+    helpers.make_immutable_columns(op, "stamped", ["created_at"])
+    helpers.create_view(op, "v", "SELECT 1")
+    helpers.create_check_function(op, "fn_ok", "n integer", "SELECT true")
+    for statement in op.statements:
+        assert "public." in statement
+    assert not any(
+        re.search(r"\bON ledger\b", statement) for statement in op.statements
+    )
+
+
+# --- Purge function rendering and behaviour ------------------------------
+
+
+def test_purge_functions_share_one_renderer_with_the_same_invariants() -> None:
+    project_op, runs_op = RecordingOp(), RecordingOp()
+    helpers.create_purge_project_function(project_op, ["child", "projects"])
+    helpers.create_purge_runs_function(runs_op)
+    for op in (project_op, runs_op):
+        create, revoke = op.statements
+        assert "SECURITY DEFINER" in create
+        assert "SET search_path = pg_catalog, public, pg_temp" in create
+        assert create.index(
+            "set_config('agent_director.purge', 'on', true)"
+        ) < create.index("set_config('agent_director.purge', 'off', true)")
+        assert "CREATE OR REPLACE FUNCTION public." in create
+        assert revoke.startswith("REVOKE EXECUTE ON FUNCTION public.")
+        assert "FROM PUBLIC" in revoke
+    assert "agent_director_purge_project(" in project_op.statements[0]
+    assert "agent_director_purge_runs_before(" in runs_op.statements[0]
+
+
+def test_purge_project_requires_the_projects_table_last() -> None:
+    op = RecordingOp()
+    with pytest.raises(ValueError, match="end with 'projects'"):
+        helpers.create_purge_project_function(op, ["projects", "child"])
+    with pytest.raises(ValueError, match="repeat"):
+        helpers.create_purge_project_function(op, ["child", "child", "projects"])
+    assert op.statements == []
+
+
+OWNER = "00000000-0000-0000-0000-0000000000c3"
+
+
+def _create_purge_fixture_tables(connection: "psycopg.Connection[Any]") -> None:
+    connection.execute(
+        "CREATE TABLE public.projects (id uuid primary key, "
+        "owner_id uuid NOT NULL, state text NOT NULL)"
+    )
+    connection.execute(
+        "CREATE TABLE public.child (id serial primary key, "
+        "project_id uuid NOT NULL REFERENCES public.projects (id))"
+    )
+    connection.execute(
+        "CREATE TABLE public.audit_events (id serial primary key, "
+        "owner_id uuid NOT NULL, event_type text, "
+        "actor_kind text, surface text, project_id uuid, details jsonb)"
+    )
+
+
+def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as setup:
+        _create_purge_fixture_tables(setup)
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        op = ConnectionOp(connection)
+        helpers.make_append_only(op, "child")
+        helpers.create_purge_project_function(op, ["child", "projects"])
+    engine.dispose()
+
+    archived, active = (
+        "00000000-0000-0000-0000-0000000000a1",
+        "00000000-0000-0000-0000-0000000000b2",
+    )
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "INSERT INTO public.projects VALUES "
+            "(%s, %s, 'archived'), (%s, %s, 'active')",
+            (archived, OWNER, active, OWNER),
+        )
+        connection.execute(
+            "INSERT INTO public.child (project_id) VALUES (%s), (%s)",
+            (archived, active),
+        )
+
+    denied = _error_of(
+        migrated_db.app,
+        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')",
+    )
+    assert isinstance(denied, psycopg.errors.InsufficientPrivilege)
+    probe_denied = _error_of(
+        migrated_db.probe,
+        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')",
+    )
+    assert isinstance(probe_denied, psycopg.errors.InsufficientPrivilege)
+
+    on_active = _error_of(
+        migrated_db.owner,
+        f"SELECT public.agent_director_purge_project('{active}', 'cleanup')",
+    )
+    assert "project must be archived" in str(on_active)
+    no_reason = _error_of(
+        migrated_db.owner,
+        f"SELECT public.agent_director_purge_project('{archived}', ' ')",
+    )
+    assert "reason is required" in str(no_reason)
+
+    with connect(migrated_db.owner, autocommit=False) as connection:
+        deleted = connection.execute(
+            f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')"
+        ).fetchone()
+        assert deleted is not None
+        assert deleted[0] == [
+            {"table": "child", "rows": 1},
+            {"table": "projects", "rows": 1},
+        ]
+        assert connection.execute(
+            "SELECT current_setting('agent_director.purge', true)"
+        ).fetchone() == ("off",)
+        details = connection.execute(
+            "SELECT details->>'reason', details->>'session_user', owner_id::text "
+            "FROM public.audit_events WHERE event_type = 'db.purge_project'"
+        ).fetchone()
+        assert details == ("cleanup", "platform", OWNER)
+        connection.commit()
+    assert scalar(migrated_db.owner, "SELECT count(*) FROM public.child") == 1
+    assert scalar(migrated_db.owner, "SELECT count(*) FROM public.projects") == 1
+
+
+def test_a_leaked_purge_setting_is_inert_for_the_app_role(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE public.ledger (id int primary key)"))
+        connection.execute(text("INSERT INTO public.ledger VALUES (1)"))
+        helpers.make_append_only(ConnectionOp(connection), "ledger")
+    engine.dispose()
+    with connect(migrated_db.app, autocommit=False) as connection:
+        connection.execute("SELECT set_config('agent_director.purge', 'on', true)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("DELETE FROM public.ledger")
+
+
+def test_purge_functions_parse(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        helpers.create_purge_runs_function(ConnectionOp(connection))
+    engine.dispose()
+    assert scalar(
+        migrated_db.owner,
+        "SELECT prosecdef AND proconfig::text LIKE '%search_path=pg_catalog, public, pg_temp%' "
+        "FROM pg_proc WHERE proname = 'agent_director_purge_runs_before'",
+    )
+
+
+# --- Catalog drift beyond `alembic check` --------------------------------
+
+
+@dataclass
+class CatalogReading:
+    checks: dict[str, str] = field(default_factory=dict)
+    predicates: dict[str, str | None] = field(default_factory=dict)
+    generated: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+
+_INDEX_PREDICATE = re.compile(r" WHERE (.*)$")
+
+
+def read_catalog(env: Mapping[str, str], tables: set[str]) -> CatalogReading:
+    """Read CHECK bodies, index predicates and generated columns back from PostgreSQL."""
+    reading = CatalogReading()
+    if not tables:
+        return reading
+    names = sorted(tables)
+    with connect(env) as connection:
+        for table, name, definition in connection.execute(
+            "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid) "
+            "FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
+            "WHERE k.contype = 'c' AND c.relnamespace = 'public'::regnamespace "
+            "AND c.relname = ANY(%s)",
+            (names,),
+        ):
+            reading.checks[f"{table}.{name}"] = definition
+        for table, name, definition, has_predicate in connection.execute(
+            "SELECT t.relname, i.relname, pg_get_indexdef(x.indexrelid), x.indpred IS NOT NULL "
+            "FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
+            "JOIN pg_class t ON t.oid = x.indrelid "
+            "WHERE t.relnamespace = 'public'::regnamespace AND t.relname = ANY(%s) "
+            "AND NOT x.indisprimary",
+            (names,),
+        ):
+            match = _INDEX_PREDICATE.search(definition)
+            predicate = match.group(1) if match else None
+            assert (predicate is not None) == has_predicate
+            reading.predicates[f"{table}.{name}"] = predicate
+        for table, column, kind, expression in connection.execute(
+            "SELECT c.relname, a.attname, a.attgenerated, "
+            "pg_get_expr(d.adbin, d.adrelid) "
+            "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+            "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY(%s) "
+            "AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> ''",
+            (names,),
+        ):
+            reading.generated[f"{table}.{column}"] = (kind, expression)
+    return reading
+
+
+def _diff(
+    label: str, migrated: Mapping[str, object], modelled: Mapping[str, object]
+) -> list[str]:
+    problems: list[str] = []
+    for key in sorted(set(migrated) | set(modelled)):
+        if key not in modelled:
+            problems.append(f"{label} {key} exists only in the migrated database")
+        elif key not in migrated:
+            problems.append(f"{label} {key} exists only in the models")
+        elif migrated[key] != modelled[key]:
+            problems.append(
+                f"{label} {key} differs: migrated {migrated[key]!r} vs models {modelled[key]!r}"
+            )
+    return problems
+
+
+def compare_catalog(
+    migrated: Mapping[str, str],
+    scratch: Mapping[str, str],
+    metadata: MetaData,
+    check_functions: Mapping[str, str],
+) -> tuple[list[str], int]:
+    """Build ``metadata`` in the scratch database and diff its catalog text with ``migrated``.
+
+    ``check_functions`` maps each CHECK function a revision registered to its
+    ``CREATE`` statement; they are created in the scratch database first.
+    Returns the differences and the number of CHECK constraints compared, so a
+    caller can refuse to pass when nothing was compared.
+    """
+    from sqlalchemy import create_engine
+
+    from agent_director_db.engine import database_url
+
+    for sql in check_functions.values():
+        with connect(scratch) as connection:
+            run_sql(connection, sql)
+    engine = create_engine(database_url(scratch))
+    try:
+        metadata.create_all(engine)
+    finally:
+        engine.dispose()
+
+    tables = set(metadata.tables)
+    migrated_reading = read_catalog(migrated, tables)
+    model_reading = read_catalog(scratch, tables)
+    problems = [
+        *_diff("check", migrated_reading.checks, model_reading.checks),
+        *_diff(
+            "index predicate", migrated_reading.predicates, model_reading.predicates
+        ),
+        *_diff("generated column", migrated_reading.generated, model_reading.generated),
+    ]
+    for table in metadata.tables.values():
+        for index in table.indexes:
+            if index.dialect_options["postgresql"]["where"] is not None:
+                key = f"{table.name}.{index.name}"
+                assert model_reading.predicates[key] is not None, key
+    return problems, len(model_reading.checks)
+
+
+def _widgets(
+    *, check: str = "qty > 0", where: str | None = "qty > 5", persisted: bool = True
+) -> MetaData:
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+    Table(
+        "widgets",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("qty", Integer, nullable=False),
+        Column("label", Text),
+        Column("double_qty", Integer, Computed("qty * 2", persisted=persisted)),
+        CheckConstraint(check, name="qty_positive"),
+        Index(
+            "ix_widgets_label", "label", postgresql_where=text(where) if where else None
+        ),
+    )
+    return metadata
+
+
+@pytest.fixture
+def widgets_db(fresh_db: DbEnv) -> DbEnv:
+    engine = create_sync(fresh_db.owner)
+    try:
+        _widgets().create_all(engine)
+    finally:
+        engine.dispose()
+    return fresh_db
+
+
+def test_catalog_comparison_passes_matching_models_and_counts_what_it_compared(
+    widgets_db: DbEnv, scratch_db: DbEnv
+) -> None:
+    problems, compared = compare_catalog(
+        widgets_db.owner, scratch_db.owner, _widgets(), {}
+    )
+    assert problems == []
+    assert compared >= 1
+
+
+@pytest.mark.parametrize(
+    ("label", "broken", "expected"),
+    [
+        (
+            "check body",
+            {"check": "qty > 1"},
+            "check widgets.ck_widgets_qty_positive differs",
+        ),
+        (
+            "partial index without predicate",
+            {"where": None},
+            "index predicate widgets.ix_widgets_label differs",
+        ),
+        (
+            "computed without persisted",
+            {"persisted": False},
+            "generated column widgets.double_qty differs",
+        ),
+    ],
+)
+def test_catalog_comparison_flags_each_kind_of_drift(
+    widgets_db: DbEnv,
+    scratch_db: DbEnv,
+    label: str,
+    broken: dict[str, Any],
+    expected: str,
+) -> None:
+    problems, _ = compare_catalog(
+        widgets_db.owner, scratch_db.owner, _widgets(**broken), {}
+    )
+    assert any(problem.startswith(expected) for problem in problems), (label, problems)
+
+
+def test_catalog_matches_models(
+    migrated_db: DbEnv, scratch_db: DbEnv, frozen_registries: Any
+) -> None:
+    """The migrated head and a database built straight from the models agree.
+
+    Both sides are read back from PostgreSQL, which rewrites expressions, so no
+    Python-side expression text is ever compared. With no model tables yet the
+    comparison is empty; once models exist it must compare at least one CHECK.
+    """
+    problems, compared = compare_catalog(
+        migrated_db.owner,
+        scratch_db.owner,
+        Base.metadata,
+        frozen_registries.check_functions,
+    )
+    assert problems == []
+    if Base.metadata.tables:
+        assert compared >= 1, "no CHECK constraint was compared"
+
+
+def test_registered_triggers_and_views_exist_at_head(
+    migrated_db: DbEnv, frozen_registries: Any
+) -> None:
+    for table, trigger in sorted(frozen_registries.triggers):
+        assert scalar(
+            migrated_db.owner,
+            f"SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+            f"WHERE c.relname = '{table}' AND t.tgname = '{trigger}')",
+        ), (table, trigger)
+    for view in sorted(frozen_registries.views):
+        assert scalar(
+            migrated_db.owner,
+            f"SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = '{view}' AND relkind = 'v')",
+        ), view
+
+
+def test_nothing_is_created_outside_public(migrated_db: DbEnv) -> None:
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast') "
+            "AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = 'platform')",
+        )
+        == 0
+    )
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema') "
+            "AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = 'platform')",
+        )
+        == 0
+    )

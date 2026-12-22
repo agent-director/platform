@@ -328,6 +328,147 @@ def drop_database(server: PgServer, name: str) -> None:
         )
 
 
+def _db_env(server: PgServer, database: str) -> DbEnv:
+    return DbEnv(
+        database=database,
+        owner=pg_env(server, database, "platform"),
+        app=pg_env(server, database, "platform_app"),
+        probe=pg_env(server, database, "platform_probe"),
+    )
+
+
+@pytest.fixture
+def fresh_db(pg_server: PgServer) -> Iterator[DbEnv]:
+    """A uniquely named, empty ``platform``-owned database for one test."""
+    database = f"fresh_{uuid.uuid4().hex[:16]}"
+    create_database(pg_server, database)
+    try:
+        yield _db_env(pg_server, database)
+    finally:
+        drop_database(pg_server, database)
+
+
+@pytest.fixture
+def scratch_db(pg_server: PgServer) -> Iterator[DbEnv]:
+    """A second empty database, for tests that build the models beside a migrated one."""
+    database = f"scratch_{uuid.uuid4().hex[:16]}"
+    create_database(pg_server, database)
+    try:
+        yield _db_env(pg_server, database)
+    finally:
+        drop_database(pg_server, database)
+
+
+@dataclass(frozen=True)
+class FrozenRegistries:
+    """What the migration helpers registered while the head template was built."""
+
+    append_only_tables: frozenset[str]
+    triggers: frozenset[tuple[str, str]]
+    views: frozenset[str]
+    check_functions: Mapping[str, str]
+    purge_functions: frozenset[str]
+
+
+def _snapshot_registries() -> FrozenRegistries:
+    from agent_director_db.migrations import helpers
+
+    return FrozenRegistries(
+        frozenset(helpers.REGISTERED_APPEND_ONLY_TABLES),
+        frozenset(helpers.REGISTERED_TRIGGERS),
+        frozenset(helpers.REGISTERED_VIEWS),
+        dict(helpers.REGISTERED_CHECK_FUNCTIONS),
+        frozenset(helpers.REGISTERED_PURGE_FUNCTIONS),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_registries() -> Iterator[None]:
+    """Undo whatever a test registers through the helpers on throwaway tables."""
+    from agent_director_db.migrations import helpers
+
+    before = _snapshot_registries()
+    yield
+    helpers.REGISTERED_APPEND_ONLY_TABLES.clear()
+    helpers.REGISTERED_APPEND_ONLY_TABLES.update(before.append_only_tables)
+    helpers.REGISTERED_TRIGGERS.clear()
+    helpers.REGISTERED_TRIGGERS.update(before.triggers)
+    helpers.REGISTERED_VIEWS.clear()
+    helpers.REGISTERED_VIEWS.update(before.views)
+    helpers.REGISTERED_CHECK_FUNCTIONS.clear()
+    helpers.REGISTERED_CHECK_FUNCTIONS.update(before.check_functions)
+    helpers.REGISTERED_PURGE_FUNCTIONS.clear()
+    helpers.REGISTERED_PURGE_FUNCTIONS.update(before.purge_functions)
+
+
+@dataclass(frozen=True)
+class _Template:
+    name: str
+    registries: FrozenRegistries
+
+
+@pytest.fixture(scope="session")
+def _migrated_template(pg_server: PgServer) -> Iterator[_Template]:
+    """A head-migrated database that ``migrated_db`` clones; one per xdist worker."""
+    from agent_director_db import migrate
+    from agent_director_db.backup_types import NoBackupConfigured
+    from agent_director_db.migrations import helpers
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
+    template = f"template_{worker}_{uuid.uuid4().hex[:8]}"
+    create_database(pg_server, template)
+    try:
+        # Start from empty registries so the frozen copy holds exactly what the
+        # revisions registered, whatever earlier tests left behind.
+        saved = _snapshot_registries()
+        for registry in (
+            helpers.REGISTERED_APPEND_ONLY_TABLES,
+            helpers.REGISTERED_TRIGGERS,
+            helpers.REGISTERED_VIEWS,
+            helpers.REGISTERED_CHECK_FUNCTIONS,
+            helpers.REGISTERED_PURGE_FUNCTIONS,
+        ):
+            registry.clear()
+        migrate.upgrade(
+            pg_env(pg_server, template, "platform"),
+            lock_timeout_s=60,
+            backup=NoBackupConfigured(),
+        )
+        frozen = _snapshot_registries()
+        helpers.REGISTERED_APPEND_ONLY_TABLES.update(saved.append_only_tables)
+        helpers.REGISTERED_TRIGGERS.update(saved.triggers)
+        helpers.REGISTERED_VIEWS.update(saved.views)
+        helpers.REGISTERED_CHECK_FUNCTIONS.update(saved.check_functions)
+        helpers.REGISTERED_PURGE_FUNCTIONS.update(saved.purge_functions)
+        yield _Template(template, frozen)
+    finally:
+        drop_database(pg_server, template)
+
+
+@pytest.fixture(scope="session")
+def frozen_registries(_migrated_template: _Template) -> FrozenRegistries:
+    """The helper registries as they stood when the head template was migrated."""
+    return _migrated_template.registries
+
+
+@pytest.fixture
+def migrated_db(pg_server: PgServer, _migrated_template: _Template) -> Iterator[DbEnv]:
+    """A function-scoped clone of a database migrated to head."""
+    database = f"clone_{uuid.uuid4().hex[:16]}"
+    with _admin_connection(pg_server.port) as connection:
+        connection.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
+                sql.Identifier(database),
+                sql.Identifier(_migrated_template.name),
+                sql.Identifier("platform"),
+            )
+        )
+    try:
+        yield _db_env(pg_server, database)
+    finally:
+        drop_database(pg_server, database)
+
+
 @pytest.fixture(scope="session")
 def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "master")

@@ -11,6 +11,9 @@ dependencies = [
     "sqlalchemy[asyncio]==2.1.10",
 ]
 
+[project.scripts]
+director-db = "agent_director_db.cli:main"
+
 [project.optional-dependencies]
 ops = [
     "ruamel.yaml==0.19.1",

@@ -80,7 +80,7 @@ permissive-ignores = false
 type-ignore-unknown-tag-behavior = "no-effect"
 project-excludes = [".cache/**", ".venv/**", "node_modules/**", "apps/ui/**"]
 python-interpreter-path = ".venv/bin/python"
-search-path = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "libs/db", "tools", "tools/scripts"]
+search-path = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "libs/db", "tools", "tools/scripts", "libs/db/tests/unit"]
 check-unannotated-defs = true
 
 [tool.pyrefly.errors]

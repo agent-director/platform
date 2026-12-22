@@ -1,0 +1,459 @@
+"""The advisory-lock runner: fresh install, upgrades, contention, and refusals."""
+
+import logging
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from _migration_support import (
+    DbEnv,
+    NoopHook,
+    RecordingHook,
+    connect,
+    packaged_head,
+    run_sql,
+    scalar,
+    write_test_revision,
+)
+from sqlalchemy import Connection, text
+
+from agent_director_db import migrate
+from agent_director_db.backup_types import BackupHook
+from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
+from agent_director_db.migrate import (
+    ReadinessTimeout,
+    UnmanagedSchemaError,
+    UpgradeOutcome,
+)
+
+HARNESS = Path(__file__).with_name("_runner_harness.py")
+SENTINEL = "s3cr3t@:/%"
+LOCK_WAIT_LINE = "waiting for migration lock"
+EOF = ""  # a real stderr line always ends with a newline
+
+
+def _run(
+    env: DbEnv,
+    *,
+    lock_timeout_s: float = 30,
+    backup: BackupHook | None = None,
+    version_locations: Sequence[str] | None = None,
+    before_migrate: Callable[[Connection], None] | None = None,
+) -> migrate.UpgradeResult:
+    return migrate.upgrade(
+        env.owner,
+        lock_timeout_s=lock_timeout_s,
+        backup=backup or NoopHook(),
+        version_locations=version_locations,
+        before_migrate=before_migrate,
+    )
+
+
+def _revision(env: DbEnv) -> str | None:
+    if scalar(env.owner, "SELECT to_regclass('public.alembic_version')") is None:
+        return None
+    return scalar(env.owner, "SELECT version_num FROM public.alembic_version")
+
+
+def _table_exists(env: DbEnv, name: str) -> bool:
+    return scalar(env.owner, f"SELECT to_regclass('public.{name}')") is not None
+
+
+def test_a_empty_database_is_a_fresh_install(fresh_db: DbEnv) -> None:
+    hook = RecordingHook()
+    result = _run(fresh_db, backup=hook)
+    assert result.outcome is UpgradeOutcome.FRESH_INSTALL
+    assert result.to_rev == packaged_head()
+    assert _revision(fresh_db) == packaged_head()
+    assert hook.calls == []
+
+
+def test_b_second_run_is_up_to_date(fresh_db: DbEnv) -> None:
+    _run(fresh_db)
+    hook = RecordingHook()
+    result = _run(fresh_db, backup=hook)
+    assert result.outcome is UpgradeOutcome.UP_TO_DATE
+    assert result.from_rev == result.to_rev == packaged_head()
+    assert hook.calls == []
+
+
+def test_c_pending_revision_calls_the_backup_hook_before_ddl(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    head = packaged_head()
+    _run(fresh_db)
+    write_test_revision(
+        tmp_path, "9001_pending", head, ["CREATE TABLE public.pending_marker (id int)"]
+    )
+
+    hook = RecordingHook(observe=lambda: _table_exists(fresh_db, "pending_marker"))
+    result = _run(fresh_db, backup=hook, version_locations=[str(tmp_path)])
+    assert result.outcome is UpgradeOutcome.UPGRADED
+    assert hook.calls == [(head, "9001_pending")]
+    assert hook.observed == [False]
+    assert _table_exists(fresh_db, "pending_marker")
+    assert _revision(fresh_db) == "9001_pending"
+
+
+def test_c_raising_hook_leaves_the_revision_unchanged(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    head = packaged_head()
+    _run(fresh_db)
+    write_test_revision(
+        tmp_path, "9002_blocked", head, ["CREATE TABLE public.blocked_marker (id int)"]
+    )
+
+    hook = RecordingHook(raises=RuntimeError("backup refused"))
+    with pytest.raises(RuntimeError, match="backup refused"):
+        _run(fresh_db, backup=hook, version_locations=[str(tmp_path)])
+    assert _revision(fresh_db) == head
+    assert not _table_exists(fresh_db, "blocked_marker")
+
+
+def test_c_default_hook_refuses_a_managed_upgrade(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    from agent_director_db.backup_types import NoBackupConfigured
+
+    head = packaged_head()
+    _run(fresh_db)
+    write_test_revision(tmp_path, "9003_refused", head, ["SELECT 1"])
+    with pytest.raises(RuntimeError, match="no pre-migration backup"):
+        _run(fresh_db, backup=NoBackupConfigured(), version_locations=[str(tmp_path)])
+    assert _revision(fresh_db) == head
+
+
+def _spawn_harness(
+    env: DbEnv, version_location: Path, lock_timeout: float
+) -> tuple[subprocess.Popen[str], "queue.Queue[str]"]:
+    process_env = {
+        "PATH": os.environ.get("PATH", ""),
+        **env.owner,
+        "PGCONNECT_TIMEOUT": "20",
+    }
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(HARNESS),
+            "--lock-timeout",
+            str(lock_timeout),
+            "--version-location",
+            str(version_location),
+        ],
+        env=process_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    lines: queue.Queue[str] = queue.Queue()
+
+    def pump() -> None:
+        assert process.stderr is not None
+        for line in process.stderr:
+            lines.put(line)
+        lines.put(EOF)
+
+    threading.Thread(target=pump, daemon=True).start()
+    return process, lines
+
+
+def _wait_for_line(lines: "queue.Queue[str]", needle: str, seconds: float) -> list[str]:
+    seen: list[str] = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            line = lines.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        seen.append(line)
+        if needle in line:
+            return seen
+    raise AssertionError(f"no {needle!r} line within {seconds}s; saw {seen!r}")
+
+
+@pytest.fixture
+def side_lock(fresh_db: DbEnv) -> Iterator["psycopg.Connection[Any]"]:
+    connection = psycopg.connect(
+        host=fresh_db.owner["PGHOST"],
+        port=int(fresh_db.owner["PGPORT"]),
+        dbname=fresh_db.owner["PGDATABASE"],
+        user="platform",
+        sslmode="disable",
+        autocommit=True,
+        application_name="lock-holder-test",
+    )
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def test_d_two_runners_contend_and_exactly_one_applies_the_chain(
+    fresh_db: DbEnv, tmp_path: Path, side_lock: "psycopg.Connection[Any]"
+) -> None:
+    write_test_revision(
+        tmp_path,
+        "9004_slow",
+        packaged_head(),
+        [
+            "CREATE TABLE public.applied_log (id int)",
+            "INSERT INTO public.applied_log VALUES (1)",
+            "SELECT pg_sleep(3)",
+        ],
+    )
+    side_lock.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+    side_row = side_lock.execute("SELECT pg_backend_pid()").fetchone()
+    assert side_row is not None
+    side_pid = side_row[0]
+
+    runners: list[tuple[subprocess.Popen[str], queue.Queue[str]]] = []
+    stderr_after_release: list[str] = []
+    try:
+        first = _spawn_harness(fresh_db, tmp_path, lock_timeout=90)
+        runners.append(first)
+        _wait_for_line(first[1], LOCK_WAIT_LINE, 60)
+        second = _spawn_harness(fresh_db, tmp_path, lock_timeout=90)
+        runners.append(second)
+        _wait_for_line(second[1], LOCK_WAIT_LINE, 60)
+
+        side_lock.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+
+        outcomes: list[str] = []
+        for process, lines in runners:
+            process.wait(timeout=90)
+            assert process.returncode == 0
+            assert process.stdout is not None
+            outcomes.append(process.stdout.read().strip())
+            while (line := lines.get(timeout=30)) != EOF:
+                stderr_after_release.append(line)
+    finally:
+        for process, _ in runners:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    assert sorted(outcomes) == ["FRESH_INSTALL", "UP_TO_DATE"]
+    # The runner that lost the race saw the other runner, not the side
+    # connection, holding the lock.
+    holder_pids = [
+        int(match.group(1))
+        for line in stderr_after_release
+        if (match := re.search(rf"{LOCK_WAIT_LINE} held by pid (\d+)", line))
+    ]
+    assert holder_pids, stderr_after_release
+    assert all(pid != side_pid for pid in holder_pids)
+    assert _revision(fresh_db) == "9004_slow"
+    assert scalar(fresh_db.owner, "SELECT count(*) FROM public.applied_log") == 1
+
+
+def test_e_lock_held_past_the_timeout_raises_without_ddl(
+    fresh_db: DbEnv,
+    side_lock: "psycopg.Connection[Any]",
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    side_lock.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+    holder_pid = side_lock.execute("SELECT pg_backend_pid()").fetchone()
+    assert holder_pid is not None
+
+    with (
+        caplog.at_level(logging.WARNING, logger="agent_director_db.locks"),
+        pytest.raises(LockTimeout),
+    ):
+        _run(fresh_db, lock_timeout_s=3)
+
+    assert _revision(fresh_db) is None
+    waiting = [
+        r.getMessage() for r in caplog.records if LOCK_WAIT_LINE in r.getMessage()
+    ]
+    assert waiting, "expected a lock-wait log line"
+    message = waiting[0]
+    assert f"pid {holder_pid[0]}" in message
+    assert "usename=platform" in message
+    assert "application_name=lock-holder-test" in message
+    assert "client_addr=127.0.0.1" in message
+
+
+def test_e_unreachable_database_times_out_as_a_readiness_failure(
+    fresh_db: DbEnv,
+) -> None:
+    closed = {**fresh_db.owner, "PGPORT": "1", "PGPASSWORD": SENTINEL}
+    with pytest.raises(ReadinessTimeout, match="database not reachable") as excinfo:
+        migrate.upgrade(closed, lock_timeout_s=1, backup=NoopHook())
+    assert SENTINEL not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+
+
+def test_e_missing_role_waits_for_the_operator(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PLATFORM_APP_ROLE", "role_the_operator_has_not_made")
+    with pytest.raises(
+        ReadinessTimeout,
+        match="waiting for operator to create role role_the_operator_has_not_made",
+    ):
+        _run(fresh_db, lock_timeout_s=1)
+    assert _revision(fresh_db) is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "ddl"),
+    [
+        ("table", "CREATE TABLE public.stray (id int)"),
+        (
+            "function",
+            "CREATE FUNCTION public.stray() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        ),
+        ("enum type", "CREATE TYPE public.stray AS ENUM ('a')"),
+        ("composite type", "CREATE TYPE public.stray AS (a int)"),
+        ("view", "CREATE VIEW public.stray AS SELECT 1 AS a"),
+        ("sequence", "CREATE SEQUENCE public.stray"),
+    ],
+)
+def test_f_h_foreign_object_without_alembic_version_is_unmanaged(
+    fresh_db: DbEnv, kind: str, ddl: str
+) -> None:
+    with connect(fresh_db.owner) as connection:
+        run_sql(connection, ddl)
+    with pytest.raises(UnmanagedSchemaError, match="refusing to migrate"):
+        _run(fresh_db)
+    assert _revision(fresh_db) is None, kind
+    assert not _table_exists(fresh_db, "alembic_version")
+
+
+@pytest.mark.parametrize("extension", ["hstore", "pg_stat_statements"])
+def test_g_extension_objects_in_public_do_not_block_a_fresh_install(
+    fresh_db: DbEnv, extension: str
+) -> None:
+    admin = {**fresh_db.owner, "PGUSER": "postgres"}
+    with connect(admin) as connection:
+        run_sql(connection, f"CREATE EXTENSION {extension} SCHEMA public")
+    result = _run(fresh_db)
+    assert result.outcome is UpgradeOutcome.FRESH_INSTALL
+    assert _revision(fresh_db) == packaged_head()
+
+
+def test_empty_version_table_on_an_empty_schema_is_a_fresh_install(
+    fresh_db: DbEnv,
+) -> None:
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            "CREATE TABLE public.alembic_version "
+            "(version_num varchar(32) NOT NULL PRIMARY KEY)"
+        )
+    assert _run(fresh_db).outcome is UpgradeOutcome.FRESH_INSTALL
+
+
+def test_empty_version_table_beside_a_foreign_table_is_unmanaged(
+    fresh_db: DbEnv,
+) -> None:
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            "CREATE TABLE public.alembic_version "
+            "(version_num varchar(32) NOT NULL PRIMARY KEY)"
+        )
+        connection.execute("CREATE TABLE public.stray (id int)")
+    with pytest.raises(UnmanagedSchemaError):
+        _run(fresh_db)
+
+
+def test_i_a_failing_revision_keeps_the_earlier_ones(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    head = packaged_head()
+    write_test_revision(
+        tmp_path, "9011_first", head, ["CREATE TABLE public.first_t (id int)"]
+    )
+    write_test_revision(
+        tmp_path,
+        "9012_second",
+        "9011_first",
+        ["CREATE TABLE public.second_t (id int)"],
+        raise_after=True,
+    )
+    write_test_revision(
+        tmp_path, "9013_third", "9012_second", ["CREATE TABLE public.third_t (id int)"]
+    )
+    with pytest.raises(RuntimeError, match="test revision failure"):
+        _run(fresh_db, version_locations=[str(tmp_path)])
+    assert _revision(fresh_db) == "9011_first"
+    assert _table_exists(fresh_db, "first_t")
+    assert not _table_exists(fresh_db, "second_t")
+    assert not _table_exists(fresh_db, "third_t")
+
+
+def test_j_a_statement_on_the_migration_connection_fails_loudly(
+    fresh_db: DbEnv,
+) -> None:
+    def poke(connection: Connection) -> None:
+        connection.execute(text("SELECT 1"))
+
+    with pytest.raises(RuntimeError, match="must not be in a transaction"):
+        _run(fresh_db, before_migrate=poke)
+    assert _revision(fresh_db) is None
+
+
+def test_k_every_run_reasserts_the_baseline_grants(fresh_db: DbEnv) -> None:
+    _run(fresh_db)
+    admin = {**fresh_db.owner, "PGUSER": "postgres"}
+    with connect(admin) as connection:
+        for statement in (
+            "GRANT CREATE ON SCHEMA public TO PUBLIC",
+            "REVOKE USAGE ON SCHEMA public FROM platform_app",
+            "REVOKE SELECT ON public.alembic_version FROM platform_probe",
+            (
+                "ALTER DEFAULT PRIVILEGES FOR ROLE platform "
+                "GRANT EXECUTE ON FUNCTIONS TO PUBLIC"
+            ),
+        ):
+            connection.execute(statement)
+
+    assert _run(fresh_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+    assert not scalar(
+        fresh_db.owner,
+        "SELECT EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a "
+        "WHERE n.nspname = 'public' AND a.grantee = 0 AND a.privilege_type = 'CREATE')",
+    )
+    assert scalar(
+        fresh_db.owner, "SELECT has_schema_privilege('platform_app', 'public', 'USAGE')"
+    )
+    assert scalar(
+        fresh_db.owner,
+        "SELECT has_table_privilege('platform_probe', 'public.alembic_version', 'SELECT')",
+    )
+    assert not scalar(
+        fresh_db.owner,
+        "SELECT EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a "
+        "WHERE d.defaclobjtype = 'f' AND a.grantee = 0)",
+    )
+
+
+def test_lock_connection_halves_match_pg_locks(fresh_db: DbEnv) -> None:
+    from agent_director_db.locks import lock_halves
+
+    classid, objid = lock_halves()
+    with connect(fresh_db.owner) as connection:
+        connection.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        row = connection.execute(
+            "SELECT classid::bigint, objid::bigint FROM pg_locks "
+            "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+        ).fetchone()
+    assert row == (classid, objid)
+
+
+def test_environment_mapping_is_never_mutated(fresh_db: DbEnv) -> None:
+    env: Mapping[str, str] = dict(fresh_db.owner)
+    before = dict(env)
+    _run(fresh_db)
+    assert dict(env) == before

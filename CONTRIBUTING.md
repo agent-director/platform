@@ -412,3 +412,12 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 2. Add an integration test that checks its behavior. The guard proves only that the workload runs.
 3. If the workload is off by default, the guard cannot see it. Give it its own integration coverage.
 4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
+
+### Database Migrations
+Schema changes are forward-only Alembic revisions in `libs/db/agent_director_db/migrations/versions/`.
+- Create one with `director-db revision -m "<message>" [--autogenerate]` against a database at head. It numbers the revision `NNNN_<slug>` (at most 32 characters, the `alembic_version` column width), links it to the current head, and rewrites `libs/db/agent_director_db/SCHEMA_HEAD`. Commit both.
+- Every revision's `downgrade()` raises. `helm rollback` does not undo a migration; restoring the pre-migration dump is the only rollback.
+- Migrations are expand-only: a revision must stay compatible with the previous release's code, because workers of the previous release keep running during DDL. A contract step ships only in a release after no running code reads the dropped shape.
+- Create tables as the owner role; default privileges grant the app role DML on them. Never grant ad hoc in a revision. Use the helpers in `migrations/helpers.py` instead: `make_append_only` for append-only tables, `make_immutable_columns`, `create_view` (always `security_invoker`, `SELECT` only), `create_check_function` (grants `EXECUTE` to the app role), and `create_purge_project_function` with a frozen, foreign-key-safe table list for project-owned tables.
+- Identifiers and role names pass through the helpers' validation and quoting. `condition_sql`, function bodies and table lists are constants in the revision file, never derived from the environment, `-x` arguments or CLI input.
+- `libs/db/tests/unit/test_migrations.py` runs `alembic check` at head and compares CHECK bodies, index predicates and generated columns against a database built from the models (autogenerate cannot see them); `test_db_privileges.py` enforces the privilege model. Both run in the `db:test` Nx target.

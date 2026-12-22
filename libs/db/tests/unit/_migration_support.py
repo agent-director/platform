@@ -1,0 +1,183 @@
+"""Shared helpers for the migration, runner, privilege, and CLI tests."""
+
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, LiteralString, Protocol, cast
+
+import psycopg
+from sqlalchemy import Connection
+
+from agent_director_db import migrate
+from agent_director_db.backup_types import BackupReceipt
+
+
+class DbEnv(Protocol):
+    """The shape of the ``DbEnv`` that the conftest fixtures yield."""
+
+    @property
+    def database(self) -> str: ...
+
+    @property
+    def owner(self) -> Mapping[str, str]: ...
+
+    @property
+    def app(self) -> Mapping[str, str]: ...
+
+    @property
+    def probe(self) -> Mapping[str, str]: ...
+
+
+TEST_REVISION_TEMPLATE = '''\
+"""test revision {rev_id}"""
+
+import sqlalchemy as sa
+from alembic import op
+
+revision = {rev_id!r}
+down_revision = {down_revision!r}
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+{body}
+
+
+def downgrade() -> None:
+    raise RuntimeError("forward-only")
+'''
+
+
+class RecordingOp:
+    """An ``op`` that records the SQL text of everything the helpers emit."""
+
+    def __init__(self, owner: str = "platform") -> None:
+        self.statements: list[str] = []
+        self.owner = owner
+
+    def execute(self, sqltext: Any, /) -> None:
+        self.statements.append(str(getattr(sqltext, "text", sqltext)))
+
+    def get_bind(self) -> "_FakeBind":
+        return _FakeBind(self.owner)
+
+
+class _FakeBind:
+    def __init__(self, owner: str) -> None:
+        self._owner = owner
+
+    def execute(self, _statement: Any) -> "_FakeResult":
+        return _FakeResult(self._owner)
+
+
+class _FakeResult:
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def scalar_one(self) -> str:
+        return self._value
+
+
+class ConnectionOp:
+    """An ``op`` that runs the helpers' SQL on a SQLAlchemy connection."""
+
+    def __init__(self, connection: Connection) -> None:
+        self.connection = connection
+
+    def execute(self, sqltext: Any, /) -> None:
+        self.connection.execute(sqltext)
+
+    def get_bind(self) -> Connection:
+        return self.connection
+
+
+class RecordingHook:
+    """A backup hook that records its calls and optionally raises."""
+
+    def __init__(
+        self,
+        *,
+        raises: Exception | None = None,
+        observe: "Any | None" = None,
+    ) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.observed: list[object] = []
+        self._raises = raises
+        self._observe = observe
+
+    def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt | None:
+        self.calls.append((from_rev, to_rev))
+        if self._observe is not None:
+            self.observed.append(self._observe())
+        if self._raises is not None:
+            raise self._raises
+        return None
+
+
+class NoopHook:
+    def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt | None:
+        return None
+
+
+def write_test_revision(
+    directory: Path,
+    rev_id: str,
+    down_revision: str,
+    statements: Sequence[str] = (),
+    *,
+    raise_after: bool = False,
+) -> Path:
+    """Write a revision whose ``down_revision`` is the head at test time."""
+    lines = [f"    op.execute(sa.text({statement!r}))" for statement in statements]
+    if raise_after:
+        lines.append('    raise RuntimeError("test revision failure")')
+    if not lines:
+        lines.append("    pass")
+    body = "\n".join(lines)
+    path = directory / f"{rev_id}.py"
+    path.write_text(
+        TEST_REVISION_TEMPLATE.format(
+            rev_id=rev_id, down_revision=down_revision, body=body
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def packaged_head() -> str:
+    return migrate.schema_head(migrate.alembic_config([]))
+
+
+@contextmanager
+def connect(
+    env: Mapping[str, str], *, user: str | None = None, autocommit: bool = True
+) -> Iterator["psycopg.Connection[Any]"]:
+    connection = psycopg.connect(
+        host=env["PGHOST"],
+        port=int(env["PGPORT"]),
+        dbname=env["PGDATABASE"],
+        user=user or env["PGUSER"],
+        sslmode="disable",
+        autocommit=autocommit,
+        connect_timeout=10,
+    )
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def run_sql(
+    connection: "psycopg.Connection[Any]",
+    query: str,
+    params: Sequence[object] | None = None,
+) -> "psycopg.Cursor[Any]":
+    """Execute a test-authored statement; the tests never build SQL from input."""
+    return connection.execute(cast("LiteralString", query), params)
+
+
+def scalar(env: Mapping[str, str], query: str, *, user: str | None = None) -> Any:
+    with connect(env, user=user) as connection:
+        row = run_sql(connection, query).fetchone()
+    return None if row is None else row[0]
