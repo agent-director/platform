@@ -400,6 +400,12 @@ OWNER = "user-c" + "0" * 23
 
 
 def _create_purge_fixture_tables(connection: "psycopg.Connection[Any]") -> None:
+    # The fixture builds minimal tables of its own, so it clears the real ones
+    # first; the head template holds no rows.
+    connection.execute(
+        "DROP TABLE public.repo_bindings, public.project_members, "
+        "public.user_identities, public.projects, public.users CASCADE"
+    )
     connection.execute(
         "CREATE TABLE public.projects (id text primary key, "
         "owner_id text NOT NULL, state text NOT NULL)"

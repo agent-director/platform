@@ -1,0 +1,412 @@
+"""``config_schemas``: the guard, canonical JSONB, error hygiene and nesting."""
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from pydantic import ConfigDict, Field, TypeAdapter
+from schema_asserts import jsonb_column_problems
+from sqlalchemy import Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+import agent_director_db.models  # noqa: F401
+from agent_director_db.base import Base
+from agent_director_db.models import config_schemas
+from agent_director_db.models.config_schemas import (
+    MAX_JSON_DEPTH,
+    GuardedModel,
+    RowValidationError,
+    ValidationCommand,
+    ValidationPipeline,
+    guard_keys_and_urls,
+    is_forbidden_key,
+    json_depth_exceeds,
+    register_config_schema,
+    register_row_schema,
+    register_text_rule,
+    registered_json_columns,
+    validate_row,
+)
+from contracts import definitions
+from contracts.definitions import JsonPassthrough
+
+SENTINEL = "SENTINEL-leak-7f3a"
+
+JSONB_EXCEPTIONS = frozenset({("blocks", "command")})
+"""The only JSONB column that carries no registered validator."""
+
+
+class _Scratch(DeclarativeBase):
+    pass
+
+
+class Settings(GuardedModel):
+    name: str
+    tags: list[str] = Field(default_factory=list)
+
+
+class Scratch(_Scratch):
+    __tablename__ = "scratch"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(Text)
+    settings: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    items: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+    free: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    left: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    right: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class Pair(GuardedModel):
+    left: dict[str, int] = Field(default_factory=dict)
+    right: dict[str, int] = Field(default_factory=dict)
+
+
+_HIDE = ConfigDict(hide_input_in_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _restore_registries() -> Iterator[None]:
+    """Undo what a test registers on the throwaway model."""
+    json_columns = {k: dict(v) for k, v in config_schemas._JSON_COLUMNS.items()}
+    row_schemas = {k: list(v) for k, v in config_schemas._ROW_SCHEMAS.items()}
+    text_rules = {
+        k: {c: list(r) for c, r in v.items()}
+        for k, v in config_schemas._TEXT_RULES.items()
+    }
+    yield
+    pairs: list[tuple[dict[Any, Any], dict[Any, Any]]] = [
+        (config_schemas._JSON_COLUMNS, json_columns),
+        (config_schemas._ROW_SCHEMAS, row_schemas),
+        (config_schemas._TEXT_RULES, text_rules),
+    ]
+    for registry, saved in pairs:
+        registry.clear()
+        registry.update(saved)
+
+
+def _register_scratch() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    register_config_schema(Scratch, "items", TypeAdapter(list[Settings], config=_HIDE))
+    register_config_schema(Scratch, "free", TypeAdapter(JsonPassthrough, config=_HIDE))
+    register_row_schema(Scratch, ("left", "right"), Pair)
+
+
+def _nested_dicts(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(depth - 1):
+        value = {"k": value}
+    return value
+
+
+def _nested_lists(depth: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+# --- The guard is the contracts guard ---------------------------------------
+
+
+def test_the_guard_is_imported_from_contracts_and_not_redefined() -> None:
+    assert guard_keys_and_urls is definitions.guard_keys_and_urls
+    assert is_forbidden_key is definitions.is_forbidden_key
+    assert GuardedModel is definitions.GuardedModel
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api_key",
+        "Authorization",
+        "github_token",
+        "accessToken",
+        "access-token",
+        "credentials",
+        "headers",
+    ],
+)
+def test_the_guard_rejects_secret_like_keys(key: str) -> None:
+    with pytest.raises(ValueError, match="forbidden secret-like key"):
+        guard_keys_and_urls({key: "x"})
+    with pytest.raises(ValueError):
+        ValidationPipeline.validate_python([{"command": "make", key: "x"}])
+
+
+def test_the_guard_rejects_url_userinfo() -> None:
+    url = "https://" + "u:p@h"
+    with pytest.raises(ValueError, match="userinfo"):
+        guard_keys_and_urls({"endpoint": url})
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["node_key", "payload_object_key", "seed_key", "credential_id", "credential_ref"],
+)
+def test_the_guard_accepts_ordinary_keys(key: str) -> None:
+    assert guard_keys_and_urls({key: "x"}) == {key: "x"}
+
+
+def test_validation_pipeline_rejects_extra_keys_and_non_lists() -> None:
+    assert ValidationPipeline.validate_python([{"command": "make test"}]) == [
+        ValidationCommand(command="make test")
+    ]
+    with pytest.raises(ValueError):
+        ValidationPipeline.validate_python([{"command": "make", "shell": "sh"}])
+    with pytest.raises(ValueError):
+        ValidationPipeline.validate_python({"command": "make"})
+
+
+# --- Registration ------------------------------------------------------------
+
+
+def test_register_config_schema_accepts_a_model_and_a_type_adapter() -> None:
+    _register_scratch()
+    row = validate_row(
+        Scratch,
+        {
+            "settings": {"name": "a"},
+            "items": [{"name": "b"}],
+            "free": {"a": 1},
+            "left": {"x": 1},
+            "right": None,
+        },
+    )
+    assert row["settings"] == {"name": "a", "tags": []}
+    assert row["items"] == [{"name": "b", "tags": []}]
+    assert row["free"] == {"a": 1}
+    assert row["left"] == {"x": 1}
+    assert row["right"] is None
+
+
+def test_registration_checks_the_column_and_refuses_duplicates() -> None:
+    with pytest.raises(ValueError, match="no column"):
+        register_config_schema(Scratch, "missing", Settings)
+    with pytest.raises(TypeError, match="not a JSONB column"):
+        register_config_schema(Scratch, "label", Settings)
+    with pytest.raises(TypeError, match="not a mapped model"):
+        registered = type("Plain", (), {})
+        register_config_schema(registered, "settings", Settings)
+    register_config_schema(Scratch, "settings", Settings)
+    with pytest.raises(ValueError, match="already registered"):
+        register_config_schema(Scratch, "settings", Settings)
+    with pytest.raises(ValueError, match="already registered"):
+        register_row_schema(Scratch, ("settings", "left"), Pair)
+    with pytest.raises(ValueError, match="at least one column"):
+        register_row_schema(Scratch, (), Pair)
+
+
+def test_a_value_saved_without_an_optional_field_is_stored_with_its_default() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    original = {"name": "a"}
+    row = validate_row(Scratch, {"settings": original, "label": "kept"})
+    assert row == {"settings": {"name": "a", "tags": []}, "label": "kept"}
+    assert original == {"name": "a"}
+
+
+def test_null_values_and_unregistered_columns_pass_through() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    row = validate_row(Scratch, {"settings": None, "label": "x", "free": {"a": 1}})
+    assert row == {"settings": None, "label": "x", "free": {"a": 1}}
+
+
+def test_a_rejected_value_is_reported_by_column() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"settings": {"tags": []}})
+    assert caught.value.column == "settings"
+    assert caught.value.location == "name"
+    assert "missing" in caught.value.message
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"settings": ["not", "an", "object"]})
+    assert caught.value.column == "settings"
+
+
+def test_text_rules_name_only_the_column() -> None:
+    register_text_rule(Scratch, "label", "short", lambda value: len(value) < 4)
+    assert validate_row(Scratch, {"label": "abc"}) == {"label": "abc"}
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"label": SENTINEL})
+    assert caught.value.column == "label"
+    assert SENTINEL not in str(caught.value)
+    assert SENTINEL not in repr(caught.value)
+    with pytest.raises(RowValidationError, match="must be text"):
+        validate_row(Scratch, {"label": 5})
+
+
+# --- Errors never echo input ---------------------------------------------------
+
+
+def _assert_clean(error: RowValidationError) -> None:
+    for text in (str(error), repr(error), repr(error.args)):
+        assert SENTINEL not in text
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.__suppress_context__ is False
+
+
+def _hostile_values() -> list[tuple[str, object]]:
+    """Rejected inputs that carry the sentinel as a value, as a key, or both."""
+    return [
+        ("value under a forbidden key", {"api_key": SENTINEL, "name": "n"}),
+        ("sentinel as an unknown key", {"name": "n", SENTINEL: 1}),
+        ("sentinel as a forbidden key", {"name": "n", f"{SENTINEL}_token": 1}),
+        ("wrong type holding it", {"name": [SENTINEL]}),
+        ("nested under a forbidden key", {"name": "n", "x": {f"{SENTINEL}_secret": 1}}),
+        ("url userinfo", {"name": "https://" + SENTINEL + ":p@h"}),
+        ("a bare sentinel", SENTINEL),
+        ("a list of sentinels", [SENTINEL, {SENTINEL: SENTINEL}]),
+    ]
+
+
+def _rejection(
+    model_cls: type, column: str, payload: object
+) -> RowValidationError | None:
+    """Return the error ``validate_row`` raises for ``payload``, or None if accepted."""
+    failure: RowValidationError | None = None
+    try:
+        validate_row(model_cls, {column: payload})
+    except RowValidationError as error:
+        failure = error
+    return failure
+
+
+def test_errors_never_echo_input_for_every_registered_validator() -> None:
+    _register_scratch()
+    for column in ("settings", "items", "free"):
+        rejected = 0
+        for label, hostile in _hostile_values():
+            payload: object = [hostile] if column == "items" else hostile
+            failure = _rejection(Scratch, column, payload)
+            if failure is None:
+                continue
+            rejected += 1
+            _assert_clean(failure)
+            assert failure.column == column, label
+        assert rejected >= 4, column
+
+
+def test_errors_never_echo_input_for_the_pipeline_and_row_schemas() -> None:
+    _register_scratch()
+    # ``validation_pipeline`` is registered by the identity module.
+    from agent_director_db.models.identity import Project
+
+    for label, hostile in _hostile_values():
+        failure = _rejection(Project, "validation_pipeline", [hostile])
+        assert failure is not None, label
+        _assert_clean(failure)
+        assert failure.column == "validation_pipeline", label
+        row_failure = _rejection(Scratch, "left", {SENTINEL: hostile})
+        assert row_failure is not None, label
+        _assert_clean(row_failure)
+
+
+def test_an_unknown_key_is_reported_as_a_wildcard_not_by_name() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"settings": {"name": "n", SENTINEL: 1}})
+    assert caught.value.location == "*"
+    assert "unknown field" in caught.value.message
+    _assert_clean(caught.value)
+
+
+def test_the_error_is_not_raised_inside_a_handler() -> None:
+    register_config_schema(Scratch, "settings", Settings)
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"settings": {"name": SENTINEL, "tags": SENTINEL}})
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+
+
+# --- Nesting -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("build", [_nested_dicts, _nested_lists])
+def test_forty_eight_levels_are_accepted_and_forty_nine_rejected(
+    build: Any,
+) -> None:
+    register_config_schema(Scratch, "free", TypeAdapter(JsonPassthrough, config=_HIDE))
+    register_config_schema(Scratch, "items", TypeAdapter(list[Any], config=_HIDE))
+    column = "free" if build is _nested_dicts else "items"
+    assert MAX_JSON_DEPTH == 48
+    assert validate_row(Scratch, {column: build(48)})[column] == build(48)
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {column: build(49)})
+    assert "nested deeper than 48" in caught.value.message
+    assert not json_depth_exceeds(build(48))
+    assert json_depth_exceeds(build(49))
+
+
+def test_a_hundred_thousand_levels_is_rejected_without_recursion() -> None:
+    register_config_schema(Scratch, "free", TypeAdapter(JsonPassthrough, config=_HIDE))
+    register_config_schema(Scratch, "items", TypeAdapter(list[Any], config=_HIDE))
+    for column, build in (("free", _nested_dicts), ("items", _nested_lists)):
+        deep = build(100_000)
+        raised: RowValidationError | None = None
+        try:
+            validate_row(Scratch, {column: deep})
+        except RowValidationError as error:
+            raised = error
+        assert raised is not None
+        assert raised.column == column
+
+
+def test_a_self_referencing_value_is_rejected() -> None:
+    loop: list[Any] = []
+    loop.append(loop)
+    loop.append(loop)
+    assert json_depth_exceeds(loop)
+
+
+def test_a_flat_value_is_not_deep() -> None:
+    assert not json_depth_exceeds({"a": [1, 2, {"b": None}], "c": "text"})
+    assert not json_depth_exceeds("text")
+    assert not json_depth_exceeds([])
+
+
+# --- JSONB conventions -----------------------------------------------------------
+
+
+def test_every_jsonb_column_is_registered() -> None:
+    assert (
+        jsonb_column_problems(
+            Base.metadata, registered_json_columns(), JSONB_EXCEPTIONS
+        )
+        == []
+    )
+    assert ("projects", "validation_pipeline") in registered_json_columns()
+
+
+def test_the_jsonb_self_test_catches_each_kind_of_problem() -> None:
+    from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table
+
+    metadata = MetaData()
+    Table(
+        "bad",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("plain", JSONB()),
+        Column("unregistered", JSONB(none_as_null=True)),
+        Column("exempt", JSONB(none_as_null=True)),
+        CheckConstraint("jsonb_typeof(unregistered) = 'object'", name="u"),
+        CheckConstraint("jsonb_typeof(exempt) = 'object'", name="e"),
+    )
+    problems = jsonb_column_problems(
+        metadata, registered={("bad", "plain")}, exceptions={("bad", "exempt")}
+    )
+    assert sorted(problems) == [
+        "bad.plain has no jsonb_typeof CHECK",
+        "bad.plain is not JSONB(none_as_null=True)",
+        "bad.unregistered has no registered validator",
+    ]
+    assert jsonb_column_problems(metadata, registered=set(), exceptions=set()) != []
+
+
+def test_the_identity_json_column_is_registered_and_canonical() -> None:
+    from agent_director_db.models.identity import Project
+
+    pipeline = [{"command": "make test"}, {"command": "make lint"}]
+    row = validate_row(Project, {"validation_pipeline": pipeline})
+    assert row["validation_pipeline"] == pipeline

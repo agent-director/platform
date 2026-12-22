@@ -12,6 +12,7 @@ REQUIRED = (
     "agent_director_db/migrations/env.py",
     "agent_director_db/migrations/script.py.mako",
     "agent_director_db/migrations/versions/0001_roles_and_privileges.py",
+    "agent_director_db/migrations/versions/0002_identity.py",
 )
 
 

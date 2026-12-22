@@ -120,7 +120,7 @@ class OwnerScoped:
     def owner_id(cls) -> Mapped[str]:
         return mapped_column(
             Text,
-            ForeignKey("users.id"),
+            ForeignKey("users.id", ondelete="RESTRICT"),
             nullable=False,
             index=True,
         )

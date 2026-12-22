@@ -169,9 +169,10 @@ def test_revision_writes_the_new_head_without_touching_the_package(
         schema_head_file=schema_head,
     )
 
-    assert rev_id == "0002_add_widgets"
-    assert schema_head.read_text(encoding="utf-8") == "0002_add_widgets\n"
-    written = (tmp_path / "0002_add_widgets.py").read_text(encoding="utf-8")
+    expected = f"{int(package_head_before.split('_', 1)[0]) + 1:04d}_add_widgets"
+    assert rev_id == expected
+    assert schema_head.read_text(encoding="utf-8") == f"{expected}\n"
+    written = (tmp_path / f"{expected}.py").read_text(encoding="utf-8")
     assert f"down_revision: str | Sequence[str] | None = {packaged_head()!r}" in written
     assert (
         'raise RuntimeError("forward-only: restore from the pre-migration dump")'

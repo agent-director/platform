@@ -17,7 +17,9 @@
 | `agent_director_db/ids.py` | `make_id(prefix)`, the table-to-prefix mapping (`TABLE_ENTITY`, `entity_for(table)`, `prefix_for(table)`), `id_check_sql(column, prefix)` (the column is an id with that prefix), and `not_an_id_sql(column)` (the column matches no registered prefix, for slug and login columns) |
 | `agent_director_db/enums.py` | `TextEnum`: one value set that yields a `StrEnum` and a named `CHECK` |
 | `agent_director_db/engine.py` | `database_url`, `create_sync`, `create_async`, `require_head` |
-| `agent_director_db/models/` | Model registry (tables are added by later schema work) |
+| `agent_director_db/models/` | Model registry: importing the package registers every table on `Base.metadata` |
+| `agent_director_db/models/identity.py` | `users`, `user_identities`, `projects`, `project_members`, `repo_bindings` |
+| `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py`, and the linear `versions/` chain |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`) and the head helpers |
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `acquire_migration_lock`, `LockTimeout` |
@@ -103,6 +105,32 @@ Never run `pg_restore --clean` over the live database: it removes only what the 
 6. Scale back up. The migrator re-asserts the baseline grants and applies any revision newer than the dump.
 
 `libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump.
+
+## Identity schema
+
+Revision `0002_identity` creates five tables. Every id is a TEXT `<prefix>-<cuid2>` with a named `id_format` CHECK built from the registry.
+
+| Table | Purpose |
+|---|---|
+| `users` | The owner principal: `login` (unique, lowercase, never id-shaped), `display_name`, `is_active`, `is_break_glass`, `platform_role` (`admin`, `operator` or `viewer`, default `viewer`) |
+| `user_identities` | One external identity per `(surface, tailnet, external_id)`, mapped to a platform user. A `tailscale` identity needs a `tailnet` in normal form (lowercase, non-empty, no whitespace, no trailing dot) and no other surface may have one. `cli` and `tailscale` external ids are lowercase |
+| `projects` | Unique `slug` per owner; `state` and `archived_at` agree; `validation_pipeline` is a JSONB array of `{"command": str}` in execution order; four auto-advance flags and no publish flag |
+| `project_members` | Composite key `(project_id, user_id)` and a `role` (`admin`, `member`, `observer`); no id |
+| `repo_bindings` | An ordered set per project: unique `(project_id, slug)` and a deferred unique `(project_id, position)`, so positions can be swapped in one transaction |
+
+**Owner scoping (I5).** Every row carries `owner_id` (`NOT NULL`, references `users.id`) except `users`, which is the owner principal. A project reference is the composite foreign key `(owner_id, project_id)` to `projects (owner_id, id)`, so a row can never point at another tenant's project. Foreign keys to `projects` and `users` are `ON DELETE RESTRICT`.
+
+**Id-shaped text is refused.** `users.login` and every slug column carry a CHECK that refuses `<registered prefix>-<24-character cuid2 body>`, so a human name can never be mistaken for an id. The CHECK is frozen as a literal in the revision; registering a prefix later needs a forward revision that rewrites it, and `test_catalog_matches_models` fails until it exists.
+
+**`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
+
+### Write-time validation
+
+`models/config_schemas.py` registers a validator for each JSONB column (`register_config_schema`, `register_row_schema`) and a rule for text columns (`register_slug`, `register_login`, `register_text_rule`). `validate_row(model, values)` applies them and returns the row with each JSONB value in canonical form (`TypeAdapter.dump_python(value, mode="json", by_alias=True)`). A mapper listener calls it for ORM writes. A Core or bulk writer must call it before the first statement: only the ORM listener runs on its own.
+
+- The `clone_url` and not-an-id rules also run in Python, so a rejected value never reaches PostgreSQL.
+- `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
+- A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
 
 ## Running the database tests
 

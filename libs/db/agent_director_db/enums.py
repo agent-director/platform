@@ -32,3 +32,21 @@ class TextEnum:
             raise ValueError(f"{self.name}: invalid column name {column!r}")
         literals = ", ".join(f"'{value}'" for value in self.values)
         return CheckConstraint(f"{column} IN ({literals})", name=name)
+
+
+# The identity enums are local to libs/db.
+USER_IDENTITY_SURFACE = TextEnum(
+    "UserIdentitySurface", ["tailscale", "cli", "acp", "slack", "break_glass"]
+)
+PROJECT_STATE = TextEnum("ProjectState", ["active", "archived"])
+WORKFLOW_PROFILE = TextEnum(
+    "WorkflowProfile", ["oneshot", "outline", "full", "freeform"]
+)
+PROJECT_ROLE = TextEnum("ProjectRole", ["admin", "member", "observer"])
+PLATFORM_ROLE = TextEnum("PlatformRole", ["admin", "operator", "viewer"])
+
+UserIdentitySurface = USER_IDENTITY_SURFACE.enum
+ProjectState = PROJECT_STATE.enum
+WorkflowProfile = WORKFLOW_PROFILE.enum
+ProjectRole = PROJECT_ROLE.enum
+PlatformRole = PLATFORM_ROLE.enum
