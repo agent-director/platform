@@ -190,15 +190,86 @@ def test_betterleaks_inline_allow_marker_suppresses_only_the_marked_line(
     assert {finding["File"] for finding in findings} == {"unmarked.txt"}
 
 
-def _assert_mise_tool_locked(tool_name: str) -> str:
-    mise_tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
-    version = mise_tools.get(tool_name)
+def _bare_version(version: str) -> str:
+    """Drop the `v` tag prefix, which mise accepts in mise.toml but may not lock."""
+    return re.sub(r"^v(?=\d)", "", version)
+
+
+def _assert_mise_tool_locked(tool_name: str, root: Path = ROOT) -> dict[str, Any]:
+    mise_tools = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
+    version = mise_tools["tools"].get(tool_name)
     assert isinstance(version, str) and bool(version.strip()), tool_name
-    mise_lock = tomllib.loads((ROOT / "mise.lock").read_text())["tools"]
-    entries = mise_lock[tool_name]
+    mise_lock = tomllib.loads((root / "mise.lock").read_text(encoding="utf-8"))
+    entries = mise_lock["tools"][tool_name]
     assert isinstance(entries, list) and len(entries) == 1
-    assert entries[0]["version"] == version
-    return version
+    entry = entries[0]
+    assert isinstance(entry, dict)
+    assert _bare_version(entry["version"]) == _bare_version(version), tool_name
+    return entry
+
+
+def _write_mise_pin(root: Path, tool_name: str, pinned: str, locked: str) -> None:
+    (root / "mise.toml").write_text(
+        f'[tools]\n"{tool_name}" = "{pinned}"\n', encoding="utf-8"
+    )
+    (root / "mise.lock").write_text(
+        f'[[tools."{tool_name}"]]\nversion = "{locked}"\n', encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("tool_name", ["betterleaks", "github:temporalio/cli"])
+@pytest.mark.parametrize(
+    ("pinned", "locked"),
+    [
+        ("1.10.2", "1.10.2"),
+        ("v1.10.2", "1.10.2"),
+        ("1.10.2", "v1.10.2"),
+        ("v1.10.2", "v1.10.2"),
+    ],
+)
+def test_mise_lock_check_accepts_equivalent_version_prefixes(
+    tmp_path: Path, tool_name: str, pinned: str, locked: str
+) -> None:
+    _write_mise_pin(tmp_path, tool_name, pinned, locked)
+    assert _assert_mise_tool_locked(tool_name, tmp_path)["version"] == locked
+
+
+@pytest.mark.parametrize(
+    ("pinned", "locked"),
+    [
+        ("1.10.2", "1.9.1"),
+        ("v1.10.2", "1.9.1"),
+        ("v1.10.2", "1.10.20"),
+        ("vv1.10.2", "1.10.2"),
+        ("version-1.10.2", "1.10.2"),
+    ],
+)
+def test_mise_lock_check_rejects_different_versions(
+    tmp_path: Path, pinned: str, locked: str
+) -> None:
+    _write_mise_pin(tmp_path, "github:temporalio/cli", pinned, locked)
+    with pytest.raises(AssertionError, match="github:temporalio/cli"):
+        _assert_mise_tool_locked("github:temporalio/cli", tmp_path)
+
+
+def test_renovate_writes_bare_versions_for_mise_github_release_tools() -> None:
+    renovate = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
+    rules = [
+        rule
+        for rule in renovate["packageRules"]
+        if rule.get("matchManagers") == ["mise"] and "extractVersion" in rule
+    ]
+    assert len(rules) == 1
+    assert rules[0]["matchDatasources"] == ["github-releases"]
+    assert rules[0]["matchDepNames"] == ["betterleaks", "/^github:/"]
+    extract = re.compile(rules[0]["extractVersion"].replace("(?<", "(?P<"))
+    for tag, expected in (
+        ("v1.10.2", "1.10.2"),
+        ("18.7.0", "18.7.0"),
+        ("v2.0.0-rc.1", "2.0.0-rc.1"),
+    ):
+        match = extract.search(tag)
+        assert match is not None and match.group("version") == expected
 
 
 def test_dev_temporal_makefile_target_binds_loopback() -> None:
@@ -2103,15 +2174,7 @@ def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
 
     tools_cfg = mise_cfg["tools"]
     assert "github:redhat-et/ripwire" in tools_cfg
-    ripwire_version = tools_cfg["github:redhat-et/ripwire"]
-    assert isinstance(ripwire_version, str) and bool(ripwire_version.strip())
-
-    mise_lock = tomllib.loads((ROOT / "mise.lock").read_text(encoding="utf-8"))
-    entries = mise_lock["tools"]["github:redhat-et/ripwire"]
-    assert isinstance(entries, list) and len(entries) == 1
-    entry = entries[0]
-    assert isinstance(entry, dict)
-    assert entry["version"] == ripwire_version
+    entry = _assert_mise_tool_locked("github:redhat-et/ripwire")
     assert entry["backend"] == "github:redhat-et/ripwire"
     assert entry.get("unsupported_platforms", []) == []
 
