@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Discover, check, bump and validate the platform's lockstep release version."""
+"""Release logic of the platform: versions, the image build matrix, promotion and scans."""
 
 import argparse
 import base64

@@ -1126,8 +1126,12 @@ def test_push_scan_restores_nothing_from_any_cache() -> None:
     (buildx,) = _uses(push_steps, "docker/setup-buildx-action")
     assert buildx["with"]["cache-binary"] is False
     (build,) = _uses(push_steps, "docker/build-push-action")
-    # Writing the cache is fine: it seeds PR builds. Restoring it is not.
-    assert build["with"]["cache-to"] == "type=gha,mode=max,scope=${{ inputs.image }}"
+    # Writing the cache is fine: it seeds PR builds. Restoring it is not. Only the head
+    # of a batch writes, because each commit would overwrite the same scope.
+    assert build["with"]["cache-to"] == (
+        "${{ inputs.commit == github.sha && "
+        "format('type=gha,mode=max,scope={0}', inputs.image) || '' }}"
+    )
 
 
 def test_push_scan_builds_once_and_binds_the_image_to_its_commit() -> None:

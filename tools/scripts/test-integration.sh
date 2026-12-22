@@ -41,7 +41,7 @@ export CADDY_IMAGE=${CADDY_IMAGE:-ghcr.io/agent-director/caddy-tailscale:$IMAGE_
 set -m
 OWNED_PID=
 OWNED_GROUP=
-DISCOVERY_FILE=
+KIND_LISTING=
 
 stop_owned_group() {
     local group="$1" attempt alive=true
@@ -78,7 +78,7 @@ cleanup() {
         fi
         stop_owned_group "$group" || status=1
     done
-    if [[ -n "$DISCOVERY_FILE" ]]; then rm -f "$DISCOVERY_FILE"; fi
+    if [[ -n "$KIND_LISTING" ]]; then rm -f "$KIND_LISTING"; fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -154,9 +154,10 @@ digest_for() {
 
 run_owned "$ROOT/tools/scripts/deploy.sh" check-cluster
 mkdir -p "$INTEGRATION_DIR"
-DISCOVERY_FILE=$(mktemp "$INTEGRATION_DIR/clusters.XXXXXXXX")
-run_owned mise exec -- kind get clusters > "$DISCOVERY_FILE"
-EXISTING=$(< "$DISCOVERY_FILE")
+# Holds the output of one `kind get` at a time: the clusters here, the nodes after the suite.
+KIND_LISTING=$(mktemp "$INTEGRATION_DIR/kind-listing.XXXXXXXX")
+run_owned mise exec -- kind get clusters > "$KIND_LISTING"
+EXISTING=$(< "$KIND_LISTING")
 FOUND=false
 while IFS= read -r name; do
     if [[ "$name" == "$CLUSTER_NAME" ]]; then FOUND=true; fi
@@ -206,13 +207,13 @@ run_owned mise exec -- uv run --locked pytest tests/integration/ -n 0 "$@"
 # Record what ran. The pod snapshot comes after the suite, so an image whose pods are
 # gone by then reads as not-exercised, which the release notes flag.
 run_owned mise exec -- kubectl --context "$KUBE_CONTEXT" get pods -A -o json > "$INTEGRATION_DIR/pods.json"
-run_owned mise exec -- kind get nodes --name "$CLUSTER_NAME" > "$DISCOVERY_FILE"
+run_owned mise exec -- kind get nodes --name "$CLUSTER_NAME" > "$KIND_LISTING"
 NODE_IMAGE_ARGS=()
 while IFS= read -r node; do
     [[ -n "$node" ]] || continue
     run_owned mise exec -- docker exec "$node" crictl images -o json > "$INTEGRATION_DIR/node-images-$node.json"
     NODE_IMAGE_ARGS+=(--node-images "$INTEGRATION_DIR/node-images-$node.json")
-done < "$DISCOVERY_FILE"
+done < "$KIND_LISTING"
 [[ ${#NODE_IMAGE_ARGS[@]} -gt 0 ]] || fail "Kind cluster $CLUSTER_NAME has no nodes."
 EXPECTED_ARGS=()
 if [[ "$IMAGE_SOURCE" == registry ]]; then EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi
