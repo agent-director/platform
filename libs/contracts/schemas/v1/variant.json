@@ -18,6 +18,7 @@
       "title": "Description"
     },
     "name": {
+      "maxLength": 256,
       "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"

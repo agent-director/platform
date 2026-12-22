@@ -1,0 +1,9 @@
+schema_version: 1
+slug: azure
+name: Azure model
+deployments:
+  - provider: azure
+    upstream_model: example-large
+    api_base: https://example.openai.azure.com/openai
+    query_params:
+      api-version: "2026-01-01"

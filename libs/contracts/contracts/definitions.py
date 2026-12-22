@@ -45,7 +45,8 @@ _T = TypeVar("_T")
 
 _FORBIDDEN_KEY = re.compile(
     r"^(token|secret|password|passwd|api[_-]?key|auth|authorization|cookie"
-    r"|headers?|private[_-]?key|secret[_-]?key|access[_-]?key)$",
+    r"|headers?|private[_-]?key|secret[_-]?key|access[_-]?key"
+    r"|credentials?|bearer|passphrase)$",
     re.IGNORECASE,
 )
 _FORBIDDEN_KEY_SUFFIXES = (
@@ -58,8 +59,13 @@ _FORBIDDEN_KEY_SUFFIXES = (
     "_private_key",
     "_secret_key",
     "_access_key",
+    "_credential",
     "_credentials",
+    "_passphrase",
 )
+# The boundaries inside a camelCase key, such as ``client|Secret``, ``API|Key``.
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
 _INVALID_CHARACTER = re.compile(r"[\x00\ud800-\udfff]")
 """Matches a NUL or a lone surrogate, which no definition may contain."""
 
@@ -86,11 +92,23 @@ def _render_path(path: _Path) -> str:
     return "".join(reversed(parts)).lstrip(".") or "<root>"
 
 
-def is_forbidden_key(key: str) -> bool:
-    """Return True when a mapping key names a credential."""
+def _names_credential(key: str) -> bool:
     return _FORBIDDEN_KEY.search(key) is not None or key.lower().endswith(
         _FORBIDDEN_KEY_SUFFIXES
     )
+
+
+def _snake_case(key: str) -> str:
+    return _CAMEL_BOUNDARY.sub("_", key).replace("-", "_").lower()
+
+
+def is_forbidden_key(key: str) -> bool:
+    """Return True when a mapping key names a credential.
+
+    The key is tested as written and in snake case, so ``x-api-key`` and
+    ``clientSecret`` count as ``x_api_key`` and ``client_secret``.
+    """
+    return _names_credential(key) or _names_credential(_snake_case(key))
 
 
 def _walk(root: object) -> Iterator[tuple[_Path, str | None, object, bool]]:
@@ -170,7 +188,7 @@ class GuardedModel(BaseModel):
     """Base for models that must never carry credentials.
 
     Unknown fields are rejected. A mapping key that names a credential (for
-    example ``api_key``, ``Authorization`` or ``db_credentials``) is rejected at
+    example ``api_key``, ``clientSecret`` or ``db-credentials``) is rejected at
     any depth, and so is a string that is a URL with embedded credentials. Keys
     such as ``node_key`` and ``idempotency_key`` are accepted.
 
@@ -240,15 +258,15 @@ ENDPOINT_URL_PATTERN = (
     r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
     r"(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}"
-    r"|655[0-2][0-9]|6553[0-5]))?(?:/[!-\[\]-~]*)?"
+    r'|655[0-2][0-9]|6553[0-5]))?(?:/[!"$->@-\[\]-~]*)?'
 )
 """The shape of an endpoint URL, to be used with a full match.
 
 The port, when present, is 1 to 65535 without leading zeros.
 
-The path holds printable ASCII except the backslash, so that every regular
-expression engine agrees on what it accepts; other characters must be
-percent-encoded.
+The path holds printable ASCII except the backslash, ``?`` and ``#``, so a URL
+has no query string or fragment, and every regular expression engine agrees on
+what is accepted. Other characters must be percent-encoded.
 """
 
 ENDPOINT_IP_HOST_PATTERN = r"https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
@@ -265,8 +283,9 @@ _IP_HOST = re.compile(ENDPOINT_IP_HOST_PATTERN)
 def _check_endpoint_url(value: str) -> str:
     if _ENDPOINT_URL.fullmatch(value) is None or _IP_HOST.match(value):
         raise ValueError(
-            "must be an https URL with a DNS host name, an optional port and "
-            "no credentials"
+            "must be an https URL with a DNS host name, an optional port from 1 to "
+            "65535 and an optional printable ASCII path, without credentials, a "
+            "backslash, a query string or a fragment"
         )
     return value
 
@@ -300,8 +319,46 @@ JsonPassthrough = Annotated[_JsonObject, AfterValidator(guard_keys_and_urls)]
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 _NON_BLANK = r"[^ \t\r\n]"
-Name = Annotated[str, StringConstraints(pattern=_NON_BLANK)]
-"""Text with at least one character other than space, tab or line breaks."""
+Name = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=256)]
+"""1 to 256 characters, at least one of them not a space, tab or line break."""
+
+_CREDENTIAL_PARAMS = frozenset({"key", "sig", "signature", "subscriptionkey"})
+_CREDENTIAL_PARAM_SUFFIXES = ("_sig", "_signature")
+_MAX_PARAM_VALUE = 2048
+
+
+def _check_param_names(params: dict[str, str]) -> dict[str, str]:
+    """Reject query parameters that carry a credential, naming only the parameter."""
+    for name in params:
+        plain = name.lower().replace("-", "").replace("_", "")
+        if (
+            plain in _CREDENTIAL_PARAMS
+            or _snake_case(name).endswith(_CREDENTIAL_PARAM_SUFFIXES)
+            or is_forbidden_key(name)
+        ):
+            raise ValueError(f"forbidden secret-like key at {name}")
+    return params
+
+
+# The key schema is written out because the generated one expresses the name
+# pattern as patternProperties, which does not reject a name that fails it.
+_QueryParams = Annotated[
+    dict[Name, Annotated[str, Field(max_length=_MAX_PARAM_VALUE)]],
+    Field(max_length=64),
+    AfterValidator(_check_param_names),
+    WithJsonSchema(
+        {
+            "type": "object",
+            "maxProperties": 64,
+            "propertyNames": {"pattern": _NON_BLANK, "maxLength": 256},
+            "additionalProperties": {"type": "string", "maxLength": _MAX_PARAM_VALUE},
+        }
+    ),
+]
+"""Query parameters of an endpoint URL, unencoded.
+
+A client percent-encodes the names and values and appends them to the URL.
+"""
 
 _CommandArg = Annotated[str, Field(max_length=4096)]
 
@@ -351,6 +408,11 @@ _UniqueSlugs = Annotated[
     AfterValidator(_require_unique),
     Field(json_schema_extra={"uniqueItems": True}),
 ]
+_UniqueNames = Annotated[
+    list[Name],
+    AfterValidator(_require_unique),
+    Field(json_schema_extra={"uniqueItems": True}),
+]
 
 
 def _reject_bool(value: object) -> object:
@@ -378,7 +440,7 @@ def _when(discriminator: str, value: str) -> dict[str, Any]:
 
 
 def _branch(
-    discriminator: str, value: str, present: str, absent: str
+    discriminator: str, value: str, present: str, absent: str, **rules: Any
 ) -> dict[str, Any]:
     return {
         "required": [discriminator, present],
@@ -386,6 +448,7 @@ def _branch(
             discriminator: {"const": value},
             present: {"not": {"type": "null"}},
             absent: {"type": "null"},
+            **rules,
         },
     }
 
@@ -396,14 +459,21 @@ def _branch(
 class IntegrationTransport(DefinitionModel):
     """How a client reaches an integration.
 
-    A `stdio` transport sets `command` and no `url`; an `http` transport sets
-    `url` and no `command`.
+    A `stdio` transport sets `command` and neither `url` nor `query_params`; an
+    `http` transport sets `url` and no `command`. `query_params` are unencoded:
+    a client percent-encodes them and appends them to `url`.
     """
 
     model_config = ConfigDict(
         json_schema_extra={
             "oneOf": [
-                _branch("kind", "stdio", "command", "url"),
+                _branch(
+                    "kind",
+                    "stdio",
+                    "command",
+                    "url",
+                    query_params={"maxProperties": 0},
+                ),
                 _branch("kind", "http", "url", "command"),
             ]
         }
@@ -412,12 +482,15 @@ class IntegrationTransport(DefinitionModel):
     kind: TransportKind = Field(strict=False)
     command: _Command | None = None
     url: EndpointUrlStr | None = None
+    query_params: _QueryParams = {}
 
     @model_validator(mode="after")
     def _one_target(self) -> Self:
         if self.kind == TransportKind.stdio:
             if self.command is None or self.url is not None:
                 raise ValueError("a stdio transport sets command and not url")
+            if self.query_params:
+                raise ValueError("a stdio transport does not set query_params")
         elif self.url is None or self.command is not None:
             raise ValueError("an http transport sets url and not command")
         return self
@@ -433,7 +506,7 @@ class BlockContract(DefinitionModel):
 
     inputs: _JsonObject
     outputs: _JsonObject
-    required_inputs: list[str] = []
+    required_inputs: _UniqueNames = []
 
 
 class ToolScope(DefinitionModel):
@@ -443,13 +516,34 @@ class ToolScope(DefinitionModel):
 
 
 class ModelDeployment(DefinitionModel):
-    """One upstream deployment that serves a logical model."""
+    """One upstream deployment that serves a logical model.
+
+    `query_params` may be set only together with `api_base`. They are unencoded:
+    a client percent-encodes them and appends them to the request URL.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "properties": {"query_params": {"minProperties": 1}},
+                "required": ["query_params"],
+            },
+            "then": _set("api_base"),
+        }
+    )
 
     provider: Name
     upstream_model: Name
     api_base: EndpointUrlStr | None = None
+    query_params: _QueryParams = {}
     cache_enabled: bool | None = Field(default=None, strict=True)
     extra_body: JsonPassthrough = {}
+
+    @model_validator(mode="after")
+    def _params_need_a_url(self) -> Self:
+        if self.query_params and self.api_base is None:
+            raise ValueError("query_params needs api_base")
+        return self
 
 
 class AgentInstructionProfile(DefinitionModel):
@@ -501,7 +595,7 @@ class WorkflowEdge(DefinitionModel):
 
     from_: Slug = Field(alias="from")
     to: Slug
-    condition: str | None = None
+    condition: Annotated[str, Field(max_length=4096)] | None = None
 
 
 # Definitions
@@ -589,11 +683,11 @@ class BlockDefinition(DefinitionBase):
     block_kind: BlockKind = Field(strict=False)
     agent: Slug | None = None
     contract: BlockContract
-    workspace_mode: str | None = None
+    workspace_mode: Annotated[str, Field(max_length=256)] | None = None
     command: _Command | None = None
     inline_script: _LongText | None = None
     override_logical_model: Slug | None = None
-    override_instructions: str | None = None
+    override_instructions: _LongText | None = None
     integrations: _UniqueSlugs = []
 
     @model_validator(mode="after")

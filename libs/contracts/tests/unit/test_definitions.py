@@ -178,6 +178,9 @@ SAMPLES: dict[str, Callable[[], dict[str, Any]]] = {
 
 KIND_NAMES = sorted(SAMPLES)
 
+_CHAR = "é"
+"""One character that takes two bytes in UTF-8."""
+
 
 def _strict(cls: type[BaseModel]) -> type[BaseModel]:
     return cast(
@@ -288,6 +291,121 @@ def test_ordinary_keys_are_accepted(key: str) -> None:
     assert not is_forbidden_key(key)
     deployment = ModelDeployment.model_validate(_deployment(extra_body={key: "v"}))
     assert deployment.extra_body == {key: "v"}
+
+
+# Credential names in the spellings that settings use, and ordinary settings that
+# resemble them.
+CREDENTIAL_SPELLINGS = [
+    "x-api-key",
+    "X-Api-Key",
+    "x-auth-token",
+    "access-token",
+    "refresh-token",
+    "client-secret",
+    "accessToken",
+    "clientSecret",
+    "refreshToken",
+    "sessionToken",
+    "privateKey",
+    "awsSecretAccessKey",
+    "githubToken",
+    "dbPassword",
+    "DB_PASSWORD",
+    "openaiApiKey",
+    "APIKey",
+    "credentials",
+    "credential",
+    "passphrase",
+    "bearer",
+    "Credentials",
+    "BEARER",
+    "PassPhrase",
+    "db-credentials",
+    "user_credential",
+    "awsCredential",
+    "ssl_key_passphrase",
+    "keyPassphrase",
+    "dbCredentials",
+]
+ORDINARY_SPELLINGS = [
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "maxTokens",
+    "max-tokens",
+    "max_completion_tokens",
+    "stop",
+    "stop_sequences",
+    "cache_prompt",
+    "cacheKey",
+    "prompt_cache_key",
+    "seed",
+    "seed_key",
+    "node_key",
+    "idempotency_key",
+    "idempotencyKey",
+    "partitionKey",
+    "primaryKey",
+    "foreign_key",
+    "sort-key",
+    "key",
+    "keys",
+    "tokenizer",
+    "token_count",
+    "tokenCount",
+    "num_tokens",
+    "response_format",
+    "reasoning_effort",
+    "api-version",
+    "apiVersion",
+    "lora",
+    "adapters",
+    "author",
+    "authors",
+    "authored",
+    "header_rows",
+    "cookies_enabled",
+    "user",
+    "metadata",
+    "service_tier",
+    "logit_bias",
+    "parallel_tool_calls",
+    "secretariat",
+    "payload_object_key",
+    "state_object_key",
+    "password_policy",
+    "x-request-id",
+    "extra_headers",
+    "top_logprobs",
+]
+
+
+@pytest.mark.parametrize("key", CREDENTIAL_SPELLINGS)
+def test_credential_names_are_rejected_in_any_spelling(key: str) -> None:
+    assert is_forbidden_key(key)
+    with pytest.raises(ValidationError, match="forbidden secret-like key"):
+        ModelDeployment.model_validate(_deployment(extra_body={"a": [{key: "v"}]}))
+
+
+@pytest.mark.parametrize("key", ORDINARY_SPELLINGS)
+def test_ordinary_settings_are_accepted_in_any_spelling(key: str) -> None:
+    assert not is_forbidden_key(key)
+    assert ModelDeployment.model_validate(_deployment(extra_body={key: "v"}))
+
+
+@pytest.mark.parametrize("key", ["PassWord", "toKen", "APIkey", "db_passWord"])
+def test_a_name_that_only_matches_as_written_is_still_rejected(key: str) -> None:
+    # Splitting these at the case changes gives words that match nothing.
+    assert is_forbidden_key(key)
+
+
+@pytest.mark.parametrize("unit", ["aB", "A", "a", "-", "ABc", "a-B_"])
+def test_the_key_rule_runs_in_linear_time(unit: str) -> None:
+    key = unit * 300_000
+    start = time.perf_counter()
+    assert not is_forbidden_key(key)
+    assert is_forbidden_key(key + "-token")
+    assert time.perf_counter() - start < 5
 
 
 @pytest.mark.parametrize(
@@ -578,9 +696,9 @@ def test_userinfo_check_runs_in_linear_time() -> None:
     # the check has scanned every "@".
     value = "x://" + "@" * 100_000 + " y"
     start = time.perf_counter()
-    deployment = ModelDeployment.model_validate(_deployment(provider=value))
+    deployment = ModelDeployment.model_validate(_deployment(extra_body={"x": value}))
     elapsed = time.perf_counter() - start
-    assert deployment.provider == value
+    assert deployment.extra_body == {"x": value}
     # The quadratic form needs tens of seconds here; the linear one needs
     # milliseconds.
     assert elapsed < 5
@@ -731,6 +849,12 @@ _ENDPOINT = TypeAdapter(EndpointUrlStr)
         "https://-h.example",
         "https://",
         "https://h/ path",
+        "https://h/p?api-version=1",
+        "https://h/p?",
+        "https://h?a=b",
+        "https://h/p#part",
+        "https://h/#",
+        "https://h#part",
     ],
 )
 def test_endpoint_url_rejects(url: str) -> None:
@@ -745,7 +869,7 @@ def test_endpoint_url_rejects(url: str) -> None:
         "https://llama.models.svc.cluster.local:8443/v1",
         "https://api.example.com/v1",
         "https://h/",
-        "https://example.com/a?b=c#d",
+        "https://example.com/a;b=c&d/@e",
     ],
 )
 def test_endpoint_url_accepts_and_keeps_the_string_byte_identical(url: str) -> None:
@@ -871,7 +995,10 @@ def test_ip_host_pattern_is_exported_with_its_recorded_value() -> None:
     )
 
 
-# Printable ASCII except the backslash; every other character is rejected, so
+NOT_IN_PATH = "\\?#"
+
+
+# Printable ASCII except those three; every other character is rejected, so
 # regular expression engines that disagree about "whitespace" cannot disagree
 # about a URL.
 @pytest.mark.parametrize(
@@ -915,8 +1042,8 @@ def test_endpoint_url_path_rejects_characters_outside_printable_ascii(
         "/a%20b",
         "/caf%C3%A9",
         "/%E4%B8%AD",
-        "/a?b=c&d=%5C#e",
-        "/" + "".join(chr(c) for c in range(0x21, 0x7F) if c != 0x5C),
+        "/a%3Fb=c&d=%5C%23e",
+        "/" + "".join(chr(c) for c in range(0x21, 0x7F) if chr(c) not in NOT_IN_PATH),
     ],
 )
 def test_endpoint_url_path_accepts_printable_ascii_and_percent_encoding(
@@ -926,14 +1053,26 @@ def test_endpoint_url_path_accepts_printable_ascii_and_percent_encoding(
     assert _ENDPOINT.validate_python(url) == url
 
 
-def test_endpoint_url_path_class_is_exactly_printable_ascii_without_backslash() -> None:
+def test_endpoint_url_path_class_is_exactly_the_documented_characters() -> None:
     accepted = {
         c
         for c in [*range(0x3200), 0x10000, 0x1F600, 0x10FFFF]
         if not 0xD800 <= c <= 0xDFFF
         and re.fullmatch(ENDPOINT_URL_PATTERN, f"https://h/a{chr(c)}b")
     }
-    assert accepted == {c for c in range(0x21, 0x7F) if c != 0x5C}
+    assert accepted == {c for c in range(0x21, 0x7F) if chr(c) not in NOT_IN_PATH}
+
+
+def test_the_endpoint_url_message_names_every_rule_and_not_the_url() -> None:
+    with pytest.raises(ValidationError) as info:
+        _ENDPOINT.validate_python("https://h/p?a=hidden")
+    (error,) = info.value.errors(include_input=False)
+    message = error["msg"]
+    for rule in ("https", "DNS host", "port", "path", "query string", "fragment"):
+        assert rule in message
+    assert "hidden" not in message
+    # The validator keeps a reason of up to 200 characters whole.
+    assert len(message) <= 200
 
 
 def test_endpoint_url_is_used_by_api_base_and_http_transport() -> None:
@@ -955,6 +1094,167 @@ def test_endpoint_url_pattern_is_unanchored_and_exported_schema_pattern_is_ancho
     pattern = _ENDPOINT.json_schema()["pattern"]
     assert pattern == f"^{ENDPOINT_URL_PATTERN}$"
     assert contracts.ENDPOINT_URL_PATTERN == ENDPOINT_URL_PATTERN
+
+
+# Query parameters
+
+
+def _params_deployment(params: object, **overrides: Any) -> dict[str, Any]:
+    return _deployment(api_base="https://h/v1", query_params=params) | overrides
+
+
+def _params_transport(params: object) -> dict[str, Any]:
+    return {"kind": "http", "url": "https://h/mcp", "query_params": params}
+
+
+QUERY_OWNERS: list[Any] = [
+    pytest.param(ModelDeployment, _params_deployment, id="deployment"),
+    pytest.param(IntegrationTransport, _params_transport, id="transport"),
+]
+
+
+def _messages(model: type[BaseModel], data: dict[str, Any]) -> list[str]:
+    with pytest.raises(ValidationError) as info:
+        model.model_validate(data)
+    return [e["msg"] for e in info.value.errors(include_input=False)]
+
+
+@pytest.mark.parametrize(("model", "build"), QUERY_OWNERS)
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"api-version": "2026-01-01"},
+        {"apiVersion": "1", "deployment": "a b&c=d", "empty": ""},
+        # Names that contain, but are not, one of the refused names.
+        {"cache_key": "a", "keys": "b", "signatures": "c", "sort-key": "d"},
+        {_CHAR * 256: _CHAR * 2048},
+        {f"p{i}": "v" for i in range(64)},
+    ],
+    ids=["empty", "version", "unencoded", "similar", "longest", "most"],
+)
+def test_query_params_are_accepted_and_kept_unencoded(
+    model: type[BaseModel],
+    build: Callable[[object], dict[str, Any]],
+    params: dict[str, str],
+) -> None:
+    dumped = model.model_validate(build(params)).model_dump()
+    assert dumped["query_params"] == params
+
+
+def test_query_params_default_to_empty_and_are_not_shared() -> None:
+    first = ModelDeployment.model_validate(_deployment(api_base="https://h"))
+    second = ModelDeployment.model_validate(_deployment(api_base="https://h"))
+    first.query_params["a"] = "b"
+    assert second.query_params == {}
+
+
+@pytest.mark.parametrize(("model", "build"), QUERY_OWNERS)
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({f"p{i}": "v" for i in range(65)}, "at most 64 items"),
+        ({_CHAR * 257: "v"}, "at most 256 characters"),
+        ({"a": _CHAR * 2049}, "at most 2048 characters"),
+        ({"": "v"}, "should match pattern"),
+        ({" \t\r\n": "v"}, "should match pattern"),
+        ({"a": 1}, "valid string"),
+        ({"a": None}, "valid string"),
+        ({"a": ["b"]}, "valid string"),
+        (None, "valid dictionary"),
+        ([["a", "b"]], "valid dictionary"),
+    ],
+)
+def test_query_params_outside_the_limits_are_rejected(
+    model: type[BaseModel],
+    build: Callable[[object], dict[str, Any]],
+    params: object,
+    message: str,
+) -> None:
+    (found,) = _messages(model, build(params))
+    assert message in found
+
+
+REFUSED_PARAMS = [
+    "key",
+    "Key",
+    "KEY",
+    "sig",
+    "SIG",
+    "Sig",
+    "signature",
+    "Signature",
+    "SIGNATURE",
+    "subscription_key",
+    "subscription-key",
+    "Subscription-Key",
+    "subscriptionKey",
+    "SubscriptionKey",
+    "SUBSCRIPTION_KEY",
+    "subscriptionkey",
+    "X-Amz-Signature",
+    "X-Goog-Signature",
+    "url_sig",
+]
+
+
+@pytest.mark.parametrize(("model", "build"), QUERY_OWNERS)
+@pytest.mark.parametrize(
+    "name", [*REFUSED_PARAMS, "api_key", "api-key", "accessToken", "code_secret"]
+)
+def test_credential_query_params_are_rejected_by_name_without_the_value(
+    model: type[BaseModel], build: Callable[[object], dict[str, Any]], name: str
+) -> None:
+    value = "do-not-print-this"
+    data = build({"a": "b", name: value})
+    assert _messages(model, data) == [
+        f"Value error, forbidden secret-like key at {name}"
+    ]
+    with pytest.raises(ValidationError) as info:
+        model.model_validate(data)
+    assert value not in str(info.value)
+
+
+@pytest.mark.parametrize("name", REFUSED_PARAMS)
+def test_the_extra_refused_names_apply_to_query_params_only(name: str) -> None:
+    assert not is_forbidden_key(name)
+    body = {name: "v", "nested": {name: "v"}}
+    assert ModelDeployment.model_validate(_deployment(extra_body=body))
+
+
+@pytest.mark.parametrize(("model", "build"), QUERY_OWNERS)
+def test_query_param_values_are_screened_like_any_other_text(
+    model: type[BaseModel], build: Callable[[object], dict[str, Any]]
+) -> None:
+    secret = _github_token()
+    cases = {
+        secret: "Value error, secret-shaped value at query_params.a",
+        f"x://u:{secret}@h": (
+            "Value error, URL userinfo is not allowed at query_params.a"
+        ),
+        "b\x00": "Value error, invalid character at query_params.a",
+    }
+    for value, message in cases.items():
+        assert _messages(model, build({"a": value})) == [message]
+    assert _messages(model, build({"a\x00": "b"})) == [
+        "Value error, invalid character in a key at query_params"
+    ]
+
+
+def test_a_stdio_transport_has_no_query_params() -> None:
+    stdio = {"kind": "stdio", "command": ["server"]}
+    assert IntegrationTransport.model_validate({**stdio, "query_params": {}})
+    assert _messages(
+        IntegrationTransport, {**stdio, "query_params": {"a": "hidden"}}
+    ) == ["Value error, a stdio transport does not set query_params"]
+
+
+@pytest.mark.parametrize("base", [{}, {"api_base": None}])
+def test_deployment_query_params_need_an_api_base(base: dict[str, Any]) -> None:
+    assert ModelDeployment.model_validate(_deployment(query_params={}, **base))
+    assert _messages(
+        ModelDeployment, _deployment(query_params={"a": "hidden"}, **base)
+    ) == ["Value error, query_params needs api_base"]
 
 
 # Per-kind models
@@ -1198,8 +1498,6 @@ def test_requires_manifest_rejects_a_secret_like_key() -> None:
 
 # Length caps, counted in characters
 
-_CHAR = "é"
-
 
 @pytest.mark.parametrize(
     ("kind", "field", "limit"),
@@ -1218,6 +1516,62 @@ def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None
     assert model.model_validate({**sample, field: _CHAR * limit})
     with pytest.raises(ValidationError, match=f"at most {limit} characters"):
         model.model_validate({**sample, field: _CHAR * (limit + 1)})
+
+
+def _with_condition(text: str) -> dict[str, Any]:
+    edge = {"from": "a", "to": "b", "condition": text}
+    return {**SAMPLES["workflows"](), "edges": [edge]}
+
+
+def _with_required_input(text: str) -> dict[str, Any]:
+    contract: dict[str, Any] = {"inputs": {}, "outputs": {}}
+    contract["required_inputs"] = [text]
+    return _block(contract=contract)
+
+
+# Each capped text field: its model, a document that sets it, and the limit.
+TEXT_FIELDS: dict[str, tuple[type[BaseModel], Callable[[str], dict[str, Any]], int]] = {
+    "provider": (AuthoredLogicalModel, lambda text: _model_with(provider=text), 256),
+    "upstream_model": (
+        AuthoredLogicalModel,
+        lambda text: _model_with(upstream_model=text),
+        256,
+    ),
+    "tools": (
+        AuthoredAgent,
+        lambda text: {**SAMPLES["agents"](), "default_tool_scope": {"tools": [text]}},
+        256,
+    ),
+    "workspace_mode": (AuthoredBlock, lambda text: _block(workspace_mode=text), 256),
+    "required_inputs": (AuthoredBlock, _with_required_input, 256),
+    "condition": (AuthoredWorkflow, _with_condition, 4096),
+    "override_instructions": (
+        AuthoredBlock,
+        lambda text: _block(override_instructions=text),
+        65536,
+    ),
+}
+
+
+@pytest.mark.parametrize("field", sorted(TEXT_FIELDS))
+def test_text_caps_accept_the_limit_and_reject_one_more(field: str) -> None:
+    model, build, limit = TEXT_FIELDS[field]
+    assert model.model_validate(build(_CHAR * limit))
+    with pytest.raises(ValidationError, match=f"at most {limit} characters"):
+        model.model_validate(build(_CHAR * (limit + 1)))
+
+
+@pytest.mark.parametrize("kind", KIND_NAMES)
+def test_name_is_capped_at_256_characters_in_every_kind(kind: str) -> None:
+    model = DEFINITION_KINDS[kind]
+    assert model.model_validate({**SAMPLES[kind](), "name": _CHAR * 256})
+    with pytest.raises(ValidationError, match="at most 256 characters"):
+        model.model_validate({**SAMPLES[kind](), "name": _CHAR * 257})
+
+
+@pytest.mark.parametrize("field", ["workspace_mode", "override_instructions"])
+def test_optional_text_may_still_be_empty(field: str) -> None:
+    assert AuthoredBlock.model_validate(_block(**{field: ""}))
 
 
 def test_command_accepts_empty_elements_after_the_first() -> None:
@@ -1395,6 +1749,24 @@ def test_required_text_keeps_its_length_cap_and_inline_script_may_be_blank() -> 
             inline_script="",
         )
     )
+
+
+@pytest.mark.parametrize("names", [[""], [" \t"], ["a", "\n"]])
+def test_blank_required_inputs_are_rejected(names: list[str]) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        BlockContract.model_validate(
+            {"inputs": {}, "outputs": {}, "required_inputs": names}
+        )
+
+
+def test_repeated_required_inputs_are_rejected_with_their_position() -> None:
+    names = ["a", "b", "a"]
+    contract: dict[str, Any] = {"inputs": {}, "outputs": {}, "required_inputs": names}
+    assert _messages(BlockContract, contract) == [
+        "Value error, item 2 repeats an earlier item"
+    ]
+    contract["required_inputs"] = ["a", "A", "b"]
+    assert BlockContract.model_validate(contract).required_inputs == ["a", "A", "b"]
 
 
 # Repeated slugs

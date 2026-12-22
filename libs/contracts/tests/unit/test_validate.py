@@ -17,7 +17,16 @@ import pytest
 
 import contracts
 import contracts.validate
-from contracts.validate import MAX_NODES, _load_yaml, _sanitize, main
+from contracts.validate import (
+    MAX_KEY_CHARS,
+    MAX_NESTING,
+    MAX_NODES,
+    MAX_SCALAR_CHARS,
+    _load_yaml,
+    _LoadError,
+    _sanitize,
+    main,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "definitions"
 SUCCESS = re.compile(r"(\d+) file\(s\) valid")
@@ -84,7 +93,7 @@ def _assert_safe_lines(lines: list[str]) -> None:
 # Committed fixture trees
 
 
-@pytest.mark.parametrize(("name", "count"), [("good", 8), ("good-external", 2)])
+@pytest.mark.parametrize(("name", "count"), [("good", 9), ("good-external", 2)])
 def test_good_trees_exit_zero_with_a_success_line(
     capsys: pytest.CaptureFixture[str], name: str, count: int
 ) -> None:
@@ -350,6 +359,118 @@ def test_lone_surrogate_in_a_key_is_rejected_and_never_printed_raw(
         f"{tmp_path}/logical_models/m.yaml: line 1: text contains an invalid character"
     ]
     _assert_safe_lines(lines)
+
+
+# Escaped surrogate pairs. Escapes are built at run time from code points.
+
+ROCKET = chr(0x1F680)
+HIGH, LOW = chr(0xD83D), chr(0xDE80)
+
+
+def _escaped(text: str) -> bytes:
+    """Return ``text`` as JSON writes it, with each surrogate escaped."""
+    written = json.dumps(text)
+    assert written.isascii()
+    return written.encode()
+
+
+def test_a_json_document_with_an_emoji_passes(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    definition = {
+        "schema_version": 1,
+        "slug": "m",
+        "name": f"Launch {ROCKET}",
+        "deployments": [
+            {
+                "provider": "p",
+                "upstream_model": "u",
+                "extra_body": {ROCKET: [ROCKET, {"note": f"a{ROCKET}{ROCKET}b"}]},
+            }
+        ],
+    }
+    content = json.dumps(definition)
+    assert content.isascii()
+    _write(tmp_path, {"logical_models/m.yaml": content})
+    code, lines = _run(capsys, tmp_path)
+    assert (code, len(lines)) == (0, 1), lines
+    assert _load_yaml(content.encode()) == definition
+
+
+def test_an_escaped_and_a_raw_emoji_are_the_same_key() -> None:
+    content = b"{" + _escaped(ROCKET) + b": 1, " + ROCKET.encode() + b": 2}"
+    with pytest.raises(_LoadError, match="duplicate key"):
+        _load_yaml(content)
+
+
+def test_the_key_limit_counts_an_escaped_emoji_as_one_character() -> None:
+    # YAML allows a key at most 1,024 written characters, so only a part of it is
+    # escaped.
+    longest = ROCKET * 60 + "a" * (MAX_KEY_CHARS - 60)
+    assert _load_yaml(b"{" + _escaped(longest) + b": 1}") == {longest: 1}
+    with pytest.raises(_LoadError, match="mapping key is too long"):
+        _load_yaml(b"{" + _escaped(longest + ROCKET) + b": 1}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [HIGH, LOW, LOW + HIGH, HIGH + "a" + LOW, HIGH + ROCKET, ROCKET + LOW],
+    ids=["high", "low", "reversed", "split", "high-then-pair", "pair-then-low"],
+)
+def test_a_surrogate_without_its_partner_is_refused(text: str) -> None:
+    for content in (b"a: " + _escaped(text), b"{" + _escaped(text) + b": 1}"):
+        with pytest.raises(_LoadError, match="invalid character"):
+            _load_yaml(content)
+
+
+# Loader limits, at the limit and one past it
+
+
+def test_nesting_is_accepted_at_the_limit_and_refused_one_level_deeper() -> None:
+    # The top-level mapping is the first level.
+    lists = MAX_NESTING - 1
+    assert MAX_NESTING == 64
+    assert _load_yaml(b"a: " + b"[" * lists + b"]" * lists)
+    with pytest.raises(_LoadError, match="nesting is too deep"):
+        _load_yaml(b"a: " + b"[" * (lists + 1) + b"]" * (lists + 1))
+
+
+def test_a_number_is_accepted_at_the_scalar_limit_and_refused_one_digit_longer() -> (
+    None
+):
+    digits = "1" * MAX_SCALAR_CHARS
+    assert MAX_SCALAR_CHARS == 64
+    assert _load_yaml(f"a: {digits}".encode()) == {"a": int(digits)}
+    with pytest.raises(_LoadError, match="non-string scalar is too long"):
+        _load_yaml(f"a: {digits}1".encode())
+
+
+def test_an_unquoted_date_in_query_params_must_be_quoted(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    good = (FIXTURES / "good/logical_models/azure.yaml").read_text(encoding="utf-8")
+    assert 'api-version: "2026-01-01"' in good
+    content = good.replace('"2026-01-01"', "2026-01-01")
+    _write(tmp_path, {"logical_models/azure.yaml": content})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        f"{tmp_path}/logical_models/azure.yaml: line 9: dates must be quoted"
+    ]
+
+
+def test_a_tilde_in_a_file_name_is_printed_as_written(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _write(tmp_path, {"variants/a~b.yaml": b""})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [f"{tmp_path}/variants/a~b.yaml: top level must be a mapping"]
+
+
+def test_escaping_covers_exactly_the_characters_outside_printable_ascii() -> None:
+    assert _sanitize(" ~") == " ~"
+    assert _sanitize("\x1f\x7f\x80") == "\\x1f\\x7f\\x80"
 
 
 def test_file_name_with_newline_and_escape_is_neutralised(
@@ -639,6 +760,29 @@ def test_references_are_not_checked_when_a_file_is_invalid(
     code, lines = _run(capsys, tmp_path)
     assert code == 1
     assert lines == [f"{tmp_path}/variants/bad.yaml: top level must be a mapping"]
+
+
+def test_references_are_not_checked_when_a_slug_is_repeated(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    files = {"agents/a.yaml": _agent(logical_model="missing")}
+    _write(tmp_path, files)
+    _, lines = _run(capsys, tmp_path)
+    assert lines == [
+        f"{tmp_path}/agents/a.yaml: undeclared reference to logical_models/missing"
+    ]
+    _write(
+        tmp_path,
+        {"variants/x.yaml": _variant("same"), "variants/y.yaml": _variant("same")},
+    )
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        (
+            f"{tmp_path}/variants/y.yaml: duplicate slug same; "
+            f"first defined in {tmp_path}/variants/x.yaml"
+        )
+    ]
 
 
 def test_duplicate_slugs_are_per_kind(
@@ -1084,6 +1228,18 @@ def test_long_location_then_reason_is_shortened_from_the_front() -> None:
     assert len(shortened) <= 500
     assert shortened.startswith("...")
     assert shortened.endswith("key198.key199: Field required")
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["Field required", "forbidden secret-like key at api_key", "r" * 200],
+)
+def test_a_long_location_never_costs_the_reason(reason: str) -> None:
+    location = ".".join(f"key{i}" for i in range(200))
+    shortened = _sanitize(f"{location}: {reason}")
+    assert len(shortened) == 500
+    assert shortened.startswith("...")
+    assert shortened.endswith(f"key199: {reason}")
 
 
 @pytest.mark.parametrize("tail", range(440, 480, 4))

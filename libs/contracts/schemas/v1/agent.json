@@ -29,6 +29,7 @@
       "properties": {
         "tools": {
           "items": {
+            "maxLength": 256,
             "pattern": "[^ \\t\\r\\n]",
             "type": "string"
           },
@@ -78,6 +79,7 @@
       "type": "string"
     },
     "name": {
+      "maxLength": 256,
       "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"

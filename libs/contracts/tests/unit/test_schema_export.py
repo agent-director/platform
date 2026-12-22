@@ -132,7 +132,35 @@ def test_one_of_sits_on_the_node_and_transport_definitions() -> None:
         {"const": "http"},
     ]
     assert transport[0]["required"] == ["kind", "command"]
+    assert transport[0]["properties"]["query_params"] == {"maxProperties": 0}
+    assert "query_params" not in transport[1]["properties"]
     assert transport[1]["properties"]["command"] == {"type": "null"}
+
+
+def test_deployment_schema_requires_api_base_with_query_params() -> None:
+    deployment = _load("logical-model.json")["$defs"]["ModelDeployment"]
+    assert deployment["if"] == {
+        "properties": {"query_params": {"minProperties": 1}},
+        "required": ["query_params"],
+    }
+    assert deployment["then"] == {
+        "properties": {"api_base": {"not": {"type": "null"}}},
+        "required": ["api_base"],
+    }
+
+
+def test_both_query_params_fields_export_the_same_limits() -> None:
+    deployment = _load("logical-model.json")["$defs"]["ModelDeployment"]
+    transport = _load("integration.json")["$defs"]["IntegrationTransport"]
+    for owner in (deployment, transport):
+        assert owner["properties"]["query_params"] == {
+            "additionalProperties": {"maxLength": 2048, "type": "string"},
+            "default": {},
+            "maxProperties": 64,
+            "propertyNames": {"maxLength": 256, "pattern": r"[^ \t\r\n]"},
+            "title": "Query Params",
+            "type": "object",
+        }
 
 
 def test_workflow_edge_property_is_named_from() -> None:

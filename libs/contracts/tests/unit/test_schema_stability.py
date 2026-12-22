@@ -43,7 +43,15 @@ _PATTERN_NAMES = {
     f"^{ENDPOINT_URL_PATTERN}$": "endpoint-url",
     r"[^ \t\r\n]": "name",
 }
-_LIMITS = ("maxLength", "minLength", "maxItems", "minItems", "minimum", "maximum")
+_LIMITS = (
+    "maxLength",
+    "minLength",
+    "maxItems",
+    "minItems",
+    "maxProperties",
+    "minimum",
+    "maximum",
+)
 
 
 def _resolve(schema: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
@@ -114,7 +122,12 @@ def _collect(
         if isinstance(values, dict) and _resolve(schema, values):
             _collect(schema, values, f"{path}.*", False, found)
         if "propertyNames" in branch:
-            names = ",".join(sorted(branch["propertyNames"]["enum"]))
+            rule = branch["propertyNames"]
+            names = (
+                ",".join(sorted(rule["enum"]))
+                if "enum" in rule
+                else json.dumps(rule, sort_keys=True)
+            )
             found[path] += f" keys={names}"
 
 
@@ -132,13 +145,17 @@ def field_table(name: str) -> dict[str, str]:
 FIRST_ITEM = (
     r'prefixItems=[{"maxLength": 4096, "pattern": "[^ \\t\\r\\n]", "type": "string"}]'
 )
+QUERY_PARAMS = (
+    r'object maxProperties=64 default={} keys={"maxLength": 256, "pattern": '
+    r'"[^ \\t\\r\\n]"}'
+)
 IP_HOST_NOT = r"^https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
 
 PINNED: dict[str, dict[str, str]] = {
     "agent": {
         "default_tool_scope": "object required",
         "default_tool_scope.tools": "array required",
-        "default_tool_scope.tools[]": "string pattern=name",
+        "default_tool_scope.tools[]": "string pattern=name maxLength=256",
         "description": "string maxLength=2048 nullable",
         "instruction_profiles": "array default=[]",
         "instruction_profiles[]": "object",
@@ -147,7 +164,7 @@ PINNED: dict[str, dict[str, str]] = {
         ),
         "instruction_profiles[].profile": "string pattern=slug required",
         "logical_model": "string pattern=slug required",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
         "variants": "array uniqueItems default=[]",
@@ -161,37 +178,39 @@ PINNED: dict[str, dict[str, str]] = {
         "contract": "object required",
         "contract.inputs": "object required",
         "contract.outputs": "object required",
-        "contract.required_inputs": "array default=[]",
-        "contract.required_inputs[]": "string",
+        "contract.required_inputs": "array uniqueItems default=[]",
+        "contract.required_inputs[]": "string pattern=name maxLength=256",
         "description": "string maxLength=2048 nullable",
         "inline_script": "string maxLength=65536 nullable",
         "integrations": "array uniqueItems default=[]",
         "integrations[]": "string pattern=slug",
-        "name": "string pattern=name required",
-        "override_instructions": "string nullable",
+        "name": "string pattern=name maxLength=256 required",
+        "override_instructions": "string maxLength=65536 nullable",
         "override_logical_model": "string pattern=slug nullable",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
-        "workspace_mode": "string nullable",
+        "workspace_mode": "string maxLength=256 nullable",
     },
     "instruction-profile": {
         "body": "string pattern=name maxLength=65536 required",
         "category": "string enum=behaviors,domain,identity,imperatives,tools required",
         "description": "string maxLength=2048 nullable",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },
     "integration": {
         "description": "string maxLength=2048 nullable",
         "kind": "string enum=platform_mcp,sandbox_mcp required",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
         "transport": "object required",
         "transport.command": "array " + FIRST_ITEM + " maxItems=64 minItems=1 nullable",
         "transport.command[]": "string maxLength=4096",
         "transport.kind": "string enum=http,stdio required",
+        "transport.query_params": QUERY_PARAMS,
+        "transport.query_params.*": "string maxLength=2048",
         "transport.url": (
             "string pattern=endpoint-url not-pattern=" + IP_HOST_NOT + " nullable"
         ),
@@ -205,10 +224,12 @@ PINNED: dict[str, dict[str, str]] = {
         ),
         "deployments[].cache_enabled": "boolean nullable",
         "deployments[].extra_body": "object default={}",
-        "deployments[].provider": "string pattern=name required",
-        "deployments[].upstream_model": "string pattern=name required",
+        "deployments[].provider": "string pattern=name maxLength=256 required",
+        "deployments[].query_params": QUERY_PARAMS,
+        "deployments[].query_params.*": "string maxLength=2048",
+        "deployments[].upstream_model": "string pattern=name maxLength=256 required",
         "description": "string maxLength=2048 nullable",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },
@@ -223,7 +244,7 @@ PINNED: dict[str, dict[str, str]] = {
     },
     "variant": {
         "description": "string maxLength=2048 nullable",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "prompt_prefix": "string pattern=name maxLength=65536 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
@@ -232,10 +253,10 @@ PINNED: dict[str, dict[str, str]] = {
         "description": "string maxLength=2048 nullable",
         "edges": "array default=[]",
         "edges[]": "object",
-        "edges[].condition": "string nullable",
+        "edges[].condition": "string maxLength=4096 nullable",
         "edges[].from": "string pattern=slug required",
         "edges[].to": "string pattern=slug required",
-        "name": "string pattern=name required",
+        "name": "string pattern=name maxLength=256 required",
         "nodes": "array minItems=1 required",
         "nodes[]": "object",
         "nodes[].block": "string pattern=slug nullable",
@@ -246,6 +267,13 @@ PINNED: dict[str, dict[str, str]] = {
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },
+}
+
+# Mappings whose keys are data: the table lists their values under "*".
+MAPPINGS = {
+    "requires",
+    "deployments[].query_params",
+    "transport.query_params",
 }
 
 # Free-form values and keys: their contents are not fields.
@@ -264,7 +292,7 @@ def document_paths(value: Any, path: str = "") -> set[str]:
     found = {path} if path else set()
     if isinstance(value, dict):
         for key, child in value.items():
-            name = "*" if path == "requires" else key
+            name = "*" if path in MAPPINGS else key
             found |= document_paths(child, f"{path}.{name}".lstrip("."))
     elif isinstance(value, list):
         for child in value:
@@ -331,6 +359,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
             "kind": "http",
             "url": "https://api.example.com/mcp",
             "command": None,
+            "query_params": {"tenant": "example"},
         },
     },
     "logical-model": {
@@ -344,6 +373,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
                 "provider": "openai",
                 "upstream_model": "m1",
                 "api_base": "https://llama.models.svc.cluster.local:8443/v1",
+                "query_params": {"api-version": "2026-01-01"},
                 "cache_enabled": True,
                 "extra_body": {"seed_key": 1},
             }

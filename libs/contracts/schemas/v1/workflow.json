@@ -8,6 +8,7 @@
         "condition": {
           "anyOf": [
             {
+              "maxLength": 4096,
               "type": "string"
             },
             {
@@ -166,6 +167,7 @@
       "type": "array"
     },
     "name": {
+      "maxLength": 256,
       "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"

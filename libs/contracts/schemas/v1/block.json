@@ -21,10 +21,13 @@
         "required_inputs": {
           "default": [],
           "items": {
+            "maxLength": 256,
+            "pattern": "[^ \\t\\r\\n]",
             "type": "string"
           },
           "title": "Required Inputs",
-          "type": "array"
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [
@@ -189,6 +192,7 @@
       "uniqueItems": true
     },
     "name": {
+      "maxLength": 256,
       "pattern": "[^ \\t\\r\\n]",
       "title": "Name",
       "type": "string"
@@ -196,6 +200,7 @@
     "override_instructions": {
       "anyOf": [
         {
+          "maxLength": 65536,
           "type": "string"
         },
         {
@@ -231,6 +236,7 @@
     "workspace_mode": {
       "anyOf": [
         {
+          "maxLength": 256,
           "type": "string"
         },
         {

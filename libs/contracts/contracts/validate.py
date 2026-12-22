@@ -72,6 +72,7 @@ _YAML12_NUMBER = re.compile(
     r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+"
     r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
 )
+_SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 _BOOL_MESSAGE = "use true or false, or quote the value"
 _SINGLE_LETTER_BOOLEANS = frozenset({"y", "Y", "n", "N"})
 _NUMBER_MESSAGE = "use a plain decimal number, or quote the value"
@@ -79,6 +80,14 @@ _NUMBER_MESSAGE = "use a plain decimal number, or quote the value"
 
 class _LoadError(yaml.MarkedYAMLError):
     """A rejection with a fixed message that never echoes input."""
+
+
+def _join_surrogate_pairs(text: str) -> str:
+    """Join escaped surrogate pairs, as JSON writes characters above U+FFFF."""
+    return _SURROGATE_PAIR.sub(
+        lambda pair: pair[0].encode("utf-16-le", "surrogatepass").decode("utf-16-le"),
+        text,
+    )
 
 
 def _scalar_problem(node: yaml.ScalarNode) -> str | None:
@@ -143,6 +152,7 @@ class _StrictLoader(yaml.SafeLoader):
         finally:
             self._depth -= 1
         if isinstance(node, yaml.ScalarNode):
+            node.value = _join_surrogate_pairs(node.value)
             problem = _scalar_problem(node)
             if problem is not None:
                 raise _LoadError(problem=problem, problem_mark=node.start_mark)
@@ -179,7 +189,6 @@ def _load_yaml(data: bytes) -> object:
         loader.dispose()
 
 
-_LOCATION_THEN_REASON = re.compile(r"(\S+): (.{1,200})", re.DOTALL)
 _REASON_THEN_LOCATION = re.compile(r"(.{1,120}? at )(\S+)", re.DOTALL)
 
 
@@ -192,11 +201,6 @@ def _shorten(text: str) -> str:
     """
     if len(text) <= MAX_MESSAGE_CHARS:
         return text
-    match = _LOCATION_THEN_REASON.fullmatch(text)
-    if match:
-        location, reason = match.groups()
-        room = MAX_MESSAGE_CHARS - len(reason) - 5
-        return f"...{location[-room:]}: {reason}"
     match = _REASON_THEN_LOCATION.fullmatch(text)
     if match:
         head, location = match.groups()
