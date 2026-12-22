@@ -8,6 +8,7 @@ dependencies = [
     "agent-director-core",
     "agent-director-sandbox-exec",
     "agent-director-contracts",
+    "agent-director-db[ops]",
 ]
 
 [dependency-groups]
@@ -26,12 +27,13 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "tools"]
+pythonpath = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "libs/db", "tools"]
 testpaths = [
     "tests/unit",
     "apps/core/tests/unit",
     "apps/sandbox-exec/tests/unit",
     "libs/contracts/tests/unit",
+    "libs/db/tests/unit",
 ]
 norecursedirs = ["tests/integration", "node_modules", ".nx"]
 timeout = 120
@@ -50,12 +52,13 @@ extend-select = ["TID251"]
 "orchestrator".msg = "Control-plane orchestrator cannot be imported outside apps/core."
 "director".msg = "Control-plane director CLI cannot be imported outside apps/core."
 "sandbox_exec".msg = "Do not import in-sandbox daemon code outside apps/sandbox-exec."
+"agent_director_db".msg = "Database package agent_director_db cannot be imported by contracts or the sandbox daemon."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["TID251"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["contracts", "director", "orchestrator", "sandbox_exec", "scripts", "unified_api"]
+known-first-party = ["agent_director_db", "contracts", "director", "orchestrator", "sandbox_exec", "scripts", "unified_api"]
 
 [tool.uv]
 cache-dir = ".cache/uv"
@@ -63,12 +66,13 @@ override-dependencies = ["filelock>=4.2.1"]
 package = false
 
 [tool.uv.workspace]
-members = ["apps/core", "apps/sandbox-exec", "libs/contracts"]
+members = ["apps/core", "apps/sandbox-exec", "libs/contracts", "libs/db"]
 
 [tool.uv.sources]
 agent-director-core = { workspace = true }
 agent-director-sandbox-exec = { workspace = true }
 agent-director-contracts = { workspace = true }
+agent-director-db = { workspace = true }
 
 [tool.pyrefly]
 preset = "strict"
@@ -76,7 +80,7 @@ permissive-ignores = false
 type-ignore-unknown-tag-behavior = "no-effect"
 project-excludes = [".cache/**", ".venv/**", "node_modules/**", "apps/ui/**"]
 python-interpreter-path = ".venv/bin/python"
-search-path = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "tools", "tools/scripts"]
+search-path = [".", "apps/core", "apps/sandbox-exec", "libs/contracts", "libs/db", "tools", "tools/scripts"]
 check-unannotated-defs = true
 
 [tool.pyrefly.errors]

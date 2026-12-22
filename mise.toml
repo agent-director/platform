@@ -24,6 +24,7 @@ gh = "2.107.0"
 biome = "2.5.15"
 "github:redhat-et/ripwire" = "0.7.2"
 "github:temporalio/cli" = "1.10.2"
+"github:theseus-rs/postgresql-binaries" = "18.7.0"
 
 [settings]
 lockfile = true

@@ -22,6 +22,7 @@ from unified_api.settings import Settings
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROL_PLANE_MODULES = {"unified_api", "orchestrator", "director"}
 SANDBOX_MODULES = {"sandbox_exec"}
+DB_MODULES = {"agent_director_db"}
 
 
 def _imported_top_level_modules(py_file: Path) -> set[str]:
@@ -55,6 +56,7 @@ def _dist_to_top_level_modules() -> dict[str, set[str]]:
             norm = _normalize_dist_name(dist)
             mapping.setdefault(norm, set()).add(top_module)
     mapping.setdefault("agent-director-contracts", set()).add("contracts")
+    mapping.setdefault("agent-director-db", set()).add("agent_director_db")
     mapping.setdefault("agent-director-sandbox-exec", set()).add("sandbox_exec")
     mapping.setdefault("agent-director-core", set()).update(CONTROL_PLANE_MODULES)
     # FastAPI re-exports Starlette ASGI types as part of its core surface.
@@ -67,6 +69,28 @@ def test_contracts_never_imports_app_packages() -> None:
     forbidden = CONTROL_PLANE_MODULES | SANDBOX_MODULES
     files = _python_files_under("libs/contracts")
     assert files, "Expected Python files in libs/contracts"
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & forbidden
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+        )
+
+
+def test_contracts_and_sandbox_exec_never_import_db_package() -> None:
+    for rel_dir in ("libs/contracts", "apps/sandbox-exec"):
+        files = _python_files_under(rel_dir)
+        assert files, f"Expected Python files in {rel_dir}"
+        for py_file in files:
+            overlap = _imported_top_level_modules(py_file) & DB_MODULES
+            assert not overlap, (
+                f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+            )
+
+
+def test_db_package_never_imports_app_packages() -> None:
+    forbidden = CONTROL_PLANE_MODULES | SANDBOX_MODULES
+    files = _python_files_under("libs/db")
+    assert files, "Expected Python files in libs/db"
     for py_file in files:
         overlap = _imported_top_level_modules(py_file) & forbidden
         assert not overlap, (
@@ -102,6 +126,7 @@ def test_package_unit_tests_never_import_integration_harness() -> None:
         "apps/core/tests/unit",
         "apps/sandbox-exec/tests/unit",
         "libs/contracts/tests/unit",
+        "libs/db/tests/unit",
     ):
         files = _python_files_under(test_dir)
         assert files, f"Expected unit test files under {test_dir}"
@@ -135,6 +160,10 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
+        ("libs/contracts/contracts/schemas.py", "agent_director_db"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
+        ("libs/db/agent_director_db/engine.py", "unified_api"),
+        ("libs/db/agent_director_db/engine.py", "orchestrator"),
     ):
         result = subprocess.run(
             [
@@ -165,9 +194,12 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
     """Prevent the shared root .venv from masking undeclared per-package dependencies."""
     dist_map = _dist_to_top_level_modules()
     stdlib = set(sys.stdlib_module_names)
+    assert "alembic" in dist_map["alembic"]
+    assert "ruamel" in dist_map["ruamel-yaml"]
 
     packages = (
         ("libs/contracts", ("libs/contracts/contracts",), {"contracts"}),
+        ("libs/db", ("libs/db/agent_director_db",), {"agent_director_db"}),
         (
             "apps/sandbox-exec",
             ("apps/sandbox-exec/sandbox_exec",),
@@ -188,7 +220,10 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
         manifest = tomllib.loads((REPO_ROOT / pkg_dir / "pyproject.toml").read_text())
         declared_dists = {
             _normalize_dist_name(dep)
-            for dep in manifest["project"].get("dependencies", [])
+            for dep in [
+                *manifest["project"].get("dependencies", []),
+                *manifest["project"].get("optional-dependencies", {}).get("ops", []),
+            ]
         }
         allowed_modules = set(stdlib) | set(own_modules)
         for dist in declared_dists:
@@ -208,6 +243,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
 def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     project_files = {
         "contracts": REPO_ROOT / "libs/contracts/project.json",
+        "db": REPO_ROOT / "libs/db/project.json",
         "core": REPO_ROOT / "apps/core/project.json",
         "sandbox-exec": REPO_ROOT / "apps/sandbox-exec/project.json",
         "ui": REPO_ROOT / "apps/ui/project.json",
@@ -222,6 +258,13 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     }
 
     assert projects["contracts"].get("implicitDependencies", []) == []
+    assert projects["db"].get("implicitDependencies") == ["contracts"]
+    assert set(projects["db"]["targets"]) >= {
+        "lint",
+        "format-check",
+        "typecheck",
+        "test",
+    }
     for app_name in ("core", "sandbox-exec", "ui"):
         assert projects[app_name].get("implicitDependencies") == ["contracts"]
         assert set(projects[app_name]["targets"]) >= {"lint", "typecheck", "test"}

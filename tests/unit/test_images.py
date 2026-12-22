@@ -1,4 +1,5 @@
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -322,3 +323,33 @@ def test_vikunja_ships_the_licence_it_is_built_under() -> None:
         "COPY --from=builder /build/LICENSE /licenses/vikunja/LICENSE"
         in instructions(final, "COPY")
     )
+
+
+def test_uv_dockerfiles_copy_every_workspace_member() -> None:
+    root = Path(__file__).resolve().parents[2]
+    members = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["uv"]["workspace"]["members"]
+    assert members
+
+    dockerfiles = [
+        path
+        for path in sorted((root / "images").glob("*/Dockerfile"))
+        if "uv sync" in path.read_text(encoding="utf-8")
+    ]
+    assert dockerfiles
+    for dockerfile in dockerfiles:
+        text = dockerfile.read_text(encoding="utf-8")
+        for member in members:
+            copied = re.search(
+                rf"^COPY\s.*\b{re.escape(member)}/pyproject\.toml\b", text, re.MULTILINE
+            )
+            assert copied, f"{dockerfile.relative_to(root)} does not copy {member}"
+
+
+def test_images_never_reference_the_mise_postgresql_test_binaries() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for dockerfile in sorted((root / "images").glob("*/Dockerfile")):
+        text = dockerfile.read_text(encoding="utf-8")
+        assert "postgresql-binaries" not in text, dockerfile
+        assert "theseus-rs" not in text, dockerfile

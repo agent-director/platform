@@ -334,6 +334,22 @@ def test_mise_extract_version_uses_the_last_matching_rule(
     assert _mise_extract_version(rules, "github:temporalio/cli") == expected
 
 
+def test_postgresql_test_binaries_are_locked_and_capped_below_major_19() -> None:
+    version = _assert_mise_tool_locked("github:theseus-rs/postgresql-binaries")
+    assert version.split(".")[0] == "18"
+
+    rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))[
+        "packageRules"
+    ]
+    matching = [
+        rule
+        for rule in rules
+        if "theseus-rs/postgresql-binaries" in rule.get("matchPackageNames", [])
+    ]
+    assert matching, "renovate.json has no rule for theseus-rs/postgresql-binaries"
+    assert all(rule.get("allowedVersions") == "<19" for rule in matching)
+
+
 def test_dev_temporal_makefile_target_binds_loopback() -> None:
     _assert_mise_tool_locked("github:temporalio/cli")
     dev_temporal = subprocess.run(
@@ -1030,6 +1046,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
 
     project_paths = {
         "contracts": "libs/contracts",
+        "db": "libs/db",
         "core": "apps/core",
         "sandbox-exec": "apps/sandbox-exec",
         "ui": "apps/ui",
@@ -1046,7 +1063,14 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert {"lint", "format-check", "typecheck", "test", "build"} <= set(
         make_var("NX_CI_TARGETS")
     )
-    python_projects = ("core", "sandbox-exec", "contracts", "scripts", "repo-tests")
+    python_projects = (
+        "core",
+        "sandbox-exec",
+        "contracts",
+        "db",
+        "scripts",
+        "repo-tests",
+    )
     for name in python_projects:
         assert "ruff check" in targets[name]["lint"]["command"], name
         assert "ruff format --check" in targets[name]["format-check"]["command"], name
@@ -1069,11 +1093,13 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "apps/core/tests/unit",
         "apps/sandbox-exec/tests/unit",
         "libs/contracts/tests/unit",
+        "libs/db/tests/unit",
     }
     assert set(make_var("NX_PYTEST_PROJECTS")) == {
         "core",
         "sandbox-exec",
         "contracts",
+        "db",
         "repo-tests",
     }
     for name in make_var("NX_PYTEST_PROJECTS"):

@@ -9,6 +9,7 @@ COPY pyproject.toml uv.lock ./
 COPY apps/core/pyproject.toml ./apps/core/pyproject.toml
 COPY apps/sandbox-exec/pyproject.toml ./apps/sandbox-exec/pyproject.toml
 COPY libs/contracts/pyproject.toml ./libs/contracts/pyproject.toml
+COPY libs/db/pyproject.toml ./libs/db/pyproject.toml
 RUN uv sync --locked --python "${PYTHON_VERSION}" --package agent-director-core --no-install-workspace --no-dev && \
     rm -rf /opt/python/*/lib/python*/site-packages/pip* /opt/python/*/lib/python*/site-packages/setuptools* /opt/python/*/bin/pip* \
       /app/.venv/lib/python*/site-packages/temporalio/bridge/sdk-core/Cargo.lock

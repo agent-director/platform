@@ -383,6 +383,15 @@
       ],
       "groupName": "caddy",
       "minimumGroupSize": 2
+    },
+    {
+      "description": [
+        "Keep the PostgreSQL test binaries on major 18, matching the PostgreSQL 18 database the chart deploys."
+      ],
+      "matchPackageNames": [
+        "theseus-rs/postgresql-binaries"
+      ],
+      "allowedVersions": "<19"
     }
   ],
   "customManagers": [
