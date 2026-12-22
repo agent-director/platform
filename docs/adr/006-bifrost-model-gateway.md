@@ -64,7 +64,7 @@ v2.9.2 was the newest v2.9 release on 2026-12-21, 3.4 days after it was publishe
   - `principal` is the authenticated caller, a user or a workload.
   - `project` and `user` are set only for human requests: `user` is the platform user, and `project` is sent once the Unified API has checked that user's membership.
   - `claimed_project` and `run` are set only for workload requests. They are the workload's own claims, which the Unified API cannot confirm. `claimed_project` is sent only when it names an existing project.
-- Extra parameters come only from the catalog; any the client sends are dropped. They are taken from the last catalog revision that was fully applied to the gateway for that logical name, not from the newest one. When the resolved deployments have a non-empty `extra_body`, the Unified API adds those fields, never over one that is already set, and sends `x-bf-passthrough-extra-params: true`. Otherwise it does not send that header.
+- Extra parameters come only from the catalog; any the client sends are dropped. They are taken from a copy that the reconciler stores once a revision is fully applied to the gateway for that logical name, not from the newest catalog entry. When the resolved deployments have a non-empty `extra_body`, the Unified API adds those fields, never over one that is already set, and sends `x-bf-passthrough-extra-params: true`. Otherwise it does not send that header.
 - The Unified API calls Bifrost's inference routes with a virtual key: Bifrost's own API key for callers, which lists the providers and models it may use. Bifrost generates its value (I3), so the reconciler reads it through the management API and passes it to the proxy in memory.
 - The reconciler uses the admin credential. It runs inside the Unified API, so that process holds the credential too. This is not an isolation boundary.
 
@@ -499,7 +499,7 @@ This is follow-up work. None of it is in the repository yet.
 - Put only the secrets Bifrost needs in its environment, and mount no Kubernetes token. Do not give Prometheus the admin credential: open `/metrics` through `whitelisted_routes`, and limit who can reach the port with NetworkPolicy (A14).
 - Fail the Helm render when the encryption key is missing (A23), and keep a backup of it. Bifrost will not start on an existing database with a different key (A20). The intended recovery is an empty database that the reconciler refills. That also deletes the request log, which is in the same database, so export it first if it matters.
 - Mount the config file at `/app/data/config.json` (A24). Mount a writable volume at `/app/data`, with an `fsGroup` that lets user 1000 write to it, and keep the root filesystem read-only (G11).
-- Roll the gateway pod when a provider credential is added or rotated. Kubernetes does not restart a pod when a Secret behind an environment variable changes, so add a value or checksum annotation to the pod that changes on rotation.
+- Roll the gateway pod when a provider credential is added or rotated. Kubernetes does not restart a pod when a Secret behind an environment variable changes, so add a value or checksum annotation to the pod that changes on rotation. Remove a credential only after no deployment uses it and the reconciler has deleted its key, and roll the pod then too.
 - Allow for a slow start: 8.5 to 22.7 s was seen on an empty database.
 - Do not use `/health` for the liveness probe: a database outage would restart a gateway that still serves requests (G12). Using it for readiness removes the pod from the Service in the same case, so choose that deliberately.
 - Set a memory limit from A17 or A18, according to the datasheet size, and test it on our image. No limit was set in these runs.
@@ -513,7 +513,8 @@ First, set the Unified API to one replica with `Recreate`. The chart does not do
 
 *Identity:*
 
-- Derive a provider's name from its base type, `api_base`, `query_params`, and credential id: a hash after the `adp-` prefix. **Never change any of these on an existing provider.** Keys survive a provider update (source), so changing the host in place could send host A's key to host B. Create a new provider instead, and update in place only for other settings, such as timeouts.
+- Derive a provider's name from its base type, `api_base`, `query_params`, and credential id: a hash after the `adp-` prefix. **Never change any of these on an existing provider.** Keys survive a provider update (source), so changing the host in place could send host A's key to host B. Create a new provider instead, and update in place only for other settings, such as timeouts. The one exception is repair: if a provider's settings no longer match its name, restore them with one full update, which returns the key to its own host.
+- Name each key after its provider, not its credential. Key names are unique across all providers (G9), and two providers can share a credential, for example while a host changes.
 - Refuse a deployment whose host is not listed for its credential.
 - Give every object the name prefix `adp-`, and every object that has a description `managed-by=agent-director` (G9).
 - Rule names are not unique (G9), so group owned rules by name on each run. If there are several, keep the one with the lowest priority number, which is the one Bifrost uses (I5), and delete the others. Use its `id` for calls. Delete owned rules that are not in the catalog.
@@ -521,11 +522,11 @@ First, set the Unified API to one replica with `Recreate`. The chart does not do
 
 *Write order and failures:*
 
-- Write in this order: new providers, their keys, the virtual key with old and new grants together, the rules, the virtual key with only the grants still needed, and then delete unused keys and providers. Grants are one list that each update replaces (I2). A rule whose provider or model is not granted answers from its fallback without an error (B13), so alert on `policy_provider_blocked` and `policy_model_blocked`.
+- Write in this order: new providers, their keys, the virtual key with old and new grants together, the rules, the virtual key with only the grants still needed, and then delete unused keys and providers. Grants are one list that each update replaces (I2). A grant, key, or provider is still needed while any rule in Bifrost refers to it, including an old rule kept because a change failed, so work that out from Bifrost's rules and not from the catalog. A rule whose provider or model is not granted answers from its fallback without an error (B13), so alert on `policy_provider_blocked` and `policy_model_blocked`.
 - If a provider or key write fails, skip every grant and rule change that depends on it, and leave the old rule and provider in place. Report the logical model as not applied, and continue with unrelated objects.
-- After any 500, repeat the write even if the lists already match, as an update if the object exists (I4). After every write and delete, list the objects and repeat what does not match. `GET /api/governance/virtual-keys?from_memory=true` shows the running virtual keys.
-- Never restart the gateway from the reconciler. Report "gateway restart required" when repeating a write fails, or when a key needs a variable that the gateway does not have yet (F2).
-- Record a logical name's catalog revision after its rule write succeeds, or once everything already matches. A change to `extra_body` alone needs no write. The proxy uses it (see [Request path](#request-path)).
+- After any 500, repeat the write even if the lists already match, as an update if the object exists (I4). After every write and delete, list the objects and repeat what does not match. `GET /api/governance/virtual-keys?from_memory=true` shows the running virtual keys. On the first run after the Unified API starts, write the rules and the virtual key once even if they match, before storing a revision or deleting anything: an earlier 500 may have been lost in the restart.
+- Never restart the gateway from the reconciler. Report "gateway restart required" when repeating a write fails, or when a key needs a variable that the gateway does not have. A new key is then refused (F2). An existing one keeps its reference but reads back with an empty value, and Bifrost skips it (source).
+- After a logical name's rule write succeeds, or once everything already matches, store its catalog revision and the `extra_body` that goes with it in the platform database. The proxy reads that copy (see [Request path](#request-path)), so a restart or a failed change does not send new fields to old deployments.
 - Set the HTTP timeout for provider and key writes above 15 s (I11). Treat a 404 on any delete as success (I10).
 
 *Values that are easy to get wrong:*
@@ -556,7 +557,7 @@ First, set the Unified API to one replica with `Recreate`. The chart does not do
 - Do not give an in-cluster model an OpenAI model name. If prompt caching were on for it by mistake, Bifrost would add a field the server may not accept (E12).
 - Join fallback rows by `parent_request_id`; each hop is logged separately.
 - The logical name is not a metrics label. Use `routing_rule_name`, and derive it from the logical name.
-- Give each custom provider a datasheet row or a price override, or its cost stays empty (G8).
+- Give each custom provider a price override (`PUT /api/models/datasheet/overrides`), or its cost stays empty (G8). A datasheet row cannot be prepared, because the provider's name is a hash. The reconciler writes the override before the rule and checks it on every run. Where the price comes from is decided with that change.
 - Round costs where they are stored. A consumer with a fixed number of decimals has to choose that number itself, because Bifrost has none (G16).
 
 ### Requirements that change
