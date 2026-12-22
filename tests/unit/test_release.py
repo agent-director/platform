@@ -7,7 +7,7 @@ import itertools
 import json
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -4112,3 +4112,573 @@ def test_notes_cannot_write_into_a_missing_directory(
         root=repo,
     )
     assert code == 1
+
+
+# --- tag-state, images-equal and build-status ----------------------------------
+
+PLATFORM = "agent-director/platform"
+NOT_FOUND = "gh: Not Found (HTTP 404)\n"
+
+
+class FakeApi:
+    """A fake `gh api` that answers exact endpoint paths and fails on any other."""
+
+    def __init__(self) -> None:
+        self.answers: dict[str, tuple[int, str, str]] = {}
+        self.calls: list[list[str]] = []
+
+    def answer(self, path: str, out: str = "", *, err: str = "", rc: int = 0) -> None:
+        self.answers[path] = (rc, out, err)
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        assert list(argv[:2]) == ["gh", "api"], argv
+        assert argv[2] in self.answers, f"unexpected endpoint {argv[2]}"
+        code, out, err = self.answers[argv[2]]
+        return subprocess.CompletedProcess(list(argv), code, out, err)
+
+    def paths(self) -> list[str]:
+        return [call[2] for call in self.calls]
+
+
+@pytest.fixture
+def platform_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", PLATFORM)
+
+
+TAG = f"repos/{PLATFORM}/git/ref/tags/v0.0.1"
+RELEASE = f"repos/{PLATFORM}/releases/tags/v0.0.1"
+TAG_COMMIT = f"repos/{PLATFORM}/commits/tags/v0.0.1"
+RELEASED_COMMIT = "a" * 40
+
+
+def tag_api(
+    *, tag: str | None = None, release: str | None = None, commit: str | None = None
+) -> FakeApi:
+    """Fake API with the tag, Release and tag commit it is given; the rest is 404."""
+    api = FakeApi()
+    for path, value in ((TAG, tag), (RELEASE, release), (TAG_COMMIT, commit)):
+        if value is None:
+            api.answer(path, err=NOT_FOUND, rc=1)
+        else:
+            api.answer(path, value)
+    return api
+
+
+def run_tag_state(
+    capsys: pytest.CaptureFixture[str], api: FakeApi, commit: str = RELEASED_COMMIT
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(["tag-state", "0.0.1", "--commit", commit], runner=api)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def pointing(commit: str = RELEASED_COMMIT, *, released: bool = False) -> FakeApi:
+    return tag_api(
+        tag="refs/tags/v0.0.1\n",
+        release="v0.0.1\n" if released else None,
+        commit=commit + "\n",
+    )
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("api", "state", "code"),
+    [
+        (tag_api(), "absent", 0),
+        (pointing(), "resumable", 0),
+        (pointing(released=True), "released", 1),
+        (pointing("b" * 40), "conflict", 1),
+        # A tag at another commit is a conflict whether or not a Release exists.
+        (pointing("b" * 40, released=True), "conflict", 1),
+        # A Release without a tag is never resumable.
+        (tag_api(release="v0.0.1\n"), "released", 1),
+    ],
+    ids=["absent", "resumable", "released", "conflict", "conflict-released", "no-tag"],
+)
+def test_tag_state_prints_exactly_one_state(
+    capsys: pytest.CaptureFixture[str], api: FakeApi, state: str, code: int
+) -> None:
+    result = run_tag_state(capsys, api)
+    assert result[:2] == (code, f"{state}\n")
+    # An exit 1 still prints the state, and says why on one stderr line.
+    assert (result[2] == "") == (code == 0)
+    assert result[2].count("\n") == (0 if code == 0 else 1)
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_resolves_the_tag_only_through_the_tag_namespace(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    api = pointing()
+    assert run_tag_state(capsys, api)[0] == 0
+    assert api.paths() == [TAG, RELEASE, TAG_COMMIT]
+    assert [call[3:] for call in api.calls] == [
+        ["--jq", ".ref"],
+        ["--jq", ".tag_name"],
+        ["--jq", ".sha"],
+    ]
+    # `commits/v0.0.1` would also match a branch of that name.
+    assert not any("commits/v" in path for path in api.paths())
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_does_not_resolve_a_tag_that_does_not_exist(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    api = tag_api()
+    assert run_tag_state(capsys, api)[:2] == (0, "absent\n")
+    assert TAG_COMMIT not in api.paths()
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("endpoint", [TAG, RELEASE, TAG_COMMIT])
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "gh: Server Error (HTTP 500)\n",
+        "gh: Bad Gateway (HTTP 502)\n",
+        "gh: Forbidden (HTTP 403)\n",
+        "HTTP 404\n",
+        "gh: Not Found\n",
+        "gh: Not Found (HTTP 404) behind a proxy\n",
+        "dial tcp: lookup api.github.com: no such host\n",
+        "",
+    ],
+)
+def test_tag_state_treats_only_http_404_as_not_found(
+    capsys: pytest.CaptureFixture[str], endpoint: str, stderr: str
+) -> None:
+    api = pointing(released=True)
+    api.answer(endpoint, err=stderr, rc=1)
+    code, out, err = run_tag_state(capsys, api)
+    # No state is printed, so no caller can mistake the failure for one.
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ") and err.count("\n") == 1
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_not_found_is_the_status_line_whatever_comes_before(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    api = FakeApi()
+    for path in (TAG, RELEASE):
+        api.answer(path, err="note\ngh: Not Found (HTTP 404)\n", rc=1)
+    assert run_tag_state(capsys, api)[:2] == (0, "absent\n")
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("endpoint", "output"),
+    [
+        (TAG, "refs/tags/v0.0.2\n"),
+        (TAG, ""),
+        (RELEASE, "v0.0.2\n"),
+        (RELEASE, "\n"),
+        (TAG_COMMIT, ""),
+        (TAG_COMMIT, "\n"),
+        (TAG_COMMIT, "A" * 40 + "\n"),
+        (TAG_COMMIT, "a" * 39 + "\n"),
+        (TAG_COMMIT, RELEASED_COMMIT + "\n::set-output name=x::y\n"),
+        (TAG_COMMIT, RELEASED_COMMIT + "x\n"),
+    ],
+)
+def test_tag_state_rejects_an_answer_that_is_not_what_was_asked_for(
+    capsys: pytest.CaptureFixture[str], endpoint: str, output: str
+) -> None:
+    api = pointing(released=True)
+    api.answer(endpoint, output)
+    code, out, err = run_tag_state(capsys, api)
+    assert (code, out) == (1, "")
+    assert err.count("\n") == 1 and "\r" not in err
+    assert not err.removeprefix("release: ").startswith("::")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_error_text_stays_on_one_inert_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    api = pointing()
+    api.answer(RELEASE, err="boom\r\n::error::injected (HTTP 500)\n", rc=1)
+    code, out, err = run_tag_state(capsys, api)
+    assert (code, out) == (1, "")
+    assert err.count("\n") == 1 and "\r" not in err
+    assert "::error::injected" in err and not err.startswith("::")
+
+
+@pytest.mark.parametrize("repository", [None, "", "agent-director", "a/b/c", "a b/c"])
+def test_tag_state_needs_a_valid_repository(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    repository: str | None,
+) -> None:
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    if repository is not None:
+        monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    api = FakeApi()
+    code, out, err = run_tag_state(capsys, api)
+    assert (code, out) == (1, "")
+    assert "GITHUB_REPOSITORY" in err
+    assert api.calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["tag-state", "1.0", "--commit", RELEASED_COMMIT],
+        ["tag-state", "v0.0.1", "--commit", RELEASED_COMMIT],
+        ["tag-state", "0.0.1\n", "--commit", RELEASED_COMMIT],
+        ["tag-state", "0.0.1"],
+        ["tag-state", "0.0.1", "--commit", "A" * 40],
+        ["tag-state", "0.0.1", "--commit", RELEASED_COMMIT + "\n"],
+        ["tag-state", "0.0.1", "--commit", "a" * 39],
+    ],
+)
+def test_tag_state_arguments_are_usage_errors(arguments: list[str]) -> None:
+    api = FakeApi()
+    with pytest.raises(SystemExit) as raised:
+        release.main(arguments, runner=api)
+    assert raised.value.code == 2
+    assert api.calls == []
+
+
+def write_plan(root: Path, name: str, images: Sequence[dict[str, object]]) -> Path:
+    return write_json(root, name, list(images))
+
+
+def run_images_equal(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    first: Sequence[dict[str, object]],
+    second: Sequence[dict[str, object]],
+) -> tuple[int, str, str]:
+    paths = [write_plan(root, "a.json", first), write_plan(root, "b.json", second)]
+    capsys.readouterr()
+    code = release.main(["images-equal", *map(str, paths)], root=root)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_images_equal_accepts_the_same_plan_in_any_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = [image_entry("relay"), image_entry("ateapi", "1.0.1")]
+    assert run_images_equal(tmp_path, capsys, plan, plan[::-1]) == (0, "", "")
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"digest": image_digest("other")}, "relay differs in digest"),
+        ({"placeholder": True}, "relay differs in placeholder"),
+        ({"upstream": "1.0.1"}, "relay differs in upstream"),
+        (
+            {"digest": image_digest("other"), "placeholder": True},
+            "relay differs in digest, placeholder",
+        ),
+    ],
+)
+def test_images_equal_names_the_field_that_differs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, object],
+    expected: str,
+) -> None:
+    first = [image_entry("relay"), image_entry("unified-api")]
+    second = [{**image_entry("relay"), **change}, image_entry("unified-api")]
+    code, out, err = run_images_equal(tmp_path, capsys, first, second)
+    assert (code, out) == (1, "")
+    assert expected in err and "unified-api" not in err
+
+
+def test_images_equal_names_every_image_that_is_in_only_one_plan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = [image_entry("relay"), image_entry("only-first")]
+    second = [image_entry("relay"), image_entry("only-second")]
+    code, _, err = run_images_equal(tmp_path, capsys, first, second)
+    assert code == 1
+    assert "only-first is only in the first plan" in err
+    assert "only-second is only in the second plan" in err
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        [],
+        [{"name": "relay"}],
+        [{**image_entry("relay"), "digest": "sha256:abc"}],
+        [{**image_entry("relay"), "extra": 1}],
+        [image_entry("relay"), image_entry("relay")],
+        [{**image_entry("relay"), "name": "Relay\n::error::x"}],
+    ],
+)
+@pytest.mark.parametrize("position", [0, 1])
+def test_images_equal_validates_both_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    broken: list[dict[str, object]],
+    position: int,
+) -> None:
+    plans = [[image_entry("relay")], [image_entry("relay")]]
+    plans[position] = broken
+    code, out, err = run_images_equal(tmp_path, capsys, *plans)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ") and err.count("\n") == 1
+
+
+def test_images_equal_fails_on_a_missing_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    existing = write_plan(tmp_path, "a.json", [image_entry("relay")])
+    code = release.main(
+        ["images-equal", str(existing), str(tmp_path / "missing.json")], root=tmp_path
+    )
+    assert code == 1
+    assert capsys.readouterr().err.startswith("release: ")
+
+
+def test_images_equal_needs_two_files() -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main(["images-equal", "a.json"])
+    assert raised.value.code == 2
+
+
+RUNS = f"repos/{PLATFORM}/actions/workflows/build-push.yml/runs?event=push&branch=main&per_page=100"
+
+
+def jobs_path(run_id: int) -> str:
+    return f"repos/{PLATFORM}/actions/runs/{run_id}/jobs?per_page=100"
+
+
+def build_run(
+    head: str, run_id: int, status: str = "completed", conclusion: str | None = None
+) -> dict[str, object]:
+    return {"id": run_id, "head_sha": head, "status": status, "conclusion": conclusion}
+
+
+def build_job(name: str, conclusion: str = "success") -> dict[str, object]:
+    return {"name": name, "conclusion": conclusion}
+
+
+def build_api(
+    runs: Sequence[dict[str, object]],
+    jobs: Mapping[int, Sequence[Sequence[dict[str, object]]]] | None = None,
+) -> FakeApi:
+    """A fake API with the push runs, and for each run its jobs split into pages."""
+    api = FakeApi()
+    api.answer(RUNS, json.dumps({"total_count": len(runs), "workflow_runs": runs}))
+    for run_id, pages in (jobs or {}).items():
+        api.answer(
+            jobs_path(run_id),
+            json.dumps(
+                [{"total_count": len(page), "jobs": list(page)} for page in pages]
+            ),
+        )
+    return api
+
+
+def run_build_status(
+    root: Path, capsys: pytest.CaptureFixture[str], sha: str, api: FakeApi
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(["build-status", sha], root=root, runner=api)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending"])
+def test_build_status_reports_a_build_that_is_still_running(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    api = build_api([build_run(chain[2], 7, status)])
+    assert run_build_status(repo, capsys, chain[2], api) == (
+        0,
+        "build still running, wait for run 7, then re-dispatch\n",
+        "",
+    )
+    assert api.paths() == [RUNS]
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_reports_a_build_that_succeeded(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = build_api([build_run(chain[2], 7, conclusion="success")])
+    assert run_build_status(repo, capsys, chain[2], api) == (
+        0,
+        "build succeeded, the image or attestation check itself failed\n",
+        "",
+    )
+    assert api.paths() == [RUNS]
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_names_the_failed_jobs_and_the_way_to_recover(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pages = [
+        [build_job("build (relay)"), build_job("scan (ateapi)", "failure")],
+        [build_job("scan (unified-api)", "failure"), build_job("skipped", "skipped")],
+    ]
+    api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, err) == (0, "")
+    assert out == (
+        "build failed in `scan (ateapi)`, `scan (unified-api)`; re-run failed jobs on "
+        "run 7 (all jobs if it is older than 7 days); if the scan fails again, "
+        "this version can't be released\n"
+    )
+    # Every page of jobs is read: a batch has more than the 100 of the first page.
+    assert api.calls[1] == ["gh", "api", jobs_path(7), "--paginate", "--slurp"]
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_build_status_treats_every_unsuccessful_end_as_failed(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], conclusion: str
+) -> None:
+    jobs = {7: [[build_job("scan", conclusion)]]}
+    api = build_api([build_run(chain[2], 7, conclusion=conclusion)], jobs)
+    out = run_build_status(repo, capsys, chain[2], api)[1]
+    assert out.startswith("build failed in `scan`; re-run failed jobs on run 7")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_without_a_failed_job_still_says_failed(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = build_api([build_run(chain[2], 7, conclusion="startup_failure")], {7: [[]]})
+    out = run_build_status(repo, capsys, chain[2], api)[1]
+    assert out.startswith("build failed in no job; re-run failed jobs on run 7")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_caps_a_long_list_of_failed_jobs(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pages = [[build_job(f"scan {n}", "failure") for n in range(14)]]
+    api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
+    out = run_build_status(repo, capsys, chain[2], api)[1]
+    assert "`scan 9`, and 4 more;" in out and "`scan 10`" not in out
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_keeps_job_names_inert(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = "scan\r\n::error::injected @user [x](https://example.com) `tick`"
+    pages = [[build_job(name, "failure")]]
+    api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, err) == (0, "")
+    assert out.count("\n") == 1 and "\r" not in out
+    assert not out.startswith("::")
+    assert release.md_code(name.replace("\r\n", "  ")) in out
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_picks_the_batch_run_that_covers_the_release_commit(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A merge-queue batch is built by one run keyed to its head, a descendant of SHA.
+    api = build_api([build_run(chain[3], 9, "in_progress")])
+    out = run_build_status(repo, capsys, chain[1], api)[1]
+    assert out == "build still running, wait for run 9, then re-dispatch\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_prefers_the_oldest_commit_and_then_the_newest_run(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = [
+        build_run(chain[3], 30, conclusion="success"),
+        build_run(chain[2], 20, "in_progress"),
+        build_run(chain[2], 25, "queued"),
+        build_run(chain[1], 10, conclusion="success"),
+    ]
+    # chain[1] is the release commit, so its own run is the oldest candidate.
+    out = run_build_status(repo, capsys, chain[1], build_api(runs))[1]
+    assert out == "build succeeded, the image or attestation check itself failed\n"
+    out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
+    assert out == "build still running, wait for run 25, then re-dispatch\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_ignores_runs_that_cannot_have_built_the_commit(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = [
+        # Older than SHA, and a commit that is not on origin/main at all.
+        build_run(chain[1], 1, "in_progress"),
+        build_run(chain[4], 2, "in_progress"),
+        build_run("f" * 40, 3, "in_progress"),
+    ]
+    out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
+    assert out == f"no push run found for {chain[2]}\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_reports_no_run_for_a_sha_that_is_not_on_origin_main(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = build_api([build_run(chain[4], 2, "in_progress")])
+    out = run_build_status(repo, capsys, chain[4], api)[1]
+    assert out == f"no push run found for {chain[4]}\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("runs", [[], [{"id": True, "head_sha": "x", "status": "x"}]])
+def test_build_status_reports_no_run_when_there_is_none(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    runs: list[dict[str, object]],
+) -> None:
+    out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
+    assert out == f"no push run found for {chain[2]}\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("returncode", "listing", "stderr"),
+    [
+        (0, "not json", ""),
+        (0, "[]", ""),
+        (0, '{"workflow_runs": 1}', ""),
+        (1, "", "gh: Server Error (HTTP 500)\n"),
+        (1, "", NOT_FOUND),
+    ],
+)
+def test_build_status_fails_when_the_api_answer_is_unusable(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    returncode: int,
+    listing: str,
+    stderr: str,
+) -> None:
+    api = FakeApi()
+    api.answer(RUNS, listing, err=stderr, rc=returncode)
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, out) == (1, "")
+    assert err.startswith("release: ")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_fails_when_the_jobs_cannot_be_read(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = build_api([build_run(chain[2], 7, conclusion="failure")])
+    api.answer(jobs_path(7), err="gh: Server Error (HTTP 500)\n", rc=1)
+    code, out, _ = run_build_status(repo, capsys, chain[2], api)
+    assert (code, out) == (1, "")
+
+
+@pytest.mark.parametrize("sha", ["a" * 39, "A" * 40, "a" * 40 + "\n"])
+def test_build_status_needs_a_full_sha(sha: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        release.main(["build-status", sha], runner=FakeApi())
+    assert raised.value.code == 2

@@ -3,9 +3,10 @@
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -324,6 +325,7 @@ REQUIRED_WORKFLOWS = {
     "_build-scan.yml",
     "_build-scan-push.yml",
     "release-prepare.yml",
+    "release-promote.yml",
 }
 
 
@@ -357,6 +359,8 @@ def test_release_workflows_disable_mise_cache(path: Path) -> None:
 @pytest.mark.parametrize("path", discover(NO_CACHE_WORKFLOWS), ids=lambda p: p.name)
 def test_release_workflows_use_no_actions_cache(path: Path) -> None:
     assert [s for s in workflow_steps(path) if uses_action(s, "actions/cache")] == []
+    # The vulnerability databases are downloaded fresh, never restored under a key.
+    assert "trivy-db-" not in path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
@@ -395,7 +399,10 @@ SCRIPT_PREFIX = f"{MISE_PREFIX}uv run --no-project tools/scripts/"
 UNWRAPPED_TOOL = re.compile(
     rf"(?<!{re.escape(MISE_PREFIX)})(?<![\w./-])"
     r"(?:gh (?:api|pr|release|attestation|run|issue)"
-    r"|crane (?:digest|tag|config|manifest))\b"
+    r"|crane (?:auth|digest|tag|config|manifest)"
+    r"|trivy (?:image|fs|convert)"
+    r"|uv (?:run|sync|lock)"
+    r"|jq (?:-[a-z]+|length))\b"
 )
 UNWRAPPED_SCRIPT = re.compile(rf"(?<!{re.escape(SCRIPT_PREFIX)})release\.py")
 
@@ -472,6 +479,93 @@ def test_app_token_steps_authenticate_with_oidc(path: Path) -> None:
             assert {"private-key", "app-id", "skip-token-revoke"}.isdisjoint(inputs)
             assert "id-token" in job["permissions"]
             assert job["permissions"]["id-token"] == "write"
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_jobs_never_hold_contents_write(path: Path) -> None:
+    # Writes to contents go through an App token that one step receives.
+    for name, job in workflow_jobs(path).items():
+        assert job["permissions"].get("contents") == "read", name
+        assert "write-all" not in str(job["permissions"]), name
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_workflows_hold_no_personal_or_stored_credentials(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    # deploy.sh turns GH_PAT into an in-cluster pull secret.
+    for forbidden in ("GH_PAT", "GH_USER", "secrets.", "persist_github_token"):
+        assert forbidden not in text, forbidden
+    assert [
+        step
+        for step in workflow_steps(path)
+        if uses_action(step, "jdx/mise-action@")
+        and "persist_github_token" in step.get("with", {})
+    ] == []
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_run_blocks_name_the_main_branch_only_by_its_full_ref(path: Path) -> None:
+    """`origin/main` is looked up in refs/tags first, so a tag of that name wins."""
+    runs = [code_lines(s["run"]) for s in workflow_steps(path) if "run" in s]
+    assert [
+        run for run in runs if re.search(r"(?<!refs/remotes/)origin/main", run)
+    ] == []
+
+
+COMMIT_ENDPOINT = re.compile(r"/commits/(\S*)")
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_commits_are_read_only_through_qualified_refs_or_ids(path: Path) -> None:
+    """A branch named like a tag would answer `commits/v1.2.3`; neither form can be shadowed."""
+    endpoints = [
+        endpoint
+        for step in workflow_steps(path)
+        if "run" in step
+        for endpoint in COMMIT_ENDPOINT.findall(code_lines(step["run"]))
+    ]
+    allowed = ('heads/main"', 'tags/v$VERSION"', "$OID")
+    assert [e for e in endpoints if not e.startswith(allowed)] == []
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_artifacts_are_overwritable_and_kept_for_30_days(path: Path) -> None:
+    uploads = [
+        s for s in workflow_steps(path) if uses_action(s, "actions/upload-artifact@")
+    ]
+    for step in uploads:
+        assert step["with"]["overwrite"] is True, step["name"]
+        assert step["with"]["retention-days"] == 30, step["name"]
+
+
+@pytest.mark.parametrize("path", discover(RELEASE_WORKFLOWS), ids=lambda p: p.name)
+def test_release_workflows_pass_a_repository_to_every_gh_pr_and_release(
+    path: Path,
+) -> None:
+    """The workspace may not be a git repository, so gh cannot infer one."""
+    lines = [
+        line
+        for step in workflow_steps(path)
+        if "run" in step
+        for line in code_lines(step["run"]).splitlines()
+        if re.search(r"gh (pr|release) ", line)
+    ]
+    assert lines
+    assert [line for line in lines if '--repo "$GITHUB_REPOSITORY"' not in line] == []
+
+
+def test_the_two_apps_use_different_client_ids_and_no_stored_secret() -> None:
+    prepare = (WORKFLOWS / "release-prepare.yml").read_text(encoding="utf-8")
+    promote = (WORKFLOWS / "release-promote.yml").read_text(encoding="utf-8")
+    assert "vars.RELEASE_PREPARE_APP_CLIENT_ID" in prepare
+    assert "vars.RELEASE_APP_CLIENT_ID" in promote
+    # Neither workflow may name the other App's variable: the prepare App has no tag
+    # authority, and the release App must stay behind the release environment.
+    assert "RELEASE_APP_" not in prepare
+    assert "RELEASE_PREPARE_" not in promote
+    for text in (prepare, promote):
+        assert "secrets." not in text
+        assert "private-key" not in text
 
 
 def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
@@ -704,17 +798,28 @@ def test_release_prepare_cleanup_runs_after_a_failure_once_the_branch_exists() -
 
 
 # The scripts themselves run under stub tools: the stubs record each call and answer
-# from rules, so what the script does with a result is what is tested.
+# from rules, so what the script does with a result is what is tested. Only mise and the
+# tools the runner provides are on the PATH; every pinned tool sits behind `mise exec`,
+# so a script that calls one directly fails.
 STUB_TOOL = """#!__PYTHON__
 import json
 import os
 import sys
 
 args = sys.argv[1:]
-stdin = sys.stdin.read() if "--input" in args else ""
+reads = "--input" in args or "--password-stdin" in args or os.environ.get("STUB_READ_STDIN")
+stdin = sys.stdin.read() if reads else ""
 tool = os.path.basename(sys.argv[0])
+entry = {
+    "tool": tool,
+    "args": args,
+    "stdin": stdin,
+    "cwd": os.getcwd(),
+    "token_seen": os.environ.get("GH_TOKEN") == os.environ.get("STUB_EXPECT_TOKEN"),
+    "docker_config": os.environ.get("DOCKER_CONFIG"),
+}
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"tool": tool, "args": args, "stdin": stdin}) + "\\n")
+    log.write(json.dumps(entry) + "\\n")
 line = " ".join(args)
 with open(os.environ["STUB_RULES"], encoding="utf-8") as handle:
     rules = json.load(handle)
@@ -733,11 +838,22 @@ tool=$1
 shift
 exec "$STUB_BIN/$tool" "$@"
 """
+# `date +%s` answers STUB_NOW, so the age of a timestamp can be tested at its bounds.
+STUB_DATE = """#!/bin/bash
+if [[ $* == +%s && -n ${STUB_NOW:-} ]]; then
+  echo "$STUB_NOW"
+else
+  exec /bin/date "$@"
+fi
+"""
 REPO = "agent-director/platform"
 SHA = "a" * 40
 OID = "b" * 40
 PR_URL = f"https://github.com/{REPO}/pull/7"
 SECRET = "ghs_secret_token"
+# Tools a runner provides; every other tool is reached through `mise exec`.
+RUNNER_TOOLS = ("docker", "make")
+MISE_TOOLS = ("gh", "uv", "crane", "trivy")
 
 
 @dataclass
@@ -749,6 +865,8 @@ class StepRun:
     calls: list[dict[str, Any]]
     workdir: Path
     temp: Path
+    workspace: Path
+    summary: str = ""
 
     def argv(self, tool: str) -> list[list[str]]:
         return [call["args"] for call in self.calls if call["tool"] == tool]
@@ -760,28 +878,74 @@ def rule(
     return {"tool": tool, "match": match, "out": out, "err": err, "rc": rc}
 
 
-def run_step(
-    tmp_path: Path, name: str, rules: Sequence[dict[str, Any]] = (), **env: str
+def write_executable(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def assert_secret_stays_in_the_environment(
+    run: StepRun, secret: str, directories: Sequence[Path]
+) -> None:
+    """No output, log, file or argument may hold the secret.
+
+    A call that reads a password from stdin is the one place it may appear.
+    """
+    visible = [
+        {**call, "stdin": "" if "--password-stdin" in call["args"] else call["stdin"]}
+        for call in run.calls
+    ]
+    assert secret not in json.dumps(
+        [run.stdout, run.stderr, run.output, run.summary, visible]
+    )
+    for directory in directories:
+        for path in directory.rglob("*"):
+            if path.is_file():
+                assert secret not in path.read_text(errors="replace"), path
+
+
+def run_script(
+    tmp_path: Path,
+    step: dict[str, Any],
+    rules: Sequence[dict[str, Any]],
+    env: dict[str, str],
+    *,
+    declared: Iterable[str] | None = None,
+    files: dict[str, str] | None = None,
+    now: int | None = None,
+    swallow_stdin: bool = False,
 ) -> StepRun:
-    """Run one step's script with bash against stub tools."""
-    step = prepare_step(name)
-    assert set(env) == set(step.get("env", {})), "set exactly the env the step declares"
-    bin_dir = tmp_path / "bin"
-    workdir = tmp_path / "work"
-    temp = tmp_path / "temp"
-    for directory in (bin_dir, workdir, temp):
-        directory.mkdir()
-    for tool, text in (
-        ("mise", STUB_MISE),
-        ("gh", STUB_TOOL.replace("__PYTHON__", sys.executable)),
-        ("uv", STUB_TOOL.replace("__PYTHON__", sys.executable)),
-    ):
-        (bin_dir / tool).write_text(text, encoding="utf-8")
-        (bin_dir / tool).chmod(0o755)
+    """Run one step's script with bash against stub tools.
+
+    ``declared`` names the environment the job and the step declare; ``env`` must
+    supply exactly that, and a file path is relative to the workspace.
+    """
+    expected = set(step.get("env", {})) if declared is None else set(declared)
+    assert set(env) == expected, "set exactly the env the step declares"
+    bin_dir, tools_dir = tmp_path / "bin", tmp_path / "tools"
+    workspace, temp = tmp_path / "work", tmp_path / "temp"
+    workdir = workspace / step.get("working-directory", "")
+    for directory in (bin_dir, tools_dir, temp, workdir):
+        directory.mkdir(parents=True, exist_ok=True)
+    stub = STUB_TOOL.replace("__PYTHON__", sys.executable)
+    write_executable(bin_dir / "mise", STUB_MISE)
+    write_executable(bin_dir / "date", STUB_DATE)
+    for tool in RUNNER_TOOLS:
+        write_executable(bin_dir / tool, stub)
+    for tool in MISE_TOOLS:
+        write_executable(tools_dir / tool, stub)
+    real_jq = shutil.which("jq")
+    assert real_jq, (
+        "jq is a pinned tool of the repository, so run the tests through mise"
+    )
+    (tools_dir / "jq").symlink_to(real_jq)
+    for relative, text in (files or {}).items():
+        (workspace / relative).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / relative).write_text(text, encoding="utf-8")
     rules_file = tmp_path / "rules.json"
     rules_file.write_text(json.dumps(list(rules)), encoding="utf-8")
     log = tmp_path / "calls.log"
     github_output = tmp_path / "github-output"
+    summary = tmp_path / "step-summary"
     script = tmp_path / "script.sh"
     script.write_text(step["run"], encoding="utf-8")
     result = subprocess.run(
@@ -790,10 +954,16 @@ def run_step(
         env={
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "HOME": str(tmp_path),
-            "STUB_BIN": str(bin_dir),
+            "STUB_BIN": str(tools_dir),
             "STUB_LOG": str(log),
             "STUB_RULES": str(rules_file),
+            "STUB_EXPECT_TOKEN": SECRET,
+            **({"STUB_NOW": str(now)} if now is not None else {}),
+            **({"STUB_READ_STDIN": "1"} if swallow_stdin else {}),
             "GITHUB_OUTPUT": str(github_output),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "GITHUB_WORKSPACE": str(workspace),
+            "GITHUB_ACTOR": "octocat",
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_SHA": SHA,
             "GITHUB_SERVER_URL": "https://github.com",
@@ -811,13 +981,26 @@ def run_step(
         if log.exists()
         else []
     )
-    output = github_output.read_text() if github_output.exists() else ""
     run = StepRun(
-        result.returncode, result.stdout, result.stderr, output, calls, workdir, temp
+        result.returncode,
+        result.stdout,
+        result.stderr,
+        github_output.read_text() if github_output.exists() else "",
+        calls,
+        workdir,
+        temp,
+        workspace,
+        summary.read_text() if summary.exists() else "",
     )
-    # The token belongs in the environment: no tool argument, log or output may hold it.
-    assert SECRET not in json.dumps([run.stdout, run.stderr, run.output, calls])
+    assert_secret_stays_in_the_environment(run, SECRET, (workspace, temp))
     return run
+
+
+def run_step(
+    tmp_path: Path, name: str, rules: Sequence[dict[str, Any]] = (), **env: str
+) -> StepRun:
+    """Run one step of the prepare workflow."""
+    return run_script(tmp_path, prepare_step(name), rules, env)
 
 
 def no_command_lines(text: str) -> bool:
@@ -1611,3 +1794,1494 @@ def test_integration_registry_mode_contract() -> None:
         'if [[ "$IMAGE_SOURCE" == registry ]]; then '
         'EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi'
     ) in code
+
+
+# --- Release promote workflow --------------------------------------------------
+
+PROMOTE = WORKFLOWS / "release-promote.yml"
+INFRA_CI = WORKFLOWS / "infra-ci.yml"
+GITHUB_TOKEN_EXPRESSION = "${{ github.token }}"
+APP_TOKEN_EXPRESSION = "${{ steps.app-token.outputs.token }}"
+RESOLVED_VERSION = "${{ needs.resolve.outputs.version }}"
+RESOLVED_COMMIT = "${{ needs.resolve.outputs.commit }}"
+SCAN_STEP = "Scan every image at the full thresholds"
+CREATE_STEP = "Create the tag and the GitHub Release"
+RESOLVE_STEPS = [
+    "Validate the version",
+    "Checkout the workflow ref",
+    "Set up mise",
+    "Log in to GHCR",
+    "Resolve the release commit",
+    "Require an unreleased version",
+    "Read the image digests",
+    "Verify the attestations",
+    "Explain a missing image or attestation",
+    "Upload the image plan",
+]
+VERIFY_STEPS = [
+    "Validate the resolved release",
+    "Checkout the workflow ref",
+    "Set up mise for the workflow ref",
+    "Log in to GHCR",
+    "Download the image plan",
+    "Check the image plan against the registry",
+    "Write the digest list",
+    "Download the Trivy vulnerability databases",
+    SCAN_STEP,
+    "Checkout the release commit",
+    "Set up mise for the release commit",
+    "Configure Docker Hub mirror",
+    "Set up project dependencies",
+    "Create owned kind cluster",
+    "Run the integration suite against the released digests",
+    "Keep the exercised-image record",
+    "Upload the exercised-image record",
+    "Delete the kind cluster",
+]
+PROMOTE_STEPS = [
+    "Validate the resolved release and the age of its scan",
+    "Checkout the workflow ref",
+    "Set up mise",
+    "Log in to GHCR",
+    "Download the image plan",
+    "Download the exercised-image record",
+    "Check the image plan against the registry",
+    "Verify the attestations again",
+    "Require an unreleased version",
+    "Tag the images",
+    "Write the release notes",
+    "Create the release token",
+    CREATE_STEP,
+    "Check that the tag points at the release commit",
+    "Warn about packages that are not public",
+]
+
+
+def promote_jobs() -> dict[str, dict[str, Any]]:
+    return workflow_jobs(PROMOTE)
+
+
+def promote_steps(job: str) -> list[dict[str, Any]]:
+    return promote_jobs()[job]["steps"]
+
+
+def promote_step(job: str, name: str) -> dict[str, Any]:
+    (step,) = (step for step in promote_steps(job) if step["name"] == name)
+    return step
+
+
+def step_names(job: str) -> list[str]:
+    return [step["name"] for step in promote_steps(job)]
+
+
+def promote_run_text(job: str, name: str) -> str:
+    return promote_step(job, name)["run"]
+
+
+def test_release_promote_is_dispatched_by_hand_with_one_version() -> None:
+    workflow = yaml.safe_load(PROMOTE.read_text(encoding="utf-8"))
+    assert workflow[True] == {
+        "workflow_dispatch": {
+            "inputs": {
+                "version": {
+                    "description": (
+                        "Release version X.Y.Z, prepared by Release Prepare and merged."
+                    ),
+                    "required": True,
+                    "type": "string",
+                }
+            }
+        }
+    }
+    assert workflow["permissions"] == {}
+    assert workflow["concurrency"] == {"group": "release", "cancel-in-progress": False}
+    assert list(workflow["jobs"]) == ["resolve", "verify", "promote"]
+    assert step_names("resolve") == RESOLVE_STEPS
+    assert step_names("verify") == VERIFY_STEPS
+    assert step_names("promote") == PROMOTE_STEPS
+
+
+def test_release_promote_jobs_are_gated_by_their_predecessors() -> None:
+    jobs = promote_jobs()
+    assert "needs" not in jobs["resolve"]
+    assert jobs["verify"]["needs"] == "resolve"
+    assert jobs["promote"]["needs"] == ["resolve", "verify"]
+    assert [jobs[name]["timeout-minutes"] for name in jobs] == [15, 90, 20]
+    assert jobs["resolve"]["outputs"] == {
+        "version": "${{ steps.resolve.outputs.version }}",
+        "commit": "${{ steps.resolve.outputs.commit }}",
+    }
+    assert jobs["verify"]["outputs"] == {
+        "scanned_at": "${{ steps.scan.outputs.scanned_at }}"
+    }
+    assert "outputs" not in jobs["promote"]
+    # A status function would drop the implicit success() of the needed jobs.
+    assert {job["if"] for job in jobs.values()} == {MAIN_REF}
+
+
+def test_release_promote_permissions_and_environment() -> None:
+    jobs = promote_jobs()
+    assert jobs["resolve"]["permissions"] == {
+        "contents": "read",
+        "packages": "read",
+        "actions": "read",
+        "attestations": "read",
+    }
+    assert jobs["verify"]["permissions"] == {"contents": "read", "packages": "read"}
+    assert jobs["promote"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+        "attestations": "read",
+        "id-token": "write",
+    }
+    assert {name: job.get("environment") for name, job in jobs.items()} == {
+        "resolve": None,
+        "verify": None,
+        "promote": "release",
+    }
+    assert [
+        n for n, j in jobs.items() if j["permissions"].get("packages") == "write"
+    ] == ["promote"]
+    assert [n for n, j in jobs.items() if "id-token" in j["permissions"]] == ["promote"]
+
+
+def test_release_promote_jobs_declare_only_the_credentials_they_need() -> None:
+    jobs = promote_jobs()
+    assert jobs["resolve"]["env"] == {"GH_TOKEN": GITHUB_TOKEN_EXPRESSION}
+    # Promote's token is the job's own; the release App's token replaces it in one step.
+    assert jobs["promote"]["env"] == {"GH_TOKEN": GITHUB_TOKEN_EXPRESSION}
+    # Verify runs the release commit's scripts: nothing in its environment is a credential.
+    assert jobs["verify"]["env"] == {
+        "CLUSTER_NAME": "release-${{ github.run_id }}-${{ github.run_attempt }}"
+    }
+
+
+def test_release_verify_logs_in_to_the_registry_with_a_variable_deploy_does_not_read() -> (
+    None
+):
+    steps = promote_steps("verify")
+    login = promote_step("verify", "Log in to GHCR")
+    assert login["env"] == {"REGISTRY_PASSWORD": GITHUB_TOKEN_EXPRESSION}
+    for step in steps:
+        dump = yaml.safe_dump(step)
+        assert ("github.token" in dump) == (step == login), step["name"]
+        assert "GH_TOKEN" not in dump and "GITHUB_TOKEN" not in dump, step["name"]
+        assert "secrets." not in dump, step["name"]
+    # Release-tree scripts see only what the suite needs.
+    after = steps[VERIFY_STEPS.index("Checkout the release commit") :]
+    allowed = {"IMAGE_SOURCE", "IMAGE_DIGESTS_FILE", "IMAGE_TAG"}
+    assert [s["name"] for s in after if not set(s.get("env", {})) <= allowed] == []
+
+
+def test_release_promote_checks_out_the_workflow_ref_everywhere_and_the_release_once() -> (
+    None
+):
+    tool = {"path": "tool", "fetch-depth": 0, "persist-credentials": False}
+    for job in promote_jobs():
+        checkouts = [
+            s for s in promote_steps(job) if uses_action(s, "actions/checkout@")
+        ]
+        expected = [tool]
+        if job == "verify":
+            expected.append(
+                {
+                    "path": "release",
+                    "ref": RESOLVED_COMMIT,
+                    "persist-credentials": False,
+                }
+            )
+        assert [s["with"] for s in checkouts] == expected, job
+    # Only the verify job names a ref, and only for the release tree.
+    assert [
+        job
+        for job in promote_jobs()
+        if any("ref" in s.get("with", {}) for s in promote_steps(job))
+    ] == ["verify"]
+
+
+def test_release_promote_mise_steps_name_the_tree_they_install() -> None:
+    for job in promote_jobs():
+        mise = [s for s in promote_steps(job) if uses_action(s, "jdx/mise-action@")]
+        trees = ["tool", "release"] if job == "verify" else ["tool"]
+        assert [s["with"] for s in mise] == [
+            {"cache": False, "working_directory": tree} for tree in trees
+        ], job
+
+
+def test_release_promote_runs_each_tool_from_the_tree_that_owns_its_policy() -> None:
+    for job in promote_jobs():
+        for step in promote_steps(job):
+            run = step.get("run", "")
+            where = (job, step["name"])
+            assert " -C " not in run, where
+            if "mise exec" in run or re.search(r"\bmake\b", run):
+                assert step.get("working-directory") in ("tool", "release"), where
+            if re.search(r"release\.py|trivy|scan-image|gh |crane ", run):
+                assert step.get("working-directory") == "tool", where
+            if step.get("working-directory") == "release":
+                assert job == "verify", where
+    # Workspace files are shared through absolute paths.
+    for name in ("images.json", "images-now.json", "digests.tsv", "notes.md"):
+        for job in promote_jobs():
+            for step in promote_steps(job):
+                for use in re.findall(rf"\S*{re.escape(name)}\S*", step.get("run", "")):
+                    assert use.startswith('"$GITHUB_WORKSPACE/'), (name, use)
+
+
+def uses_release_tree(step: dict[str, Any]) -> bool:
+    inputs = step.get("with", {})
+    return (
+        step.get("working-directory") == "release"
+        or "release" in (inputs.get("path"), inputs.get("working_directory"))
+        or "release/" in step.get("run", "")
+    )
+
+
+def test_release_verify_touches_the_release_tree_only_after_the_last_scan() -> None:
+    steps = promote_steps("verify")
+    scan = VERIFY_STEPS.index(SCAN_STEP)
+    # mise-action exports the environment of the tree it installs, so a release
+    # toolchain set up earlier would reach the scan that must use the workflow ref's policy.
+    assert [s["name"] for s in steps[: scan + 1] if uses_release_tree(s)] == []
+    assert steps[scan + 1]["name"] == "Checkout the release commit"
+    assert all(uses_release_tree(s) for s in steps[scan + 1 : scan + 3])
+    assert [i for i, s in enumerate(steps) if "scan-image" in s.get("run", "")] == [
+        scan
+    ]
+    assert [i for i, s in enumerate(steps) if "scanned_at" in s.get("run", "")] == [
+        scan
+    ]
+    assert steps[scan]["id"] == "scan"
+
+
+def test_release_verify_scans_with_the_workflow_refs_policy_and_fresh_databases() -> (
+    None
+):
+    scan = promote_step("verify", SCAN_STEP)
+    assert scan["env"] == {
+        "TRIVY_IMAGE_FLAGS": "--skip-db-update --skip-java-db-update"
+    }
+    assert scan["working-directory"] == "tool"
+    assert 'make scan-image IMAGE_REF="$ref" < /dev/null' in scan["run"]
+    databases = promote_run_text("verify", "Download the Trivy vulnerability databases")
+    assert databases.splitlines()[1:] == [
+        f"{MISE_PREFIX}trivy image --config trivy.yaml --download-db-only",
+        f"{MISE_PREFIX}trivy image --config trivy.yaml --download-java-db-only",
+    ]
+    assert (
+        promote_step("verify", "Download the Trivy vulnerability databases")[
+            "working-directory"
+        ]
+        == "tool"
+    )
+    assert (
+        promote_step("verify", "Write the digest list")["working-directory"] == "tool"
+    )
+
+
+def test_release_verify_scan_loop_proves_coverage_before_it_writes_the_timestamp() -> (
+    None
+):
+    run = promote_run_text("verify", SCAN_STEP)
+    # The list is read into an array first and each scan has its own stdin; bash 3.2
+    # has neither mapfile nor a safe empty-array expansion, and the harness runs it.
+    assert "refs=()" in run and 'refs+=("$ref")' in run
+    assert "mapfile" not in run and "readarray" not in run
+    assert "| while" not in run and "| make" not in run
+    assert 'expected=$(mise exec -- jq length "$GITHUB_WORKSPACE/images.json")' in run
+    assert "[[ $expected =~ ^[1-9][0-9]*$ ]]" in run
+    assert "[[ ${#refs[@]} -ne $expected ]]" in run
+    assert run.count("scanned_at") == 1
+    assert run.splitlines()[-1] == 'echo "scanned_at=$(date +%s)" >> "$GITHUB_OUTPUT"'
+    # Counting, comparing and writing happen in that order, after the last scan.
+    assert (
+        run.index("scanned=$((scanned + 1))")
+        < run.index("[[ $scanned -ne $expected ]]")
+        < run.index("scanned_at")
+    )
+    assert run.index("make scan-image") < run.index("scanned=$((scanned + 1))")
+
+
+def test_release_verify_runs_the_suite_on_the_registry_digests() -> None:
+    suite = promote_step(
+        "verify", "Run the integration suite against the released digests"
+    )
+    assert suite["env"] == {
+        "IMAGE_SOURCE": "registry",
+        "IMAGE_DIGESTS_FILE": "${{ github.workspace }}/digests.tsv",
+        "IMAGE_TAG": RESOLVED_VERSION,
+    }
+    assert (suite["run"], suite["working-directory"]) == (
+        "make test-integration",
+        "release",
+    )
+    assert promote_run_text("verify", "Create owned kind cluster") == "make cluster-up"
+    assert promote_step("verify", "Create owned kind cluster")["id"] == "cluster"
+    digests = promote_run_text("verify", "Write the digest list")
+    assert digests.splitlines()[1] == (
+        "mise exec -- jq -r '.[] | [.name, .digest] | @tsv' "
+        '"$GITHUB_WORKSPACE/images.json" > "$GITHUB_WORKSPACE/digests.tsv"'
+    )
+
+
+def test_release_verify_publishes_the_exercised_record_from_a_visible_path() -> None:
+    copy = promote_run_text("verify", "Keep the exercised-image record")
+    assert copy.splitlines()[1] == (
+        'cp .cache/integration/exercised-images.tsv "$GITHUB_WORKSPACE/exercised-images.tsv"'
+    )
+    upload = promote_step("verify", "Upload the exercised-image record")
+    assert upload["with"]["name"] == "release-exercised"
+    assert upload["with"]["path"] == "${{ github.workspace }}/exercised-images.tsv"
+    assert upload["with"]["if-no-files-found"] == "error"
+
+
+def test_release_verify_tears_the_cluster_down_whenever_one_may_exist() -> None:
+    teardown = promote_step("verify", "Delete the kind cluster")
+    # release/ exists only once its checkout ran; always() alone would fail without it.
+    assert teardown["if"] == "always() && steps.cluster.outcome != 'skipped'"
+    assert (teardown["run"], teardown["working-directory"]) == (
+        "make teardown",
+        "release",
+    )
+    assert step_names("verify")[-1] == teardown["name"]
+
+
+def test_release_verify_mirror_step_is_the_one_infra_ci_runs() -> None:
+    ours = promote_run_text("verify", "Configure Docker Hub mirror")
+    (theirs,) = (
+        step["run"]
+        for step in yaml.safe_load(INFRA_CI.read_text(encoding="utf-8"))["jobs"][
+            "kind-integration"
+        ]["steps"]
+        if step.get("name") == "Configure Docker Hub mirror"
+    )
+    assert ours == theirs
+
+
+def test_release_images_and_exercised_record_travel_as_artifacts() -> None:
+    uploads = [
+        (job, s["with"]["name"])
+        for job in promote_jobs()
+        for s in promote_steps(job)
+        if uses_action(s, "actions/upload-artifact@")
+    ]
+    assert uploads == [("resolve", "release-images"), ("verify", "release-exercised")]
+    downloads = [
+        (job, s["with"])
+        for job in promote_jobs()
+        for s in promote_steps(job)
+        if uses_action(s, "actions/download-artifact@")
+    ]
+    where = "${{ github.workspace }}"
+    assert downloads == [
+        ("verify", {"name": "release-images", "path": where}),
+        ("promote", {"name": "release-images", "path": where}),
+        ("promote", {"name": "release-exercised", "path": where}),
+    ]
+    upload = promote_step("resolve", "Upload the image plan")
+    assert upload["with"]["path"] == "${{ github.workspace }}/images.json"
+    assert upload["with"]["if-no-files-found"] == "error"
+
+
+def test_release_resolve_names_the_main_ref_in_full() -> None:
+    run = promote_run_text("resolve", "Resolve the release commit")
+    assert (
+        f'{SCRIPT_PREFIX}release.py resolve "$VERSION" --ref refs/remotes/origin/main '
+        "--github-output"
+    ) in run
+    assert run.splitlines()[1] == 'echo "version=$VERSION" >> "$GITHUB_OUTPUT"'
+    assert step_names("resolve").index("Validate the version") == 0
+
+
+def test_release_resolve_checks_the_tag_order_only_for_an_unused_version() -> None:
+    run = promote_run_text("resolve", "Require an unreleased version")
+    assert (
+        'state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT")'
+        in run
+    )
+    absent = run.split("absent)")[1].split(";;")[0]
+    assert 'release.py validate "$VERSION" --tag-order-only' in absent
+    assert "resumable) ;;" in run
+    default = run.split("*)")[1].split(";;")[0]
+    assert "exit 1" in default and "validate" not in default
+    assert PROMOTE.read_text(encoding="utf-8").count("--tag-order-only") == 1
+
+
+def test_build_status_is_diagnostic_and_runs_only_after_a_failure() -> None:
+    steps = [
+        step
+        for job in promote_jobs()
+        for step in promote_steps(job)
+        if "build-status" in step.get("run", "")
+    ]
+    assert [s["name"] for s in steps] == ["Explain a missing image or attestation"]
+    assert steps[0]["if"] == (
+        "failure() && (steps.images.outcome == 'failure' "
+        "|| steps.attestations.outcome == 'failure')"
+    )
+    # Nothing else in the file may look at it: it must not decide whether to release.
+    assert PROMOTE.read_text(encoding="utf-8").count("build-status") == 1
+    assert 'tee -a "$GITHUB_STEP_SUMMARY"' in steps[0]["run"]
+
+
+def test_release_promote_checks_the_age_of_the_scan_before_any_login_or_write() -> None:
+    names = step_names("promote")
+    first = promote_step("promote", names[0])
+    assert first["env"] == {
+        "VERSION": RESOLVED_VERSION,
+        "COMMIT": RESOLVED_COMMIT,
+        "SCANNED_AT": "${{ needs.verify.outputs.scanned_at }}",
+    }
+    run = first["run"]
+    assert "[[ $SCANNED_AT =~ ^[0-9]{10}$ ]]" in run
+    # Base 10, because a leading zero would make the shell read octal.
+    assert "age=$((now - 10#$SCANNED_AT))" in run
+    # Both bounds: an upper bound alone would accept a timestamp from the future.
+    assert "((age < 0))" in run and "((age > 86400))" in run
+    assert "older than 24 h; re-dispatch" in run
+    assert "SCANNED_AT" not in "".join(
+        yaml.safe_dump(s) for s in promote_steps("promote")[1:]
+    )
+    # Nothing is read from or written to a registry, or created, before the check.
+    assert not re.search(r"crane|docker|gh |release\.py|mise", run)
+
+
+def test_release_promote_captures_the_tag_state_without_masking_its_exit_code() -> None:
+    step = promote_step("promote", "Require an unreleased version")
+    run = step["run"]
+    lines = run.splitlines()
+    assert lines[1] == (
+        "state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "
+        '"$VERSION" --commit "$COMMIT")'
+    )
+    for masked in ("export state", "local state", "declare", "readonly", "||"):
+        assert masked not in run, masked
+    assert "|" not in lines[1]
+    case = run[run.index("case $state in") : run.index("esac")]
+    assert "absent | resumable) ;;" in case
+    # Any other state, including an empty one, ends the step.
+    assert "exit 1" in case.split("*)")[1]
+    assert run.index("esac") < run.index('echo "state=$state"')
+    assert step["id"] == "tag-state"
+
+
+def test_release_promote_app_token_reaches_only_the_release_creation() -> None:
+    token = promote_step("promote", "Create the release token")
+    assert token["id"] == "app-token"
+    assert token["with"] == {
+        "client-id": "${{ vars.RELEASE_APP_CLIENT_ID }}",
+        "repositories": "platform",
+        "permission-contents": "write",
+        "permission-workflows": "write",
+    }
+    holders = [
+        (job, step["name"])
+        for job in promote_jobs()
+        for step in promote_steps(job)
+        if "steps.app-token.outputs.token" in yaml.safe_dump(step)
+    ]
+    assert holders == [("promote", CREATE_STEP)]
+    create = promote_step("promote", CREATE_STEP)
+    assert create["env"] == {
+        "GH_TOKEN": APP_TOKEN_EXPRESSION,
+        "STATE": "${{ steps.tag-state.outputs.state }}",
+        "VERSION": RESOLVED_VERSION,
+        "COMMIT": RESOLVED_COMMIT,
+    }
+    assert [
+        n for n, j in promote_jobs().items() if "app-token" in yaml.safe_dump(j)
+    ] == ["promote"]
+    # The job's own token is what every other step of promote holds.
+    assert promote_jobs()["promote"]["env"]["GH_TOKEN"] == GITHUB_TOKEN_EXPRESSION
+
+
+def test_release_promote_creates_the_tag_only_through_a_guarded_state_case() -> None:
+    run = promote_run_text("promote", CREATE_STEP)
+    commands = [
+        line.strip() for line in run.splitlines() if "gh release create" in line
+    ]
+    common = (
+        '--repo "$GITHUB_REPOSITORY"',
+        '--title "v$VERSION"',
+        '--notes-file "$GITHUB_WORKSPACE/notes.md"',
+        "--latest",
+    )
+    assert len(commands) == 2
+    for command in commands:
+        assert command.startswith('mise exec -- gh release create "v$VERSION" ')
+        assert all(part in command for part in common)
+    absent, resumable = commands
+    assert '--target "$COMMIT"' in absent and "--verify-tag" not in absent
+    assert "--verify-tag" in resumable and "--target" not in resumable
+    assert run.index("absent)") < run.index(absent) < run.index("resumable)")
+    assert run.index("resumable)") < run.index(resumable) < run.index("*)")
+    assert run.strip().splitlines()[-2].strip() == ";;" and "esac" in run
+    default = run[run.index("*)") : run.index("esac")]
+    assert "exit 1" in default and "gh " not in default
+
+
+def test_release_promote_checks_the_tag_through_the_tag_namespace_after_creating_it() -> (
+    None
+):
+    names = step_names("promote")
+    assert names.index("Check that the tag points at the release commit") == (
+        names.index(CREATE_STEP) + 1
+    )
+    run = promote_run_text("promote", "Check that the tag points at the release commit")
+    assert (
+        'tagged=$(mise exec -- gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$VERSION" '
+        "--jq .sha)"
+    ) in run
+    assert 'if [[ $tagged != "$COMMIT" ]]; then' in run
+    assert "commits/v" not in PROMOTE.read_text(encoding="utf-8")
+
+
+def test_release_promote_visibility_check_warns_and_never_fails_the_release() -> None:
+    step = promote_step("promote", "Warn about packages that are not public")
+    assert step["continue-on-error"] is True
+    assert step_names("promote")[-1] == step["name"]
+    run = step["run"]
+    assert 'DOCKER_CONFIG="$anonymous"' in run
+    assert 'anonymous=$(mktemp -d "$RUNNER_TEMP/anonymous.XXXXXXXX")' in run
+    assert "::warning::" in run
+    assert "[[ $name =~ ^[a-z0-9][a-z0-9._-]*$ ]]" in run
+
+
+def test_release_promote_rechecks_what_verify_checked_at_promote_time() -> None:
+    names = step_names("promote")
+    recheck = [
+        "Check the image plan against the registry",
+        "Verify the attestations again",
+        "Require an unreleased version",
+    ]
+    # All of it, and the tagging, comes after the download and before any release.
+    assert [names.index(n) for n in recheck] == sorted(names.index(n) for n in recheck)
+    assert names.index(recheck[-1]) < names.index("Tag the images")
+    assert names.index("Tag the images") < names.index("Write the release notes")
+    assert names.index("Write the release notes") < names.index(
+        "Create the release token"
+    )
+    assert (
+        f'{SCRIPT_PREFIX}release.py retag --images "$GITHUB_WORKSPACE/images.json" '
+        '--version "$VERSION"'
+    ) in promote_run_text("promote", "Tag the images")
+    notes = promote_run_text("promote", "Write the release notes")
+    assert (
+        'release.py notes "$VERSION" --commit "$COMMIT" '
+        '--images "$GITHUB_WORKSPACE/images.json" '
+        '--exercised "$GITHUB_WORKSPACE/exercised-images.tsv" '
+        '--out "$GITHUB_WORKSPACE/notes.md"'
+    ) in notes
+
+
+# The promote workflow's own scripts, run under stubs. Each job's declared environment
+# is supplied as the job and the step declare it, nothing more.
+
+NOW = 1_800_000_000
+NAMES = ("relay", "ateapi", "unified-api")
+VERSION_ENV = "0.0.1"
+BAD_VERSIONS = [
+    "",
+    "1.0",
+    "v0.0.1",
+    "01.0.0",
+    "0.0.1-rc1",
+    "0.0.1 ",
+    " 0.0.1",
+    "0.0.1\n",
+    "0.0.1\nextra",
+    "0.0.1\n::error::injected",
+    "0.0.1; id",
+]
+BAD_COMMITS = [
+    "",
+    "a" * 39,
+    "a" * 41,
+    "A" * 40,
+    SHA + "\n",
+    SHA + "\n::error::injected",
+    SHA + " ",
+    "g" * 40,
+]
+
+
+def image_digest_of(name: str) -> str:
+    return "sha256:" + f"{sum(map(ord, name)):064x}"
+
+
+def plan_text(names: Sequence[str] = NAMES) -> str:
+    return json.dumps(
+        [
+            {
+                "name": name,
+                "digest": image_digest_of(name),
+                "placeholder": False,
+                "upstream": None,
+            }
+            for name in names
+        ]
+    )
+
+
+def reference(name: str) -> str:
+    return f"ghcr.io/agent-director/{name}@{image_digest_of(name)}"
+
+
+def plan_with(**changes: str | None) -> str:
+    """A one-image plan with fields replaced; a value of None removes the field."""
+    entry = {**json.loads(plan_text(("relay",)))[0], **changes}
+    return json.dumps([{k: v for k, v in entry.items() if v is not None}])
+
+
+def run_promote(
+    tmp_path: Path,
+    job: str,
+    name: str,
+    rules: Sequence[dict[str, Any]] = (),
+    /,
+    **options: Any,
+) -> StepRun:
+    """Run one step; files, now and swallow_stdin are options, the rest is env."""
+    files: dict[str, str] | None = options.pop("files", None)
+    now: int | None = options.pop("now", None)
+    swallow_stdin: bool = options.pop("swallow_stdin", False)
+    env: dict[str, str] = options
+    step = promote_step(job, name)
+    job_env = set(promote_jobs()[job].get("env", {}))
+    # The job's variables are not what a test is about: give them their usual values.
+    for key in job_env - set(env):
+        env[key] = SECRET if key == "GH_TOKEN" else "release-1-1"
+    return run_script(
+        tmp_path,
+        step,
+        rules,
+        env,
+        declared=job_env | set(step.get("env", {})),
+        files=files,
+        now=now,
+        swallow_stdin=swallow_stdin,
+    )
+
+
+SCRIPT = ["run", "--no-project", "tools/scripts/release.py"]
+
+
+def in_tree(run: StepRun, call: dict[str, Any], tree: str = "tool") -> bool:
+    return Path(call["cwd"]).resolve() == (run.workspace / tree).resolve()
+
+
+@pytest.mark.parametrize("version", ["0.0.1", "1.20.300", "10.0.0"])
+def test_release_promote_accepts_a_strict_version(tmp_path: Path, version: str) -> None:
+    run = run_promote(tmp_path, "resolve", "Validate the version", VERSION=version)
+    assert (run.returncode, run.stderr) == (0, "")
+
+
+@pytest.mark.parametrize("version", BAD_VERSIONS)
+def test_release_promote_rejects_everything_but_a_strict_version(
+    tmp_path: Path, version: str
+) -> None:
+    run = run_promote(tmp_path, "resolve", "Validate the version", VERSION=version)
+    assert run.returncode == 1
+    assert run.stderr == "version must be a strict X.Y.Z\n"
+
+
+@pytest.mark.parametrize(
+    ("job", "name"),
+    [
+        ("verify", "Validate the resolved release"),
+        ("promote", "Validate the resolved release and the age of its scan"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("version", "commit", "message"),
+    [
+        *[
+            (v, SHA, "the resolved version is not a strict X.Y.Z\n")
+            for v in BAD_VERSIONS
+        ],
+        *[
+            (
+                VERSION_ENV,
+                c,
+                "the resolved commit is not a 40-character lowercase hex SHA\n",
+            )
+            for c in BAD_COMMITS
+        ],
+    ],
+)
+def test_release_promote_revalidates_what_the_previous_job_resolved(
+    tmp_path: Path, job: str, name: str, version: str, commit: str, message: str
+) -> None:
+    env = {"VERSION": version, "COMMIT": commit}
+    if job == "promote":
+        env["SCANNED_AT"] = str(NOW)
+    run = run_promote(tmp_path, job, name, now=NOW, **env)
+    assert (run.returncode, run.stderr, run.calls) == (1, message, [])
+
+
+def test_release_verify_accepts_a_resolved_release(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path, "verify", "Validate the resolved release", VERSION="1.2.3", COMMIT=SHA
+    )
+    assert (run.returncode, run.stderr) == (0, "")
+
+
+def age_run(tmp_path: Path, scanned_at: str, now: int = NOW) -> StepRun:
+    return run_promote(
+        tmp_path,
+        "promote",
+        "Validate the resolved release and the age of its scan",
+        now=now,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+        SCANNED_AT=scanned_at,
+    )
+
+
+@pytest.mark.parametrize("age", [0, 1, 3600, 86399, 86400])
+def test_release_promote_accepts_a_scan_up_to_24_hours_old(
+    tmp_path: Path, age: int
+) -> None:
+    run = age_run(tmp_path, str(NOW - age))
+    assert (run.returncode, run.stderr, run.calls) == (0, "", [])
+
+
+@pytest.mark.parametrize("age", [86401, 86402, 10**6])
+def test_release_promote_rejects_a_scan_older_than_24_hours(
+    tmp_path: Path, age: int
+) -> None:
+    run = age_run(tmp_path, str(NOW - age))
+    assert run.returncode == 1
+    assert run.stderr == "vulnerability scan is older than 24 h; re-dispatch\n"
+
+
+@pytest.mark.parametrize("ahead", [1, 60, 10**6])
+def test_release_promote_rejects_a_scan_from_the_future(
+    tmp_path: Path, ahead: int
+) -> None:
+    run = age_run(tmp_path, str(NOW + ahead))
+    assert run.returncode == 1
+    assert run.stderr == "the vulnerability scan is dated in the future; re-dispatch\n"
+
+
+@pytest.mark.parametrize(
+    "scanned_at",
+    [
+        "",
+        "abc",
+        "179999999",
+        "18000000000",
+        "1799999999\n",
+        " 1799999999",
+        "1799999999 ",
+        "1799999999\n::error::injected",
+        "-179999999",
+        "0x6B49D1FF",
+        "1.799999999",
+    ],
+)
+def test_release_promote_rejects_a_scan_time_that_is_not_ten_digits(
+    tmp_path: Path, scanned_at: str
+) -> None:
+    run = age_run(tmp_path, scanned_at)
+    assert run.returncode == 1
+    assert run.stderr == "the scan time is not a 10-digit epoch time\n"
+    assert run.calls == []
+
+
+def test_release_promote_reads_a_leading_zero_as_decimal(tmp_path: Path) -> None:
+    # Octal would reject the 9 in 0999999999 instead of finding it far too old.
+    run = age_run(tmp_path, "0999999999")
+    assert run.stderr == "vulnerability scan is older than 24 h; re-dispatch\n"
+
+
+@pytest.mark.parametrize(
+    ("job", "variable"),
+    [("resolve", "GH_TOKEN"), ("verify", "REGISTRY_PASSWORD"), ("promote", "GH_TOKEN")],
+)
+def test_release_promote_logs_in_with_the_password_on_stdin_only(
+    tmp_path: Path, job: str, variable: str
+) -> None:
+    rules = [rule("crane", "auth login"), rule("docker", "login")]
+    run = run_promote(tmp_path, job, "Log in to GHCR", rules, **{variable: SECRET})
+    assert run.returncode == 0
+    assert [(call["tool"], call["args"]) for call in run.calls] == [
+        (
+            "crane",
+            ["auth", "login", "ghcr.io", "-u", "octocat", "--password-stdin"],
+        ),
+        ("docker", ["login", "ghcr.io", "-u", "octocat", "--password-stdin"]),
+    ]
+    assert [call["stdin"] for call in run.calls] == [SECRET + "\n"] * 2
+    assert all(in_tree(run, call) for call in run.calls)
+    # verify holds no GH_TOKEN, so a tool there could never fall back to one.
+    assert [c["token_seen"] for c in run.calls] == [job != "verify"] * 2
+
+
+@pytest.mark.parametrize("failing", ["crane", "docker"])
+def test_release_promote_login_failure_stops_the_job(
+    tmp_path: Path, failing: str
+) -> None:
+    rules = [
+        rule(failing, "", err="denied", rc=1),
+        rule("crane", ""),
+        rule("docker", ""),
+    ]
+    run = run_promote(tmp_path, "resolve", "Log in to GHCR", rules, GH_TOKEN=SECRET)
+    assert run.returncode == 1
+    assert [c["tool"] for c in run.calls][-1] == failing
+
+
+def test_release_resolve_records_the_version_and_resolves_on_the_full_main_ref(
+    tmp_path: Path,
+) -> None:
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Resolve the release commit",
+        [rule("uv", "release.py resolve")],
+        VERSION=VERSION_ENV,
+    )
+    assert (run.returncode, run.output) == (0, "version=0.0.1\n")
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "resolve",
+            "0.0.1",
+            "--ref",
+            "refs/remotes/origin/main",
+            "--github-output",
+        ]
+    ]
+    assert all(in_tree(run, call) for call in run.calls)
+
+
+def test_release_resolve_fails_when_no_commit_resolves(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Resolve the release commit",
+        [rule("uv", "resolve", err="no commit", rc=1)],
+        VERSION=VERSION_ENV,
+    )
+    assert run.returncode == 1
+
+
+STATES = [
+    ("absent\n", 0, "absent"),
+    ("resumable\n", 0, "resumable"),
+    ("released\n", 1, None),
+    ("conflict\n", 1, None),
+    # The state was printed but the command failed: the exit code must not be lost.
+    ("absent\n", 1, None),
+    ("resumable\n", 1, None),
+    ("", 0, None),
+    ("\n", 0, None),
+    ("ABSENT\n", 0, None),
+    ("absent \n", 0, None),
+    ("absent\nresumable\n", 0, None),
+    ("absent\n::set-output name=state::released\n", 0, None),
+    ("absent;id\n", 0, None),
+    ("released\n", 0, None),
+]
+
+
+@pytest.mark.parametrize(("printed", "code", "accepted"), STATES)
+def test_release_promote_accepts_only_an_exact_state_from_a_successful_tag_state(
+    tmp_path: Path, printed: str, code: int, accepted: str | None
+) -> None:
+    rules = [rule("uv", "tag-state", out=printed, rc=code), rule("uv", "validate")]
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Require an unreleased version",
+        rules,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+    assert run.argv("uv")[0] == [*SCRIPT, "tag-state", "0.0.1", "--commit", SHA]
+    if accepted is None:
+        assert (run.returncode, run.output) == (1, "")
+    else:
+        assert (run.returncode, run.output) == (0, f"state={accepted}\n")
+    # Promote only records the state; the version order was checked by resolve.
+    assert len(run.argv("uv")) == 1
+
+
+@pytest.mark.parametrize(("printed", "code", "accepted"), STATES)
+def test_release_resolve_checks_the_tag_order_only_for_an_absent_tag(
+    tmp_path: Path, printed: str, code: int, accepted: str | None
+) -> None:
+    rules = [rule("uv", "tag-state", out=printed, rc=code), rule("uv", "validate")]
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Require an unreleased version",
+        rules,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+    assert (run.returncode == 0) == (accepted is not None)
+    validation = [*SCRIPT, "validate", "0.0.1", "--tag-order-only"]
+    assert (validation in run.argv("uv")) == (accepted == "absent")
+
+
+def test_release_resolve_fails_when_the_tag_order_is_wrong(tmp_path: Path) -> None:
+    rules = [
+        rule("uv", "tag-state", out="absent\n"),
+        rule("uv", "validate", err="must be greater than v0.0.9", rc=1),
+    ]
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Require an unreleased version",
+        rules,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+    assert run.returncode == 1
+
+
+def test_release_resolve_reads_the_digests_into_the_shared_workspace(
+    tmp_path: Path,
+) -> None:
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Read the image digests",
+        [rule("uv", "release.py images", out=plan_text())],
+        COMMIT=SHA,
+    )
+    assert run.returncode == 0
+    assert run.argv("uv") == [[*SCRIPT, "images", SHA]]
+    assert (run.workspace / "images.json").read_text() == plan_text()
+    assert list(run.workdir.iterdir()) == []
+
+
+def test_release_resolve_stops_when_the_digests_cannot_be_read(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Read the image digests",
+        [rule("uv", "images", err="no manifest", rc=1)],
+        COMMIT=SHA,
+    )
+    assert run.returncode == 1
+
+
+def test_release_resolve_verifies_the_attestations_of_the_downloaded_plan(
+    tmp_path: Path,
+) -> None:
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Verify the attestations",
+        [rule("uv", "verify-attestations")],
+        COMMIT=SHA,
+    )
+    assert run.returncode == 0
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "verify-attestations",
+            SHA,
+            "--images",
+            str(run.workspace / "images.json"),
+        ]
+    ]
+
+
+def test_release_resolve_explains_a_failure_on_the_log_and_the_summary(
+    tmp_path: Path,
+) -> None:
+    line = "build still running, wait for run 7, then re-dispatch\n"
+    run = run_promote(
+        tmp_path,
+        "resolve",
+        "Explain a missing image or attestation",
+        [rule("uv", "build-status", out=line)],
+        COMMIT=SHA,
+    )
+    assert (run.returncode, run.stdout, run.summary) == (0, line, line)
+    assert run.argv("uv") == [[*SCRIPT, "build-status", SHA]]
+
+
+@pytest.mark.parametrize("job", ["verify", "promote"])
+def test_release_promote_compares_the_plan_with_a_fresh_read_of_the_registry(
+    tmp_path: Path, job: str
+) -> None:
+    rules = [
+        rule("uv", "release.py images ", out=plan_text()),
+        rule("uv", "images-equal"),
+    ]
+    run = run_promote(
+        tmp_path,
+        job,
+        "Check the image plan against the registry",
+        rules,
+        COMMIT=SHA,
+    )
+    assert run.returncode == 0
+    ours, fresh = run.workspace / "images.json", run.workspace / "images-now.json"
+    assert run.argv("uv") == [
+        [*SCRIPT, "images", SHA],
+        [*SCRIPT, "images-equal", str(ours), str(fresh)],
+    ]
+    assert fresh.read_text() == plan_text()
+
+
+@pytest.mark.parametrize("failing", ["images ", "images-equal"])
+def test_release_promote_stops_when_the_registry_moved_since_resolve(
+    tmp_path: Path, failing: str
+) -> None:
+    rules = [
+        rule("uv", f"release.py {failing}", err="differs", rc=1),
+        rule("uv", "release.py ", out=plan_text()),
+    ]
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Check the image plan against the registry",
+        rules,
+        COMMIT=SHA,
+    )
+    assert run.returncode == 1
+    assert (len(run.calls) == 1) == (failing == "images ")
+
+
+def test_release_verify_lists_the_digests_the_suite_pulls(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "verify",
+        "Write the digest list",
+        files={"images.json": plan_text()},
+    )
+    assert run.returncode == 0
+    assert (run.workspace / "digests.tsv").read_text() == "".join(
+        f"{name}\t{image_digest_of(name)}\n" for name in NAMES
+    )
+
+
+def test_release_verify_downloads_both_vulnerability_databases(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "verify",
+        "Download the Trivy vulnerability databases",
+        [rule("trivy", "image")],
+    )
+    assert run.returncode == 0
+    assert run.argv("trivy") == [
+        ["image", "--config", "trivy.yaml", "--download-db-only"],
+        ["image", "--config", "trivy.yaml", "--download-java-db-only"],
+    ]
+    assert all(in_tree(run, call) for call in run.calls)
+
+
+def scan(
+    tmp_path: Path,
+    names: Sequence[str] = NAMES,
+    rules: Sequence[dict[str, Any]] = (rule("make", "scan-image"),),
+    **options: Any,
+) -> StepRun:
+    return run_promote(
+        tmp_path,
+        "verify",
+        SCAN_STEP,
+        rules,
+        files={"images.json": plan_text(names)},
+        now=NOW,
+        TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
+        **options,
+    )
+
+
+@pytest.mark.parametrize("swallow", [False, True])
+def test_release_verify_scans_every_image_once_and_records_the_time(
+    tmp_path: Path, swallow: bool
+) -> None:
+    run = scan(tmp_path, swallow_stdin=swallow)
+    assert (run.returncode, run.stderr) == (0, "")
+    assert run.output == f"scanned_at={NOW}\n"
+    # Each scan reads its own stdin, so none can take the list of the others.
+    assert [call["args"] for call in run.calls] == [
+        ["scan-image", f"IMAGE_REF={reference(name)}"] for name in NAMES
+    ]
+    assert all(call["stdin"] == "" for call in run.calls)
+    assert all(in_tree(run, call) for call in run.calls)
+    assert not any(call["token_seen"] for call in run.calls)
+
+
+def test_release_verify_stops_at_the_first_failed_scan_without_a_timestamp(
+    tmp_path: Path,
+) -> None:
+    rules = [
+        rule("make", reference("ateapi"), err="HIGH finding", rc=1),
+        rule("make", "scan-image"),
+    ]
+    run = scan(tmp_path, rules=rules)
+    assert run.returncode == 1
+    assert [call["args"][1] for call in run.calls] == [
+        f"IMAGE_REF={reference(name)}" for name in NAMES[:2]
+    ]
+    assert run.output == ""
+
+
+def test_release_verify_scans_a_single_image_plan(tmp_path: Path) -> None:
+    run = scan(tmp_path, names=("relay",))
+    assert (run.returncode, run.output) == (0, f"scanned_at={NOW}\n")
+    assert len(run.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        "[]",
+        "{}",
+        "null",
+        plan_with(name="Relay"),
+        plan_with(digest="sha256:abc"),
+        plan_with(digest=None),
+        plan_with(name="relay\n::error::x"),
+        plan_with(digest=image_digest_of("relay") + "\nx"),
+        plan_with(name="../x"),
+        '{"name":"relay"}',
+        "not json",
+        "",
+    ],
+)
+def test_release_verify_scans_nothing_from_a_plan_it_cannot_trust(
+    tmp_path: Path, plan: str
+) -> None:
+    run = run_promote(
+        tmp_path,
+        "verify",
+        SCAN_STEP,
+        [rule("make", "scan-image")],
+        files={"images.json": plan},
+        now=NOW,
+        TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
+    )
+    assert run.returncode != 0
+    assert run.calls == [] and run.output == ""
+    assert no_command_lines(run.stderr)
+
+
+def test_release_verify_scans_nothing_when_a_later_entry_is_invalid(
+    tmp_path: Path,
+) -> None:
+    good = json.loads(plan_text(("relay",)))[0]
+    bad = {**good, "name": "Unified"}
+    run = run_promote(
+        tmp_path,
+        "verify",
+        SCAN_STEP,
+        [rule("make", "scan-image")],
+        files={"images.json": json.dumps([good, bad])},
+        now=NOW,
+        TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
+    )
+    assert run.returncode == 1 and run.calls == [] and run.output == ""
+
+
+def test_release_verify_keeps_the_exercised_record_where_artifacts_can_see_it(
+    tmp_path: Path,
+) -> None:
+    record = ".cache/integration/exercised-images.tsv"
+    run = run_promote(
+        tmp_path,
+        "verify",
+        "Keep the exercised-image record",
+        files={f"release/{record}": "relay\texercised\n"},
+    )
+    assert run.returncode == 0
+    assert (run.workspace / "exercised-images.tsv").read_text() == "relay\texercised\n"
+
+
+def test_release_verify_fails_without_an_exercised_record(tmp_path: Path) -> None:
+    run = run_promote(tmp_path, "verify", "Keep the exercised-image record")
+    assert run.returncode != 0
+    assert not (run.workspace / "exercised-images.tsv").exists()
+
+
+def test_release_promote_verifies_the_attestations_again(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Verify the attestations again",
+        [rule("uv", "verify-attestations")],
+        COMMIT=SHA,
+    )
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "verify-attestations",
+            SHA,
+            "--images",
+            str(run.workspace / "images.json"),
+        ]
+    ]
+
+
+def test_release_promote_retags_with_the_verified_plan(tmp_path: Path) -> None:
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Tag the images",
+        [rule("uv", "retag")],
+        VERSION=VERSION_ENV,
+    )
+    assert run.returncode == 0
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "retag",
+            "--images",
+            str(run.workspace / "images.json"),
+            "--version",
+            "0.0.1",
+        ]
+    ]
+
+
+def test_release_promote_writes_the_notes_from_the_plan_and_the_exercised_record(
+    tmp_path: Path,
+) -> None:
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Write the release notes",
+        [rule("uv", "notes")],
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+    space = run.workspace
+    assert run.argv("uv") == [
+        [
+            *SCRIPT,
+            "notes",
+            "0.0.1",
+            "--commit",
+            SHA,
+            "--images",
+            str(space / "images.json"),
+            "--exercised",
+            str(space / "exercised-images.tsv"),
+            "--out",
+            str(space / "notes.md"),
+        ]
+    ]
+
+
+def create_release(
+    tmp_path: Path,
+    state: str,
+    rules: Sequence[dict[str, Any]] = (rule("gh", "release create"),),
+) -> StepRun:
+    return run_promote(
+        tmp_path,
+        "promote",
+        CREATE_STEP,
+        rules,
+        GH_TOKEN=SECRET,
+        STATE=state,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+
+
+def release_command(run: StepRun, *middle: str) -> list[str]:
+    notes = str(run.workspace / "notes.md")
+    return [
+        "release",
+        "create",
+        "v0.0.1",
+        "--repo",
+        REPO,
+        *middle,
+        "--title",
+        "v0.0.1",
+        "--notes-file",
+        notes,
+        "--latest",
+    ]
+
+
+def test_release_promote_creates_an_absent_tag_at_the_release_commit(
+    tmp_path: Path,
+) -> None:
+    run = create_release(tmp_path, "absent")
+    assert (run.returncode, run.stdout, run.stderr, run.output) == (0, "", "", "")
+    assert run.argv("gh") == [release_command(run, "--target", SHA)]
+    # The App token is the step's GH_TOKEN, and nothing else carries it.
+    assert [call["token_seen"] for call in run.calls] == [True]
+    assert in_tree(run, run.calls[0])
+
+
+def test_release_promote_resumes_a_tag_that_exists_without_moving_it(
+    tmp_path: Path,
+) -> None:
+    run = create_release(tmp_path, "resumable")
+    assert run.returncode == 0
+    assert run.argv("gh") == [release_command(run, "--verify-tag")]
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "",
+        "released",
+        "conflict",
+        "ABSENT",
+        "absent ",
+        "absent\n",
+        "absent\nresumable",
+        "resumable;id",
+        "*",
+    ],
+)
+def test_release_promote_refuses_any_other_state_before_calling_gh(
+    tmp_path: Path, state: str
+) -> None:
+    run = create_release(tmp_path, state)
+    assert run.returncode == 1
+    assert run.stderr == "unexpected tag state\n"
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("state", ["absent", "resumable"])
+def test_release_promote_fails_when_the_release_cannot_be_created(
+    tmp_path: Path, state: str
+) -> None:
+    run = create_release(
+        tmp_path, state, [rule("gh", "release create", err="HTTP 403", rc=1)]
+    )
+    assert run.returncode == 1
+
+
+@pytest.mark.parametrize("state", ["absent", "resumable"])
+def test_release_promote_never_lets_the_app_token_out_of_its_environment(
+    tmp_path: Path, state: str
+) -> None:
+    # Even a gh that is chatty about what it was given reveals nothing the script added.
+    rules = [rule("gh", "release create", out="created\n", err="note\n")]
+    run = create_release(tmp_path, state, rules)
+    assert run.returncode == 0
+    assert SECRET not in json.dumps([run.stdout, run.stderr, run.output, run.summary])
+    assert "release" not in {p.name for p in run.workspace.iterdir()} - {"tool"}
+
+
+def check_tag(tmp_path: Path, tagged: str, code: int = 0) -> StepRun:
+    return run_promote(
+        tmp_path,
+        "promote",
+        "Check that the tag points at the release commit",
+        [rule("gh", "commits/tags/v0.0.1", out=tagged, rc=code)],
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+
+
+def test_release_promote_accepts_a_tag_at_the_release_commit(tmp_path: Path) -> None:
+    run = check_tag(tmp_path, SHA + "\n")
+    assert run.returncode == 0
+    assert run.argv("gh") == [
+        ["api", f"repos/{REPO}/commits/tags/v0.0.1", "--jq", ".sha"]
+    ]
+    # Never `commits/v0.0.1`, which a branch of that name could answer.
+    assert not any("commits/v" in " ".join(args) for args in run.argv("gh"))
+
+
+@pytest.mark.parametrize(
+    "tagged",
+    ["", "\n", "b" * 40 + "\n", SHA + "x\n", SHA + "\n" + SHA + "\n", "A" * 40 + "\n"],
+)
+def test_release_promote_rejects_a_tag_anywhere_else(
+    tmp_path: Path, tagged: str
+) -> None:
+    run = check_tag(tmp_path, tagged)
+    assert run.returncode == 1
+    assert run.stderr == "the tag does not point at the release commit\n"
+
+
+def test_release_promote_rejects_a_tag_it_cannot_read(tmp_path: Path) -> None:
+    run = check_tag(tmp_path, SHA + "\n", code=1)
+    assert run.returncode == 1
+
+
+def visibility(
+    tmp_path: Path, names: Sequence[str], private: Sequence[str] = ()
+) -> StepRun:
+    rules = [
+        *[rule("crane", f"{name}:0.0.1", err="UNAUTHORIZED", rc=1) for name in private],
+        rule("crane", "digest", out=image_digest_of("x") + "\n"),
+    ]
+    return run_promote(
+        tmp_path,
+        "promote",
+        "Warn about packages that are not public",
+        rules,
+        files={"images.json": plan_text(names)},
+        VERSION=VERSION_ENV,
+    )
+
+
+def test_release_promote_is_silent_when_every_package_is_public(tmp_path: Path) -> None:
+    run = visibility(tmp_path, NAMES)
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert [call["args"] for call in run.calls] == [
+        ["digest", f"ghcr.io/agent-director/{name}:0.0.1"] for name in NAMES
+    ]
+
+
+def test_release_promote_reads_the_packages_without_any_credential(
+    tmp_path: Path,
+) -> None:
+    run = visibility(tmp_path, NAMES)
+    configs = {call["docker_config"] for call in run.calls}
+    assert len(configs) == 1
+    (config,) = configs
+    # A directory of its own and empty, so crane finds no login there.
+    assert Path(config).parent.resolve() == run.temp.resolve()
+    assert list(Path(config).iterdir()) == []
+
+
+def test_release_promote_warns_for_every_package_that_needs_a_login(
+    tmp_path: Path,
+) -> None:
+    run = visibility(tmp_path, NAMES, private=("relay", "unified-api"))
+    assert run.returncode == 0
+    assert run.stdout.splitlines() == [
+        (
+            "::warning::These packages cannot be read without a login: relay unified-api. "
+            "Make them public; see Cutting a release in CONTRIBUTING.md."
+        )
+    ]
+
+
+def test_release_promote_warns_even_when_no_package_is_public(tmp_path: Path) -> None:
+    run = visibility(tmp_path, NAMES, private=NAMES)
+    assert run.returncode == 0
+    assert run.stdout.count("::warning::") == 1
+    assert "relay ateapi unified-api." in run.stdout
+
+
+@pytest.mark.parametrize("name", ["Relay", "a b", "../x", "relay\n::error::x", "-x"])
+def test_release_promote_names_no_package_that_is_not_a_valid_image_name(
+    tmp_path: Path, name: str
+) -> None:
+    entry = {**json.loads(plan_text(("relay",)))[0], "name": name}
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Warn about packages that are not public",
+        [rule("crane", "digest", err="denied", rc=1)],
+        files={"images.json": json.dumps([entry])},
+        VERSION=VERSION_ENV,
+    )
+    assert run.returncode == 1
+    # A line before the bad one is a valid name; the bad text itself is never used.
+    for call in run.calls:
+        assert re.fullmatch(
+            r"ghcr\.io/agent-director/[a-z0-9][a-z0-9._-]*:0\.0\.1", call["args"][1]
+        )
+    assert no_command_lines(run.stdout) and no_command_lines(run.stderr)

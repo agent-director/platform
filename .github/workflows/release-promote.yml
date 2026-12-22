@@ -1,0 +1,531 @@
+# This workflow is managed by gh actions-lock.
+
+# Promotes one release commit of main. `resolve` finds it and verifies the attested
+# digests, `verify` rescans those digests and runs the integration suite on exactly
+# them, and `promote` retags them and creates the tag and the GitHub Release once a
+# reviewer approves. Release logic and the scan policy come from the workflow ref
+# (tool/). Only `verify` checks out the release commit (release/), because its own
+# scripts and charts are part of what is released; it does so after the last scan.
+name: Release Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version X.Y.Z, prepared by Release Prepare and merged.
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+      attestations: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "version must be a strict X.Y.Z" >&2
+            exit 1
+          fi
+
+      # A full clone has the history and tags that resolve and tag-state read.
+      - name: Checkout the workflow ref
+        uses: actions/checkout@v7.0.1
+        with:
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
+          working_directory: tool
+
+      # Both write ~/.docker/config.json, which crane, gh and Trivy read.
+      - name: Log in to GHCR
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+
+      - name: Resolve the release commit
+        id: resolve
+        working-directory: tool
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          mise exec -- uv run --no-project tools/scripts/release.py resolve "$VERSION" --ref refs/remotes/origin/main --github-output
+
+      - name: Require an unreleased version
+        working-directory: tool
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT")
+          case $state in
+            absent)
+              # A late lower release must never become the latest one.
+              mise exec -- uv run --no-project tools/scripts/release.py validate "$VERSION" --tag-order-only
+              ;;
+            resumable) ;;
+            *)
+              echo "unexpected tag state" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Read the image digests
+        id: images
+        working-directory: tool
+        env:
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py images "$COMMIT" > "$GITHUB_WORKSPACE/images.json"
+
+      - name: Verify the attestations
+        id: attestations
+        working-directory: tool
+        env:
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py verify-attestations "$COMMIT" --images "$GITHUB_WORKSPACE/images.json"
+
+      # A hint for the operator only: the attestation check above is the authority.
+      - name: Explain a missing image or attestation
+        if: failure() && (steps.images.outcome == 'failure' || steps.attestations.outcome == 'failure')
+        working-directory: tool
+        env:
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py build-status "$COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the image plan
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-images
+          path: ${{ github.workspace }}/images.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  verify:
+    needs: resolve
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # This job runs the release commit's own scripts, so it holds a read-only token and
+    # no credential in its environment: the registry login below is a step of its own.
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      scanned_at: ${{ steps.scan.outputs.scanned_at }}
+    env:
+      CLUSTER_NAME: release-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Validate the resolved release
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "the resolved version is not a strict X.Y.Z" >&2
+            exit 1
+          fi
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "the resolved commit is not a 40-character lowercase hex SHA" >&2
+            exit 1
+          fi
+
+      # A full clone, because release.py images reads the release commit from history.
+      - name: Checkout the workflow ref
+        uses: actions/checkout@v7.0.1
+        with:
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise for the workflow ref
+        uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
+          working_directory: tool
+
+      # Packages are private until the first release is made public, and a new package
+      # starts private. The variable is not one that deploy.sh reads, because it would
+      # turn it into an in-cluster pull secret.
+      - name: Log in to GHCR
+        working-directory: tool
+        env:
+          REGISTRY_PASSWORD: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
+
+      - name: Download the image plan
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-images
+          path: ${{ github.workspace }}
+
+      # Catches registry drift since resolve, and re-validates every digest.
+      - name: Check the image plan against the registry
+        working-directory: tool
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py images "$COMMIT" > "$GITHUB_WORKSPACE/images-now.json"
+          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$GITHUB_WORKSPACE/images.json" "$GITHUB_WORKSPACE/images-now.json"
+
+      # The integration suite reads this list, and the scan below reads the plan itself.
+      - name: Write the digest list
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          mise exec -- jq -r '.[] | [.name, .digest] | @tsv' "$GITHUB_WORKSPACE/images.json" > "$GITHUB_WORKSPACE/digests.tsv"
+
+      # No cache action: the databases are always fresh.
+      - name: Download the Trivy vulnerability databases
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          mise exec -- trivy image --config trivy.yaml --download-db-only
+          mise exec -- trivy image --config trivy.yaml --download-java-db-only
+
+      # The policy is the workflow ref's. The references are loaded into an array first,
+      # so no scan can read the list from stdin, and the timestamp is written only when
+      # as many scans passed as the plan has images.
+      - name: Scan every image at the full thresholds
+        id: scan
+        working-directory: tool
+        env:
+          TRIVY_IMAGE_FLAGS: --skip-db-update --skip-java-db-update
+        run: |
+          set -euo pipefail
+          expected=$(mise exec -- jq length "$GITHUB_WORKSPACE/images.json")
+          listing=$(mise exec -- jq -r '.[] | "ghcr.io/agent-director/\(.name)@\(.digest)"' "$GITHUB_WORKSPACE/images.json")
+          refs=()
+          while IFS= read -r ref; do
+            if ! [[ $ref =~ ^ghcr\.io/agent-director/[a-z0-9][a-z0-9._-]*@sha256:[0-9a-f]{64}$ ]]; then
+              echo "the image plan holds an invalid image reference" >&2
+              exit 1
+            fi
+            refs+=("$ref")
+          done <<< "$listing"
+          if ! [[ $expected =~ ^[1-9][0-9]*$ ]] || [[ ${#refs[@]} -ne $expected ]]; then
+            echo "the image plan is empty or does not list every image once" >&2
+            exit 1
+          fi
+          scanned=0
+          for ref in "${refs[@]}"; do
+            make scan-image IMAGE_REF="$ref" < /dev/null
+            scanned=$((scanned + 1))
+          done
+          if [[ $scanned -ne $expected ]]; then
+            echo "scanned $scanned of $expected images" >&2
+            exit 1
+          fi
+          echo "scanned_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      # Nothing below this point may run before the last scan has passed: the release
+      # commit's checkout, toolchain and scripts must not shape the scan.
+      - name: Checkout the release commit
+        uses: actions/checkout@v7.0.1
+        with:
+          path: release
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up mise for the release commit
+        uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
+          working_directory: release
+
+      - name: Configure Docker Hub mirror
+        run: |
+          set -euo pipefail
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          else
+            printf '{"registry-mirrors":["https://mirror.gcr.io"]}\n' | sudo tee /etc/docker/daemon.json.tmp >/dev/null
+          fi
+          sudo mv /etc/docker/daemon.json.tmp /etc/docker/daemon.json
+          sudo systemctl restart docker
+
+      - name: Set up project dependencies
+        working-directory: release
+        run: make setup
+
+      - name: Create owned kind cluster
+        id: cluster
+        working-directory: release
+        run: make cluster-up
+
+      - name: Run the integration suite against the released digests
+        working-directory: release
+        env:
+          IMAGE_SOURCE: registry
+          IMAGE_DIGESTS_FILE: ${{ github.workspace }}/digests.tsv
+          IMAGE_TAG: ${{ needs.resolve.outputs.version }}
+        run: make test-integration
+
+      # upload-artifact skips hidden directories, so the record leaves .cache first.
+      - name: Keep the exercised-image record
+        working-directory: release
+        run: |
+          set -euo pipefail
+          cp .cache/integration/exercised-images.tsv "$GITHUB_WORKSPACE/exercised-images.tsv"
+
+      - name: Upload the exercised-image record
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-exercised
+          path: ${{ github.workspace }}/exercised-images.tsv
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      # Only once cluster creation was attempted, which is when release/ exists.
+      - name: Delete the kind cluster
+        if: always() && steps.cluster.outcome != 'skipped'
+        working-directory: release
+        run: make teardown
+
+  promote:
+    needs: [resolve, verify]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # After the approval wait and before anything is written.
+      - name: Validate the resolved release and the age of its scan
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          SCANNED_AT: ${{ needs.verify.outputs.scanned_at }}
+        run: |
+          set -euo pipefail
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "the resolved version is not a strict X.Y.Z" >&2
+            exit 1
+          fi
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "the resolved commit is not a 40-character lowercase hex SHA" >&2
+            exit 1
+          fi
+          if ! [[ $SCANNED_AT =~ ^[0-9]{10}$ ]]; then
+            echo "the scan time is not a 10-digit epoch time" >&2
+            exit 1
+          fi
+          now=$(date +%s)
+          age=$((now - 10#$SCANNED_AT))
+          if ((age < 0)); then
+            echo "the vulnerability scan is dated in the future; re-dispatch" >&2
+            exit 1
+          fi
+          if ((age > 86400)); then
+            echo "vulnerability scan is older than 24 h; re-dispatch" >&2
+            exit 1
+          fi
+
+      # There is no release checkout here, so no release-tree code runs beside the
+      # write permissions of this job.
+      - name: Checkout the workflow ref
+        uses: actions/checkout@v7.0.1
+        with:
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.5.0
+        with:
+          cache: false
+          working_directory: tool
+
+      - name: Log in to GHCR
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+
+      - name: Download the image plan
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-images
+          path: ${{ github.workspace }}
+
+      - name: Download the exercised-image record
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-exercised
+          path: ${{ github.workspace }}
+
+      # Approval may come days later, so the digests are read again.
+      - name: Check the image plan against the registry
+        working-directory: tool
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py images "$COMMIT" > "$GITHUB_WORKSPACE/images-now.json"
+          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$GITHUB_WORKSPACE/images.json" "$GITHUB_WORKSPACE/images-now.json"
+
+      - name: Verify the attestations again
+        working-directory: tool
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py verify-attestations "$COMMIT" --images "$GITHUB_WORKSPACE/images.json"
+
+      - name: Require an unreleased version
+        id: tag-state
+        working-directory: tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT")
+          case $state in
+            absent | resumable) ;;
+            *)
+              echo "unexpected tag state" >&2
+              exit 1
+              ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the images
+        working-directory: tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py retag --images "$GITHUB_WORKSPACE/images.json" --version "$VERSION"
+
+      - name: Write the release notes
+        working-directory: tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --no-project tools/scripts/release.py notes "$VERSION" --commit "$COMMIT" --images "$GITHUB_WORKSPACE/images.json" --exercised "$GITHUB_WORKSPACE/exercised-images.tsv" --out "$GITHUB_WORKSPACE/notes.md"
+
+      # The release App's policy trusts only this workflow on main in the release
+      # environment. Without the Workflows permission, creating a tag at an older commit
+      # returns 403 once main has changed a workflow file. It has no private key: the
+      # action authenticates with OIDC.
+      - name: Create the release token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          repositories: platform
+          permission-contents: write
+          permission-workflows: write
+
+      - name: Create the tag and the GitHub Release
+        working-directory: tool
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          STATE: ${{ steps.tag-state.outputs.state }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case $STATE in
+            absent)
+              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest
+              ;;
+            resumable)
+              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest
+              ;;
+            *)
+              echo "unexpected tag state" >&2
+              exit 1
+              ;;
+          esac
+
+      # The tag resolves only through the tag namespace: a branch of the same name is
+      # not covered by the tag ruleset.
+      - name: Check that the tag points at the release commit
+        working-directory: tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tagged=$(mise exec -- gh api "repos/$GITHUB_REPOSITORY/commits/tags/v$VERSION" --jq .sha)
+          if [[ $tagged != "$COMMIT" ]]; then
+            echo "the tag does not point at the release commit" >&2
+            exit 1
+          fi
+
+      # Packages are private until an operator makes them public, so this only warns.
+      - name: Warn about packages that are not public
+        continue-on-error: true
+        working-directory: tool
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          names=$(mise exec -- jq -r '.[].name' "$GITHUB_WORKSPACE/images.json")
+          anonymous=$(mktemp -d "$RUNNER_TEMP/anonymous.XXXXXXXX")
+          private=""
+          while IFS= read -r name; do
+            if ! [[ $name =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+              echo "the image plan holds an invalid image name" >&2
+              exit 1
+            fi
+            if ! DOCKER_CONFIG="$anonymous" mise exec -- crane digest "ghcr.io/agent-director/$name:$VERSION" > /dev/null 2>&1; then
+              private="$private $name"
+            fi
+          done <<< "$names"
+          if [[ -n $private ]]; then
+            echo "::warning::These packages cannot be read without a login:$private. Make them public; see Cutting a release in CONTRIBUTING.md."
+          fi

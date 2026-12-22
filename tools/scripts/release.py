@@ -31,6 +31,7 @@ SHA40 = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REGISTRY = "ghcr.io/agent-director"
 REPOSITORY = "agent-director/platform"
+REPOSITORY_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/_build-scan-push.yml"
 PLATFORM = "linux/amd64"
 # Git modes of a regular file.
@@ -963,6 +964,16 @@ def write_github_output(values: dict[str, str]) -> None:
         handle.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
+def github_repository() -> str:
+    """``owner/name`` from $GITHUB_REPOSITORY, which API paths are built from."""
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    if not repository:
+        raise ReleaseError("GITHUB_REPOSITORY is not set")
+    if REPOSITORY_NAME.fullmatch(repository) is None:
+        raise ReleaseError(f"invalid GITHUB_REPOSITORY {one_line(repr(repository))}")
+    return repository
+
+
 def parent_of(root: Path, sha: str) -> str | None:
     parents = git(root, "rev-list", "--parents", "-n", "1", sha).split()
     return parents[1] if len(parents) > 1 else None
@@ -1139,9 +1150,7 @@ def commit_payload(root: Path, base: str, branch: str, version: str) -> dict[str
     The working tree must be ``base`` plus exactly what `bump <version>` writes,
     judged by the comparison a release commit has to pass.
     """
-    repository = os.environ.get("GITHUB_REPOSITORY")
-    if not repository:
-        raise ReleaseError("GITHUB_REPOSITORY is not set")
+    repository = github_repository()
     if git(root, "rev-parse", "HEAD").strip() != base:
         raise ReleaseError(f"HEAD is not {base}")
     changed = sorted(set(changed_paths(root)))
@@ -1223,6 +1232,148 @@ def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
             problems.append(f"{reference} is {found}, not {image.digest}")
     if problems:
         raise ReleaseError(f"tags do not match after tagging: {'; '.join(problems)}")
+
+
+# `gh api` ends its message with the status in parentheses; this is the only answer
+# that means "not found".
+HTTP_NOT_FOUND = re.compile(r"\(HTTP 404\)$", re.MULTILINE)
+BUILD_WORKFLOW = "build-push.yml"
+# A run in one of these states has not finished.
+UNFINISHED_RUN = {"queued", "in_progress", "waiting", "requested", "pending"}
+# A job that ended in one of these states did not fail the run.
+PASSING_JOB = {"success", "skipped", "neutral"}
+MAX_FAILED_JOBS = 10
+
+
+def gh_get(runner: Runner, path: str, *flags: str) -> str | None:
+    """The output of a GET; None when the API answers HTTP 404, any other failure raises."""
+    result = runner(["gh", "api", path, *flags])
+    if result.returncode == 0:
+        return result.stdout
+    if HTTP_NOT_FOUND.search(result.stderr):
+        return None
+    raise ReleaseError(f"gh api {path} failed: {one_line(result.stderr.strip())}")
+
+
+def tag_state(version: str, commit: str, runner: Runner) -> str:
+    """``absent``, ``resumable``, ``released`` or ``conflict`` for ``vVERSION``.
+
+    The tag resolves only through ``commits/tags/``: a branch of the same name is not
+    covered by the tag ruleset, and the unqualified endpoint could return its commit.
+    """
+    repository = github_repository()
+    tag = f"v{version}"
+    ref = gh_get(runner, f"repos/{repository}/git/ref/tags/{tag}", "--jq", ".ref")
+    release = gh_get(
+        runner, f"repos/{repository}/releases/tags/{tag}", "--jq", ".tag_name"
+    )
+    if release is not None and release.removesuffix("\n") != tag:
+        raise ReleaseError(f"the release of {tag} is named {one_line(repr(release))}")
+    if ref is None:
+        return "absent" if release is None else "released"
+    if ref.removesuffix("\n") != f"refs/tags/{tag}":
+        raise ReleaseError(f"{tag} resolves to the ref {one_line(repr(ref))}")
+    answer = gh_get(runner, f"repos/{repository}/commits/tags/{tag}", "--jq", ".sha")
+    found = (answer or "").removesuffix("\n")
+    if SHA40.fullmatch(found) is None:
+        raise ReleaseError(f"{tag} exists but resolves to no commit")
+    if found != commit:
+        return "conflict"
+    return "resumable" if release is None else "released"
+
+
+def images_equal(first: Sequence[Image], second: Sequence[Image]) -> None:
+    """Fail unless both plans hold the same images with the same fields."""
+    left = {image.name: image for image in first}
+    right = {image.name: image for image in second}
+    problems: list[str] = []
+    for name in sorted(left.keys() | right.keys()):
+        if name not in right:
+            problems.append(f"{name} is only in the first plan")
+        elif name not in left:
+            problems.append(f"{name} is only in the second plan")
+        elif left[name] != right[name]:
+            fields = [
+                key
+                for key, value in asdict(left[name]).items()
+                if value != asdict(right[name])[key]
+            ]
+            problems.append(f"{name} differs in {', '.join(fields)}")
+    if problems:
+        raise ReleaseError(f"the image plans differ: {'; '.join(problems)}")
+
+
+def gh_json(runner: Runner, path: str, *flags: str) -> object:
+    output = gh_get(runner, path, *flags)
+    if output is None:
+        raise ReleaseError(f"gh api {path} found nothing")
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"gh api {path} printed invalid JSON") from error
+
+
+def failed_job_names(runner: Runner, repository: str, run_id: int) -> list[str]:
+    """Names of the jobs of a run that did not pass; every page of jobs is read."""
+    pages = gh_json(
+        runner,
+        f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
+        "--paginate",
+        "--slurp",
+    )
+    if not isinstance(pages, list):
+        raise ReleaseError(f"the jobs of run {run_id} are not a list of pages")
+    return [
+        as_text(job.get("name"))
+        for page in as_objects(pages)
+        for job in as_objects(page.get("jobs"))
+        if job.get("conclusion") not in PASSING_JOB
+    ]
+
+
+def build_status(root: Path, sha: str, runner: Runner) -> str:
+    """One line on the push build of ``sha``; an operator's hint, never a gate.
+
+    A merge-queue batch is built by one run keyed to the batch head, so the run that
+    matters is the one for the oldest first-parent commit that is ``sha`` or later.
+    """
+    repository = github_repository()
+    chain = first_parent(root, MAIN_REF)
+    candidates = chain[: chain.index(sha) + 1] if sha in chain else []
+    listing = gh_json(
+        runner,
+        f"repos/{repository}/actions/workflows/{BUILD_WORKFLOW}/runs"
+        "?event=push&branch=main&per_page=100",
+    )
+    runs = as_object(listing).get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ReleaseError("the workflow runs are not a list")
+    found: list[tuple[int, int, dict[str, Any]]] = []
+    for run in as_objects(cast(list[object], runs)):
+        head, run_id = run.get("head_sha"), run.get("id")
+        if (
+            isinstance(head, str)
+            and head in candidates
+            and isinstance(run_id, int)
+            and not isinstance(run_id, bool)
+        ):
+            found.append((candidates.index(head), run_id, run))
+    if not found:
+        return f"no push run found for {sha}"
+    _, run_id, run = max(found, key=lambda item: item[:2])
+    if as_text(run.get("status")) in UNFINISHED_RUN:
+        return f"build still running, wait for run {run_id}, then re-dispatch"
+    if run.get("conclusion") == "success":
+        return "build succeeded, the image or attestation check itself failed"
+    names = failed_job_names(runner, repository, run_id)
+    shown = [md_code(name[:100]) for name in names[:MAX_FAILED_JOBS]]
+    if len(names) > MAX_FAILED_JOBS:
+        shown.append(f"and {len(names) - MAX_FAILED_JOBS} more")
+    return (
+        f"build failed in {', '.join(shown) or 'no job'}; re-run failed jobs on run "
+        f"{run_id} (all jobs if it is older than 7 days); if the scan fails again, "
+        "this version can't be released"
+    )
 
 
 def escape_pipes(text: str) -> str:
@@ -1568,6 +1719,29 @@ def command_commit_payload(args: argparse.Namespace, root: Path, runner: Runner)
     return 0
 
 
+def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    state = tag_state(args.version, args.commit, runner)
+    # The state is printed before a refusal, so a caller that captures it always has one.
+    print(state)
+    if state == "released":
+        raise ReleaseError(f"v{args.version} already has a GitHub Release")
+    if state == "conflict":
+        raise ReleaseError(
+            f"v{args.version} points at a commit other than {args.commit}"
+        )
+    return 0
+
+
+def command_images_equal(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    images_equal(read_images(args.first), read_images(args.second))
+    return 0
+
+
+def command_build_status(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    print(build_status(root, args.sha, runner))
+    return 0
+
+
 BRANCH_NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
@@ -1724,6 +1898,29 @@ def build_parser() -> argparse.ArgumentParser:
     payload.add_argument("--branch", type=branch_argument, required=True)
     payload.add_argument("--version", type=version_argument, required=True)
     payload.set_defaults(run=command_commit_payload)
+
+    state = commands.add_parser(
+        "tag-state",
+        help="print absent, resumable, released or conflict for the tag of X "
+        "(the last two exit 1)",
+    )
+    state.add_argument("version", type=version_argument)
+    state.add_argument("--commit", type=sha_argument, required=True)
+    state.set_defaults(run=command_tag_state)
+
+    equal = commands.add_parser(
+        "images-equal", help="exit 1 unless two image plans are identical"
+    )
+    equal.add_argument("first", type=Path)
+    equal.add_argument("second", type=Path)
+    equal.set_defaults(run=command_images_equal)
+
+    status = commands.add_parser(
+        "build-status",
+        help="print one line on the push build of a commit (a hint, never a gate)",
+    )
+    status.add_argument("sha", type=sha_argument)
+    status.set_defaults(run=command_build_status)
     return parser
 
 
