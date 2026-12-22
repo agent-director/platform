@@ -10,6 +10,8 @@ line to the table and set it in the maximal document of its kind.
 
 import inspect
 import json
+import re
+from collections.abc import Mapping
 from typing import Any, get_args
 
 import pytest
@@ -26,6 +28,7 @@ from contracts import (
     AuthoredWorkflow,
     RequiresManifest,
     definitions,
+    uids,
 )
 from contracts.export_schemas import render
 
@@ -470,6 +473,100 @@ def test_refused_credential_names_match_the_pinned_lists() -> None:
         "_signature",
         "_subscription_key",
     )
+
+
+FIRST_PARTY_SNAPSHOT = {
+    "user": "user",
+    "user_identity": "ident",
+    "project": "project",
+    "repo_binding": "repo",
+    "integration": "integ",
+    "credential": "cred",
+    "logical_model": "model",
+    "model_deployment": "deploy",
+    "instruction_profile": "profile",
+    "variant": "variant",
+    "agent": "agent",
+    "block": "block",
+    "workflow": "workflow",
+    "workflow_node": "wnode",
+    "workflow_edge": "wedge",
+    "binding": "binding",
+    "task": "task",
+    "artifact": "artifact",
+    "approval": "approval",
+    "transition": "transition",
+    "run": "run",
+    "run_event": "event",
+    "decision": "decision",
+    "audit_event": "audit",
+    "risk_profile": "riskprof",
+    "zone_override": "zone",
+    "risk_evaluation": "riskeval",
+    "review_checkpoint": "chkpt",
+    "dormant_symbol": "symbol",
+    "operator_grade": "grade",
+    "grade_outcome": "outcome",
+    "stratum_state": "stratum",
+    "policy": "policy",
+    "policy_revision": "polrev",
+    "battery": "battery",
+    "battery_revision": "batrev",
+    "import_batch": "import",
+    "memory": "mem",
+    "job": "job",
+    "instance": "inst",
+    "workspace": "ws",
+    "attestation": "attest",
+}
+EXTERNAL_PROXY_SNAPSHOT = {
+    "gh": "gh",
+    "jira": "jira",
+    "linear": "linear",
+    "vikunja": "vikunja",
+    "slack": "slack",
+    "mcp": "mcp",
+    "oci": "oci",
+    "pkg": "pkg",
+    "toolkit": "toolkit",
+    "ext": "ext",
+}
+
+
+@pytest.mark.parametrize(
+    ("registry", "snapshot"),
+    [
+        (uids.FIRST_PARTY_PREFIXES, FIRST_PARTY_SNAPSHOT),
+        (uids.EXTERNAL_PROXY_PREFIXES, EXTERNAL_PROXY_SNAPSHOT),
+    ],
+    ids=["first-party", "external-proxy"],
+)
+def test_prefixes_are_never_renamed_removed_or_reused(
+    registry: Mapping[str, str], snapshot: dict[str, str]
+) -> None:
+    """Adding a prefix is allowed; stored ids depend on every existing one."""
+    for entity, prefix in snapshot.items():
+        assert registry.get(entity) == prefix, entity
+    assert set(snapshot.values()) <= set(registry.values())
+
+
+def test_prefix_registries_are_disjoint_and_unambiguous() -> None:
+    first_party = list(uids.FIRST_PARTY_PREFIXES.values())
+    proxy = list(uids.EXTERNAL_PROXY_PREFIXES.values())
+    assert len(set(first_party)) == len(first_party)
+    assert len(set(proxy)) == len(proxy)
+    assert not set(first_party) & set(proxy)
+    assert not set(uids.FIRST_PARTY_PREFIXES) & set(uids.EXTERNAL_PROXY_PREFIXES)
+    # No hyphen in a prefix means no registered prefix plus a hyphen can begin
+    # another one (``model-`` versus a hypothetical ``model-x-``).
+    everything = first_party + proxy
+    assert all(re.fullmatch(r"[a-z][a-z0-9]*", prefix) for prefix in everything)
+    assert not [
+        (a, b)
+        for a in everything
+        for b in everything
+        if a != b and b.startswith(a + "-")
+    ]
 
 
 def _string_constraints(annotated: Any) -> dict[str, Any]:

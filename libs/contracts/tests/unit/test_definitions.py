@@ -24,6 +24,7 @@ from pydantic import (
 
 import contracts
 import contracts.definitions
+import contracts.uids
 import contracts.validate as validate_module
 from contracts import (
     DEFINITION_KINDS,
@@ -2166,3 +2167,46 @@ def test_every_authored_model_rejects_boolean_schema_version(kind: str) -> None:
         DEFINITION_KINDS[kind].model_validate(
             {**SAMPLES[kind](), "schema_version": True}
         )
+
+
+_ID_BODY = "a" + "b1" * 11 + "c"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    sorted(
+        {
+            *contracts.uids.FIRST_PARTY_PREFIXES.values(),
+            *contracts.uids.EXTERNAL_PROXY_PREFIXES.values(),
+        }
+    ),
+)
+def test_slug_rejects_a_value_shaped_like_a_registered_id(prefix: str) -> None:
+    value = f"{prefix}-{_ID_BODY}"
+    assert len(_ID_BODY) == 24
+    assert len(value) <= 63
+    with pytest.raises(ValidationError, match="slug must not be an id"):
+        TypeAdapter(contracts.definitions.Slug).validate_python(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "user-abc",
+        "my-project",
+        "agent-" + _ID_BODY[:23],
+        "agent-" + _ID_BODY + "x",
+        "agent-1" + _ID_BODY[1:],
+        "unknown-" + _ID_BODY,
+        "xuser-" + _ID_BODY,
+    ],
+)
+def test_slug_accepts_ordinary_values(value: str) -> None:
+    assert TypeAdapter(contracts.definitions.Slug).validate_python(value) == value
+
+
+def test_slug_json_schema_does_not_mention_the_id_rule() -> None:
+    assert TypeAdapter(contracts.definitions.Slug).json_schema() == {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+        "type": "string",
+    }

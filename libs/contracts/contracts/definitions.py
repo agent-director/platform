@@ -38,6 +38,7 @@ from contracts.enums import (
     TransportKind,
     WorkflowNodeKind,
 )
+from contracts.uids import is_registered_id
 
 _T = TypeVar("_T")
 
@@ -317,7 +318,19 @@ _JsonObject = Annotated[dict[str, JsonValue], AfterValidator(_require_finite)]
 JsonPassthrough = Annotated[_JsonObject, AfterValidator(guard_keys_and_urls)]
 """A JSON object that is passed through unchanged but still screened for secrets."""
 
-Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+
+def _reject_registered_id(value: str) -> str:
+    """Keep slugs and ids disjoint: a registered id is never a slug."""
+    if is_registered_id(value):
+        raise ValueError("slug must not be an id")
+    return value
+
+
+Slug = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$"),
+    AfterValidator(_reject_registered_id),
+]
 _NON_BLANK = r"[^ \t\r\n]"
 Name = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=256)]
 """1 to 256 characters, at least one of them not a space, tab or line break."""
