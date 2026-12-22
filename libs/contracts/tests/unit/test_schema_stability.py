@@ -24,6 +24,7 @@ from contracts import (
     AuthoredVariant,
     AuthoredWorkflow,
     RequiresManifest,
+    definitions,
 )
 from contracts.export_schemas import render
 
@@ -433,3 +434,38 @@ def test_maximal_documents_set_every_pinned_field_and_validate(name: str) -> Non
         assert MODELS[name].model_validate(document)
         paths |= document_paths(document)
     assert paths == set(PINNED[name])
+
+
+def test_refused_credential_names_match_the_pinned_lists() -> None:
+    """Refusing another name would reject documents that version 1 accepts."""
+    assert definitions._FORBIDDEN_KEY.pattern == (
+        r"^(token|secret|password|passwd|api[_-]?key|auth|authorization|cookie"
+        r"|headers?|private[_-]?key|secret[_-]?key|access[_-]?key"
+        r"|credentials?|bearer|passphrase)$"
+    )
+    assert definitions._FORBIDDEN_KEY_SUFFIXES == (
+        "_token",
+        "_secret",
+        "_password",
+        "_passwd",
+        "_api_key",
+        "_apikey",
+        "_private_key",
+        "_secret_key",
+        "_access_key",
+        "_credential",
+        "_credentials",
+        "_passphrase",
+    )
+    assert definitions._CREDENTIAL_PARAMS == {
+        "code",
+        "key",
+        "sig",
+        "signature",
+        "subscriptionkey",
+    }
+    assert definitions._CREDENTIAL_PARAM_SUFFIXES == (
+        "_sig",
+        "_signature",
+        "_subscription_key",
+    )

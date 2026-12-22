@@ -321,6 +321,12 @@ CREDENTIAL_SPELLINGS = [
     "BEARER",
     "PassPhrase",
     "db-credentials",
+    "DBPassword",
+    "HFToken",
+    "myAPIToken",
+    "OPENAIApiKey",
+    "oauth2Token",
+    "S3Secret",
     "user_credential",
     "awsCredential",
     "ssl_key_passphrase",
@@ -1195,6 +1201,10 @@ REFUSED_PARAMS = [
     "X-Amz-Signature",
     "X-Goog-Signature",
     "url_sig",
+    "code",
+    "Code",
+    "Ocp-Apim-Subscription-Key",
+    "x-subscription-key",
 ]
 
 

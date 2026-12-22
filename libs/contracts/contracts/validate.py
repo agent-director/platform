@@ -189,7 +189,7 @@ def _load_yaml(data: bytes) -> object:
         loader.dispose()
 
 
-_REASON_THEN_LOCATION = re.compile(r"(.{1,120}? at )(\S+)", re.DOTALL)
+_REASON_THEN_LOCATION = re.compile(r"(.{1,120}? at )(.+)", re.DOTALL)
 
 
 def _shorten(text: str) -> str:

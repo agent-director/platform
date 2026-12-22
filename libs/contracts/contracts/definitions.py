@@ -322,8 +322,8 @@ _NON_BLANK = r"[^ \t\r\n]"
 Name = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=256)]
 """1 to 256 characters, at least one of them not a space, tab or line break."""
 
-_CREDENTIAL_PARAMS = frozenset({"key", "sig", "signature", "subscriptionkey"})
-_CREDENTIAL_PARAM_SUFFIXES = ("_sig", "_signature")
+_CREDENTIAL_PARAMS = frozenset({"code", "key", "sig", "signature", "subscriptionkey"})
+_CREDENTIAL_PARAM_SUFFIXES = ("_sig", "_signature", "_subscription_key")
 _MAX_PARAM_VALUE = 2048
 
 

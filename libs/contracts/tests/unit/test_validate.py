@@ -1242,6 +1242,14 @@ def test_a_long_location_never_costs_the_reason(reason: str) -> None:
     assert shortened.endswith(f"key199: {reason}")
 
 
+def test_a_long_location_with_spaces_never_costs_the_reason() -> None:
+    location = ".".join(f"a key {i}" for i in range(200))
+    shortened = _sanitize(f"extra_body: forbidden secret-like key at {location}")
+    assert len(shortened) == 500
+    assert shortened.startswith("extra_body: forbidden secret-like key at ...")
+    assert shortened.endswith("a key 199")
+
+
 @pytest.mark.parametrize("tail", range(440, 480, 4))
 def test_long_location_is_redacted_before_it_is_shortened(tail: int) -> None:
     """Shortening from the front must not cut into a token it has not redacted."""

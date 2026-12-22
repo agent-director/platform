@@ -28,7 +28,9 @@ Required text must hold something. `name`, a deployment's `provider` and `upstre
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
-Version 1 is stable from the change that introduces it. Within version 1, no field, enum value or accepted document is removed or narrowed, and no limit is tightened. Adding an optional field is allowed; a validator or schema from before the addition rejects a file that uses the new field, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`.
+Version 1 is stable from the change that introduces it. Within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`.
+
+Version 1 checks only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
 
 ## Secret guard
 
@@ -87,7 +89,7 @@ deployments:
 
 Names and values are stored unencoded. The caller that makes the request percent-encodes each pair and appends them to the URL. Values must be strings, so a date or a number needs quotes.
 
-Names that the key rule rejects are refused here, and so are `key`, `sig`, `signature` and `subscription_key`, in any mix of case, hyphens and underscores, and names ending in `_sig` or `_signature`, such as `X-Amz-Signature`. Those names stay allowed in other mappings, such as `extra_body`. Values are checked like every other string. A deployment may set `query_params` only together with `api_base`, and a `stdio` transport may not set any.
+Names that the key rule rejects are refused here, and so are `key`, `code`, `sig`, `signature` and `subscription_key`, in any mix of case, hyphens and underscores, and names ending in `_sig`, `_signature` or `_subscription_key`, such as `X-Amz-Signature`. Several hosted services take a key under these names. Those names stay allowed in other mappings, such as `extra_body`. Values are checked like every other string. A deployment may set `query_params` only together with `api_base`, and a `stdio` transport may not set any.
 
 ## Untrusted definitions
 
@@ -114,7 +116,7 @@ python -P -m contracts.validate DIR [--format text|json]
 
 Always pass `-P` (Python 3.11 or later). Without it, Python puts the current directory first on the import path, so a `yaml.py` or `contracts/` package in the toolkit being validated is imported in place of the installed one. That code then runs inside the validator and can decide the result.
 
-`DIR` holds the kind directories and an optional `requires.yaml`. The validator is authoritative: it checks every file against the models, then checks that each cross-reference names a definition in the tree or one declared in `requires.yaml`. A slug that is declared external and also defined locally is an error. It exits 0 when the tree is valid, 1 when it is not and 2 for a usage error (including an empty `DIR`), printing one `path: message` line per error.
+`DIR` holds the kind directories and an optional `requires.yaml`. The validator is authoritative: it checks every file against the models, then checks that each cross-reference names a definition in the tree or one declared in `requires.yaml`. A slug that is declared external and also defined locally is an error. References are checked only once every file is valid on its own, so fixing the first errors can reveal more. It exits 0 when the tree is valid, 1 when it is not and 2 for a usage error (including an empty `DIR`), printing one `path: message` line per error.
 
 Beyond the field rules in the models, the validator enforces:
 
@@ -125,11 +127,11 @@ Beyond the field rules in the models, the validator enforces:
 The validator treats files as untrusted:
 
 - files over 1 MiB, symbolic links and anything other than regular `.yaml` files are rejected, as is any file or directory it does not expect. An entry it cannot inspect is reported as `cannot read`, and the rest of the tree is still checked;
-- YAML aliases, explicit tags, duplicate keys, non-string keys, keys over 256 characters, unquoted dates, text containing NUL or lone surrogate characters (an escaped surrogate pair, as JSON writes an emoji, counts as the one character it stands for), nesting deeper than 64 levels and documents with more than 50,000 values are rejected;
+- YAML aliases, explicit tags, duplicate keys, non-string keys, keys over 256 characters, unquoted dates, text containing NUL or lone surrogate characters (an escaped surrogate pair, as JSON writes an emoji, counts as the one character it stands for), nesting deeper than 64 levels and documents with more than 50,000 keys, values and collections in total are rejected;
 - plain scalars that YAML 1.1 and YAML 1.2 read differently are rejected. A boolean must be `true` or `false` (also `True`, `TRUE`, `False`, `FALSE`); unquoted `y`, `Y`, `n` and `N` are refused. An integer must be plain decimal with no leading zero, underscore, base prefix or colon, and a float must be plain decimal with a decimal point, such as `2.5`, `.5` or `5.`. An exponent is accepted only after a point and with a sign (`2.5e+3`, `2.5e-3`), so `1e5`, `1e-3`, `1.0e5` and `-.5` are refused. `.nan` and `.inf` are refused, as is a float too large to represent, such as `1.0e+999`. Text that is not a number but reads as one in YAML 1.2 (`1e5`, `0o17`, `08`) is refused unquoted as well, as a value or as a key. Non-string scalars over 64 characters are refused too;
 - rejected values are not echoed, but slugs, mapping keys and file names may appear in messages. Output is redacted, then shortened to 500 characters, then escaped, so escaping can make a line longer than 500 characters. When a location is too long, its start is replaced with `...` so the reason and the last key remain. At most 50 errors are listed per file, followed by one `and N more errors` line.
 
-Quote strings that look like numbers, dates or booleans, for example `"0123"`, `"2026-01-01"`, `"yes"` or `"y"`, so every YAML reader keeps them as text. A program that writes definition files must quote every string: `yaml.safe_dump` leaves text such as `1e5` or `08` unquoted, and the validator refuses the result. Its `default_style='"'` option does not help, because it also quotes numbers and marks them with explicit tags, which are refused. JSON is accepted as YAML and quotes every string, so `json.dumps` output works, except for a number written with an exponent and no decimal point, such as `1e-05`, and for a key that takes up more than 1,024 characters in the file.
+Quote strings that look like numbers, dates or booleans, for example `"0123"`, `"2026-01-01"`, `"yes"` or `"y"`, so every YAML reader keeps them as text. A program that writes definition files must quote every string: `yaml.safe_dump` leaves text such as `1e5` or `08` unquoted, and the validator refuses the result. Its `default_style='"'` option does not help, because it also quotes numbers and marks them with explicit tags, which are refused. JSON is accepted as YAML and quotes every string, so `json.dumps` output works with its default options or with spaces as `indent`, except for a number written with an exponent and no decimal point, such as `1e-05`, and for a key that takes up more than 1,024 characters in the file.
 
 ## JSON Schema
 
