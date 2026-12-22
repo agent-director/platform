@@ -601,6 +601,53 @@ def create_lineage_parent_trigger(op: Any, table: str) -> None:
     )
 
 
+def create_sequential_revision_trigger(
+    op: Any, table: str, parent_column: str, *, number_column: str = "revision"
+) -> None:
+    """Require a new row's ``number_column`` to be its parent's highest number plus one.
+
+    ``table`` is append-only and has ``UNIQUE (<parent_column>, <number_column>)``.
+    The trigger fires on ``INSERT`` only: a row's parent and number never change
+    afterwards. It reads the highest stored number of the parent without a lock,
+    which is sound because the unique constraint is the serializer. The app role
+    can never delete a row, and the owner can delete only through a deliberate
+    manual bypass of the purge setting, so a read can only be at or below the
+    true maximum: a stale read
+    expects a number that a concurrent writer already holds, and the unique index
+    makes the later writer wait and then fail with ``23505``, while a number that
+    skips ahead is refused here with ``P0001``. A gap is therefore impossible. A
+    parent without rows expects ``1``. The rows of one multi-row ``INSERT`` are
+    visible to each other, so they must be listed in number order. A row without a
+    parent or a number is left for the ``NOT NULL`` constraints.
+    """
+    table_q = qualified_table(table)
+    parent_q = quote_identifier(parent_column, "column name")
+    number_q = quote_identifier(number_column, "column name")
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_sequential"),
+        "  expected_number integer;",
+        f"""
+  IF NEW.{parent_q} IS NULL OR NEW.{number_q} IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT coalesce(max(r.{number_q}), 0) + 1 INTO expected_number
+    FROM {table_q} AS r WHERE r.{parent_q} = NEW.{parent_q};
+  IF NEW.{number_q} <> expected_number THEN
+    RAISE EXCEPTION 'a new row of % must take the next number after the highest one',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_sequential"),
+        "BEFORE INSERT",
+        function,
+    )
+
+
 _TRIGGER_EVENTS = ("INSERT", "INSERT OR UPDATE")
 
 
@@ -644,6 +691,7 @@ def create_native_recency_trigger(
     *,
     tolerance_seconds: int,
     events: str = "INSERT",
+    check_updates_for_all_origins: bool = False,
 ) -> None:
     """Bound a native row's ``column`` (a timestamp) to the moment it is written.
 
@@ -652,7 +700,10 @@ def create_native_recency_trigger(
     ``now()``. The lower bound uses the transaction time, so a value that
     defaults to ``now()`` passes however long the transaction runs. ``events`` is
     ``INSERT`` or ``INSERT OR UPDATE``; an update that leaves ``column`` unchanged
-    is not checked. A row with another origin keeps the time it carries. Without
+    is not checked. A row with another origin keeps the time it carries on
+    ``INSERT``. With ``check_updates_for_all_origins`` the bound also applies to
+    every ``UPDATE`` that sets ``column``, whatever the row's origin, so a row
+    inserted without a time cannot be stamped with an old one later. Without
     the bound a native row could be backdated to look older than it is. It reads
     no other row and takes no lock.
     """
@@ -668,12 +719,17 @@ def create_native_recency_trigger(
   IF TG_OP = 'UPDATE' AND NEW.{column_q} IS NOT DISTINCT FROM OLD.{column_q} THEN
     RETURN NEW;
   END IF;"""
+    origin_sql = "NEW.origin = 'native'"
+    if check_updates_for_all_origins:
+        if events != "INSERT OR UPDATE":
+            raise ValueError("check_updates_for_all_origins needs INSERT OR UPDATE")
+        origin_sql = f"(TG_OP = 'UPDATE' OR {origin_sql})"
     function = _create_trigger_function(
         op,
         _derived_name(table, "agent_director_", "_recent"),
         "",
         f"""{unchanged_sql}
-  IF NEW.origin = 'native' AND NEW.{column_q} IS NOT NULL
+  IF {origin_sql} AND NEW.{column_q} IS NOT NULL
      AND (NEW.{column_q} > statement_timestamp()
           OR NEW.{column_q} < now() - interval '{seconds} seconds') THEN
     RAISE EXCEPTION 'a native time recorded in % must be current', TG_TABLE_NAME

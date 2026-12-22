@@ -24,6 +24,7 @@
 | `agent_director_db/models/spec.py` | `tasks`, `spec_artifacts`, `spec_artifact_phases`, `spec_artifact_approvals`, `phase_transitions` |
 | `agent_director_db/models/runs.py` | `runs`, `run_events` |
 | `agent_director_db/models/audit.py` | `decisions`, `audit_events` |
+| `agent_director_db/models/policy.py` | `openappa_policies`, `openappa_batteries` and their revision tables |
 | `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow`, `RunEventPayload`, `AuditDetails` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py`, and the linear `versions/` chain |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`) and the head helpers |
@@ -139,7 +140,7 @@ Revision `0003_catalogue` creates the catalogue definitions and the per-entity p
 | `credentials` | Metadata only, scoped `global` or `project` (`scope` and `project_id` are immutable). `secret_name` is `GENERATED ALWAYS AS (id) STORED`, the name of the Kubernetes Secret, and cannot be written. No column holds secret bytes |
 | `model_deployments` | The ordered deployments of a logical model: `provider`, `upstream_model`, an https `api_base`, `query_params` (only with `api_base`), `extra_body` and an optional global credential |
 | `agent_instruction_profiles`, `agent_variants`, `block_integration_requirements`, `workflow_nodes`, `workflow_edges` | Ordered or required references. The first three are composite-key join tables with no id; an edge cannot join nodes of two workflows |
-| `project_<entity>_bindings` (seven) | One table per entity, each listed in `BINDING_ENTITIES` and importable as `Project<Entity>Binding` from `models/bindings.py`: `auto_created`, a guarded `config`, and `UNIQUE (project_id, <entity>_id)`. An integration binding also carries an optional `credential_id` |
+| `project_<entity>_bindings` (one per `BINDING_ENTITIES` entry) | One table per entity, each listed in `BINDING_ENTITIES` and importable as `Project<Entity>Binding` from `models/bindings.py`: `auto_created`, a guarded `config`, and `UNIQUE (project_id, <entity>_id)`. An integration binding also carries an optional `credential_id` |
 
 **Override rule.** A definition may override a global definition of the same name (`overrides_id`). Triggers keep the rule true under concurrency: the target must be global with the same name, an overridden definition cannot change its `name` or `is_global`, and a project cannot bind two different overrides of one global. Each locks the target row before its dependants.
 
@@ -246,3 +247,24 @@ Revision `0006_risk` creates the records the risk funnel and its calibration rea
 **Breaker.** After a breaker trip sets `mode` back to `SHADOW`, `mode` can return to `GRADUATED_AUTO_MERGE` without a new decision. That is left for the breaker's owner.
 
 **Purge.** Revision `0006_risk` re-creates `agent_director_purge_project` with every risk table, children before parents (grade outcomes, grades, dormant symbols, checkpoints and calibration state, evaluations, zone overrides, profiles), before `decisions`, `tasks` and `repo_bindings`. No risk table references `runs`, so the run purge's list is unchanged. A test checks that the frozen list is foreign-key safe and covers every table with a `project_id`.
+
+## OpenAPPA policies and batteries
+
+Revision `0007_openappa` stores the inputs of the effective-policy compiler: hierarchical policies, reusable batteries, and a revision chain for each. The schema stores and versions the TOML; compiling it into an effective policy per project and agent context, validating it, publishing it and reloading it belong to the policy compiler and are not database behaviour.
+
+| Table | Purpose |
+|---|---|
+| `openappa_policies` | A catalogue definition with a `layer` (`PolicyLayer`: `global_base`, `project_override`, `agent_override`). `global_base` is the only global layer (`(layer = 'global_base') = is_global`); an override is never global and reaches a project through a binding. An `agent_override` names its agent (`agent_id`, a composite foreign key to `agents`) and no other layer may. Composition order is `(layer, slug)`, owned by the compiler, so there is no `position` column |
+| `openappa_batteries` | A catalogue definition with an optional `integration_id`. A global battery is one of the default read-only batteries shipped for a standard integration |
+| `openappa_policy_revisions`, `openappa_battery_revisions` | Ids `polrev-<cuid2>` and `batrev-<cuid2>`. The append-only history of a definition: `revision` (from 1, `UNIQUE` with the parent), `toml_source` (not empty) and `toml_sha256`, which a CHECK ties to the source (`encode(sha256(convert_to(toml_source, 'UTF8')), 'hex')`). The revisions are definition content, so an export nests them under their definition |
+| `project_openappa_policy_bindings`, `project_openappa_battery_bindings` | Bindings of the two definitions, listed in `BINDING_ENTITIES` as `ProjectOpenappaPolicyBinding` and `ProjectOpenappaBatteryBinding`. Their `config` is `EmptyBindingConfig` (only `{}`), registered by the registry iteration |
+
+**Definition rules.** The override and single-override triggers of the catalogue apply to both definitions, with the same lock order (the global target `FOR NO KEY UPDATE`, a binder's definition `FOR KEY SHARE`, a retarget's own row `FOR UPDATE`): an override names a global definition of the same name, an overridden definition cannot change its `name` or `is_global`, and a project cannot bind two different overrides of one global.
+
+**Revision numbers.** A trigger (`create_sequential_revision_trigger`) requires a new revision to be the parent's highest number plus one, so a gap or a repeat raises `P0001`. The read takes no lock: the unique constraint serializes writers. The app role can never delete a revision, and the owner can delete one only through a deliberate manual bypass of the purge setting, so a read can only be at or below the true maximum, and two writers of the same next number make the later one wait and fail with `23505`; a number that skips ahead never passes. The rows of one multi-row `INSERT` see each other, so list them in number order. Because a definition's revisions reference it with `ON DELETE RESTRICT`, a definition that has revisions cannot be deleted.
+
+**Append-only and publishing.** A revision is never updated or deleted by the app role, and a trigger stops the owner role too (except a purge). The one change is the publish stamp: `published_by_user_id` and `published_at` are set together, once, on a revision that has neither (a second publish, an unpublish and any other changed column raise `P0001`). The app role holds a column-level `UPDATE` on those two columns only. Any `UPDATE` that sets `published_at`, whatever the row's `origin`, must set a time no more than five minutes before the transaction time and not after the statement, so a publish cannot be backdated or post-dated. On `INSERT` the same bound applies to a native row only: a row with `origin = 'import'` is inserted with the `published_at` it carries (or none, and is then published under the bound above). `origin` cannot be changed.
+
+**Current revision.** `openappa_policy_current_revisions` and `openappa_battery_current_revisions` (`security_invoker`, `SELECT` only for the app role) list the highest published revision of each definition, so there is no mutable pointer.
+
+**Purge.** Revision `0007_openappa` re-creates `agent_director_purge_project` with the two new binding tables. The policies, batteries and their revisions are owned by a user and carry no `project_id`, so a project purge leaves them alone. No new table references `runs`, so the run purge's list is unchanged.

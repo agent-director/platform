@@ -31,7 +31,10 @@ from agent_director_db.base import (
     Versioned,
     mixin_table_args,
 )
-from agent_director_db.models import catalogue  # noqa: F401 - registers the tables
+from agent_director_db.models import (  # noqa: F401 - registers the tables
+    catalogue,
+    policy,
+)
 from agent_director_db.models.config_schemas import (
     EmptyBindingConfig,
     IntegrationBindingConfig,
@@ -172,6 +175,16 @@ class ProjectWorkflowBinding(BindingMixin, Base):
     __binding_entity__ = "workflows"
 
 
+class ProjectOpenappaPolicyBinding(BindingMixin, Base):
+    __tablename__ = "project_openappa_policy_bindings"
+    __binding_entity__ = "openappa_policies"
+
+
+class ProjectOpenappaBatteryBinding(BindingMixin, Base):
+    __tablename__ = "project_openappa_battery_bindings"
+    __binding_entity__ = "openappa_batteries"
+
+
 BINDING_ENTITIES: Mapping[str, type[BindingMixin]] = MappingProxyType(
     {
         "integrations": ProjectIntegrationBinding,
@@ -181,6 +194,8 @@ BINDING_ENTITIES: Mapping[str, type[BindingMixin]] = MappingProxyType(
         "agents": ProjectAgentBinding,
         "blocks": ProjectBlockBinding,
         "workflows": ProjectWorkflowBinding,
+        "openappa_policies": ProjectOpenappaPolicyBinding,
+        "openappa_batteries": ProjectOpenappaBatteryBinding,
     }
 )
 """Entity table name to the binding class of ``project_<entity>_bindings``.

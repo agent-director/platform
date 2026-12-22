@@ -88,6 +88,7 @@ __all__ = [
     "LANDING_POSTURE",
     "MISS_TAG",
     "PLATFORM_ROLE",
+    "POLICY_LAYER",
     "PROJECT_ROLE",
     "PROJECT_STATE",
     "RISK_TIER",
@@ -123,6 +124,7 @@ __all__ = [
     "LandingPosture",
     "MissTag",
     "PlatformRole",
+    "PolicyLayer",
     "ProjectRole",
     "ProjectState",
     "RiskTier",
@@ -304,6 +306,12 @@ STRATUM_MODE = TextEnum(
     "StratumMode", ["SHADOW", "GRADUATED_AUTO_MERGE", "AUTO_APPROVE_HUMAN_MERGE"]
 )
 
+# The OpenAPPA policy layers are local to libs/db.
+POLICY_LAYER = TextEnum(
+    "PolicyLayer", ["global_base", "project_override", "agent_override"]
+)
+
+PolicyLayer = POLICY_LAYER.enum
 RiskTier = RISK_TIER.enum
 Audience = AUDIENCE.enum
 FinancialCompliance = FINANCIAL_COMPLIANCE.enum

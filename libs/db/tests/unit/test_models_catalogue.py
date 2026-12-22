@@ -163,6 +163,8 @@ class World:
     block: str
     workflow: str
     node: str
+    policy: str
+    battery: str
 
 
 class Builder:
@@ -325,6 +327,10 @@ def world(migrated_db: DbEnv) -> World:
         integration = builder.integration(slug="integ-1")
         block = builder.block(slug="block-1")
         workflow, node = builder.workflow(block, slug="flow-1")
+        policy = builder.definition(
+            "openappa_policies", slug="policy-1", layer="project_override"
+        )
+        battery = builder.definition("openappa_batteries", slug="battery-1")
     deployment = str(
         scalar(
             migrated_db.owner,
@@ -347,6 +353,8 @@ def world(migrated_db: DbEnv) -> World:
         block,
         workflow,
         node,
+        policy,
+        battery,
     )
 
 
@@ -1520,6 +1528,8 @@ def test_the_binding_tables_equal_the_registry() -> None:
         "ProjectAgentBinding",
         "ProjectBlockBinding",
         "ProjectWorkflowBinding",
+        "ProjectOpenappaPolicyBinding",
+        "ProjectOpenappaBatteryBinding",
     }
 
 
@@ -1540,7 +1550,7 @@ def test_every_binding_table_carries_the_binding_columns() -> None:
 
 
 def _entity_definitions(world: World) -> dict[str, str]:
-    return {
+    definitions = {
         "integrations": world.integration,
         "logical_models": world.model,
         "instruction_profiles": world.profile,
@@ -1548,7 +1558,12 @@ def _entity_definitions(world: World) -> dict[str, str]:
         "agents": world.agent,
         "blocks": world.block,
         "workflows": world.workflow,
+        "openappa_policies": world.policy,
+        "openappa_batteries": world.battery,
     }
+    # A binding entity added later fails here until the world builds one.
+    assert set(definitions) == set(BINDING_ENTITIES)
+    return definitions
 
 
 def test_a_binding_is_unique_per_project_and_definition(world: World) -> None:

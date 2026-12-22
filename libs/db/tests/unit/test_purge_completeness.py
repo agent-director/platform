@@ -152,6 +152,8 @@ def seed_shared(connection: "psycopg.Connection[Any]", tag: str) -> Shared:
         ),
         "blocks": block,
         "workflows": workflow,
+        "openappa_policies": definition("openappa_policies", layer="project_override"),
+        "openappa_batteries": definition("openappa_batteries"),
     }
     return Shared(owner, human, definitions)
 
@@ -718,6 +720,7 @@ def test_every_project_table_has_a_seeder(migrated_db: DbEnv) -> None:
 
 
 def test_the_seed_puts_a_row_in_every_project_table(purge_world: PurgeWorld) -> None:
+    assert set(purge_world.shared.definitions) == set(BINDING_ENTITIES)
     assert purge_world.tables == sorted(purge_world.tables)
     assert all(count >= 1 for count in purge_world.before.values()), purge_world.before
     assert purge_world.before.keys() == purge_world.before_other.keys()
@@ -741,6 +744,8 @@ def test_the_purge_removes_every_project_row_and_nothing_else(
             "agents",
             "variants",
             "instruction_profiles",
+            "openappa_policies",
+            "openappa_batteries",
         )
     }
     with connect(world.env) as connection:
