@@ -117,7 +117,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The revision label binds the built tree to the commit: the attestation's
-      # source digest is GITHUB_SHA, the head of the batch.
+      # source digest is GITHUB_SHA, the head of the batch. The SBOM generator is pinned
+      # by version and digest, because the default tag moves; it is a docker.io image, so
+      # the builder pulls it through the mirror configured above.
       - name: Build and push image
         id: build
         uses: docker/build-push-action@v7.4.0
@@ -128,7 +130,7 @@ jobs:
           push: true
           tags: ${{ inputs.image }}:${{ inputs.commit }}
           labels: org.opencontainers.image.revision=${{ inputs.commit }}
-          sbom: true
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
           cache-to: type=gha,mode=max,scope=${{ inputs.image }}
 

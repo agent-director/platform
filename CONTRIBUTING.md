@@ -260,6 +260,11 @@ The BuildKit image of the builder is pinned by tag and digest in `_build-scan-pu
 1. Pick the new release, for example `vX.Y.Z`, and read its digest with `mise exec -- crane digest mirror.gcr.io/moby/buildkit:vX.Y.Z`.
 2. In both workflow files, replace the `image=` line under `driver-opts` of the `docker/setup-buildx-action` step with `image=mirror.gcr.io/moby/buildkit:vX.Y.Z@sha256:<digest>`. The two files must hold the same value. A test in `tests/unit/test_security_gates.py` fails if they differ or if the value is not pinned by both tag and digest.
 
+The SBOM generator image `docker/buildkit-syft-scanner` is pinned by version and digest in the `sbom` input of the `docker/build-push-action` step of `_build-scan-push.yml`. The default `stable-1` tag moves, and the build that `main` signs must not depend on a tag that moves. The pull request build in `_build-scan.yml` attaches no SBOM. Nothing updates this pin automatically. To bump it:
+
+1. Pick the new release, for example `X.Y.Z`, and read its digest with `mise exec -- crane digest docker.io/docker/buildkit-syft-scanner:X.Y.Z`.
+2. Replace the value of `sbom` with `generator=docker/buildkit-syft-scanner:X.Y.Z@sha256:<digest>`. Keep the name free of a registry prefix. That makes it a `docker.io` image, which the builder pulls through the `mirror.gcr.io` mirror of its `buildkitd-config-inline`. A test in `tests/unit/test_security_gates.py` fails if the value is not pinned by both version and digest.
+
 ### `release.py` commands
 
 `tools/scripts/release.py` holds all of the release logic. It needs only the Python standard library. Run it with `mise exec -- uv run --no-project tools/scripts/release.py <command>`. A unit test compares this list with the commands the script defines.

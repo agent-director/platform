@@ -1140,7 +1140,6 @@ def test_push_scan_builds_once_and_binds_the_image_to_its_commit() -> None:
     assert build["with"]["labels"] == (
         "org.opencontainers.image.revision=${{ inputs.commit }}"
     )
-    assert build["with"]["sbom"] is True
     assert build["with"]["provenance"] == "mode=max"
     (checkout,) = _uses(steps, "actions/checkout")
     assert checkout["with"] == {
@@ -1154,6 +1153,43 @@ def test_push_scan_builds_once_and_binds_the_image_to_its_commit() -> None:
         "TRIVY_IMAGE_FLAGS": "--skip-db-update --skip-java-db-update",
     }
     assert steps.index(scan) > steps.index(build)
+
+
+# `docker.io` is spelled out by Docker's own rules: the builder's registry mirror applies to
+# it, so the generator is pulled the way the builder image and every base image are.
+SBOM_GENERATOR = re.compile(
+    r"generator=docker/buildkit-syft-scanner:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}"
+)
+
+
+def test_every_sbom_is_made_by_a_generator_pinned_by_version_and_digest() -> None:
+    """`sbom: true` runs whatever `stable-1` points at when the build happens.
+
+    The build that main signs must not depend on a tag that moves. The version is not
+    named here: a bump of the pin changes one value in the workflow.
+    """
+    found: list[tuple[str, str]] = []
+    for path in _workflow_files():
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_name, job in workflow["jobs"].items():
+            steps = job.get("steps", ())
+            for step in _uses(steps, "docker/build-push-action"):
+                inputs = step.get("with", {})
+                # Another way to switch the attestation on, with the same default scanner.
+                attests = [a for a in str(inputs.get("attests", "")).split() if a]
+                assert not any("sbom" in attest for attest in attests), path.name
+                if "sbom" not in inputs:
+                    continue
+                assert isinstance(inputs["sbom"], str), (path.name, inputs["sbom"])
+                assert SBOM_GENERATOR.fullmatch(inputs["sbom"]), path.name
+                found.append((path.name, job_name))
+                # The reference is a docker.io one, and the builder mirrors docker.io.
+                (buildx,) = _uses(steps, "docker/setup-buildx-action")
+                config = tomllib.loads(buildx["with"]["buildkitd-config-inline"])
+                assert config["registry"]["docker.io"]["mirrors"] == ["mirror.gcr.io"]
+    # Only the build that main signs produces an SBOM; the pull request build loads its
+    # image and attaches none.
+    assert found == [("_build-scan-push.yml", "push-scan")]
 
 
 def test_push_scan_checks_the_matrix_entry_and_loads_the_database_before_building() -> (
