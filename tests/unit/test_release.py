@@ -4154,11 +4154,20 @@ RELEASED_COMMIT = "a" * 40
 
 
 def tag_api(
-    *, tag: str | None = None, release: str | None = None, commit: str | None = None
+    *,
+    tag: str | None = None,
+    release: str | None = None,
+    commit: str | None = None,
+    version: str = "0.0.1",
 ) -> FakeApi:
     """Fake API with the tag, Release and tag commit it is given; the rest is 404."""
     api = FakeApi()
-    for path, value in ((TAG, tag), (RELEASE, release), (TAG_COMMIT, commit)):
+    paths = (
+        f"repos/{PLATFORM}/git/ref/tags/v{version}",
+        f"repos/{PLATFORM}/releases/tags/v{version}",
+        f"repos/{PLATFORM}/commits/tags/v{version}",
+    )
+    for path, value in zip(paths, (tag, release, commit), strict=True):
         if value is None:
             api.answer(path, err=NOT_FOUND, rc=1)
         else:
@@ -4175,11 +4184,14 @@ def run_tag_state(
     return code, captured.out, captured.err
 
 
-def pointing(commit: str = RELEASED_COMMIT, *, released: bool = False) -> FakeApi:
+def pointing(
+    commit: str = RELEASED_COMMIT, *, released: bool = False, version: str = "0.0.1"
+) -> FakeApi:
     return tag_api(
-        tag="refs/tags/v0.0.1\n",
-        release="v0.0.1\n" if released else None,
+        tag=f"refs/tags/v{version}\n",
+        release=f"v{version}\n" if released else None,
         commit=commit + "\n",
+        version=version,
     )
 
 
@@ -4350,6 +4362,7 @@ def tag_state_outputs(
     capsys: pytest.CaptureFixture[str],
     api: FakeApi,
     tags: Sequence[str],
+    version: str = "0.0.1",
 ) -> tuple[int, str, str]:
     """Run `tag-state --github-output` with local tags; return the exit code, stdout and file."""
     for name in tags:
@@ -4358,7 +4371,7 @@ def tag_state_outputs(
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     capsys.readouterr()
     code = release.main(
-        ["tag-state", "0.0.1", "--commit", RELEASED_COMMIT, "--github-output"],
+        ["tag-state", version, "--commit", RELEASED_COMMIT, "--github-output"],
         root=repo,
         runner=api,
     )
@@ -4395,6 +4408,37 @@ def test_tag_state_reports_whether_the_version_is_the_newest_release(
     latest: str,
 ) -> None:
     code, out, written = tag_state_outputs(repo, monkeypatch, capsys, pointing(), tags)
+    assert (code, out) == (0, "resumable\n")
+    assert written == f"state=resumable\nlatest={latest}\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("version", "tags", "latest"),
+    [
+        # Text order puts "0.0.10" below "0.0.9" and above "0.0.2"; numbers do not.
+        ("0.0.10", ["v0.0.9"], "true"),
+        ("0.0.10", ["v0.0.9", "v0.0.10"], "true"),
+        ("0.0.2", ["v0.0.10"], "false"),
+        ("0.0.2", ["v0.0.2", "v0.0.10"], "false"),
+        ("0.9.0", ["v0.10.0"], "false"),
+        ("0.10.0", ["v0.9.0"], "true"),
+        ("2.0.0", ["v10.0.0"], "false"),
+        ("10.0.0", ["v2.0.0"], "true"),
+    ],
+)
+def test_tag_state_orders_release_tags_by_number_not_by_text(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    version: str,
+    tags: list[str],
+    latest: str,
+) -> None:
+    api = pointing(version=version)
+    code, out, written = tag_state_outputs(
+        repo, monkeypatch, capsys, api, tags, version
+    )
     assert (code, out) == (0, "resumable\n")
     assert written == f"state=resumable\nlatest={latest}\n"
 

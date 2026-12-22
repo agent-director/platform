@@ -566,7 +566,7 @@ def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
             assert directory not in unpacked, where
             unpacked.append(directory)
             reads = re.compile(rf"\$RUNNER_TEMP/{re.escape(directory)}[^\s\"')]*")
-            files: dict[str, str] = {}
+            files: dict[str, dict[str, Any]] = {}
             for later in steps[index + 1 :]:
                 code = code_lines(later.get("run", ""))
                 for file in reads.findall(code):
@@ -579,7 +579,7 @@ def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
                             f'{SCRIPT_PREFIX}release.py vuln-issue --reports "{file}" '
                             in line
                         ), (where, line)
-                        files[file] = str(later.get("name"))
+                        files[file] = later
                         continue
                     # Only a named file, never the directory or a pattern in it.
                     assert re.fullmatch(
@@ -588,8 +588,14 @@ def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
                     if file not in files:
                         guard = next(ln for ln in code.splitlines() if file in ln)
                         assert "! -f" in guard and "-L" in guard, (where, guard)
-                        files[file] = str(later.get("name"))
+                        files[file] = later
             assert files, where
+            # A guard that can be skipped or may fail without failing the job guards
+            # nothing, and neither does a download that may be missing. No exception is
+            # made for any step: one that needs a condition has to be raised, not exempted.
+            for guarding in (step, *files.values()):
+                assert "continue-on-error" not in guarding, (where, guarding["name"])
+                assert "if" not in guarding, (where, guarding["name"])
 
 
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
@@ -4399,7 +4405,13 @@ def test_image_security_scan_closes_the_open_issue_when_nothing_is_fixable(
     assert (run.returncode, run.stderr) == (0, "")
     (close,) = gh_commands(run)[2:]
     assert close[:5] == ["issue", "close", "12", "--repo", REPO]
-    assert close[5] == "--comment" and "v0.0.1" in close[6] and len(close) == 7
+    # The comment names what the exit code vouches for: vuln-issue gates library HIGH and
+    # CRITICAL findings but only CRITICAL OS findings, so it may not claim more.
+    assert close[5] == "--comment" and len(close) == 7
+    assert close[6] == (
+        "No fixable library HIGH or CRITICAL findings and no fixable OS CRITICAL "
+        "findings remain in release v0.0.1. See code scanning for the rest."
+    )
 
 
 def test_image_security_scan_leaves_no_issue_alone_when_nothing_is_fixable(

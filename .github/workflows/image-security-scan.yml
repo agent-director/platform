@@ -268,5 +268,5 @@ jobs:
               mise exec -- gh issue create --repo "$GITHUB_REPOSITORY" --label release-vulnerability --title "$title" --body-file "$RUNNER_TEMP/issue.md"
             fi
           elif [[ -n $number ]]; then
-            mise exec -- gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "No fixable HIGH or CRITICAL findings remain in release v$VERSION."
+            mise exec -- gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "No fixable library HIGH or CRITICAL findings and no fixable OS CRITICAL findings remain in release v$VERSION. See code scanning for the rest."
           fi
