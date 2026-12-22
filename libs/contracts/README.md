@@ -146,3 +146,54 @@ The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
+
+## API contracts
+
+`contracts.manifest.ROUTES` lists every route of the browser-facing API, and the OpenAPI 3.1 document and JSON Schemas are assembled from it. A route that is in neither `ROUTES` nor `LEGACY_UNMANIFESTED` is not part of the contract. `docs/adr/007-contracts-first-api.md` records the reasons.
+
+### Manifest fields
+
+A `Route` is a frozen dataclass with keyword-only fields:
+
+| Field | Meaning |
+|-------|---------|
+| `method`, `path`, `operation_id` | The HTTP method, the path in OpenAPI `{param}` syntax and a unique operation id |
+| `domain` | `health`, `identity`, `projects`, `catalog`, `admin_jobs` or `usage`; it becomes the operation's tag and the folder of its examples |
+| `summary` | One line for API readers |
+| `auth` | `public`, or `human` for a caller the platform has authenticated |
+| `permissions` | The permission values of which the caller needs any one. Empty exactly when `auth` is `public` |
+| `constraints` | Conditions the handler enforces beyond the permissions, as sentences |
+| `path_params`, `query`, `request` | Models whose fields become the path parameters, the query parameters and the request body |
+| `request_media_type` | `application/json` (default) or `multipart/form-data` |
+| `responses` | A model, `Binary` (`application/octet-stream`) or `None` (no body, only for 204) for each status |
+| `status` | `implemented` when the API has the route, `planned` otherwise |
+| `roadmap_entry` | The roadmap entry that builds the backend, or `0.x` for a route that exists |
+
+Each operation is emitted with `x-auth`, `x-permissions`, `x-constraints`, `x-status` and `x-roadmap-entry`. There are no `securitySchemes`: the platform's ingress authenticates the caller, so `x-auth` and `x-permissions` are authoritative. Every operation with an unsafe method also requires the header `X-Platform-CSRF: 1`. Every non-2xx response is an `ErrorResponse`, whose `code` fixes the status (`contracts.ERROR_STATUS`).
+
+### Writing models
+
+- Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
+- A model used as both a request and a response must have the same schema in both modes. A model whose modes differ is named `Model-Input` and `Model-Output` and raises `ContractError`.
+- A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
+- Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
+- A response model declares no defaults, so a generated client sees every field as present. Shared definitions embedded in a response are the exception.
+- A query field is never null. Write `owner: UUID | None = None` to make it optional; the document lists it as an optional parameter of type string.
+- A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats.
+- Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
+- A validator message must never contain a submitted value. The message goes into the `detail` of a 422 response.
+
+### Validation detail
+
+`format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag) and the keys that the toolkit guards append to their messages. Unknown field names, other names that are not plain identifiers, and mapping keys show as `<unknown field>`, `<field>` and `<key>`. Control characters become spaces.
+
+A mapping key that looks like an identifier can still appear in a location. `detail` therefore goes only to the caller who sent the request, and it is not trusted text for logs.
+
+### Regeneration
+
+```sh
+make contracts-export
+python -m contracts.export_api [--check]
+```
+
+This writes `libs/contracts/openapi/unified-api.openapi.json` and one self-contained `schemas/<Name>.schema.json` per component, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is never touched. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest or a contract model, and commit the result. Example payloads go in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`.

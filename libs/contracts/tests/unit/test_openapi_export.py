@@ -1,0 +1,994 @@
+"""Tests for the OpenAPI assembler, the exporter and the committed snapshots."""
+
+import json
+from collections.abc import Iterator
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any, Generic, Literal, TypeVar
+from uuid import UUID
+
+import pytest
+from jsonschema import Draft202012Validator
+from openapi_spec_validator import validate
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
+
+from contracts import export_api
+from contracts.conventions import (
+    CONTRACT_VERSION,
+    ApiHealthResponse,
+    ErrorResponse,
+    PageQuery,
+)
+from contracts.definitions import LogicalModelDefinition
+from contracts.export_api import (
+    DOCUMENT_NAME,
+    OPENAPI_DIR,
+    SCHEMA_DIALECT,
+    main,
+    render,
+)
+from contracts.manifest import Binary, Route
+from contracts.openapi import (
+    SCHEMA_REF_PREFIX,
+    ContractError,
+    build_openapi,
+    map_references,
+    schema_names,
+)
+
+# Throwaway models and routes
+
+NO_ITEMS: list[Any] = []
+
+
+class Colour(StrEnum):
+    red = "red"
+    blue = "blue"
+
+
+class Item(BaseModel):
+    item_id: UUID
+    colour: Colour
+
+
+class ItemPage(BaseModel):
+    items: list[Item]
+    next_cursor: str | None
+
+
+class ItemPath(BaseModel):
+    item_id: UUID
+    group_id: UUID
+
+
+class ItemPathWithRule(ItemPath):
+    model_config = ConfigDict(json_schema_extra={"x-constraints": ["path rule"]})
+
+
+class ThingPath(BaseModel):
+    item_id: UUID
+
+
+class ItemQuery(PageQuery):
+    model_config = ConfigDict(
+        json_schema_extra={"x-constraints": ["query rule", "shared rule"]}
+    )
+
+    owner: UUID | None = None
+    colour: Colour | None = None
+    tags: list[str] = Field(default=NO_ITEMS)
+
+
+class ItemBody(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"x-constraints": ["body rule", "shared rule"]}
+    )
+
+    name: str
+
+
+class Cat(BaseModel):
+    kind: Literal["cat"]
+
+
+class Dog(BaseModel):
+    kind: Literal["dog"]
+
+
+class Node(BaseModel):
+    label: str
+    children: list["Node"] = []
+
+
+class Tree(BaseModel):
+    root: Node
+    pet: Annotated[Cat | Dog, Field(discriminator="kind")]
+    by_colour: dict[Colour, int]
+    payload: JsonValue
+    colour: Colour
+
+
+class Upload(BaseModel):
+    name: str
+    note: str | None = None
+
+
+class Created(BaseModel):
+    upload_id: UUID
+
+
+class DefinitionRequest(BaseModel):
+    definition: LogicalModelDefinition
+
+
+def errors(*statuses: int) -> dict[int, type[ErrorResponse]]:
+    return dict.fromkeys(statuses, ErrorResponse)
+
+
+def route(**overrides: Any) -> Route:
+    values: dict[str, Any] = {
+        "method": "GET",
+        "path": "/things",
+        "operation_id": "listThings",
+        "domain": "catalog",
+        "summary": "List things",
+        "auth": "human",
+        "permissions": ("things.read",),
+        "responses": {200: Created, **errors(401, 403, 429)},
+        "status": "planned",
+        "roadmap_entry": "1.2",
+    }
+    values.update(overrides)
+    return Route(**values)
+
+
+PAGED = route(
+    constraints=("route rule", "shared rule"),
+    path="/groups/{group_id}/items/{item_id}/things",
+    path_params=ItemPathWithRule,
+    query=ItemQuery,
+    responses={200: ItemPage, **errors(401, 403, 404, 422, 429)},
+)
+THROWAWAY_ROUTES = [
+    PAGED,
+    route(
+        method="POST",
+        path="/trees",
+        operation_id="createTree",
+        request=ItemBody,
+        responses={201: Tree, **errors(401, 403, 422, 429)},
+    ),
+    route(
+        method="POST",
+        path="/uploads",
+        operation_id="createUpload",
+        request=Upload,
+        request_media_type="multipart/form-data",
+        responses={201: Created, **errors(401, 403, 413, 415, 422, 429)},
+    ),
+    route(
+        path="/downloads",
+        operation_id="download",
+        responses={200: Binary, **errors(401, 403, 429)},
+    ),
+    route(
+        method="DELETE",
+        path="/things/{item_id}",
+        operation_id="deleteThing",
+        path_params=ThingPath,
+        responses={204: None, **errors(401, 403, 404, 422, 429)},
+        status="implemented",
+        roadmap_entry="1.3",
+    ),
+    route(
+        method="PUT",
+        path="/models",
+        operation_id="putModel",
+        domain="usage",
+        permissions=("models.write", "models.admin"),
+        constraints=("only an admin may set the cache flag",),
+        request=DefinitionRequest,
+        responses={200: Created, **errors(401, 403, 422, 429)},
+    ),
+    route(
+        path="/health",
+        operation_id="getHealth",
+        domain="health",
+        auth="public",
+        permissions=(),
+        responses={200: ApiHealthResponse},
+        status="implemented",
+        roadmap_entry="0.x",
+    ),
+]
+
+
+@pytest.fixture(scope="module")
+def throwaway() -> dict[str, Any]:
+    return build_openapi(THROWAWAY_ROUTES)
+
+
+@pytest.fixture(params=["manifest", "throwaway", "empty"])
+def document(
+    request: pytest.FixtureRequest, throwaway: dict[str, Any]
+) -> dict[str, Any]:
+    if request.param == "manifest":
+        return build_openapi()
+    if request.param == "empty":
+        return build_openapi([])
+    return throwaway
+
+
+def operations(doc: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    for path, item in doc["paths"].items():
+        for method, found in item.items():
+            yield path, method, found
+
+
+def operation(doc: dict[str, Any], operation_id: str) -> dict[str, Any]:
+    (found,) = [op for _, _, op in operations(doc) if op["operationId"] == operation_id]
+    return found
+
+
+def references(node: object) -> list[str]:
+    found: list[str] = []
+
+    def collect(ref: str) -> str:
+        found.append(ref)
+        return ref
+
+    map_references(node, collect)
+    return found
+
+
+def parameter(op: dict[str, Any], name: str) -> dict[str, Any]:
+    (found,) = [p for p in op["parameters"] if p["name"] == name]
+    return found
+
+
+def allows_null(node: object) -> bool:
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind == "null" or (isinstance(kind, list) and "null" in kind):
+            return True
+        return any(allows_null(value) for value in node.values())
+    if isinstance(node, list):
+        return any(allows_null(value) for value in node)
+    return False
+
+
+# The document
+
+
+def test_document_validates(document: dict[str, Any]) -> None:
+    assert all(ref.startswith("#/") for ref in references(document))
+    validate(document)
+
+
+def test_no_input_output_suffix(document: dict[str, Any]) -> None:
+    names = document["components"]["schemas"]
+    assert not [name for name in names if name.endswith(("-Input", "-Output"))]
+
+
+def test_every_component_is_reachable_and_every_reference_resolves(
+    document: dict[str, Any],
+) -> None:
+    components = document["components"]["schemas"]
+    reached: set[str] = set()
+    pending = schema_names(document["paths"])
+    while pending:
+        name = pending.pop()
+        assert name in components, name
+        if name not in reached:
+            reached.add(name)
+            pending |= schema_names(components[name])
+    assert reached == set(components)
+
+
+def test_the_manifest_document_describes_health() -> None:
+    doc = build_openapi()
+    assert doc["openapi"] == "3.1.0"
+    assert doc["info"]["version"] == CONTRACT_VERSION
+    assert set(doc["paths"]) == {"/health"}
+    health = doc["paths"]["/health"]["get"]
+    assert health["operationId"] == "getHealth"
+    assert health["tags"] == ["health"]
+    assert health["x-auth"] == "public"
+    assert "parameters" not in health
+    assert set(doc["components"]["schemas"]) == {"ApiHealthResponse"}
+
+
+def test_an_empty_route_list_gives_an_empty_valid_document() -> None:
+    doc = build_openapi([])
+    assert doc["paths"] == {}
+    assert doc["components"]["schemas"] == {}
+    validate(doc)
+
+
+def test_two_builds_are_equal(throwaway: dict[str, Any]) -> None:
+    again = build_openapi(THROWAWAY_ROUTES)
+    assert again == throwaway
+    assert json.dumps(again, sort_keys=True) == json.dumps(throwaway, sort_keys=True)
+
+
+def test_there_is_no_security_or_server_entry(throwaway: dict[str, Any]) -> None:
+    assert "security" not in throwaway
+    assert "servers" not in throwaway
+    assert "securitySchemes" not in throwaway["components"]
+    assert not any("security" in op for _, _, op in operations(throwaway))
+
+
+def test_the_description_states_the_ingress_model(throwaway: dict[str, Any]) -> None:
+    text = throwaway["info"]["description"]
+    for phrase in ("x-auth", "x-permissions", "x-constraints", "planned", "credential"):
+        assert phrase in text
+    for internal in (
+        "Tailscale",
+        "Caddy",
+        "mTLS",
+        "localhost",
+        "127.0.0.1",
+        "X-Forwarded",
+    ):
+        assert internal not in text
+
+
+# Operations
+
+
+def test_operation_extensions_come_from_the_route(throwaway: dict[str, Any]) -> None:
+    paged = operation(throwaway, "listThings")
+    assert paged["tags"] == ["catalog"]
+    assert paged["summary"] == "List things"
+    assert (paged["x-auth"], paged["x-status"]) == ("human", "planned")
+    assert (paged["x-permissions"], paged["x-roadmap-entry"]) == (
+        ["things.read"],
+        "1.2",
+    )
+
+    health = operation(throwaway, "getHealth")
+    assert health["tags"] == ["health"]
+    assert (health["x-auth"], health["x-permissions"], health["x-constraints"]) == (
+        "public",
+        [],
+        [],
+    )
+    assert (health["x-status"], health["x-roadmap-entry"]) == ("implemented", "0.x")
+
+    model = operation(throwaway, "putModel")
+    assert model["x-permissions"] == ["models.write", "models.admin"]
+    assert model["x-constraints"] == ["only an admin may set the cache flag"]
+
+
+def test_response_descriptions_are_fixed_text(throwaway: dict[str, Any]) -> None:
+    responses = operation(throwaway, "listThings")["responses"]
+    assert responses["404"]["description"] == (
+        "The resource does not exist or is not visible to the caller."
+    )
+    forbidden = responses["403"]["description"]
+    for phrase in ("permission", "registered", "CSRF"):
+        assert phrase in forbidden
+    for _, _, found in operations(throwaway):
+        for response in found["responses"].values():
+            assert response["description"].strip()
+
+
+def test_error_responses_use_the_error_envelope(throwaway: dict[str, Any]) -> None:
+    for _, _, found in operations(throwaway):
+        for status, response in found["responses"].items():
+            if status[0] != "2":
+                assert response["content"] == {
+                    "application/json": {
+                        "schema": {"$ref": f"{SCHEMA_REF_PREFIX}ErrorResponse"}
+                    }
+                }
+
+
+def test_a_response_without_a_body_has_no_content(throwaway: dict[str, Any]) -> None:
+    response = operation(throwaway, "deleteThing")["responses"]["204"]
+    assert "content" not in response
+
+
+def test_a_binary_response_is_an_octet_stream(throwaway: dict[str, Any]) -> None:
+    response = operation(throwaway, "download")["responses"]["200"]
+    assert response["content"] == {
+        "application/octet-stream": {
+            "schema": {"type": "string", "contentMediaType": "application/octet-stream"}
+        }
+    }
+
+
+def test_request_bodies_use_the_declared_media_type(throwaway: dict[str, Any]) -> None:
+    assert operation(throwaway, "createUpload")["requestBody"] == {
+        "required": True,
+        "content": {
+            "multipart/form-data": {"schema": {"$ref": f"{SCHEMA_REF_PREFIX}Upload"}}
+        },
+    }
+    assert operation(throwaway, "createTree")["requestBody"] == {
+        "required": True,
+        "content": {
+            "application/json": {"schema": {"$ref": f"{SCHEMA_REF_PREFIX}ItemBody"}}
+        },
+    }
+    assert "requestBody" not in operation(throwaway, "listThings")
+
+
+def test_the_shapes_of_later_routes_become_components(
+    throwaway: dict[str, Any],
+) -> None:
+    components = throwaway["components"]["schemas"]
+    assert {
+        "Cat",
+        "Dog",
+        "Node",
+        "JsonValue",
+        "Colour",
+        "LogicalModelDefinition",
+        "ModelDeployment",
+        "ErrorCode",
+        "ErrorResponse",
+    } <= set(components)
+    pet = components["Tree"]["properties"]["pet"]
+    assert pet["discriminator"]["mapping"] == {
+        "cat": f"{SCHEMA_REF_PREFIX}Cat",
+        "dog": f"{SCHEMA_REF_PREFIX}Dog",
+    }
+    assert components["Tree"]["properties"]["by_colour"]["propertyNames"] == {
+        "$ref": f"{SCHEMA_REF_PREFIX}Colour"
+    }
+
+
+# Parameters
+
+
+def test_path_and_query_models_become_parameters_not_components(
+    throwaway: dict[str, Any],
+) -> None:
+    components = set(throwaway["components"]["schemas"])
+    assert not components & {"ItemQuery", "ItemPath", "ItemPathWithRule", "PageQuery"}
+    assert not components & {"ThingPath"}
+    assert "Colour" in components
+    assert parameter(operation(throwaway, "listThings"), "colour")["schema"] == {
+        "$ref": f"{SCHEMA_REF_PREFIX}Colour"
+    }
+
+
+def test_parameters_follow_the_path_then_the_query_fields(
+    throwaway: dict[str, Any],
+) -> None:
+    paged = operation(throwaway, "listThings")
+    assert [(p["in"], p["name"]) for p in paged["parameters"]] == [
+        ("path", "group_id"),
+        ("path", "item_id"),
+        ("query", "cursor"),
+        ("query", "limit"),
+        ("query", "owner"),
+        ("query", "colour"),
+        ("query", "tags"),
+    ]
+    assert all(p["required"] for p in paged["parameters"] if p["in"] == "path")
+    assert not any(p["required"] for p in paged["parameters"] if p["in"] == "query")
+
+
+def test_parameter_schemas(throwaway: dict[str, Any]) -> None:
+    paged = operation(throwaway, "listThings")
+    expected = {
+        "group_id": {"type": "string", "format": "uuid"},
+        "item_id": {"type": "string", "format": "uuid"},
+        "cursor": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+        "owner": {"type": "string", "format": "uuid"},
+        "colour": {"$ref": f"{SCHEMA_REF_PREFIX}Colour"},
+        "tags": {"type": "array", "items": {"type": "string"}, "default": NO_ITEMS},
+    }
+    assert {p["name"]: p["schema"] for p in paged["parameters"]} == expected
+    assert parameter(paged, "cursor")["description"] == (
+        PageQuery.model_fields["cursor"].description
+    )
+    assert parameter(paged, "limit")["description"] == (
+        PageQuery.model_fields["limit"].description
+    )
+    assert "description" not in parameter(paged, "owner")
+    assert "description" not in parameter(paged, "owner")["schema"]
+
+
+def test_list_parameters_repeat_the_key(throwaway: dict[str, Any]) -> None:
+    paged = operation(throwaway, "listThings")
+    tags = parameter(paged, "tags")
+    assert (tags["style"], tags["explode"]) == ("form", True)
+    for other in paged["parameters"]:
+        if other["name"] != "tags":
+            assert "style" not in other
+            assert "explode" not in other
+
+
+def test_no_parameter_allows_null(throwaway: dict[str, Any]) -> None:
+    seen = 0
+    for _, _, found in operations(throwaway):
+        for item in found.get("parameters", []):
+            seen += 1
+            assert not allows_null(item["schema"])
+            assert "title" not in item["schema"]
+    assert seen > 10
+
+
+ALIASED = Annotated[str, Field(description="ALIAS")]
+
+
+class Search(BaseModel):
+    q: str
+    a: ALIASED | None = Field(None, description="FIELD")
+
+
+def test_an_optional_query_field_keeps_its_own_description() -> None:
+    doc = build_openapi(
+        [route(query=Search, responses={200: Created, **errors(401, 403, 422, 429)})]
+    )
+    found = operation(doc, "listThings")
+    assert parameter(found, "q")["required"] is True
+    optional = parameter(found, "a")
+    assert optional["required"] is False
+    assert optional["description"] == "FIELD"
+    assert optional["schema"] == {"type": "string"}
+    assert "anyOf" not in optional["schema"]
+    assert "default" not in optional["schema"]
+    assert not allows_null(optional["schema"])
+
+
+# CSRF header
+
+
+@pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete"])
+def test_the_csrf_header_is_required_on_unsafe_methods_only(method: str) -> None:
+    overrides: dict[str, Any] = {"method": method.upper()}
+    if method != "get":
+        overrides["responses"] = {200: Created, **errors(401, 403, 429)}
+    doc = build_openapi([route(**overrides)])
+    found = doc["paths"]["/things"][method]
+    headers = [p for p in found.get("parameters", []) if p["in"] == "header"]
+    if method == "get":
+        assert headers == []
+        return
+    assert len(headers) == 1
+    assert headers[0]["name"] == "X-Platform-CSRF"
+    assert headers[0]["required"] is True
+    assert headers[0]["schema"] == {"type": "string", "const": "1"}
+    assert found["parameters"][-1] is headers[0]
+
+
+def test_the_csrf_header_follows_the_query_parameters(
+    throwaway: dict[str, Any],
+) -> None:
+    for _, method, found in operations(throwaway):
+        names = [p["name"] for p in found.get("parameters", [])]
+        assert (names.count("X-Platform-CSRF") == 1) is (method != "get")
+
+
+# Constraints
+
+
+class PathRules(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"x-constraints": ["p", "dup"]})
+
+    item_id: UUID
+
+
+class QueryRules(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"x-constraints": ["q"]})
+
+    n: int = 1
+
+
+class BodyRules(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"x-constraints": ["b", "dup"]})
+
+    name: str
+
+
+def test_route_and_model_constraints_merge_in_order_without_repeats() -> None:
+    doc = build_openapi(
+        [
+            route(
+                method="PATCH",
+                path="/things/{item_id}",
+                constraints=("r", "dup"),
+                path_params=PathRules,
+                query=QueryRules,
+                request=BodyRules,
+                responses={200: Created, **errors(401, 403, 404, 422, 429)},
+            )
+        ]
+    )
+    assert operation(doc, "listThings")["x-constraints"] == ["r", "dup", "p", "q", "b"]
+
+
+def test_the_constraints_of_the_paged_route(throwaway: dict[str, Any]) -> None:
+    assert operation(throwaway, "listThings")["x-constraints"] == [
+        "route rule",
+        "shared rule",
+        "path rule",
+        "query rule",
+    ]
+    assert operation(throwaway, "createTree")["x-constraints"] == [
+        "body rule",
+        "shared rule",
+    ]
+
+
+# Cursor
+
+
+def test_next_cursor_is_marked_and_nothing_else_is(throwaway: dict[str, Any]) -> None:
+    marked = [
+        (name, prop)
+        for name, schema in throwaway["components"]["schemas"].items()
+        for prop, value in schema.get("properties", {}).items()
+        if "x-cursor" in value
+    ]
+    assert marked == [("ItemPage", "next_cursor")]
+    cursor = throwaway["components"]["schemas"]["ItemPage"]["properties"]["next_cursor"]
+    assert cursor["x-cursor"] is True
+    assert "next_cursor" in throwaway["components"]["schemas"]["ItemPage"]["required"]
+
+
+def test_a_cursor_query_without_next_cursor_raises() -> None:
+    broken = route(
+        query=PageQuery, responses={200: Created, **errors(401, 403, 422, 429)}
+    )
+    with pytest.raises(ContractError, match="listThings"):
+        build_openapi([broken])
+
+
+def test_next_cursor_without_a_cursor_query_raises() -> None:
+    broken = route(responses={200: ItemPage, **errors(401, 403, 429)})
+    with pytest.raises(ContractError, match="listThings"):
+        build_openapi([broken])
+
+
+def test_a_paged_route_builds() -> None:
+    paged = route(
+        query=PageQuery, responses={200: ItemPage, **errors(401, 403, 422, 429)}
+    )
+    assert "ItemPage" in build_openapi([paged])["components"]["schemas"]
+
+
+# Names
+
+
+class Split(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+    n: int = 0
+
+
+def test_mode_split_raises() -> None:
+    both = route(
+        method="POST",
+        request=Split,
+        responses={201: Split, **errors(401, 403, 422, 429)},
+    )
+    with pytest.raises(ContractError, match="Split-Input"):
+        build_openapi([both])
+
+
+def test_a_model_with_the_same_schema_in_both_modes_is_accepted() -> None:
+    both = route(
+        method="POST",
+        request=Upload,
+        responses={201: Upload, **errors(401, 403, 422, 429)},
+    )
+    assert "Upload" in build_openapi([both])["components"]["schemas"]
+
+
+def test_two_classes_with_one_name_raise() -> None:
+    first = create_model("Clash", a=(int, ...), __module__="alpha")
+    second = create_model("Clash", b=(int, ...), __module__="beta")
+    clash = route(responses={200: first, 201: second})
+    with pytest.raises(ContractError, match="alpha__Clash"):
+        build_openapi([clash])
+
+
+def test_a_generic_model_raises() -> None:
+    kind = TypeVar("kind")
+
+    class Box(BaseModel, Generic[kind]):
+        value: kind
+
+    with pytest.raises(ContractError, match="Box_int_"):
+        build_openapi([route(responses={200: Box[int]})])
+
+
+# map_references and schema_names
+
+
+def test_map_references_changes_refs_and_discriminator_mappings_on_a_copy() -> None:
+    node = {
+        "a": [{"$ref": "#/components/schemas/A"}],
+        "b": {
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"x": "#/components/schemas/X"},
+            },
+            "properties": {"$ref": {"type": "string"}},
+        },
+        "$ref": 3,
+    }
+    before = json.dumps(node)
+    mapped = map_references(node, lambda ref: ref.upper())
+    assert mapped == {
+        "a": [{"$ref": "#/COMPONENTS/SCHEMAS/A"}],
+        "b": {
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"x": "#/COMPONENTS/SCHEMAS/X"},
+            },
+            "properties": {"$ref": {"type": "string"}},
+        },
+        "$ref": 3,
+    }
+    assert json.dumps(node) == before
+
+
+def test_schema_names_lists_the_components_a_value_refers_to() -> None:
+    node = {
+        "x": {"$ref": "#/components/schemas/A"},
+        "y": [
+            {"discriminator": {"mapping": {"k": "#/components/schemas/B"}}},
+            {"$ref": "#/$defs/Local"},
+        ],
+    }
+    assert schema_names(node) == {"A", "B"}
+    assert schema_names({"a": 1}) == set()
+
+
+# The exporter
+
+
+def _listing(directory: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _committed() -> dict[str, bytes]:
+    files = {DOCUMENT_NAME: (OPENAPI_DIR / DOCUMENT_NAME).read_bytes()}
+    for path in (OPENAPI_DIR / "schemas").glob("*.schema.json"):
+        files[f"schemas/{path.name}"] = path.read_bytes()
+    return files
+
+
+@pytest.fixture
+def exporting_throwaway(
+    monkeypatch: pytest.MonkeyPatch, throwaway: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(export_api, "build_openapi", lambda: throwaway)
+
+
+def test_committed_snapshot_is_current() -> None:
+    expected = render()
+    committed = _committed()
+    assert sorted(committed) == sorted(expected)
+    for name, content in expected.items():
+        assert committed[name] == content, name
+
+
+def test_committed_document_is_the_assembled_document() -> None:
+    assert json.loads((OPENAPI_DIR / DOCUMENT_NAME).read_bytes()) == build_openapi()
+
+
+def test_the_health_example_matches_its_response_model() -> None:
+    example = OPENAPI_DIR / "examples" / "health" / "getHealth.200.json"
+    assert json.loads(example.read_text(encoding="utf-8")) == {"status": "ok"}
+    ApiHealthResponse.model_validate_json(example.read_bytes())
+
+
+def test_render_is_deterministic_and_canonical() -> None:
+    first = render()
+    assert first == render()
+    for name, content in first.items():
+        text = content.decode("utf-8")
+        assert text.endswith("}\n")
+        assert not text.endswith("\n\n")
+        assert "\r" not in text
+        assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
+        assert name == DOCUMENT_NAME or name.startswith("schemas/")
+
+
+def test_check_mode_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--check"], out_dir=tmp_path) == 1
+    assert _listing(tmp_path) == {}
+    assert DOCUMENT_NAME in capsys.readouterr().out
+
+    assert main([], out_dir=tmp_path) == 0
+    capsys.readouterr()
+    assert main(["--check"], out_dir=tmp_path) == 0
+    assert capsys.readouterr().out == ""
+
+    stale = tmp_path / "schemas" / "Bogus.schema.json"
+    stale.write_text("{}\n")
+    assert main(["--check"], out_dir=tmp_path) == 1
+    lines = [line for line in capsys.readouterr().out.splitlines() if "Bogus" in line]
+    assert len(lines) == 1
+    assert stale.exists()
+
+
+def test_check_mode_reports_a_changed_file_and_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main([], out_dir=tmp_path)
+    capsys.readouterr()
+    document = tmp_path / DOCUMENT_NAME
+    document.write_bytes(document.read_bytes().replace(b"3.1.0", b"3.0.0"))
+    before = _listing(tmp_path)
+    assert main(["--check"], out_dir=tmp_path) == 1
+    out = capsys.readouterr().out
+    assert DOCUMENT_NAME in out
+    assert "-" in out and "+" in out
+    assert any(line.startswith("-") and "3.0.0" in line for line in out.splitlines())
+    assert any(line.startswith("+") and "3.1.0" in line for line in out.splitlines())
+    assert _listing(tmp_path) == before
+
+
+def test_check_mode_reports_a_missing_schema_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main([], out_dir=tmp_path)
+    capsys.readouterr()
+    missing = next((tmp_path / "schemas").glob("*.schema.json"))
+    missing.unlink()
+    assert main(["--check"], out_dir=tmp_path) == 1
+    assert missing.name in capsys.readouterr().out
+    assert not missing.exists()
+
+
+def test_writing_replaces_changed_files(tmp_path: Path) -> None:
+    main([], out_dir=tmp_path)
+    document = tmp_path / DOCUMENT_NAME
+    document.write_text("{}\n")
+    assert main([], out_dir=tmp_path) == 0
+    assert _listing(tmp_path) == render()
+
+
+def test_stale_schema_removed(tmp_path: Path) -> None:
+    kept = {
+        "notes.txt": b"outside",
+        "examples/health/getHealth.200.json": b'{"status": "ok"}\n',
+        "schemas/keep.txt": b"not a schema file",
+        "schemas/nested/Old.schema.json": b"{}\n",
+    }
+    for name, content in kept.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(content)
+    (tmp_path / "schemas" / "Bogus.schema.json").write_text("{}\n")
+    (tmp_path / "Outside.schema.json").write_text("{}\n")
+
+    assert main([], out_dir=tmp_path) == 0
+
+    assert not (tmp_path / "schemas" / "Bogus.schema.json").exists()
+    assert (tmp_path / "Outside.schema.json").exists()
+    listing = _listing(tmp_path)
+    for name, content in kept.items():
+        assert listing[name] == content
+    assert render().items() <= listing.items()
+
+
+def test_a_failed_render_leaves_the_directory_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main([], out_dir=tmp_path)
+    (tmp_path / "schemas" / "Bogus.schema.json").write_text("{}\n")
+    before = _listing(tmp_path)
+
+    def fail() -> dict[str, Any]:
+        raise ContractError("broken manifest")
+
+    monkeypatch.setattr(export_api, "build_openapi", fail)
+    with pytest.raises(ContractError):
+        main([], out_dir=tmp_path)
+    assert _listing(tmp_path) == before
+
+
+@pytest.fixture(params=["committed", "throwaway"])
+def schema_files(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, dict[str, Any]]:
+    if request.param == "committed":
+        raw = _committed()
+    else:
+        throwaway: dict[str, Any] = request.getfixturevalue("throwaway")
+        monkeypatch.setattr(export_api, "build_openapi", lambda: throwaway)
+        raw = render()
+    return {
+        name: json.loads(content)
+        for name, content in raw.items()
+        if name.startswith("schemas/")
+    }
+
+
+def _local(ref: str) -> str:
+    return ref.replace(SCHEMA_REF_PREFIX, "#/$defs/")
+
+
+def test_schema_files_self_contained(schema_files: dict[str, dict[str, Any]]) -> None:
+    assert schema_files
+    for name, schema in schema_files.items():
+        assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+        assert schema["$schema"] == SCHEMA_DIALECT
+        Draft202012Validator.check_schema(schema)
+
+        defs = schema.get("$defs", {})
+        root = {
+            key: value
+            for key, value in schema.items()
+            if key not in ("$defs", "$schema")
+        }
+        wanted: set[str] = set()
+        pending = {ref.removeprefix("#/$defs/") for ref in references(root)}
+        while pending:
+            target = pending.pop()
+            if target not in wanted:
+                wanted.add(target)
+                pending |= {
+                    ref.removeprefix("#/$defs/") for ref in references(defs[target])
+                }
+        for ref in references(schema):
+            assert ref.startswith("#/$defs/"), (name, ref)
+            assert ref.removeprefix("#/$defs/") in defs, (name, ref)
+        assert set(defs) == wanted, name
+
+
+def test_schema_files_hold_the_components_they_name(
+    schema_files: dict[str, dict[str, Any]], throwaway: dict[str, Any]
+) -> None:
+    is_throwaway = "schemas/Tree.schema.json" in schema_files
+    components = (throwaway if is_throwaway else build_openapi())["components"][
+        "schemas"
+    ]
+    names = {
+        name.removeprefix("schemas/").removesuffix(".schema.json")
+        for name in schema_files
+    }
+    assert names == set(components)
+    for name, schema in schema_files.items():
+        component = name.removeprefix("schemas/").removesuffix(".schema.json")
+        body = {k: v for k, v in schema.items() if k not in ("$defs", "$schema")}
+        assert body == map_references(components[component], _local)
+
+
+@pytest.mark.usefixtures("exporting_throwaway")
+def test_throwaway_schema_files_validate_instances() -> None:
+    files = {
+        name: json.loads(content)
+        for name, content in render().items()
+        if name.startswith("schemas/")
+    }
+    assert "Node" in files["schemas/Node.schema.json"]["$defs"]
+    tree = Draft202012Validator(files["schemas/Tree.schema.json"])
+    good = {
+        "root": {"label": "a", "children": [{"label": "b", "children": NO_ITEMS}]},
+        "pet": {"kind": "cat"},
+        "by_colour": {"red": 1},
+        "payload": {"x": [1, None, {"y": True}]},
+        "colour": "blue",
+    }
+    assert list(tree.iter_errors(good)) == []
+    for bad in (
+        {**good, "pet": {"kind": "fish"}},
+        {**good, "root": {"label": "a", "children": [{"children": NO_ITEMS}]}},
+        {**good, "colour": "green"},
+        {**good, "by_colour": {"green": 1}},
+    ):
+        assert list(tree.iter_errors(bad)), bad
+
+
+@pytest.mark.usefixtures("exporting_throwaway")
+def test_the_throwaway_document_is_exported_as_a_valid_openapi_file(
+    tmp_path: Path,
+) -> None:
+    assert main([], out_dir=tmp_path) == 0
+    validate(json.loads((tmp_path / DOCUMENT_NAME).read_bytes()))

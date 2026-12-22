@@ -1,5 +1,18 @@
 """Shared Pydantic v2 contract schemas across Agent Director services."""
 
+from contracts.conventions import (
+    CONTRACT_VERSION,
+    CSRF_HEADER,
+    CSRF_VALUE,
+    DETAIL_MAX_LENGTH,
+    ERROR_STATUS,
+    STATUS_FALLBACK_CODE,
+    ApiHealthResponse,
+    ErrorCode,
+    ErrorResponse,
+    PageQuery,
+    format_validation_detail,
+)
 from contracts.definitions import (
     DEFINITION_KINDS,
     ENDPOINT_IP_HOST_PATTERN,
@@ -42,6 +55,15 @@ from contracts.enums import (
     TransportKind,
     WorkflowNodeKind,
 )
+from contracts.manifest import (
+    LEGACY_UNMANIFESTED,
+    ROUTES,
+    Binary,
+    Route,
+    is_unsafe,
+    routes_by_domain,
+)
+from contracts.openapi import ContractError, build_openapi
 from contracts.schemas import (
     ConfigUpdateRequest,
     ConfigUpdateResponse,
@@ -51,11 +73,20 @@ from contracts.schemas import (
 )
 
 __all__ = [
+    "CONTRACT_VERSION",
+    "CSRF_HEADER",
+    "CSRF_VALUE",
     "DEFINITION_KINDS",
+    "DETAIL_MAX_LENGTH",
     "ENDPOINT_IP_HOST_PATTERN",
     "ENDPOINT_URL_PATTERN",
+    "ERROR_STATUS",
+    "LEGACY_UNMANIFESTED",
+    "ROUTES",
+    "STATUS_FALLBACK_CODE",
     "AgentDefinition",
     "AgentInstructionProfile",
+    "ApiHealthResponse",
     "AuthoredAgent",
     "AuthoredBlock",
     "AuthoredInstructionProfile",
@@ -64,14 +95,18 @@ __all__ = [
     "AuthoredVariant",
     "AuthoredWorkflow",
     "AuthoringEnvelope",
+    "Binary",
     "BlockContract",
     "BlockDefinition",
     "BlockKind",
     "ConfigUpdateRequest",
     "ConfigUpdateResponse",
+    "ContractError",
     "DefinitionBase",
     "DefinitionModel",
     "EndpointUrlStr",
+    "ErrorCode",
+    "ErrorResponse",
     "GuardedModel",
     "HealthResponse",
     "HydrateRequest",
@@ -84,7 +119,9 @@ __all__ = [
     "JsonPassthrough",
     "LogicalModelDefinition",
     "ModelDeployment",
+    "PageQuery",
     "RequiresManifest",
+    "Route",
     "ToolScope",
     "TransportKind",
     "VariantDefinition",
@@ -92,6 +129,10 @@ __all__ = [
     "WorkflowEdge",
     "WorkflowNode",
     "WorkflowNodeKind",
+    "build_openapi",
+    "format_validation_detail",
     "is_forbidden_key",
+    "is_unsafe",
+    "routes_by_domain",
     "scan_secret_values",
 ]

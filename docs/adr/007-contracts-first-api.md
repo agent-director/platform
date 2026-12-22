@@ -1,9 +1,9 @@
 # ADR 007: Contracts-First API
 
 ## Status
-Proposed
+Accepted
 
-This record currently covers only the toolchain. The rules for the contracts themselves will be added before it is accepted. Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
+This record covers the rules for the contracts and the toolchain. Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
 
 ## Context
 The frontend and the Unified API are built separately, so both need one description of the API that is checked on each side. That description is an OpenAPI 3.1 document assembled from the Pydantic models in `libs/contracts`. Three tools have to work with it:
@@ -13,6 +13,86 @@ The frontend and the Unified API are built separately, so both need one descript
 - a verifier that replays the contract file against the FastAPI app. The file is committed, so no Pact broker is needed.
 
 Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compatibility table in the recorder's README lists only MSW 2 for version 4. Its package accepts MSW 2 or newer. `apps/ui` also uses TypeScript 7.0.2, whose main export no longer has the compiler API that type generators call.
+
+## Decision: Contract Rules
+
+### Source of the document
+The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component, to `libs/contracts/openapi`. The files are committed.
+
+The document is assembled for three reasons:
+
+- A route that is `planned` has no FastAPI handler yet, so a document generated from the app could not describe it. The frontend develops against the planned routes.
+- FastAPI names a model used for both a request and a response `Model-Input` and `Model-Output`, and adds a 422 response to every route that validates input. The names and responses would follow from how a handler is written, not from the contract.
+- `libs/contracts` keeps `pydantic` and `pyyaml` as its only runtime dependencies. The validator that checks the document is a development dependency of the repository.
+
+### Conformance
+A route conforms when the model classes it declares for the path parameters, query, request body and each response status are the classes the manifest names, and it returns the status codes the manifest lists. Conformance compares classes and status codes, never component names in a JSON document, because FastAPI's component names and automatic 422 responses differ from the assembled ones. A FastAPI route must take its query model as its only query source and its request model as its only body parameter, so that validation errors have the same locations as those the document describes.
+
+Today these checks run:
+
+- `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, one permission rule for `human` and `public` routes, and unique model names across the package.
+- `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
+- `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route to exist in the FastAPI app.
+
+No test yet compares the models and status codes of FastAPI routes with the manifest. No recorded contract file and no generated TypeScript types exist yet.
+
+### Authentication and permissions
+The document has no `securitySchemes`, no `security` entries and no `servers`. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential, and a security scheme would make a generated client demand one. A missing `security` entry therefore does not mean an operation is public. Each operation carries:
+
+- `x-auth`: `public` or `human`;
+- `x-permissions`: the permissions that grant access. Holding any one of them is enough, and a `human` operation lists at least one;
+- `x-constraints`: conditions the handler enforces beyond the permissions, such as an extra permission for one body flag;
+- `x-status`: `implemented` or `planned`;
+- `x-roadmap-entry`: the roadmap entry that builds the backend, or `0.x` for a route that exists.
+
+On a `planned` operation these describe intent. The server enforces every rule, and the document grants nothing.
+
+A caller who is not a member of a project receives 404 from that project's routes, not 403, unless the caller holds one of the route's platform-level permissions. A caller who cannot see a project cannot tell that it exists. A member who lacks a permission receives 403.
+
+### Errors and status codes
+Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fixes the status:
+
+| Code | Status | Meaning |
+|---|---|---|
+| `bad_request` | 400 | The request is malformed at the transport level. |
+| `unauthenticated` | 401 | The request has no authenticated identity. |
+| `identity_not_registered` | 403 | The identity is authenticated but has no user record. Unknown logins are rejected until an administrator creates the user. |
+| `forbidden` | 403 | The caller lacks a required permission. |
+| `csrf_failed` | 403 | An unsafe request lacks the CSRF header or has the wrong value. |
+| `not_found` | 404 | The resource does not exist or is not visible to the caller. |
+| `conflict` | 409 | The request conflicts with the current state of the resource. |
+| `gone` | 410 | The resource is no longer available. |
+| `payload_too_large` | 413 | The request body is too large. |
+| `unsupported_media_type` | 415 | The media type of the request body is not supported. |
+| `validation_failed` | 422 | The request failed validation. |
+| `rate_limited` | 429 | The caller sent too many requests. |
+| `not_implemented` | 501 | The operation is not implemented. |
+| `unavailable` | 503 | The service is temporarily unavailable. |
+
+`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example cannot differ. It never includes a submitted value.
+
+Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document lists as a required parameter.
+
+### Conventions for models
+- A list response has the fields `items` and `next_cursor`, and its query model has `cursor` and `limit` (`PageQuery`). Generic models are not allowed, so component names stay stable.
+- Every model name is unique across the `contracts` package, ignoring case.
+- A response model declares no defaults. With `defaultNonNullable: false`, a field with a default becomes optional in TypeScript. Shared definitions embedded in a response are the exception.
+- Path, query and request models have no top-level field named `path`, `query`, `header` or `body`, because the first element of an error location can be one of those names.
+- A model used as both a request and a response must have the same schema in both modes.
+
+### Cursor marker
+The assembler marks every component property named `next_cursor` with `x-cursor: true`. The name is fixed by the convention above, and a marker written by hand in each model could be forgotten without any error. The merge script uses the marker to give cursors a type match.
+
+### Assembler errors
+`build_openapi` raises `ContractError` for two reasons only:
+
+1. A generated component name is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`). This covers a model whose request and response schemas differ (`-Input` and `-Output`), two classes with the same name (`module__Name`) and a generic model.
+2. For a route, the query model has a `cursor` field but no success response has `next_cursor`, or the other way round.
+
+The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
+
+### Examples
+Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a list has a `next_cursor` of null. `examples/` is never touched by the export. Today the only example is `health/getHealth.200.json`.
 
 ## Decision: Toolchain
 
@@ -167,11 +247,15 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 - The mocks the frontend develops against are the source of the contract the API is checked against.
 - The contract and the generated types came out byte-identical in repeated runs on macOS arm64, so a drift check can compare files.
 - No Pact broker and no provider-state endpoint are added to the deployed system.
+- The frontend can develop against routes that the API does not have yet, and the manifest states which routes those are.
+- A change to the manifest or to a contract model shows up as a diff of the committed OpenAPI document and JSON Schemas.
 
 ### Negative
 - The repository carries a second TypeScript version until a generator supports version 7.
 - We own the merge script, because the adapter's output cannot be verified as it is.
 - Pact ignores extra response fields and accepts a contract with nothing in it. It cannot be the only check.
+- The manifest and the FastAPI routes can differ until a test compares their models and status codes.
+- Every route is written twice, in the manifest and in the handler, and the committed files must be regenerated with `make contracts-export` after each change.
 
 ### Mitigations
 **For the MSW handlers:**
@@ -195,7 +279,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 
 **For the OpenAPI document and type generation:**
 
-- Mark pagination cursors in the document, so the merge script can give them a type match. The tests used a made-up `x-cursor: true`; the real marker, or a field-name rule, is still to be chosen.
+- Mark pagination cursors in the document, so the merge script can give them a type match. The marker is `x-cursor: true`, which the assembler sets on every property named `next_cursor`.
 - Set `defaultNonNullable: false`. Otherwise a request field with a default becomes mandatory in TypeScript.
 - Do not declare defaults on response models. With that setting, a response field with a default becomes optional in TypeScript. Shared definitions embedded in a response are the exception: there, the UI treats a missing field as its default.
 - Avoid volatile values inside free-form maps. The merge script does not walk `additionalProperties`, so those values must match exactly.

@@ -17,6 +17,9 @@
     "export-schemas": {
       "command": "mise exec -- uv run --locked --no-sync python -m contracts.export_schemas"
     },
+    "export-api": {
+      "command": "mise exec -- uv run --locked --no-sync python -m contracts.export_api"
+    },
     "test": {
       "command": "mise exec -- uv run --locked --no-sync pytest libs/contracts/tests/unit --basetemp=.cache/pytest/tmp-contracts"
     }

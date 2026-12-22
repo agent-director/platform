@@ -9,7 +9,13 @@ import sys
 import tomllib
 from pathlib import Path
 
-from contracts import ConfigUpdateRequest, ConfigUpdateResponse, HealthResponse
+from contracts import (
+    LEGACY_UNMANIFESTED,
+    ROUTES,
+    ConfigUpdateRequest,
+    ConfigUpdateResponse,
+    HealthResponse,
+)
 from unified_api.main import create_app
 from unified_api.settings import Settings
 
@@ -224,28 +230,59 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     assert set(projects["repo-tests"]["targets"]) >= {"lint", "typecheck", "test"}
 
 
-def test_ui_msw_handlers_match_unified_api_openapi_and_shared_contracts() -> None:
-    app = create_app(Settings(litellm_url="http://localhost:4000", environment="dev"))
+def _msw_routes() -> list[tuple[str, str]]:
+    """Return the (METHOD, path) of every MSW handler under apps/ui/src/mocks.
+
+    A handler is only counted when it is written as `http.<method>("<literal>"`.
+    Every other use of `http.<name>` fails the test, so a handler cannot escape
+    the manifest check by using a template literal, single quotes, a type
+    argument or `http.all`.
+    """
+    routes: list[tuple[str, str]] = []
+    for mock in sorted((REPO_ROOT / "apps/ui/src/mocks").rglob("*.ts")):
+        if mock.name.endswith(".test.ts"):
+            continue
+        source = mock.read_text(encoding="utf-8")
+        parsed = re.findall(
+            r'\bhttp\.(get|post|put|patch|delete)\(\s*"([^"]+)"', source
+        )
+        calls = re.findall(r"\bhttp\.[A-Za-z]+\b", source)
+        assert len(parsed) == len(calls), (
+            f"{mock.relative_to(REPO_ROOT)} uses http.<name> {len(calls)} times but "
+            f'{len(parsed)} are http.get|post|put|patch|delete("<literal path>"); '
+            "write every handler path as a double-quoted string literal"
+        )
+        routes += [
+            (method.upper(), re.sub(r":(\w+)", r"{\1}", route_path))
+            for method, route_path in parsed
+        ]
+    return routes
+
+
+def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
+    mocked = _msw_routes()
+    assert mocked, "no MSW handler found under apps/ui/src/mocks"
+    manifest = {(route.method, route.path): route for route in ROUTES}
+    unlisted = [
+        route
+        for route in mocked
+        if route not in manifest and route not in LEGACY_UNMANIFESTED
+    ]
+    assert not unlisted, (
+        f"MSW handlers in neither ROUTES nor LEGACY_UNMANIFESTED: {unlisted}"
+    )
+
+    app = create_app(Settings(litellm_url="http://localhost:4000"))
     openapi = app.openapi()
     paths = openapi["paths"]
     schemas = openapi["components"]["schemas"]
-
-    handlers_src = (REPO_ROOT / "apps/ui/src/mocks/handlers.ts").read_text(
-        encoding="utf-8"
-    )
-    mocked_routes = re.findall(
-        r'http\.(get|post|put|delete|patch)\(\s*"([^"]+)"', handlers_src
-    )
-    assert mocked_routes == [
-        ("get", "/health"),
-        ("get", "/api/config"),
-        ("post", "/api/config"),
-        ("post", "/v1/chat/completions"),
-    ]
-    for method, route_path in mocked_routes:
-        assert route_path in paths, f"MSW route {route_path} missing from OpenAPI"
-        assert method in paths[route_path], (
-            f"HTTP {method.upper()} missing on {route_path} in OpenAPI"
+    served = {route for route in mocked if route in LEGACY_UNMANIFESTED} | {
+        key for key, route in manifest.items() if route.status == "implemented"
+    }
+    for method, route_path in sorted(served):
+        assert route_path in paths, f"{method} {route_path} missing from OpenAPI"
+        assert method.lower() in paths[route_path], (
+            f"HTTP {method} missing on {route_path} in OpenAPI"
         )
 
     assert "ConfigUpdateRequest" in schemas
