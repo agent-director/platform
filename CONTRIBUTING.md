@@ -124,7 +124,20 @@ An administrator sets these up once. Release Prepare needs items 1 to 3. Release
 8. After any change to `tools/scripts/update-crds.py`, update its SHA-256 in `khepri-deps/renovate`, file `.github/scripts/verified-scripts.json`.
 9. After the first promote succeeds, make every GHCR image package public: package settings, Danger Zone, Change visibility. This cannot be undone, and it exposes every existing tag of the package. Repeat it for each package added later. The last step of promote warns about packages that still need a login.
 
-Some mechanics are first exercised by the first real release, because they cannot run before the workflows are on `main`: App federation, the App-signed commit, tag creation through the ruleset, a merge-queue batch with two commits, and the SARIF upload. Each fails closed.
+### Before the first release
+
+The first release is `0.0.1`. Other repositories expect the tag `v0.0.1`. Until the first `v*` tag exists, `release.py suggest` proposes a higher version, because the history holds features. Ignore its suggestion until then. If `0.0.1` cannot be released, prepare `0.0.2`.
+
+Some mechanics cannot run before the workflows are on `main`. Check these, in this order, before you dispatch Release Prepare for the first time. None of them needs a release. The packages are still private, so log `docker` in to `ghcr.io` first with a token that can read packages. `crane` and `gh attestation verify` use that login.
+
+1. The first `Build and Push Images` push run on `main` succeeds, and the scan step of a build leg scans a `@sha256:` reference. Then check one image of that run, where `<sha>` is the head of the push:
+   - `crane digest ghcr.io/agent-director/<name>:<sha>` prints its digest.
+   - Its revision label is `<sha>`. Read it with the `crane config` command in "Verifying images" below.
+   - Its attestation passes the `gh attestation verify` command there. In the output, the subject name is the image, `githubWorkflowTrigger` is `push`, and `sourceRepositoryDigest` is `<sha>`.
+2. Two pull requests that the merge queue lands in one push are both built. Queue two small ones together, then check that the build matrix lists both commits. Check an image of the older commit as above. Its revision label is the older commit, and its `sourceRepositoryDigest` is the head of the push. If the queue lands them separately, try again.
+3. `Image Security Scan` uploads its SARIF reports. Dispatch it only after the build of the head of `main` has succeeded. Otherwise it finds no images, skips the scan, and still ends green. Code scanning then shows a category `image/<name>/main` for each image, and the `issue` job is skipped.
+
+The first release itself is the first use of App federation, of the App-signed commit, and of tag creation through the ruleset. Each of these mechanics fails closed.
 
 ### Choosing the version
 
@@ -236,7 +249,7 @@ Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every ve
 
 ### Pinned tools
 
-Each workflow that sets up mise pins the version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in every workflow by hand.
+The build, release and image scan workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
 
 The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
 
