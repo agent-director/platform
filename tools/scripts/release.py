@@ -32,6 +32,11 @@ REGISTRY = "ghcr.io/agent-director"
 REPOSITORY = "agent-director/platform"
 SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/_build-scan-push.yml"
 PLATFORM = "linux/amd64"
+# Git modes of a regular file.
+FILE_MODES = {"100644", "100755"}
+# Spelled out because `origin/main` alone is looked up in refs/tags first, so a tag of
+# that name would replace the branch.
+MAIN_REF = "refs/remotes/origin/main"
 
 # Chart values must be in exactly this form (unquoted version, quoted appVersion);
 # the captured group is the value, so a bump replaces only it.
@@ -145,6 +150,10 @@ class Source(ABC):
     @abstractmethod
     def exists(self, path: str) -> bool: ...
 
+    @abstractmethod
+    def mode(self, path: str) -> str | None:
+        """The git mode of ``path`` (``100644``, ``100755``, ``120000``...), None if absent."""
+
     def read_text(self, path: str) -> str:
         # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
         return self.read_bytes(path).decode("utf-8")
@@ -181,6 +190,17 @@ class WorkingTree(Source):
     def exists(self, path: str) -> bool:
         return (self.root / path).is_file()
 
+    def mode(self, path: str) -> str | None:
+        try:
+            status = (self.root / path).lstat().st_mode
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(status):
+            return "120000"
+        if stat.S_ISREG(status):
+            return "100755" if status & stat.S_IXUSR else "100644"
+        return f"{stat.S_IFMT(status):o}"
+
 
 class GitCommit(Source):
     def __init__(self, root: Path, sha: str) -> None:
@@ -189,17 +209,20 @@ class GitCommit(Source):
             raise ValueError(f"invalid revision {sha!r}")
         self.root = root
         self.sha = sha
-        self._files: list[str] | None = None
+        self._modes: dict[str, str] | None = None
 
-    def _tree(self) -> list[str]:
-        if self._files is None:
-            listing = git_bytes(
-                self.root, "ls-tree", "-r", "--name-only", "-z", self.sha
-            )
-            self._files = sorted(
-                name for name in listing.decode("utf-8").split("\0") if name
-            )
-        return self._files
+    def _tree(self) -> dict[str, str]:
+        """Map every path of the commit to its mode, read once."""
+        if self._modes is None:
+            listing = git_bytes(self.root, "ls-tree", "-r", "-z", self.sha)
+            modes: dict[str, str] = {}
+            for entry in listing.decode("utf-8").split("\0"):
+                # `<mode> <type> <object>\t<path>`
+                fields, tab, path = entry.partition("\t")
+                if tab:
+                    modes[path] = fields.split(" ", 1)[0]
+            self._modes = modes
+        return self._modes
 
     def read_bytes(self, path: str) -> bytes:
         if path not in self._tree():
@@ -207,10 +230,13 @@ class GitCommit(Source):
         return git_bytes(self.root, "show", f"{self.sha}:{path}")
 
     def glob(self, pattern: str) -> list[str]:
-        return match_files(self._tree(), pattern)
+        return match_files(sorted(self._tree()), pattern)
 
     def exists(self, path: str) -> bool:
         return path in self._tree()
+
+    def mode(self, path: str) -> str | None:
+        return self._tree().get(path)
 
 
 @dataclass(frozen=True, order=True)
@@ -888,7 +914,7 @@ def verify_attestations(
     root: Path, sha: str, images: Sequence[Image], runner: Runner
 ) -> None:
     """Require, for every image, an attestation that binds its digest to ``sha``."""
-    chain = first_parent(root, "origin/main")
+    chain = first_parent(root, MAIN_REF)
     for image in images:
         result = runner(attestation_argv(image.name, image.digest))
         if result.returncode != 0:
@@ -980,7 +1006,8 @@ def require_version_bump_only(
 
     ``changed`` lists the paths that differ. Besides the bytes, the sets of version
     files must match, because a file added or removed together with a rename would
-    otherwise slip through.
+    otherwise slip through, and every version file and the lock keep their mode: a
+    symlink or an executable file has the bytes of a regular one.
     """
     paths = sorted(set(changed))
     if version_files(before) != version_files(after):
@@ -993,6 +1020,17 @@ def require_version_bump_only(
         )
     if not paths:
         raise ReleaseError("nothing changed")
+    for path in sorted(allowed):
+        old, new = before.mode(path), after.mode(path)
+        # A lock on one side only is reported with the lock comparison below.
+        if (
+            old is not None
+            and new is not None
+            and (old != new or old not in FILE_MODES)
+        ):
+            raise ReleaseError(
+                f"{path}: file mode {old} became {new}; a release keeps regular files"
+            )
     for path, expected in render_bump(before, version).items():
         if after.read_bytes(path) != expected:
             raise ReleaseError(f"{path} is not what `bump {version}` produces")
@@ -1050,8 +1088,16 @@ def resolve_release_commit(root: Path, version: str, ref: str) -> str:
     parent = parent_of(root, sha)
     if parent is None:
         raise ReleaseError(f"{sha} has no parent to compare with")
+    # A .gitmodules `ignore = all` would otherwise hide an added or changed gitlink.
     changed = git_bytes(
-        root, "diff", "--no-renames", "-z", "--name-only", parent, sha
+        root,
+        "diff",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        "--name-only",
+        parent,
+        sha,
     ).decode("utf-8")
     require_version_bump_only(
         GitCommit(root, parent),
@@ -1517,7 +1563,7 @@ def build_parser() -> argparse.ArgumentParser:
         "resolve", help="print the first-parent commit that released X"
     )
     resolve.add_argument("version", type=version_argument)
-    resolve.add_argument("--ref", default="origin/main")
+    resolve.add_argument("--ref", default=MAIN_REF)
     resolve.add_argument(
         "--github-output",
         action="store_true",

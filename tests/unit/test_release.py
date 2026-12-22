@@ -1918,8 +1918,13 @@ def release_commit(
     edit: Edit | None = None,
     files: dict[str, str] | None = None,
     with_lock: bool = True,
+    index_modes: dict[str, str] | None = None,
 ) -> str:
-    """Commit what `bump` would produce, optionally altered by ``edit`` or extra files."""
+    """Commit what `bump` would produce, optionally altered by ``edit``, extra files or modes.
+
+    ``index_modes`` maps a path to the git mode it gets in the commit, with the blob it
+    already has.
+    """
     rendered = release.render_bump(WorkingTree(root), version)
     if edit is not None:
         edit(rendered)
@@ -1930,6 +1935,9 @@ def release_commit(
     for path, text in (files or {}).items():
         write(root, path, text)
     git(root, "add", ".")
+    for path, mode in (index_modes or {}).items():
+        blob = git(root, "rev-parse", f":{path}")
+        git(root, "update-index", "--cacheinfo", f"{mode},{blob},{path}")
     return commit(root, subject or f"chore(release): {version} (#5)")
 
 
@@ -1996,6 +2004,34 @@ def test_resolve_writes_the_commit_to_github_output(
     code, _, err = resolve(lock_repo, capsys, "0.0.1", "--github-output")
     assert code == 1
     assert "GITHUB_OUTPUT" in err
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r", "\r\n"])
+def test_github_output_rejects_a_value_with_a_line_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    output = tmp_path / "github-output"
+    output.write_text("kept=1\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    value = f"{'a' * 40}{separator}injected=1"
+    for values in (
+        {"commit": value},
+        {"commit": "a" * 40, "other": value},
+        {"commit": "a" * 40 + separator},
+    ):
+        with pytest.raises(release.ReleaseError, match="line break"):
+            release.write_github_output(values)
+        assert output.read_text() == "kept=1\n"
+
+
+def test_github_output_appends_one_line_per_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "github-output"
+    output.write_text("kept=1\n")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    release.write_github_output({"commit": "a" * 40, "empty": ""})
+    assert output.read_text() == f"kept=1\ncommit={'a' * 40}\nempty=\n"
 
 
 @pytest.mark.parametrize(
@@ -2298,6 +2334,154 @@ def test_resolve_rejects_an_option_like_ref(
     lock_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert resolve(lock_repo, capsys, "0.0.1", "--ref=--all")[0] == 1
+
+
+def test_resolve_ignores_a_tag_named_like_the_main_branch(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `origin/main` alone is looked up in refs/tags before refs/remotes, so this tag
+    # would replace the branch if release.py asked for it by that name.
+    released = release_commit(lock_repo)
+    git(lock_repo, "checkout", "-q", "-b", "forged", "HEAD~1")
+    forged = release_commit(lock_repo, subject="chore(release): 0.0.1 (#6)")
+    git(lock_repo, "checkout", "-q", "main")
+    git(lock_repo, "tag", "origin/main", forged)
+    assert resolve(lock_repo, capsys) == (0, released + "\n", "")
+
+
+def test_resolve_defaults_to_the_fully_qualified_main_ref() -> None:
+    args = release.build_parser().parse_args(["resolve", "0.0.1"])
+    assert args.ref == "refs/remotes/origin/main"
+
+
+@pytest.mark.parametrize("mode", ["100755", "120000"])
+@pytest.mark.parametrize("path", ["apps/ui/package.json", "uv.lock"])
+def test_resolve_rejects_a_release_commit_that_changes_a_file_mode(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str], path: str, mode: str
+) -> None:
+    # The blob stays the same, so only the mode tells this commit from the bump.
+    release_commit(lock_repo, index_modes={path: mode})
+    code, out, err = resolve(lock_repo, capsys)
+    assert (code, out) == (1, "")
+    assert path in err and "mode" in err
+
+
+def test_resolve_rejects_a_lock_that_is_a_symlink_on_both_sides(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blob = git(lock_repo, "rev-parse", ":uv.lock")
+    git(lock_repo, "update-index", "--cacheinfo", f"120000,{blob},uv.lock")
+    commit(lock_repo, "chore: makes the lock a symlink")
+    release_commit(lock_repo, index_modes={"uv.lock": "120000"})
+    code, _, err = resolve(lock_repo, capsys)
+    assert code == 1
+    assert "uv.lock" in err and "mode" in err
+
+
+def test_resolve_accepts_a_version_file_that_is_executable_on_both_sides(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    git(lock_repo, "update-index", "--chmod=+x", "apps/ui/package.json")
+    commit(lock_repo, "chore: makes the package executable")
+    released = release_commit(lock_repo, index_modes={"apps/ui/package.json": "100755"})
+    assert resolve(lock_repo, capsys)[:2] == (0, released + "\n")
+
+
+def test_resolve_rejects_a_gitlink_that_the_submodule_config_would_hide(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(
+        lock_repo,
+        ".gitmodules",
+        '[submodule "vendor"]\n\tpath = vendor/x\n\turl = https://example.com/x\n'
+        "\tignore = all\n",
+    )
+    git(lock_repo, "add", ".")
+    commit(lock_repo, "chore: configures a submodule")
+    for path, data in release.render_bump(WorkingTree(lock_repo), "0.0.1").items():
+        (lock_repo / path).write_bytes(data)
+    write(lock_repo, "uv.lock", lock_text("0.0.1"))
+    git(lock_repo, "add", ".")
+    git(
+        lock_repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/x"
+    )
+    commit(lock_repo, "chore(release): 0.0.1 (#5)")
+    code, _, err = resolve(lock_repo, capsys)
+    assert code == 1
+    assert "vendor/x" in err
+
+
+def bumped_working_tree(root: Path, version: str = "0.0.1") -> None:
+    for path, data in release.render_bump(WorkingTree(root), version).items():
+        (root / path).write_bytes(data)
+    write(root, "uv.lock", lock_text(version))
+
+
+def test_version_bump_check_compares_a_commit_with_the_working_tree(
+    lock_repo: Path,
+) -> None:
+    bumped_working_tree(lock_repo)
+    release.require_version_bump_only(
+        GitCommit(lock_repo, "HEAD"),
+        WorkingTree(lock_repo),
+        ["apps/ui/package.json", "uv.lock"],
+        "0.0.1",
+    )
+
+
+@pytest.mark.parametrize("path", ["apps/ui/package.json", "uv.lock"])
+def test_version_bump_check_rejects_an_executable_working_tree_file(
+    lock_repo: Path, path: str
+) -> None:
+    bumped_working_tree(lock_repo)
+    (lock_repo / path).chmod(0o755)
+    with pytest.raises(release.ReleaseError, match=f"{path}.*mode"):
+        release.require_version_bump_only(
+            GitCommit(lock_repo, "HEAD"), WorkingTree(lock_repo), [path], "0.0.1"
+        )
+
+
+@pytest.mark.parametrize("path", ["apps/ui/package.json", "uv.lock"])
+def test_version_bump_check_rejects_a_symlinked_working_tree_file(
+    lock_repo: Path, path: str
+) -> None:
+    bumped_working_tree(lock_repo)
+    target = lock_repo / "elsewhere"
+    target.write_bytes((lock_repo / path).read_bytes())
+    (lock_repo / path).unlink()
+    (lock_repo / path).symlink_to(target)
+    with pytest.raises(release.ReleaseError, match=f"{path}.*mode"):
+        release.require_version_bump_only(
+            GitCommit(lock_repo, "HEAD"), WorkingTree(lock_repo), [path], "0.0.1"
+        )
+
+
+def test_working_tree_reports_git_file_modes(tmp_path: Path) -> None:
+    write(tmp_path, "plain", "x")
+    write(tmp_path, "script", "x")
+    (tmp_path / "script").chmod(0o755)
+    (tmp_path / "link").symlink_to("plain")
+    (tmp_path / "dir").mkdir()
+    tree = WorkingTree(tmp_path)
+    assert [tree.mode(name) for name in ("plain", "script", "link", "missing")] == [
+        "100644",
+        "100755",
+        "120000",
+        None,
+    ]
+    assert tree.mode("dir") not in {"100644", "100755", None}
+
+
+def test_git_commit_reports_git_file_modes(repo: Path) -> None:
+    (repo / "script").write_text("x")
+    git(repo, "add", "script")
+    git(repo, "update-index", "--chmod=+x", "script")
+    commit(repo, "chore: adds a script")
+    tree = GitCommit(repo, "HEAD")
+    assert tree.mode("script") == "100755"
+    assert tree.mode("package.json") == "100644"
+    assert tree.mode("missing") is None
+    assert tree.exists("script") and tree.glob("charts/*/Chart.yaml")
 
 
 # --- images plan -----------------------------------------------------------------
@@ -2859,6 +3043,18 @@ def test_verify_attestations_needs_origin_main(
 ) -> None:
     sha = head(repo)
     assert verified(repo, capsys, sha, [attestation("relay", sha)])[0] == 1
+
+
+def test_verify_attestations_ignores_a_tag_named_like_the_main_branch(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A tag called `origin/main` wins over the remote branch of that name when a command
+    # asks for it by the short name, so the chain would come from the tag's commit.
+    git(repo, "tag", "origin/main", chain[4])
+    forged = verified(repo, capsys, chain[4], [attestation("relay", chain[4])])
+    assert forged[0] == 1
+    assert "first-parent history" in forged[1]
+    assert verified(repo, capsys, chain[1], [attestation("relay", chain[2])])[0] == 0
 
 
 def test_verify_attestations_rejects_a_malformed_sha_as_a_usage_error(
