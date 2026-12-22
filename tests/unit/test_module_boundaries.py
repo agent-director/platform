@@ -276,7 +276,7 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
     openapi = app.openapi()
     paths = openapi["paths"]
     schemas = openapi["components"]["schemas"]
-    served = {route for route in mocked if route in LEGACY_UNMANIFESTED} | {
+    served = LEGACY_UNMANIFESTED | {
         key for key, route in manifest.items() if route.status == "implemented"
     }
     for method, route_path in sorted(served):

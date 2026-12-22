@@ -149,7 +149,7 @@ JSON Schema is a partial pre-check: the exported schemas do not express cross-fi
 
 ## API contracts
 
-`contracts.manifest.ROUTES` lists every route of the browser-facing API, and the OpenAPI 3.1 document and JSON Schemas are assembled from it. A route that is in neither `ROUTES` nor `LEGACY_UNMANIFESTED` is not part of the contract. `docs/adr/007-contracts-first-api.md` records the reasons.
+`contracts.manifest.ROUTES` lists every route of the browser-facing API, and the OpenAPI 3.1 document and JSON Schemas are assembled from it. `LEGACY_UNMANIFESTED` lists the routes that the API serves but the manifest deliberately does not describe. `docs/adr/007-contracts-first-api.md` records the reasons.
 
 ### Manifest fields
 
@@ -161,13 +161,23 @@ A `Route` is a frozen dataclass with keyword-only fields:
 | `domain` | `health`, `identity`, `projects`, `catalog`, `admin_jobs` or `usage`; it becomes the operation's tag and the folder of its examples |
 | `summary` | One line for API readers |
 | `auth` | `public`, or `human` for a caller the platform has authenticated |
-| `permissions` | The permission values of which the caller needs any one. Empty exactly when `auth` is `public` |
+| `permissions` | The permission values of which the caller needs any one. Empty exactly when `auth` is `public`. There is no list of permission values yet, and no test checks them |
 | `constraints` | Conditions the handler enforces beyond the permissions, as sentences |
 | `path_params`, `query`, `request` | Models whose fields become the path parameters, the query parameters and the request body |
 | `request_media_type` | `application/json` (default) or `multipart/form-data` |
-| `responses` | A model, `Binary` (`application/octet-stream`) or `None` (no body, only for 204) for each status |
+| `responses` | A model, `Binary` (`application/octet-stream`) or `None` (no body, only for 204) for each status. A status needs a text in `contracts.openapi.RESPONSE_DESCRIPTIONS` |
 | `status` | `implemented` when the API has the route, `planned` otherwise |
-| `roadmap_entry` | The roadmap entry that builds the backend, or `0.x` for a route that exists |
+| `roadmap_entry` | The number of the entry that builds the backend, such as `1.2`, in the project's roadmap, which is not kept in this repository. `0.x` for a route that already exists |
+
+A route documents every error its kind can return, and `test_manifest.py` checks this:
+
+| Route | Statuses |
+|-------|----------|
+| Unsafe method (anything but `GET`) | 403 |
+| `auth="human"` | 401, 403, 429 |
+| Path parameters | 404 |
+| A path, query or request model | 422 |
+| `multipart/form-data` | 413, 415 |
 
 Each operation is emitted with `x-auth`, `x-permissions`, `x-constraints`, `x-status` and `x-roadmap-entry`. There are no `securitySchemes`: the platform's ingress authenticates the caller, so `x-auth` and `x-permissions` are authoritative. Every operation with an unsafe method also requires the header `X-Platform-CSRF: 1`. Every non-2xx response is an `ErrorResponse`, whose `code` fixes the status (`contracts.ERROR_STATUS`).
 
@@ -177,18 +187,18 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
 - An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
-- A model used as both a request and a response must have the same schema in both modes. A model whose modes differ is named `Model-Input` and `Model-Output` and raises `ContractError`.
+- A model used as both a request and a response must have the same schema in both modes and must not refer to itself, directly or through another model. Pydantic otherwise names it `Model-Input` and `Model-Output`, which raises `ContractError`. A `Decimal` field also differs between the modes.
 - A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
 - A response model declares no defaults, so a generated client sees every field as present. Shared definitions embedded in a response are the exception.
-- A query field is never null. Write `owner: UUID | None = None` to make it optional; the document lists it as an optional parameter of type string.
+- A query field is never null. Write `owner: UUID | None = None` to make it optional; the document lists it as an optional parameter of type string. Do not put `None` inside a `Literal` or a named type alias: the assembler removes only the null of the field's own union.
 - A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats. A subclass that sets its own `json_schema_extra` replaces the `x-constraints` of its parent: repeat them, or use `Route.constraints`. A rule across query fields goes in the `description` of each field it concerns as well as in `x-constraints`, so a reader of one parameter sees it.
 - Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
 - A validator message must never contain a submitted value. The message goes into the `detail` of a 422 response.
 
 ### Validation detail
 
-`format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag) and the keys that the toolkit guards append to their messages. Unknown field names and other names that are not plain identifiers show as `<unknown field>` and `<field>`. A mapping key shows as `<key>` only when the key itself fails validation. Control characters become spaces.
+`format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag, a size unit, an import path) and the keys that the toolkit guards append to their messages. Unknown field names and other names that are not plain identifiers show as `<unknown field>` and `<field>`. A mapping key shows as `<key>` only when the key itself fails validation. Control characters become spaces.
 
 A mapping key that looks like an identifier and does not fail validation can still appear in a location. `detail` therefore never holds a submitted field value, but it goes only to the caller who sent the request, and it is not trusted text for logs.
 

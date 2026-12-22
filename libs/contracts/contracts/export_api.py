@@ -32,7 +32,8 @@ _SCHEMA_SUFFIX = ".schema.json"
 
 
 def _dump(value: object) -> bytes:
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    text = json.dumps(value, indent=2, sort_keys=True, allow_nan=False)
+    return (text + "\n").encode("utf-8")
 
 
 def _schema_file(name: str, components: dict[str, Any]) -> dict[str, Any]:

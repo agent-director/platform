@@ -36,7 +36,7 @@ an operation with `x-status: planned` they describe intent, not behaviour.
 
 The server enforces every rule. This document grants nothing."""
 
-_RESPONSE_DESCRIPTIONS = {
+RESPONSE_DESCRIPTIONS = {
     200: "The request succeeded.",
     201: "The resource was created.",
     202: "The request was accepted for processing.",
@@ -139,8 +139,8 @@ def _check_names(schemas: dict[str, Any]) -> None:
         if _COMPONENT_NAME.fullmatch(name) is None:
             raise ContractError(
                 f"component name {name!r} is not a plain identifier. A name ending "
-                "in -Input or -Output means a model has different schemas as a "
-                "request and as a response. A name with a double underscore means "
+                "in -Input or -Output means a model used as a request and as a "
+                "response has different schemas or refers to itself. A name with a double underscore means "
                 "two classes share a name. Any other underscore comes from a "
                 "generic model."
             )
@@ -235,7 +235,7 @@ def _parameters(route: Route, schemas: _Schemas) -> list[dict[str, Any]]:
 def _responses(route: Route, schemas: _Schemas) -> dict[str, Any]:
     responses: dict[str, Any] = {}
     for status, response in route.responses.items():
-        entry: dict[str, Any] = {"description": _RESPONSE_DESCRIPTIONS[status]}
+        entry: dict[str, Any] = {"description": RESPONSE_DESCRIPTIONS[status]}
         model = _response_model(response)
         if model is not None:
             entry["content"] = {

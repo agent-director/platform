@@ -7,11 +7,21 @@ import pkgutil
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from enum import Enum
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
+from pydantic import (
+    BaseModel,
+    ByteSize,
+    ConfigDict,
+    Field,
+    ImportString,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+)
 
 import contracts
 import contracts.definitions
@@ -40,12 +50,21 @@ from contracts.manifest import (
     is_unsafe,
     routes_by_domain,
 )
+from contracts.openapi import RESPONSE_DESCRIPTIONS
 
 PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 RESERVED_NAMES = ("path", "query", "header", "body")
 
 
 # Route invariants
+
+
+def published_names(model: type[BaseModel]) -> list[str]:
+    """Return the field names a client uses, which are the aliases where set."""
+    schema = model.model_json_schema(mode="validation")
+    if "$ref" in schema:
+        schema = schema["$defs"][schema["$ref"].rsplit("/", 1)[1]]
+    return list(schema.get("properties", {}))
 
 
 def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
@@ -76,6 +95,8 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
     ]
 
     for status, response in route.responses.items():
+        if status not in RESPONSE_DESCRIPTIONS:
+            found.append(f"status {status} has no response description")
         if 200 <= status < 300:
             if response is None:
                 if status != 204:
@@ -87,8 +108,10 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
         elif response is not ErrorResponse:
             found.append("an error response must be ErrorResponse")
 
-    fields = set() if route.path_params is None else set(route.path_params.model_fields)
-    if set(placeholders) != fields:
+    fields: list[str] = []
+    if route.path_params is not None:
+        fields = published_names(route.path_params)
+    if set(placeholders) != set(fields):
         found.append("path placeholders must equal the path_params fields")
 
     if route.auth == "human" and not route.permissions:
@@ -103,10 +126,11 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
     ):
         if model is None:
             continue
-        for name, field in model.model_fields.items():
-            for published in {name, field.alias}:
-                if published in RESERVED_NAMES:
-                    found.append(f"{slot} model has the reserved field {published}")
+        found += [
+            f"{slot} model has the reserved field {name}"
+            for name in published_names(model)
+            if name in RESERVED_NAMES
+        ]
     return found
 
 
@@ -268,6 +292,12 @@ BROKEN_ROUTES = [
         id="request-model-without-422",
     ),
     pytest.param(
+        make_route(responses={200: ItemOut, **errors(500)}),
+        [],
+        "status 500 has no response description",
+        id="status-without-description",
+    ),
+    pytest.param(
         make_route(responses={200: ItemOut, 409: ItemOut}),
         [],
         "an error response must be ErrorResponse",
@@ -366,10 +396,23 @@ def test_reserved_top_level_names_are_detected(slot: str, name: str) -> None:
     assert violations(route) == [f"{slot} model has the reserved field {name}"]
 
 
-def test_a_reserved_name_published_as_an_alias_is_detected() -> None:
-    model = create_model("Aliased", renamed=(str, Field(alias="body")))
+@pytest.mark.parametrize("alias", ["alias", "validation_alias"])
+def test_a_reserved_name_published_as_an_alias_is_detected(alias: str) -> None:
+    field = cast(Any, Field)(**{alias: "body"})
+    model = create_model("Aliased", renamed=(str, field))
     route = make_route(query=model, responses={200: ItemOut, **errors(422)})
     assert violations(route) == ["query model has the reserved field body"]
+
+
+def test_a_path_field_is_matched_by_its_alias() -> None:
+    model = create_model("AliasedPath", item_id=(str, Field(alias="itemId")))
+    responses = {200: ItemOut, **errors(404, 422)}
+    assert violations(
+        make_route(path="/items/{item_id}", path_params=model, responses=responses)
+    ) == ["path placeholders must equal the path_params fields"]
+    assert not violations(
+        make_route(path="/items/{itemId}", path_params=model, responses=responses)
+    )
 
 
 @pytest.mark.parametrize("status", [200, 201, 202, 204])
@@ -426,14 +469,14 @@ def test_routes_by_domain_groups_in_order() -> None:
 # Names
 
 
-def _defined_models() -> list[tuple[str, str]]:
+def _defined_models_and_enums() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for info in pkgutil.walk_packages(contracts.__path__, prefix="contracts."):
         module = importlib.import_module(info.name)
         for name, member in vars(module).items():
             if (
                 inspect.isclass(member)
-                and issubclass(member, BaseModel)
+                and issubclass(member, (BaseModel, Enum))
                 and member.__module__ == module.__name__
             ):
                 found.append((module.__name__, name))
@@ -441,7 +484,8 @@ def _defined_models() -> list[tuple[str, str]]:
 
 
 def test_model_names_are_unique_across_the_package_ignoring_case() -> None:
-    models = _defined_models()
+    models = _defined_models_and_enums()
+    assert ("contracts.conventions", "ErrorCode") in models
     assert ("contracts.conventions", "ErrorResponse") in models
     assert ("contracts.definitions", "LogicalModelDefinition") in models
     counts = Counter(name.lower() for _, name in models)
@@ -674,6 +718,22 @@ def test_unknown_fields_and_mapping_keys_never_appear(
     type_: str, loc: tuple[str, ...], msg: str, expected: str
 ) -> None:
     assert format_validation_detail([error(type_, loc, msg)]) == expected
+
+
+def test_a_json_syntax_error_shows_no_character_offset() -> None:
+    item = error("json_invalid", ("body", 12), "JSON decode error")
+    assert format_validation_detail([item]) == "JSON decode error"
+    field = error("json_invalid", ("body", "config"), "Invalid JSON")
+    assert format_validation_detail([field]) == "config: Invalid JSON"
+
+
+@pytest.mark.parametrize("type_", [ByteSize, ImportString])
+def test_messages_that_quote_the_input_are_replaced(type_: Any) -> None:
+    with pytest.raises(ValidationError) as caught:
+        TypeAdapter(type_).validate_python("12hunter")
+    items = caught.value.errors()
+    assert "hunter" in items[0]["msg"]
+    assert "hunter" not in accepted(format_validation_detail(items))
 
 
 def test_fixed_messages_replace_text_that_echoes_the_input() -> None:

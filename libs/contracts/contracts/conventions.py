@@ -27,7 +27,7 @@ class ErrorCode(StrEnum):
 
     A client branches on the code to tell causes apart that share a status, such
     as a missing permission, an unregistered identity and a failed CSRF check.
-    `ERROR_STATUS` gives the HTTP status that goes with each code.
+    Each code always comes with the same HTTP status.
     """
 
     bad_request = "bad_request"
@@ -142,6 +142,8 @@ _MAX_ERRORS = 5
 _FIXED_MESSAGES = {
     "uuid_parsing": "Input should be a valid UUID",
     "union_tag_invalid": "Input tag does not match any of the expected tags",
+    "byte_size_unit": "Input should be a size with a valid unit",
+    "import_error": "Input should be a valid Python path",
     # `model_type` names a Python class and `model_attributes_type` does not. FastAPI
     # reports one and a bare validator the other, so both get the same text.
     "model_type": "Input should be an object",
@@ -169,6 +171,14 @@ def _text(error: Mapping[str, Any]) -> str:
 
 def _location(error: Mapping[str, Any]) -> str:
     parts: list[int | str] = list(error["loc"])
+    if (
+        error["type"] == "json_invalid"
+        and len(parts) == 2
+        and parts[0] == "body"
+        and isinstance(parts[1], int)
+    ):
+        # FastAPI locates a syntax error in the body by its character offset.
+        return ""
     # FastAPI puts the part of the request first; a bare validator does not.
     if parts and parts[0] in _TRANSPORT_PARTS:
         del parts[0]

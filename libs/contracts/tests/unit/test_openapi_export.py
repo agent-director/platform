@@ -714,6 +714,16 @@ def test_mode_split_raises() -> None:
         build_openapi([both])
 
 
+def test_a_recursive_model_used_in_both_modes_raises() -> None:
+    both = route(
+        method="POST",
+        request=Node,
+        responses={201: Node, **errors(401, 403, 422, 429)},
+    )
+    with pytest.raises(ContractError, match="refers to itself"):
+        build_openapi([both])
+
+
 def test_a_model_with_the_same_schema_in_both_modes_is_accepted() -> None:
     both = route(
         method="POST",
@@ -866,10 +876,20 @@ def test_check_mode_reports_a_changed_file_and_writes_nothing(
     assert main(["--check"], out_dir=tmp_path) == 1
     out = capsys.readouterr().out
     assert DOCUMENT_NAME in out
-    assert "-" in out and "+" in out
     assert any(line.startswith("-") and "3.0.0" in line for line in out.splitlines())
     assert any(line.startswith("+") and "3.1.0" in line for line in out.splitlines())
     assert _listing(tmp_path) == before
+
+
+def test_a_non_finite_number_is_not_exported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document = build_openapi()
+    document["x-limit"] = float("inf")
+    monkeypatch.setattr(export_api, "build_openapi", lambda: document)
+    with pytest.raises(ValueError, match="JSON compliant"):
+        main([], out_dir=tmp_path)
+    assert _listing(tmp_path) == {}
 
 
 def test_writing_replaces_changed_files(tmp_path: Path) -> None:

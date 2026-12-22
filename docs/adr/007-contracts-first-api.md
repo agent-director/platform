@@ -3,7 +3,9 @@
 ## Status
 Accepted
 
-This record covers the rules for the contracts and the toolchain. Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
+This record covers the rules for the contracts and the toolchain. The contract rules are in use. The toolchain is decided but not built: the `tools/contracts-codegen` package, the merge script and the contract verification do not exist yet, and the mock handlers do not set `x-mock-scenario-key` yet. The toolchain and conformance sections are finalized when those parts are added.
+
+Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
 
 ## Context
 The frontend and the Unified API are built separately, so both need one description of the API that is checked on each side. That description is an OpenAPI 3.1 document assembled from the Pydantic models in `libs/contracts`. Three tools have to work with it:
@@ -30,9 +32,9 @@ A route conforms when the model classes it declares for the path parameters, que
 
 Today these checks run:
 
-- `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, one permission rule for `human` and `public` routes, and unique model names across the package.
+- `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, at least one permission on a `human` route and none on a `public` route, and unique model names across the package.
 - `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
-- `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route to exist in the FastAPI app.
+- `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
 
 No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file and no generated TypeScript types exist yet.
 
@@ -71,27 +73,15 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 | `not_implemented` | 501 | The operation is not implemented. |
 | `unavailable` | 503 | The service is temporarily unavailable. |
 
-`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. The one difference is a request with no body, which FastAPI reports as `Field required` and a bare validator cannot reproduce. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
+`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. There are two differences: a request with no body, which FastAPI reports as `Field required`, and a body that is not valid JSON, which FastAPI reports as `JSON decode error` and Pydantic words differently. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
 
 Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document lists as a required parameter.
 
-### Conventions for models
-- A list response has the fields `items` and `next_cursor`, and its query model has `cursor` and `limit` (`PageQuery`). Generic models are not allowed, so component names stay stable.
-- Every model name is unique across the `contracts` package, ignoring case.
-- A response model declares no defaults. With `defaultNonNullable: false`, a field with a default becomes optional in TypeScript. Shared definitions embedded in a response are the exception.
-- Path, query and request models have no top-level field named `path`, `query`, `header` or `body`, because the first element of an error location can be one of those names.
-- A model used as both a request and a response must have the same schema in both modes.
+### Rules for models
+"Writing models" in [`libs/contracts/README.md`](../../libs/contracts/README.md#writing-models) holds the rules for contract models, including the two cases in which `build_openapi` raises `ContractError`. The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
 
 ### Cursor marker
-The assembler marks every component property named `next_cursor` with `x-cursor: true`. The name is fixed by the convention above, and a marker written by hand in each model could be forgotten without any error. The merge script uses the marker to give cursors a type match.
-
-### Assembler errors
-`build_openapi` raises `ContractError` for two reasons only:
-
-1. A generated component name is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`). This covers a model whose request and response schemas differ (`-Input` and `-Output`), two classes with the same name (`module__Name`) and a generic model.
-2. For a route, the query model has a `cursor` field but no success response has `next_cursor`, or the other way round.
-
-The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
+The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every list response uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
 
 ### Examples
 Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a list has a `next_cursor` of null. `examples/` is never touched by the export. Today the only example is `health/getHealth.200.json`.
