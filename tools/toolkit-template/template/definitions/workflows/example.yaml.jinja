@@ -1,0 +1,49 @@
+# yaml-language-server: $schema={{ schema_base_url }}/workflow.json
+schema_version: 1
+
+# A workflow is a graph of nodes joined by edges. Each node runs a block or another
+# workflow.
+#
+# Lines that start with "#" and no space (for example "#key: value") are optional
+# examples: remove the "#" to use one. Plain "# text" lines are explanations.
+
+# The identifier other definitions use to refer to this workflow. 1 to 63
+# characters: lowercase letters, digits and hyphens, starting with a letter or
+# digit. Unique among workflows.
+slug: {{ project_slug }}-flow
+
+# Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
+name: {{ (project_name ~ " flow") | tojson }}
+
+# Optional. At most 2048 characters.
+description: Summarizes a piece of text.
+
+# The nodes. At least one.
+nodes:
+  # key names the node. It is unique within this workflow, follows the slug rules,
+  # and is what edges refer to.
+  - key: summarize
+    # What the node runs: `block` sets `block` (a block slug) and no `workflow`;
+    # `workflow` sets `workflow` (another workflow's slug) and no `block`. A
+    # workflow cannot contain itself. A workflow provided by the platform is
+    # declared in definitions/requires.yaml like any other external reference.
+    kind: block
+    block: {{ project_slug }}-block
+
+# Optional. `parameter_overrides` is a JSON object kept unchanged with the node.
+# Numbers in it must be finite, and credential-named keys are refused. Add it
+# under a node, at the same indentation as `kind`.
+#    parameter_overrides:
+#      text: Summarize this sentence.
+
+# Optional. Edges join nodes by key. `from` and `to` must each name a node of this
+# workflow, so the example below adds a second node first. `condition` is optional
+# text of at most 4096 characters; the platform defines what it means, so a value
+# that passes validation can still be refused when the workflow is used. Edges
+# that leave one node keep the order written.
+#  - key: review
+#    kind: block
+#    block: {{ project_slug }}-block
+#edges:
+#  - from: summarize
+#    to: review

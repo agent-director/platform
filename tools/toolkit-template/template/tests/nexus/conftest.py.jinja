@@ -1,0 +1,23 @@
+"""Fixtures for the Nexus tests. The Temporal setup lives in
+`{{ module_name }}.nexus.roundtrip`, which `scripts/record_history.py` uses as well."""
+
+from collections.abc import AsyncIterator
+
+import pytest_asyncio
+from temporalio.client import Client
+
+from {{ module_name }}.nexus.roundtrip import create_worker, environment
+
+
+@pytest_asyncio.fixture(scope="session")
+async def client() -> AsyncIterator[Client]:
+    """One test server for the whole session, with the Nexus endpoint registered."""
+    async with environment() as client:
+        yield client
+
+
+@pytest_asyncio.fixture
+async def worker(client: Client) -> AsyncIterator[None]:
+    """The service's worker with a stub activity."""
+    async with create_worker(client):
+        yield

@@ -1,0 +1,24 @@
+"""Activities: the only place that talks to the outside world, including the model.
+
+Workflows must be deterministic and must not do I/O, so every model call belongs in an
+activity. Temporal retries activities and records their results in the workflow history.
+"""
+
+from temporalio import activity
+
+from {{ module_name }}.nexus.service import SummarizeInput, SummarizeOutput
+
+MAX_SUMMARY_CHARS = 200
+
+
+@activity.defn
+async def summarize_text(input: SummarizeInput) -> SummarizeOutput:
+    """Summarize the text.
+
+    This stands in for a model call: it keeps the first MAX_SUMMARY_CHARS characters.
+    Replace the body with your model client. The call may be slow or fail, which is
+    what the activity's timeout and retry policy in the workflow are for. Tests replace
+    this activity with one of the same name, so they never reach a model.
+    """
+    activity.logger.info("summarizing %d characters", len(input.text))
+    return SummarizeOutput(summary=" ".join(input.text.split())[:MAX_SUMMARY_CHARS])

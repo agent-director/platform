@@ -1,0 +1,28 @@
+# yaml-language-server: $schema={{ schema_base_url }}/instruction-profile.json
+schema_version: 1
+
+# An instruction profile is a reusable piece of instruction text for one section of
+# an agent's prompt. Agents attach profiles by slug, so several agents can share
+# one. The sample agent in definitions/agents/ attaches this profile.
+
+# The identifier other definitions use to refer to this profile. 1 to 63
+# characters: lowercase letters, digits and hyphens, starting with a letter or
+# digit. Unique among instruction profiles.
+slug: {{ project_slug }}-rules
+
+# Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
+name: {{ (project_name ~ " rules") | tojson }}
+
+# Optional. At most 2048 characters.
+description: Ground rules for the sample agent.
+
+# The section of the prompt this profile fills. One of: identity, domain,
+# imperatives, behaviors, tools.
+category: behaviors
+
+# The instruction text. Required: at least one character that is not a space, tab,
+# carriage return or line feed. At most 65536 characters. A block scalar (`|`)
+# keeps line breaks.
+body: |
+  Answer in plain language and keep it short.
+  Use only the information you are given. If it is not enough, say so.

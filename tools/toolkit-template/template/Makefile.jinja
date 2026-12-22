@@ -1,0 +1,194 @@
+# Build, test, scan and publish logic for this toolkit. The CI workflow only calls
+# these targets, so everything it does can be reproduced locally.
+#
+# Needs GNU Make 3.81 or later, bash, uv and (for the image targets) docker.
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+REGISTRY ?= {{ image_registry }}
+SOURCE_URL ?= {{ repo_url }}
+
+# Image tag: `dev` or a release tag such as v1.2.3.
+VERSION ?= dev
+
+# Where `make validate-definitions` gets the platform validator and the JSON Schemas.
+# Both default to the platform commit this repository was rendered from. The
+# backslash keeps Make from reading the # of the URL fragment as a comment.
+CONTRACTS_REF ?= {{ _copier_conf.vcs_ref_hash or '' }}
+CONTRACTS_SPEC ?= agent-director-contracts @ git+https://github.com/agent-director/platform@$(CONTRACTS_REF)\#subdirectory=libs/contracts
+SCHEMA_BASE ?= https://raw.githubusercontent.com/agent-director/platform/$(CONTRACTS_REF)/libs/contracts/schemas/v1
+
+# Whether the user set these, read before the values are frozen below.
+CONTRACTS_SPEC_ORIGIN := $(origin CONTRACTS_SPEC)
+SCHEMA_BASE_ORIGIN := $(origin SCHEMA_BASE)
+
+# A value from the command line or the environment is frozen as literal text, because
+# Make would otherwise expand any $( ) inside it, for example $(shell ...), before the
+# recipes or the check on VERSION could reject it. A default from this file is
+# expanded as usual, so the defaults above can refer to CONTRACTS_REF. The recipes
+# read these values from exported shell variables for the same reason. CONTRACTS_REF
+# comes first, because the two defaults after it are built from it.
+freeze = $(if $(filter file,$(origin $(1))),$($(1)),$(value $(1)))
+override VERSION := $(call freeze,VERSION)
+override REGISTRY := $(call freeze,REGISTRY)
+override SOURCE_URL := $(call freeze,SOURCE_URL)
+override CONTRACTS_REF := $(call freeze,CONTRACTS_REF)
+override CONTRACTS_SPEC := $(call freeze,CONTRACTS_SPEC)
+override SCHEMA_BASE := $(call freeze,SCHEMA_BASE)
+
+# The images this repository builds, scans and publishes. Each one has an
+# images/<name>/Dockerfile and the image name <registry>/<slug>-<name>.
+IMAGES := {{ ((['nexus'] if include_nexus else []) + (['mcp'] if include_mcp else [])) | join(' ') }}
+IMAGE_PREFIX := $(REGISTRY)/{{ project_slug }}-
+
+# A local-path spec would otherwise be served from uv's cache after it changes.
+UVX_CACHE_FLAG := $(if $(findstring git+,$(CONTRACTS_SPEC)),,--no-cache)
+{%- if include_nexus %}
+
+# `make record-history`: the name of the history to record, and FORCE=1 to let it
+# replace one that exists. They are frozen like the variables above.
+HISTORY ?= example
+FORCE ?=
+override HISTORY := $(call freeze,HISTORY)
+override FORCE := $(call freeze,FORCE)
+{%- endif %}
+
+export VERSION REGISTRY SOURCE_URL IMAGE_PREFIX
+export CONTRACTS_REF CONTRACTS_SPEC SCHEMA_BASE
+{%- if include_nexus %}
+export HISTORY FORCE
+{%- endif %}
+
+.PHONY: help lock lock-check require-lock test tools require-tools scan-secrets \
+	scan-secrets-staged validate-definitions check-version \
+	build-image scan-local publish print-image-names
+{%- if include_nexus %}
+.PHONY: record-history test-e2e
+{%- endif %}
+
+help:
+	@printf '%s\n' \
+		'make lock                 resolve dependencies into uv.lock' \
+		'make lock-check           fail when uv.lock is out of date' \
+		'make test                 run the test suite' \
+{%- if include_nexus %}
+		'make record-history       record a workflow history for the replay test (HISTORY=name, FORCE=1)' \
+{%- endif %}
+		'make validate-definitions validate definitions/ against the platform contracts' \
+		'make tools                install pinned prek and betterleaks into .cache/bin' \
+		'make scan-secrets         scan the repository history for secrets' \
+		'make build-image          build the image{{ 's' if include_nexus and include_mcp else '' }}: {{ ((['Nexus worker'] if include_nexus else []) + (['MCP server'] if include_mcp else [])) | join(' and ') }}' \
+		'make scan-local           scan the image{{ 's' if include_nexus and include_mcp else '' }} for fixable HIGH and CRITICAL findings' \
+{%- if include_nexus %}
+		'make test-e2e             optional end-to-end run on a local kind cluster' \
+{%- endif %}
+		'make publish              push the image{{ 's' if include_nexus and include_mcp else '' }} (VERSION=vMAJOR.MINOR.PATCH required)'
+
+require-lock:
+	@[ -f uv.lock ] || { echo "uv.lock not found; run 'make lock' first." >&2; exit 1; }
+
+lock:
+	uv lock
+
+lock-check:
+	uv lock --check
+
+test: require-lock
+	uv run --locked pytest
+
+{%- if include_nexus %}
+
+record-history: require-lock
+	uv run --locked python scripts/record_history.py
+{%- endif %}
+
+tools:
+	bash scripts/install-tools.sh
+
+require-tools:
+	@[ -x .cache/bin/betterleaks ] || { echo "betterleaks is not installed; run 'make tools' first." >&2; exit 1; }
+
+scan-secrets: require-tools
+	.cache/bin/betterleaks git . --no-banner --redact
+
+scan-secrets-staged: require-tools
+	.cache/bin/betterleaks git . --pre-commit --staged --no-banner --redact
+
+# The authoritative check is the platform validator, run from the platform commit
+# this repository was rendered from. The JSON Schema check that follows is a partial
+# structural pre-check against schemas from the same commit. Both always run, and
+# the target fails when either one fails.
+validate-definitions:
+	@set -euo pipefail; \
+	if [ ! -d definitions ]; then \
+		echo "No definitions/ directory; skipping definition validation."; \
+		exit 0; \
+	fi; \
+	[ -f uv.lock ] || { echo "uv.lock not found; run 'make lock' first." >&2; exit 1; }; \
+	if [ -z "$${CONTRACTS_REF}" ]; then \
+		if [ "$(CONTRACTS_SPEC_ORIGIN)" = file ]; then \
+			echo "CONTRACTS_REF is empty and CONTRACTS_SPEC is not set. This repository was not rendered from a git checkout of the platform; set CONTRACTS_REF=<platform commit> or CONTRACTS_SPEC=<requirement>." >&2; \
+			exit 1; \
+		fi; \
+		if [ "$(SCHEMA_BASE_ORIGIN)" = file ]; then \
+			echo "CONTRACTS_REF is empty and SCHEMA_BASE is not set; set CONTRACTS_REF=<platform commit> or SCHEMA_BASE=<schema url>." >&2; \
+			exit 1; \
+		fi; \
+	elif ! [[ "$${CONTRACTS_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$$ ]]; then \
+		echo "CONTRACTS_REF is not a valid git ref." >&2; \
+		exit 1; \
+	fi; \
+	status=0; \
+	uvx $(UVX_CACHE_FLAG) --from "$${CONTRACTS_SPEC}" python -P -m contracts.validate definitions || status=1; \
+	base="$${SCHEMA_BASE%/}"; \
+	for pair in integrations:integration logical_models:logical-model instruction_profiles:instruction-profile variants:variant agents:agent blocks:block workflows:workflow; do \
+		kind="$${pair%%:*}"; \
+		schema="$${pair##*:}"; \
+		files=(definitions/"$$kind"/*.yaml); \
+		[ -e "$${files[0]}" ] || continue; \
+		uv run --locked check-jsonschema --schemafile "$$base/$$schema.json" "$${files[@]}" || status=1; \
+	done; \
+	exit "$$status"
+
+check-version:
+	@[[ "$${VERSION}" =~ ^(dev|v[0-9]+[.][0-9]+[.][0-9]+)$$ ]] || { echo "VERSION must be dev or vMAJOR.MINOR.PATCH." >&2; exit 1; }
+
+build-image: check-version require-lock
+	@set -euo pipefail; \
+	for name in $(IMAGES); do \
+		docker build -f "images/$$name/Dockerfile" -t "$${IMAGE_PREFIX}$$name:$${VERSION}" --label "org.opencontainers.image.source=$${SOURCE_URL}" .; \
+	done
+
+scan-local: check-version
+	@set -euo pipefail; \
+	refs=(); \
+	for name in $(IMAGES); do \
+		refs+=("$${IMAGE_PREFIX}$$name:$${VERSION}"); \
+	done; \
+	bash scripts/scan-local.sh "$${refs[@]}"
+{%- if include_nexus %}
+
+test-e2e:
+	bash scripts/e2e-kind.sh
+{%- endif %}
+
+# Pushes the images and records each pushed manifest digest in dist/<name>.digest,
+# for build provenance attestation.
+publish: check-version
+	@set -euo pipefail; \
+	if [ "$${VERSION}" = dev ]; then \
+		echo "Refusing to publish VERSION=dev; set VERSION=vMAJOR.MINOR.PATCH." >&2; \
+		exit 1; \
+	fi; \
+	mkdir -p dist; \
+	for name in $(IMAGES); do \
+		image="$${IMAGE_PREFIX}$$name:$${VERSION}"; \
+		docker push "$$image" | tee "dist/$$name.push.log"; \
+		digest="$$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "dist/$$name.push.log" | tail -n 1)"; \
+		rm -f "dist/$$name.push.log"; \
+		[[ "$$digest" =~ ^sha256:[0-9a-f]{64}$$ ]] || { echo "Could not read the digest of $$image from docker push." >&2; exit 1; }; \
+		printf '%s\n' "$$digest" > "dist/$$name.digest"; \
+	done
+
+print-image-names:
+	@for name in $(IMAGES); do printf '%s-name=%s\n' "$$name" "$${IMAGE_PREFIX}$$name"; done

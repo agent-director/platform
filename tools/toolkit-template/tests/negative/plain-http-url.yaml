@@ -1,0 +1,11 @@
+# schema: integration
+# expect: \$\.transport\.url: .* does not match
+#
+# Endpoint URLs are https only.
+schema_version: 1
+slug: negative-integration
+name: Negative integration
+kind: platform_mcp
+transport:
+  kind: http
+  url: http://mcp.example.com/mcp

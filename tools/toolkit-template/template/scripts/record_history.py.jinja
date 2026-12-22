@@ -1,0 +1,91 @@
+"""Record a workflow history for `tests/nexus/test_replay.py` to replay.
+
+    make record-history                  records the `example` history
+    make record-history HISTORY=<name>   records another one
+    make record-history FORCE=1          replaces a history that already exists
+
+`HISTORY` names a scenario in `tests/nexus/scenarios.py`. The history is written to
+`tests/nexus/histories/<name>.json`. Commit the file.
+"""
+
+import asyncio
+import json
+import os
+import re
+import socket
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HISTORIES = ROOT / "tests" / "nexus" / "histories"
+sys.path.insert(0, str(ROOT / "tests" / "nexus"))
+
+from scenarios import SCENARIOS, Scenario  # noqa: E402
+
+from {{ module_name }}.nexus.roundtrip import IDENTITY, create_worker, environment  # noqa: E402
+
+DEFAULT_NAME = "example"
+NAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+
+
+def collect_identities(node: object) -> set[str]:
+    """Every value of an `identity` key anywhere in the parsed history."""
+    found: set[str] = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "identity" and isinstance(value, str):
+                found.add(value)
+            found |= collect_identities(value)
+    elif isinstance(node, list):
+        for item in node:
+            found |= collect_identities(item)
+    return found
+
+
+def check_history_is_anonymous(raw: str) -> None:
+    """Refuse to write a history that names the machine it was recorded on."""
+    other = collect_identities(json.loads(raw)) - {IDENTITY}
+    if other:
+        raise SystemExit(f"history has unexpected identities: {sorted(other)}")
+    for label, value in (
+        ("hostname", socket.gethostname()),
+        ("home directory", str(Path.home())),
+    ):
+        if value and value in raw:
+            raise SystemExit(f"history contains this machine's {label}")
+
+
+async def record(scenario: Scenario) -> str:
+    async with environment() as client, create_worker(client):
+        history = await scenario(client)
+    raw = history.to_json()
+    check_history_is_anonymous(raw)
+    return json.dumps(json.loads(raw), indent=2) + "\n"
+
+
+def main() -> None:
+    name = os.environ.get("HISTORY") or DEFAULT_NAME
+    if not NAME_PATTERN.fullmatch(name):
+        raise SystemExit(
+            f"HISTORY must be 1 to 40 characters: a lowercase letter, then lowercase "
+            f"letters, digits, hyphens or underscores (got {name!r})"
+        )
+    if name not in SCENARIOS:
+        raise SystemExit(
+            f"no scenario named {name!r} in tests/nexus/scenarios.py "
+            f"(known: {', '.join(sorted(SCENARIOS))}); add one to SCENARIOS"
+        )
+    output = HISTORIES / f"{name}.json"
+    if output.exists() and os.environ.get("FORCE") != "1":
+        raise SystemExit(
+            f"{output.relative_to(ROOT)} already exists. Replacing it changes what the "
+            "replay test checks against; run with FORCE=1 only when that is intended."
+        )
+    text = asyncio.run(record(SCENARIOS[name]))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(text)
+    print(f"wrote {output.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

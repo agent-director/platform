@@ -1,0 +1,112 @@
+"""A complete Nexus round trip in Temporal's test environment.
+
+The tests and `scripts/record_history.py` both build their setup from this module, so
+the history you record comes from exactly what the tests run: a caller workflow calls
+the Nexus endpoint, the handler starts `SummarizeWorkflow`, and the workflow runs the
+`summarize_text` activity. The activity is replaced by a deterministic stand-in of the
+same name, so nothing here reaches a model.
+
+Nothing in the worker imports this module.
+"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from uuid import uuid4
+
+from temporalio import activity
+from temporalio.client import Client, WorkflowHistory
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+from {{ module_name }}.nexus.service import SummarizeInput, SummarizeOutput
+from {{ module_name }}.nexus.worker import TASK_QUEUE
+from {{ module_name }}.nexus.worker import create_worker as create_service_worker
+from {{ module_name }}.nexus.workflows import CallerWorkflow
+
+ENDPOINT_NAME = "toolkit-nexus"
+
+# Temporal records the identity of whoever starts or polls a workflow. The default is
+# `<pid>@<hostname>`, which would end up in a recorded history. A fixed identity keeps
+# the machine out of it.
+IDENTITY = "toolkit-history-recorder"
+
+
+@activity.defn(name="summarize_text")
+async def stub_summarize_text(input: SummarizeInput) -> SummarizeOutput:
+    """Same name and signature as the real activity, with a fixed answer."""
+    return SummarizeOutput(summary=f"stub summary of: {input.text}")
+
+
+@asynccontextmanager
+async def environment() -> AsyncIterator[Client]:
+    """Start the test server, register the Nexus endpoint and yield a client."""
+    # Time skipping makes timers in the workflows under test return immediately.
+    async with await WorkflowEnvironment.start_time_skipping_v2() as env:
+        await env.create_nexus_endpoint(endpoint_name=ENDPOINT_NAME, task_queue=TASK_QUEUE)
+        # env.client cannot be given an identity afterwards, so connect a second client.
+        yield await Client.connect(
+            env.client.service_client.config.target_host,
+            namespace=env.client.namespace,
+            identity=IDENTITY,
+        )
+
+
+def create_worker(client: Client) -> Worker:
+    """The service's own worker, with the stub activity in place of the real one.
+
+    The workflows and the Nexus handler come from `nexus.worker`, so this worker
+    registers exactly what the deployed one does.
+    """
+    return create_service_worker(
+        client, activities=[stub_summarize_text], identity=IDENTITY
+    )
+
+
+@dataclass
+class RoundTrip:
+    result: SummarizeOutput
+    caller_history: WorkflowHistory
+    handler_workflow_id: str
+    handler_history: WorkflowHistory
+
+
+def find_handler_workflow_id(caller_history: WorkflowHistory) -> str:
+    """The ID of the workflow the Nexus handler started, from the caller's history.
+
+    The server links the caller's "operation started" event to the handler's workflow.
+    """
+    for event in caller_history.events:
+        if event.HasField("nexus_operation_started_event_attributes"):
+            for link in event.links:
+                if link.HasField("workflow_event"):
+                    return link.workflow_event.workflow_id
+    raise LookupError("the caller history has no link to a handler workflow")
+
+
+def find_request_id(caller_history: WorkflowHistory) -> str:
+    """The Nexus request ID the caller's operation was scheduled with."""
+    for event in caller_history.events:
+        if event.HasField("nexus_operation_scheduled_event_attributes"):
+            return event.nexus_operation_scheduled_event_attributes.request_id
+    raise LookupError("the caller history has no scheduled Nexus operation")
+
+
+async def run_round_trip(client: Client, text: str) -> RoundTrip:
+    """Run `CallerWorkflow` against the endpoint and collect both histories.
+
+    Needs a worker from `create_worker` running on the same client.
+    """
+    caller = await client.start_workflow(
+        CallerWorkflow.run,
+        args=[SummarizeInput(text=text), ENDPOINT_NAME],
+        id=f"caller-{uuid4()}",
+        task_queue=TASK_QUEUE,
+    )
+    result = await caller.result()
+    caller_history = await caller.fetch_history()
+    handler_workflow_id = find_handler_workflow_id(caller_history)
+    handler_history = await client.get_workflow_handle(
+        handler_workflow_id
+    ).fetch_history()
+    return RoundTrip(result, caller_history, handler_workflow_id, handler_history)

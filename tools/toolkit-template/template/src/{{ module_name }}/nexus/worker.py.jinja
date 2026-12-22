@@ -1,0 +1,85 @@
+"""The Nexus worker process: `toolkit-nexus-worker` runs `main()`.
+
+Configuration comes from the environment:
+
+- `TEMPORAL_ADDRESS`: host:port of the Temporal frontend (default `localhost:7233`)
+- `TEMPORAL_NAMESPACE`: the namespace to serve (default `default`)
+"""
+
+import asyncio
+import logging
+import os
+import signal
+from collections.abc import Callable, Sequence
+from datetime import timedelta
+from typing import Any
+
+from temporalio.client import Client
+from temporalio.worker import Worker
+
+from {{ module_name }}.nexus.activities import summarize_text
+from {{ module_name }}.nexus.handler import ToolkitServiceHandler
+from {{ module_name }}.nexus.workflows import CallerWorkflow, SummarizeWorkflow
+
+TASK_QUEUE = {{ (project_slug ~ "-nexus") | tojson }}
+
+# Everything this worker registers. Add a new workflow here and nowhere else: the
+# tests, the replay check and `scripts/record_history.py` all use these lists.
+# `CallerWorkflow` is only a client of the service, but `make test-e2e` starts it on
+# the deployed worker, so the worker registers it too.
+WORKFLOWS = [SummarizeWorkflow, CallerWorkflow]
+ACTIVITIES = [summarize_text]
+
+# Kubernetes sends SIGTERM and kills the pod after 30 seconds by default. Stop polling
+# at once, give running activities most of that time to finish, and exit before it ends.
+GRACEFUL_SHUTDOWN_TIMEOUT = timedelta(seconds=20)
+
+logger = logging.getLogger(__name__)
+
+
+def create_worker(
+    client: Client,
+    *,
+    activities: Sequence[Callable[..., Any]] = ACTIVITIES,
+    identity: str | None = None,
+    graceful_shutdown_timeout: timedelta = timedelta(),
+) -> Worker:
+    """The worker for the task queue. Tests pass stand-in activities and an identity."""
+    return Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=WORKFLOWS,
+        activities=activities,
+        nexus_service_handlers=[ToolkitServiceHandler()],
+        identity=identity,
+        graceful_shutdown_timeout=graceful_shutdown_timeout,
+    )
+
+
+async def run() -> None:
+    client = await Client.connect(
+        os.environ.get("TEMPORAL_ADDRESS", "localhost:7233"),
+        namespace=os.environ.get("TEMPORAL_NAMESPACE", "default"),
+    )
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
+    # Leaving the block shuts the worker down gracefully.
+    async with create_worker(
+        client, graceful_shutdown_timeout=GRACEFUL_SHUTDOWN_TIMEOUT
+    ):
+        logger.info("worker running on task queue %s", TASK_QUEUE)
+        await stop.wait()
+        logger.info("stop requested, shutting down")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

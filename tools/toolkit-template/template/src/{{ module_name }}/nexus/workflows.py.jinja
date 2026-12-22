@@ -1,0 +1,62 @@
+"""Workflows. They only orchestrate: no I/O, no clock, no randomness.
+
+Anything that reads the outside world goes in an activity. A workflow that does
+something different when Temporal replays its history is reported as non-deterministic,
+and `tests/nexus/test_replay.py` checks for that against a recorded history.
+"""
+
+from datetime import timedelta
+
+from temporalio import workflow
+from temporalio.common import RetryPolicy
+
+# Workflow code runs in a sandbox that re-imports modules for every workflow run.
+# Modules that only define the activity and the data types are passed through, so the
+# sandbox does not re-import them and sees the same classes as the worker does.
+with workflow.unsafe.imports_passed_through():
+    from {{ module_name }}.nexus.activities import summarize_text
+    from {{ module_name }}.nexus.service import (
+        SummarizeInput,
+        SummarizeOutput,
+        ToolkitService,
+    )
+
+ACTIVITY_TIMEOUT = timedelta(seconds=30)
+ACTIVITY_RETRY = RetryPolicy(
+    initial_interval=timedelta(seconds=1),
+    maximum_interval=timedelta(seconds=10),
+    maximum_attempts=3,
+)
+NEXUS_OPERATION_TIMEOUT = timedelta(minutes=2)
+
+
+@workflow.defn
+class SummarizeWorkflow:
+    """Runs the model call as an activity. The Nexus handler starts one per request."""
+
+    @workflow.run
+    async def run(self, input: SummarizeInput) -> SummarizeOutput:
+        return await workflow.execute_activity(
+            summarize_text,
+            input,
+            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            retry_policy=ACTIVITY_RETRY,
+        )
+
+
+@workflow.defn
+class CallerWorkflow:
+    """Calls the Nexus service the way another team's workflow would.
+
+    The tests use it to exercise the service end to end, and `make test-e2e` starts it
+    on the deployed worker, so the worker registers it like any other workflow.
+    """
+
+    @workflow.run
+    async def run(self, input: SummarizeInput, endpoint: str) -> SummarizeOutput:
+        client = workflow.create_nexus_client(service=ToolkitService, endpoint=endpoint)
+        return await client.execute_operation(
+            ToolkitService.summarize,
+            input,
+            schedule_to_close_timeout=NEXUS_OPERATION_TIMEOUT,
+        )

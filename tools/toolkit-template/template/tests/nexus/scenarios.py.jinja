@@ -1,0 +1,40 @@
+"""How each recorded workflow history is produced. `make record-history` uses this.
+
+A scenario is an async function that runs one workflow in Temporal's test environment
+and returns that workflow's history. `SCENARIOS` maps a history name to its scenario:
+`make record-history HISTORY=<name>` runs it and writes
+`tests/nexus/histories/<name>.json`, which `test_replay.py` then replays.
+
+To cover a workflow you add, define it in `nexus/workflows.py`, list it in `WORKFLOWS`
+in `nexus/worker.py`, and add a scenario here that starts it, for example:
+
+    async def greet(client: Client) -> WorkflowHistory:
+        handle = await client.start_workflow(
+            GreetWorkflow.run, "world", id=f"greet-{uuid4()}", task_queue=TASK_QUEUE
+        )
+        await handle.result()
+        return await handle.fetch_history()
+
+    SCENARIOS["greet"] = greet
+
+The scenarios run on the worker from `nexus.roundtrip.create_worker`, which registers
+`WORKFLOWS` and swaps in stand-in activities. A workflow that calls another activity
+needs a stand-in for it there.
+"""
+
+from collections.abc import Awaitable, Callable
+
+from temporalio.client import Client, WorkflowHistory
+
+from {{ module_name }}.nexus.roundtrip import run_round_trip
+
+Scenario = Callable[[Client], Awaitable[WorkflowHistory]]
+
+
+async def example(client: Client) -> WorkflowHistory:
+    """One Nexus round trip: the history of the workflow the handler started."""
+    trip = await run_round_trip(client, "Nexus lets one team call another team's workflows.")
+    return trip.handler_history
+
+
+SCENARIOS: dict[str, Scenario] = {"example": example}

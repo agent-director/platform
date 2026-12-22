@@ -1,0 +1,40 @@
+"""The Nexus service handler. It starts a workflow and returns; it does no work itself."""
+
+from datetime import timedelta
+
+import nexusrpc.handler
+from temporalio import nexus
+
+from {{ module_name }}.nexus.service import (
+    SummarizeInput,
+    SummarizeOutput,
+    ToolkitService,
+)
+from {{ module_name }}.nexus.workflows import SummarizeWorkflow
+
+WORKFLOW_ID_PREFIX = "summarize-"
+WORKFLOW_EXECUTION_TIMEOUT = timedelta(minutes=5)
+
+
+def workflow_id_for(request_id: str) -> str:
+    """The ID of the workflow that serves a Nexus request.
+
+    Temporal may deliver the same start request more than once, with the same request
+    ID. Deriving the workflow ID from it makes the repeat attach to the workflow the
+    first delivery started, instead of starting a second one.
+    """
+    return f"{WORKFLOW_ID_PREFIX}{request_id}"
+
+
+@nexusrpc.handler.service_handler(service=ToolkitService)
+class ToolkitServiceHandler:
+    @nexus.workflow_run_operation
+    async def summarize(
+        self, ctx: nexus.WorkflowRunOperationContext, input: SummarizeInput
+    ) -> nexus.WorkflowHandle[SummarizeOutput]:
+        return await ctx.start_workflow(
+            SummarizeWorkflow.run,
+            input,
+            id=workflow_id_for(ctx.request_id),
+            execution_timeout=WORKFLOW_EXECUTION_TIMEOUT,
+        )

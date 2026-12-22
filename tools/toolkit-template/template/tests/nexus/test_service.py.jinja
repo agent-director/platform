@@ -1,0 +1,28 @@
+"""The Nexus service end to end: caller workflow, endpoint, handler, workflow, activity."""
+
+from temporalio.client import Client, WorkflowExecutionStatus
+
+from {{ module_name }}.nexus.roundtrip import find_request_id, run_round_trip
+from {{ module_name }}.nexus.service import SummarizeOutput
+
+
+async def test_summarize_round_trip(client: Client, worker: None) -> None:
+    trip = await run_round_trip(client, "Nexus makes workflows callable across teams.")
+
+    assert trip.result == SummarizeOutput(
+        summary="stub summary of: Nexus makes workflows callable across teams."
+    )
+
+
+async def test_handler_workflow_id_comes_from_the_request_id(
+    client: Client, worker: None
+) -> None:
+    trip = await run_round_trip(client, "hello")
+
+    # A retried start request carries the same request ID, so it reaches the same
+    # workflow. The expected ID is spelled out here, not computed by the handler's own
+    # function, so changing the ID scheme fails this test.
+    request_id = find_request_id(trip.caller_history)
+    assert trip.handler_workflow_id == f"summarize-{request_id}"
+    description = await client.get_workflow_handle(trip.handler_workflow_id).describe()
+    assert description.status == WorkflowExecutionStatus.COMPLETED

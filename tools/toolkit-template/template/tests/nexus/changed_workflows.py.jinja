@@ -1,0 +1,37 @@
+"""Edited copies of `SummarizeWorkflow`, used only by `test_replay.py`.
+
+Each one has the same workflow name as the real workflow and one extra command, the
+kind of change that breaks workflows already running in production. They live in their
+own module so the workflow sandbox can import them without importing pytest.
+"""
+
+from datetime import timedelta
+
+from temporalio import workflow
+
+with workflow.unsafe.imports_passed_through():
+    from {{ module_name }}.nexus.activities import summarize_text
+    from {{ module_name }}.nexus.service import SummarizeInput, SummarizeOutput
+    from {{ module_name }}.nexus.workflows import ACTIVITY_TIMEOUT
+
+
+@workflow.defn(name="SummarizeWorkflow")
+class WithExtraTimer:
+    @workflow.run
+    async def run(self, input: SummarizeInput) -> SummarizeOutput:
+        await workflow.sleep(timedelta(seconds=1))
+        return await workflow.execute_activity(
+            summarize_text, input, start_to_close_timeout=ACTIVITY_TIMEOUT
+        )
+
+
+@workflow.defn(name="SummarizeWorkflow")
+class WithExtraActivity:
+    @workflow.run
+    async def run(self, input: SummarizeInput) -> SummarizeOutput:
+        await workflow.execute_activity(
+            summarize_text, input, start_to_close_timeout=ACTIVITY_TIMEOUT
+        )
+        return await workflow.execute_activity(
+            summarize_text, input, start_to_close_timeout=ACTIVITY_TIMEOUT
+        )

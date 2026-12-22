@@ -1,0 +1,18 @@
+# Git hooks for this repository, run by prek (https://prek.j178.dev).
+#
+#   make tools                 # once: installs prek and betterleaks into .cache/bin
+#   .cache/bin/prek install    # registers the hooks with git
+#:schema https://www.schemastore.org/prek.json
+default_install_hook_types = ["pre-commit"]
+default_stages = ["pre-commit"]
+
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "pytest", name = "pytest", entry = "make test", language = "system", pass_filenames = false, always_run = true, priority = 1 },
+  { id = "definitions", name = "Validate definitions", entry = "make validate-definitions", language = "system", files = "^definitions/", pass_filenames = false, priority = 1 },
+  { id = "betterleaks", name = "Detect hardcoded secrets", entry = "make scan-secrets-staged", language = "system", pass_filenames = false, always_run = true, priority = 1 },
+  # Runs the same image scan as the release workflow. It builds both images, so it
+  # is manual: `.cache/bin/prek run --hook-stage manual trivy-ci-parity`.
+  { id = "trivy-ci-parity", name = "Scan images like CI", entry = "make build-image scan-local", language = "system", pass_filenames = false, always_run = true, stages = ["manual"] },
+]

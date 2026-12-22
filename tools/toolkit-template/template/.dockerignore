@@ -1,0 +1,17 @@
+# Images copy an explicit allowlist (pyproject.toml, uv.lock, README.md, src).
+# This file keeps everything else out of the build context as well. The `**/` forms
+# match at any depth, so a stray file under src/ is left out too.
+.github
+.copier-answers.yml
+dist
+tests
+**/.git
+**/.venv
+**/.cache
+**/.pytest_cache
+**/__pycache__
+**/*.py[co]
+**/.env*
+**/*.pem
+**/*.key
+**/.DS_Store

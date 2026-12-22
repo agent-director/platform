@@ -1,0 +1,10 @@
+# schema: agent
+# expect: \$\.slug: .* does not match
+#
+# A well-formed agent whose slug has an uppercase letter and a space.
+schema_version: 1
+slug: Negative Agent
+name: Negative agent
+logical_model: platform-default
+default_tool_scope:
+  tools: [echo]
