@@ -93,10 +93,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # publish builds and scans the images before it pushes them.
       - name: Build, scan and publish the images
         env:
           VERSION: ${{ github.ref_name }}
-        run: make build-image scan-local publish
+        run: make publish
 
       - name: Read the image names and digests
         id: images

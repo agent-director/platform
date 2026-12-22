@@ -50,6 +50,7 @@
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/renovate.json",
+        "{workspaceRoot}/copier.yml",
         "{workspaceRoot}/.env.example",
         "{workspaceRoot}/README.md",
         "{workspaceRoot}/CONTRIBUTING.md",

@@ -17,11 +17,17 @@ from temporalio.worker import Replayer
 from temporalio.workflow import NondeterminismError
 
 from {{ module_name }}.nexus.worker import WORKFLOWS
+from {{ module_name }}.nexus.workflows import CallerWorkflow
 
 from changed_workflows import WithExtraActivity, WithExtraTimer
 
 HISTORIES_DIR = Path(__file__).parent / "histories"
 EXAMPLE = HISTORIES_DIR / "example.json"
+
+# Workflows that need no recorded history. `CallerWorkflow` only calls the Nexus
+# service, and `make test-e2e` starts it on the deployed worker. Every other workflow
+# in `WORKFLOWS` must have one. Do not add a workflow of yours to this set.
+NOT_REPLAYED = {CallerWorkflow}
 
 
 def load_history(path: Path) -> WorkflowHistory:
@@ -37,6 +43,28 @@ async def test_recorded_histories_replay() -> None:
     replayer = Replayer(workflows=WORKFLOWS)
     for path in paths:
         await replayer.replay_workflow(load_history(path))
+
+
+def test_every_workflow_has_a_recorded_history() -> None:
+    """A workflow without a history would reach production without a replay check."""
+    recorded = {
+        load_history(path)
+        .events[0]
+        .workflow_execution_started_event_attributes.workflow_type.name
+        for path in HISTORIES_DIR.glob("*.json")
+    }
+    # A workflow is recorded under its class name, which is its default name. This
+    # check compares class names, so keep the default: with `@workflow.defn(name=...)`
+    # the recorded name differs and the check reports the workflow as missing.
+    missing = [
+        workflow.__name__
+        for workflow in WORKFLOWS
+        if workflow not in NOT_REPLAYED and workflow.__name__ not in recorded
+    ]
+    assert not missing, (
+        f"no recorded history for the workflow {', '.join(missing)}. Add a scenario "
+        "for it to tests/nexus/scenarios.py and run `make record-history HISTORY=<name>`"
+    )
 
 
 @pytest.mark.parametrize("changed", [WithExtraTimer, WithExtraActivity])

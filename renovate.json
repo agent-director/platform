@@ -191,6 +191,18 @@
         "nexus-rpc"
       ],
       "enabled": false
+    },
+    {
+      "description": [
+        "mise.toml and the toolkit template's installer pin the same release of betterleaks and prek, and a unit test compares the installer with mise.lock, so both must move in one pull request."
+      ],
+      "matchPackageNames": [
+        "betterleaks",
+        "betterleaks/betterleaks",
+        "prek",
+        "j178/prek"
+      ],
+      "groupName": "betterleaks-prek"
     }
   ],
   "customManagers": [
@@ -235,7 +247,7 @@
     },
     {
       "description": [
-        "Release tag and SHA-256 per platform of the tools that the toolkit template's installer downloads. The datasource finds the same archive in the new release and updates its checksum together with the tag. mise.toml pins the same versions, and a unit test compares both."
+        "Release tag and SHA-256 per platform of the tools that the toolkit template's installer downloads. The datasource finds the same archive in the new release and updates its checksum together with the tag. mise.lock records the same versions and checksums, and a unit test compares both."
       ],
       "customType": "regex",
       "managerFilePatterns": [

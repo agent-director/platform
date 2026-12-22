@@ -69,6 +69,8 @@ def test_template_files_are_inputs_of_the_cached_test_target() -> None:
     project = json.loads((ROOT / "tests/project.json").read_text())
     inputs = project["targets"]["test"]["inputs"]
     assert "{workspaceRoot}/tools/toolkit-template/**/*" in inputs
+    # The questions and validators the unit tests read live outside the template tree.
+    assert "{workspaceRoot}/copier.yml" in inputs
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +260,21 @@ def test_installer_pins_match_mise_and_are_read_by_a_manager(
     )
 
 
+def test_mise_and_installer_pins_of_betterleaks_and_prek_move_together() -> None:
+    names = {"betterleaks", "betterleaks/betterleaks", "prek", "j178/prek"}
+    installer = {d["depName"] for d in extract(INSTALL_TOOLS_PATH)}
+    assert installer <= names, f"the installer reads {installer - names}, not grouped"
+    groups = {
+        rule["groupName"]
+        for rule in renovate_config()["packageRules"]
+        if "groupName" in rule and names <= set(rule.get("matchPackageNames", []))
+    }
+    assert len(groups) == 1, (
+        "one packageRules entry of renovate.json must give a single groupName to "
+        f"{sorted(names)}, so that mise.toml and the installer move in one pull request"
+    )
+
+
 def test_every_copier_command_uses_the_same_version() -> None:
     files = [
         ROOT / "README.md",
@@ -281,8 +298,17 @@ def test_every_copier_command_uses_the_same_version() -> None:
 # ---------------------------------------------------------------------------
 
 SLUG_PATTERN = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*")
-# Top-level packages the template imports or creates that no pin names.
-IMPORTED_PACKAGES = {"nexusrpc", "mcp", "src", "tests"}
+# Top-level packages the template imports or creates that no pin names. The last three
+# are modules of the generated tests that sit on `sys.path` next to the package.
+IMPORTED_PACKAGES = {
+    "nexusrpc",
+    "mcp",
+    "src",
+    "tests",
+    "scenarios",
+    "changed_workflows",
+    "conftest",
+}
 
 
 def reserved_slugs() -> set[str]:
@@ -324,6 +350,139 @@ def test_reserved_slugs_cover_keywords_and_the_template_packages() -> None:
         "underscores, to the `reserved` list of the project_slug validator in "
         f"copier.yml: {missing}"
     )
+
+
+# ---------------------------------------------------------------------------
+# The kind manifest of the template and its driver script name objects of the
+# platform chart by hand: the temporal-dev Service and pods, the port, the DNS
+# namespace and the Temporal namespace. The chart is rendered with its kind profile
+# and every one of those names is compared with what the chart produces.
+# ---------------------------------------------------------------------------
+
+KIND_MANIFEST = TEMPLATE / "deploy/kind/worker.yaml.jinja"
+KIND_DRIVER = TEMPLATE / "scripts/e2e-kind.sh"
+
+
+def driver_value(pattern: str) -> str:
+    match = re.search(pattern, KIND_DRIVER.read_text(), re.MULTILINE)
+    assert match, f"{rel(KIND_DRIVER)} no longer matches {pattern!r}"
+    return match.group(1)
+
+
+def kind_manifest() -> dict[str, dict[str, Any]]:
+    """The documents of the worker manifest, keyed by `<kind>/<name>`."""
+    text = KIND_MANIFEST.read_text()
+    assert "{%" not in text, f"{rel(KIND_MANIFEST)} must use only {{{{ }}}} expressions"
+    documents = yaml.safe_load_all(re.sub(r"\{\{[^}]*\}\}", "x", text))
+    return {f"{d['kind']}/{d['metadata']['name']}": d for d in documents if d}
+
+
+def rendered_kind_profile(chart_dir: str, release: str, namespace: str) -> list[Any]:
+    chart = Path(chart_dir)
+    result = subprocess.run(
+        [
+            "helm",
+            "template",
+            release,
+            str(chart),
+            "--namespace",
+            namespace,
+            "--values",
+            str(chart / "values-kind.yaml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [d for d in yaml.safe_load_all(result.stdout) if d]
+
+
+def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> None:
+    release = driver_value(r"^RELEASE=(\S+)$")
+    namespace = driver_value(r"^NAMESPACE=\$\{NAMESPACE:-(\S+)\}$")
+    service_name = driver_value(r"^TEMPORAL_SERVICE=(\S+)$")
+    port = int(driver_value(r"^TEMPORAL_PORT=(\d+)$"))
+    temporal_namespace = driver_value(r"^TEMPORAL_NAMESPACE_NAME=(\S+)$")
+    documents = rendered_kind_profile(chart_dir, release, namespace)
+
+    def find(kind: str, name: str) -> dict[str, Any]:
+        found = [
+            d for d in documents if d["kind"] == kind and d["metadata"]["name"] == name
+        ]
+        assert len(found) == 1, f"the kind profile renders no single {kind} {name}"
+        return found[0]
+
+    # The driver waits for this Deployment and reads the port of this Service.
+    service = find("Service", service_name)
+    deployment = find("Deployment", service_name)
+    assert [p["port"] for p in service["spec"]["ports"]] == [port]
+    pod_labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert pod_labels == service["spec"]["selector"]
+    assert pod_labels == {"app": "temporal-dev", "app.kubernetes.io/instance": release}
+
+    # The platform's own policy admits only its workers and API to these pods and lets
+    # them send nothing, so the worker manifest must select the same pods.
+    platform_policies = [
+        d
+        for d in documents
+        if d["kind"] == "NetworkPolicy"
+        and d["spec"]["podSelector"]["matchLabels"] == pod_labels
+    ]
+    assert len(platform_policies) == 1
+    assert platform_policies[0]["spec"]["egress"] == []
+
+    manifest = kind_manifest()
+    egress = next(d for key, d in manifest.items() if key.endswith("-egress"))
+    ingress = next(
+        d for key, d in manifest.items() if key.endswith("-temporal-ingress")
+    )
+    assert ingress["spec"]["podSelector"]["matchLabels"] == pod_labels
+    assert [p["port"] for p in ingress["spec"]["ingress"][0]["ports"]] == [port]
+    to_temporal = egress["spec"]["egress"][0]
+    assert to_temporal["to"] == [{"podSelector": {"matchLabels": pod_labels}}]
+    assert [p["port"] for p in to_temporal["ports"]] == [port]
+
+    # DNS: the namespace the worker may reach is one the chart's own DNS rule names.
+    dns_peers = egress["spec"]["egress"][1]["to"]
+    (dns_namespace,) = (
+        peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+        for peer in dns_peers
+    )
+    chart_dns_namespaces = {
+        peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+        for d in documents
+        if d["kind"] == "NetworkPolicy"
+        for rule in d["spec"].get("egress") or []
+        if 53 in {p.get("port") for p in rule.get("ports", [])}
+        for peer in rule.get("to", [])
+        if "namespaceSelector" in peer
+    }
+    assert dns_namespace in chart_dns_namespaces
+
+    # The worker connects with the address and namespace the platform's workers use.
+    (container,) = manifest[f"Deployment/{deployment_name(manifest)}"]["spec"][
+        "template"
+    ]["spec"]["containers"]
+    env = {item["name"]: item["value"] for item in container["env"]}
+    assert env["TEMPORAL_ADDRESS"] == f"{service_name}:{port}"
+    assert env["TEMPORAL_NAMESPACE"] == temporal_namespace
+    workers = next(
+        d
+        for d in documents
+        if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-workers")
+    )
+    worker_env = {
+        item["name"]: item.get("value")
+        for item in workers["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert worker_env["TEMPORAL_NAMESPACE"] == temporal_namespace
+
+
+def deployment_name(manifest: dict[str, dict[str, Any]]) -> str:
+    (name,) = [
+        key.split("/", 1)[1] for key in manifest if key.startswith("Deployment/")
+    ]
+    return name
 
 
 # ---------------------------------------------------------------------------

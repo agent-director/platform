@@ -9,9 +9,10 @@ same name, so nothing here reaches a model.
 Nothing in the worker imports this module.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 from uuid import uuid4
 
 from temporalio import activity
@@ -19,8 +20,9 @@ from temporalio.client import Client, WorkflowHistory
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from {{ module_name }}.nexus.activities import summarize_text
 from {{ module_name }}.nexus.service import SummarizeInput, SummarizeOutput
-from {{ module_name }}.nexus.worker import TASK_QUEUE
+from {{ module_name }}.nexus.worker import ACTIVITIES, TASK_QUEUE
 from {{ module_name }}.nexus.worker import create_worker as create_service_worker
 from {{ module_name }}.nexus.workflows import CallerWorkflow
 
@@ -38,6 +40,13 @@ async def stub_summarize_text(input: SummarizeInput) -> SummarizeOutput:
     return SummarizeOutput(summary=f"stub summary of: {input.text}")
 
 
+# The stand-in for each activity in `ACTIVITIES` (in `nexus/worker.py`), keyed by the
+# real activity. Add an entry here whenever you add an activity.
+STAND_INS: dict[Callable[..., Any], Callable[..., Any]] = {
+    summarize_text: stub_summarize_text,
+}
+
+
 @asynccontextmanager
 async def environment() -> AsyncIterator[Client]:
     """Start the test server, register the Nexus endpoint and yield a client."""
@@ -53,13 +62,22 @@ async def environment() -> AsyncIterator[Client]:
 
 
 def create_worker(client: Client) -> Worker:
-    """The service's own worker, with the stub activity in place of the real one.
+    """The service's own worker, with a stand-in in place of every real activity.
 
     The workflows and the Nexus handler come from `nexus.worker`, so this worker
-    registers exactly what the deployed one does.
+    registers exactly what the deployed one does. An activity without a stand-in would
+    leave its workflow waiting for a worker that never runs it, so it is refused here.
     """
+    missing = [fn.__name__ for fn in ACTIVITIES if fn not in STAND_INS]
+    if missing:
+        raise LookupError(
+            f"no stand-in for the activity {', '.join(missing)}: add one to STAND_INS "
+            "in src/{{ module_name }}/nexus/roundtrip.py"
+        )
     return create_service_worker(
-        client, activities=[stub_summarize_text], identity=IDENTITY
+        client,
+        activities=[STAND_INS[fn] for fn in ACTIVITIES],
+        identity=IDENTITY,
     )
 
 

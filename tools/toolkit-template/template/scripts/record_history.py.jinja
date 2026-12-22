@@ -27,6 +27,29 @@ from {{ module_name }}.nexus.roundtrip import IDENTITY, create_worker, environme
 DEFAULT_NAME = "example"
 NAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 
+# How long a scenario may take, counted from when the test server is up. The first run
+# downloads the test server before that, and the download is not counted.
+RECORDING_TIMEOUT = 60
+
+# Temporal stores a `nexus-operation-token` in the history of a workflow started
+# through Nexus. It holds an ID, not a credential, but its name makes secret scanners
+# report it, so the recorder replaces the value. Replay does not read it.
+TOKEN_KEY = "nexus-operation-token"
+TOKEN_PLACEHOLDER = "operation-token-placeholder"
+
+
+def replace_operation_tokens(node: object) -> None:
+    """Replace the value of every `nexus-operation-token` key in the parsed history."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key.lower() == TOKEN_KEY:
+                node[key] = TOKEN_PLACEHOLDER
+            else:
+                replace_operation_tokens(value)
+    elif isinstance(node, list):
+        for item in node:
+            replace_operation_tokens(item)
+
 
 def collect_identities(node: object) -> set[str]:
     """Every value of an `identity` key anywhere in the parsed history."""
@@ -48,7 +71,9 @@ def check_history_is_anonymous(raw: str) -> None:
     if other:
         raise SystemExit(f"history has unexpected identities: {sorted(other)}")
     for label, value in (
-        ("hostname", socket.gethostname()),
+        # The default identity is `<pid>@<hostname>`; the bare host name could also be
+        # an ordinary word.
+        ("hostname", f"@{socket.gethostname()}"),
         ("home directory", str(Path.home())),
     ):
         # A home directory of `/`, as in some containers, identifies nobody.
@@ -58,10 +83,21 @@ def check_history_is_anonymous(raw: str) -> None:
 
 async def record(scenario: Scenario) -> str:
     async with environment() as client, create_worker(client):
-        history = await scenario(client)
-    raw = history.to_json()
-    check_history_is_anonymous(raw)
-    return json.dumps(json.loads(raw), indent=2) + "\n"
+        try:
+            async with asyncio.timeout(RECORDING_TIMEOUT):
+                history = await scenario(client)
+        except TimeoutError:
+            raise SystemExit(
+                f"the scenario did not finish within {RECORDING_TIMEOUT} seconds. The "
+                "usual cause is a workflow that runs an activity with no stand-in of "
+                "the same name in src/{{ module_name }}/nexus/roundtrip.py: the "
+                "workflow then waits for a worker that never runs it."
+            ) from None
+    parsed = json.loads(history.to_json())
+    replace_operation_tokens(parsed)
+    text = json.dumps(parsed, indent=2) + "\n"
+    check_history_is_anonymous(text)
+    return text
 
 
 def main() -> None:

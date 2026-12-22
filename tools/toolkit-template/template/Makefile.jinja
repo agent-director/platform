@@ -5,6 +5,10 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
+# Targets named on one command line run in the order given, and publish builds and
+# scans before it pushes. Parallel jobs would break that order.
+.NOTPARALLEL:
+
 REGISTRY ?= {{ image_registry }}
 SOURCE_URL ?= {{ repo_url }}
 
@@ -60,7 +64,7 @@ export HISTORY FORCE
 {%- endif %}
 
 .PHONY: help lock lock-check require-lock test tools require-tools scan-secrets \
-	scan-secrets-staged validate-definitions check-version \
+	scan-secrets-staged validate-definitions check-version require-release \
 	build-image scan-local publish print-image-names
 {%- if include_nexus %}
 .PHONY: record-history test-e2e
@@ -82,7 +86,7 @@ help:
 {%- if include_nexus %}
 		'make test-e2e             optional end-to-end run on a local kind cluster' \
 {%- endif %}
-		'make publish              push the image{{ 's' if include_nexus and include_mcp else '' }} (VERSION=vMAJOR.MINOR.PATCH required)'
+		'make publish              build, scan and push the image{{ 's' if include_nexus and include_mcp else '' }} (VERSION=vMAJOR.MINOR.PATCH required)'
 
 require-lock:
 	@[ -f uv.lock ] || { echo "uv.lock not found; run 'make lock' first." >&2; exit 1; }
@@ -173,15 +177,17 @@ test-e2e:
 	bash scripts/e2e-kind.sh
 {%- endif %}
 
-# Pushes the images and records each pushed manifest digest in dist/<name>.digest,
-# for build provenance attestation.
-publish: check-version
+require-release: check-version
+	@[ "$${VERSION}" != dev ] || { echo "Refusing to publish VERSION=dev; set VERSION=vMAJOR.MINOR.PATCH." >&2; exit 1; }
+
+# Builds and scans the images, then pushes them and records each pushed manifest
+# digest in dist/<name>.digest, for build provenance attestation. Nothing that was
+# not scanned is pushed. The digests of an earlier publish are removed first, so a
+# publish that stops part way never leaves a digest that belongs to another push.
+publish: require-release build-image scan-local
 	@set -euo pipefail; \
-	if [ "$${VERSION}" = dev ]; then \
-		echo "Refusing to publish VERSION=dev; set VERSION=vMAJOR.MINOR.PATCH." >&2; \
-		exit 1; \
-	fi; \
 	mkdir -p dist; \
+	rm -f dist/*.digest dist/*.push.log; \
 	for name in $(IMAGES); do \
 		image="$${IMAGE_PREFIX}$$name:$${VERSION}"; \
 		docker push "$$image" | tee "dist/$$name.push.log"; \

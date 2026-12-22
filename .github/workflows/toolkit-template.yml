@@ -30,12 +30,19 @@ on:
       - mise.toml
       - mise.lock
       - .github/workflows/toolkit-template.yml
+  # Once a week, on the default branch: the run also depends on what PyPI, GitHub and
+  # the registries serve, which no change in this repository triggers.
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# The event is part of the group. A scheduled run and a push to main share one ref,
+# and a push must not cancel the scheduled run.
 concurrency:
-  group: toolkit-template-${{ github.ref }}
+  group: toolkit-template-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

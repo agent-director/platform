@@ -109,6 +109,7 @@ project_slug:
     'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
     'nexus_rpc', 'nexusrpc', 'temporalio', 'fastmcp', 'mcp', 'pytest',
     'pytest_asyncio', 'check_jsonschema', 'uv_build', 'src', 'tests', 'test',
+    'scenarios', 'changed_workflows', 'conftest',
     'pydantic', 'pydantic_core', 'pydantic_settings', 'httpx', 'starlette',
     'uvicorn', 'anyio', 'attr', 'attrs', 'jsonschema', 'google', 'protobuf',
     'typing_extensions', 'yaml', 'pyyaml', 'rich', 'cryptography'
@@ -119,9 +120,10 @@ project_slug:
     project_slug must be 2 to 50 characters: lowercase letters and digits separated
     by single hyphens, starting with a letter, and not a name Python or this
     template already uses: a Python keyword, a standard library module such as
-    email or platform, or a package the template creates, depends on or commonly
-    pulls in (src, tests, temporalio, nexus-rpc, fastmcp, pytest, pydantic and
-    similar). When it is derived from project_name and does not fit, pass
+    email or platform, a module of the tests (scenarios, changed-workflows,
+    conftest), or a package the template creates, depends on or commonly pulls in
+    (src, tests, temporalio, nexus-rpc, fastmcp, pytest, pydantic and similar).
+    When it is derived from project_name and does not fit, pass
     --data project_slug=<slug>.
     {% endif %}
 

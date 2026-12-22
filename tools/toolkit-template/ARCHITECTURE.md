@@ -64,13 +64,13 @@ Definitions are untrusted input. A third-party toolkit supplies commands, inline
 
 The images are built in two stages from a digest-pinned public Python base image. The runtime stage holds only the virtual environment, carries no `pip`, and runs as user `65532:65532`. The images are meant to run with a read-only root filesystem and all capabilities dropped, with `HOME` and `TMPDIR` under `/workspace`. `.dockerignore` and explicit `COPY` lines keep the Git history, environment files, test code and Copier answers out of the layers.
 
-The optional `make test-e2e` runs the worker on a local kind cluster next to the platform's `temporal-dev` service. `deploy/kind/worker.yaml` gives the worker a network policy that allows egress only to the `temporal-dev` pods on port 7233 and to the `kube-dns` pods, and allows no ingress. This is a guard rail for a local test, not isolation. DNS stays open, so the worker can still resolve names and DNS can carry data out. The worker also has the whole Temporal namespace it connects to: Temporal's dev server has no per-task-queue access control, so the worker can start, signal or terminate any workflow in that namespace, not only its own.
+The optional `make test-e2e` runs the worker on a local kind cluster next to the platform's `temporal-dev` service. It needs `PLATFORM_DIR=<platform checkout>` and kind, kubectl, helm, docker, make, mise and temporal on the PATH. `deploy/kind/worker.yaml` gives the worker a network policy that allows egress only to the `temporal-dev` pods on port 7233 and to the `kube-dns` pods, and allows no ingress. This is a guard rail for a local test, not isolation. DNS stays open, so the worker can still resolve names and DNS can carry data out. The worker also has the whole Temporal namespace it connects to: Temporal's dev server has no per-task-queue access control, so the worker can start, signal or terminate any workflow in that namespace, not only its own.
 
-`make build-image` tags them `<image_registry>/<project_slug>-nexus:<VERSION>` and `<image_registry>/<project_slug>-mcp:<VERSION>`, and labels them with `org.opencontainers.image.source` set to the repository URL. `VERSION` is `dev` or a release tag `vMAJOR.MINOR.PATCH`, and nothing else is accepted. `make scan-local` runs Trivy over both images and fails on a HIGH or CRITICAL finding that has a fix. A finding in the base image is fixed by a template update that moves the digest. Before that update exists, list the finding in `.trivyignore` with a reason, and remove the entry after the update. `make publish` pushes both images and writes each digest to `dist/nexus.digest` and `dist/mcp.digest`.
+`make build-image` tags them `<image_registry>/<project_slug>-nexus:<VERSION>` and `<image_registry>/<project_slug>-mcp:<VERSION>`, and labels them with `org.opencontainers.image.source` set to the repository URL. `VERSION` is `dev` or a release tag `vMAJOR.MINOR.PATCH`, and nothing else is accepted. `make scan-local` runs Trivy over both images and fails on a HIGH or CRITICAL finding that has a fix. A finding in the base image is fixed by a template update that moves the digest. Before that update exists, list the finding in `.trivyignore` with a reason, and remove the entry after the update. `make publish` refuses `VERSION=dev`, builds and scans the images by running `build-image` and `scan-local` first, so nothing unscanned is pushed, then pushes them. Before the first push it removes the digest files of an earlier publish, and afterwards each digest is in `dist/nexus.digest` and `dist/mcp.digest`. The Makefile is not run in parallel (`.NOTPARALLEL`), which keeps that order.
 
 ## Generated CI
 
-`.github/workflows/ci.yml` is a thin wrapper over the Makefile. Pull requests run the lock check, the tests, definition validation and a secret scan. A tag matching `v*` additionally builds, scans and publishes the images.
+`.github/workflows/ci.yml` is a thin wrapper over the Makefile. Pull requests and pushes to `main` run the lock check, the tests, definition validation and a secret scan. A tag matching `v*` additionally runs `make publish`, which builds, scans and pushes the images.
 
 - The workflow never uses `pull_request_target`, and its default permissions are read-only. Only the publish job can write packages, and it runs only for tags.
 - Every action is pinned to a full commit SHA, and checkout does not persist credentials.
@@ -78,6 +78,7 @@ The optional `make test-e2e` runs the worker on a local kind cluster next to the
 - Provenance attestations are made only on public repositories, because GitHub supports them on private repositories only with Enterprise Cloud.
 - Publishing requires the tagged commit to be on the default branch, so a commit that never went through review cannot be published by tagging it.
 - Protect `v*` tags with a tag ruleset so only maintainers can create or move them. A tag push publishes images.
+- Running the publish job again for the same tag replaces the image behind the tag. Consumers should pin the digest, which the job logs and records in `dist/`. A failed release is best fixed with a new patch version.
 
 ## Template-owned and user-owned files
 
@@ -85,7 +86,7 @@ Copier merges template changes into your repository when you run `copier update`
 
 | Owner | Files | On `copier update` |
 |-------|-------|--------------------|
-| Template | `Makefile`, `pyproject.toml`, `prek.toml`, `renovate.json`, `.betterleaks.toml`, `.github/workflows/ci.yml`, `images/**`, `scripts/**`, `deploy/**`, `.gitignore`, `.dockerignore`, `.python-version`, `.copier-answers.yml` | Updated, and merged with your changes |
+| Template | `Makefile`, `pyproject.toml`, `prek.toml`, `renovate.json`, `.github/workflows/ci.yml`, `images/**`, `scripts/**`, `deploy/**`, `.gitignore`, `.dockerignore`, `.python-version`, `.copier-answers.yml` | Updated, and merged with your changes |
 | You | `README.md`, `src/**`, `tests/**`, `definitions/**` | Created once; `src/`, `tests/` and `definitions/` are left out of every update |
 
 `copier update` renders the template again and would bring back a user file that you deleted or renamed, so `copier.yml` excludes `src`, `tests` and `definitions` from updates. Three consequences:
@@ -121,7 +122,7 @@ git push -u origin main
 
 The first `make record-history` or `make test` of the Nexus service downloads Temporal's test server, so it needs network access. `make record-history` runs once: it refuses to overwrite a history unless you pass `FORCE=1`.
 
-Then open the first pull request from a branch. The `uv.lock` file and the histories in `tests/nexus/histories/*.json` must be committed: the images build from the lock file, and the replay test needs a history. `make tools` installs `prek` and `betterleaks` on macOS arm64, Linux x86_64 and Linux arm64 only.
+Then open the first pull request from a branch. The `uv.lock` file and the histories in `tests/nexus/histories/*.json` must be committed: the images build from the lock file, and the replay test needs a history. `make tools` installs `prek` and `betterleaks` into `.cache/bin/` on macOS arm64, Linux x86_64 and Linux arm64 only. On another platform, put both binaries in `.cache/bin/` yourself.
 
 To update later, from a clean branch:
 

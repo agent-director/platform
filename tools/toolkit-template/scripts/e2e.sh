@@ -18,11 +18,13 @@
 #      renders no definitions
 #   6  update a rendered repository to a newer template commit and check which
 #      side wins for each kind of file, including files the user renamed or deleted,
-#      and check the Nexus-only and MCP-only renders and their updates
+#      check the Nexus-only and MCP-only renders and their updates, and switch an
+#      artifact off in an existing repository
 #   7  audit the rendered files, and scan template, schemas and render for
 #      references to private material
-#   8  with TOOLKIT_E2E_IMAGES=1, build, scan and smoke-test both images, check that
-#      planted secrets stay out of them and publish them to a local registry
+#   8  with TOOLKIT_E2E_IMAGES=1, run `make publish` against a local registry (it
+#      builds, scans and pushes both images), smoke-test the images, check that
+#      planted secrets stay out of them and that the recorded digests match
 #   9  check that the platform virtual environment and workspaces are unchanged
 #
 # TOOLKIT_E2E_REMOTE_CONTRACTS=1 adds one validation run that fetches the validator
@@ -81,10 +83,13 @@ if switch TOOLKIT_E2E_IMAGES; then IMAGES=1; fi
 if switch TOOLKIT_E2E_REMOTE_CONTRACTS; then REMOTE=1; fi
 
 # The names are unique per run, so the cleanup can only ever remove what this run made.
-IMAGE_REGISTRY="ghcr.io/toolkit-e2e-$$"
-NEXUS_IMAGE="$IMAGE_REGISTRY/$SLUG-nexus:dev"
-MCP_IMAGE="$IMAGE_REGISTRY/$SLUG-mcp:dev"
+# The registry listens on the loopback interface of the host network, the only address
+# the docker daemon always accepts without TLS, also when the daemon runs in a VM.
 REGISTRY_CONTAINER="toolkit-e2e-registry-$$"
+REGISTRY_PORT=$((20000 + $$ % 20000))
+PUBLISH_REGISTRY="127.0.0.1:$REGISTRY_PORT/toolkit-e2e"
+NEXUS_IMAGE="$PUBLISH_REGISTRY/$SLUG-nexus:v0.0.1"
+MCP_IMAGE="$PUBLISH_REGISTRY/$SLUG-mcp:v0.0.1"
 BUILT_IMAGES=("$NEXUS_IMAGE" "$MCP_IMAGE")
 
 # Every scratch repository gets this identity: CI runners have none.
@@ -408,24 +413,53 @@ scratch "$DUMMY" git commit -q -m "Render"
 run scan-secrets scratch "$DUMMY" "${DUMMY_ENV[@]}" make scan-secrets
 note "betterleaks found nothing in the committed render"
 
-# A scan that cannot find anything proves nothing. Recorded histories are also partly
-# exempt in the rendered configuration, so put a token-shaped value in one, next to the
-# exempt field, and expect that value alone to be reported. It is assembled here and
-# never written to this file.
+# The recorder replaces the value of every nexus-operation-token, the one field of a
+# history that a scanner reads as a credential, so no scanner exemption is needed.
+HISTORY_FILE="$DUMMY/tests/nexus/histories/example.json"
+tokens="$(grep -c '"nexus-operation-token"' "$HISTORY_FILE" || true)"
+placeholders="$(grep -c '"nexus-operation-token": "operation-token-placeholder"' "$HISTORY_FILE" || true)"
+{ [ "$tokens" -ge 1 ] && [ "$tokens" -eq "$placeholders" ]; } \
+    || die "the recorded history has $tokens nexus-operation-token values and $placeholders placeholders; every one must be the placeholder"
+
+# A scan that cannot find anything proves nothing. Put a token-shaped value into a copy
+# of the recorded history, next to the real one, and expect that value alone to be
+# reported. It is assembled here and never written to this file.
 CANARY="$E2E/canary"
 mkdir -p "$CANARY/tests/nexus/histories"
-cp "$DUMMY/.betterleaks.toml" "$CANARY/.betterleaks.toml"
 scratch "$CANARY" git init -q
-exempt_line="$(grep -m 1 '"nexus-operation-token": ' "$DUMMY/tests/nexus/histories/example.json")" \
-    || die "the recorded history has no nexus-operation-token; the scanner exemption is no longer needed"
-printf '{\n%s,\n  "note": "%s%s"\n}\n' "${exempt_line%,}" "gh""p_" \
-    "$(sha256_of_text "nonfunctional scanner positive control" | cut -c1-36)" > "$CANARY/tests/nexus/histories/canary.json"
+cp "$HISTORY_FILE" "$CANARY/tests/nexus/histories/example.json"
+{
+    printf '{\n  "note": "%s%s",\n' "gh""p_" \
+        "$(sha256_of_text "nonfunctional scanner positive control" | cut -c1-36)"
+    tail -n +2 "$HISTORY_FILE"
+} > "$CANARY/tests/nexus/histories/canary.json"
 scratch "$CANARY" git add -A
-scratch "$CANARY" git commit -q -m "Canary"
-capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-banner --redact
+scratch "$CANARY" git commit -q -m "chore: canary"
+capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-banner --redact \
+    --report-format json --report-path "$E2E/canary-report.json"
 [ "$CAPTURE_RC" -eq 1 ] || die "betterleaks should report the canary token (status 1), got status $CAPTURE_RC; see $CAPTURE_LOG"
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' || die "betterleaks should report the canary token and nothing else; see $CAPTURE_LOG"
-note "betterleaks still reports a token inside a recorded history"
+has_regex "$E2E/canary-report.json" '"File": "tests/nexus/histories/canary\.json"' \
+    || die "betterleaks reported something other than the canary file; see $E2E/canary-report.json"
+note "betterleaks reports a token planted in a recorded history and not the history itself"
+
+# publish refuses dev before it builds anything: this run has no docker image to scan.
+capture publish-dev dummy_make publish VERSION=dev
+[ "$CAPTURE_RC" -ne 0 ] || die "make publish VERSION=dev was accepted"
+has_fixed "$CAPTURE_LOG" "Refusing to publish VERSION=dev" || die "make publish VERSION=dev was refused for another reason; see $CAPTURE_LOG"
+[ ! -e "$DUMMY/dist" ] || die "make publish VERSION=dev left a dist/ directory"
+# For a release version it builds once, scans once and only then pushes.
+capture publish-plan dummy_make -n publish VERSION=v0.0.1
+[ "$CAPTURE_RC" -eq 0 ] || die "make -n publish failed; see $CAPTURE_LOG"
+build_line="$(grep -n 'docker build' "$CAPTURE_LOG" | cut -d: -f1)"
+scan_line="$(grep -n 'scan-local.sh' "$CAPTURE_LOG" | cut -d: -f1)"
+push_line="$(grep -n '^[[:space:]]*docker push "' "$CAPTURE_LOG" | cut -d: -f1)"
+for found in "$build_line" "$scan_line" "$push_line"; do
+    [[ "$found" =~ ^[0-9]+$ ]] || die "make -n publish should build once, scan once and push once; see $CAPTURE_LOG"
+done
+{ [ "$build_line" -lt "$scan_line" ] && [ "$scan_line" -lt "$push_line" ]; } \
+    || die "make publish must build, then scan, then push; see $CAPTURE_LOG"
+note "make publish refuses VERSION=dev, and builds, scans and pushes in that order"
 
 # ---------------------------------------------------------------- 4 negatives
 
@@ -534,6 +568,32 @@ single_artifact_checks() {
 single_artifact_checks "$ONLY_NEXUS" 6 lock record-history
 single_artifact_checks "$ONLY_MCP" 7 lock
 note "the one-artifact renders lack the other side, lock, test and validate"
+
+# Switching an artifact off in a repository that has both: `copier update` with the new
+# answer removes what the template owns, the user deletes the rest as the README says,
+# and the repository must then lock, test and validate like a one-artifact render.
+SWITCH="$E2E/upd-switch"
+render_old "$SWITCH"
+run switch-lock-test in_repo "$SWITCH" make lock record-history test
+scratch "$SWITCH" git add -A
+scratch "$SWITCH" git commit -q -m "chore: lock and record"
+has_fixed "$SWITCH/uv.lock" 'name = "fastmcp"' || die "switch: the full render does not lock fastmcp, so the check below proves nothing"
+run update-switch scratch "$SWITCH" uvx "$COPIER" update --defaults --vcs-ref v-old --data include_mcp=false
+has_fixed "$SWITCH/.copier-answers.yml" "include_mcp: false" || die "switch: the update did not record include_mcp: false"
+expect_absent "$SWITCH" switch-template-owned images/mcp
+[ -d "$SWITCH/src/$MODULE/mcp" ] && [ -f "$SWITCH/tests/mcp/test_server.py" ] && [ -f "$SWITCH/definitions/integrations/example.yaml" ] \
+    || die "switch: the update removed files the user owns"
+# The deletions the README lists: the server, its tests, its integration and every
+# `integrations` entry that names it.
+rm -r "$SWITCH/src/$MODULE/mcp" "$SWITCH/tests/mcp" "$SWITCH/definitions/integrations"
+edit_file "$SWITCH/definitions/blocks/example.yaml" \
+    "/^# Optional. The integrations the block requires/d; /^integrations:\$/d; /^  - $SLUG-mcp\$/d"
+expect_absent "$SWITCH" switch "${MCP_PATHS[@]}"
+single_artifact_checks "$SWITCH" 6 lock
+if has_fixed "$SWITCH/uv.lock" 'name = "fastmcp"'; then
+    die "switch: fastmcp is still in uv.lock after the MCP server was switched off"
+fi
+note "switching the MCP server off in a repository with both: update, documented deletions, lock, test and validate pass"
 
 # What a user does to the repository after the first render: edits two files, and
 # renames one file and deletes another in each of the three user-owned trees.
@@ -754,10 +814,47 @@ if [ "$IMAGES" -eq 1 ]; then
     printf 'PLANTED=1\n' > "$DUMMY/src/$MODULE/.env"
     printf 'planted\n' > "$DUMMY/src/$MODULE/planted.pem"
 
+    # The registry is a container started here and removed by the cleanup. It is
+    # queried from inside its own container.
     DOCKER_STARTED=1
-    run build-image dummy_make build-image REGISTRY="$IMAGE_REGISTRY" VERSION=dev
-    run scan-local dummy_make scan-local REGISTRY="$IMAGE_REGISTRY" VERSION=dev
-    has_fixed "$CAPTURE_LOG" "All images are clean." || die "scan-local did not report clean images; see $CAPTURE_LOG"
+    run registry-start docker run -d --rm --name "$REGISTRY_CONTAINER" --network host --tmpfs /var/lib/registry \
+        -e "REGISTRY_HTTP_ADDR=127.0.0.1:$REGISTRY_PORT" "$REGISTRY_IMAGE"
+    registry_get() {
+        local path="$1"
+        shift
+        docker exec "$REGISTRY_CONTAINER" wget -q -S --spider "$@" "http://127.0.0.1:$REGISTRY_PORT/v2/$path"
+    }
+    ready=0
+    for _ in $(seq 1 30); do
+        if registry_get "" > /dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    [ "$ready" -eq 1 ] || die "the registry container did not answer on port $REGISTRY_PORT"
+
+    # make publish alone builds, scans and pushes both images and records the digest of
+    # each push; the digests in dist/ must be the ones the registry reports for the
+    # tags. A digest file from an earlier publish must be gone afterwards.
+    mkdir -p "$DUMMY/dist"
+    printf 'sha256:%064d\n' 0 > "$DUMMY/dist/earlier.digest"
+    run publish dummy_make publish REGISTRY="$PUBLISH_REGISTRY" VERSION=v0.0.1
+    has_fixed "$CAPTURE_LOG" "All images are clean." || die "make publish did not scan the images; see $CAPTURE_LOG"
+    [ "$(grep -c '^Scanning ' "$CAPTURE_LOG" || true)" -eq 2 ] || die "make publish should scan each image once; see $CAPTURE_LOG"
+    [ ! -e "$DUMMY/dist/earlier.digest" ] || die "make publish kept a digest file from an earlier publish"
+    accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+    for kind in nexus mcp; do
+        [ -f "$DUMMY/dist/$kind.digest" ] || die "make publish wrote no dist/$kind.digest"
+        recorded="$(< "$DUMMY/dist/$kind.digest")"
+        capture "registry-$kind" registry_get "toolkit-e2e/$SLUG-$kind/manifests/v0.0.1" --header "Accept: $accept"
+        [ "$CAPTURE_RC" -eq 0 ] || die "the registry has no $SLUG-$kind:v0.0.1; see $CAPTURE_LOG"
+        served="$(sed -n 's/^ *[Dd]ocker-[Cc]ontent-[Dd]igest: \(sha256:[0-9a-f]*\).*/\1/p' "$CAPTURE_LOG")"
+        [ -n "$served" ] && [ "$recorded" = "$served" ] \
+            || die "dist/$kind.digest holds '$recorded' but the registry serves '$served' for $kind"
+    done
+    [ "$(< "$DUMMY/dist/nexus.digest")" != "$(< "$DUMMY/dist/mcp.digest")" ] || die "both images were recorded with one digest"
+    note "make publish built, scanned and pushed both images, and dist/*.digest match the registry"
 
     DOCKER_RUN=(docker run --rm --read-only --cap-drop=ALL --tmpfs "/workspace:uid=65532,gid=65532")
     # Prints what it found, so a failure says which package or file was there.
@@ -774,7 +871,7 @@ print('packages: ' + ','.join(packages) + ' secrets: ' + ','.join(secrets))
 sys.exit(1 if packages or secrets else 0)
 PY
     for image in "$NEXUS_IMAGE" "$MCP_IMAGE"; do
-        short="$(basename "$image" :dev)"
+        short="$(basename "$image" :v0.0.1)"
         run "inspect-$short" docker inspect --format '{{.Config.User}}' "$image"
         has_regex "$CAPTURE_LOG" '^65532:65532$' || die "$image runs as '$(tail -n 1 "$CAPTURE_LOG")', expected 65532:65532"
         run "import-$short" "${DOCKER_RUN[@]}" --entrypoint python "$image" -c "import $MODULE.mcp.server, $MODULE.nexus.worker, $USER_DEP_MODULE"
@@ -786,45 +883,6 @@ PY
         [ "$CAPTURE_RC" -eq 0 ] || die "$image has pip in its system interpreter (exit $CAPTURE_RC)"
     done
     note "both images import, run as 65532:65532, contain $USER_DEP_NAME, and contain neither pytest, pip nor the planted .env and .pem files"
-
-    # make publish pushes both images and records the digest of each push. The
-    # registry is a container started here and removed by the cleanup, and the
-    # digests in dist/ must be the ones the registry reports for the tags. It listens
-    # on the loopback interface of the host network, which is the only address the
-    # docker daemon always accepts without TLS, also when the daemon runs in a VM; so
-    # the registry is queried from inside its own container.
-    port=$((20000 + $$ % 20000))
-    run registry-start docker run -d --rm --name "$REGISTRY_CONTAINER" --network host --tmpfs /var/lib/registry \
-        -e "REGISTRY_HTTP_ADDR=127.0.0.1:$port" "$REGISTRY_IMAGE"
-    registry_get() {
-        local path="$1"
-        shift
-        docker exec "$REGISTRY_CONTAINER" wget -q -S --spider "$@" "http://127.0.0.1:$port/v2/$path"
-    }
-    ready=0
-    for _ in $(seq 1 30); do
-        if registry_get "" > /dev/null 2>&1; then
-            ready=1
-            break
-        fi
-        sleep 1
-    done
-    [ "$ready" -eq 1 ] || die "the registry container did not answer on port $port"
-    PUBLISH_REGISTRY="127.0.0.1:$port/toolkit-e2e"
-    BUILT_IMAGES+=("$PUBLISH_REGISTRY/$SLUG-nexus:v0.0.1" "$PUBLISH_REGISTRY/$SLUG-mcp:v0.0.1")
-    run publish dummy_make build-image publish REGISTRY="$PUBLISH_REGISTRY" VERSION=v0.0.1
-    accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-    for kind in nexus mcp; do
-        [ -f "$DUMMY/dist/$kind.digest" ] || die "make publish wrote no dist/$kind.digest"
-        recorded="$(< "$DUMMY/dist/$kind.digest")"
-        capture "registry-$kind" registry_get "toolkit-e2e/$SLUG-$kind/manifests/v0.0.1" --header "Accept: $accept"
-        [ "$CAPTURE_RC" -eq 0 ] || die "the registry has no $SLUG-$kind:v0.0.1; see $CAPTURE_LOG"
-        served="$(sed -n 's/^ *[Dd]ocker-[Cc]ontent-[Dd]igest: \(sha256:[0-9a-f]*\).*/\1/p' "$CAPTURE_LOG")"
-        [ -n "$served" ] && [ "$recorded" = "$served" ] \
-            || die "dist/$kind.digest holds '$recorded' but the registry serves '$served' for $kind"
-    done
-    [ "$(< "$DUMMY/dist/nexus.digest")" != "$(< "$DUMMY/dist/mcp.digest")" ] || die "both images were recorded with one digest"
-    note "make publish pushed both images and dist/*.digest match the registry"
 else
     step "8. Images (skipped: set TOOLKIT_E2E_IMAGES=1)"
 fi

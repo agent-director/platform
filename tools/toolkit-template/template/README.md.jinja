@@ -1,3 +1,4 @@
+{% set both = include_nexus and include_mcp -%}
 # {{ project_name }}
 
 {{ description }}
@@ -34,7 +35,7 @@ Then make a branch, change something, push it and open the first pull request. C
 - `make test` runs the tests.
 - `make validate-definitions` validates `definitions/` against the platform contracts.
 
-Commit `uv.lock`{{ ' and `tests/nexus/histories/*.json`' if include_nexus else '' }}. The images build from the lock file{{ ', and the replay test needs the histories' if include_nexus else '' }}.
+Commit `uv.lock`{{ ' and `tests/nexus/histories/*.json`' if include_nexus else '' }}. The {{ 'images build' if both else 'image builds' }} from the lock file{{ ', and the replay test needs the histories' if include_nexus else '' }}.
 
 Install the Git hooks once:
 
@@ -43,11 +44,11 @@ make tools
 .cache/bin/prek install
 ```
 
-`make tools` downloads prek and betterleaks. It supports macOS on Apple silicon and Linux on x86_64 and arm64; on another platform, install those two tools yourself.
+`make tools` downloads prek and betterleaks into `.cache/bin/`. It supports macOS on Apple silicon and Linux on x86_64 and arm64. On another platform, put both binaries in `.cache/bin/` yourself, with the names `prek` and `betterleaks`; `make scan-secrets` and the Git hooks look for them there.
 
 ## Adding dependencies
 
-The template owns the pinned packages in `pyproject.toml`. Add what your {{ 'server and worker' if include_nexus and include_mcp else ('worker' if include_nexus else 'server') }} needs at runtime to the `toolkit` group; the images install it:
+The template owns the pinned packages in `pyproject.toml`. Add what your {{ 'server and worker' if both else ('worker' if include_nexus else 'server') }} needs at runtime to the `toolkit` group; the {{ 'images install' if both else 'image installs' }} it:
 
 ```sh
 uv add --group toolkit <package>
@@ -57,8 +58,10 @@ uv add --group toolkit <package>
 ## Adding a workflow
 
 1. Define it in `src/{{ module_name }}/nexus/workflows.py` and list it in `WORKFLOWS` in `src/{{ module_name }}/nexus/worker.py`. The worker and the tests both read that list.
-2. Add a scenario for it to `tests/nexus/scenarios.py`; the file explains how.
-3. Run `make record-history HISTORY=<name>` and commit `tests/nexus/histories/<name>.json`. `make test` now replays it too.
+2. If it runs an activity that does not exist yet, define the activity in `src/{{ module_name }}/nexus/activities.py` and list it in `ACTIVITIES` in `worker.py`.
+3. Give each new activity a stand-in in `STAND_INS` in `src/{{ module_name }}/nexus/roundtrip.py`: a function with the same activity name and signature that returns a fixed answer, like `stub_summarize_text`. Tests and the recorder run on stand-ins, and stop with the missing name when one is absent.
+4. Add a scenario for the workflow to `tests/nexus/scenarios.py`; the file explains how.
+5. Run `make record-history HISTORY=<name>` and commit `tests/nexus/histories/<name>.json`. `make test` now replays it too, and fails for a workflow in `WORKFLOWS` that has no history.
 
 Never replace a history of a workflow that is still running in production. `make record-history` refuses to overwrite a file unless you pass `FORCE=1`.
 {%- endif %}
@@ -93,16 +96,18 @@ Never replace a history of a workflow that is still running in production. `make
 | `make build-image` | Build the image{{ 's' if include_nexus and include_mcp else '' }} (`VERSION` defaults to `dev`) |
 | `make scan-local` | Scan the image{{ 's' if include_nexus and include_mcp else '' }} for fixable HIGH and CRITICAL findings (needs [Trivy](https://trivy.dev)) |
 {%- if include_nexus %}
-| `make test-e2e` | Optional end-to-end run on a local kind cluster |
+| `make test-e2e` | Optional end-to-end run on a local kind cluster. Needs `PLATFORM_DIR=<platform checkout>` and kind, kubectl, helm, docker, make, mise and temporal on the PATH |
 {%- endif %}
-| `make publish` | Push the image{{ 's' if include_nexus and include_mcp else '' }}; needs `VERSION=vMAJOR.MINOR.PATCH` |
+| `make publish` | Build, scan and push the image{{ 's' if both else '' }}; needs `VERSION=vMAJOR.MINOR.PATCH` and refuses `dev` |
 | `make tools` | Install pinned `prek` and `betterleaks` into `.cache/bin` |
 
 If `make scan-local` reports a finding in the base image, the fix is in the template, not in your code. Update the template (below). If no update has the fix yet, add the finding to `.trivyignore` with a comment that says why it is safe and when to remove it.
 
 ## Releasing
 
-Push a tag named `vMAJOR.MINOR.PATCH` on a commit that is on the default branch. The CI workflow tests, builds, scans and publishes the image{{ 's' if include_nexus and include_mcp else '' }} with that tag and, on a public repository, attests {{ 'their' if include_nexus and include_mcp else 'its' }} provenance. It refuses to publish a tag whose commit is not on the default branch. Protect `v*` tags with a tag ruleset (Settings, Rules) so only maintainers can create or move them.
+Push a tag named `vMAJOR.MINOR.PATCH` on a commit that is on the default branch. The CI workflow tests, builds, scans and publishes the image{{ 's' if both else '' }} with that tag and, on a public repository, attests {{ 'their' if both else 'its' }} provenance. It refuses to publish a tag whose commit is not on the default branch. Protect `v*` tags with a tag ruleset (Settings, Rules) so only maintainers can create or move them.
+
+A tag can point to a different image later: running the publish job again for the same tag pushes again and replaces the image behind it. Whoever uses the {{ 'images' if both else 'image' }} should pin the digest (`<image>@sha256:<digest>`, shown in the publish job's log and on the package page) and not the tag. Fix a failed or faulty release with a new patch version, not by moving the tag or running the job again.
 
 ## Updating from the template
 
