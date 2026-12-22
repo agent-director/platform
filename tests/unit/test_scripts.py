@@ -1712,7 +1712,8 @@ def test_relocated_tools_scripts_root_and_image_matrix_discovery() -> None:
     )
     matrix = json.loads(result.stdout)
     assert "component" in matrix
-    assert len(matrix["component"]) == 11
+    assert len(matrix["component"]) == 12
     names = {item["name"] for item in matrix["component"]}
     assert "objectstore-plugin" in names
     assert "vikunja" in names
+    assert "db-migrator" in names
