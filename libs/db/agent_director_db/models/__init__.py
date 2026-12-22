@@ -6,6 +6,7 @@ from agent_director_db.models import (
     catalogue,
     config_schemas,
     identity,
+    risk,
     runs,
     spec,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "catalogue",
     "config_schemas",
     "identity",
+    "risk",
     "runs",
     "spec",
 ]

@@ -17,12 +17,13 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, ClassVar, Final, Self, cast
+from typing import Annotated, Any, ClassVar, Final, Self, cast
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     TypeAdapter,
     ValidationError,
     model_validator,
@@ -45,11 +46,17 @@ __all__ = [
     "MAX_JSON_DEPTH",
     "AuditDetails",
     "DeploymentRow",
+    "EProcessState",
     "EmptyBindingConfig",
+    "ErrorBudgetPolicy",
+    "FanInSummary",
     "GuardedModel",
     "IntegrationBindingConfig",
+    "PrescanFacts",
     "RowValidationError",
     "RunEventPayload",
+    "StageFacts",
+    "StageObject",
     "ValidationCommand",
     "ValidationPipeline",
     "clone_url_is_valid",
@@ -68,6 +75,8 @@ __all__ = [
     "registered_json_columns",
     "validate_row",
 ]
+
+_FACT_TEXT_MAX: Final = 256
 
 MAX_JSON_DEPTH: Final = 48
 """The deepest nesting a saved JSONB value may have, so a saved row always fits
@@ -130,6 +139,77 @@ class RunEventPayload(GuardedModel):
 
 class AuditDetails(GuardedModel):
     """The details of an audit event: free-form, but guarded the same way."""
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+
+
+ShortText = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class FanInSummary(GuardedModel):
+    """The fan-in summary of a pre-scan; the pre-scan owns its fields."""
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+
+
+class PrescanFacts(GuardedModel):
+    """Facts a pre-scan derived from a repository.
+
+    Only the top-level facts are declared and none has a default, so an absent
+    fact is ``None`` and never an invented value. The maturity fields are text
+    the pre-scan owns.
+    """
+
+    detected_surfaces: list[ShortText] | None = Field(default=None, max_length=64)
+    fan_in: FanInSummary | None = None
+    ci_maturity: ShortText | None = None
+    flag_maturity: ShortText | None = None
+    otel_maturity: ShortText | None = None
+
+
+class ErrorBudgetPolicy(GuardedModel):
+    """A project's error budget policy; the profile owner defines its fields."""
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+
+
+class StageObject(GuardedModel):
+    """The facts one funnel stage derived.
+
+    The stage vocabulary belongs to the evaluator, so any field is accepted, but
+    each value is a boolean, a number, a short string or a list of those: a
+    stage records facts, never prose or nested documents.
+    """
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+
+    @model_validator(mode="after")
+    def _facts_only(self) -> Self:
+        for value in (self.model_extra or {}).values():
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                if isinstance(item, (bool, int, float)):
+                    continue
+                if isinstance(item, str) and 0 < len(item) <= _FACT_TEXT_MAX:
+                    continue
+                raise ValueError(
+                    "a stage fact must be a boolean, a number, a short string "
+                    "or a list of them"
+                )
+        return self
+
+
+class StageFacts(GuardedModel):
+    """The facts of each funnel stage of one evaluation; a stage that did not run is empty."""
+
+    stage0: StageObject
+    stage1: StageObject | None = None
+    stage1_5: StageObject | None = None
+    stage2: StageObject | None = None
+
+
+class EProcessState(GuardedModel):
+    """The calibration engine's running state; the engine owns the fields."""
 
     model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 

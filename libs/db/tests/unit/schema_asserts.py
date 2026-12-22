@@ -144,23 +144,45 @@ def assert_append_only(
     """The app role cannot change or remove rows, and a trigger stops the owner.
 
     The table must already hold at least one row: row triggers do not fire on an
-    empty table.
+    empty table. A plain ``TRUNCATE`` of a table that another table references is
+    refused by PostgreSQL (``0A000``) before any trigger runs, so for such a table
+    the owner's ``TRUNCATE`` is accepted as refused for that reason, and a
+    ``TRUNCATE ... CASCADE`` (which includes the referencing tables) must reach the
+    trigger and fail with ``P0001``.
     """
-    for statement in (
+    with connect(owner) as connection:
+        referenced = bool(
+            run_sql(
+                connection,
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'f'"
+                " AND confrelid = %s::regclass AND conrelid <> confrelid)",
+                (f'public."{table}"',),
+            ).fetchone()
+            == (True,)
+        )
+    statements = [
         f'UPDATE public."{table}" SET "{column}" = "{column}"',
         f'DELETE FROM public."{table}"',
         f'TRUNCATE public."{table}"',
-    ):
+    ]
+    if referenced:
+        statements.append(f'TRUNCATE public."{table}" CASCADE')
+    for statement in statements:
         with (
             connect(app) as connection,
             pytest.raises(psycopg.errors.InsufficientPrivilege),
         ):
             run_sql(connection, statement)
+        expected = "P0001"
+        if referenced and statement == f'TRUNCATE public."{table}"':
+            expected = "0A000"
         with connect(owner) as connection:
             try:
                 run_sql(connection, statement)
             except psycopg.Error as error:
-                assert error.sqlstate == "P0001", f"{statement}: {error.sqlstate}"
+                assert error.sqlstate == expected, f"{statement}: {error.sqlstate}"
+                if statement.endswith("CASCADE"):
+                    assert f"table {table} is append-only" in str(error), str(error)
             else:
                 raise AssertionError(f"owner could run: {statement}")
 

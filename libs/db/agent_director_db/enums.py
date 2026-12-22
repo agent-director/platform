@@ -14,7 +14,10 @@ from contracts.enums import (
     WorkflowNodeKind,
 )
 
-_VALUE_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+_COLUMN_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+# A value is wholly lowercase or wholly uppercase, never mixed: some value sets
+# (risk tiers, routing modes, grade verdicts) are uppercase by definition.
+_VALUE_PATTERN = re.compile(r"[a-z][a-z0-9_]*|[A-Z][A-Z0-9_]*")
 
 
 class TextEnum:
@@ -42,7 +45,7 @@ class TextEnum:
 def _in_check(
     label: str, values: Sequence[str], column: str, name: str
 ) -> CheckConstraint:
-    if _VALUE_PATTERN.fullmatch(column) is None:
+    if _COLUMN_PATTERN.fullmatch(column) is None:
         raise ValueError(f"{label}: invalid column name {column!r}")
     for value in values:
         if _VALUE_PATTERN.fullmatch(value) is None:
@@ -68,6 +71,7 @@ __all__ = [
     "ACTOR_KIND",
     "ARTIFACT_CLASS",
     "ARTIFACT_KIND",
+    "AUDIENCE",
     "AUTO_ADVANCE_BASIS",
     "CHANGE_CLASS",
     "CLIENT_SURFACE",
@@ -75,17 +79,31 @@ __all__ = [
     "CREDENTIAL_TYPE",
     "DECISION_KIND",
     "DOOR_CLASS",
+    "FINANCIAL_COMPLIANCE",
+    "FIPS199",
+    "GRADE_OUTCOME",
+    "GRADE_SEVERITY",
+    "GRADE_VERDICT",
     "LADDER_PHASE",
+    "LANDING_POSTURE",
+    "MISS_TAG",
     "PLATFORM_ROLE",
     "PROJECT_ROLE",
     "PROJECT_STATE",
+    "RISK_TIER",
+    "ROUTING_MODE",
     "RUN_STATUS",
+    "SAFETY_NETS",
+    "STRATUM_MODE",
+    "SYMBOL_KIND",
     "TASK_ORIGIN",
     "USER_IDENTITY_SURFACE",
+    "VERIFICATION_ORACLE",
     "WORKFLOW_PROFILE",
     "ActorKind",
     "ArtifactClass",
     "ArtifactKind",
+    "Audience",
     "AutoAdvanceBasis",
     "BlockKind",
     "ChangeClass",
@@ -94,17 +112,30 @@ __all__ = [
     "CredentialType",
     "DecisionKind",
     "DoorClass",
+    "FinancialCompliance",
+    "Fips199",
+    "GradeOutcome",
+    "GradeSeverity",
+    "GradeVerdict",
     "InstructionCategory",
     "IntegrationKind",
     "LadderPhase",
+    "LandingPosture",
+    "MissTag",
     "PlatformRole",
     "ProjectRole",
     "ProjectState",
+    "RiskTier",
+    "RoutingMode",
     "RunStatus",
+    "SafetyNets",
+    "StratumMode",
+    "SymbolKind",
     "TaskOrigin",
     "TextEnum",
     "TransportKind",
     "UserIdentitySurface",
+    "VerificationOracle",
     "WorkflowNodeKind",
     "WorkflowProfile",
     "enum_check",
@@ -187,3 +218,103 @@ ClientSurface = CLIENT_SURFACE.enum
 AutoAdvanceBasis = AUTO_ADVANCE_BASIS.enum
 RunStatus = RUN_STATUS.enum
 DecisionKind = DECISION_KIND.enum
+
+# The risk governance enums are local to libs/db. Their values are owned by the
+# PR risk entries and copied verbatim, so some are uppercase.
+RISK_TIER = TextEnum("RiskTier", ["T0", "T1", "T2", "T3"])
+AUDIENCE = TextEnum(
+    "Audience",
+    [
+        "local_personal",
+        "internal_tailnet",
+        "customer_facing",
+        "public_multitenant_untrusted",
+    ],
+)
+FINANCIAL_COMPLIANCE = TextEnum(
+    "FinancialCompliance",
+    [
+        "none",
+        "indirect_reputation",
+        "direct_revenue_or_billing",
+        "regulated_pci_hipaa_soc2",
+    ],
+)
+FIPS199 = TextEnum(
+    "Fips199",
+    [
+        "low_public_ephemeral",
+        "moderate_private_recoverable",
+        "high_pii_secrets_authoritative_state",
+    ],
+)
+SAFETY_NETS = TextEnum(
+    "SafetyNets",
+    [
+        "none",
+        "staging_plus_fast_fixforward",
+        "feature_flags_plus_otel_alerts",
+        "progressive_canary_plus_error_budget",
+    ],
+)
+VERIFICATION_ORACLE = TextEnum(
+    "VerificationOracle",
+    [
+        "basic_lint_unit",
+        "ci_sast_sca_contracts",
+        "double_blind_4_16_plus_mutation_jit",
+    ],
+)
+LANDING_POSTURE = TextEnum(
+    "LandingPosture",
+    [
+        "auto_merge_allowed",
+        "delayed_veto_auto_merge",
+        "auto_approve_human_merge",
+        "human_review_all_behavioral",
+    ],
+)
+ROUTING_MODE = TextEnum(
+    "RoutingMode", ["SHADOW", "WOULD_AUTO_MERGE", "EXPEDITED_HUMAN", "DEEP_HUMAN"]
+)
+GRADE_VERDICT = TextEnum(
+    "GradeVerdict", ["ALLOW_IN_FUTURE", "REVIEW_IN_FUTURE", "ASK_AGAIN"]
+)
+GRADE_SEVERITY = TextEnum(
+    "GradeSeverity", ["tweak", "reversible_bug", "severe_or_security"]
+)
+MISS_TAG = TextEnum(
+    "MissTag",
+    [
+        "behavioral_drift",
+        "missing_path_exclusion",
+        "trust_boundary_miss",
+        "one_way_door_miss",
+        "smurfing_split",
+        "config_risk",
+        "subtle_bug",
+    ],
+)
+SYMBOL_KIND = TextEnum(
+    "SymbolKind",
+    ["function", "class", "method", "module_binding", "config_key", "flag"],
+)
+GRADE_OUTCOME = TextEnum("GradeOutcome", ["revert", "incident"])
+STRATUM_MODE = TextEnum(
+    "StratumMode", ["SHADOW", "GRADUATED_AUTO_MERGE", "AUTO_APPROVE_HUMAN_MERGE"]
+)
+
+RiskTier = RISK_TIER.enum
+Audience = AUDIENCE.enum
+FinancialCompliance = FINANCIAL_COMPLIANCE.enum
+Fips199 = FIPS199.enum
+SafetyNets = SAFETY_NETS.enum
+VerificationOracle = VERIFICATION_ORACLE.enum
+LandingPosture = LANDING_POSTURE.enum
+RoutingMode = ROUTING_MODE.enum
+GradeVerdict = GRADE_VERDICT.enum
+GradeSeverity = GRADE_SEVERITY.enum
+MissTag = MISS_TAG.enum
+SymbolKind = SYMBOL_KIND.enum
+GradeOutcome = GRADE_OUTCOME.enum
+StratumMode = STRATUM_MODE.enum

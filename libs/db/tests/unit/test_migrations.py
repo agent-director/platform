@@ -351,6 +351,143 @@ def test_trigger_helpers_name_every_trigger_they_register() -> None:
     assert sum("DEFERRABLE INITIALLY DEFERRED" in s for s in created) == 2
 
 
+def test_the_risk_trigger_helpers_register_and_render_one_function_each() -> None:
+    op = RecordingOp()
+    before = set(helpers.REGISTERED_TRIGGERS)
+    helpers.create_not_in_future_trigger(op, "stamped", "attested_at")
+    helpers.create_human_decision_trigger(
+        op, "reviews", "decision_id", decision_kind="review"
+    )
+    assert set(helpers.REGISTERED_TRIGGERS) - before == {
+        ("stamped", "stamped_not_in_future"),
+        ("reviews", "reviews_decision_check"),
+    }
+    functions = [s for s in op.statements if s.lstrip().startswith("CREATE FUNCTION")]
+    assert len(functions) == 2
+    for statement in functions:
+        assert "SET search_path = pg_catalog, pg_temp" in statement
+        assert "SECURITY DEFINER" not in statement
+        # A bind-style token or a non-capturing group would be read as a parameter.
+        assert not re.search(r"(?<![:\w]):[A-Za-z_]", statement)
+        assert "(?:" not in statement
+    decision = functions[1]
+    assert "FOR KEY SHARE" not in decision
+    assert "FOR UPDATE" not in decision
+    assert "public.decisions" in decision
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"table": "t; DROP", "column": "c"},
+        {"table": "t", "column": "c'c"},
+        {"table": "x" * 60, "column": "c"},
+    ],
+)
+def test_the_not_in_future_helper_rejects_unsafe_names(
+    arguments: dict[str, str],
+) -> None:
+    op = RecordingOp()
+    with pytest.raises(ValueError):
+        helpers.create_not_in_future_trigger(
+            op, arguments["table"], arguments["column"]
+        )
+    assert op.statements == []
+
+
+def test_the_event_and_recency_helpers_render_and_validate() -> None:
+    op = RecordingOp()
+    before = set(helpers.REGISTERED_TRIGGERS)
+    helpers.create_not_in_future_trigger(op, "stamped", "at", events="INSERT OR UPDATE")
+    helpers.create_native_recency_trigger(op, "graded", "at", tolerance_seconds=300)
+    assert set(helpers.REGISTERED_TRIGGERS) - before == {
+        ("stamped", "stamped_not_in_future"),
+        ("graded", "graded_recent"),
+    }
+    created = [s for s in op.statements if s.lstrip().startswith("CREATE TRIGGER")]
+    assert any("BEFORE INSERT OR UPDATE ON" in s for s in created)
+    assert any("interval '300 seconds'" in s for s in op.statements)
+    default = RecordingOp()
+    helpers.create_not_in_future_trigger(default, "stamped", "at")
+    assert any("BEFORE INSERT ON" in s for s in default.statements)
+    for bad in ("UPDATE", "INSERT; DROP", ""):
+        with pytest.raises(ValueError, match="events"):
+            helpers.create_not_in_future_trigger(op, "stamped", "at", events=bad)
+    with pytest.raises(ValueError, match="tolerance"):
+        helpers.create_native_recency_trigger(op, "graded", "at", tolerance_seconds=-1)
+
+
+def test_the_recency_lower_bound_is_the_transaction_time_in_the_rendered_sql() -> None:
+    op = RecordingOp()
+    helpers.create_native_recency_trigger(op, "graded", "at", tolerance_seconds=300)
+    body = next(s for s in op.statements if "CREATE FUNCTION" in s)
+    assert "< now() - interval '300 seconds'" in body
+    assert "> statement_timestamp()" in body
+
+
+def test_the_delete_guard_helper_registers_and_renders() -> None:
+    op = RecordingOp()
+    before = set(helpers.REGISTERED_TRIGGERS)
+    helpers.make_delete_guarded(op, "ledger")
+    assert set(helpers.REGISTERED_TRIGGERS) - before == {
+        ("ledger", "ledger_delete_guard"),
+        ("ledger", "ledger_delete_guard_truncate"),
+    }
+    text = "\n".join(op.statements)
+    assert "REVOKE DELETE" in text
+    assert "TRUNCATE" in text
+    assert "agent_director_reject_mutation" in text
+    assert all("public." in s for s in op.statements)
+    with pytest.raises(ValueError):
+        helpers.make_delete_guarded(op, "t; DROP")
+
+
+def test_the_decision_window_and_clearing_rule_render_and_validate() -> None:
+    op = RecordingOp()
+    helpers.create_human_decision_trigger(
+        op,
+        "reviews",
+        "decision_id",
+        decision_kind="review",
+        at_column="at",
+        at_window_seconds=604800,
+    )
+    body = next(s for s in op.statements if "CREATE FUNCTION" in s)
+    assert "interval '604800 seconds'" in body
+    assert "cannot be cleared" in body
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="at_window_seconds"):
+            helpers.create_human_decision_trigger(
+                op,
+                "reviews",
+                "decision_id",
+                decision_kind="review",
+                at_column="at",
+                at_window_seconds=bad,
+            )
+    with pytest.raises(ValueError, match="at_window_seconds"):
+        helpers.create_human_decision_trigger(
+            op, "reviews", "decision_id", decision_kind="review", at_window_seconds=60
+        )
+
+
+def test_the_decision_trigger_helper_rejects_unsafe_names_before_any_sql() -> None:
+    op = RecordingOp()
+    for keywords in (
+        {"decision_kind": "bad'kind"},
+        {"decision_kind": "ok", "user_column": "u; DROP"},
+        {"decision_kind": "ok", "subject_table": "T"},
+        {"decision_kind": "ok", "outcome": "a b"},
+    ):
+        with pytest.raises(ValueError):
+            helpers.create_human_decision_trigger(op, "t", "decision_id", **keywords)  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
+    with pytest.raises(ValueError):
+        helpers.create_human_decision_trigger(
+            op, "t", "decision id", decision_kind="ok"
+        )
+    assert op.statements == []
+
+
 def test_roles_are_validated_before_any_sql(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PLATFORM_APP_ROLE", "bad'role")
     with pytest.raises(ValueError, match="unsafe"):
@@ -419,6 +556,22 @@ def test_generated_statements_qualify_every_object_with_public() -> None:
         op, "project_thing_bindings", rule="same_project"
     )
     helpers.make_min_children(op, "parents", "children", "parent_id")
+    helpers.create_not_in_future_trigger(op, "stamped", "attested_at")
+    helpers.create_human_decision_trigger(
+        op,
+        "reviews",
+        "decision_id",
+        decision_kind="review",
+        user_column="reviewed_by",
+        subject_table="reviews",
+        outcome="accept",
+        at_column="reviewed_at",
+        at_window_seconds=60,
+    )
+    helpers.create_native_recency_trigger(
+        op, "stamped", "attested_at", tolerance_seconds=60, events="INSERT OR UPDATE"
+    )
+    helpers.make_delete_guarded(op, "reviews")
     for statement in op.statements:
         assert "public." in statement
     assert not any(

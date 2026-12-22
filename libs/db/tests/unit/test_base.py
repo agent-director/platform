@@ -253,6 +253,22 @@ def test_text_enum_rejects_values_unsafe_for_sql_literals(bad: str) -> None:
         TextEnum("Kind", ["ok", bad])
 
 
+def test_text_enum_accepts_wholly_uppercase_values_but_not_mixed_case() -> None:
+    tiers = TextEnum("Tier", ["T0", "T1"])
+    assert [member.value for member in tiers.enum] == ["T0", "T1"]
+    assert str(tiers.check("tier", name="tier_values").sqltext) == (
+        "tier IN ('T0', 'T1')"
+    )
+    mode = TextEnum("Mode", ["SHADOW", "WOULD_AUTO_MERGE"])
+    assert mode.enum["SHADOW"] == "SHADOW"
+    for bad in ("Shadow", "sHADOW", "T-0", "0T"):
+        with pytest.raises(ValueError, match="invalid value"):
+            TextEnum("Mode", ["ok", bad])
+    # A column name stays lowercase.
+    with pytest.raises(ValueError, match="column"):
+        tiers.check("Tier", name="n")
+
+
 def test_text_enum_rejects_empty_and_duplicate_sets_and_bad_columns() -> None:
     with pytest.raises(ValueError):
         TextEnum("Kind", [])

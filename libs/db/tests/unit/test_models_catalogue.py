@@ -2953,6 +2953,36 @@ def test_a_json_server_default_is_already_the_canonical_form(world: World) -> No
                 "surface": "api",
             },
         )
+        repo = make_id("repo")
+        _insert_row(
+            connection,
+            "repo_bindings",
+            {
+                "id": repo,
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "slug": "canonical-repo",
+                "clone_url": "https://example.test/r.git",
+                "default_branch": "main",
+                "position": 0,
+            },
+        )
+        rows["stratum_calibration_state"] = make_id("stratum")
+        _insert_row(
+            connection,
+            "stratum_calibration_state",
+            {
+                "id": rows["stratum_calibration_state"],
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "repo_binding_id": repo,
+                "zone": "core",
+                "change_stratum": "behavioral",
+                "author_family": "agent-a",
+                "alpha": 0.1,
+                "n_min": 10,
+            },
+        )
     registered = registered_json_columns()
     models = {
         model

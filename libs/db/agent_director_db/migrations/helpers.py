@@ -601,6 +601,260 @@ def create_lineage_parent_trigger(op: Any, table: str) -> None:
     )
 
 
+_TRIGGER_EVENTS = ("INSERT", "INSERT OR UPDATE")
+
+
+def create_not_in_future_trigger(
+    op: Any, table: str, column: str, *, events: str = "INSERT"
+) -> None:
+    """Reject a write whose ``column`` (a timestamp) is later than ``now()``.
+
+    ``events`` is ``INSERT`` or ``INSERT OR UPDATE``. A CHECK cannot call
+    ``now()``: it would be re-evaluated against a stored row it never sees
+    again. The comparison uses the transaction time, so a value taken in the
+    same transaction passes. It reads no other row and takes no lock.
+    """
+    if events not in _TRIGGER_EVENTS:
+        raise ValueError(f"events must be one of {_TRIGGER_EVENTS}")
+    column_q = quote_identifier(column, "column name")
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_not_in_future"),
+        "",
+        f"""
+  IF NEW.{column_q} IS NOT NULL AND NEW.{column_q} > now() THEN
+    RAISE EXCEPTION 'a time recorded in % cannot be in the future', TG_TABLE_NAME
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_not_in_future"),
+        f"BEFORE {events}",
+        function,
+    )
+
+
+def create_native_recency_trigger(
+    op: Any,
+    table: str,
+    column: str,
+    *,
+    tolerance_seconds: int,
+    events: str = "INSERT",
+) -> None:
+    """Bound a native row's ``column`` (a timestamp) to the moment it is written.
+
+    On a write of a row with ``origin = 'native'``, ``column`` may not be later
+    than ``statement_timestamp()`` nor more than ``tolerance_seconds`` before
+    ``now()``. The lower bound uses the transaction time, so a value that
+    defaults to ``now()`` passes however long the transaction runs. ``events`` is
+    ``INSERT`` or ``INSERT OR UPDATE``; an update that leaves ``column`` unchanged
+    is not checked. A row with another origin keeps the time it carries. Without
+    the bound a native row could be backdated to look older than it is. It reads
+    no other row and takes no lock.
+    """
+    if events not in _TRIGGER_EVENTS:
+        raise ValueError(f"events must be one of {_TRIGGER_EVENTS}")
+    column_q = quote_identifier(column, "column name")
+    seconds = int(tolerance_seconds)
+    if seconds < 0:
+        raise ValueError("tolerance_seconds must not be negative")
+    unchanged_sql = ""
+    if events == "INSERT OR UPDATE":
+        unchanged_sql = f"""
+  IF TG_OP = 'UPDATE' AND NEW.{column_q} IS NOT DISTINCT FROM OLD.{column_q} THEN
+    RETURN NEW;
+  END IF;"""
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_recent"),
+        "",
+        f"""{unchanged_sql}
+  IF NEW.origin = 'native' AND NEW.{column_q} IS NOT NULL
+     AND (NEW.{column_q} > statement_timestamp()
+          OR NEW.{column_q} < now() - interval '{seconds} seconds') THEN
+    RAISE EXCEPTION 'a native time recorded in % must be current', TG_TABLE_NAME
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op, table, _derived_name(table, "", "_recent"), f"BEFORE {events}", function
+    )
+
+
+def make_delete_guarded(op: Any, table: str) -> None:
+    """Allow rows of ``table`` to be removed only by the purge functions.
+
+    The app role loses ``DELETE`` and ``TRUNCATE``, and triggers reject both for
+    every other writer, exactly as for an append-only table: the owner role may
+    delete only while the transaction-local purge setting is on. Updates stay
+    allowed. A row therefore cannot be deleted and inserted again under the same
+    key to shed what its constraints remember.
+    """
+    app_q = quote_identifier(app_role(), "app role name")
+    table_q = qualified_table(table)
+    delete_trigger = _derived_name(table, "", "_delete_guard")
+    truncate_trigger = _derived_name(table, "", "_delete_guard_truncate")
+    _execute(op, f"REVOKE DELETE, TRUNCATE ON {table_q} FROM {app_q}")
+    _execute(
+        op,
+        f"CREATE TRIGGER {quote_identifier(delete_trigger, 'trigger name')} "
+        f"BEFORE DELETE ON {table_q} FOR EACH ROW "
+        f"EXECUTE FUNCTION public.{REJECT_MUTATION_FUNCTION}()",
+    )
+    _execute(
+        op,
+        f"CREATE TRIGGER {quote_identifier(truncate_trigger, 'trigger name')} "
+        f"BEFORE TRUNCATE ON {table_q} FOR EACH STATEMENT "
+        f"EXECUTE FUNCTION public.{REJECT_MUTATION_FUNCTION}()",
+    )
+    REGISTERED_TRIGGERS.add((table, delete_trigger))
+    REGISTERED_TRIGGERS.add((table, truncate_trigger))
+
+
+def create_human_decision_trigger(
+    op: Any,
+    table: str,
+    decision_column: str,
+    *,
+    decision_kind: str,
+    user_column: str | None = None,
+    subject_table: str | None = None,
+    outcome: str | None = None,
+    at_column: str | None = None,
+    at_window_seconds: int | None = None,
+) -> None:
+    """Require the decision a row cites to be a human decision of one kind.
+
+    With ``at_column`` (the time the row takes effect) the decision must also
+    have occurred at or before it, and, with ``at_window_seconds``, no more than
+    that long before it, so an old decision can never back a new period whatever
+    the history of the row. An ``UPDATE`` cannot set ``at_column`` back to
+    ``NULL``. When an ``UPDATE`` moves ``at_column`` to a new
+    non-null time, the row is renewed and must cite a different decision that was
+    made after the previous ``at_column``, so a decision backs one period only.
+
+    The cited ``decisions`` row must belong to the row's own project, have
+    ``decision_kind`` and ``actor_kind = 'human'``, and, when given, be made by
+    the user in ``user_column``, name the row itself as its subject
+    (``subject_type = subject_table`` and ``subject_id`` equal to the row's
+    ``id``) and carry ``outcome``. A violation raises ``P0001``. A missing
+    decision raises ``23503`` here rather than passing: the foreign key is
+    checked only at the end of the statement, so letting a row through would
+    leave its attribution unchecked until then. A decision written by a
+    data-modifying CTE of the same statement is read like any other.
+
+    The decision is read without a row lock. A decision is append-only, so the
+    attributes read cannot change, and the app role cannot lock a row it cannot
+    update. The composite foreign key to the decision takes the ``FOR KEY SHARE``
+    lock itself, so a purge deleting the decision concurrently makes the
+    insert wait at the end of the statement and then fail with ``23503``. On
+    ``UPDATE`` the check is skipped when the decision, the project, the id and
+    the user column are unchanged, because the same decision then passes again.
+    A row without a decision, a project, an id or a user returns unchecked, for
+    the ``NOT NULL`` and ``CHECK`` constraints to reject.
+    """
+    if at_window_seconds is not None and (at_column is None or at_window_seconds <= 0):
+        raise ValueError("at_window_seconds must be positive and needs at_column")
+    decision_q = quote_identifier(decision_column, "column name")
+    user_q = (
+        None if user_column is None else quote_identifier(user_column, "column name")
+    )
+    kind_literal = quote_literal(decision_kind, "decision kind")
+    conditions = [
+        f"d_kind IS DISTINCT FROM {kind_literal}",
+        "d_actor IS DISTINCT FROM 'human'",
+        "d_project IS DISTINCT FROM NEW.project_id",
+    ]
+    unchanged = [
+        f"NEW.{decision_q} IS NOT DISTINCT FROM OLD.{decision_q}",
+        "NEW.project_id IS NOT DISTINCT FROM OLD.project_id",
+        "NEW.id IS NOT DISTINCT FROM OLD.id",
+    ]
+    guards = [f"NEW.{decision_q} IS NULL", "NEW.project_id IS NULL"]
+    if user_q is not None:
+        conditions.append(f"d_user IS DISTINCT FROM NEW.{user_q}")
+        unchanged.append(f"NEW.{user_q} IS NOT DISTINCT FROM OLD.{user_q}")
+        guards.append(f"NEW.{user_q} IS NULL")
+    if subject_table is not None:
+        table_literal = quote_literal(subject_table, "subject table")
+        conditions.append(f"d_subject_type IS DISTINCT FROM {table_literal}")
+        conditions.append("d_subject_id IS DISTINCT FROM NEW.id")
+        guards.append("NEW.id IS NULL")
+    if outcome is not None:
+        conditions.append(
+            f"d_outcome IS DISTINCT FROM {quote_literal(outcome, 'decision outcome')}"
+        )
+    renewal_sql = ""
+    clearing_sql = ""
+    if at_column is not None:
+        at_q = quote_identifier(at_column, "column name")
+        window = ""
+        if at_window_seconds is not None:
+            window = (
+                f" OR d_occurred < NEW.{at_q} - interval '{at_window_seconds} seconds'"
+            )
+        conditions.append(
+            f"(NEW.{at_q} IS NOT NULL AND (d_occurred > NEW.{at_q}{window}))"
+        )
+        unchanged.append(f"NEW.{at_q} IS NOT DISTINCT FROM OLD.{at_q}")
+        clearing_sql = f"""
+  IF TG_OP = 'UPDATE' AND OLD.{at_q} IS NOT NULL AND NEW.{at_q} IS NULL THEN
+    RAISE EXCEPTION 'the time of a % cannot be cleared', TG_TABLE_NAME
+      USING ERRCODE = 'P0001';
+  END IF;"""
+        renewal_sql = f"""
+  IF TG_OP = 'UPDATE' AND NEW.{at_q} IS NOT NULL
+     AND NEW.{at_q} IS DISTINCT FROM OLD.{at_q}
+     AND (NEW.{decision_q} IS NOT DISTINCT FROM OLD.{decision_q}
+          OR (OLD.{at_q} IS NOT NULL AND d_occurred <= OLD.{at_q})) THEN
+    RAISE EXCEPTION 'a renewed % needs a decision made after the previous one',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;"""
+    guard_sql = " OR ".join(guards)
+    unchanged_sql = " AND ".join(unchanged)
+    violation_sql = " OR ".join(conditions)
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_decision_check"),
+        "  d_kind text;\n  d_actor text;\n  d_project text;\n  d_user text;\n"
+        "  d_subject_type text;\n  d_subject_id text;\n  d_outcome text;\n"
+        "  d_occurred timestamptz;",
+        f"""{clearing_sql}
+  IF {guard_sql} THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' AND {unchanged_sql} THEN
+    RETURN NEW;
+  END IF;
+  SELECT d.decision_kind, d.actor_kind, d.project_id, d.actor_user_id,
+         d.subject_type, d.subject_id, d.outcome, d.occurred_at
+    INTO d_kind, d_actor, d_project, d_user, d_subject_type, d_subject_id,
+         d_outcome, d_occurred
+    FROM public.decisions AS d WHERE d.id = NEW.{decision_q};
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the decision cited by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
+  END IF;
+  IF {violation_sql} THEN
+    RAISE EXCEPTION 'the decision cited by % does not satisfy its attribution rule',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;{renewal_sql}
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_decision_check"),
+        "BEFORE INSERT OR UPDATE",
+        function,
+    )
+
+
 def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
     """Require at least one ``child`` row for every ``parent`` row, at commit.
 

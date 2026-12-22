@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -24,6 +25,7 @@ from psycopg.types.json import Jsonb
 import agent_director_db.models  # noqa: F401
 from agent_director_db import ids
 from agent_director_db.ids import make_id
+from agent_director_db.migrations import versions
 from agent_director_db.models.audit import AuditEvent
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.config_schemas import validate_row
@@ -37,6 +39,19 @@ KEPT_TABLES = frozenset({"audit_events"})
 _REVISION = importlib.import_module(
     "agent_director_db.migrations.versions.0005_runs_audit"
 )
+
+
+# The revision that last re-created the project purge function.
+def _last_purge_revision() -> Any:
+    directory = Path(next(iter(versions.__path__)))
+    modules = [
+        importlib.import_module(f"{versions.__name__}.{path.stem}")
+        for path in sorted(directory.glob("[0-9]*.py"))
+    ]
+    return [module for module in modules if hasattr(module, "_PURGE_TABLES")][-1]
+
+
+_PROJECT_PURGE_REVISION = _last_purge_revision()
 # The tables whose run_id keeps a run from the run purge, as the revision froze them.
 RUN_REFERENCES = ("phase_transitions", "decisions")
 
@@ -155,6 +170,11 @@ class Seed:
     credential: str = ""
     run: str = ""
     forked_run: str = ""
+    repo: str = ""
+    profile: str = ""
+    evaluation: str = ""
+    checkpoint: str = ""
+    grade: str = ""
 
     def put(self, table: str, row: Mapping[str, object]) -> str:
         return _put(
@@ -172,7 +192,7 @@ def _seed_project_members(seed: Seed) -> None:
 
 
 def _seed_repo_bindings(seed: Seed) -> None:
-    seed.put(
+    seed.repo = seed.put(
         "repo_bindings",
         {
             "id": make_id("repo"),
@@ -354,6 +374,170 @@ def _seed_decisions(seed: Seed) -> None:
     )
 
 
+def _seed_project_risk_profiles(seed: Seed) -> None:
+    seed.profile = seed.put(
+        "project_risk_profiles",
+        {
+            "id": make_id("riskprof"),
+            "profile_version": 1,
+            "prescan_facts": {},
+            "inferred_floor_tier": "T1",
+            "audience": "internal_tailnet",
+            "financial_compliance": "none",
+            "fips199": "low_public_ephemeral",
+            "safety_nets": "none",
+            "verification_oracle": "basic_lint_unit",
+            "landing_posture": "human_review_all_behavioral",
+            "answered_by_user_id": seed.shared.human,
+        },
+    )
+
+
+def _seed_path_zone_overrides(seed: Seed) -> None:
+    seed.put(
+        "path_zone_overrides",
+        {
+            "id": make_id("zone"),
+            "risk_profile_id": seed.profile,
+            "repo_binding_id": seed.repo,
+            "path_glob": "src/**",
+            "tier": "T2",
+            "position": 0,
+        },
+    )
+
+
+def _seed_pr_risk_evaluations(seed: Seed) -> None:
+    seed.evaluation = seed.put(
+        "pr_risk_evaluations",
+        {
+            "id": make_id("riskeval"),
+            "repo_binding_id": seed.repo,
+            "pr_number": 1,
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 64,
+            "change_stratum": "behavioral",
+            "routing_mode": "SHADOW",
+            "stage_facts": {"stage0": {}},
+            "verdict": "review",
+            "verdict_rule_version": "v1",
+            "lineage_root_id": seed.task,
+        },
+    )
+
+
+def _seed_human_decision(seed: Seed, kind: str, subject: str) -> str:
+    return seed.put(
+        "decisions",
+        {
+            "id": make_id("decision"),
+            "decision_kind": kind,
+            "subject_type": "repo_bindings",
+            "subject_id": subject,
+            "outcome": "accept",
+            "reason": "r",
+            "actor_kind": "human",
+            "actor_user_id": seed.shared.human,
+            "surface": "ui",
+        },
+    )
+
+
+def _seed_module_review_checkpoints(seed: Seed) -> None:
+    decision = _seed_human_decision(seed, "module_review_approval", seed.repo)
+    seed.checkpoint = seed.put(
+        "module_review_checkpoints",
+        {
+            "id": make_id("chkpt"),
+            "repo_binding_id": seed.repo,
+            "module_path": "src/a",
+            "last_human_reviewed_sha": "c" * 40,
+            "reviewed_by_user_id": seed.shared.human,
+            "review_decision_id": decision,
+        },
+    )
+
+
+def _seed_dormant_symbol_registry(seed: Seed) -> None:
+    for symbol, cleared in (("active", False), ("cleared", True)):
+        row: dict[str, object] = {
+            "id": make_id("symbol"),
+            "repo_binding_id": seed.repo,
+            "module_path": "src/a",
+            "symbol": symbol,
+            "symbol_kind": "function",
+            "introduced_sha": "d" * 40,
+            "introduced_evaluation_id": seed.evaluation,
+        }
+        if cleared:
+            row["cleared_by_checkpoint_id"] = seed.checkpoint
+            row["cleared_at"] = datetime.now(UTC)
+        seed.put("dormant_symbol_registry", row)
+
+
+def _seed_pr_operator_grades(seed: Seed) -> None:
+    seed.grade = seed.put(
+        "pr_operator_grades",
+        {
+            "id": make_id("grade"),
+            "evaluation_id": seed.evaluation,
+            "verdict": "REVIEW_IN_FUTURE",
+            "severity": "tweak",
+            "miss_tag": "subtle_bug",
+            "grader_user_id": seed.shared.human,
+        },
+    )
+
+
+def _seed_pr_grade_outcomes(seed: Seed) -> None:
+    seed.put(
+        "pr_grade_outcomes",
+        {
+            "id": make_id("outcome"),
+            "grade_id": seed.grade,
+            "outcome": "revert",
+            "evidence_ref": "revert of the change",
+        },
+    )
+
+
+def _seed_stratum_calibration_state(seed: Seed) -> None:
+    stratum = make_id("stratum")
+    graduated = datetime.now(UTC) - timedelta(seconds=30)
+    decision = seed.put(
+        "decisions",
+        {
+            "occurred_at": graduated - timedelta(hours=1),
+            "id": make_id("decision"),
+            "decision_kind": "stratum_graduation",
+            "subject_type": "stratum_calibration_state",
+            "subject_id": stratum,
+            "outcome": "accept",
+            "reason": "r",
+            "actor_kind": "human",
+            "actor_user_id": seed.shared.human,
+            "surface": "ui",
+        },
+    )
+    seed.put(
+        "stratum_calibration_state",
+        {
+            "id": stratum,
+            "repo_binding_id": seed.repo,
+            "zone": "core",
+            "change_stratum": "behavioral",
+            "author_family": "agent-a",
+            "mode": "GRADUATED_AUTO_MERGE",
+            "alpha": 0.1,
+            "n_min": 30,
+            "graduated_at": graduated,
+            "graduation_expires_at": graduated + timedelta(days=30),
+            "graduation_decision_id": decision,
+            "e_process_state": {"wealth": 1.0},
+        },
+    )
+
+
 def _seed_audit_events(seed: Seed) -> None:
     seed.put(
         "audit_events",
@@ -387,6 +571,14 @@ SEEDERS: dict[str, Seeder] = {
     "run_events": _seed_run_events,
     "phase_transitions": _seed_phase_transitions,
     "decisions": _seed_decisions,
+    "project_risk_profiles": _seed_project_risk_profiles,
+    "path_zone_overrides": _seed_path_zone_overrides,
+    "pr_risk_evaluations": _seed_pr_risk_evaluations,
+    "module_review_checkpoints": _seed_module_review_checkpoints,
+    "dormant_symbol_registry": _seed_dormant_symbol_registry,
+    "pr_operator_grades": _seed_pr_operator_grades,
+    "pr_grade_outcomes": _seed_pr_grade_outcomes,
+    "stratum_calibration_state": _seed_stratum_calibration_state,
     "audit_events": _seed_audit_events,
 }
 
@@ -1211,8 +1403,79 @@ def test_every_foreign_key_into_runs_is_a_purge_reference(
         assert table in referencing
 
 
+def test_the_frozen_purge_list_covers_every_project_table_and_is_foreign_key_safe(
+    migrated_db: DbEnv,
+) -> None:
+    frozen = list(_PROJECT_PURGE_REVISION._PURGE_TABLES)
+    assert len(frozen) == len(set(frozen))
+    tables = project_tables(migrated_db.owner)
+    assert set(frozen) == (set(tables) - KEPT_TABLES) | {"projects"}
+    assert frozen[-1] == "projects"
+    with connect(migrated_db.owner) as connection:
+        edges = [
+            (row[0], row[1])
+            for row in run_sql(
+                connection,
+                "SELECT c.conrelid::regclass::text, c.confrelid::regclass::text"
+                " FROM pg_constraint c WHERE c.contype = 'f'",
+            ).fetchall()
+        ]
+    inside = [(a, b) for a, b in edges if a in frozen and b in frozen and a != b]
+    assert inside
+    for referencing, referenced in inside:
+        assert frozen.index(referencing) < frozen.index(referenced), (
+            referencing,
+            referenced,
+        )
+
+
+def test_a_risk_row_written_while_its_project_is_purged_is_refused(
+    purge_world: PurgeWorld,
+) -> None:
+    """A writer that waits on the purge fails once the purge commits, so no risk row
+    is left behind for a project that no longer exists."""
+    world = purge_world
+    project, repo = world.seeded.project, world.seeded.repo
+
+    def hold(holder: "psycopg.Connection[Any]") -> None:
+        run_sql(
+            holder,
+            f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
+            (project, make_id("audit")),
+        )
+
+    def insert_evaluation(other: "psycopg.Connection[Any]") -> object:
+        return run_sql(
+            other,
+            "INSERT INTO pr_risk_evaluations (id, owner_id, project_id,"
+            " repo_binding_id, pr_number, base_sha, head_sha, change_stratum,"
+            " routing_mode, stage_facts, verdict, verdict_rule_version) VALUES"
+            " (%s, %s, %s, %s, 2, %s, %s, 'x', 'SHADOW', %s, 'v', '1')",
+            (
+                make_id("riskeval"),
+                world.shared.owner,
+                project,
+                repo,
+                "a" * 40,
+                "b" * 40,
+                Jsonb({"stage0": {}}),
+            ),
+        )
+
+    error = _race(world.env, hold, insert_evaluation)
+    assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+    assert (
+        scalar(
+            world.env,
+            f"SELECT count(*) FROM pr_risk_evaluations WHERE project_id = '{project}'",
+        )
+        == 0
+    )
+
+
 def test_the_frozen_revision_literals_match_the_registry() -> None:
     assert _REVISION._AUDIT_ID_PATTERN == uids.id_pattern("audit")
+    assert _PROJECT_PURGE_REVISION._AUDIT_ID_PATTERN == uids.id_pattern("audit")
     assert _REVISION._AUDIT_ID_PATTERN == ids.id_check_sql("id", "audit").split(" ~ ")[
         1
     ].strip("'")
