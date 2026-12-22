@@ -335,8 +335,8 @@ def test_mise_extract_version_uses_the_last_matching_rule(
 
 
 def test_postgresql_test_binaries_are_locked_and_capped_below_major_19() -> None:
-    version = _assert_mise_tool_locked("github:theseus-rs/postgresql-binaries")
-    assert version.split(".")[0] == "18"
+    entry = _assert_mise_tool_locked("github:theseus-rs/postgresql-binaries")
+    assert str(entry["version"]).split(".")[0] == "18"
 
     rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))[
         "packageRules"
