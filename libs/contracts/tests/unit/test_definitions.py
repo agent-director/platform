@@ -348,6 +348,8 @@ ORDINARY_SPELLINGS = [
     "seed",
     "seed_key",
     "node_key",
+    "credential_id",
+    "credential_ref",
     "idempotency_key",
     "idempotencyKey",
     "partitionKey",

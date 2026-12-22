@@ -8,11 +8,12 @@ whether it is required. Adding an optional field is a deliberate edit: add its
 line to the table and set it in the maximal document of its kind.
 """
 
+import inspect
 import json
-from typing import Any
+from typing import Any, get_args
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 
 from contracts import (
     ENDPOINT_URL_PATTERN,
@@ -469,3 +470,60 @@ def test_refused_credential_names_match_the_pinned_lists() -> None:
         "_signature",
         "_subscription_key",
     )
+
+
+def _string_constraints(annotated: Any) -> dict[str, Any]:
+    """Return the StringConstraints of an ``Annotated[str, StringConstraints(...)]``."""
+    base, *metadata = get_args(annotated)
+    assert base is str
+    (constraints,) = [m for m in metadata if isinstance(m, StringConstraints)]
+    return {
+        "pattern": constraints.pattern,
+        "min_length": constraints.min_length,
+        "max_length": constraints.max_length,
+        "strip_whitespace": constraints.strip_whitespace,
+        "to_lower": constraints.to_lower,
+        "to_upper": constraints.to_upper,
+    }
+
+
+def test_names_imported_by_consumers_are_pinned() -> None:
+    """Consumers import these from ``contracts.definitions``; a rename or loosening breaks them."""
+    assert _string_constraints(definitions.Slug) == {
+        "pattern": r"^[a-z0-9][a-z0-9-]{0,62}$",
+        "min_length": None,
+        "max_length": None,
+        "strip_whitespace": None,
+        "to_lower": None,
+        "to_upper": None,
+    }
+    assert _string_constraints(definitions.Name) == {
+        "pattern": r"[^ \t\r\n]",
+        "min_length": None,
+        "max_length": 256,
+        "strip_whitespace": None,
+        "to_lower": None,
+        "to_upper": None,
+    }
+
+    slug = TypeAdapter(definitions.Slug)
+    assert slug.validate_python("a" * 63) == "a" * 63
+    for rejected in ("", "-a", "A", "a" * 64):
+        with pytest.raises(ValidationError):
+            slug.validate_python(rejected)
+    name = TypeAdapter(definitions.Name)
+    assert name.validate_python("x" * 256) == "x" * 256
+    for rejected in ("", " \t\r\n", "x" * 257):
+        with pytest.raises(ValidationError):
+            name.validate_python(rejected)
+
+    assert list(inspect.signature(definitions.is_forbidden_key).parameters) == ["key"]
+    assert list(inspect.signature(definitions.guard_keys_and_urls).parameters) == [
+        "value"
+    ]
+    clean = {"a": [{"b": 1}]}
+    assert definitions.guard_keys_and_urls(clean) is clean
+    with pytest.raises(ValueError, match="forbidden secret-like key"):
+        definitions.guard_keys_and_urls({"a": {"api_key": "v"}})
+    with pytest.raises(ValueError, match="URL userinfo is not allowed"):
+        definitions.guard_keys_and_urls({"u": "https://u:p@h"})
