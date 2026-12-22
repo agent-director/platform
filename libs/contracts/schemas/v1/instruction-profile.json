@@ -20,6 +20,7 @@
   "properties": {
     "body": {
       "maxLength": 65536,
+      "pattern": "[^ \\t\\r\\n]",
       "title": "Body",
       "type": "string"
     },

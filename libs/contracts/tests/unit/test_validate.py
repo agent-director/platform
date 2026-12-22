@@ -196,6 +196,10 @@ PLAIN_SCALARS = [
     ("exponent-capital", "1E5", "number"),
     ("positive-leading-point", "+.5", "number"),
     ("exponent-after-point", "5.e3", "number"),
+    ("single-letter-y", "y", "bool"),
+    ("single-letter-capital-y", "Y", "bool"),
+    ("single-letter-n", "n", "bool"),
+    ("single-letter-capital-n", "N", "bool"),
 ]
 
 
@@ -954,6 +958,32 @@ def test_quoted_number_like_strings_are_kept_as_text_and_as_keys(text: str) -> N
     assert _load_yaml(f'"{text}": 1\n'.encode()) == {text: 1}
 
 
+@pytest.mark.parametrize("text", ["1e5", "08", "yes", "2026-01-01", "y", "0o17", "-.5"])
+def test_a_definition_with_every_string_double_quoted_passes(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+) -> None:
+    # JSON writes every string, key included, in double quotes, and is YAML.
+    definition = {
+        "schema_version": 1,
+        "slug": "m",
+        "name": text,
+        "description": text,
+        "deployments": [
+            {
+                "provider": text,
+                "upstream_model": text,
+                "extra_body": {text: [text, {"nested": text}]},
+            }
+        ],
+    }
+    _write(tmp_path, {"logical_models/m.yaml": json.dumps(definition, indent=2)})
+    code, lines = _run(capsys, tmp_path)
+    assert (code, len(lines)) == (0, 1)
+    assert SUCCESS.fullmatch(lines[0])
+    loaded = _load_yaml(json.dumps(definition).encode())
+    assert loaded == definition
+
+
 def _flow_list(count: int) -> str:
     return "[" + ",".join(["0"] * count) + "]"
 
@@ -1127,7 +1157,7 @@ def test_each_missing_slug_is_reported_once_per_file(
                     "name": "A",
                     "logical_model": "m",
                     "default_tool_scope": {"tools": []},
-                    "variants": ["v", "v"],
+                    "variants": ["v"],
                 }
             ),
             "requires.yaml": _requires(logical_models=["m"]),

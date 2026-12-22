@@ -42,10 +42,12 @@
           "type": "object"
         },
         "provider": {
+          "pattern": "[^ \\t\\r\\n]",
           "title": "Provider",
           "type": "string"
         },
         "upstream_model": {
+          "pattern": "[^ \\t\\r\\n]",
           "title": "Upstream Model",
           "type": "string"
         }

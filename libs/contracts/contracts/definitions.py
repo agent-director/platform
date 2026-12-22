@@ -7,8 +7,9 @@ Schemas. The models are the authoritative definition; a JSON Schema check is a
 partial pre-check.
 
 Definitions are untrusted input. Every model rejects unknown fields, secret-like
-keys and URLs that embed credentials, and the authoring models also reject
-values shaped like well-known credentials.
+keys and URLs that embed credentials. Every definition model also rejects NUL
+and lone surrogate characters, and values shaped like well-known credentials
+unless a subclass turns the value scan off.
 """
 
 import math
@@ -59,6 +60,9 @@ _FORBIDDEN_KEY_SUFFIXES = (
     "_access_key",
     "_credentials",
 )
+_INVALID_CHARACTER = re.compile(r"[\x00\ud800-\udfff]")
+"""Matches a NUL or a lone surrogate, which no definition may contain."""
+
 _USERINFO = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#\s@]*@\S*")
 _SECRET_VALUE_PATTERNS = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
@@ -89,18 +93,18 @@ def is_forbidden_key(key: str) -> bool:
     )
 
 
-def _walk(root: object) -> Iterator[tuple[_Path, str | None, object]]:
-    """Yield ``(path, checked_key, value)`` for every node under ``root``.
+def _walk(root: object) -> Iterator[tuple[_Path, str | None, object, bool]]:
+    """Yield ``(path, key, value, checked)`` for every node under ``root``.
 
-    ``checked_key`` is the mapping key or explicitly set field name that leads to
-    the value, or None when the key is not subject to the key rule. The
-    ``inputs`` and ``outputs`` of a ``BlockContract`` instance hold JSON Schema
-    property names, so keys below them are not checked.
+    ``key`` is the mapping key or explicitly set field name that leads to the
+    value, or None. ``checked`` is False when the key is not subject to the key
+    rule: the ``inputs`` and ``outputs`` of a ``BlockContract`` instance hold
+    JSON Schema property names, so keys below them are not checked.
     """
     stack: list[tuple[_Path, str | None, object, bool]] = [(None, None, root, True)]
     while stack:
         path, key, value, checked = stack.pop()
-        yield path, key if checked else None, value
+        yield path, key, value, checked
         if isinstance(value, BaseModel):
             exempt = (
                 frozenset({"inputs", "outputs"})
@@ -136,17 +140,26 @@ def guard_keys_and_urls(value: _T) -> _T:
 
     Messages name the location and the rule, never the offending value.
     """
-    for path, key, item in _walk(value):
-        if key is not None and is_forbidden_key(key):
+    for path, key, item, checked in _walk(value):
+        if checked and key is not None and is_forbidden_key(key):
             raise ValueError(f"forbidden secret-like key at {_render_path(path)}")
         if isinstance(item, str) and _USERINFO.fullmatch(item.strip()):
             raise ValueError(f"URL userinfo is not allowed at {_render_path(path)}")
     return value
 
 
+def _reject_invalid_characters(value: object) -> None:
+    """Reject NUL and lone surrogates in any string value or mapping key."""
+    for path, key, item, _ in _walk(value):
+        if isinstance(item, str) and _INVALID_CHARACTER.search(item):
+            raise ValueError(f"invalid character at {_render_path(path)}")
+        if isinstance(key, str) and path is not None and _INVALID_CHARACTER.search(key):
+            raise ValueError(f"invalid character in a key at {_render_path(path[0])}")
+
+
 def scan_secret_values(value: object) -> None:
     """Raise ValueError when any string under ``value`` looks like a credential."""
-    for path, _, item in _walk(value):
+    for path, _, item, _ in _walk(value):
         if isinstance(item, str) and any(
             pattern.search(item) for pattern in _SECRET_VALUE_PATTERNS
         ):
@@ -190,14 +203,15 @@ class DefinitionModel(GuardedModel):
     """Base for toolkit definitions.
 
     Adds a scan of every string value for credential-shaped tokens, such as
-    access tokens and private key headers. The scan runs once, over the whole
+    access tokens and private key headers, and a check that no string or mapping
+    key holds a NUL or a lone surrogate. Both run once, over the whole
     tree, after field validation of the outermost definition and before any
     ``mode="after"`` validator declared on a subclass. A subclass validator
     must therefore not introduce new text. A definition that a ``before`` or
     field validator validates separately is not scanned on its own; it is
     covered only if it is stored in the outer definition. A subclass can set
-    ``__value_scan__`` to False to skip the scan; the key rule, URL rule and
-    length caps still apply.
+    ``__value_scan__`` to False to skip the credential scan; the key rule, URL
+    rule, character check and length caps still apply.
     """
 
     __value_scan__: ClassVar[bool] = True
@@ -214,6 +228,7 @@ class DefinitionModel(GuardedModel):
             model = handler(data)
         finally:
             _validating.reset(token)
+        _reject_invalid_characters(model)
         if cls.__value_scan__:
             scan_secret_values(model)
         return model
@@ -272,7 +287,7 @@ EndpointUrlStr = Annotated[
 
 def _require_finite(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Reject NaN and infinity, which JSON cannot hold."""
-    for path, _, item in _walk(value):
+    for path, _, item, _ in _walk(value):
         if isinstance(item, float) and not math.isfinite(item):
             raise ValueError(f"non-finite number at {_render_path(path)}")
     return value
@@ -284,13 +299,58 @@ JsonPassthrough = Annotated[_JsonObject, AfterValidator(guard_keys_and_urls)]
 """A JSON object that is passed through unchanged but still screened for secrets."""
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
-Name = Annotated[str, StringConstraints(pattern=r"[^ \t\r\n]")]
-"""A display name: at least one character other than space, tab or line breaks."""
+_NON_BLANK = r"[^ \t\r\n]"
+Name = Annotated[str, StringConstraints(pattern=_NON_BLANK)]
+"""Text with at least one character other than space, tab or line breaks."""
 
 _CommandArg = Annotated[str, Field(max_length=4096)]
-_Command = Annotated[list[_CommandArg], Field(min_length=1, max_length=64)]
+
+
+def _require_program(command: list[str]) -> list[str]:
+    if re.search(_NON_BLANK, command[0]) is None:
+        raise ValueError("the first element of command must not be blank")
+    return command
+
+
+_Command = Annotated[
+    list[_CommandArg],
+    Field(
+        min_length=1,
+        max_length=64,
+        json_schema_extra={
+            "prefixItems": [
+                {"type": "string", "pattern": _NON_BLANK, "maxLength": 4096}
+            ]
+        },
+    ),
+    AfterValidator(_require_program),
+]
 _Description = Annotated[str, Field(max_length=2048)]
 _LongText = Annotated[str, Field(max_length=65536)]
+_RequiredText = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=65536)]
+
+
+def _repeat_message(values: list[str]) -> str | None:
+    seen: set[str] = set()
+    for index, value in enumerate(values):
+        if value in seen:
+            return f"item {index} repeats an earlier item"
+        seen.add(value)
+    return None
+
+
+def _require_unique(values: list[str]) -> list[str]:
+    message = _repeat_message(values)
+    if message is not None:
+        raise ValueError(message)
+    return values
+
+
+_UniqueSlugs = Annotated[
+    list[Slug],
+    AfterValidator(_require_unique),
+    Field(json_schema_extra={"uniqueItems": True}),
+]
 
 
 def _reject_bool(value: object) -> object:
@@ -379,14 +439,14 @@ class BlockContract(DefinitionModel):
 class ToolScope(DefinitionModel):
     """The tools an agent may call."""
 
-    tools: list[str]
+    tools: list[Name]
 
 
 class ModelDeployment(DefinitionModel):
     """One upstream deployment that serves a logical model."""
 
-    provider: str
-    upstream_model: str
+    provider: Name
+    upstream_model: Name
     api_base: EndpointUrlStr | None = None
     cache_enabled: bool | None = Field(default=None, strict=True)
     extra_body: JsonPassthrough = {}
@@ -473,13 +533,22 @@ class InstructionProfileDefinition(DefinitionBase):
     """A reusable block of instruction text for one prompt category."""
 
     category: InstructionCategory = Field(strict=False)
-    body: _LongText
+    body: _RequiredText
 
 
 class VariantDefinition(DefinitionBase):
     """A prompt prefix that changes how an agent behaves."""
 
-    prompt_prefix: _LongText
+    prompt_prefix: _RequiredText
+
+
+def _require_unique_profiles(
+    attached: list[AgentInstructionProfile],
+) -> list[AgentInstructionProfile]:
+    message = _repeat_message([item.profile for item in attached])
+    if message is not None:
+        raise ValueError(message)
+    return attached
 
 
 class AgentDefinition(DefinitionBase):
@@ -487,8 +556,10 @@ class AgentDefinition(DefinitionBase):
 
     logical_model: Slug
     default_tool_scope: ToolScope
-    instruction_profiles: list[AgentInstructionProfile] = []
-    variants: list[Slug] = []
+    instruction_profiles: Annotated[
+        list[AgentInstructionProfile], AfterValidator(_require_unique_profiles)
+    ] = []
+    variants: _UniqueSlugs = []
 
 
 class BlockDefinition(DefinitionBase):
@@ -523,7 +594,7 @@ class BlockDefinition(DefinitionBase):
     inline_script: _LongText | None = None
     override_logical_model: Slug | None = None
     override_instructions: str | None = None
-    integrations: list[Slug] = []
+    integrations: _UniqueSlugs = []
 
     @model_validator(mode="after")
     def _kind_requirements(self) -> Self:

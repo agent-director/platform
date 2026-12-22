@@ -75,6 +75,12 @@ def _describe(
         if "pattern" in branch:
             pattern = branch["pattern"]
             words.append(f"pattern={_PATTERN_NAMES.get(pattern, pattern)}")
+        if "prefixItems" in branch:
+            words.append(
+                "prefixItems=" + json.dumps(branch["prefixItems"], sort_keys=True)
+            )
+        if branch.get("uniqueItems"):
+            words.append("uniqueItems")
         if "not" in branch:
             words.append(f"not-pattern={branch['not']['pattern']}")
         words += [f"{key}={branch[key]}" for key in _LIMITS if key in branch]
@@ -123,13 +129,16 @@ def field_table(name: str) -> dict[str, str]:
 
 # The exported rule that rejects IP address hosts, written out so that a change
 # to the constant is a deliberate edit here.
+FIRST_ITEM = (
+    r'prefixItems=[{"maxLength": 4096, "pattern": "[^ \\t\\r\\n]", "type": "string"}]'
+)
 IP_HOST_NOT = r"^https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
 
 PINNED: dict[str, dict[str, str]] = {
     "agent": {
         "default_tool_scope": "object required",
         "default_tool_scope.tools": "array required",
-        "default_tool_scope.tools[]": "string",
+        "default_tool_scope.tools[]": "string pattern=name",
         "description": "string maxLength=2048 nullable",
         "instruction_profiles": "array default=[]",
         "instruction_profiles[]": "object",
@@ -141,13 +150,13 @@ PINNED: dict[str, dict[str, str]] = {
         "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
-        "variants": "array default=[]",
+        "variants": "array uniqueItems default=[]",
         "variants[]": "string pattern=slug",
     },
     "block": {
         "agent": "string pattern=slug nullable",
         "block_kind": "string enum=decision,deterministic,llm required",
-        "command": "array maxItems=64 minItems=1 nullable",
+        "command": "array " + FIRST_ITEM + " maxItems=64 minItems=1 nullable",
         "command[]": "string maxLength=4096",
         "contract": "object required",
         "contract.inputs": "object required",
@@ -156,7 +165,7 @@ PINNED: dict[str, dict[str, str]] = {
         "contract.required_inputs[]": "string",
         "description": "string maxLength=2048 nullable",
         "inline_script": "string maxLength=65536 nullable",
-        "integrations": "array default=[]",
+        "integrations": "array uniqueItems default=[]",
         "integrations[]": "string pattern=slug",
         "name": "string pattern=name required",
         "override_instructions": "string nullable",
@@ -166,7 +175,7 @@ PINNED: dict[str, dict[str, str]] = {
         "workspace_mode": "string nullable",
     },
     "instruction-profile": {
-        "body": "string maxLength=65536 required",
+        "body": "string pattern=name maxLength=65536 required",
         "category": "string enum=behaviors,domain,identity,imperatives,tools required",
         "description": "string maxLength=2048 nullable",
         "name": "string pattern=name required",
@@ -180,7 +189,7 @@ PINNED: dict[str, dict[str, str]] = {
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
         "transport": "object required",
-        "transport.command": "array maxItems=64 minItems=1 nullable",
+        "transport.command": "array " + FIRST_ITEM + " maxItems=64 minItems=1 nullable",
         "transport.command[]": "string maxLength=4096",
         "transport.kind": "string enum=http,stdio required",
         "transport.url": (
@@ -196,8 +205,8 @@ PINNED: dict[str, dict[str, str]] = {
         ),
         "deployments[].cache_enabled": "boolean nullable",
         "deployments[].extra_body": "object default={}",
-        "deployments[].provider": "string required",
-        "deployments[].upstream_model": "string required",
+        "deployments[].provider": "string pattern=name required",
+        "deployments[].upstream_model": "string pattern=name required",
         "description": "string maxLength=2048 nullable",
         "name": "string pattern=name required",
         "schema_version": "integer const=1 required",
@@ -215,7 +224,7 @@ PINNED: dict[str, dict[str, str]] = {
     "variant": {
         "description": "string maxLength=2048 nullable",
         "name": "string pattern=name required",
-        "prompt_prefix": "string maxLength=65536 required",
+        "prompt_prefix": "string pattern=name maxLength=65536 required",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug required",
     },

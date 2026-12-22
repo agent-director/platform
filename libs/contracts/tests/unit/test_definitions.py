@@ -23,6 +23,8 @@ from pydantic import (
 )
 
 import contracts
+import contracts.definitions
+import contracts.validate as validate_module
 from contracts import (
     DEFINITION_KINDS,
     ENDPOINT_IP_HOST_PATTERN,
@@ -51,6 +53,7 @@ from contracts import (
     ModelDeployment,
     RequiresManifest,
     TransportKind,
+    VariantDefinition,
     WorkflowDefinition,
     WorkflowEdge,
     WorkflowNodeKind,
@@ -1217,14 +1220,32 @@ def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None
         model.model_validate({**sample, field: _CHAR * (limit + 1)})
 
 
-def test_command_accepts_an_empty_element() -> None:
-    assert AuthoredBlock.model_validate(_deterministic([""])).command == [""]
+def test_command_accepts_empty_elements_after_the_first() -> None:
+    command = ["run", "", " "]
+    assert AuthoredBlock.model_validate(_deterministic(command)).command == command
 
 
 def _stdio_integration(command: list[str]) -> dict[str, Any]:
     return SAMPLES["integrations"]() | {
         "transport": {"kind": "stdio", "command": command}
     }
+
+
+@pytest.mark.parametrize("first", ["", " ", "\t", "\r\n", "  \n "])
+@pytest.mark.parametrize("rest", [[], ["x"]])
+@pytest.mark.parametrize(
+    ("model", "build"),
+    [(AuthoredBlock, _deterministic), (AuthoredIntegration, _stdio_integration)],
+    ids=["block-command", "transport-command"],
+)
+def test_command_needs_a_first_element_that_is_not_blank(
+    model: type[BaseModel],
+    build: Callable[[list[str]], dict[str, Any]],
+    first: str,
+    rest: list[str],
+) -> None:
+    with pytest.raises(ValidationError, match="first element of command"):
+        model.model_validate(build([first, *rest]))
 
 
 @pytest.mark.parametrize(
@@ -1241,6 +1262,8 @@ def test_command_caps_apply_to_element_length_and_element_count(
         model.model_validate(build([]))
     with pytest.raises(ValidationError, match="at most 4096 characters"):
         model.model_validate(build([_CHAR * 4097]))
+    with pytest.raises(ValidationError, match="at most 4096 characters"):
+        model.model_validate(build(["x", _CHAR * 4097]))
     with pytest.raises(ValidationError, match="at most 64 items"):
         model.model_validate(build(["a"] * 65))
 
@@ -1309,6 +1332,211 @@ def test_a_deterministic_block_needs_a_command_element(model: type[BaseModel]) -
 def test_the_transport_model_needs_a_command_element() -> None:
     with pytest.raises(ValidationError, match="at least 1 item"):
         IntegrationTransport.model_validate({"kind": "stdio", "command": []})
+
+
+# Required text must hold something
+
+
+def _required_text_cases() -> list[tuple[type[BaseModel], dict[str, Any]]]:
+    agent = SAMPLES["agents"]()
+    return [
+        (
+            AuthoredLogicalModel,
+            {**SAMPLES["logical_models"](), "deployments": [_deployment(provider=" ")]},
+        ),
+        (
+            AuthoredLogicalModel,
+            {
+                **SAMPLES["logical_models"](),
+                "deployments": [_deployment(upstream_model="\n")],
+            },
+        ),
+        (AuthoredAgent, {**agent, "default_tool_scope": {"tools": ["read", ""]}}),
+        (AuthoredAgent, {**agent, "default_tool_scope": {"tools": ["\t"]}}),
+        (
+            AuthoredInstructionProfile,
+            {**SAMPLES["instruction_profiles"](), "body": " \n"},
+        ),
+        (AuthoredVariant, {**SAMPLES["variants"](), "prompt_prefix": ""}),
+    ]
+
+
+@pytest.mark.parametrize(("model", "data"), _required_text_cases())
+def test_blank_required_text_is_rejected(
+    model: type[BaseModel], data: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        model.model_validate(data)
+
+
+@pytest.mark.parametrize(("model", "data"), _required_text_cases())
+def test_blank_required_text_is_rejected_by_the_shared_models(
+    model: type[BaseModel], data: dict[str, Any]
+) -> None:
+    base = next(b for b in model.__mro__[1:] if issubclass(b, DefinitionBase))
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        base.model_validate(_bare(data))
+
+
+def test_required_text_keeps_its_length_cap_and_inline_script_may_be_blank() -> None:
+    long_body = "x" * 65536
+    assert AuthoredInstructionProfile.model_validate(
+        {**SAMPLES["instruction_profiles"](), "body": long_body}
+    )
+    with pytest.raises(ValidationError, match="at most 65536 characters"):
+        AuthoredInstructionProfile.model_validate(
+            {**SAMPLES["instruction_profiles"](), "body": long_body + "x"}
+        )
+    assert AuthoredBlock.model_validate(
+        _block(
+            block_kind="deterministic",
+            agent=None,
+            command=["run"],
+            inline_script="",
+        )
+    )
+
+
+# Repeated slugs
+
+
+def test_a_repeated_slug_in_a_list_is_rejected_with_its_position() -> None:
+    agent = {**SAMPLES["agents"](), "variants": ["a", "b", "a"]}
+    with pytest.raises(ValidationError) as info:
+        AuthoredAgent.model_validate(agent)
+    assert [e["msg"] for e in info.value.errors(include_input=False)] == [
+        "Value error, item 2 repeats an earlier item"
+    ]
+    with pytest.raises(ValidationError, match="item 1 repeats an earlier item"):
+        AuthoredBlock.model_validate(_block(integrations=["x", "x"]))
+
+
+def test_a_repeated_instruction_profile_is_rejected_whatever_its_priority() -> None:
+    profiles = [
+        {"profile": "p", "priority": 1},
+        {"profile": "q", "priority": 1},
+        {"profile": "p", "priority": 2},
+    ]
+    with pytest.raises(ValidationError) as info:
+        AuthoredAgent.model_validate(
+            {**SAMPLES["agents"](), "instruction_profiles": profiles}
+        )
+    assert [e["msg"] for e in info.value.errors(include_input=False)] == [
+        "Value error, item 2 repeats an earlier item"
+    ]
+    assert AuthoredAgent.model_validate(
+        {**SAMPLES["agents"](), "instruction_profiles": profiles[:2]}
+    )
+
+
+def test_distinct_slugs_and_repeated_workflow_references_are_accepted() -> None:
+    assert AuthoredAgent.model_validate({**SAMPLES["agents"](), "variants": ["a", "b"]})
+    workflow = {
+        **SAMPLES["workflows"](),
+        "nodes": [
+            {"key": "a", "kind": "block", "block": "same"},
+            {"key": "b", "kind": "block", "block": "same"},
+        ],
+        "edges": [{"from": "a", "to": "b"}, {"from": "a", "to": "b"}],
+    }
+    assert AuthoredWorkflow.model_validate(workflow)
+
+
+def test_unique_slug_lists_export_unique_items_without_changing_type_or_default() -> (
+    None
+):
+    for model, field in ((AuthoredAgent, "variants"), (AuthoredBlock, "integrations")):
+        prop = model.model_json_schema()["properties"][field]
+        assert prop == {
+            "default": [],
+            "items": {"pattern": "^[a-z0-9][a-z0-9-]{0,62}$", "type": "string"},
+            "title": field.capitalize(),
+            "type": "array",
+            "uniqueItems": True,
+        }
+    profiles = AuthoredAgent.model_json_schema()["properties"]["instruction_profiles"]
+    assert "uniqueItems" not in profiles
+    assert AuthoredAgent.model_validate(SAMPLES["agents"]()).variants == ["terse"]
+    assert (
+        AuthoredAgent.model_validate(
+            {k: v for k, v in SAMPLES["agents"]().items() if k != "variants"}
+        ).variants
+        == []
+    )
+
+
+# NUL and lone surrogates
+
+
+class _NoScanVariant(VariantDefinition):
+    __value_scan__ = False
+
+
+_BAD_CHARACTERS = ["\x00", "\ud800", "\udfff"]
+
+
+@pytest.mark.parametrize("model", [AuthoredVariant, _NoScanVariant])
+def test_definitions_reject_nul_in_strings_even_without_the_scan(
+    model: type[BaseModel],
+) -> None:
+    data = (
+        SAMPLES["variants"]()
+        if model is AuthoredVariant
+        else _bare(SAMPLES["variants"]())
+    )
+    with pytest.raises(ValidationError) as info:
+        model.model_validate({**data, "prompt_prefix": "a\x00b"})
+    messages = [e["msg"] for e in info.value.errors(include_input=False)]
+    assert messages == ["Value error, invalid character at prompt_prefix"]
+
+
+def test_definitions_reject_nul_in_mapping_keys() -> None:
+    deployment = _deployment(extra_body={"a": {"k\x00": 1}})
+    with pytest.raises(ValidationError) as info:
+        ModelDeployment.model_validate(deployment)
+    messages = [e["msg"] for e in info.value.errors(include_input=False)]
+    assert messages == ["Value error, invalid character in a key at extra_body.a"]
+    contract: dict[str, Any] = {
+        "inputs": {"properties": {"p\x00": {}}},
+        "outputs": {},
+    }
+    with pytest.raises(ValidationError, match="invalid character in a key at inputs"):
+        BlockContract.model_validate(contract)
+
+
+@pytest.mark.parametrize("code_point", [0xD800, 0xDFFF])
+def test_lone_surrogates_are_rejected_in_strings_and_keys(code_point: int) -> None:
+    char = chr(code_point)
+    with pytest.raises(ValidationError):
+        AuthoredVariant.model_validate({**SAMPLES["variants"](), "prompt_prefix": char})
+    with pytest.raises(ValidationError):
+        ModelDeployment.model_validate(_deployment(extra_body={char: 1}))
+
+
+def test_invalid_characters_are_checked_once_for_the_whole_tree_in_linear_time() -> (
+    None
+):
+    payload = _model_with(extra_body={"k": ["x" * 100] * 20_000})
+    started = time.perf_counter()
+    assert AuthoredLogicalModel.model_validate({**payload, "schema_version": 1})
+    assert time.perf_counter() - started < 5
+    with pytest.raises(ValidationError, match="invalid character at"):
+        AuthoredLogicalModel.model_validate(
+            {**payload, "schema_version": 1, "name": "a\x00"}
+        )
+
+
+def test_a_plain_guarded_model_does_not_check_characters() -> None:
+    class Plain(GuardedModel):
+        text: str
+
+    assert Plain.model_validate({"text": "a\x00b"}).text == "a\x00b"
+
+
+def test_the_character_pattern_is_shared_with_the_loader() -> None:
+    assert (
+        contracts.definitions._INVALID_CHARACTER is validate_module._INVALID_CHARACTER
+    )
 
 
 # Edges are written `from` on the way out as well as on the way in

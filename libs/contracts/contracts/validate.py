@@ -38,6 +38,7 @@ import yaml
 from pydantic import ValidationError
 
 from contracts.definitions import (
+    _INVALID_CHARACTER,
     _SECRET_VALUE_PATTERNS,
     DEFINITION_KINDS,
     AgentDefinition,
@@ -63,7 +64,6 @@ _BOOL_TAG = "tag:yaml.org,2002:bool"
 _INT_TAG = "tag:yaml.org,2002:int"
 _FLOAT_TAG = "tag:yaml.org,2002:float"
 
-_INVALID_CHARACTER = re.compile(r"[\x00\ud800-\udfff]")
 _BOOLEANS = frozenset({"true", "True", "TRUE", "false", "False", "FALSE"})
 _DECIMAL_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
 _DECIMAL_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
@@ -72,6 +72,8 @@ _YAML12_NUMBER = re.compile(
     r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+"
     r"|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
 )
+_BOOL_MESSAGE = "use true or false, or quote the value"
+_SINGLE_LETTER_BOOLEANS = frozenset({"y", "Y", "n", "N"})
 _NUMBER_MESSAGE = "use a plain decimal number, or quote the value"
 
 
@@ -82,7 +84,7 @@ class _LoadError(yaml.MarkedYAMLError):
 def _scalar_problem(node: yaml.ScalarNode) -> str | None:
     """Return why a scalar is refused, or None when it is acceptable.
 
-    Plain scalars that YAML 1.1 and 1.2 read differently (``yes``, ``0777``,
+    Plain scalars that YAML 1.1 and 1.2 read differently (``yes``, ``y``, ``0777``,
     ``1_000``, ``0x1f``, ``1:30``, ``.inf``) must be quoted.
     """
     value = node.value
@@ -94,11 +96,13 @@ def _scalar_problem(node: yaml.ScalarNode) -> str | None:
     if tag == _STR_TAG:
         if node.style is None and _YAML12_NUMBER.fullmatch(value):
             return _NUMBER_MESSAGE
+        if node.style is None and value in _SINGLE_LETTER_BOOLEANS:
+            return _BOOL_MESSAGE
         return None
     if len(value) > MAX_SCALAR_CHARS:
         return "non-string scalar is too long"
     if tag == _BOOL_TAG and value not in _BOOLEANS:
-        return "use true or false, or quote the value"
+        return _BOOL_MESSAGE
     if (tag == _INT_TAG and _DECIMAL_INT.fullmatch(value) is None) or (
         tag == _FLOAT_TAG and _DECIMAL_FLOAT.fullmatch(value) is None
     ):

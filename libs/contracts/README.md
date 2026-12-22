@@ -24,7 +24,7 @@ requires:
   logical_models: [platform-default]
 ```
 
-Names and collections must not be empty. A `name` needs at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment, a workflow at least one node, and a `command` (on a block or a stdio transport) at least one element. These rules apply to the shared definition models as well as the authored ones, so anything stored from a validated file can be read back. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each tool name in an agent's tool list, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, and `variants` and a block's `integrations` may not repeat a slug. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
@@ -38,11 +38,11 @@ Every definition model rejects:
 - mapping keys that name a credential, matched case-insensitively against the whole key (`token`, `secret`, `password`, `api_key`, `authorization`, `cookie`, `headers`, `private_key` and similar) or ending in `_token`, `_secret`, `_password`, `_passwd`, `_api_key`, `_apikey`, `_private_key`, `_secret_key`, `_access_key` or `_credentials`. Keys such as `node_key` and `idempotency_key` are accepted;
 - strings that are a URL with embedded credentials.
 
-Every `DefinitionModel`, authored or not, also rejects any string value that looks like a well-known credential (GitHub, AWS, Slack and API tokens, private key headers).
+Every `DefinitionModel`, authored or not, also rejects any string value that looks like a well-known credential (GitHub, AWS, Slack and API tokens, private key headers), and any string or mapping key that contains a NUL or a lone surrogate character. Only the credential scan can be switched off with `__value_scan__`.
 
 Free-form JSON values (`extra_body`, `parameter_overrides` and a block's `contract.inputs` and `contract.outputs`) must hold finite numbers: NaN and infinity cannot be stored as JSON.
 
-Property names inside a block's `contract.inputs` and `contract.outputs` are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked.
+Property names inside a block's `contract.inputs` and `contract.outputs` are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers.
 
 Limits of the guard:
 
@@ -55,7 +55,7 @@ Validation errors from these models omit the rejected input. A plain `pydantic.B
 
 `contracts.GuardedModel` is the base for models that must never carry credentials. It forbids unknown fields, rejects secret-like keys and URL userinfo at any depth, and hides rejected input from validation errors.
 
-`contracts.DefinitionModel` extends it with the value scan, a check of every string value for credential-shaped tokens. The scan runs once, over the whole tree, when the outermost `DefinitionModel` in a validation finishes, so nested definition models do not scan again. A subclass can set `__value_scan__ = False` to skip the scan, for example for data that is read back from a store; the outermost model decides for everything beneath it. The key rule, URL rule and length limits still apply. A `DefinitionModel` held inside a plain `pydantic.BaseModel` is its own outermost model and scans. A definition that a validator validates separately, and text a subclass validator adds after field validation, are not scanned.
+`contracts.DefinitionModel` extends it with a check that no string or mapping key holds a NUL or lone surrogate, and the value scan, a check of every string value for credential-shaped tokens. The scan runs once, over the whole tree, when the outermost `DefinitionModel` in a validation finishes, so nested definition models do not scan again. A subclass can set `__value_scan__ = False` to skip the credential scan, for example for data that is read back from a store; the outermost model decides for everything beneath it. The key rule, URL rule, character check and length limits still apply. A `DefinitionModel` held inside a plain `pydantic.BaseModel` is its own outermost model and scans. A definition that a validator validates separately, and text a subclass validator adds after field validation, are not scanned.
 
 `contracts.is_forbidden_key(key)` applies the key rule to one string, and `contracts.scan_secret_values(value)` runs the value scan over any object, raising `ValueError` with the location. `contracts.JsonPassthrough` types a JSON object that is kept unchanged but still screened for credential keys, URL userinfo and non-finite numbers. `contracts.enums` holds the enum values used by the models: `BlockKind`, `InstructionCategory`, `IntegrationKind`, `TransportKind` and `WorkflowNodeKind`.
 
@@ -101,10 +101,10 @@ The validator treats files as untrusted:
 
 - files over 1 MiB, symbolic links and anything other than regular `.yaml` files are rejected, as is any file or directory it does not expect. An entry it cannot inspect is reported as `cannot read`, and the rest of the tree is still checked;
 - YAML aliases, explicit tags, duplicate keys, non-string keys, keys over 256 characters, unquoted dates, text containing NUL or lone surrogate characters, nesting deeper than 64 levels and documents with more than 50,000 values are rejected;
-- plain scalars that YAML 1.1 and YAML 1.2 read differently are rejected. A boolean must be `true` or `false` (also `True`, `TRUE`, `False`, `FALSE`). An integer must be plain decimal with no leading zero, underscore, base prefix or colon, and a float must be plain decimal with a decimal point, such as `2.5`, `.5` or `5.`. An exponent is accepted only after a point and with a sign (`2.5e+3`, `2.5e-3`), so `1e5`, `1e-3`, `1.0e5` and `-.5` are refused. `.nan` and `.inf` are refused, as is a float too large to represent, such as `1.0e+999`. Text that is not a number but reads as one in YAML 1.2 (`1e5`, `0o17`, `08`) is refused unquoted as well, as a value or as a key. Non-string scalars over 64 characters are refused too;
+- plain scalars that YAML 1.1 and YAML 1.2 read differently are rejected. A boolean must be `true` or `false` (also `True`, `TRUE`, `False`, `FALSE`); unquoted `y`, `Y`, `n` and `N` are refused. An integer must be plain decimal with no leading zero, underscore, base prefix or colon, and a float must be plain decimal with a decimal point, such as `2.5`, `.5` or `5.`. An exponent is accepted only after a point and with a sign (`2.5e+3`, `2.5e-3`), so `1e5`, `1e-3`, `1.0e5` and `-.5` are refused. `.nan` and `.inf` are refused, as is a float too large to represent, such as `1.0e+999`. Text that is not a number but reads as one in YAML 1.2 (`1e5`, `0o17`, `08`) is refused unquoted as well, as a value or as a key. Non-string scalars over 64 characters are refused too;
 - rejected values are not echoed, but slugs, mapping keys and file names may appear in messages. Output is redacted, then shortened to 500 characters, then escaped, so escaping can make a line longer than 500 characters. When a location is too long, its start is replaced with `...` so the reason and the last key remain. At most 50 errors are listed per file, followed by one `and N more errors` line.
 
-Quote strings that look like numbers, dates or booleans, for example `"0123"`, `"2026-01-01"` or `"yes"`, so every YAML reader keeps them as text.
+Quote strings that look like numbers, dates or booleans, for example `"0123"`, `"2026-01-01"`, `"yes"` or `"y"`, so every YAML reader keeps them as text. A program that writes definition files must quote every string: `yaml.safe_dump` leaves text such as `1e5` or `08` unquoted, and the validator refuses the result.
 
 ## JSON Schema
 

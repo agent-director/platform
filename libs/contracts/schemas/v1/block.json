@@ -133,6 +133,13 @@
           },
           "maxItems": 64,
           "minItems": 1,
+          "prefixItems": [
+            {
+              "maxLength": 4096,
+              "pattern": "[^ \\t\\r\\n]",
+              "type": "string"
+            }
+          ],
           "type": "array"
         },
         {
@@ -178,7 +185,8 @@
         "type": "string"
       },
       "title": "Integrations",
-      "type": "array"
+      "type": "array",
+      "uniqueItems": true
     },
     "name": {
       "pattern": "[^ \\t\\r\\n]",
