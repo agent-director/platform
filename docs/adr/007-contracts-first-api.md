@@ -1,0 +1,201 @@
+# ADR 007: Contracts-First API
+
+## Status
+Proposed
+
+This record currently covers only the toolchain. The rules for the contracts themselves will be added before it is accepted. Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
+
+## Context
+The frontend and the Unified API are built separately, so both need one description of the API that is checked on each side. That description is an OpenAPI 3.1 document assembled from the Pydantic models in `libs/contracts`. Three tools have to work with it:
+
+- a generator that turns the document into TypeScript types for `apps/ui`;
+- a recorder that turns the frontend's Mock Service Worker (MSW) handlers into a Pact contract file, so the mocks and the contract cannot differ;
+- a verifier that replays the contract file against the FastAPI app. The file is committed, so no Pact broker is needed.
+
+Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compatibility table in the recorder's README lists only MSW 2 for version 4. Its package accepts MSW 2 or newer. `apps/ui` also uses TypeScript 7.0.2, whose main export no longer has the compiler API that type generators call.
+
+## Decision: Toolchain
+
+### Versions
+
+| Purpose | Package | Version |
+|---|---|---|
+| Record contracts from MSW handlers | `@pactflow/pact-msw-adapter` | 4.0.3 |
+| Verify contracts against FastAPI | `pact-python` (with `pact-python-ffi` 0.5.14.0) | 4.3.0 |
+| Generate TypeScript types | `openapi-typescript` | 7.13.0 |
+| Compiler used only by the generator | `typescript` | 5.9.3 |
+
+`apps/ui` stays on MSW 3.0.9 and TypeScript 7.0.2.
+
+### Type generator
+`openapi-typescript` runs in its own workspace package, `tools/contracts-codegen`, with its own TypeScript 5.9.3. The generated file is committed and type-checks under TypeScript 7.
+
+The other two candidates fail with TypeScript 7:
+
+- `openapi-typescript` 7.13.0 next to TypeScript 7.0.2 has an unmet peer dependency (`^5.x`). With strict peer checks off, it crashes when imported.
+- `@hey-api/openapi-ts` 0.99.0 installs next to TypeScript 7.0.2, then crashes when imported.
+
+Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `@hey-api/openapi-ts` works with TypeScript 7 and would avoid the second compiler, but we do not pin a snapshot build. We will look again when either project releases a version that supports TypeScript 7.
+
+### Merging recordings
+`node --test` runs each test file in its own process, so each file writes its own fragment. A merge script turns the fragments into one contract file. Merging is required: the raw adapter output has request ids as descriptions, empty provider states, and volatile headers, and it does not verify.
+
+Two markers drive the merge:
+
+- `x-mock-scenario-key` is a response header that every mock handler sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`.
+- `x-status` is a field on each operation in the OpenAPI document. It is `implemented` when the API has the route, and `planned` when it does not yet.
+
+The merge script:
+
+1. Reads fragments in code-unit filename order. It never uses `localeCompare`.
+2. Matches each request path to an OpenAPI path template, trying templates with fewer parameters first. A path that matches nothing is dropped with a warning.
+3. Fails if the operation named in `x-mock-scenario-key` differs from the matched `operationId`.
+4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is one of those chosen for recording.
+5. Rebuilds each interaction from an allowlist. Request headers: `content-type` and `x-platform-csrf`. Response headers: `content-type`. An empty request body is dropped. `X-Platform-CSRF` is the planned CSRF header. It replaces `X-Requested-With`, which the API checks today.
+6. Writes the description (`GET /api/me -> 200`), the provider state (`getMe:200`), and Pact specification version 3.0.0, replacing what the adapter wrote.
+7. Converts query strings to the version 3 map form.
+8. Walks the response schema next to the body and adds matching rules: a pattern for `uuid` and `date-time` values, and a type match for pagination cursors. Everything else must match exactly.
+9. Removes identical interactions, fails if two different ones share a description, sorts interactions and object keys, and writes two-space JSON with a trailing newline.
+
+### Identity headers in provider states
+Some interactions need a signed-in caller and some need none. `pact-python` cannot set a header for one interaction: `add_custom_header` applies to every request.
+
+The verifier therefore runs the FastAPI app inside a small ASGI wrapper that exists only in the tests. The handler for each provider state tells the wrapper which identity headers to add. This needs one verifier run and keeps identity headers out of the committed contract. Headers that are the same for every request, such as `Origin` and `X-Platform-CSRF`, can use `add_custom_header`.
+
+## Spike Results
+The tests ran on 2026-12-21 on macOS arm64 with Node 26.14.0, pnpm 12.27.0, and Python 3.14. All rows are runtime results. The FastAPI test app returned a different UUID, timestamp, and cursor from the recorded ones.
+
+### Recording and verification
+
+| Requirement | Evidence | Basis | Result |
+|---|---|---|---|
+| The adapter installs under the repository's pnpm supply-chain settings | 51 packages, no build-script error, no new `allowBuilds` entry | runtime | Pass |
+| The release-age rule was active in that install | A version of `msw` published the same day was refused | runtime | Control |
+| The adapter records under MSW 3 with `node --test` | 5 tests in 3 files gave 3 fragments with 1, 2, and 6 interactions | runtime | Pass |
+| Request headers, response headers, and bodies are recorded | All present, including `x-mock-scenario-key` | runtime | Pass |
+| Requests outside the URL filter are not recorded | `GET /v1/models` was left out | runtime | Pass |
+| A handler may read the request body directly | Writing fails and the whole file's fragment is lost. Reading from `request.clone()` works | runtime | Fail |
+| The merge gives the same bytes every time | 200 and 401 for one operation: 2 interactions, same hash in 3 recordings. 2xx, 404, and 422 for all operations: 5 interactions, same hash in 3 recordings. All 9 raw fragments had different hashes | runtime | Pass |
+| Different values of the same shape verify | Exit 0 for both merged files | runtime | Pass |
+| The matching rules are what make that pass | The same file without rules: exit 1 | runtime | Control |
+| A renamed response field fails | Exit 1, `Actual map is missing the following keys: login` | runtime | Pass |
+| A wrong UUID, date-time, or type fails | Exit 1 each | runtime | Pass |
+| Other values must match exactly | Exit 1, `Expected 'admin' (String) to be equal to 'viewer' (String)` | runtime | Pass |
+| An extra response field fails | Exit 0: Pact ignores it | runtime | Fail |
+| An unmerged fragment verifies | Exit 1 on `x-mock-scenario-key` | runtime | Fail (expected) |
+| Provider-state handlers run inside the test process | Setup and teardown were called for each state, on a thread that `pact-python` starts | runtime | Pass |
+| `pact-python` fits the locked Python dependencies | Resolves for Python 3.11; only `pact-python` and `pact-python-ffi` are new | runtime | Pass |
+| Example JSON embedded in a `.ts` module type-checks under TypeScript 7 | Exit 0 with the repository `tsconfig.json`; a wrong assignment gives TS2322 | runtime | Pass |
+
+### Identity per interaction
+Tested against an app that returns 401 without an identity header, with one 200 and one 401 interaction:
+
+| Requirement | Evidence | Basis | Result |
+|---|---|---|---|
+| No identity header | Exit 1, `expected 200 but was 401` | runtime | Control |
+| One static custom header | Exit 1; the 401 interaction gets 200 | runtime | Fail |
+| `add_custom_header` called from a state handler | Exit 1; the header arrives one interaction late | runtime | Fail |
+| ASGI wrapper set by the state handler | Exit 0 | runtime | Pass |
+| One verifier per state, with a filter and a static header | Exit 0. A mistyped filter would match nothing and still pass | runtime | Pass |
+| Value generated from the provider state | Exit 0, but the contract must then contain the identity header | runtime | Pass |
+
+### Type generation
+Installs used the repository's supply-chain settings plus strict peer checks, which the repository does not set.
+
+| Requirement | Evidence | Basis | Result |
+|---|---|---|---|
+| `openapi-typescript` 7.13.0 with TypeScript 7.0.2 | `ERR_PNPM_PEER_DEP_ISSUES`; with strict peers off, crashes on import | runtime | Fail |
+| `@hey-api/openapi-ts` 0.99.0 with TypeScript 7.0.2 | Installs; crashes on import | runtime | Fail |
+| `openapi-typescript` 7.13.0 with its own TypeScript 5.9.3 | Installs, generates, and type-checks under TypeScript 7, also with `skipLibCheck` off | runtime | Pass |
+| `@hey-api/openapi-ts` 0.99.0 with its own TypeScript 5.9.3 | Installs, generates, and type-checks | runtime | Pass |
+| `@hey-api/openapi-ts` `0.0.0-next-20260930190945` with TypeScript 7.0.2 | Installs, generates, and type-checks; prerelease only | runtime | Pass |
+| The generated types reject wrong values | Wrong enum member, wrong constant, and missing field each fail to compile | runtime | Pass |
+| The generated file is the same every time | Same hash in 3 runs | runtime | Pass |
+| Two TypeScript versions in one pnpm workspace | `pnpm install` and `--frozen-lockfile` both succeed | runtime | Pass |
+| A frontend-only install leaves out TypeScript 5 | `pnpm install --filter platform-ui...` installed only 7.0.2 | runtime | Pass |
+| Run the generator as the package's own binary through `pnpm exec` | `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL` | runtime | Fail |
+| Run the generator as a package script | `pnpm --filter @agent-director/contracts-codegen run generate <in> <out>` works | runtime | Pass |
+
+### Not tested
+Linux and CI runs, streamed (server-sent event) responses, the browser worker, Nx targets, the frontend image build, the adapter with the real `apps/ui` handlers, and `pact-python` inside pytest. In the merge script, three branches were written but never triggered: the unmatched path, the operation mismatch, and the shared description.
+
+### Excerpts
+One raw recorded interaction (body omitted):
+
+```json
+{"description": "86ff7c094ecd08", "providerState": "", "request": {"method": "GET", "path": "/api/me", "headers": {"accept": "*/*", "accept-encoding": "gzip, deflate", "accept-language": "*", "connection": "keep-alive", "host": "localhost", "sec-fetch-mode": "cors", "user-agent": "node"}}, "response": {"status": 401, "headers": {"content-length": "55", "content-type": "application/json", "x-mock-scenario-key": "getMe:401"}}}
+```
+
+A merged interaction (body and rules trimmed to one volatile field):
+
+```json
+{
+  "description": "GET /api/me -> 200",
+  "providerStates": [{"name": "getMe:200"}],
+  "request": {"headers": {}, "method": "GET", "path": "/api/me"},
+  "response": {
+    "body": {
+      "login": "ada@example.com",
+      "platform_role": "viewer",
+      "user_id": "0b8f8a52-6c1e-4d0f-9a55-0d5f1f6f2a11"
+    },
+    "headers": {"content-type": "application/json"},
+    "matchingRules": {
+      "body": {
+        "$.user_id": {"combine": "AND", "matchers": [{"match": "regex", "regex": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"}]}
+      }
+    },
+    "status": 200
+  }
+}
+```
+
+The two generators that fail under TypeScript 7:
+
+```text
+openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.SyntaxKind.BooleanKeyword);
+                      TypeError: Cannot read properties of undefined (reading 'createKeywordTypeNode')
+@hey-api/openapi-ts:  any: ts.SyntaxKind.AnyKeyword,
+                      TypeError: Cannot read properties of undefined (reading 'AnyKeyword')
+```
+
+## Consequences
+
+### Positive
+- The mocks the frontend develops against are the source of the contract the API is checked against.
+- The contract and the generated types are byte-stable, so a drift check can compare files.
+- No Pact broker and no provider-state endpoint are added to the deployed system.
+
+### Negative
+- The repository carries a second TypeScript version until a generator supports version 7.
+- We own the merge script, because the adapter's output cannot be verified as it is.
+- Pact ignores extra response fields and accepts a contract with nothing in it. It cannot be the only check.
+
+### Mitigations
+**For the MSW handlers:**
+
+- Read request bodies from a clone: `await request.clone().json()` or `.clone().formData()`. The adapter clones the request after the handler has run, so a direct read makes it fail and lose every interaction in that test file. This applies to multipart handlers too. It also happens on MSW 2.15.0, so an older MSW does not help.
+- Set `x-mock-scenario-key` on every response. The merge script depends on it.
+- Give each test file its own `pactOutDir`, and empty the parent folder before recording. The adapter names its file after the consumer and provider only, so test files that share a folder overwrite each other (read in its source).
+- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. The default is 200 ms. A slower request is left out of the recording, and only `verifyTest()` fails because of it (read in its source). The tests used 1000 ms.
+- Pass the adapter a silent `logger`; it logs every match by default.
+
+**For the contract verification tests:**
+
+- Assert that `len(verifier.results["interactionResults"])` equals the number of interactions in the file. An empty file, an empty directory, and a filter that matches nothing all pass, even with `set_error_on_empty_pact(enabled=True)`.
+- Create the verifier with `Verifier("unified-api", host="127.0.0.1")`. The default host is `localhost`, and a `127.0.0.1` transport then raises `ValueError`.
+- Set `PACT_DO_NOT_TRACK=true` in the Nx target and in CI. Usage reporting is on by default.
+- Give every provider state a handler. A state without one raises `KeyError`, and the verifier exits 1.
+- Make state handlers thread-safe. They run on a different thread from the test.
+- Reproduce nulls exactly. A timestamp recorded as `null` fails if the API returns a value.
+- Check for extra response fields in a separate conformance test between FastAPI and `libs/contracts`.
+
+**For the OpenAPI document and type generation:**
+
+- Mark pagination cursors in the document, so the merge script can give them a type match. The tests used a made-up `x-cursor: true`; the real marker, or a field-name rule, is still to be chosen.
+- Set `defaultNonNullable: false`. Otherwise a request field with a default becomes mandatory in TypeScript.
+- Do not declare defaults on response models. With that setting, a response field with a default becomes optional in TypeScript.
+- Avoid volatile values inside free-form maps. The merge script does not walk `additionalProperties`, so those values must match exactly.
+- Run the generator through the `generate` package script with absolute paths, because the script runs in the package directory.
+- Add the generator and compiler versions to the generated file's header. The default header has no version.
+- Expect binary fields to be typed as `string`, and `JsonValue` as `unknown`.
