@@ -2,6 +2,7 @@
 
 import re
 import shlex
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from tests.unit.test_chart_contracts import (
     pod_templates,
     render,
 )
+from tests.unit.test_scripts import ScriptHarness
 
 ROOT = Path(__file__).absolute().parents[2]
 FIRST_PARTY = "ghcr.io/agent-director/"
@@ -369,3 +371,237 @@ def test_image_pipeline_validates_with_bash_regex_not_grep() -> None:
     validations = [run for run in runs if "=~" in run]
     assert any(r"^[0-9a-f]{40}$" in run for run in validations)
     assert sum(r"^sha256:[0-9a-f]{64}$" in run for run in validations) == 2
+
+
+# --- Integration registry mode -------------------------------------------------
+
+TEST_INTEGRATION = ROOT / "tools/scripts/test-integration.sh"
+UNIT_DIGEST = "sha256:" + "ab" * 32
+CLUSTER_TOOLS = ("kubectl", "kind", "helm", "docker", "crane")
+
+
+@pytest.fixture
+def harness(tmp_path: Path) -> ScriptHarness:
+    return ScriptHarness(tmp_path)
+
+
+def registry_run(
+    harness: ScriptHarness, digests: str | None, **env: str
+) -> subprocess.CompletedProcess[str]:
+    """Run registry mode; the harness image set is the single image `unit`.
+
+    FAIL_STAGE=pytest stops a run that gets that far before the recording step,
+    which the harness cannot execute.
+    """
+    harness.env.update(
+        {"IMAGE_SOURCE": "registry", "IMAGE_TAG": "0.0.1", "FAIL_STAGE": "pytest"}
+    )
+    if digests is not None:
+        digest_file = harness.root / "digests.tsv"
+        digest_file.write_text(digests, encoding="utf-8")
+        harness.env["IMAGE_DIGESTS_FILE"] = str(digest_file)
+    harness.env.update(env)
+    return harness.run("test-integration.sh", "owned-unit")
+
+
+def cluster_calls(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if command.split(maxsplit=1)[0] in CLUSTER_TOOLS
+    ]
+
+
+def test_integration_registry_digest_validation_accepts_a_valid_file(
+    harness: ScriptHarness,
+) -> None:
+    result = registry_run(harness, f"unit\t{UNIT_DIGEST}\n")
+    # The fake mise has no crane, so the run still ends non-zero, but only after
+    # check-cluster, which is the proof that validation passed.
+    assert result.returncode != 0
+    assert any(" config view " in f" {c} " for c in cluster_calls(harness))
+    assert (
+        f"docker pull --platform linux/amd64 ghcr.io/agent-director/unit@{UNIT_DIGEST}"
+        in harness.commands
+    )
+    # IMAGE_SOURCE wins over the harness's BUILD_IMAGES=false.
+    assert not any(c.startswith("docker image inspect") for c in harness.commands)
+
+
+def test_integration_registry_digest_validation_accepts_a_file_without_final_newline(
+    harness: ScriptHarness,
+) -> None:
+    registry_run(harness, f"unit\t{UNIT_DIGEST}")
+    assert cluster_calls(harness)
+
+
+@pytest.mark.parametrize(
+    ("digests", "env", "message"),
+    [
+        (None, {}, "non-empty digest file"),
+        ("", {}, "non-empty digest file"),
+        (None, {"IMAGE_DIGESTS_FILE": "/dev/null"}, "non-empty digest file"),
+        (f"unit {UNIT_DIGEST}\n", {}, "Invalid digest file line"),
+        (f"unit\t\t{UNIT_DIGEST}\n", {}, "Invalid digest file line"),
+        (f"\tunit\t{UNIT_DIGEST}\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}\t\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}\textra\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}\r\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}\n\n", {}, "Invalid digest file line"),
+        ("unit\tsha256:abc\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST.upper()}\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}x\n", {}, "Invalid digest file line"),
+        (f"Unit\t{UNIT_DIGEST}\n", {}, "Invalid digest file line"),
+        (f"unit\t{UNIT_DIGEST}\nunit\t{UNIT_DIGEST}\n", {}, "duplicated [unit]"),
+        (f"other\t{UNIT_DIGEST}\n", {}, "missing [unit] unexpected [other]"),
+        (f"unit\t{UNIT_DIGEST}\nother\t{UNIT_DIGEST}\n", {}, "unexpected [other]"),
+        (f"unit\t{UNIT_DIGEST}\n", {"IMAGE_TAG": "local"}, "strict X.Y.Z"),
+        (f"unit\t{UNIT_DIGEST}\n", {"IMAGE_TAG": "0.0.1\n"}, "strict X.Y.Z"),
+        (f"unit\t{UNIT_DIGEST}\n", {"IMAGE_TAG": "v0.0.1"}, "strict X.Y.Z"),
+        (f"unit\t{UNIT_DIGEST}\n", {"IMAGE_TAG": "0.0"}, "strict X.Y.Z"),
+        (f"unit\t{UNIT_DIGEST}\n", {"IMAGE_PLATFORM": "linux/s390x"}, "IMAGE_PLATFORM"),
+        (
+            f"unit\t{UNIT_DIGEST}\n",
+            {"IMAGE_PLATFORM": "linux/amd64 "},
+            "IMAGE_PLATFORM",
+        ),
+    ],
+)
+def test_integration_registry_digest_validation_fails_before_any_cluster_call(
+    harness: ScriptHarness, digests: str | None, env: dict[str, str], message: str
+) -> None:
+    result = registry_run(harness, digests, **env)
+    assert result.returncode == 1, result.stderr
+    assert message in result.stderr
+    assert cluster_calls(harness) == []
+
+
+def test_integration_registry_digest_validation_rejects_a_directory(
+    harness: ScriptHarness,
+) -> None:
+    result = registry_run(harness, None, IMAGE_DIGESTS_FILE=str(harness.root))
+    assert result.returncode == 1
+    assert "non-empty digest file" in result.stderr
+    assert cluster_calls(harness) == []
+
+
+def test_integration_registry_mode_never_passes_a_credential_to_a_tool(
+    harness: ScriptHarness,
+) -> None:
+    harness.env.update({"GH_PAT": "pat-value", "GITHUB_TOKEN": "token-value"})
+    registry_run(harness, f"unit\t{UNIT_DIGEST}\n")
+    assert harness.commands
+    assert not any("-value" in command for command in harness.commands)
+
+
+def test_integration_image_source_must_be_known(harness: ScriptHarness) -> None:
+    harness.env.update({"FAIL_STAGE": "pytest", "IMAGE_SOURCE": "bogus"})
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert result.returncode == 1
+    assert "IMAGE_SOURCE must be build, local or registry" in result.stderr
+    assert cluster_calls(harness) == []
+
+
+def test_integration_deletes_stale_records_before_anything_else(
+    harness: ScriptHarness,
+) -> None:
+    records = harness.root / ".cache/integration"
+    records.mkdir(parents=True)
+    stale = [
+        "expected-ids.tsv",
+        "pods.json",
+        "node-images-owned-unit-control-plane.json",
+        "exercised-images.tsv",
+    ]
+    for name in (*stale, "unrelated.txt"):
+        (records / name).write_text("old", encoding="utf-8")
+    harness.env["IMAGE_SOURCE"] = "bogus"
+    assert harness.run("test-integration.sh", "owned-unit").returncode == 1
+    assert sorted(path.name for path in records.iterdir()) == ["unrelated.txt"]
+
+
+def test_integration_local_source_runs_the_same_commands_as_build_images_false(
+    tmp_path: Path,
+) -> None:
+    def commands(image_source: str | None) -> list[str]:
+        directory = tmp_path / (image_source or "legacy")
+        directory.mkdir()
+        harness = ScriptHarness(directory)
+        harness.env["FAIL_STAGE"] = "pytest"
+        if image_source is not None:
+            harness.env["IMAGE_SOURCE"] = image_source
+        assert harness.run("test-integration.sh", "owned-unit").returncode != 0
+        # The root and the random suffix of mktemp names differ per run, and
+        # commands in pipelines are logged in either order.
+        return sorted(
+            re.sub(r"\.[A-Za-z0-9]{8}\b", ".X", c.replace(str(directory), "<root>"))
+            for c in harness.commands
+        )
+
+    legacy = commands(None)
+    assert commands("local") == legacy
+    assert any(c.startswith("docker image inspect") for c in legacy)
+    assert any(c.startswith("kind load docker-image") for c in legacy)
+
+
+def test_integration_help_lists_the_image_environment() -> None:
+    result = subprocess.run(
+        ["/bin/bash", str(TEST_INTEGRATION), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    for name in (
+        "IMAGE_SOURCE",
+        "IMAGE_REGISTRY",
+        "IMAGE_PLATFORM",
+        "IMAGE_DIGESTS_FILE",
+    ):
+        assert name in result.stdout
+
+
+def test_integration_registry_mode_contract() -> None:
+    script = TEST_INTEGRATION.read_text(encoding="utf-8")
+    code = script.split("exit 0\nfi\n", 1)[1]
+
+    def at(fragment: str) -> int:
+        assert code.count(fragment) == 1, fragment
+        return code.index(fragment)
+
+    cleanup = at('rm -f "$INTEGRATION_DIR/expected-ids.tsv"')
+    for record in ("pods.json", "node-images-*.json", "exercised-images.tsv"):
+        assert record in code[cleanup : at("CLUSTER_NAME=${1:-")]
+    assert cleanup < at("set -m")
+    check_cluster = at('run_owned "$ROOT/tools/scripts/deploy.sh" check-cluster')
+    for message in (
+        "IMAGE_DIGESTS_FILE must name a non-empty digest file",
+        "Invalid digest file line",
+        "digest file names differ from discovered images",
+        "IMAGE_TAG must be a strict X.Y.Z version",
+        "IMAGE_PLATFORM must be linux/amd64 or linux/arm64",
+    ):
+        assert at(message) < check_cluster
+    assert at("IMAGE_PLATFORM=${IMAGE_PLATFORM:-linux/amd64}") < check_cluster
+    assert 'docker pull --platform "$IMAGE_PLATFORM" "$reference" < /dev/null' in code
+    assert 'reference="$IMAGE_REGISTRY/$name@$(digest_for "$name")"' in code
+    assert (
+        'crane manifest --platform "$IMAGE_PLATFORM" "$reference"'
+        " | run jq -r .config.digest"
+    ) in code
+    assert "GH_PAT" not in code
+    assert "GITHUB_TOKEN" not in code
+    # Recording follows the suite in every mode; only registry mode compares it with
+    # the pulled digests.
+    suite = at("pytest tests/integration/")
+    assert suite < at('get pods -A -o json > "$INTEGRATION_DIR/pods.json"')
+    assert suite < at(
+        'crictl images -o json > "$INTEGRATION_DIR/node-images-$node.json"'
+    )
+    assert at("crictl images -o json") < at("release.py exercised")
+    assert '--extra-image "$CADDY_IMAGE"' in code
+    assert '> "$INTEGRATION_DIR/exercised-images.tsv"' in code
+    assert (
+        'if [[ "$IMAGE_SOURCE" == registry ]]; then '
+        'EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi'
+    ) in code

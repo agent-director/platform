@@ -1197,3 +1197,447 @@ def test_first_parent_lists_the_chain_newest_first(repo: Path) -> None:
     assert chain[0] == head(repo)
     assert chain[1] == main_commit
     assert len(chain) == 3
+
+
+# --- exercised ---------------------------------------------------------------
+
+EXERCISED_NAMES = ["ateapi", "caddy-tailscale", "relay", "unified-api"]
+REGISTRY = "ghcr.io/agent-director"
+
+
+def digest_of(char: str) -> str:
+    return "sha256:" + char * 64
+
+
+# kind names a loaded image import-<date>@sha256:<synthetic>; the digest is neither
+# the index digest nor the config digest.
+IMPORT_ID = "docker.io/library/import-2026-12-21@sha256:" + "5" * 64
+ATEAPI_CONFIG = digest_of("a")
+
+
+@pytest.fixture
+def exercised_root(tmp_path: Path) -> Path:
+    for name in EXERCISED_NAMES:
+        write(tmp_path, f"images/{name}/Dockerfile", DOCKERFILE)
+    return tmp_path
+
+
+def container(image: str, image_id: str) -> dict[str, str]:
+    return {"name": "c", "image": image, "imageID": image_id}
+
+
+def write_json(root: Path, name: str, data: object) -> Path:
+    write(root, name, json.dumps(data))
+    return root / name
+
+
+def write_pods(
+    root: Path,
+    containers: Sequence[dict[str, str]],
+    init_containers: Sequence[dict[str, str]] = (),
+) -> Path:
+    status = {
+        "containerStatuses": list(containers),
+        "initContainerStatuses": list(init_containers),
+    }
+    return write_json(root, "pods.json", {"items": [{"status": status}]})
+
+
+def write_node(
+    root: Path, entries: Sequence[tuple[str, Sequence[str]]], name: str = "node.json"
+) -> Path:
+    images = [
+        {"id": config, "repoDigests": list(references)}
+        for config, references in entries
+    ]
+    return write_json(root, name, {"images": images})
+
+
+def write_expected(root: Path, **digests: str) -> Path:
+    lines = "".join(f"{name}\t{value}\n" for name, value in digests.items())
+    write(root, "expected.tsv", lines)
+    return root / "expected.tsv"
+
+
+def run_exercised(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    pods: Path,
+    *nodes: Path,
+    expected: Path | None = None,
+    extra: Sequence[str] = (),
+) -> tuple[int, dict[str, str], str]:
+    argv = ["exercised", "--pods", str(pods)]
+    for node in nodes:
+        argv += ["--node-images", str(node)]
+    if expected is not None:
+        argv += ["--expected", str(expected)]
+    for image in extra:
+        argv += ["--extra-image", image]
+    capsys.readouterr()
+    code = release.main(argv, root=root)
+    captured = capsys.readouterr()
+    rows = dict(line.split("\t") for line in captured.out.splitlines())
+    return code, rows, captured.err
+
+
+def ateapi_run(root: Path, image_id: str = IMPORT_ID) -> tuple[Path, Path, Path]:
+    pods = write_pods(root, [container(f"{REGISTRY}/ateapi:0.0.1", image_id)])
+    node = write_node(root, [(ATEAPI_CONFIG, [image_id])])
+    return pods, node, write_expected(root, ateapi=ATEAPI_CONFIG)
+
+
+def test_exercised_lists_every_definition_in_order(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected
+    )
+    assert (code, err) == (0, "")
+    assert list(rows.items()) == [
+        ("ateapi", "exercised"),
+        ("caddy-tailscale", "not-exercised"),
+        ("relay", "not-exercised"),
+        ("unified-api", "not-exercised"),
+    ]
+    assert len(rows) == len(release.images_at(WorkingTree(exercised_root)))
+
+
+def test_exercised_resolves_an_import_image_id_through_the_node_list(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    other = write_node(
+        exercised_root,
+        [(digest_of("b"), ["docker.io/library/other@sha256:" + "6" * 64])],
+        "other.json",
+    )
+    code, rows, _ = run_exercised(
+        exercised_root, capsys, pods, other, node, expected=expected
+    )
+    assert code == 0
+    assert rows["ateapi"] == "exercised"
+
+
+def test_exercised_matches_a_bare_image_id_against_the_node_image_id(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_pods(
+        exercised_root, [container(f"{REGISTRY}/ateapi:0.0.1", ATEAPI_CONFIG)]
+    )
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [])])
+    expected = write_expected(exercised_root, ateapi=ATEAPI_CONFIG)
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert (code, rows["ateapi"]) == (0, "exercised")
+
+
+def test_exercised_rejects_a_config_digest_that_is_not_the_expected_one(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, _ = ateapi_run(exercised_root)
+    expected = write_expected(exercised_root, ateapi=digest_of("c"))
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected
+    )
+    assert code == 1
+    assert rows == {}
+    assert err.startswith("release: ateapi: running image ")
+    assert err.count("\n") == 1
+
+
+def test_exercised_rejects_an_image_id_missing_from_the_node_list(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, _, expected = ateapi_run(exercised_root)
+    unrelated = write_node(exercised_root, [(digest_of("d"), [])])
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, unrelated, expected=expected
+    )
+    assert code == 1
+    assert rows == {}
+    assert "ateapi: image ID" in err
+
+
+def test_exercised_without_expected_does_not_resolve_image_ids(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, _, _ = ateapi_run(exercised_root)
+    unrelated = write_node(exercised_root, [(digest_of("d"), [])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, unrelated)
+    assert (code, rows["ateapi"]) == (0, "exercised")
+
+
+def test_exercised_requires_an_expected_digest_for_every_running_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, _ = ateapi_run(exercised_root)
+    expected = write_expected(exercised_root, relay=digest_of("e"))
+    code, _, err = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert code == 1
+    assert "ateapi: no expected digest" in err
+
+
+def test_exercised_skips_a_container_that_has_not_started(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_pods(
+        exercised_root,
+        [
+            container(f"{REGISTRY}/ateapi:0.0.1", ""),
+            container(f"{REGISTRY}/relay:0.0.1", IMPORT_ID),
+        ],
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert code == 0
+    assert (rows["ateapi"], rows["relay"]) == ("not-exercised", "exercised")
+
+
+def test_exercised_counts_a_started_init_container(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_pods(
+        exercised_root, [], [container(f"{REGISTRY}/unified-api:0.0.1", IMPORT_ID)]
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert (code, rows["unified-api"]) == (0, "exercised")
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        f"{REGISTRY}/unified-api:0.0.1",
+        f"{REGISTRY}/unified-api@{digest_of('1')}",
+        f"{REGISTRY}/unified-api:0.0.1@{digest_of('1')}",
+        "docker.io/library/unified-api:0.0.1",
+    ],
+)
+def test_exercised_maps_every_first_party_spelling_of_an_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str], image: str
+) -> None:
+    pods = write_pods(exercised_root, [container(image, IMPORT_ID)])
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert (code, rows["unified-api"]) == (0, "exercised")
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "docker.io/library/postgres:18",
+        "quay.io/other/unified-api:0.0.1",
+        "ghcr.io/other-org/unified-api:0.0.1",
+        f"{REGISTRY}/unified-api/extra:0.0.1",
+        f"{REGISTRY}/not-an-image:0.0.1",
+        "unified-api:0.0.1",
+        "sha256:" + "1" * 64,
+        "",
+    ],
+)
+def test_exercised_ignores_images_that_are_not_first_party_definitions(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str], image: str
+) -> None:
+    pods = write_pods(
+        exercised_root,
+        [container(image, IMPORT_ID), container(f"{REGISTRY}/relay:0.0.1", IMPORT_ID)],
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert code == 0
+    assert [name for name, state in rows.items() if state == "exercised"] == ["relay"]
+
+
+def test_exercised_marks_extra_images_without_looking_at_pods(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    code, rows, _ = run_exercised(
+        exercised_root,
+        capsys,
+        pods,
+        node,
+        expected=expected,
+        extra=[f"{REGISTRY}/caddy-tailscale:0.0.1", "docker.io/library/postgres:18"],
+    )
+    assert code == 0
+    assert rows["caddy-tailscale"] == "exercised"
+    assert rows["relay"] == "not-exercised"
+
+
+@pytest.mark.parametrize("with_pods", [True, False])
+@pytest.mark.parametrize(
+    "extra", ["docker.io/library/postgres:18", f"{REGISTRY}/caddy-tailscale:0.0.1"]
+)
+def test_exercised_fails_when_no_pod_ran_a_first_party_image(
+    exercised_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    with_pods: bool,
+    extra: str,
+) -> None:
+    # The caller always passes the caddy image, so it must not hide a broken mapping.
+    containers = [container("docker.io/library/postgres:18", IMPORT_ID)]
+    pods = write_pods(exercised_root, containers if with_pods else [])
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, err = run_exercised(exercised_root, capsys, pods, node, extra=[extra])
+    assert (code, rows) == (1, {})
+    assert err.startswith("release: no first-party image ran")
+
+
+def test_exercised_requires_the_same_config_on_every_node(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    other = write_node(exercised_root, [(digest_of("b"), [IMPORT_ID])], "other.json")
+    code, _, err = run_exercised(
+        exercised_root, capsys, pods, node, other, expected=expected
+    )
+    assert code == 1
+    assert "two different image IDs" in err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ateapi\n",
+        f"ateapi {ATEAPI_CONFIG}\n",
+        f"ateapi\t\t{ATEAPI_CONFIG}\n",
+        f"ateapi\t{ATEAPI_CONFIG}\textra\n",
+        f"ateapi\t{ATEAPI_CONFIG}\n\n",
+        f"ateapi\t{ATEAPI_CONFIG}\nateapi\t{ATEAPI_CONFIG}\n",
+        "ateapi\tsha256:abc\n",
+        f"Bad_Name\t{ATEAPI_CONFIG}\n",
+    ],
+)
+def test_exercised_rejects_a_malformed_expected_file(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    pods, node, _ = ateapi_run(exercised_root)
+    write(exercised_root, "expected.tsv", text)
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=exercised_root / "expected.tsv"
+    )
+    assert (code, rows) == (1, {})
+    assert err.startswith("release: ")
+    assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{", '{"a": 1, "a": 2}'])
+def test_exercised_rejects_unreadable_pod_and_node_files(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str], content: str
+) -> None:
+    pods, node, _ = ateapi_run(exercised_root)
+    bad = exercised_root / "bad.json"
+    bad.write_text(content)
+    assert run_exercised(exercised_root, capsys, bad, node)[0] == 1
+    assert run_exercised(exercised_root, capsys, pods, bad)[0] == 1
+    assert run_exercised(exercised_root, capsys, pods, exercised_root / "none")[0] == 1
+
+
+def test_exercised_escapes_untrusted_image_text_in_errors(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    evil = "ateapi:0.0.1\n::error::injected"
+    pods = write_pods(
+        exercised_root,
+        [container(f"{REGISTRY}/{evil}", IMPORT_ID + "\n::error::id")],
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    expected = write_expected(exercised_root, ateapi=digest_of("f"))
+    code, _, err = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert code == 1
+    assert err.count("\n") == 1
+    assert "\\n::error::id" in err
+
+
+def test_exercised_reads_what_a_kind_node_really_reports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The shapes below come from a real run on a kind node (containerd).
+
+    A loaded image's imageID is usually its bare image ID, but some carry an
+    import-<date> repo digest instead; the image field is the docker.io/library
+    alias either way. Third-party pods show a bare
+    sha256 as their image and a repo digest as their imageID. mcp-server and relay
+    are the same image, so one ID carries both names.
+    """
+    for name in ("ateapi", "frontend", "mcp-server", "relay", "unified-api"):
+        write(tmp_path, f"images/{name}/Dockerfile", DOCKERFILE)
+    frontend, placeholder, api = digest_of("1"), digest_of("2"), digest_of("3")
+    pods = write_pods(
+        tmp_path,
+        [
+            container("docker.io/library/frontend:0.0.0", frontend),
+            container("docker.io/library/unified-api:0.0.0", api),
+            container("docker.io/library/ateapi:0.0.0", IMPORT_ID),
+            container("docker.io/library/relay:0.0.0", placeholder),
+            container(digest_of("4"), "ghcr.io/berriai/litellm@" + digest_of("5")),
+        ],
+    )
+    node = write_json(
+        tmp_path,
+        "node.json",
+        {
+            "images": [
+                {
+                    "id": config,
+                    "repoTags": [f"docker.io/library/{name}:0.0.0"],
+                    "repoDigests": [],
+                    "size": "1",
+                    "uid": None,
+                    "username": "",
+                    "spec": None,
+                    "pinned": False,
+                }
+                for config, name in (
+                    (frontend, "frontend"),
+                    (placeholder, "relay"),
+                    (api, "unified-api"),
+                )
+            ]
+            + [
+                {
+                    "id": ATEAPI_CONFIG,
+                    "repoTags": ["docker.io/library/ateapi:0.0.0"],
+                    "repoDigests": [IMPORT_ID],
+                },
+                {
+                    "id": digest_of("4"),
+                    "repoTags": [],
+                    "repoDigests": ["ghcr.io/berriai/litellm@" + digest_of("5")],
+                },
+            ]
+        },
+    )
+    expected = write_expected(
+        tmp_path,
+        ateapi=ATEAPI_CONFIG,
+        frontend=frontend,
+        **{"mcp-server": placeholder},
+        relay=placeholder,
+        **{"unified-api": api},
+    )
+    code, rows, err = run_exercised(tmp_path, capsys, pods, node, expected=expected)
+    assert (code, err) == (0, "")
+    assert rows == {
+        "ateapi": "exercised",
+        "frontend": "exercised",
+        "mcp-server": "not-exercised",
+        "relay": "exercised",
+        "unified-api": "exercised",
+    }
+
+
+def test_exercised_flags_are_required_and_node_images_repeat() -> None:
+    parser = release.build_parser()
+    args = parser.parse_args(
+        ["exercised", "--pods", "p", "--node-images", "a", "--node-images", "b"]
+    )
+    assert args.node_images == [Path("a"), Path("b")]
+    assert args.expected is None
+    assert args.extra_image == []
+    for argv in (["exercised"], ["exercised", "--pods", "p"]):
+        with pytest.raises(SystemExit) as raised:
+            parser.parse_args(argv)
+        assert raised.value.code == 2

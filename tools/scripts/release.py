@@ -27,6 +27,8 @@ from typing import Any, Literal, Protocol, cast
 ROOT = Path(__file__).resolve().parents[2]
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA40 = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+REGISTRY = "ghcr.io/agent-director"
 
 # Chart values must be in exactly this form (unquoted version, quoted appVersion);
 # the captured group is the value, so a bump replaces only it.
@@ -474,6 +476,8 @@ def apply_bump(base: tuple[int, int, int], level: Bump) -> str:
 
 
 class ImagesModule(Protocol):
+    IMAGE_NAME: re.Pattern[str]
+
     def image_definitions_from(
         self, dockerfiles: Iterable[tuple[str, str]]
     ) -> list[dict[str, str]]: ...
@@ -527,6 +531,95 @@ def build_matrix(root: Path, after: str, before: str | None) -> list[dict[str, s
             f"{len(entries)} build entries exceed the limit of {MAX_MATRIX_ENTRIES}"
         )
     return entries
+
+
+# --- Exercised images -------------------------------------------------------
+
+# kind names an image it loaded from the local Docker store docker.io/library/<name>.
+LOCAL_ALIAS = "docker.io/library/"
+
+
+def as_object(value: object) -> dict[str, Any]:
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def as_objects(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        as_object(item) for item in cast(list[object], value) if isinstance(item, dict)
+    ]
+
+
+def as_text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        return load_json_object(str(path), path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def image_name(reference: str) -> str | None:
+    """The name of a first-party image reference, or of kind's alias for it."""
+    for prefix in (f"{REGISTRY}/", LOCAL_ALIAS):
+        if reference.startswith(prefix):
+            name = re.split(r"[:@]", reference[len(prefix) :], maxsplit=1)[0]
+            return name if images_module().IMAGE_NAME.fullmatch(name) else None
+    return None
+
+
+def started_images(pods: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(image, imageID)`` of every container and init container that has started."""
+    found: list[tuple[str, str]] = []
+    for pod in as_objects(pods.get("items")):
+        status = as_object(pod.get("status"))
+        for key in ("containerStatuses", "initContainerStatuses"):
+            for container in as_objects(status.get(key)):
+                image_id = as_text(container.get("imageID"))
+                if image_id:
+                    found.append((as_text(container.get("image")), image_id))
+    return found
+
+
+def node_config_digests(files: Sequence[Path]) -> dict[str, str]:
+    """Map every node image reference to its config digest.
+
+    A pod's ``imageID`` is either one of the image's ``repoDigests`` or, on a Docker
+    runtime, the image ID itself, so both are keys.
+    """
+    resolved: dict[str, str] = {}
+    for file in files:
+        for entry in as_objects(read_json_object(file).get("images")):
+            config = as_text(entry.get("id"))
+            if DIGEST.fullmatch(config) is None:
+                raise ReleaseError(f"{file}: an image has no sha256 ID")
+            references = [config, *map(as_text, entry.get("repoDigests") or [])]
+            for reference in references:
+                if resolved.setdefault(reference, config) != config:
+                    raise ReleaseError(f"{reference} has two different image IDs")
+    return resolved
+
+
+def read_expected_digests(path: Path) -> dict[str, str]:
+    """Parse ``name<TAB>sha256:<config digest>`` lines."""
+    expected: dict[str, str] = {}
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        name, tab, digest = line.partition("\t")
+        if (
+            not tab
+            or images_module().IMAGE_NAME.fullmatch(name) is None
+            or DIGEST.fullmatch(digest) is None
+            or name in expected
+        ):
+            raise ReleaseError(f"{path}: invalid or duplicate line {line!r}")
+        expected[name] = digest
+    return expected
 
 
 # --- Commands ---------------------------------------------------------------
@@ -647,6 +740,39 @@ def command_build_matrix(args: argparse.Namespace, root: Path, runner: Runner) -
     return 0
 
 
+def command_exercised(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    names = [image["name"] for image in images_at(WorkingTree(root))]
+    expected = read_expected_digests(args.expected) if args.expected else None
+    config_digests = node_config_digests(args.node_images)
+    exercised: set[str] = set()
+    for image, image_id in started_images(read_json_object(args.pods)):
+        name = image_name(image)
+        if name is None or name not in names:
+            continue
+        if expected is not None:
+            config = config_digests.get(image_id)
+            if config is None:
+                raise ReleaseError(f"{name}: image ID {image_id} is not on any node")
+            if name not in expected:
+                raise ReleaseError(f"{name}: no expected digest")
+            if config != expected[name]:
+                raise ReleaseError(
+                    f"{name}: running image {config} is not the expected {expected[name]}"
+                )
+        exercised.add(name)
+    # Checked before the extra images, which would hide a broken pod mapping: the
+    # caller always passes one, and no pod would then reach the digest comparison.
+    if not exercised:
+        raise ReleaseError("no first-party image ran")
+    for reference in args.extra_image:
+        name = image_name(reference)
+        if name is not None and name in names:
+            exercised.add(name)
+    for name in names:
+        print(f"{name}\t{'exercised' if name in exercised else 'not-exercised'}")
+    return 0
+
+
 def sha_argument(text: str) -> str:
     if SHA40.fullmatch(text) is None:
         raise argparse.ArgumentTypeError(
@@ -706,6 +832,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="build only AFTER, without reading history (shallow clones)",
     )
     matrix.set_defaults(run=command_build_matrix)
+
+    exercised = commands.add_parser(
+        "exercised", help="list which images ran in the integration cluster (TSV)"
+    )
+    exercised.add_argument(
+        "--pods", type=Path, required=True, help="`kubectl get pods -A -o json`"
+    )
+    exercised.add_argument(
+        "--node-images",
+        type=Path,
+        action="append",
+        required=True,
+        help="`crictl images -o json` of a node; repeat for every node",
+    )
+    exercised.add_argument(
+        "--expected",
+        type=Path,
+        help="name<TAB>config digest lines; a running image must match",
+    )
+    exercised.add_argument(
+        "--extra-image",
+        action="append",
+        default=[],
+        help="an image the tests use outside the cluster; repeatable",
+    )
+    exercised.set_defaults(run=command_exercised)
     return parser
 
 
