@@ -1,5 +1,6 @@
 """Security gate controls use nonfunctional values assembled only at runtime."""
 
+import fnmatch
 import functools
 import hashlib
 import json
@@ -205,15 +206,21 @@ def _assert_mise_tool_locked(tool_name: str, root: Path = ROOT) -> dict[str, Any
     entry = entries[0]
     assert isinstance(entry, dict)
     assert _bare_version(entry["version"]) == _bare_version(version), tool_name
+    # mise resolves a locked tool by the exact pin string, `v` prefix included.
+    assert version in entry["specifiers"], tool_name
     return entry
 
 
-def _write_mise_pin(root: Path, tool_name: str, pinned: str, locked: str) -> None:
+def _write_mise_pin(
+    root: Path, tool_name: str, pinned: str, locked: str, specifier: str
+) -> None:
     (root / "mise.toml").write_text(
         f'[tools]\n"{tool_name}" = "{pinned}"\n', encoding="utf-8"
     )
     (root / "mise.lock").write_text(
-        f'[[tools."{tool_name}"]]\nversion = "{locked}"\n', encoding="utf-8"
+        f'[[tools."{tool_name}"]]\nversion = "{locked}"\n'
+        f'specifiers = ["{specifier}"]\n',
+        encoding="utf-8",
     )
 
 
@@ -230,46 +237,95 @@ def _write_mise_pin(root: Path, tool_name: str, pinned: str, locked: str) -> Non
 def test_mise_lock_check_accepts_equivalent_version_prefixes(
     tmp_path: Path, tool_name: str, pinned: str, locked: str
 ) -> None:
-    _write_mise_pin(tmp_path, tool_name, pinned, locked)
+    _write_mise_pin(tmp_path, tool_name, pinned, locked, specifier=pinned)
     assert _assert_mise_tool_locked(tool_name, tmp_path)["version"] == locked
 
 
 @pytest.mark.parametrize(
-    ("pinned", "locked"),
+    ("pinned", "locked", "specifier"),
     [
-        ("1.10.2", "1.9.1"),
-        ("v1.10.2", "1.9.1"),
-        ("v1.10.2", "1.10.20"),
-        ("vv1.10.2", "1.10.2"),
-        ("version-1.10.2", "1.10.2"),
+        ("1.10.2", "1.9.1", "1.10.2"),
+        ("v1.10.2", "1.9.1", "v1.10.2"),
+        ("v1.10.2", "1.10.20", "v1.10.2"),
+        ("vv1.10.2", "1.10.2", "vv1.10.2"),
+        ("version-1.10.2", "1.10.2", "version-1.10.2"),
+        ("1.10.2", "1.10.2", "v1.10.2"),
+        ("v1.10.2", "1.10.2", "1.10.2"),
     ],
 )
-def test_mise_lock_check_rejects_different_versions(
-    tmp_path: Path, pinned: str, locked: str
+def test_mise_lock_check_rejects_unlocked_pins(
+    tmp_path: Path, pinned: str, locked: str, specifier: str
 ) -> None:
-    _write_mise_pin(tmp_path, "github:temporalio/cli", pinned, locked)
+    _write_mise_pin(tmp_path, "github:temporalio/cli", pinned, locked, specifier)
     with pytest.raises(AssertionError, match="github:temporalio/cli"):
         _assert_mise_tool_locked("github:temporalio/cli", tmp_path)
 
 
-def test_renovate_writes_bare_versions_for_mise_github_release_tools() -> None:
-    renovate = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
-    rules = [
-        rule
-        for rule in renovate["packageRules"]
-        if rule.get("matchManagers") == ["mise"] and "extractVersion" in rule
+def _mise_extract_version(rules: list[dict[str, Any]], tool_name: str) -> str | None:
+    """Return the last extractVersion that Renovate applies to a mise tool.
+
+    A rule without a name matcher applies to every tool. Rules that select by
+    `matchPackageNames` alone are not modelled.
+    """
+    patterns = [
+        rule["extractVersion"]
+        for rule in rules
+        if "extractVersion" in rule
+        and "mise" in rule.get("matchManagers", ["mise"])
+        and "github-releases" in rule.get("matchDatasources", ["github-releases"])
+        and any(
+            re.search(name[1:-1], tool_name)
+            if name.startswith("/")
+            else fnmatch.fnmatchcase(tool_name, name)
+            for name in rule.get(
+                "matchDepNames", [] if "matchPackageNames" in rule else ["*"]
+            )
+        )
     ]
-    assert len(rules) == 1
-    assert rules[0]["matchDatasources"] == ["github-releases"]
-    assert rules[0]["matchDepNames"] == ["betterleaks", "/^github:/"]
-    extract = re.compile(rules[0]["extractVersion"].replace("(?<", "(?P<"))
-    for tag, expected in (
-        ("v1.10.2", "1.10.2"),
-        ("18.7.0", "18.7.0"),
-        ("v2.0.0-rc.1", "2.0.0-rc.1"),
-    ):
-        match = extract.search(tag)
-        assert match is not None and match.group("version") == expected
+    return patterns[-1] if patterns else None
+
+
+def test_renovate_writes_bare_versions_for_mise_github_release_tools() -> None:
+    rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))[
+        "packageRules"
+    ]
+    mise_tools = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    github_tools = [name for name in mise_tools["tools"] if name.startswith("github:")]
+    assert github_tools
+    for tool_name in ("betterleaks", *github_tools):
+        pattern = _mise_extract_version(rules, tool_name)
+        assert pattern is not None, tool_name
+        extract = re.compile(pattern.replace("(?<", "(?P<"))
+        for tag, expected in (
+            ("v1.10.2", "1.10.2"),
+            ("18.7.0", "18.7.0"),
+            ("v2.0.0-rc.1", "2.0.0-rc.1"),
+        ):
+            match = extract.search(tag)
+            assert match is not None, (tool_name, tag)
+            assert match.group("version") == expected, tool_name
+    assert _mise_extract_version(rules, "jq") is None
+
+
+@pytest.mark.parametrize(
+    ("selector", "applies"),
+    [
+        ({}, True),
+        ({"matchDepNames": ["*"]}, True),
+        ({"matchDepNames": ["/^github:/"]}, True),
+        ({"matchDepNames": ["jq"]}, False),
+        ({"matchManagers": ["asdf"]}, False),
+    ],
+)
+def test_mise_extract_version_uses_the_last_matching_rule(
+    selector: dict[str, Any], applies: bool
+) -> None:
+    rules = [
+        {"matchDepNames": ["github:temporalio/cli"], "extractVersion": "first"},
+        {**selector, "extractVersion": "last"},
+    ]
+    expected = "last" if applies else "first"
+    assert _mise_extract_version(rules, "github:temporalio/cli") == expected
 
 
 def test_dev_temporal_makefile_target_binds_loopback() -> None:

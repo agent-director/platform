@@ -162,7 +162,7 @@
     },
     {
       "description": [
-        "Renovate reads raw GitHub release tags for these mise tools and would write 'v1.2.3' over a bare '1.2.3' pin; strip the prefix so mise.toml pins stay bare. Other mise tools already have their own version extraction, so do not widen this to every github-releases tool (jq tags are 'jq-1.8.2')."
+        "Renovate reads raw GitHub release tags for these mise tools and would write 'v1.2.3' over a bare '1.2.3' pin; strip the prefix so mise.toml pins stay bare. Other mise tools either have their own version extraction or publish bare tags, so do not widen this to every github-releases tool (it would replace the 'jq-' extraction for jq)."
       ],
       "matchManagers": [
         "mise"
