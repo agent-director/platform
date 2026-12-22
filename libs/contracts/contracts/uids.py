@@ -64,6 +64,9 @@ FIRST_PARTY_PREFIXES: Mapping[str, str] = MappingProxyType(
         "instance": "inst",
         "workspace": "ws",
         "attestation": "attest",
+        "bundle": "bundle",
+        "break_glass_token": "bgtoken",
+        "break_glass_session": "bgsess",
     }
 )
 """Entity to prefix for every entity the platform stores."""
@@ -164,3 +167,10 @@ JobId = Annotated[str, StringConstraints(pattern=_alias("job"))]
 InstanceId = Annotated[str, StringConstraints(pattern=_alias("instance"))]
 WorkspaceId = Annotated[str, StringConstraints(pattern=_alias("workspace"))]
 AttestationId = Annotated[str, StringConstraints(pattern=_alias("attestation"))]
+BundleId = Annotated[str, StringConstraints(pattern=_alias("bundle"))]
+BreakGlassTokenId = Annotated[
+    str, StringConstraints(pattern=_alias("break_glass_token"))
+]
+BreakGlassSessionId = Annotated[
+    str, StringConstraints(pattern=_alias("break_glass_session"))
+]

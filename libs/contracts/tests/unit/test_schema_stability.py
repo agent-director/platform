@@ -518,6 +518,9 @@ FIRST_PARTY_SNAPSHOT = {
     "instance": "inst",
     "workspace": "ws",
     "attestation": "attest",
+    "bundle": "bundle",
+    "break_glass_token": "bgtoken",
+    "break_glass_session": "bgsess",
 }
 EXTERNAL_PROXY_SNAPSHOT = {
     "gh": "gh",

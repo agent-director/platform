@@ -120,6 +120,7 @@ source = { editable = "libs/db" }
 dependencies = [
     { name = "agent-director-contracts" },
     { name = "alembic" },
+    { name = "cuid2" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -141,6 +142,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'ops'", specifier = "==1.45.0" },
     { name = "botocore", marker = "extra == 'ops'", specifier = "==1.45.0" },
     { name = "cryptography", marker = "extra == 'ops'", specifier = "==51.0.1" },
+    { name = "cuid2", specifier = "==3.1.0" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.10" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "pyrage", marker = "extra == 'ops'", specifier = "==1.4.0" },
@@ -793,6 +795,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e3/73/6503028a2105194d139a463e6b9c5586ace65ba6fb8120852e444a1a1c15/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_aarch64.whl", hash = "sha256:113c0b44fd338759c34f3abeb13e702f1eafba3208ab17657a837871ce6be955", size = 4841127, upload-time = "2026-12-04T04:10:33.062Z" },
     { url = "https://files.pythonhosted.org/packages/76/4c/828e5e5b73593ed694896aaaa5ee532883529090932f6e1704169b56da0b/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_x86_64.whl", hash = "sha256:1f4ade0139eedcecb3777744c75b200b1886ca5d039f817030f5b6f49fdc40b8", size = 4878349, upload-time = "2026-12-04T04:10:34.726Z" },
     { url = "https://files.pythonhosted.org/packages/e5/b7/c528a77e13748c9cca7c23a270e5bd7400ef3697cf0951b768ffab254d3a/cryptography-51.0.1-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:8d0835ab911560fe3f05a7788962702100bdc7a0673448f9079fe1daf5218a80", size = 3930455, upload-time = "2026-12-04T04:10:36.457Z" },
+]
+
+[[package]]
+name = "cuid2"
+version = "3.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b7/c7/7f415361c516b3bbc4a8b062758528b347ee4375283ecef6e2b31903d0c2/cuid2-3.1.0.tar.gz", hash = "sha256:ea5a8d2a6ad97f297cdd8fc6d9589abdfecc6c352b792311df870a9b63c5f72c", size = 18660, upload-time = "2026-11-22T19:35:31.207Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c1/58/87f378c06cf5f53eaf2438da8cdc49bd6c33fb485e058b8352106b4f607c/cuid2-3.1.0-py3-none-any.whl", hash = "sha256:ac71086ef838eb6c56082286f4b57d4e03340698b29662fa51a95f3138a2c3f3", size = 19392, upload-time = "2026-11-22T19:35:29.411Z" },
 ]
 
 [[package]]

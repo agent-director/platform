@@ -390,8 +390,8 @@ $body$
 # revision that creates them must reconcile these column names with its schema.
 _AUDIT_INSERT = """
   INSERT INTO public.audit_events
-    (owner_id, event_type, actor_kind, surface, project_id, details)
-  VALUES (v_owner, {event}, 'system', 'cli', p_project_id,
+    (id, owner_id, event_type, actor_kind, surface, project_id, details)
+  VALUES (p_audit_id, v_owner, {event}, 'system', 'cli', p_project_id,
           jsonb_build_object({details}, 'reason', p_reason, 'session_user', session_user));
 """
 
@@ -410,13 +410,15 @@ _REASON_GUARD = """
 
 
 def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> None:
-    """(Re)create ``agent_director_purge_project(p_project_id, p_reason)``.
+    """(Re)create ``agent_director_purge_project(p_project_id, p_reason, p_audit_id)``.
 
     ``ordered_tables`` is an explicit, foreign-key-safe list (children before
     parents, ending with ``projects``) that each revision freezes as a literal,
     so an old revision always re-renders identically. Every table except
     ``projects`` is filtered by ``project_id``; ``projects`` by ``id``. The audit
-    row takes its ``owner_id`` from the project, read before anything is deleted.
+    row takes its ``owner_id`` from the project, read before anything is deleted,
+    and its ``id`` from the caller's ``p_audit_id`` (the ``audit_events.id``
+    CHECK rejects a malformed one, which rolls the whole purge back).
 
     The body names columns of tables that later revisions create (``projects``
     with ``owner_id`` and ``state``, and ``audit_events``); the revision that
@@ -455,9 +457,9 @@ def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> Non
     _render_purge_function(
         op,
         name=PURGE_PROJECT_FUNCTION,
-        parameters="p_project_id uuid, p_reason text",
+        parameters="p_project_id text, p_reason text, p_audit_id text",
         declarations=(
-            "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n  v_owner uuid;"
+            "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n  v_owner text;"
         ),
         statements=statements,
         result="v_deleted",
@@ -465,12 +467,15 @@ def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> Non
 
 
 def create_purge_runs_function(op: Any) -> None:
-    """(Re)create ``agent_director_purge_runs_before(p_project_id, p_before, p_reason)``.
+    """(Re)create ``agent_director_purge_runs_before``.
+
+    The signature is ``(p_project_id, p_before, p_reason, p_audit_id)``.
 
     Deletes the project's runs that ended before ``p_before`` together with
     their events. A run referenced by a phase transition or a decision, or that
     is the parent of a run that is kept, is kept as well, and the count of kept
-    candidates is reported. The audit row takes its ``owner_id`` from the project.
+    candidates is reported. The audit row takes its ``owner_id`` from the project
+    and its ``id`` from the caller's ``p_audit_id``.
 
     The body names columns of tables that later revisions create (``runs``,
     ``run_events``, ``phase_transitions``, ``decisions``, ``projects``,
@@ -481,7 +486,7 @@ def create_purge_runs_function(op: Any) -> None:
         _REASON_GUARD
         + _OWNER_LOOKUP
         + """
-  SELECT coalesce(array_agg(r.id), ARRAY[]::uuid[]) INTO v_ids
+  SELECT coalesce(array_agg(r.id), ARRAY[]::text[]) INTO v_ids
     FROM public.runs AS r
     WHERE r.project_id = p_project_id
       AND r.ended_at IS NOT NULL
@@ -490,7 +495,7 @@ def create_purge_runs_function(op: Any) -> None:
       AND NOT EXISTS (SELECT 1 FROM public.decisions AS d WHERE d.run_id = r.id);
   v_candidates := cardinality(v_ids);
   LOOP
-    SELECT coalesce(array_agg(x.id), ARRAY[]::uuid[]) INTO v_next
+    SELECT coalesce(array_agg(x.id), ARRAY[]::text[]) INTO v_next
       FROM unnest(v_ids) AS x(id)
       WHERE NOT EXISTS (
         SELECT 1 FROM public.runs AS c
@@ -516,11 +521,13 @@ def create_purge_runs_function(op: Any) -> None:
     _render_purge_function(
         op,
         name=PURGE_RUNS_FUNCTION,
-        parameters="p_project_id uuid, p_before timestamptz, p_reason text",
+        parameters=(
+            "p_project_id text, p_before timestamptz, p_reason text, p_audit_id text"
+        ),
         declarations=(
             "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n"
-            "  v_ids uuid[];\n  v_next uuid[];\n  v_candidates integer;\n"
-            "  v_owner uuid;"
+            "  v_ids text[];\n  v_next text[];\n  v_candidates integer;\n"
+            "  v_owner text;"
         ),
         statements=statements,
         result=(

@@ -195,6 +195,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
     dist_map = _dist_to_top_level_modules()
     stdlib = set(sys.stdlib_module_names)
     assert "alembic" in dist_map["alembic"]
+    assert "cuid2" in dist_map["cuid2"]
     assert "ruamel" in dist_map["ruamel-yaml"]
 
     packages = (

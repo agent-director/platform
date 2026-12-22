@@ -33,7 +33,7 @@ def upgrade() -> None:
         )
     version = bind.execute(sa.text("SHOW server_version_num")).scalar_one()
     if int(version) < 180000:
-        raise RuntimeError("PostgreSQL 18+ required (uuidv7() is not available)")
+        raise RuntimeError("PostgreSQL 18+ required")
 
     app = helpers.app_role()
     probe = helpers.probe_role()
@@ -59,9 +59,6 @@ def upgrade() -> None:
         )
     )
     op.execute(sa.text(helpers.reject_mutation_function_sql(owner)))
-
-    if bind.execute(sa.text("SELECT uuidv7()")).scalar_one() is None:
-        raise RuntimeError("PostgreSQL 18+ required (uuidv7() returned NULL)")
 
 
 def downgrade() -> None:

@@ -1,7 +1,6 @@
-"""Base metadata, naming convention, mixins, and the UUIDv7 generator."""
+"""Base metadata, naming convention, and mixins."""
 
-import uuid
-from datetime import UTC, datetime
+import re
 from typing import Any, cast
 
 import pytest
@@ -12,6 +11,7 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    Text,
     UniqueConstraint,
     Uuid,
     inspect,
@@ -22,21 +22,21 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from agent_director_db import base
 from agent_director_db.base import (
     NAMING_CONVENTION,
     Base,
     ImportProvenance,
     OwnerScoped,
+    PrefixedIdPrimaryKey,
     Seeded,
     Timestamps,
-    UUIDPrimaryKey,
     Versioned,
     mixin_table_args,
-    uuid7,
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.enums import TextEnum
+from agent_director_db.ids import make_id
+from contracts import uids
 
 PG = postgresql.dialect()
 
@@ -47,11 +47,11 @@ class _TestBase(DeclarativeBase):
 
 class _Users(_TestBase):
     __tablename__ = "users"
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
 class _Widget(
-    UUIDPrimaryKey,
+    PrefixedIdPrimaryKey,
     OwnerScoped,
     Timestamps,
     Versioned,
@@ -59,7 +59,7 @@ class _Widget(
     ImportProvenance,
     _TestBase,
 ):
-    __tablename__ = "widgets"
+    __tablename__ = "tasks"
 
 
 def _table(model: type[Any]) -> Table:
@@ -125,71 +125,67 @@ def test_overlong_constraint_name_is_truncated_deterministically() -> None:
     assert constraint_name.startswith("ck_a_table_with_a_rather_long_name_a_check")
 
 
-def test_uuidv7_uses_the_standard_library_when_present(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sentinel = uuid.UUID(int=(7 << 76) | (0b10 << 62) | 1)
-    monkeypatch.setattr(uuid, "uuid7", lambda: sentinel, raising=False)
-    assert uuid7() == sentinel
-
-
-def test_uuidv7_falls_back_to_vendored_generator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delattr(uuid, "uuid7", raising=False)
-    value = uuid7()
-    assert value.version == 7
-    assert value.variant == uuid.RFC_4122
-
-
-def test_vendored_uuidv7_layout_and_randomness_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delattr(uuid, "uuid7", raising=False)
-    calls: list[int] = []
-
-    def fake_urandom(size: int) -> bytes:
-        calls.append(size)
-        return b"\xff" * size
-
-    monkeypatch.setattr(base.os, "urandom", fake_urandom)
-    monkeypatch.setattr(base.time, "time_ns", lambda: 1_700_000_000_123 * 1_000_000)
-    value = uuid7()
-
-    assert calls == [10]
-    assert value.int >> 80 == 1_700_000_000_123
-    assert value.version == 7
-    assert value.variant == uuid.RFC_4122
-    assert value.int & ((1 << 62) - 1) == (1 << 62) - 1
-    assert (value.int >> 64) & 0xFFF == 0xFFF
-
-
-def test_vendored_uuidv7_is_time_ordered_across_milliseconds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delattr(uuid, "uuid7", raising=False)
-    stamps = iter([1_000, 2_000, 3_000])
-    monkeypatch.setattr(base.time, "time_ns", lambda: next(stamps) * 1_000_000)
-    values = [uuid7() for _ in range(3)]
-    assert values == sorted(values)
-    assert len({value.int for value in values}) == 3
-
-
-def test_vendored_generator_matches_current_time() -> None:
-    before = int(datetime.now(UTC).timestamp() * 1000)
-    value = base._vendored_uuid7()
-    after = int(datetime.now(UTC).timestamp() * 1000)
-    assert before - 1 <= value.int >> 80 <= after + 1
-
-
-def test_uuid_primary_key_defaults_to_version_7_uuids() -> None:
+def test_prefixed_id_primary_key_defaults_to_ids_matching_the_pattern() -> None:
     column = _table(_Widget).c.id
     assert column.primary_key
+    assert isinstance(column.type, Text)
     assert column.default is not None
     generated = cast(Any, column.default).arg(None)
-    assert generated.version == 7
-    assert column.server_default is not None
-    assert str(cast(Any, column.server_default).arg) == "uuidv7()"
+    assert re.fullmatch(uids.id_pattern("task"), generated)
+    assert column.server_default is None
+    check = next(
+        c
+        for c in _table(_Widget).constraints
+        if isinstance(c, CheckConstraint) and c.name == "ck_tasks_id_format"
+    )
+    assert str(check.sqltext) == f"id ~ '{uids.id_pattern('task')}'"
+
+
+def test_prefixed_id_primary_key_requires_a_registered_prefix() -> None:
+    class _LocalBase(DeclarativeBase):
+        metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+    with pytest.raises(TypeError, match="id_prefix"):
+
+        class _NoPrefix(PrefixedIdPrimaryKey, _LocalBase):
+            __tablename__ = "no_prefix"
+
+    with pytest.raises(ValueError, match="unregistered id prefix"):
+
+        class _BadPrefix(PrefixedIdPrimaryKey, _LocalBase):
+            __tablename__ = "bad_prefix"
+            id_prefix = "nope"
+
+    class _Override(PrefixedIdPrimaryKey, _LocalBase):
+        __tablename__ = "unmapped_table"
+        id_prefix = "mem"
+
+    assert _table(_Override).c.id.default is not None
+
+
+def test_a_mapped_table_with_a_mismatched_prefix_is_refused() -> None:
+    class _LocalBase(DeclarativeBase):
+        metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+    with pytest.raises(ValueError, match="differs from the prefix"):
+
+        class _Mismatch(PrefixedIdPrimaryKey, _LocalBase):
+            __tablename__ = "tasks"
+            id_prefix = "run"
+
+    class _Same(PrefixedIdPrimaryKey, _LocalBase):
+        __tablename__ = "tasks"
+        id_prefix = "task"
+
+    class _Binding(PrefixedIdPrimaryKey, _LocalBase):
+        __tablename__ = "project_agent_bindings"
+
+    check = next(
+        c
+        for c in _table(_Binding).constraints
+        if isinstance(c, CheckConstraint) and c.name
+    )
+    assert "^binding-" in str(check.sqltext)
 
 
 def test_owner_scoped_adds_indexed_non_null_fk_to_users() -> None:
@@ -197,8 +193,8 @@ def test_owner_scoped_adds_indexed_non_null_fk_to_users() -> None:
     assert column.nullable is False
     foreign_key = next(iter(column.foreign_keys))
     assert foreign_key.target_fullname == "users.id"
-    assert any(index.name == "ix_widgets_owner_id" for index in _table(_Widget).indexes)
-    assert "CONSTRAINT fk_widgets_owner_id_users FOREIGN KEY(owner_id)" in _ddl(
+    assert any(index.name == "ix_tasks_owner_id" for index in _table(_Widget).indexes)
+    assert "CONSTRAINT fk_tasks_owner_id_users FOREIGN KEY(owner_id)" in _ddl(
         _table(_Widget)
     )
 
@@ -220,23 +216,25 @@ def test_versioned_uses_version_column_for_optimistic_locking() -> None:
 def test_mixin_constraints_are_merged_with_convention_names() -> None:
     ddl = _ddl(_table(_Widget))
     for name in (
-        "ck_widgets_seed_all_or_none",
-        "ck_widgets_origin_values",
-        "ck_widgets_origin_batch_consistent",
+        "ck_tasks_seed_all_or_none",
+        "ck_tasks_origin_values",
+        "ck_tasks_origin_batch_consistent",
+        "ck_tasks_import_batch_id_format",
+        "ck_tasks_id_format",
     ):
         assert f"CONSTRAINT {name} CHECK" in ddl
-    assert len(mixin_table_args(_Widget)) == 3
+    assert len(mixin_table_args(_Widget)) == 5
 
 
 def test_mixin_constraints_follow_only_the_mixins_in_use() -> None:
     class _LocalBase(DeclarativeBase):
         metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
-    class _OnlySeeded(UUIDPrimaryKey, Seeded, _LocalBase):
-        __tablename__ = "only_seeded"
+    class _OnlySeeded(PrefixedIdPrimaryKey, Seeded, _LocalBase):
+        __tablename__ = "blocks"
 
     names = {c.name for c in _table(_OnlySeeded).constraints if c.name}
-    assert "ck_only_seeded_seed_all_or_none" in names
+    assert "ck_blocks_seed_all_or_none" in names
     assert not any("origin" in str(name) for name in names)
 
 
@@ -269,7 +267,7 @@ def test_mixins_enforce_constraints_in_postgresql(db_env: Any) -> None:
     metadata = _TestBase.metadata
     try:
         metadata.create_all(engine)
-        owner = uuid.uuid4()
+        owner = make_id("user")
         with Session(engine) as session:
             session.add(_Users(id=owner))
             widget = _Widget(owner_id=owner)
@@ -277,30 +275,30 @@ def test_mixins_enforce_constraints_in_postgresql(db_env: Any) -> None:
             session.commit()
             assert widget.version == 1
             assert widget.origin == "native"
-            assert widget.id.version == 7
+            assert re.fullmatch(uids.id_pattern("task"), widget.id)
             widget.seed_key = "k"
             widget.seed_version = "1"
             widget.seed_content_hash = "h"
             session.commit()
             assert widget.version == 2
-        with engine.connect() as connection:
-            server_id = connection.execute(text("SELECT uuidv7()")).scalar_one()
-            assert server_id.version == 7
         for statement in (
-            "INSERT INTO widgets (owner_id, seed_key) VALUES (:o, 'only-key')",
-            "INSERT INTO widgets (owner_id, origin) VALUES (:o, 'bogus')",
-            "INSERT INTO widgets (owner_id, origin) VALUES (:o, 'import')",
-            "INSERT INTO widgets (owner_id, import_batch_id) VALUES (:o, :b)",
+            "INSERT INTO tasks (id, owner_id, seed_key) VALUES (:i, :o, 'only-key')",
+            "INSERT INTO tasks (id, owner_id, origin) VALUES (:i, :o, 'bogus')",
+            "INSERT INTO tasks (id, owner_id, origin) VALUES (:i, :o, 'import')",
+            "INSERT INTO tasks (id, owner_id, import_batch_id) VALUES (:i, :o, :b)",
         ):
             with pytest.raises(IntegrityError), engine.begin() as connection:
-                connection.execute(text(statement), {"o": owner, "b": uuid.uuid4()})
+                connection.execute(
+                    text(statement),
+                    {"i": make_id("task"), "o": owner, "b": make_id("import")},
+                )
         with engine.begin() as connection:
             connection.execute(
                 text(
-                    "INSERT INTO widgets (owner_id, origin, import_batch_id) "
-                    "VALUES (:o, 'import', :b)"
+                    "INSERT INTO tasks (id, owner_id, origin, import_batch_id) "
+                    "VALUES (:i, :o, 'import', :b)"
                 ),
-                {"o": owner, "b": uuid.uuid4()},
+                {"i": make_id("task"), "o": owner, "b": make_id("import")},
             )
     finally:
         metadata.drop_all(engine)
@@ -324,12 +322,12 @@ def test_text_enum_check_renders_a_convention_named_constraint() -> None:
 @pytest.mark.parametrize(
     "statement",
     [
-        "INSERT INTO widgets (owner_id, seed_version) VALUES (:o, 'v')",
-        "INSERT INTO widgets (owner_id, seed_content_hash) VALUES (:o, 'h')",
-        "INSERT INTO widgets (owner_id, seed_key, seed_version) VALUES (:o, 'k', 'v')",
-        "INSERT INTO widgets (owner_id, seed_key, seed_content_hash) VALUES (:o, 'k', 'h')",
-        "INSERT INTO widgets (owner_id, seed_version, seed_content_hash) VALUES (:o, 'v', 'h')",
-        "INSERT INTO widgets (owner_id, origin, import_batch_id) VALUES (:o, 'native', :b)",
+        "INSERT INTO tasks (id, owner_id, seed_version) VALUES (:i, :o, 'v')",
+        "INSERT INTO tasks (id, owner_id, seed_content_hash) VALUES (:i, :o, 'h')",
+        "INSERT INTO tasks (id, owner_id, seed_key, seed_version) VALUES (:i, :o, 'k', 'v')",
+        "INSERT INTO tasks (id, owner_id, seed_key, seed_content_hash) VALUES (:i, :o, 'k', 'h')",
+        "INSERT INTO tasks (id, owner_id, seed_version, seed_content_hash) VALUES (:i, :o, 'v', 'h')",
+        "INSERT INTO tasks (id, owner_id, origin, import_batch_id) VALUES (:i, :o, 'native', :b)",
     ],
 )
 def test_partial_seed_and_native_with_batch_are_rejected(
@@ -339,11 +337,14 @@ def test_partial_seed_and_native_with_batch_are_rejected(
     metadata = _TestBase.metadata
     try:
         metadata.create_all(engine)
-        owner = uuid.uuid4()
+        owner = make_id("user")
         with engine.begin() as connection:
             connection.execute(text("INSERT INTO users (id) VALUES (:o)"), {"o": owner})
         with pytest.raises(IntegrityError), engine.begin() as connection:
-            connection.execute(text(statement), {"o": owner, "b": uuid.uuid4()})
+            connection.execute(
+                text(statement),
+                {"i": make_id("task"), "o": owner, "b": make_id("import")},
+            )
     finally:
         metadata.drop_all(engine)
         engine.dispose()
@@ -354,22 +355,21 @@ def test_fully_seeded_and_fully_unseeded_rows_are_accepted(db_env: Any) -> None:
     metadata = _TestBase.metadata
     try:
         metadata.create_all(engine)
-        owner = uuid.uuid4()
+        owner = make_id("user")
         with engine.begin() as connection:
             connection.execute(text("INSERT INTO users (id) VALUES (:o)"), {"o": owner})
             connection.execute(
-                text("INSERT INTO widgets (owner_id) VALUES (:o)"), {"o": owner}
+                text("INSERT INTO tasks (id, owner_id) VALUES (:i, :o)"),
+                {"i": make_id("task"), "o": owner},
             )
             connection.execute(
                 text(
-                    "INSERT INTO widgets (owner_id, seed_key, seed_version,"
-                    " seed_content_hash) VALUES (:o, 'k', 'v', 'h')"
+                    "INSERT INTO tasks (id, owner_id, seed_key, seed_version,"
+                    " seed_content_hash) VALUES (:i, :o, 'k', 'v', 'h')"
                 ),
-                {"o": owner},
+                {"i": make_id("task"), "o": owner},
             )
-            count = connection.execute(
-                text("SELECT count(*) FROM widgets")
-            ).scalar_one()
+            count = connection.execute(text("SELECT count(*) FROM tasks")).scalar_one()
         assert count == 2
     finally:
         metadata.drop_all(engine)

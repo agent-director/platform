@@ -10,6 +10,7 @@ from typing import Any
 import alembic.command
 import psycopg
 import psycopg.errors
+import psycopg.sql
 import pytest
 from _migration_support import (
     ConnectionOp,
@@ -38,7 +39,9 @@ import agent_director_db.models  # noqa: F401
 from agent_director_db import migrate
 from agent_director_db.base import NAMING_CONVENTION, Base
 from agent_director_db.engine import create_sync, require_head
+from agent_director_db.ids import make_id
 from agent_director_db.migrations import helpers
+from contracts import uids
 
 
 def _error_of(env: Mapping[str, str], statement: str) -> psycopg.Error:
@@ -393,22 +396,25 @@ def test_purge_project_requires_the_projects_table_last() -> None:
     assert op.statements == []
 
 
-OWNER = "00000000-0000-0000-0000-0000000000c3"
+OWNER = "user-c" + "0" * 23
 
 
 def _create_purge_fixture_tables(connection: "psycopg.Connection[Any]") -> None:
     connection.execute(
-        "CREATE TABLE public.projects (id uuid primary key, "
-        "owner_id uuid NOT NULL, state text NOT NULL)"
+        "CREATE TABLE public.projects (id text primary key, "
+        "owner_id text NOT NULL, state text NOT NULL)"
     )
     connection.execute(
         "CREATE TABLE public.child (id serial primary key, "
-        "project_id uuid NOT NULL REFERENCES public.projects (id))"
+        "project_id text NOT NULL REFERENCES public.projects (id))"
     )
     connection.execute(
-        "CREATE TABLE public.audit_events (id serial primary key, "
-        "owner_id uuid NOT NULL, event_type text, "
-        "actor_kind text, surface text, project_id uuid, details jsonb)"
+        psycopg.sql.SQL(
+            "CREATE TABLE public.audit_events (id text primary key "
+            "CHECK (id ~ {pattern}), "
+            "owner_id text NOT NULL, event_type text, "
+            "actor_kind text, surface text, project_id text, details jsonb)"
+        ).format(pattern=psycopg.sql.Literal(uids.id_pattern("audit")))
     )
 
 
@@ -424,10 +430,8 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
         helpers.create_purge_project_function(op, ["child", "projects"])
     engine.dispose()
 
-    archived, active = (
-        "00000000-0000-0000-0000-0000000000a1",
-        "00000000-0000-0000-0000-0000000000b2",
-    )
+    archived, active = "project-a" + "0" * 23, "project-b" + "0" * 23
+    audit_id = make_id("audit")
     with connect(migrated_db.owner) as connection:
         connection.execute(
             "INSERT INTO public.projects VALUES "
@@ -441,29 +445,42 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
 
     denied = _error_of(
         migrated_db.app,
-        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')",
+        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup', '{audit_id}')",
     )
     assert isinstance(denied, psycopg.errors.InsufficientPrivilege)
     probe_denied = _error_of(
         migrated_db.probe,
-        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')",
+        f"SELECT public.agent_director_purge_project('{archived}', 'cleanup', '{audit_id}')",
     )
     assert isinstance(probe_denied, psycopg.errors.InsufficientPrivilege)
 
     on_active = _error_of(
         migrated_db.owner,
-        f"SELECT public.agent_director_purge_project('{active}', 'cleanup')",
+        f"SELECT public.agent_director_purge_project('{active}', 'cleanup', '{audit_id}')",
     )
     assert "project must be archived" in str(on_active)
     no_reason = _error_of(
         migrated_db.owner,
-        f"SELECT public.agent_director_purge_project('{archived}', ' ')",
+        f"SELECT public.agent_director_purge_project('{archived}', ' ', '{audit_id}')",
     )
     assert "reason is required" in str(no_reason)
 
+    wrong_prefix = "user-" + audit_id.split("-", 1)[1]
+    for bad_audit_id in (wrong_prefix, "audit-short", ""):
+        rejected = _error_of(
+            migrated_db.owner,
+            "SELECT public.agent_director_purge_project("
+            f"'{archived}', 'cleanup', '{bad_audit_id}')",
+        )
+        assert isinstance(rejected, psycopg.errors.CheckViolation)
+    assert scalar(migrated_db.owner, "SELECT count(*) FROM public.child") == 2
+    assert scalar(migrated_db.owner, "SELECT count(*) FROM public.projects") == 2
+    assert scalar(migrated_db.owner, "SELECT count(*) FROM public.audit_events") == 0
+
     with connect(migrated_db.owner, autocommit=False) as connection:
         deleted = connection.execute(
-            f"SELECT public.agent_director_purge_project('{archived}', 'cleanup')"
+            "SELECT public.agent_director_purge_project(%s, 'cleanup', %s)",
+            (archived, audit_id),
         ).fetchone()
         assert deleted is not None
         assert deleted[0] == [
@@ -474,10 +491,10 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
             "SELECT current_setting('agent_director.purge', true)"
         ).fetchone() == ("off",)
         details = connection.execute(
-            "SELECT details->>'reason', details->>'session_user', owner_id::text "
+            "SELECT details->>'reason', details->>'session_user', owner_id, id "
             "FROM public.audit_events WHERE event_type = 'db.purge_project'"
         ).fetchone()
-        assert details == ("cleanup", "platform", OWNER)
+        assert details == ("cleanup", "platform", OWNER, audit_id)
         connection.commit()
     assert scalar(migrated_db.owner, "SELECT count(*) FROM public.child") == 1
     assert scalar(migrated_db.owner, "SELECT count(*) FROM public.projects") == 1
@@ -494,6 +511,33 @@ def test_a_leaked_purge_setting_is_inert_for_the_app_role(migrated_db: DbEnv) ->
         connection.execute("SELECT set_config('agent_director.purge', 'on', true)")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             connection.execute("DELETE FROM public.ledger")
+
+
+def test_purge_functions_have_the_audit_id_signatures(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        op = ConnectionOp(connection)
+        helpers.create_purge_project_function(op, ["projects"])
+        helpers.create_purge_runs_function(op)
+    engine.dispose()
+    signatures = {
+        name: scalar(
+            migrated_db.owner,
+            "SELECT pg_get_function_identity_arguments(oid) FROM pg_proc "
+            f"WHERE proname = '{name}'",
+        )
+        for name in (
+            "agent_director_purge_project",
+            "agent_director_purge_runs_before",
+        )
+    }
+    assert signatures == {
+        "agent_director_purge_project": "p_project_id text, p_reason text, p_audit_id text",
+        "agent_director_purge_runs_before": (
+            "p_project_id text, p_before timestamp with time zone, "
+            "p_reason text, p_audit_id text"
+        ),
+    }
 
 
 def test_purge_functions_parse(migrated_db: DbEnv) -> None:

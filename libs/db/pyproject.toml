@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "agent-director-contracts",
     "alembic==1.20.1",
+    "cuid2==3.1.0",
     "psycopg[binary]==3.3.10",
     "pydantic==2.14.4",
     "sqlalchemy[asyncio]==2.1.10",

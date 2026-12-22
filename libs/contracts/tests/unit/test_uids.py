@@ -47,6 +47,25 @@ def test_there_is_one_alias_per_first_party_entity() -> None:
     assert patterns == expected
 
 
+@pytest.mark.parametrize(
+    ("alias", "entity", "prefix"),
+    [
+        ("BundleId", "bundle", "bundle"),
+        ("BreakGlassTokenId", "break_glass_token", "bgtoken"),
+        ("BreakGlassSessionId", "break_glass_session", "bgsess"),
+    ],
+)
+def test_unmapped_entities_have_their_prefix_and_alias(
+    alias: str, entity: str, prefix: str
+) -> None:
+    assert uids.FIRST_PARTY_PREFIXES[entity] == prefix
+    assert _pattern(ALIASES[alias]) == uids.id_pattern(prefix)
+    adapter = TypeAdapter(ALIASES[alias])
+    assert adapter.validate_python(f"{prefix}-{BODY}") == f"{prefix}-{BODY}"
+    with pytest.raises(ValidationError):
+        adapter.validate_python(f"user-{BODY}")
+
+
 @pytest.mark.parametrize("name", sorted(ALIASES))
 def test_alias_pattern_is_the_registered_id_pattern(name: str) -> None:
     pattern = _pattern(ALIASES[name])

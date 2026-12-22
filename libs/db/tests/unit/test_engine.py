@@ -146,13 +146,12 @@ def test_engines_ping_and_hide_parameters() -> None:
     assert async_engine.sync_engine.hide_parameters is True
 
 
-def test_fixture_server_runs_postgresql_18_and_supports_uuidv7(
-    db_env: Any, pg_server: Any
-) -> None:
+def test_fixture_server_runs_postgresql_18(db_env: Any, pg_server: Any) -> None:
     assert pg_server.host == "127.0.0.1"
     engine = create_sync(db_env.owner)
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT uuidv7()")).scalar_one() is not None
+        version = connection.execute(text("SHOW server_version_num")).scalar_one()
+        assert int(version) >= 180000
         assert (
             connection.execute(text("SELECT current_user")).scalar_one() == "platform"
         )

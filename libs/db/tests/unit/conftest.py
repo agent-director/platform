@@ -299,9 +299,7 @@ def pg_server(request: pytest.FixtureRequest) -> PgServer:
     with _admin_connection(server.port) as connection:
         row = connection.execute("SHOW server_version_num").fetchone()
         assert row is not None
-        assert int(row[0]) >= 180000, (
-            f"PostgreSQL 18 required for uuidv7(), got {row[0]}"
-        )
+        assert int(row[0]) >= 180000, f"PostgreSQL 18 required, got {row[0]}"
     return server
 
 

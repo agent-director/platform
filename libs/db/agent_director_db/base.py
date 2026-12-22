@@ -1,9 +1,7 @@
 """Declarative base, naming convention, and shared column mixins."""
 
-import os
-import time
-import uuid
 from datetime import datetime
+from typing import ClassVar
 
 from sqlalchemy import (
     CheckConstraint,
@@ -23,6 +21,9 @@ from sqlalchemy.orm import (
 )
 from sqlalchemy.sql.schema import SchemaItem
 
+from agent_director_db.ids import id_check_sql, make_id, prefix_for
+from contracts import uids
+
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
     "uq": "uq_%(table_name)s_%(column_0_N_name)s",
@@ -30,30 +31,6 @@ NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
     "pk": "pk_%(table_name)s",
 }
-
-
-def _vendored_uuid7() -> uuid.UUID:
-    """RFC 9562 UUIDv7: 48-bit Unix millisecond timestamp plus 74 random bits."""
-    timestamp_ms = time.time_ns() // 1_000_000
-    randomness = int.from_bytes(os.urandom(10), "big")
-    rand_a = (randomness >> 62) & 0xFFF
-    rand_b = randomness & ((1 << 62) - 1)
-    value = (
-        ((timestamp_ms & ((1 << 48) - 1)) << 80)
-        | (0x7 << 76)
-        | (rand_a << 64)
-        | (0b10 << 62)
-        | rand_b
-    )
-    return uuid.UUID(int=value)
-
-
-def uuid7() -> uuid.UUID:
-    """Return a version-7 UUID, preferring the standard library when it has one."""
-    native = getattr(uuid, "uuid7", None)
-    if native is not None:
-        return native()
-    return _vendored_uuid7()
 
 
 class Base(DeclarativeBase):
@@ -70,7 +47,7 @@ def mixin_table_args(cls: type) -> tuple[SchemaItem, ...]:
     for klass in reversed(cls.__mro__):
         factory = klass.__dict__.get("_mixin_constraints")
         if factory is not None:
-            collected.extend(factory.__func__())
+            collected.extend(factory.__func__(cls))
     return tuple(collected)
 
 
@@ -83,19 +60,66 @@ class _ConstraintMixin:
         return mixin_table_args(cls)
 
 
-class UUIDPrimaryKey:
-    id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True,
-        default=uuid7,
-        server_default=text("uuidv7()"),
-    )
+def _declared_prefix(cls: type) -> str:
+    """Resolve the id prefix of a model from its table name.
+
+    ``id_prefix`` is an override for a table that ``agent_director_db.ids`` does
+    not map. For a mapped table it must equal the mapped prefix.
+    """
+    table = getattr(cls, "__tablename__", None)
+    override = getattr(cls, "id_prefix", None)
+    try:
+        mapped = prefix_for(table) if isinstance(table, str) else None
+    except ValueError:
+        mapped = None
+    if mapped is not None:
+        if override is not None and override != mapped:
+            raise ValueError(
+                f"{cls.__name__}: id_prefix {override!r} differs from the prefix "
+                f"{mapped!r} registered for table {table!r}"
+            )
+        return mapped
+    if not isinstance(override, str):
+        raise TypeError(
+            f"{cls.__name__} must set id_prefix: table {table!r} has no registered "
+            "id prefix"
+        )
+    return override
+
+
+class PrefixedIdPrimaryKey(_ConstraintMixin):
+    """A TEXT primary key holding ``<id_prefix>-<cuid2>``.
+
+    The prefix is the one ``agent_director_db.ids`` maps to the model's table.
+    A model may set ``id_prefix``: it is required for a table that is not
+    mapped, and must equal the mapped prefix for one that is. The id is
+    generated client-side by ``make_id``, so the column has no server default,
+    and a named ``id_format`` CHECK keeps stored ids in the format.
+    """
+
+    id_prefix: ClassVar[str]
+
+    @declared_attr
+    @classmethod
+    def id(cls) -> Mapped[str]:
+        prefix = _declared_prefix(cls)
+        return mapped_column(Text, primary_key=True, default=lambda: make_id(prefix))
+
+    @classmethod
+    def _mixin_constraints(cls) -> tuple[SchemaItem, ...]:
+        return (
+            CheckConstraint(
+                id_check_sql("id", _declared_prefix(cls)), name="id_format"
+            ),
+        )
 
 
 class OwnerScoped:
     @declared_attr
     @classmethod
-    def owner_id(cls) -> Mapped[uuid.UUID]:
+    def owner_id(cls) -> Mapped[str]:
         return mapped_column(
+            Text,
             ForeignKey("users.id"),
             nullable=False,
             index=True,
@@ -127,8 +151,8 @@ class Seeded(_ConstraintMixin):
     seed_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     seed_content_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    @staticmethod
-    def _mixin_constraints() -> tuple[SchemaItem, ...]:
+    @classmethod
+    def _mixin_constraints(cls) -> tuple[SchemaItem, ...]:
         return (
             CheckConstraint(
                 "(seed_key IS NULL AND seed_version IS NULL"
@@ -144,17 +168,23 @@ class ImportProvenance(_ConstraintMixin):
     origin: Mapped[str] = mapped_column(
         Text, nullable=False, default="native", server_default=text("'native'")
     )
-    import_batch_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    import_batch_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     imported_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
-    @staticmethod
-    def _mixin_constraints() -> tuple[SchemaItem, ...]:
+    @classmethod
+    def _mixin_constraints(cls) -> tuple[SchemaItem, ...]:
         return (
             CheckConstraint("origin IN ('native', 'import')", name="origin_values"),
             CheckConstraint(
                 "(origin = 'native') = (import_batch_id IS NULL)",
                 name="origin_batch_consistent",
+            ),
+            CheckConstraint(
+                id_check_sql(
+                    "import_batch_id", uids.FIRST_PARTY_PREFIXES["import_batch"]
+                ),
+                name="import_batch_id_format",
             ),
         )

@@ -7,13 +7,14 @@
 - Depends on `agent-director-contracts` only among first-party packages (`implicitDependencies: ["contracts"]` in `project.json`).
 - Never imports `unified_api`, `orchestrator`, `director`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
 - Base dependencies are what a runtime consumer needs (SQLAlchemy, Alembic, psycopg, Pydantic). Operational tooling lives in the `ops` extra, which the root workspace and CI install.
-- Supports Python 3.11 and later. `agent_director_db.base.uuid7()` uses `uuid.uuid7` when the interpreter has it and otherwise a vendored RFC 9562 generator seeded from `os.urandom`.
+- Supports Python 3.11 and later. Ids are TEXT `<prefix>-<cuid2>` values generated client-side by `agent_director_db.ids.make_id` (`cuid2==3.1.0`); the prefixes and the id pattern come from `contracts.uids`, and no column has a database default for an id.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
-| `agent_director_db/base.py` | `Base`, the constraint naming convention, `uuid7`, and the `UUIDPrimaryKey`, `OwnerScoped`, `Timestamps`, `Versioned`, `Seeded`, and `ImportProvenance` mixins |
+| `agent_director_db/base.py` | `Base`, the constraint naming convention, and the `PrefixedIdPrimaryKey` (the prefix is `prefix_for(__tablename__)`; an `id_prefix` override must match it for a mapped table), `OwnerScoped`, `Timestamps`, `Versioned`, `Seeded`, and `ImportProvenance` mixins |
+| `agent_director_db/ids.py` | `make_id(prefix)`, the table-to-prefix mapping (`TABLE_ENTITY`, `entity_for(table)`, `prefix_for(table)`), `id_check_sql(column, prefix)` (the column is an id with that prefix), and `not_an_id_sql(column)` (the column matches no registered prefix, for slug and login columns) |
 | `agent_director_db/enums.py` | `TextEnum`: one value set that yields a `StrEnum` and a named `CHECK` |
 | `agent_director_db/engine.py` | `database_url`, `create_sync`, `create_async`, `require_head` |
 | `agent_director_db/models/` | Model registry (tables are added by later schema work) |
