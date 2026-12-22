@@ -24,7 +24,10 @@ from agent_director_db.models.config_schemas import (
     json_depth_exceeds,
     register_config_schema,
     register_row_schema,
+    register_text_guard,
+    register_text_list_guard,
     register_text_rule,
+    register_value_rule,
     registered_json_columns,
     validate_row,
 )
@@ -310,6 +313,135 @@ def test_an_unknown_key_is_reported_as_a_wildcard_not_by_name() -> None:
     assert caught.value.location == "*"
     assert "unknown field" in caught.value.message
     _assert_clean(caught.value)
+
+
+def test_errors_never_echo_input_for_every_catalogue_registration() -> None:
+    """Every validator and rule that the catalogue models register is leak-free."""
+    from agent_director_db.models import bindings, catalogue
+
+    modules = {catalogue.__name__, bindings.__name__}
+    url = "https://" + SENTINEL + ":p@h/"
+    checked = 0
+    for model_cls, columns in config_schemas._JSON_COLUMNS.items():
+        if model_cls.__module__ not in modules:
+            continue
+        for column in columns:
+            rejected = 0
+            for label, hostile in _hostile_values():
+                failure = _rejection(model_cls, column, hostile)
+                if failure is None:
+                    continue
+                rejected += 1
+                _assert_clean(failure)
+                assert failure.column == column, (model_cls.__name__, label)
+            assert rejected >= 3, (model_cls.__name__, column)
+            checked += 1
+    for model_cls, groups in config_schemas._ROW_SCHEMAS.items():
+        if model_cls.__module__ not in modules:
+            continue
+        for columns, registration in groups:
+            valid_inputs: dict[str, object] = {
+                "provider": "p",
+                "upstream_model": "m",
+                "api_base": "https://h/",
+                "cache_enabled": None,
+            }
+            assert set(registration.inputs) <= set(valid_inputs), registration.inputs
+            context = {name: valid_inputs[name] for name in registration.inputs}
+            for column in columns:
+                # The baseline must be accepted, or every rejection below could be
+                # about the context and not about the hostile value.
+                assert validate_row(model_cls, {**context, column: {}})
+                rejected = 0
+                for label, hostile in _hostile_values():
+                    row = {**context, column: hostile}
+                    failure: RowValidationError | None = None
+                    try:
+                        validate_row(model_cls, row)
+                    except RowValidationError as error:
+                        failure = error
+                    if failure is None:
+                        continue
+                    rejected += 1
+                    _assert_clean(failure)
+                assert rejected >= 3, (model_cls.__name__, column)
+                checked += 1
+    for model_cls, rules in config_schemas._TEXT_RULES.items():
+        if model_cls.__module__ not in modules:
+            continue
+        for column, column_rules in rules.items():
+            for value in (url, [url, SENTINEL], SENTINEL.upper() + "!"):
+                failure = _rejection(model_cls, column, value)
+                if failure is None:
+                    continue
+                _assert_clean(failure)
+                assert failure.column == column
+            checked += len(column_rules)
+    assert checked > 40
+
+
+def test_a_row_schema_can_read_input_columns_it_does_not_register() -> None:
+    class Labelled(GuardedModel):
+        left: dict[str, int] = Field(default_factory=dict)
+        label: str
+
+    register_row_schema(Scratch, ("left",), Labelled, inputs=("label",))
+    row = validate_row(Scratch, {"left": {"x": 1}, "label": "tag"})
+    assert row == {"left": {"x": 1}, "label": "tag"}
+    assert ("scratch", "left") in registered_json_columns()
+    assert ("scratch", "label") not in registered_json_columns()
+    # An absent input is the schema's own "missing" error, naming only the field.
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"left": {"x": 1}})
+    assert caught.value.column == "left"
+    assert caught.value.location == "label"
+    # No JSON column in the row: nothing to validate.
+    assert validate_row(Scratch, {"label": "tag"}) == {"label": "tag"}
+    # A wrong input fails the schema without echoing it.
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"left": {"x": 1}, "label": [SENTINEL]})
+    _assert_clean(caught.value)
+
+
+def test_row_schema_inputs_are_checked_at_registration() -> None:
+    with pytest.raises(ValueError, match="no column"):
+        register_row_schema(Scratch, ("left",), Pair, inputs=("missing",))
+    with pytest.raises(ValueError, match="already a column"):
+        register_row_schema(Scratch, ("left", "right"), Pair, inputs=("left",))
+    with pytest.raises(TypeError, match="not a JSONB column"):
+        register_row_schema(Scratch, ("label",), Pair)
+
+
+def test_a_value_rule_applies_to_any_type_and_is_not_a_json_registration() -> None:
+    register_value_rule(
+        Scratch, "items", "even length", lambda value: len(value) % 2 == 0
+    )
+    assert validate_row(Scratch, {"items": [1, 2]}) == {"items": [1, 2]}
+    assert validate_row(Scratch, {"items": None}) == {"items": None}
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"items": [SENTINEL]})
+    assert caught.value.column == "items"
+    assert "even length" in caught.value.message
+    _assert_clean(caught.value)
+    assert ("scratch", "items") not in registered_json_columns()
+    with pytest.raises(ValueError, match="no column"):
+        register_value_rule(Scratch, "missing", "x", lambda _value: True)
+
+
+def test_the_text_guards_refuse_a_whole_url_with_userinfo_only() -> None:
+    register_text_guard(Scratch, "label")
+    register_text_list_guard(Scratch, "items")
+    hostile = "ssh://" + "git@github.com/o/r.git"
+    assert validate_row(Scratch, {"label": "git@github.com:o/r.git"})
+    assert validate_row(Scratch, {"label": f"clone {hostile} now"})
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {"label": hostile})
+    assert caught.value.column == "label"
+    assert hostile not in str(caught.value)
+    assert validate_row(Scratch, {"items": ["git", f"x {hostile}"]})
+    for bad in (["git", hostile], "git", ["a", 1], [["a"]], {"a": "b"}):
+        with pytest.raises(RowValidationError):
+            validate_row(Scratch, {"items": bad})
 
 
 def test_the_error_is_not_raised_inside_a_handler() -> None:

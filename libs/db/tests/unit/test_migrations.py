@@ -292,11 +292,60 @@ def test_helpers_reject_unsafe_identifiers(bad: str) -> None:
         lambda: helpers.create_check_function(op, bad, "n integer", "SELECT true"),
         lambda: helpers.create_purge_project_function(op, [bad, "projects"]),
         lambda: helpers.quote_literal(bad),
+        lambda: helpers.create_override_triggers(
+            op, bad, "project_thing_bindings", "thing_id"
+        ),
+        lambda: helpers.create_override_triggers(op, "things", bad, "thing_id"),
+        lambda: helpers.create_override_triggers(
+            op, "things", "project_thing_bindings", bad
+        ),
+        lambda: helpers.create_single_override_trigger(op, bad, "agents", "agent_id"),
+        lambda: helpers.create_single_override_trigger(
+            op, "project_agent_bindings", bad, "agent_id"
+        ),
+        lambda: helpers.create_single_override_trigger(
+            op, "project_agent_bindings", "agents", bad
+        ),
+        lambda: helpers.create_credential_scope_trigger(op, bad, rule="global_only"),
+        lambda: helpers.make_min_children(op, bad, "children", "parent_id"),
+        lambda: helpers.make_min_children(op, "parents", bad, "parent_id"),
+        lambda: helpers.make_min_children(op, "parents", "children", bad),
     ]
     for call in calls:
         with pytest.raises(ValueError, match="unsafe|too long"):
             call()
     assert op.statements == []
+
+
+def test_an_unknown_credential_rule_is_refused_before_any_sql() -> None:
+    op = RecordingOp()
+    with pytest.raises(ValueError, match="unknown credential rule"):
+        helpers.create_credential_scope_trigger(op, "things", rule="anyone")
+    assert op.statements == []
+
+
+def test_trigger_helpers_name_every_trigger_they_register() -> None:
+    op = RecordingOp()
+    before = set(helpers.REGISTERED_TRIGGERS)
+    helpers.create_override_triggers(op, "things", "project_thing_bindings", "thing_id")
+    helpers.create_single_override_trigger(
+        op, "project_thing_bindings", "things", "thing_id"
+    )
+    helpers.create_credential_scope_trigger(
+        op, "project_thing_bindings", rule="global_only"
+    )
+    helpers.make_min_children(op, "parents", "children", "parent_id")
+    assert set(helpers.REGISTERED_TRIGGERS) - before == {
+        ("things", "things_override_target"),
+        ("things", "things_override_pinned"),
+        ("project_thing_bindings", "project_thing_bindings_single_override"),
+        ("project_thing_bindings", "project_thing_bindings_credential_scope"),
+        ("parents", "parents_min_children"),
+        ("children", "children_keeps_parent"),
+    }
+    created = [s for s in op.statements if "CREATE TRIGGER" in s or "CONSTRAINT" in s]
+    assert len(created) == 6
+    assert sum("DEFERRABLE INITIALLY DEFERRED" in s for s in created) == 2
 
 
 def test_roles_are_validated_before_any_sql(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -359,6 +408,14 @@ def test_generated_statements_qualify_every_object_with_public() -> None:
     helpers.make_immutable_columns(op, "stamped", ["created_at"])
     helpers.create_view(op, "v", "SELECT 1")
     helpers.create_check_function(op, "fn_ok", "n integer", "SELECT true")
+    helpers.create_override_triggers(op, "things", "project_thing_bindings", "thing_id")
+    helpers.create_single_override_trigger(
+        op, "project_thing_bindings", "things", "thing_id"
+    )
+    helpers.create_credential_scope_trigger(
+        op, "project_thing_bindings", rule="same_project"
+    )
+    helpers.make_min_children(op, "parents", "children", "parent_id")
     for statement in op.statements:
         assert "public." in statement
     assert not any(

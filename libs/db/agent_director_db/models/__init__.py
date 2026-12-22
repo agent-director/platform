@@ -1,5 +1,5 @@
 """Model registry: importing this package registers every table on ``Base.metadata``."""
 
-from agent_director_db.models import config_schemas, identity
+from agent_director_db.models import bindings, catalogue, config_schemas, identity
 
-__all__ = ["config_schemas", "identity"]
+__all__ = ["bindings", "catalogue", "config_schemas", "identity"]

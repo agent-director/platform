@@ -17,9 +17,16 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, ClassVar, Final, Self, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy import event, inspect
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import InstanceState, Mapper
@@ -28,13 +35,18 @@ from agent_director_db.base import Base
 from contracts import uids
 from contracts.definitions import (
     GuardedModel,
+    ModelDeployment,
     guard_keys_and_urls,
     is_forbidden_key,
+    scan_secret_values,
 )
 
 __all__ = [
     "MAX_JSON_DEPTH",
+    "DeploymentRow",
+    "EmptyBindingConfig",
     "GuardedModel",
+    "IntegrationBindingConfig",
     "RowValidationError",
     "ValidationCommand",
     "ValidationPipeline",
@@ -47,7 +59,10 @@ __all__ = [
     "register_login",
     "register_row_schema",
     "register_slug",
+    "register_text_guard",
+    "register_text_list_guard",
     "register_text_rule",
+    "register_value_rule",
     "registered_json_columns",
     "validate_row",
 ]
@@ -84,6 +99,36 @@ ValidationPipeline: TypeAdapter[list[ValidationCommand]] = TypeAdapter(
     list[ValidationCommand], config=ConfigDict(hide_input_in_errors=True)
 )
 """The array order is the execution order."""
+
+
+class IntegrationBindingConfig(GuardedModel):
+    """Per-project settings of a bound integration.
+
+    The settings are free-form but guarded: a key that names a credential and a
+    URL with userinfo are rejected at every depth.
+    """
+
+    settings: dict[str, str | int | bool | list[str]] = Field(default_factory=dict)
+
+
+class EmptyBindingConfig(GuardedModel):
+    """The config of a binding that has none: only ``{}`` is accepted."""
+
+
+class DeploymentRow(ModelDeployment):
+    """A ``model_deployments`` row, validated as the contracts deployment.
+
+    The contracts value scan is off, because ``extra_body`` is a passthrough. The
+    ``query_params`` values are scanned for credential-shaped tokens, on write and
+    on import alike.
+    """
+
+    __value_scan__: ClassVar[bool] = False
+
+    @model_validator(mode="after")
+    def _scan_query_param_values(self) -> Self:
+        scan_secret_values(list(self.query_params.values()))
+        return self
 
 
 # --- Text rules -----------------------------------------------------------
@@ -134,13 +179,15 @@ def _is_lowercase(value: str) -> bool:
 @dataclass(frozen=True)
 class _TextRule:
     name: str
-    accepts: Callable[[str], bool]
+    accepts: Callable[[Any], bool]
+    text_only: bool = True
 
 
 @dataclass(frozen=True)
 class _Registration:
     adapter: TypeAdapter[Any]
     known_names: frozenset[str]
+    inputs: tuple[str, ...] = ()
 
 
 _JSON_COLUMNS: dict[type, dict[str, _Registration]] = {}
@@ -215,17 +262,30 @@ def register_row_schema(
     model_cls: type,
     columns: Iterable[str],
     schema: type[BaseModel] | TypeAdapter[Any],
+    *,
+    inputs: Iterable[str] = (),
 ) -> None:
     """Validate several JSONB columns of one row together with ``schema``.
 
     The schema's fields (or aliases) are the column names. Every column counts as
-    registered.
+    registered. ``inputs`` names further columns of any type that the schema needs
+    to see, for a rule that spans the row (a deployment's ``query_params`` need its
+    ``api_base``). They are validated by the schema but are not registered JSONB
+    columns and are never written back. A column missing from the row is not sent,
+    so the schema's own "missing" error applies if it requires it.
     """
     names = tuple(columns)
     if not names:
         raise ValueError("a row schema needs at least one column")
     for column in names:
         _require_jsonb(model_cls, column)
+    context = tuple(inputs)
+    table = getattr(model_cls, "__table__", None)
+    for column in context:
+        if table is None or column not in table.c:
+            raise ValueError(f"{model_cls.__name__} has no column {column!r}")
+        if column in names:
+            raise ValueError(f"{model_cls.__name__}.{column} is already a column")
     adapter = _adapter_for(schema)
     groups = _ROW_SCHEMAS.setdefault(model_cls, [])
     taken = {column for group, _ in groups for column in group}
@@ -235,19 +295,61 @@ def register_row_schema(
         raise ValueError(
             f"{model_cls.__name__}: columns already registered: {sorted(clash)}"
         )
-    groups.append((names, _Registration(adapter, _declared_names(adapter))))
+    groups.append((names, _Registration(adapter, _declared_names(adapter), context)))
 
 
 def register_text_rule(
     model_cls: type, column: str, name: str, accepts: Callable[[str], bool]
 ) -> None:
     """Reject a text value for which ``accepts`` is false, naming only ``column``."""
+    _add_rule(model_cls, column, _TextRule(name, accepts))
+
+
+def register_value_rule(
+    model_cls: type, column: str, name: str, accepts: Callable[[Any], bool]
+) -> None:
+    """Reject a value of any type for which ``accepts`` is false.
+
+    For a column that is not text but is held to a text rule, such as a JSONB list
+    of strings. The column is not a registered JSONB validator, so it does not
+    count towards ``registered_json_columns``.
+    """
+    _add_rule(model_cls, column, _TextRule(name, accepts, text_only=False))
+
+
+def _add_rule(model_cls: type, column: str, rule: _TextRule) -> None:
     table = getattr(model_cls, "__table__", None)
     if table is None or column not in table.c:
         raise ValueError(f"{model_cls.__name__} has no column {column!r}")
-    _TEXT_RULES.setdefault(model_cls, {}).setdefault(column, []).append(
-        _TextRule(name, accepts)
-    )
+    _TEXT_RULES.setdefault(model_cls, {}).setdefault(column, []).append(rule)
+
+
+def _passes_guard(value: object) -> bool:
+    try:
+        guard_keys_and_urls(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_text_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def register_text_guard(model_cls: type, *columns: str) -> None:
+    """Reject, on write, a text value that is wholly a URL with userinfo.
+
+    A secret-like key cannot occur in a string, so the contracts guard reduces to
+    its URL rule. A URL inside longer text is accepted.
+    """
+    for column in columns:
+        register_text_rule(model_cls, column, "URL userinfo", _passes_guard)
+
+
+def register_text_list_guard(model_cls: type, column: str) -> None:
+    """Hold a JSONB list of strings to the same rule, element by element."""
+    register_value_rule(model_cls, column, "text list", _is_text_list)
+    register_value_rule(model_cls, column, "URL userinfo", _passes_guard)
 
 
 def register_slug(model_cls: type, column: str) -> None:
@@ -343,7 +445,16 @@ def _validate_group(
     }
     if not present:
         return
-    payload: object = present if len(columns) > 1 else present[columns[0]]
+    grouped = len(columns) > 1 or bool(registration.inputs)
+    payload: object
+    if grouped:
+        row = dict(present)
+        row.update(
+            {name: values[name] for name in registration.inputs if name in values}
+        )
+        payload = row
+    else:
+        payload = present[columns[0]]
     if json_depth_exceeds(payload):
         raise RowValidationError(
             ", ".join(present),
@@ -364,7 +475,7 @@ def _validate_group(
     # keeps the original error, which still holds the input.
     if failure is not None:
         raise failure
-    if len(columns) > 1:
+    if grouped:
         document = cast("Mapping[str, object]", canonical)
         for column, original in present.items():
             result[column] = document.get(column, original)
@@ -390,9 +501,9 @@ def validate_row(model_cls: type, values: Mapping[str, object]) -> dict[str, obj
         value = values.get(column)
         if value is None:
             continue
-        if not isinstance(value, str):
-            raise RowValidationError(column, "", "the value must be text")
         for rule in rules:
+            if rule.text_only and not isinstance(value, str):
+                raise RowValidationError(column, "", "the value must be text")
             if not rule.accepts(value):
                 raise RowValidationError(
                     column, "", f"the value fails the {rule.name} rule"
@@ -402,8 +513,9 @@ def validate_row(model_cls: type, values: Mapping[str, object]) -> dict[str, obj
 
 def _registered_attributes(model_cls: type) -> set[str]:
     names: set[str] = set(_JSON_COLUMNS.get(model_cls, {}))
-    for columns, _ in _ROW_SCHEMAS.get(model_cls, []):
+    for columns, registration in _ROW_SCHEMAS.get(model_cls, []):
         names.update(columns)
+        names.update(registration.inputs)
     names.update(_TEXT_RULES.get(model_cls, {}))
     return names
 
@@ -417,6 +529,13 @@ def _validate_on_write(
         return
     state = cast("InstanceState[Any]", inspect(target))
     values = {name: state.dict[name] for name in names if name in state.dict}
+    # A row schema needs its input columns even when the write touches only the
+    # JSONB ones; an expired input is loaded here.
+    for columns, registration in _ROW_SCHEMAS.get(model_cls, []):
+        if any(column in values for column in columns):
+            for name in registration.inputs:
+                if name not in values:
+                    values[name] = getattr(target, name)
     checked = validate_row(model_cls, values)
     json_names = set(_JSON_COLUMNS.get(model_cls, {}))
     for columns, _ in _ROW_SCHEMAS.get(model_cls, []):

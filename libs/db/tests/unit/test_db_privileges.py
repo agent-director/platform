@@ -264,11 +264,16 @@ def test_head_has_no_privilege_violations(migrated_db: DbEnv) -> None:
         assert privilege_violations(connection) == []
 
 
-def test_only_the_reject_function_exists_and_it_is_not_public(
-    migrated_db: DbEnv,
+def test_only_registered_functions_exist(
+    migrated_db: DbEnv, frozen_registries: Any
 ) -> None:
+    """Every platform function is the reject function, a registered CHECK
+    function, or the function of a trigger a revision created.
+
+    Their privileges are checked by ``test_head_has_no_privilege_violations``.
+    """
     with connect(migrated_db.owner) as connection:
-        names = [
+        names = {
             row[0]
             for row in connection.execute(
                 _PLATFORM_FUNCTIONS.replace(
@@ -277,8 +282,33 @@ def test_only_the_reject_function_exists_and_it_is_not_public(
                     "SELECT p.proname",
                 )
             ).fetchall()
-        ]
-    assert names == [helpers.REJECT_MUTATION_FUNCTION]
+        }
+        triggers = {
+            (row[0], row[1], row[2])
+            for row in connection.execute(
+                "SELECT c.relname, t.tgname, p.proname FROM pg_trigger t "
+                "JOIN pg_class c ON c.oid = t.tgrelid "
+                "JOIN pg_proc p ON p.oid = t.tgfoid "
+                "WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace"
+            ).fetchall()
+        }
+    # Every trigger in the schema was registered by a helper, and no other exists.
+    assert {(table, trigger) for table, trigger, _ in triggers} == set(
+        frozen_registries.triggers
+    )
+    registered = set(frozen_registries.triggers)
+    trigger_functions = {
+        function
+        for table, trigger, function in triggers
+        if (table, trigger) in registered
+    }
+    assert names == {
+        helpers.REJECT_MUTATION_FUNCTION,
+        *frozen_registries.check_functions,
+        *trigger_functions,
+    }
+    assert helpers.REJECT_MUTATION_FUNCTION in names
+    assert "agent_director_command_ok" in frozen_registries.check_functions
 
 
 def test_new_functions_are_born_without_public_execute(migrated_db: DbEnv) -> None:

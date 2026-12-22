@@ -19,7 +19,9 @@
 | `agent_director_db/engine.py` | `database_url`, `create_sync`, `create_async`, `require_head` |
 | `agent_director_db/models/` | Model registry: importing the package registers every table on `Base.metadata` |
 | `agent_director_db/models/identity.py` | `users`, `user_identities`, `projects`, `project_members`, `repo_bindings` |
-| `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline` |
+| `agent_director_db/models/catalogue.py` | The catalogue definitions, `credentials`, their join tables, `model_deployments`, `workflow_nodes` and `workflow_edges` |
+| `agent_director_db/models/bindings.py` | `BindingMixin`, one `Project<Entity>Binding` class per `project_<entity>_bindings` table, and the `BINDING_ENTITIES` registry |
+| `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py`, and the linear `versions/` chain |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`) and the head helpers |
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `acquire_migration_lock`, `LockTimeout` |
@@ -124,11 +126,33 @@ Revision `0002_identity` creates five tables. Every id is a TEXT `<prefix>-<cuid
 
 **`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
 
+## Catalogue schema
+
+Revision `0003_catalogue` creates the catalogue definitions and the per-entity project bindings (I5: a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
+
+| Table | Purpose |
+|---|---|
+| `integrations`, `logical_models`, `instruction_profiles`, `variants`, `agents`, `blocks`, `workflows` | Definitions: `slug` (unique per owner, never id-shaped), `name`, `description`, `is_global`, `overrides_id`, versioning, seed and import columns. The enums (`IntegrationKind`, `InstructionCategory`, `BlockKind`, `WorkflowNodeKind`, `TransportKind`) are re-exported from `contracts.enums` |
+| `credentials` | Metadata only, scoped `global` or `project` (`scope` and `project_id` are immutable). `secret_name` is `GENERATED ALWAYS AS (id) STORED`, the name of the Kubernetes Secret, and cannot be written. No column holds secret bytes |
+| `model_deployments` | The ordered deployments of a logical model: `provider`, `upstream_model`, an https `api_base`, `query_params` (only with `api_base`), `extra_body` and an optional global credential |
+| `agent_instruction_profiles`, `agent_variants`, `block_integration_requirements`, `workflow_nodes`, `workflow_edges` | Ordered or required references. The first three are composite-key join tables with no id; an edge cannot join nodes of two workflows |
+| `project_<entity>_bindings` (seven) | One table per entity, each listed in `BINDING_ENTITIES` and importable as `Project<Entity>Binding` from `models/bindings.py`: `auto_created`, a guarded `config`, and `UNIQUE (project_id, <entity>_id)`. An integration binding also carries an optional `credential_id` |
+
+**Override rule.** A definition may override a global definition of the same name (`overrides_id`). Triggers keep the rule true under concurrency: the target must be global with the same name, an overridden definition cannot change its `name` or `is_global`, and a project cannot bind two different overrides of one global. Each locks the target row before its dependants.
+
+**Credential scope.** An integration binding may use a global credential or a project credential of its own project; a model deployment may use only a global credential, because a logical model is shared across projects.
+
+**Minimum children.** A logical model needs one deployment and a workflow one node. A CHECK cannot count rows, so deferred constraint triggers (`make_min_children`) check at commit: a parent inserted with its children, every child replaced in one transaction, and a parent deleted with its children all pass. Fixtures must insert a deployment or node with each parent.
+
+**Limits.** Every contracts cap, minimum and URL rule has a database counterpart: non-blank names and bodies, length caps (256, 2048, 4096 and 65536 characters), `blocks.command` through the `agent_director_command_ok(jsonb)` CHECK function (1 to 64 elements, a non-blank first element, 4096 characters each; `create_check_function` also grants it to the app role), endpoint URLs on `api_base` and `integrations.transport ->> 'url'`, and the slug and not-an-id CHECKs on every slug column and on `workflow_nodes.node_key`. Limits inside JSONB (tool names, `query_params`, the transport's `command`) are enforced by `validate_row`. The URL patterns come from `contracts.definitions` and the other limits are literals, so the boundary test (`test_models_catalogue.py`), which runs each value through the database and the contracts model, is their drift guard. The revision holds every pattern as a literal.
+
 ### Write-time validation
 
 `models/config_schemas.py` registers a validator for each JSONB column (`register_config_schema`, `register_row_schema`) and a rule for text columns (`register_slug`, `register_login`, `register_text_rule`). `validate_row(model, values)` applies them and returns the row with each JSONB value in canonical form (`TypeAdapter.dump_python(value, mode="json", by_alias=True)`). A mapper listener calls it for ORM writes. A Core or bulk writer must call it before the first statement: only the ORM listener runs on its own.
 
 - The `clone_url` and not-an-id rules also run in Python, so a rejected value never reaches PostgreSQL.
+- **Catalogue validators.** `IntegrationTransport`, `BlockContract` and `ToolScope` come from `contracts.definitions` and also reject credential-shaped values. `workflow_nodes.parameter_overrides` is a `JsonPassthrough`. `model_deployments` is validated as a whole row (`DeploymentRow`, with `provider`, `upstream_model`, `api_base` and `cache_enabled` as inputs) so that `query_params` needs an `api_base`, and its `query_params` values are scanned for credential-shaped tokens; `extra_body` is not. Binding `config` is `IntegrationBindingConfig` for integrations and `EmptyBindingConfig` (only `{}`) elsewhere.
+- **Text rule.** A text column of a catalogue table, and `blocks.command`, that is wholly a URL with userinfo is refused, so an exported bundle never fails to import. A URL inside longer text and `git@host:path` are accepted. The error names the column, never the value.
 - `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
 - A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
 

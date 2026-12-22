@@ -329,6 +329,300 @@ $agent_director_body$
     REGISTERED_CHECK_FUNCTIONS[name] = create_sql
 
 
+def _create_trigger_function(op: Any, name: str, declarations: str, body: str) -> str:
+    """Create a plpgsql trigger function that calls no other platform function."""
+    function_q = quote_identifier(name, "function name")
+    _execute(
+        op,
+        f"""
+CREATE FUNCTION public.{function_q}() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $body$
+DECLARE
+{declarations}
+BEGIN
+{body}
+END
+$body$
+""",
+    )
+    return function_q
+
+
+def _create_trigger(
+    op: Any, table: str, trigger: str, timing_and_event: str, function_q: str
+) -> None:
+    _execute(
+        op,
+        f"CREATE TRIGGER {quote_identifier(trigger, 'trigger name')} "
+        f"{timing_and_event} ON {qualified_table(table)} "
+        f"FOR EACH ROW EXECUTE FUNCTION public.{function_q}()",
+    )
+    REGISTERED_TRIGGERS.add((table, trigger))
+
+
+def create_override_triggers(
+    op: Any, table: str, binding_table: str, binding_column: str
+) -> None:
+    """Enforce the override rule on a catalogue definition table.
+
+    A definition may override a global definition of the same name, and nothing
+    else. Two triggers keep that true under concurrency, always locking the
+    target row before its dependants:
+
+    * ``<table>_override_target`` checks the target of ``overrides_id`` on insert
+      and on any change of ``overrides_id``, ``name`` or ``is_global``. When an
+      existing definition gains or changes its target, it first locks that
+      definition ``FOR UPDATE``, which conflicts with a binder's ``FOR KEY SHARE``
+      (the binding trigger's read and the foreign key check), so a retarget and a
+      bind of the same definition always serialize. It then locks the target
+      ``FOR NO KEY UPDATE``, which conflicts with a rename of the target, another
+      retarget and a binder's ``FOR NO KEY UPDATE`` but not with the
+      ``FOR KEY SHARE`` of an ordinary foreign key reference.
+      When an existing definition gains or changes its target, it also rejects
+      the write if a project that binds this definition (``binding_table``, with
+      the definition in ``binding_column``) binds a different definition that
+      already overrides the new target;
+    * ``<table>_override_pinned`` locks the row itself (``FOR NO KEY UPDATE``,
+      which waits out an uncommitted overrider) and then refuses to change
+      ``name`` or ``is_global`` while another row overrides it.
+    """
+    table_q = qualified_table(table)
+    binding_q = qualified_table(binding_table)
+    column_q = quote_identifier(binding_column, "column name")
+    target_function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_override_target"),
+        "  target_name text;\n  target_global boolean;",
+        f"""
+  IF NEW.overrides_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.overrides_id IS DISTINCT FROM OLD.overrides_id THEN
+      PERFORM 1 FROM {table_q} AS me WHERE me.id = NEW.id FOR UPDATE;
+    END IF;
+  END IF;
+  SELECT t.name, t.is_global INTO target_name, target_global
+    FROM {table_q} AS t WHERE t.id = NEW.overrides_id FOR NO KEY UPDATE;
+  IF NOT FOUND OR NOT target_global OR target_name IS DISTINCT FROM NEW.name THEN
+    RAISE EXCEPTION 'overrides_id of % must name a global definition with the same name',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.overrides_id IS DISTINCT FROM OLD.overrides_id THEN
+      IF EXISTS (
+        SELECT 1 FROM {binding_q} AS mine
+        JOIN {binding_q} AS other
+          ON other.project_id = mine.project_id AND other.{column_q} <> mine.{column_q}
+        JOIN {table_q} AS d ON d.id = other.{column_q}
+        WHERE mine.{column_q} = NEW.id AND d.overrides_id = NEW.overrides_id
+      ) THEN
+        RAISE EXCEPTION 'a project cannot bind two different overrides of one global definition'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_override_target"),
+        "BEFORE INSERT OR UPDATE OF overrides_id, name, is_global",
+        target_function,
+    )
+    pinned_function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_override_pinned"),
+        "",
+        f"""
+  IF NEW.name IS DISTINCT FROM OLD.name OR NEW.is_global IS DISTINCT FROM OLD.is_global THEN
+    PERFORM 1 FROM {table_q} AS t WHERE t.id = OLD.id FOR NO KEY UPDATE;
+    IF EXISTS (SELECT 1 FROM {table_q} AS o WHERE o.overrides_id = OLD.id) THEN
+      RAISE EXCEPTION 'a definition that is overridden cannot change name or is_global'
+        USING ERRCODE = 'P0001';
+    END IF;
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_override_pinned"),
+        "BEFORE UPDATE OF name, is_global",
+        pinned_function,
+    )
+
+
+def create_single_override_trigger(
+    op: Any, binding_table: str, definition_table: str, definition_column: str
+) -> None:
+    """Refuse two different overrides of one global in a project's bindings.
+
+    The trigger first reads the bound definition ``FOR KEY SHARE``, which conflicts
+    with the ``FOR UPDATE`` that a retarget takes on its own row (so the binder
+    waits, then re-reads the new target). It then locks the global row
+    ``FOR NO KEY UPDATE``, which serializes concurrent binders under
+    ``READ COMMITTED`` without conflicting with the ``FOR KEY SHARE`` that every
+    binding of the global itself holds, and rejects the write if the project
+    already binds another definition that overrides the same global. Weaker locks
+    than ``FOR SHARE`` and ``FOR UPDATE`` matter: two transactions that each hold
+    a share lock on the global cannot both upgrade to an exclusive one. The lock
+    order, definition and then global, is the same as in the definition's own
+    override trigger.
+    """
+    binding_q = qualified_table(binding_table)
+    definition_q = qualified_table(definition_table)
+    column_q = quote_identifier(definition_column, "column name")
+    stem = re.sub(r"^project_|_bindings$", "", binding_table)
+    function = _create_trigger_function(
+        op,
+        _derived_name(stem, "agent_director_", "_binding_single_override"),
+        "  global_id text;",
+        f"""
+  SELECT d.overrides_id INTO global_id FROM {definition_q} AS d
+    WHERE d.id = NEW.{column_q} FOR KEY SHARE;
+  IF global_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  PERFORM 1 FROM {definition_q} AS g WHERE g.id = global_id FOR NO KEY UPDATE;
+  IF EXISTS (
+    SELECT 1 FROM {binding_q} AS b JOIN {definition_q} AS d ON d.id = b.{column_q}
+    WHERE b.project_id = NEW.project_id AND d.overrides_id = global_id
+      AND b.{column_q} <> NEW.{column_q} AND b.id <> NEW.id
+  ) THEN
+    RAISE EXCEPTION 'a project cannot bind two different overrides of one global definition'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        binding_table,
+        _derived_name(binding_table, "", "_single_override"),
+        "BEFORE INSERT OR UPDATE",
+        function,
+    )
+
+
+def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
+    """Restrict which credential a row's ``credential_id`` may name.
+
+    ``rule`` is ``"same_project"`` (a project-scoped credential must belong to
+    the row's own ``project_id``; a global one is always allowed) or
+    ``"global_only"`` (only a global credential, for a row that is shared across
+    projects). A missing credential is left to the foreign key.
+    """
+    conditions = {
+        "same_project": (
+            "c_scope = 'project' AND c_project IS DISTINCT FROM NEW.project_id",
+            "a project credential can be used only in its own project",
+            "BEFORE INSERT OR UPDATE OF credential_id, project_id",
+        ),
+        "global_only": (
+            "c_scope <> 'global'",
+            "only a global credential can be used here",
+            "BEFORE INSERT OR UPDATE OF credential_id",
+        ),
+    }
+    if rule not in conditions:
+        raise ValueError(f"unknown credential rule: {rule!r}")
+    condition, message, event = conditions[rule]
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_credential_scope"),
+        "  c_scope text;\n  c_project text;",
+        f"""
+  IF NEW.credential_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT c.scope, c.project_id INTO c_scope, c_project
+    FROM public.credentials AS c WHERE c.id = NEW.credential_id;
+  IF FOUND AND ({condition}) THEN
+    RAISE EXCEPTION '{message}' USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op, table, _derived_name(table, "", "_credential_scope"), event, function
+    )
+
+
+def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
+    """Require at least one ``child`` row for every ``parent`` row, at commit.
+
+    A CHECK cannot count rows, so two ``DEFERRABLE INITIALLY DEFERRED``
+    constraint triggers do: one after ``INSERT`` on the parent, one after
+    ``DELETE`` or ``UPDATE OF <parent_fk>`` on the child. The child trigger
+    locks the parent row ``FOR UPDATE`` (so two transactions removing the last
+    two children serialize), returns if the parent is gone, and raises ``P0001``
+    if no child remains. Inserting a parent with its children, replacing every
+    child, and deleting both together all pass.
+    """
+    parent_q = qualified_table(parent)
+    child_q = qualified_table(child)
+    fk_q = quote_identifier(parent_fk, "column name")
+    parent_function = _create_trigger_function(
+        op,
+        _derived_name(parent, "agent_director_", "_min_children"),
+        "",
+        f"""
+  PERFORM 1 FROM {parent_q} AS p WHERE p.id = NEW.id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM {child_q} AS c WHERE c.{fk_q} = NEW.id) THEN
+    RAISE EXCEPTION '% needs at least one row in {child}', TG_TABLE_NAME
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NULL;""",
+    )
+    child_function = _create_trigger_function(
+        op,
+        _derived_name(child, "agent_director_", "_keeps_parent"),
+        "  parent_id text;",
+        f"""
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.{fk_q} IS NOT DISTINCT FROM OLD.{fk_q} THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+  parent_id := OLD.{fk_q};
+  PERFORM 1 FROM {parent_q} AS p WHERE p.id = parent_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM {child_q} AS c WHERE c.{fk_q} = parent_id) THEN
+    RAISE EXCEPTION '% needs at least one row in {child}', '{parent}'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NULL;""",
+    )
+    for table, trigger, event, function in (
+        (
+            parent,
+            _derived_name(parent, "", "_min_children"),
+            "AFTER INSERT",
+            parent_function,
+        ),
+        (
+            child,
+            _derived_name(child, "", "_keeps_parent"),
+            f"AFTER DELETE OR UPDATE OF {fk_q}",
+            child_function,
+        ),
+    ):
+        _execute(
+            op,
+            f"CREATE CONSTRAINT TRIGGER {quote_identifier(trigger, 'trigger name')} "
+            f"{event} ON {qualified_table(table)} DEFERRABLE INITIALLY DEFERRED "
+            f"FOR EACH ROW EXECUTE FUNCTION public.{function}()",
+        )
+        REGISTERED_TRIGGERS.add((table, trigger))
+
+
 def create_view(op: Any, name: str, select_sql: str) -> None:
     """Create a ``security_invoker`` view the app role can only ``SELECT`` from."""
     view_q = f"public.{quote_identifier(name, 'view name')}"
