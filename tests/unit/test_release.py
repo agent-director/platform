@@ -990,6 +990,71 @@ def test_suggest_markdown_puts_every_subject_in_a_code_span(
     assert not any(re.search(r"[@#:\[]|https?", line) for line in stripped)
 
 
+SKIP_DIRECTIVES = [
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip actions]",
+    "[actions skip]",
+]
+# GitHub reads these from the squash commit message, which is the PR body.
+SKIP_DIRECTIVE = re.compile(
+    "|".join(re.escape(item) for item in SKIP_DIRECTIVES), re.IGNORECASE
+)
+
+
+@pytest.mark.parametrize("directive", SKIP_DIRECTIVES)
+def test_suggest_markdown_neutralises_each_ci_skip_directive(
+    repo: Path, capsys: pytest.CaptureFixture[str], directive: str
+) -> None:
+    commit(repo, f"docs: typo {directive}")
+    lines, _ = suggest_markdown(repo, capsys)
+    assert SKIP_DIRECTIVE.search("\n".join(lines)) is None
+    # The subject stays readable: only the brackets change.
+    (bullet,) = (line for line in lines if "docs: typo" in line)
+    assert f"docs: typo ({directive[1:-1]})" in bullet
+
+
+def test_suggest_markdown_neutralises_directives_in_any_spelling_or_mix(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subjects = [
+        "fix: " + " ".join(SKIP_DIRECTIVES),
+        "fix: [SKIP CI] [Ci Skip] x",
+        "fix: [[skip ci]] [skip ci][skip ci]",
+        # md_code turns a control character into a space, which would make a directive.
+        "fix: [skip\tci] [no\x0bci]",
+    ]
+    for subject in subjects:
+        commit(repo, subject)
+    lines, _ = suggest_markdown(repo, capsys)
+    assert SKIP_DIRECTIVE.search("\n".join(lines)) is None
+    assert sum(line.startswith("- ") for line in lines) == len(subjects) + 1
+    assert any(
+        "fix: (skip ci) (ci skip) (no ci) (skip actions) (actions skip)" in x
+        for x in lines
+    )
+
+
+def test_suggest_markdown_leaves_other_brackets_alone(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, "fix: [skip] [ci] [skip ci now] [skipci] (skip ci)")
+    lines, _ = suggest_markdown(repo, capsys)
+    assert any(
+        release.md_code("fix: [skip] [ci] [skip ci now] [skipci] (skip ci)") in line
+        for line in lines
+    )
+
+
+def test_suggest_text_keeps_the_subject_as_written(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The log is never a commit message; only the markdown format is.
+    commit(repo, "docs: typo [skip ci]")
+    assert any(line.endswith("docs: typo [skip ci]") for line in suggest(repo, capsys))
+
+
 def test_suggest_markdown_names_the_previous_tag_and_each_level(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

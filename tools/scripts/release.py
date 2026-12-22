@@ -63,6 +63,9 @@ CONVENTIONAL_SUBJECT = re.compile(
     r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
 )
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+CI_SKIP_DIRECTIVE = re.compile(
+    r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE
+)
 
 MAX_MATRIX_ENTRIES = 250
 FIRST_RELEASE_CHANGES = 200
@@ -1252,6 +1255,17 @@ def md_code(text: str, table: bool = False) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def defuse_ci_skips(text: str) -> str:
+    """Turn each directive that makes GitHub skip workflows into one that does not.
+
+    A squash merge uses the PR body as the commit message, and a push whose message
+    holds a directive starts no workflow. Only the brackets change, so the text stays
+    readable. Apply it to the rendered text: ``md_code`` turns a control character into
+    a space, which can complete a directive.
+    """
+    return CI_SKIP_DIRECTIVE.sub(lambda found: f"({found[1]})", text)
+
+
 def command_lines(argv: Sequence[str]) -> str:
     """A shell command with each option on its own continued line."""
     groups: list[list[str]] = []
@@ -1443,7 +1457,8 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
         level = "minor"
     suggestion = "none" if level is None else f"{level} ({apply_bump(base, level)})"
     if args.format == "markdown":
-        # Every subject sits in a code span, so no marker is needed for the PR body.
+        # Every subject sits in a code span, so no marker is needed for the PR body. The
+        # body becomes the squash commit message, hence the skip directives.
         heading = f"## Commits since {previous_tag}" if previous_tag else "## Commits"
         shown = commits[:FIRST_RELEASE_CHANGES]
         lines = [
@@ -1452,7 +1467,8 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
         ]
         if len(shown) < len(commits):
             lines.append(f"...and {len(commits) - len(shown)} more")
-        print(f"{heading}\n\n" + "\n".join(lines) + f"\n\nSuggested bump: {suggestion}")
+        body = f"{heading}\n\n" + "\n".join(lines) + f"\n\nSuggested bump: {suggestion}"
+        print(defuse_ci_skips(body))
         return 0
     # Subjects are untrusted: the stop-commands block hides workflow commands in them.
     token = secrets.token_hex(16)
