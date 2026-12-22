@@ -79,11 +79,11 @@ spec:
               port: health
           resources:
             requests:
-              cpu: 10m
-              memory: 64Mi
-            limits:
               cpu: 100m
               memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -97,5 +97,6 @@ spec:
           configMap:
             name: {{ include "platform.resourceName" (dict "root" . "component" "caddy-config") }}
         - name: scratch
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 512Mi
 {{- end }}

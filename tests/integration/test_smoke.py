@@ -7,14 +7,17 @@ import socket
 import ssl
 import subprocess
 import textwrap
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from tests.integration.conftest import (
+    REPO_ROOT,
     DatabaseEndpoint,
     IntegrationEnvironment,
     Resource,
@@ -667,13 +670,14 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
 
 
-def test_rendered_caddy_config_with_built_plugin_image(
-    integration_env: IntegrationEnvironment, chart_dir: str, tmp_path: Path
-) -> None:
-    """Validate with the repository's built plugin image; no stock-image fallback or silent skip."""
+def caddy_image() -> str:
     image = os.environ.get("CADDY_IMAGE")
     if not image:
         raise ValueError("CADDY_IMAGE must identify the locally built plugin image")
+    return image
+
+
+def render_caddyfile(integration_env: IntegrationEnvironment, chart_dir: str) -> str:
     contract = integration_env.contract
     rendered = run_tool(
         "helm",
@@ -696,8 +700,16 @@ def test_rendered_caddy_config_with_built_plugin_image(
         if resource["kind"] == "ConfigMap" and "Caddyfile" in resource.get("data", {})
     ]
     assert len(configs) == 1, "Caddy ConfigMap discovery failed"
+    return configs[0]
+
+
+def test_rendered_caddy_config_with_built_plugin_image(
+    integration_env: IntegrationEnvironment, chart_dir: str, tmp_path: Path
+) -> None:
+    """Validate with the repository's built plugin image; no stock-image fallback or silent skip."""
+    image = caddy_image()
     caddyfile = tmp_path / "Caddyfile"
-    caddyfile.write_text(configs[0], encoding="utf-8")
+    caddyfile.write_text(render_caddyfile(integration_env, chart_dir), encoding="utf-8")
     caddyfile.chmod(0o644)
     run_tool(
         "docker",
@@ -723,3 +735,132 @@ def test_rendered_caddy_config_with_built_plugin_image(
         "--adapter",
         "caddyfile",
     )
+
+
+CHAT_PATH = "/v1/chat/completions"
+LITELLM_CONFIG = (REPO_ROOT / "charts/platform/files/litellm_config.yaml").read_text(
+    encoding="utf-8"
+)
+# Trips the file access, XSS and SQL injection rules.
+ATTACK_TEXT = "cat /etc/passwd <script>alert(1)</script> UNION SELECT password FROM t"
+WAF_CASES: dict[str, tuple[str, dict[str, object], int]] = {
+    "shipped config as YAML": ("/api/config", {"config_yaml": LITELLM_CONFIG}, 200),
+    "shipped config as dashboard JSON": (
+        "/api/config",
+        {"config_yaml": json.dumps(yaml.safe_load(LITELLM_CONFIG), indent=2)},
+        200,
+    ),
+    "localhost and Bedrock config": (
+        "/api/config",
+        {
+            "config_yaml": "api_base: http://localhost:8000/v1\n"
+            "model: bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0\n"
+        },
+        200,
+    ),
+    "attack in config": ("/api/config", {"config_yaml": ATTACK_TEXT}, 403),
+    "chat text": (CHAT_PATH, {"messages": [{"content": ATTACK_TEXT}]}, 200),
+    "chat text part": (
+        CHAT_PATH,
+        {"messages": [{"content": [{"type": "text", "text": ATTACK_TEXT}]}]},
+        200,
+    ),
+    "long chat": (
+        CHAT_PATH,
+        {"messages": [{"role": "user", "content": "hi"}] * 600},
+        200,
+    ),
+    "too many arguments": (CHAT_PATH, {"messages": [{"content": "hi"}] * 2501}, 400),
+    "chat role": (CHAT_PATH, {"messages": [{"role": ATTACK_TEXT}]}, 403),
+    "chat model": (CHAT_PATH, {"model": ATTACK_TEXT}, 403),
+    "near-miss path": (
+        f"{CHAT_PATH}/",
+        {"messages": [{"content": ATTACK_TEXT}]},
+        403,
+    ),
+    "large chat": (CHAT_PATH, {"messages": [{"content": "hi " * 700_000}]}, 200),
+    "large body on another route": (
+        "/api/config",
+        {"config_yaml": "hi " * 700_000},
+        413,
+    ),
+    "large body on near-miss path": (
+        CHAT_PATH.upper(),
+        {"messages": [{"content": "hi " * 700_000}]},
+        413,
+    ),
+    "other route": ("/api/workflows", {"args": {"t": ATTACK_TEXT}}, 403),
+}
+
+
+def test_rendered_waf_filters_requests(
+    integration_env: IntegrationEnvironment, chart_dir: str, tmp_path: Path
+) -> None:
+    """Serve the rendered WAF and body limits without the tailnet and send them requests."""
+    rendered = render_caddyfile(integration_env, chart_dir)
+    orders = re.findall(r"^\s*order .+$", rendered, re.MULTILINE)
+    waf = re.search(r"coraza_waf \{.*?`.*?`\s*\}", rendered, re.DOTALL)
+    body_limits = re.search(r"request_body \{.*?(?=@api )", rendered, re.DOTALL)
+    assert waf is not None and body_limits is not None
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text(
+        "\n".join(
+            [
+                "{",
+                *orders,
+                "admin off",
+                "auto_https off",
+                "}",
+                ":8081 {",
+                waf.group(),
+                body_limits.group(),
+                "respond ok 200",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    caddyfile.chmod(0o644)
+    container = run_tool(
+        "docker",
+        "run",
+        "--detach",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--publish",
+        "127.0.0.1::8081",
+        "--volume",
+        f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+        caddy_image(),
+    ).stdout.strip()
+    try:
+        address = run_tool("docker", "port", container, "8081/tcp").stdout.strip()
+        with httpx.Client(
+            base_url=f"http://{address}",
+            headers={"Host": "app.example.com", "User-Agent": "Mozilla/5.0"},
+        ) as client:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    assert client.get("/").status_code == 200
+                    break
+                except httpx.TransportError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.5)
+            results = {
+                # Indented, because CRS rejects newlines in bodies not parsed as JSON.
+                name: client.post(
+                    path,
+                    content=json.dumps(payload, indent=2),
+                    headers={"Content-Type": "application/json"},
+                ).status_code
+                for name, (path, payload, _) in WAF_CASES.items()
+            }
+        assert results == {name: status for name, (_, _, status) in WAF_CASES.items()}
+    except Exception:
+        print(run_tool("docker", "logs", container, check=False).stderr)
+        raise
+    finally:
+        run_tool("docker", "rm", "--force", container)

@@ -93,7 +93,11 @@ def test_caddyfile_structural_contract(manifests: list[Manifest]) -> None:
         "tailscale_auth",
         "request_header Tailscale-User-Login {http.auth.user.tailscale_user}",
         "request_header Tailscale-Tailnet {http.auth.user.tailscale_tailnet}",
+        "order rate_limit before coraza_waf",
+        "order request_body before coraza_waf",
         "max_size 10MB",
+        '@notChat expression `{http.request.uri.path} != "/v1/chat/completions"`',
+        "max_size 1MB",
         "@api path /api /api/* /v1 /v1/*",
         "handle @api {",
         "reverse_proxy test-release-platform-unified-api.ingress-tests.svc.cluster.local:8000",
@@ -108,6 +112,26 @@ def test_caddyfile_structural_contract(manifests: list[Manifest]) -> None:
     assert caddyfile.index("handle @api") < caddyfile.index(
         "reverse_proxy test-release-platform-frontend"
     )
+
+
+def test_waf_setup_precedes_crs_rules(manifests: list[Manifest]) -> None:
+    """CRS rule 901001 answers every request with 500 if its setup is not loaded first."""
+    config = find_manifest(manifests, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
+    assert config is not None
+    caddyfile = config["data"]["Caddyfile"]
+    positions = [
+        caddyfile.index(directive)
+        for directive in (
+            "Include @coraza.conf-recommended",
+            "Include @crs-setup.conf.example",
+            "ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:",
+            "ctl:ruleRemoveTargetById=932380;ARGS:json.config_yaml",
+            "Include @owasp_crs/",
+            "SecArgumentsLimit 2500",
+            "SecRuleEngine On",
+        )
+    ]
+    assert positions == sorted(positions)
 
 
 def test_ingress_port_overrides(chart_dir: str) -> None:

@@ -64,7 +64,9 @@ caddyTailscale:
   caddyConfig: |
     {
         order coraza_waf first
-        order rate_limit before reverse_proxy
+        # Inspecting a body is expensive, so repeat senders and large bodies are limited first.
+        order rate_limit before coraza_waf
+        order request_body before coraza_waf
         tailscale {
             ephemeral {{ .Values.caddyTailscale.ephemeral }}
         }
@@ -81,11 +83,21 @@ caddyTailscale:
         coraza_waf {
             load_owasp_crs
             directives `
+                # Parses JSON bodies; without it CRS inspects a whole body as one argument name.
+                Include @coraza.conf-recommended
+                # Must precede the rules, or CRS answers every request with 500.
+                Include @crs-setup.conf.example
+                # Chat messages legitimately contain code, shell and SQL. Matches string content and text parts.
+                SecRule REQUEST_FILENAME "@streq /v1/chat/completions" "id:1000,phase:1,pass,t:none,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:/^json\.messages\.\d+\.content(\.\d+\.text)?$/"
+                # LiteLLM settings resemble Windows commands, localhost SSRF and .claude file access.
+                SecRule REQUEST_FILENAME "@streq /api/config" "id:1001,phase:1,pass,t:none,nolog,ctl:ruleRemoveTargetById=932380;ARGS:json.config_yaml,ctl:ruleRemoveTargetById=934110;ARGS:json.config_yaml,ctl:ruleRemoveTargetById=930120;ARGS:json.config_yaml"
                 Include @owasp_crs/*.conf
+                # Every JSON leaf is an argument, so the default of 1000 rejects long chats.
+                # Inspection memory grows with this; raise the container limit alongside it.
+                SecArgumentsLimit 2500
                 SecRuleEngine On
                 SecRequestBodyAccess On
                 SecResponseBodyAccess Off
-                SecAction "id:900990,phase:1,nolog,pass,t:none,setvar:tx.crs_setup_version=330"
             `
         }
         rate_limit {
@@ -102,6 +114,12 @@ caddyTailscale:
         request_header Tailscale-Tailnet {http.auth.user.tailscale_tailnet}
         request_body {
             max_size 10MB
+        }
+        # Only exempt chat text is cheap to inspect at the full size. Compares exactly, like
+        # the WAF exemption; a path matcher ignores case and repeated slashes.
+        @notChat expression `{http.request.uri.path} != "/v1/chat/completions"`
+        request_body @notChat {
+            max_size 1MB
         }
         {{ if .Values.unifiedApi.enabled }}
         @api path /api /api/* /v1 /v1/*
