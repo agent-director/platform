@@ -1,0 +1,51 @@
+{
+  "$id": "https://agent-director.github.io/platform/schemas/v1/variant.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A variant definition file.",
+  "properties": {
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "name": {
+      "maxLength": 256,
+      "pattern": "[^ \\t\\r\\n]",
+      "title": "Name",
+      "type": "string"
+    },
+    "prompt_prefix": {
+      "maxLength": 65536,
+      "pattern": "[^ \\t\\r\\n]",
+      "title": "Prompt Prefix",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "prompt_prefix",
+    "schema_version"
+  ],
+  "title": "AuthoredVariant",
+  "type": "object"
+}

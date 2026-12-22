@@ -1,0 +1,69 @@
+{
+  "$defs": {
+    "InstructionCategory": {
+      "description": "Section of an agent's prompt that an instruction profile fills.",
+      "enum": [
+        "identity",
+        "domain",
+        "imperatives",
+        "behaviors",
+        "tools"
+      ],
+      "title": "InstructionCategory",
+      "type": "string"
+    }
+  },
+  "$id": "https://agent-director.github.io/platform/schemas/v1/instruction-profile.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An instruction profile definition file.",
+  "properties": {
+    "body": {
+      "maxLength": 65536,
+      "pattern": "[^ \\t\\r\\n]",
+      "title": "Body",
+      "type": "string"
+    },
+    "category": {
+      "$ref": "#/$defs/InstructionCategory"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "name": {
+      "maxLength": 256,
+      "pattern": "[^ \\t\\r\\n]",
+      "title": "Name",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "category",
+    "body",
+    "schema_version"
+  ],
+  "title": "AuthoredInstructionProfile",
+  "type": "object"
+}

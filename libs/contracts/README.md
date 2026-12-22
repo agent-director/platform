@@ -1,0 +1,148 @@
+# contracts
+
+Shared Pydantic v2 models for Agent Director services, and the canonical schemas for toolkit definitions.
+
+## Definition models
+
+A toolkit describes its building blocks as YAML files, one per definition, in seven kinds:
+
+| Directory | Model |
+|-----------|-------|
+| `integrations/` | `AuthoredIntegration` |
+| `logical_models/` | `AuthoredLogicalModel` |
+| `instruction_profiles/` | `AuthoredInstructionProfile` |
+| `variants/` | `AuthoredVariant` |
+| `agents/` | `AuthoredAgent` |
+| `blocks/` | `AuthoredBlock` |
+| `workflows/` | `AuthoredWorkflow` |
+
+`contracts.DEFINITION_KINDS` maps each directory name to its model. Every file starts with `schema_version: 1`. An optional `requires.yaml` (`RequiresManifest`) lists definitions that a toolkit uses but does not define, by kind and slug:
+
+```yaml
+schema_version: 1
+requires:
+  logical_models: [platform-default]
+```
+
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each tool name in an agent's tool list, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, and `variants` and a block's `integrations` may not repeat a slug. A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+
+Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
+
+Version 1 is stable from the change that introduces it. Within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
+
+Apart from the checks that apply to every string, version 1 limits only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
+
+## Secret guard
+
+Every definition model rejects:
+
+- unknown fields;
+- mapping keys that name a credential, matched case-insensitively against the whole key (`token`, `secret`, `password`, `api_key`, `authorization`, `cookie`, `headers`, `private_key`, `credential`, `bearer`, `passphrase` and similar) or ending in `_token`, `_secret`, `_password`, `_passwd`, `_api_key`, `_apikey`, `_private_key`, `_secret_key`, `_access_key`, `_credential`, `_credentials` or `_passphrase`. Hyphens and camelCase count as underscores, so `x-api-key` and `clientSecret` are rejected too. Keys such as `node_key` and `idempotency_key` are accepted;
+- strings that are a URL with embedded credentials.
+
+Every `DefinitionModel`, authored or not, also rejects any string value that looks like a well-known credential (GitHub, AWS, Slack and API tokens, private key headers), and any string or mapping key that contains a NUL or a lone surrogate character. Only the credential scan can be switched off with `__value_scan__`.
+
+Free-form JSON values (`extra_body`, `parameter_overrides` and a block's `contract.inputs` and `contract.outputs`) must hold finite numbers: NaN and infinity cannot be stored as JSON.
+
+Property names inside a block's `contract.inputs` and `contract.outputs` are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers.
+
+Limits of the guard:
+
+- A URL with embedded credentials is detected only when the whole string is a URL. One inside a longer string, such as a `--dsn=<url>` argument, is accepted.
+- The value scan covers values, not mapping keys.
+- The key rule knows the names above and no others. A credential under another name, such as `HTTPAuthorization`, is accepted unless the value scan recognises its value.
+
+Validation errors from these models omit the rejected input. A plain `pydantic.BaseModel` that wraps one of them still echoes input in its own errors, and `ValidationError.errors()` includes input unless it is called with `include_input=False`.
+
+## Using the models from Python
+
+`contracts.GuardedModel` is the base for models that must never carry credentials. It forbids unknown fields, rejects secret-like keys and URL userinfo at any depth, and hides rejected input from validation errors.
+
+`contracts.DefinitionModel` extends it with a check that no string or mapping key holds a NUL or lone surrogate, and the value scan, a check of every string value for credential-shaped tokens. The scan runs once, over the whole tree, when the outermost `DefinitionModel` in a validation finishes, so nested definition models do not scan again. A subclass can set `__value_scan__ = False` to skip the credential scan, for example for data that is read back from a store; the outermost model decides for everything beneath it. The key rule, URL rule, character check and length limits still apply. A `DefinitionModel` held inside a plain `pydantic.BaseModel` is its own outermost model and scans. A definition that a validator validates separately, and text a subclass validator adds after field validation, are not scanned.
+
+`contracts.is_forbidden_key(key)` applies the key rule to one string, and `contracts.scan_secret_values(value)` runs the value scan over any object, raising `ValueError` with the location. `contracts.JsonPassthrough` types a JSON object that is kept unchanged but still screened for credential keys, URL userinfo and non-finite numbers. `contracts.enums` holds the enum values used by the models: `BlockKind`, `InstructionCategory`, `IntegrationKind`, `TransportKind` and `WorkflowNodeKind`.
+
+Dumping an authored workflow with `model_dump()` writes an edge's source as `from`, as in a file, so the dump validates again. Python code can still build an edge with `from_`.
+
+## Endpoint URLs
+
+`api_base` and transport `url` fields must be `https` URLs with a DNS host name, an optional port from 1 to 65535 without leading zeros, and an optional path. Plain `http`, IP address hosts, credentials, query strings, fragments and other schemes are rejected. The URL is kept exactly as written.
+
+The path may hold printable ASCII characters other than the backslash, `?` and `#`. Spaces, control characters and all non-ASCII characters are rejected, so a non-ASCII path must be percent-encoded. This keeps the rule identical in every regular expression engine, including a database `CHECK`.
+
+A host is treated as an IP address when its last label is a number, in decimal (`10.0.0.1`, `2130706433`, `127.1`) or hexadecimal (`0x7f000001`, `0x7f.1`), because operating systems resolve these forms as IPv4 addresses. Names such as `0x.org`, `3m.com` and `host-1` are accepted.
+
+`contracts.ENDPOINT_URL_PATTERN` is the shape of a valid URL, to be used with a full match. `contracts.ENDPOINT_IP_HOST_PATTERN` matches, from the start of a URL, a host that is rejected as an IP address; a consumer that checks URLs outside Python applies both.
+
+### Query parameters
+
+A URL may not carry a query string, because one often holds a credential (`?api_key=...`) that would then be stored and logged as part of the address. List the parameters in `query_params` instead, where each name can be checked. A deployment has the field next to `api_base`, and an `http` transport next to `url`:
+
+```yaml
+deployments:
+  - provider: azure
+    upstream_model: example-large
+    api_base: https://example.openai.azure.com/openai
+    query_params:
+      api-version: "2026-01-01"
+```
+
+Names and values are stored unencoded. The caller that makes the request percent-encodes each pair and appends them to the URL. Values must be strings, so a date or a number needs quotes.
+
+Names that the key rule rejects are refused here, and so are `key`, `code`, `sig`, `signature` and `subscription_key`, in any mix of case, hyphens and underscores, and names ending in `_sig`, `_signature` or `_subscription_key`, such as `X-Amz-Signature`. Several hosted services take a key under these names. Those names stay allowed in other mappings, such as `extra_body`. Values are checked like every other string. A deployment may set `query_params` only together with `api_base`, and a `stdio` transport may not set any.
+
+## Untrusted definitions
+
+Definitions come from third parties. `command` and `inline_script` run only inside the Kata sandbox, never in platform processes. These fields have a length limit, counted in characters rather than bytes, in every definition:
+
+| Field | Limit |
+|-------|-------|
+| `slug`, a workflow node's `key`, and every reference to one | 63 characters |
+| `name`, `provider`, `upstream_model`, `workspace_mode` | 256 characters |
+| each entry of `tools` and `required_inputs` | 256 characters |
+| `description` | 2048 characters |
+| an edge's `condition` | 4096 characters |
+| `body`, `prompt_prefix`, `inline_script`, `override_instructions` | 65536 characters |
+| `command` | 64 elements of 4096 characters each |
+| `query_params` | 64 entries, names of 256 characters, values of 2048 characters |
+
+The models set no limit on the length of an endpoint URL, on the contents of `extra_body`, `parameter_overrides`, `inputs` and `outputs`, or on the number of items in any list other than `command`. A definition file is also bound by the validator's limits below.
+
+## Validator
+
+```sh
+python -P -m contracts.validate DIR [--format text|json]
+```
+
+Always pass `-P` (Python 3.11 or later). Without it, Python puts the current directory first on the import path, so a `yaml.py` or `contracts/` package in the toolkit being validated is imported in place of the installed one. That code then runs inside the validator and can decide the result.
+
+`DIR` holds the kind directories and an optional `requires.yaml`. The validator is authoritative: it checks every file against the models, then checks that each cross-reference names a definition in the tree or one declared in `requires.yaml`. A slug that is declared external and also defined locally is an error. References are checked only once every file is valid on its own, so fixing the first errors can reveal more. It exits 0 when the tree is valid, 1 when it is not and 2 for a usage error (including an empty `DIR`), printing one `path: message` line per error.
+
+Beyond the field rules in the models, the validator enforces:
+
+- a slug is unique within its kind;
+- node keys are unique within a workflow, every edge joins existing node keys, and a workflow cannot contain itself directly. A cycle that runs through several workflows is not detected;
+- every reference to another definition resolves, as described above. Each missing definition is reported once per file.
+
+The validator treats files as untrusted:
+
+- files over 1 MiB, symbolic links and anything other than regular `.yaml` files are rejected, as is any file or directory it does not expect. An entry it cannot inspect is reported as `cannot read`, and the rest of the tree is still checked;
+- YAML aliases, explicit tags, duplicate keys, non-string keys, keys over 256 characters, unquoted dates, text containing NUL or lone surrogate characters (an escaped surrogate pair, as JSON writes an emoji, counts as the one character it stands for), nesting deeper than 64 levels and documents with more than 50,000 keys, values and collections in total are rejected;
+- plain scalars that YAML 1.1 and YAML 1.2 read differently are rejected. A boolean must be `true` or `false` (also `True`, `TRUE`, `False`, `FALSE`); unquoted `y`, `Y`, `n` and `N` are refused. An integer must be plain decimal with no leading zero, underscore, base prefix or colon, and a float must be plain decimal with a decimal point, such as `2.5`, `.5` or `5.`. An exponent is accepted only after a point and with a sign (`2.5e+3`, `2.5e-3`), so `1e5`, `1e-3`, `1.0e5` and `-.5` are refused. `.nan` and `.inf` are refused, as is a float too large to represent, such as `1.0e+999`. Text that is not a number but reads as one in YAML 1.2 (`1e5`, `0o17`, `08`) is refused unquoted as well, as a value or as a key. Non-string scalars over 64 characters are refused too;
+- rejected values are not echoed, but slugs, mapping keys and file names may appear in messages. Output is redacted, then shortened to 500 characters, then escaped, so escaping can make a line longer than 500 characters. When a location is too long, its start is replaced with `...` so the reason and the last key remain. At most 50 errors are listed per file, followed by one `and N more errors` line.
+
+Quote strings that look like numbers, dates or booleans, for example `"0123"`, `"2026-01-01"`, `"yes"` or `"y"`, so every YAML reader keeps them as text. A program that writes definition files must quote every string: `yaml.safe_dump` leaves text such as `1e5` or `08` unquoted, and the validator refuses the result. Its `default_style='"'` option does not help, because it also quotes numbers and marks them with explicit tags, which are refused. JSON is accepted as YAML and quotes every string, so `json.dumps` output works with its default options or with spaces as `indent`, except for a number written with an exponent and no decimal point, such as `1e-05`, and for a key that takes up more than 1,024 characters in the file.
+
+## JSON Schema
+
+```sh
+python -m contracts.export_schemas [--out DIR] [--check]
+```
+
+This writes one JSON Schema (2020-12) per kind, plus `requires.json`, to `libs/contracts/schemas/v1`, relative to the current directory, by default. Output is deterministic; `--check` writes nothing and exits 1 if the directory differs from what the models produce. In an Nx workspace, `nx run contracts:export-schemas` regenerates the files.
+
+The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v1/<name>.json`, for example `block.json`. That address resolves only once the repository serves the schemas through GitHub Pages. Until then, point an editor at a local copy of the file with `# yaml-language-server: $schema=<path>`.
+
+The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
+
+JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.

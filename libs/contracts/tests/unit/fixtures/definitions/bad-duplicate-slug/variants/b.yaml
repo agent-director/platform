@@ -1,0 +1,4 @@
+schema_version: 1
+slug: concise
+name: Concise
+prompt_prefix: Answer briefly.

@@ -1,0 +1,3 @@
+schema_version: 1
+requires:
+  logical_models: [platform-default]

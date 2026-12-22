@@ -1,0 +1,8 @@
+schema_version: 1
+slug: run-tests
+name: Run tests
+block_kind: deterministic
+command: ["make", "test"]
+contract:
+  inputs: {}
+  outputs: {}

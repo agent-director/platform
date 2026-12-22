@@ -1,0 +1,6 @@
+schema_version: 1
+slug: helper
+name: Helper
+logical_model: missing-model
+default_tool_scope:
+  tools: []

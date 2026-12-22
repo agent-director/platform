@@ -1,0 +1,117 @@
+{
+  "$defs": {
+    "AgentInstructionProfile": {
+      "additionalProperties": false,
+      "description": "An instruction profile attached to an agent, with its priority.",
+      "properties": {
+        "priority": {
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "profile": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Profile",
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile",
+        "priority"
+      ],
+      "title": "AgentInstructionProfile",
+      "type": "object"
+    },
+    "ToolScope": {
+      "additionalProperties": false,
+      "description": "The tools an agent may call.",
+      "properties": {
+        "tools": {
+          "items": {
+            "maxLength": 256,
+            "pattern": "[^ \\t\\r\\n]",
+            "type": "string"
+          },
+          "title": "Tools",
+          "type": "array"
+        }
+      },
+      "required": [
+        "tools"
+      ],
+      "title": "ToolScope",
+      "type": "object"
+    }
+  },
+  "$id": "https://agent-director.github.io/platform/schemas/v1/agent.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An agent definition file.",
+  "properties": {
+    "default_tool_scope": {
+      "$ref": "#/$defs/ToolScope"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Description"
+    },
+    "instruction_profiles": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AgentInstructionProfile"
+      },
+      "title": "Instruction Profiles",
+      "type": "array"
+    },
+    "logical_model": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Logical Model",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 256,
+      "pattern": "[^ \\t\\r\\n]",
+      "title": "Name",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    },
+    "variants": {
+      "default": [],
+      "items": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+        "type": "string"
+      },
+      "title": "Variants",
+      "type": "array",
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "slug",
+    "name",
+    "logical_model",
+    "default_tool_scope",
+    "schema_version"
+  ],
+  "title": "AuthoredAgent",
+  "type": "object"
+}

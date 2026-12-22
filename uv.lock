@@ -70,10 +70,14 @@ version = "0.1.0"
 source = { editable = "libs/contracts" }
 dependencies = [
     { name = "pydantic" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pydantic", specifier = "==2.14.4" }]
+requires-dist = [
+    { name = "pydantic", specifier = "==2.14.4" },
+    { name = "pyyaml", specifier = "==6.0.4" },
+]
 
 [[package]]
 name = "agent-director-core"
