@@ -51,8 +51,10 @@ Both `PROFILE=kind` and `PROFILE=full` converge in a single Helm pass:
 
 1. Install the upstream `postgres-operator` release and wait for the `postgresqls.acid.zalan.do` CRD.
 2. Install `charts/platform` (`temporal.enabled: true`, `workers.enabled: true`, and `langfuse.enabled: true` by default in `values.yaml`, with first-party non-hook schema/namespace Jobs in `charts/platform/templates/temporal.yaml`; or `temporalDev.enabled: true` in `values-kind.yaml`).
-3. Verify required credentials, trust material, authenticated SQL readiness, and platform Deployment rollouts.
-4. Copy scoped database/RustFS secrets and CA trust into `agent-substrate` and install `charts/agent-substrate`.
+3. Verify required credentials, trust material, authenticated SQL readiness, and platform Deployment rollouts (bounded by `MIGRATION_WAIT_TIMEOUT`, because the schema migrator runs in this release).
+4. Copy scoped database/RustFS secrets and the database and RustFS CA trust into `agent-substrate` and install `charts/agent-substrate`. If the platform release fails after RustFS moved to TLS, the EXIT trap still upgrades the substrate release so snapshots keep working.
+
+Schema migrations run in the `db-migrate` initContainer of `unified-api`, a `Recreate` Deployment with one replica. The initContainer alone holds the database owner credential and a PutObject-only RustFS identity; before a migration with pending revisions it uploads an age-encrypted `pg_dump` to the `platform-db-backups` bucket (write-only, with a lifecycle expiry). The Zalando roles are split three ways: `platform` (owner, migrator only), `platform_app` (operator-run export/import pods only) and `platform_probe` (workers; it can read only `alembic_version`). Workers report not ready, and do not poll Temporal, until `alembic_version` equals the head shipped in their image. RustFS serves TLS only, and every client trusts its CA through a ConfigMap. `helm rollback` does not undo a migration; recovery is a restore from the pre-migration dump.
 
 Production deployment or data migration is not implied by local validation.
 

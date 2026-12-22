@@ -20,6 +20,7 @@ COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
 COPY apps/core/orchestrator /app/orchestrator
 COPY libs/contracts/contracts /app/contracts
+COPY libs/db/agent_director_db/SCHEMA_HEAD /app/db_schema_head
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 USER 65532:65532
 ENTRYPOINT ["python", "-m", "orchestrator.temporal_worker"]

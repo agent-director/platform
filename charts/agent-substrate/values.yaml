@@ -114,6 +114,9 @@ rustfs:
   secretName: "platform-rustfs-auth"
   host: "platform-rustfs"
   port: 9000
+  # RustFS serves TLS only. The public CA is copied from the platform release's RustFS trust ConfigMap.
+  trustConfigMap: platform-rustfs-trust
+  trustKey: ca.crt
 
 tls:
   secretName: "" # Defaults to the release-derived serving TLS Secret.

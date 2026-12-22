@@ -24,11 +24,11 @@ keeping application workloads, workers, and Langfuse enabled by default.
 
 ## Image tags
 
-The four first-party images (`unifiedApi`, `frontend`, `workers` and `caddyTailscale`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
+The five first-party images (`unifiedApi`, `frontend`, `workers`, `caddyTailscale` and `dbMigrator`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
 
-Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set unifiedApi.image.tag=<tag>` for each of the four images. On `main`, `appVersion` is the last prepared version, or `0.0.0` before the first release, and an image with that tag may not exist or may be older than the templates. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
+Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set unifiedApi.image.tag=<tag>` for each of the five images. On `main`, `appVersion` is the last prepared version, or `0.0.0` before the first release, and an image with that tag may not exist or may be older than the templates. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
 
-The schema (`values.schema.json`, `definitions.firstPartyImage`) accepts these four images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to that definition. Third-party images keep their pinned tags and digests.
+The schema (`values.schema.json`, `definitions.firstPartyImage`) accepts these five images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to that definition. Third-party images keep their pinned tags and digests.
 
 ## Endpoint and credential contract
 
@@ -46,22 +46,45 @@ Only public database CA material in `<release>-db-trust` is mounted or copied to
 consumers; `<release>-db-tls` and its private key remain in the platform
 namespace.
 
-## RustFS snapshot bucket
+## Schema migrations
+
+`unified-api` runs `db-migrate` (the `db-migrator` image, `dbMigrator.*`) as an initContainer of a `Recreate` Deployment, so the previous pod is gone before the schema changes, and the API starts only after the migration succeeded. Only this initContainer holds the database owner credential. The `unified-api` main container holds no database credential, no RustFS credential and none of the migrator mounts. `workers` hold only the `database.probeUser` credential, which can read `alembic_version` and nothing else. They report not ready, and do not poll Temporal, until `alembic_version` equals the head recorded in their image (`DB_SCHEMA_HEAD_FILE`). `database.appUser` is created for operator-run export and import pods; no chart workload references its credential Secret.
+
+The chart fails to render when `dbMigrator.enabled` is set and `unifiedApi.replicaCount` is not 1, `unifiedApi` or `rustfs` is disabled, or `lockTimeoutSeconds + dumpBudgetSeconds` exceeds 420. DDL is not time-boxed, so that sum plus the expected DDL time must stay below the deploy wait (`MIGRATION_WAIT_TIMEOUT`, default 900 s, used by `deploy.sh` for the platform release only; `WAIT_TIMEOUT` stays at 600 s for the other waits).
+
+**Never use `--atomic` or `helm rollback` for this release.** A rollback after a migration runs old code against the new schema, and the workers would stay not ready. Recovery is a restore from the pre-migration dump. On a migration timeout, `deploy.sh` prints `kubectl logs -c db-migrate`; without `deploy.sh`, read that log yourself.
+
+Before every migration with pending revisions the migrator takes a `pg_dump` (schema `public`), encrypts it to the age recipients in `dbMigrator.backupEncryption.recipients` and uploads it to `rustfs.dbBackupBucket`. A fresh install takes no dump. `recipients` has no default: the schema requires at least one `age1…` X25519 public key while the migrator is enabled, so an install without one fails up front. Generate a key with `age-keygen -pq=false` and keep the identity off the cluster. `charts/platform/ci/test-recipient-values.yaml` holds a public test recipient for lint, render and scanner runs (`make lint-helm`, `check-schema`, `lint-kubernetes`, `lint-checkov`, `scan-iac`); pass it with `-f` to any `helm template` or `helm lint` of this chart. `deploy.sh` generates a throwaway identity under `.cache/clusters/<cluster>/` for kind and passes its recipient.
+
+The database trust ConfigMaps (`<release>-db-trust`, `<release>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes both clients refuse to connect.
+
+## RustFS buckets, backup identity and TLS
 
 When `rustfs.enabled` is `true`, a `post-install,post-upgrade` Helm hook Job
 (`rustfs-bucket-init`, using `rustfs.bucketInit.image` and `rustfs.bucketInit.region`)
-idempotently ensures `rustfs.snapshotBucket` (`substrate-snapshots` by default) exists
+idempotently ensures `rustfs.snapshotBucket` (`substrate-snapshots` by default) and, with the migrator enabled, `rustfs.dbBackupBucket` (`platform-db-backups`) exist
 via `head-bucket` / `create-bucket`. `rustfs.bucketInit.region` is currently
-constrained to `us-east-1` (matching RustFS and `objectstore-plugin`), and
-`rustfs.snapshotBucket` must be a valid 3–63 character S3 bucket name (`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`).
-`charts/agent-substrate` `ateapi.snapshotLocation` must reference this same bucket name.
+constrained to `us-east-1` (matching RustFS and `objectstore-plugin`), and both bucket names must be valid 3–63 character S3 bucket names (`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`) and differ from each other.
+`charts/agent-substrate` `ateapi.snapshotLocation` must reference the snapshot bucket name.
+
+The same Job applies a lifecycle rule to the backup bucket (`Expiration.Days = dbMigrator.backupRetentionDays`, incomplete multipart uploads aborted after one day). RustFS's background scanner enforces expiry on a best-effort basis; it was verified only by reading the configuration back, and reclaiming disk space may lag. Retention policy proper is a later item.
+
+The backup writer is a separate RustFS user. Its generated-once-and-reused key (`<release>-db-backup-writer`) is the only RustFS credential the migrator receives, and its policy grants `s3:PutObject` on `arn:aws:s3:::<dbBackupBucket>/*` and nothing else: it cannot read, list or delete, and cannot abort a multipart upload (the lifecycle rule cleans those up). The distroless `rustfs.bucketInit.adminImage` (`mc`, pinned by index digest, AGPL-licensed; re-resolve and Trivy-scan the digest on every bump) provisions the user, policy and attachment, one initContainer per step, and every run resets the user's secret to the current Secret value. The RustFS root key reaches `mc` only through `MC_HOST_rfs`. The writer key does appear in `mc admin user add`'s arguments, which is accepted because the key is PutObject-only. The root key and the writer key must be letters and digits only (the schema requires at least 32 for an explicit `rustfs.secretKey`); an existing root Secret with other characters breaks `MC_HOST_rfs`, so regenerate it first.
+
+Residual risk: a holder of the writer key can still overwrite an existing key and fill the shared RustFS volume. RustFS 1.0.7 documents bucket versioning and `If-None-Match` conditional writes (checked in its source and issues, not exercised on a cluster), but neither is enabled here and no quota is set. Backup keys are unique per attempt, so an overwrite needs a guessed key. The `ateapi` objectstore plugin holds the root key and can read every object in the backup bucket, so dumps are readable only as age ciphertext.
+
+Ordering: the bucket-init hook runs after install and upgrade, while the migrator runs at pod start. On a fresh install the writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade with pending revisions the migrator uses the user the previous release's hook created; if that hook never succeeded, the upload fails and the migration aborts. Rerun the upgrade after the hook succeeds.
+
+RustFS serves TLS only (`RUSTFS_TLS_PATH=/opt/tls`; probes use `scheme: HTTPS`; plain HTTP on port 9000 is refused). The certificate comes from `<release>-rustfs-tls`: a Helm-generated CA and server certificate reused on upgrade (SANs: the Service name, `.<ns>`, `.svc` and `.svc.cluster.local`), or, with `global.tls.useOcpServingCert`, the OpenShift service CA through the Service annotation. Clients mount the public CA from the `<release>-rustfs-trust` ConfigMap (key `ca.crt`, or `service-ca.crt` on OpenShift, mounted as `ca.crt`) at `/etc/rustfs-ca` and set `AWS_CA_BUNDLE` (aws-cli, migrator, substrate `objectstore-plugin`) or `SSL_CERT_FILE` (`mc`). Every client must use `https://<service>.<namespace>.svc[.cluster.local]:<port>`.
+
+`charts/agent-substrate` takes the CA from `rustfs.trustConfigMap` and `rustfs.trustKey`. `deploy.sh` waits for the platform's trust ConfigMap to be populated, copies it into the substrate namespace and passes both values. When RustFS moves to TLS, substrate snapshots fail until the substrate release follows, because its endpoint changes to `https://`. `deploy.sh` upgrades the substrate release even when the platform upgrade fails after that point. Operators who upgrade the platform release without `deploy.sh` should expect snapshot failures for as long as the platform release's wait takes, and must upgrade the substrate release afterwards.
 
 ## Network policies
 
 Each enabled workload has a pod-label-scoped `NetworkPolicy` (`templates/networkpolicies.yaml`, plus `workers.yaml`, `rustfs.yaml` and `rustfs-bucket-init.yaml`) selecting it through `platform.selectorLabels` (full-profile Temporal pods, including its schema and namespace Jobs, use `platform.temporalSelectorLabels`), with both `Ingress` and `Egress` policy types. No policy uses a namespace-wide `podSelector`, so the `postgres-operator` and Spilo database pods are not selected by any chart policy; they appear only as egress destinations (`cluster-name: <release>-db`).
 
 - Ingress: `frontend` accepts only `caddy-tailscale`; `unified-api` accepts only `caddy-tailscale` and `workers`; `litellm` accepts `unified-api` and `workers`; `langfuse` accepts `litellm`, `workers` and `unified-api`; Temporal (the `PROFILE=kind` dev server or the full-profile server) accepts `workers` and `unified-api`, plus intra-Temporal service ports in the full profile. `workers`, `caddy-tailscale` and `rustfs-bucket-init` accept no ingress, and `rustfs` accepts same-release pods and substrate `ateapi`.
-- Egress: configurable DNS peers (`networkPolicy.dnsEgress`, defaulting to `kube-system:53` and `openshift-dns:5353`) plus named peers only. `caddy-tailscale` reaches `frontend` and `unified-api`; `unified-api` reaches `litellm`, `langfuse`, Temporal and the database; `litellm` reaches `langfuse`; `langfuse` reaches the database; Temporal (full profile) reaches the database and its own peers; `workers` reach Temporal, `unified-api`, `litellm`, `langfuse` and substrate `ateapi`; `rustfs-bucket-init` reaches `rustfs`; `frontend`, the Temporal dev server and `rustfs` have no egress.
+- Egress: configurable DNS peers (`networkPolicy.dnsEgress`, defaulting to `kube-system:53` and `openshift-dns:5353`) plus named peers only. `caddy-tailscale` reaches `frontend` and `unified-api`; `unified-api` reaches `litellm`, `langfuse`, Temporal, the database and, with the migrator enabled, `rustfs` on its service port (pod-wide: only the `db-migrate` initContainer uses it); `litellm` reaches `langfuse`; `langfuse` reaches the database; Temporal (full profile) reaches the database and its own peers; `workers` reach Temporal, `unified-api`, `litellm`, `langfuse`, substrate `ateapi` and, with the migrator enabled, the database (probe credential); `rustfs-bucket-init` reaches `rustfs` (including its `mc` initContainers) and DNS only; `frontend`, the Temporal dev server and `rustfs` have no egress.
 - Internet: only `caddy-tailscale`, `unified-api` and `litellm` may reach it (TCP 443; `caddy-tailscale` also UDP 443/3478 and direct-peer UDP), and every such rule excludes RFC 1918 and link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 
 The Temporal Deployments and Jobs accept `nodeSelector`, `tolerations`, `affinity` and `podAnnotations` under `temporal.server` and `temporal.schema`.

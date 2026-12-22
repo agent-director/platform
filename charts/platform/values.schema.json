@@ -8,6 +8,18 @@
       "maxLength": 63,
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     },
+    "sqlRole": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "not": {
+        "anyOf": [
+          { "enum": ["postgres", "platform", "langfuse", "temporal", "admin"] },
+          { "pattern": "^pg_" }
+        ]
+      }
+    },
     "resourceQuantities": {
       "type": "object",
       "additionalProperties": false,
@@ -78,6 +90,7 @@
     "rustfs",
     "secrets",
     "caddyTailscale",
+    "dbMigrator",
     "unifiedApi",
     "frontend",
     "workers",
@@ -140,9 +153,13 @@
         "version",
         "port",
         "substrateUser",
-        "substrateDatabase"
+        "substrateDatabase",
+        "appUser",
+        "probeUser"
       ],
       "properties": {
+        "appUser": { "$ref": "#/definitions/sqlRole" },
+        "probeUser": { "$ref": "#/definitions/sqlRole" },
         "teamId": { "type": "string", "minLength": 1 },
         "version": { "type": "string", "minLength": 1 },
         "port": { "type": "integer", "const": 5432 },
@@ -198,6 +215,7 @@
         "secretKey",
         "substrateNamespace",
         "snapshotBucket",
+        "dbBackupBucket",
         "bucketInit"
       ],
       "properties": {
@@ -220,8 +238,15 @@
             "size": { "type": "string", "minLength": 1 }
           }
         },
-        "accessKey": { "type": "string", "minLength": 1 },
-        "secretKey": { "type": "string" },
+        "accessKey": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9]+$"
+        },
+        "secretKey": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9]{32,})?$"
+        },
         "substrateNamespace": {
           "type": "string",
           "minLength": 1,
@@ -229,12 +254,17 @@
           "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
         },
         "snapshotBucket": { "type": "string" },
+        "dbBackupBucket": { "type": "string" },
         "bucketInit": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["image", "region"],
+          "required": ["image", "adminImage", "region"],
           "properties": {
             "image": { "$ref": "#/definitions/imageWithPullPolicy" },
+            "adminImage": {
+              "type": "string",
+              "pattern": "^cgr\\.dev/chainguard/minio-client@sha256:[0-9a-f]{64}$"
+            },
             "region": { "type": "string" }
           }
         }
@@ -246,6 +276,12 @@
       "then": {
         "properties": {
           "snapshotBucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
+          },
+          "dbBackupBucket": {
             "type": "string",
             "minLength": 3,
             "maxLength": 63,
@@ -316,6 +352,53 @@
           }
         },
         "caddyConfig": { "type": "string", "minLength": 1 }
+      }
+    },
+    "dbMigrator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "image",
+        "lockTimeoutSeconds",
+        "dumpBudgetSeconds",
+        "backupRetentionDays",
+        "backupEncryption",
+        "scratchSizeLimit",
+        "resources"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
+        "lockTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 420 },
+        "dumpBudgetSeconds": { "type": "integer", "minimum": 1, "maximum": 420 },
+        "backupRetentionDays": { "type": "integer", "minimum": 1 },
+        "backupEncryption": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["recipients"],
+          "properties": {
+            "recipients": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "age X25519 public keys (age1...), never private identities. Required while dbMigrator.enabled is true: generate a key with `age-keygen -pq=false`, keep its identity off the cluster, and pass the recipient with --set-json or a values file. charts/platform/ci/test-recipient-values.yaml holds a public test recipient for lint and render checks.",
+              "items": { "type": "string", "pattern": "^age1[0-9a-z]{58}$" }
+            }
+          }
+        },
+        "scratchSizeLimit": { "type": "string", "minLength": 1 },
+        "resources": { "$ref": "#/definitions/resources" }
+      },
+      "if": {
+        "properties": { "enabled": { "const": true } },
+        "required": ["enabled"]
+      },
+      "then": {
+        "properties": {
+          "backupEncryption": {
+            "properties": { "recipients": { "minItems": 1 } }
+          }
+        }
       }
     },
     "unifiedApi": {

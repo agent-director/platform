@@ -51,6 +51,11 @@ spec:
             httpGet:
               path: /ready
               port: health
+            {{- if .Values.dbMigrator.enabled }}
+            # /ready runs the Temporal check and then, on a cache miss, a TLS connect to Postgres; each is
+            # bounded at 3s, so the kubelet default of 1s would fail a healthy worker.
+            timeoutSeconds: 8
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /health
@@ -64,6 +69,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.dbMigrator.enabled }}
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            {{- end }}
           env:
             - name: WORKER_HEALTH_PORT
               value: {{ .Values.workers.health.port | quote }}
@@ -79,9 +89,45 @@ spec:
               value: "{{ include "platform.httpURL" (dict "root" . "component" "litellm") }}/v1"
             - name: LITELLM_URL
               value: {{ include "platform.httpURL" (dict "root" . "component" "litellm") | quote }}
+            {{- if .Values.dbMigrator.enabled }}
+            # Schema-head gate: the worker neither reports ready nor polls Temporal until alembic_version equals
+            # this file. It connects as the probe role, which can read only alembic_version.
+            - name: DB_SCHEMA_HEAD_FILE
+              value: /app/db_schema_head
+            - name: PGHOST
+              value: {{ include "platform.databaseDNS" . | quote }}
+            - name: PGPORT
+              value: {{ .Values.database.port | quote }}
+            - name: PGDATABASE
+              value: platform
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGCHANNELBINDING
+              value: require
+            - name: PGSSLROOTCERT
+              value: /etc/db-trust/ca.crt
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseProbeCredential" . }}
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseProbeCredential" . }}
+                  key: password
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.dbMigrator.enabled }}
+        - name: db-trust
+          configMap:
+            name: {{ include "platform.databaseTrust" . }}
+            items:
+              - key: {{ include "platform.databaseCAKey" . }}
+                path: ca.crt
+        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -117,6 +163,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" $ "component" $component) }}
+    {{- end }}
+    {{- if .Values.dbMigrator.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cluster-name: {{ include "platform.databaseName" . | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.database.port }}
     {{- end }}
     - to:
         - namespaceSelector:

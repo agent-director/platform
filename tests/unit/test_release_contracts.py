@@ -1750,10 +1750,16 @@ def test_integration_local_source_runs_the_same_commands_as_build_images_false(
         if image_source is not None:
             harness.env["IMAGE_SOURCE"] = image_source
         assert harness.run("test-integration.sh", "owned-unit").returncode != 0
-        # The root and the random suffix of mktemp names differ per run, and
-        # commands in pipelines are logged in either order.
+        # The root, the random suffix of mktemp names and the throwaway backup
+        # recipient differ per run, and commands in pipelines are logged in either order.
         return sorted(
-            re.sub(r"\.[A-Za-z0-9]{8}\b", ".X", c.replace(str(directory), "<root>"))
+            re.sub(
+                r"age1[0-9a-z]{58}",
+                "age1X",
+                re.sub(
+                    r"\.[A-Za-z0-9]{8}\b", ".X", c.replace(str(directory), "<root>")
+                ),
+            )
             for c in harness.commands
         )
 

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -11,8 +12,12 @@ import time
 import warnings
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
+import psycopg
+import psycopg.errors
+import psycopg.sql
 import pytest
 import yaml
 
@@ -21,8 +26,11 @@ from tests.integration.conftest import (
     DatabaseEndpoint,
     IntegrationEnvironment,
     Resource,
+    connect_role,
     parse_resources,
     required_value,
+    role_endpoint,
+    run_one_off_pod,
     run_tool,
     secret_data,
     substrate_service,
@@ -604,10 +612,12 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
     ]
     assert len(pg_resources) == 1
     pg_spec = pg_resources[0]["spec"]
+    # The flagless app and probe roles own no database, so only the substrate user qualifies.
+    database_owners = set(pg_spec["databases"].values())
     substrate_user = next(
         user
         for user in pg_spec["users"]
-        if user not in {"platform", "langfuse", "temporal"}
+        if user not in {"platform", "langfuse", "temporal"} and user in database_owners
     )
     substrate_db = next(
         db_name
@@ -671,6 +681,481 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
 
 
+def _pod_ready(pod: Resource) -> bool:
+    return any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in pod.get("status", {}).get("conditions", [])
+    )
+
+
+def _ready_pod(integration_env: IntegrationEnvironment, selector_key: str) -> Resource:
+    contract = integration_env.contract
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            required_value(integration_env.lifecycle, selector_key),
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    ready = [pod for pod in pods if _pod_ready(pod)]
+    assert ready, f"No Ready pod for {selector_key}"
+    return ready[0]
+
+
+def _migrator_pod_spec(
+    integration_env: IntegrationEnvironment,
+    *,
+    command: list[str] | None = None,
+    args: list[str] | None = None,
+    environment: bool = True,
+    root_key: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """A one-off pod running the migrator image with the initContainer's env, Secrets and volumes."""
+    lifecycle = integration_env.lifecycle
+    deployment = next(
+        resource
+        for resource in integration_env.platform_manifest
+        if resource["kind"] == "Deployment"
+        and resource["metadata"]["name"]
+        == required_value(lifecycle, "unifiedApiDeployment")
+    )
+    pod = deployment["spec"]["template"]["spec"]
+    init = next(item for item in pod["initContainers"] if item["name"] == "db-migrate")
+    container: dict[str, object] = {
+        key: value for key, value in init.items() if key not in {"args", "command"}
+    }
+    container["name"] = "one-off"
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    if not environment:
+        container["env"] = list[object]()
+        container["volumeMounts"] = [{"name": "migrator-tmp", "mountPath": "/tmp"}]
+        volumes: list[object] = [{"name": "migrator-tmp", "emptyDir": {}}]
+    else:
+        mounted = {mount["name"] for mount in init["volumeMounts"]}
+        volumes = [volume for volume in pod["volumes"] if volume["name"] in mounted]
+        env = {item["name"]: item for item in init["env"]}
+        if root_key:
+            rustfs = next(
+                resource
+                for resource in integration_env.platform_manifest
+                if resource["kind"] == "Deployment"
+                and resource["spec"]["selector"]["matchLabels"].get("app") == "rustfs"
+            )
+            rustfs_env = {
+                item["name"]: item
+                for item in rustfs["spec"]["template"]["spec"]["containers"][0]["env"]
+            }
+            env["AWS_ACCESS_KEY_ID"] = {
+                "name": "AWS_ACCESS_KEY_ID",
+                "valueFrom": rustfs_env["RUSTFS_ACCESS_KEY"]["valueFrom"],
+            }
+            env["AWS_SECRET_ACCESS_KEY"] = {
+                "name": "AWS_SECRET_ACCESS_KEY",
+                "valueFrom": rustfs_env["RUSTFS_SECRET_KEY"]["valueFrom"],
+            }
+        for name, value in (extra_env or {}).items():
+            env[name] = {"name": name, "value": value}
+        container["env"] = list(env.values())
+    return {
+        "automountServiceAccountToken": False,
+        "securityContext": pod["securityContext"],
+        "containers": [container],
+        "volumes": volumes,
+    }
+
+
+def _run_python_in_migrator_image(
+    integration_env: IntegrationEnvironment,
+    directory: Path,
+    name: str,
+    script: str,
+    root_key: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    spec = _migrator_pod_spec(
+        integration_env,
+        command=["python", "-c", textwrap.dedent(script)],
+        root_key=root_key,
+        extra_env=extra_env,
+    )
+    return run_one_off_pod(integration_env, directory, name, spec, timeout=180)
+
+
+S3_CLIENT_PRELUDE = """
+import base64, json, os
+from botocore.exceptions import ClientError
+from agent_director_db.backup import BackupConfig, build_s3_client
+config = BackupConfig.from_environment(os.environ)
+client = build_s3_client(config)
+bucket = config.bucket
+"""
+
+
+def test_db_migrator_init_container_completed(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    status = next(
+        entry
+        for entry in pod["status"]["initContainerStatuses"]
+        if entry["name"] == "db-migrate"
+    )
+    assert status["state"]["terminated"]["exitCode"] == 0
+    logs = contract.kubectl(
+        "logs",
+        pod["metadata"]["name"],
+        "--container",
+        "db-migrate",
+        "--namespace",
+        contract.namespace,
+    )
+    output = logs.stdout + logs.stderr
+    assert re.search(r"fresh install; no backup|up to date|migrated ", output), output
+    owner = secret_data(
+        contract,
+        contract.namespace,
+        required_value(integration_env.lifecycle, "databaseCredentialSecret"),
+    )
+    assert owner["password"] not in output
+    assert not re.search(r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^@\s]+@", output)
+    assert "postgresql://" not in output
+
+
+def test_platform_schema_at_head(
+    integration_env: IntegrationEnvironment,
+    database_endpoint: DatabaseEndpoint,
+    tmp_path: Path,
+) -> None:
+    heads = run_one_off_pod(
+        integration_env,
+        tmp_path,
+        "schema-heads",
+        _migrator_pod_spec(integration_env, args=["heads"], environment=False),
+    ).split()
+    assert len(heads) == 1, f"Expected exactly one Alembic head, got {heads}"
+    app = role_endpoint(
+        integration_env, database_endpoint, "databaseAppCredentialSecret"
+    )
+    connection = connect_role(app)
+    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None and row[0] == heads[0]
+
+
+SESSION_SWITCH_FUNCTIONS = ["set_user", "set_user_u", "set_session_auth", "reset_user"]
+# The set_user extension grants reset_user to PUBLIC and the superuser owns it, so the
+# platform owner cannot revoke it. It only undoes a switch; without one it returns OK.
+PUBLIC_SESSION_RESET = {"reset_user()", "reset_user(text)"}
+
+
+def _assert_no_session_switch_execute(
+    connection: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    rows = connection.execute(
+        "SELECT p.oid::regprocedure::text, has_function_privilege(current_user, p.oid, 'EXECUTE')"
+        " FROM pg_proc p WHERE p.proname = ANY(%s)",
+        (SESSION_SWITCH_FUNCTIONS,),
+    ).fetchall()
+    executable = {name for name, allowed in rows if allowed}
+    assert executable <= PUBLIC_SESSION_RESET, (
+        f"Role can EXECUTE session-switching functions: {sorted(executable)}"
+    )
+
+
+def test_platform_app_role_is_least_privilege(
+    integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
+) -> None:
+    app = role_endpoint(
+        integration_env, database_endpoint, "databaseAppCredentialSecret"
+    )
+    connection = connect_role(app)
+    assert connection.execute("SELECT current_user").fetchone() == (
+        required_value(integration_env.lifecycle, "databaseAppRole"),
+    )
+    assert connection.execute("SELECT count(*) FROM alembic_version").fetchone() == (1,)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("CREATE TABLE app_must_not_create (id integer)")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("UPDATE alembic_version SET version_num = version_num")
+    _assert_no_session_switch_execute(connection)
+
+
+def test_db_backup_bucket_is_write_only(
+    integration_env: IntegrationEnvironment, tmp_path: Path, chart_dir: str
+) -> None:
+    contract = integration_env.contract
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "writer-probe",
+        S3_CLIENT_PRELUDE
+        + """
+import uuid
+key = "writer-probe/" + uuid.uuid4().hex
+results = {}
+for name, call in {
+    "put": lambda: client.put_object(Bucket=bucket, Key=key, Body=b"probe"),
+    "get": lambda: client.get_object(Bucket=bucket, Key=key),
+    "list": lambda: client.list_objects_v2(Bucket=bucket),
+    "delete": lambda: client.delete_object(Bucket=bucket, Key=key),
+}.items():
+    try:
+        call()
+        results[name] = "ok"
+    except ClientError as error:
+        results[name] = error.response["Error"]["Code"]
+print("RESULT " + json.dumps(results))
+""",
+    )
+    match = re.search(r"^RESULT (\{.*\})$", output, re.MULTILINE)
+    assert match is not None, output
+    results = json.loads(match.group(1))
+    assert results["put"] == "ok", results
+    assert {results["get"], results["list"], results["delete"]}.isdisjoint({"ok"}), (
+        results
+    )
+
+    # The writer key is generated once: a server-side no-op upgrade renders the live value back.
+    writer_secret = required_value(integration_env.lifecycle, "dbBackupWriterSecret")
+    live = secret_data(contract, contract.namespace, writer_secret)
+    assert re.fullmatch(r"[A-Za-z0-9]{32}", live["accessKey"])
+    upgrade = run_tool(
+        "helm",
+        "upgrade",
+        contract.release,
+        chart_dir,
+        "--namespace",
+        contract.namespace,
+        "--kube-context",
+        contract.context,
+        "--kubeconfig",
+        contract.kubeconfig,
+        "--reuse-values",
+        "--dry-run=server",
+    ).stdout
+    manifest = upgrade.split("\nMANIFEST:\n", 1)[1].split("\nNOTES:", 1)[0]
+    rendered = next(
+        resource
+        for resource in parse_resources(manifest)
+        if resource["kind"] == "Secret"
+        and resource["metadata"]["name"] == writer_secret
+    )
+    assert rendered["stringData"]["accessKey"] == live["accessKey"]
+    assert rendered["stringData"]["secretKey"] == live["secretKey"]
+
+
+def test_migrator_backup_writes_to_rustfs(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    # pyrage is a compiled module without type stubs.
+    pyrage: Any = importlib.import_module("pyrage")
+    x25519: Any = importlib.import_module("pyrage.x25519")
+
+    selftest = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "backup-selftest",
+        """
+        from agent_director_db.backup import run_backup_selftest
+        run_backup_selftest()
+        """,
+    )
+    match = re.search(
+        r"^backup s3://(\S+?)/(\S+) sha256\(cipher\)=([0-9a-f]{64}) sha256\(plain\)=([0-9a-f]{64})$",
+        selftest,
+        re.MULTILINE,
+    )
+    assert match is not None, selftest
+    bucket, key, cipher_sha256, plain_sha256 = match.groups()
+    assert bucket == required_value(integration_env.lifecycle, "dbBackupBucket")
+    assert key.startswith("platform/") and key.endswith(".dump.age")
+
+    fetched = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "backup-fetch",
+        S3_CLIENT_PRELUDE
+        + """
+body = client.get_object(Bucket=bucket, Key=os.environ["FETCH_KEY"])["Body"].read()
+print("OBJECT " + base64.b64encode(body).decode())
+""",
+        root_key=True,
+        extra_env={"FETCH_KEY": key},
+    )
+    encoded = re.search(r"^OBJECT (\S+)$", fetched, re.MULTILINE)
+    assert encoded is not None, "Root key could not fetch the stored dump"
+    ciphertext = base64.b64decode(encoded.group(1), validate=True)
+    assert ciphertext.startswith(b"age-encryption.org/v1")
+    assert hashlib.sha256(ciphertext).hexdigest() == cipher_sha256
+
+    identity_file = (
+        REPO_ROOT
+        / ".cache"
+        / "clusters"
+        / integration_env.contract.cluster_name
+        / "db-backup-age.key"
+    )
+    identity = x25519.Identity.from_str(
+        identity_file.read_text(encoding="utf-8").strip()
+    )
+    plaintext = pyrage.decrypt(ciphertext, [identity])
+    assert hashlib.sha256(plaintext).hexdigest() == plain_sha256
+    dump = tmp_path / "platform.dump"
+    dump.write_bytes(plaintext)
+    listing = run_tool("pg_restore", "--list", str(dump)).stdout
+    assert "alembic_version" in listing
+
+
+def test_rustfs_serves_tls_only(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "rustfs-tls",
+        """
+        import json, os, ssl, urllib.request
+        https = os.environ["DB_BACKUP_S3_ENDPOINT"]
+        results = {}
+        def attempt(name, url, context):
+            try:
+                with urllib.request.urlopen(url + "/health", context=context, timeout=10) as response:
+                    results[name] = response.status
+            except Exception as error:
+                results[name] = type(error).__name__ + ": " + str(getattr(error, "reason", error))
+        attempt("with_ca", https, ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"]))
+        attempt("without_ca", https, ssl.create_default_context())
+        attempt("plain_http", https.replace("https://", "http://", 1), None)
+        print("RESULT " + json.dumps(results))
+        """,
+    )
+    match = re.search(r"^RESULT (\{.*\})$", output, re.MULTILINE)
+    assert match is not None, output
+    results = json.loads(match.group(1))
+    assert results["with_ca"] == 200, results
+    assert "CERTIFICATE_VERIFY_FAILED" in str(results["without_ca"]), results
+    assert not isinstance(results["plain_http"], int), results
+
+
+def test_db_backup_bucket_lifecycle_configured(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    contract = integration_env.contract
+    jobs = json.loads(
+        contract.kubectl(
+            "get",
+            "job",
+            "-l",
+            f"app=rustfs-bucket-init,app.kubernetes.io/instance={contract.release}",
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    configured = {
+        item["name"]: item.get("value")
+        for job in jobs
+        for item in job["spec"]["template"]["spec"]["containers"][0]["env"]
+    }["DB_BACKUP_LIFECYCLE"]
+    days = json.loads(str(configured))["Rules"][0]["Expiration"]["Days"]
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "lifecycle",
+        S3_CLIENT_PRELUDE
+        + """
+rules = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
+print("RESULT " + json.dumps([rule["Expiration"]["Days"] for rule in rules]))
+""",
+        root_key=True,
+    )
+    match = re.search(r"^RESULT (\[.*\])$", output, re.MULTILINE)
+    assert match is not None, output
+    assert json.loads(match.group(1)) == [days]
+
+
+def test_unified_api_has_no_db_credentials(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    main = next(
+        entry for entry in pod["spec"]["containers"] if entry["name"] == "unified-api"
+    )
+    names = {item["name"] for item in main.get("env", [])}
+    forbidden = {name for name in names if re.match(r"(PG|AWS_|DB_)", name)}
+    assert not forbidden and "DATABASE_URL" not in names, forbidden
+    assert not main.get("envFrom")
+    assert not [
+        item
+        for item in main.get("env", [])
+        if "secretKeyRef" in item.get("valueFrom", {})
+        and ".credentials.postgresql.acid.zalan.do"
+        in item["valueFrom"]["secretKeyRef"]["name"]
+    ]
+    mounts = {mount["name"] for mount in main.get("volumeMounts", [])}
+    assert mounts.isdisjoint(
+        {"db-trust", "rustfs-trust", "backup-scratch", "migrator-tmp"}
+    ), mounts
+
+
+def test_worker_ready_implies_schema_at_head(
+    integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
+) -> None:
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "workersSelector")
+    worker = pod["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in worker["env"]}
+    head_file = env["DB_SCHEMA_HEAD_FILE"]
+    assert head_file
+    shipped = contract.kubectl(
+        "exec",
+        pod["metadata"]["name"],
+        "--namespace",
+        contract.namespace,
+        "--container",
+        worker["name"],
+        "--",
+        "python",
+        "-c",
+        f"print(open({head_file!r}, encoding='utf-8').read().strip())",
+    ).stdout.strip()
+    probe = role_endpoint(
+        integration_env, database_endpoint, "databaseProbeCredentialSecret"
+    )
+    connection = connect_role(probe)
+    assert connection.execute("SELECT current_user").fetchone() == (
+        required_value(integration_env.lifecycle, "databaseProbeRole"),
+    )
+    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None and row[0] == shipped
+    others = [
+        name
+        for (name,) in connection.execute(
+            "SELECT tablename FROM pg_tables"
+            " WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+        ).fetchall()
+    ]
+    assert others, "Expected domain tables beside alembic_version"
+    for table in others:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                psycopg.sql.SQL("SELECT 1 FROM {} LIMIT 1").format(
+                    psycopg.sql.Identifier(table)
+                )
+            )
+    _assert_no_session_switch_execute(connection)
+
+
 INGRESS_CONTAINER = "caddy"
 
 
@@ -695,6 +1180,8 @@ def render_ingress(
         contract.namespace,
         "-f",
         str(Path(chart_dir) / "values-kind.yaml"),
+        "-f",
+        str(Path(chart_dir) / "ci" / "test-recipient-values.yaml"),
         "--set",
         "caddyTailscale.enabled=true",
         "--set",

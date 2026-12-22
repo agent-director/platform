@@ -362,11 +362,13 @@
     "rustfs": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["secretName", "host", "port"],
+      "required": ["secretName", "host", "port", "trustConfigMap", "trustKey"],
       "properties": {
         "secretName": { "type": "string", "minLength": 1 },
         "host": { "type": "string", "minLength": 1 },
-        "port": { "$ref": "#/definitions/port" }
+        "port": { "$ref": "#/definitions/port" },
+        "trustConfigMap": { "type": "string", "minLength": 1 },
+        "trustKey": { "type": "string", "minLength": 1 }
       }
     },
     "tls": {

@@ -1,7 +1,8 @@
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
@@ -13,12 +14,18 @@ from orchestrator.workflows.pm_standup import PMStandupWorkflow
 with workflow.unsafe.imports_passed_through():
     import asyncio
     import os
+    import random
     import signal
+    from pathlib import Path
     from urllib.parse import urlsplit
 
     from pydantic import BaseModel, ConfigDict, Field, field_validator
     from temporalio.client import Client
     from temporalio.worker import Worker
+
+    from orchestrator.schema_gate import schema_at_head
+
+logger = logging.getLogger(__name__)
 
 HEALTH_TIMEOUT_SECONDS = 3.0
 HEALTH_HEADER_LIMIT_BYTES = 4096
@@ -77,6 +84,7 @@ class WorkerSettings(BaseModel):
     namespace: str = Field(default="default", min_length=1)
     task_queue: str = Field(default="agent-task-queue", min_length=1)
     health_port: int = Field(default=8081, ge=1, le=65535)
+    schema_head_file: Path | None = None
 
     @field_validator("temporal_url")
     @classmethod
@@ -104,6 +112,7 @@ class WorkerSettings(BaseModel):
     ) -> "WorkerSettings":
         env = os.environ if environ is None else environ
         endpoint = env.get("TEMPORAL_URL")
+        head_file = env.get("DB_SCHEMA_HEAD_FILE")
         if not endpoint:
             raise ValueError("TEMPORAL_URL is required")
         return cls(
@@ -111,17 +120,37 @@ class WorkerSettings(BaseModel):
             namespace=env.get("TEMPORAL_NAMESPACE", "default"),
             task_queue=env.get("TEMPORAL_TASK_QUEUE", "agent-task-queue"),
             health_port=int(env.get("WORKER_HEALTH_PORT", "8081")),
+            schema_head_file=Path(head_file) if head_file else None,
         )
+
+
+async def _schema_ready() -> bool:
+    return True
+
+
+def _never_gated() -> bool:
+    return False
 
 
 async def health_response(
     path: str,
     is_running: bool,
     check_temporal: Callable[[], Awaitable[bool]],
+    *,
+    gated: bool = False,
+    check_schema: Callable[[], Awaitable[bool]] = _schema_ready,
 ) -> tuple[int, bytes]:
-    """Liveness tracks worker startup; readiness also checks Temporal availability."""
+    """Liveness tracks worker startup; readiness also checks Temporal and the schema.
+
+    While ``gated`` the worker is waiting for the schema head: liveness stays 200 so
+    the kubelet does not kill it, and readiness is 503.
+    """
     if path not in {"/health", "/ready"}:
         return 404, b"not found\n"
+    if gated:
+        if path == "/ready":
+            return 503, b"schema not at head\n"
+        return 200, b"ok\n"
     if not is_running:
         return 503, b"worker not running\n"
     if path == "/ready":
@@ -133,6 +162,14 @@ async def health_response(
             healthy = False
         if not healthy:
             return 503, b"Temporal unavailable\n"
+        try:
+            at_head = await asyncio.wait_for(
+                check_schema(), timeout=HEALTH_TIMEOUT_SECONDS
+            )
+        except Exception:  # noqa: BLE001 -- readiness must fail closed for any schema check failure
+            at_head = False
+        if not at_head:
+            return 503, b"schema not at head\n"
     return 200, b"ok\n"
 
 
@@ -141,6 +178,9 @@ async def serve_health(
     writer: asyncio.StreamWriter,
     worker: "RunnableWorker",
     check_temporal: Callable[[], Awaitable[bool]],
+    *,
+    gated: Callable[[], bool] = _never_gated,
+    check_schema: Callable[[], Awaitable[bool]] = _schema_ready,
 ) -> None:
     try:
         request_line = await asyncio.wait_for(
@@ -151,7 +191,11 @@ async def serve_health(
             status, body = 400, b"bad request\n"
         else:
             status, body = await health_response(
-                parts[1], worker.is_running, check_temporal
+                parts[1],
+                worker.is_running,
+                check_temporal,
+                gated=gated(),
+                check_schema=check_schema,
             )
         reason = {
             200: "OK",
@@ -180,36 +224,83 @@ class RunnableWorker(Protocol):
     async def shutdown(self) -> None: ...
 
 
+async def wait_for_schema(
+    check: Callable[[], Awaitable[bool]],
+    stop: asyncio.Event,
+    *,
+    initial: float = 1.0,
+    cap: float = 15.0,
+) -> bool:
+    """Poll ``check`` with exponential backoff and jitter until it passes.
+
+    Returns False if ``stop`` is set first. A failing or raising check counts as not
+    yet at head.
+    """
+    delay = initial
+    while not stop.is_set():
+        try:
+            if await check():
+                return True
+        except Exception as exc:  # noqa: BLE001 -- a broken check keeps the worker gated
+            logger.warning("schema gate check raised: %s", type(exc).__name__)
+        pause = random.uniform(delay / 2, delay)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=pause)
+        except TimeoutError:
+            pass
+        delay = min(cap, delay * 2)
+    return False
+
+
 async def run_worker(
     worker: RunnableWorker,
     stop: asyncio.Event,
     health_server: Awaitable[asyncio.AbstractServer],
+    gate: Callable[[], Coroutine[Any, Any, bool]] | None = None,
 ) -> None:
-    """Propagate startup failures without waiting on an unreachable SDK shutdown event."""
-    worker_task = asyncio.create_task(worker.run())
+    """Propagate startup failures without waiting on an unreachable SDK shutdown event.
+
+    Starts the health server, then waits for ``gate`` (racing ``stop``), and only then
+    starts ``worker.run()``, so a gated worker never polls Temporal.
+    """
     stop_task = asyncio.create_task(stop.wait())
+    gate_task: asyncio.Task[bool] | None = None
+    worker_task: asyncio.Task[None] | None = None
     try:
         async with await health_server:
-            done, _ = await asyncio.wait(
-                (worker_task, stop_task), return_when=asyncio.FIRST_COMPLETED
-            )
-            if worker_task in done:
-                await worker_task
+            opened = True
+            if gate is not None:
+                gate_task = asyncio.create_task(gate())
+                await asyncio.wait(
+                    (gate_task, stop_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                opened = gate_task.done() and await gate_task and not stop.is_set()
+            if opened:
+                worker_task = asyncio.create_task(worker.run())
+                done, _ = await asyncio.wait(
+                    (worker_task, stop_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                if worker_task in done:
+                    await worker_task
     finally:
         stop_task.cancel()
         await asyncio.gather(stop_task, return_exceptions=True)
-        if not worker_task.done() and not worker.is_running:
-            # SDK namespace validation occurs before it can signal shutdown completion.
-            worker_task.cancel()
-            result = (await asyncio.gather(worker_task, return_exceptions=True))[0]
-            if isinstance(result, BaseException) and not isinstance(
-                result, asyncio.CancelledError
-            ):
-                raise result
-        else:
-            if not worker_task.done():
-                await worker.shutdown()
-            await worker_task
+        if gate_task is not None:
+            gate_task.cancel()
+            await asyncio.gather(gate_task, return_exceptions=True)
+        if worker_task is not None:
+            if not worker_task.done() and not worker.is_running:
+                # SDK namespace validation occurs before it can signal shutdown completion.
+                worker_task.cancel()
+                result = (await asyncio.gather(worker_task, return_exceptions=True))[0]
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    raise result
+            else:
+                if not worker_task.done():
+                    await worker.shutdown()
+                await worker_task
 
 
 async def main(settings: WorkerSettings | None = None) -> None:
@@ -226,10 +317,30 @@ async def main(settings: WorkerSettings | None = None) -> None:
     for stop_signal in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(stop_signal, stop.set)
 
+    head_file = settings.schema_head_file
+    schema_open = head_file is None
+
+    async def check_schema() -> bool:
+        return head_file is None or await schema_at_head(
+            os.environ, head_file=head_file
+        )
+
+    async def gate() -> bool:
+        nonlocal schema_open
+        schema_open = await wait_for_schema(check_schema, stop)
+        return schema_open
+
     async def handle_health(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        await serve_health(reader, writer, worker, client.service_client.check_health)
+        await serve_health(
+            reader,
+            writer,
+            worker,
+            client.service_client.check_health,
+            gated=lambda: not schema_open,
+            check_schema=check_schema,
+        )
 
     try:
         await run_worker(
@@ -241,6 +352,7 @@ async def main(settings: WorkerSettings | None = None) -> None:
                 port=settings.health_port,
                 limit=HEALTH_HEADER_LIMIT_BYTES,
             ),
+            None if head_file is None else gate,
         )
     finally:
         for stop_signal in (signal.SIGINT, signal.SIGTERM):

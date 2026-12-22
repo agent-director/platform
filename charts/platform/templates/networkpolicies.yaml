@@ -141,6 +141,16 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.database.port }}
+    {{- if and .Values.dbMigrator.enabled .Values.rustfs.enabled }}
+    # Pod-wide: only the db-migrate initContainer uploads dumps; the main container holds no RustFS or database credential.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.port" (dict "root" . "component" "rustfs") }}
+    {{- end }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

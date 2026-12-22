@@ -53,6 +53,36 @@ app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- define "platform.databaseCredential" -}}
 {{- printf "%s.%s.credentials.postgresql.acid.zalan.do" (.user | replace "_" "-") (include "platform.databaseName" .root) -}}
 {{- end -}}
+{{/* Credential Secret names for the flagless app and probe roles. Arg: root context. */}}
+{{- define "platform.databaseAppCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.appUser) -}}
+{{- end -}}
+{{- define "platform.databaseProbeCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.probeUser) -}}
+{{- end -}}
+{{/* Secret holding the backup writer's PutObject-only RustFS key. Arg: root context. */}}
+{{- define "platform.dbBackupWriterSecret" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "db-backup-writer") -}}
+{{- end -}}
+{{- define "platform.rustfsTLSSecret" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "rustfs-tls") -}}
+{{- end -}}
+{{- define "platform.rustfsTrust" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "rustfs-trust") -}}
+{{- end -}}
+{{/* RustFS speaks TLS only. Every client uses this URL with the CA from the trust ConfigMap. Arg: root context. */}}
+{{- define "platform.rustfsURL" -}}
+{{- printf "https://%s:%s" (include "platform.serviceDNS" (dict "root" . "component" "rustfs")) (include "platform.port" (dict "root" . "component" "rustfs")) -}}
+{{- end -}}
+{{/* Pod volume carrying the public RustFS CA as ca.crt. Mount it read-only at /etc/rustfs-ca. Arg: root context. */}}
+{{- define "platform.rustfsTrustVolume" -}}
+- name: rustfs-trust
+  configMap:
+    name: {{ include "platform.rustfsTrust" . }}
+    items:
+      - key: {{ include "platform.databaseCAKey" . }}
+        path: ca.crt
+{{- end -}}
 {{- define "platform.databaseTLSSecret" -}}
 {{- printf "%s-tls" (include "platform.databaseName" .) -}}
 {{- end -}}

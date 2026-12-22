@@ -3,7 +3,7 @@ import base64
 import json
 import re
 import signal
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -28,6 +28,7 @@ from orchestrator.temporal_worker import (
     main,
     run_worker,
     serve_health,
+    wait_for_schema,
 )
 
 
@@ -385,6 +386,333 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
             signal.SIGTERM,
         }
     assert not worker.is_running
+
+
+async def schema_ok() -> bool:
+    return True
+
+
+async def schema_stale() -> bool:
+    return False
+
+
+async def schema_broken() -> bool:
+    raise ConnectionError("database unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", [schema_stale, schema_broken])
+async def test_ready_is_503_when_schema_check_fails_or_raises(
+    check: Callable[[], Awaitable[bool]],
+) -> None:
+    assert await health_response("/ready", True, schema_ok, check_schema=check) == (
+        503,
+        b"schema not at head\n",
+    )
+    assert await health_response("/ready", True, schema_ok, check_schema=schema_ok) == (
+        200,
+        b"ok\n",
+    )
+    assert await health_response("/health", True, schema_ok, check_schema=check) == (
+        200,
+        b"ok\n",
+    )
+
+
+@pytest.mark.asyncio
+async def test_ready_checks_temporal_before_schema() -> None:
+    schema_calls = 0
+
+    async def counting() -> bool:
+        nonlocal schema_calls
+        schema_calls += 1
+        return True
+
+    assert await health_response(
+        "/ready", True, schema_stale, check_schema=counting
+    ) == (503, b"Temporal unavailable\n")
+    assert schema_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_ready_times_out_on_slow_schema_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("orchestrator.temporal_worker.HEALTH_TIMEOUT_SECONDS", 0.01)
+
+    async def hang() -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    assert await health_response("/ready", True, schema_ok, check_schema=hang) == (
+        503,
+        b"schema not at head\n",
+    )
+
+
+@pytest.mark.asyncio
+async def test_gated_health_is_live_but_not_ready() -> None:
+    async def forbidden() -> bool:
+        raise AssertionError("must not be consulted while gated")
+
+    assert await health_response(
+        "/health", False, forbidden, gated=True, check_schema=forbidden
+    ) == (200, b"ok\n")
+    assert await health_response(
+        "/ready", False, forbidden, gated=True, check_schema=forbidden
+    ) == (503, b"schema not at head\n")
+    assert await health_response("/missing", False, forbidden, gated=True) == (
+        404,
+        b"not found\n",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_line,status,body",
+    [
+        (b"GET /health HTTP/1.1", 200, b"ok\n"),
+        (b"GET /ready HTTP/1.1", 503, b"schema not at head\n"),
+    ],
+)
+async def test_serve_health_reports_gated_state(
+    request_line: bytes, status: int, body: bytes
+) -> None:
+    worker = FakeWorker()
+
+    async def respond(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await serve_health(
+            reader,
+            writer,
+            worker,
+            schema_ok,
+            gated=lambda: True,
+            check_schema=schema_ok,
+        )
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        assert server.sockets is not None
+        port = server.sockets[0].getsockname()[1]
+        assert isinstance(port, int)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(request_line + b"\r\n\r\n")
+        await writer.drain()
+        response = await asyncio.wait_for(reader.read(), 1)
+        writer.close()
+        await writer.wait_closed()
+    assert response.startswith(f"HTTP/1.1 {status} ".encode())
+    assert response.endswith(b"\r\n\r\n" + body)
+
+
+@pytest.mark.asyncio
+async def test_gate_blocks_worker_run_until_schema_is_at_head() -> None:
+    worker = FakeWorker()
+    stop = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gate() -> bool:
+        await release.wait()
+        return True
+
+    task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
+    await asyncio.sleep(0.05)
+    assert not worker.validation_started.is_set()
+    release.set()
+    await asyncio.wait_for(worker.started.wait(), 1)
+    stop.set()
+    await asyncio.wait_for(task, 1)
+    assert worker.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_during_gate_exits_cleanly_without_starting_worker() -> None:
+    worker = FakeWorker()
+    stop = asyncio.Event()
+
+    async def gate() -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
+    await asyncio.sleep(0.05)
+    stop.set()
+    await asyncio.wait_for(task, 1)
+    assert worker.shutdown_calls == 0
+    assert not worker.validation_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_gate_cancels_gate_and_never_starts_worker() -> None:
+    worker = FakeWorker()
+    gate_cancelled = asyncio.Event()
+
+    async def gate() -> bool:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            gate_cancelled.set()
+            raise
+        return True
+
+    task = asyncio.create_task(
+        run_worker(worker, asyncio.Event(), open_health_server(), gate)
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert gate_cancelled.is_set()
+    assert not worker.validation_started.is_set()
+    assert worker.shutdown_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_gate_returning_false_does_not_start_worker() -> None:
+    worker = FakeWorker()
+
+    async def gate() -> bool:
+        return False
+
+    await asyncio.wait_for(
+        run_worker(worker, asyncio.Event(), open_health_server(), gate), 1
+    )
+    assert not worker.validation_started.is_set()
+    assert worker.shutdown_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_wait_for_schema_backs_off_with_jitter_until_check_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+
+    def record_pause(low: float, high: float) -> float:
+        assert low == high / 2
+        pauses.append(high)
+        return 0.0
+
+    monkeypatch.setattr("orchestrator.temporal_worker.random.uniform", record_pause)
+    results = iter([False, ConnectionError("down"), False, False, False, True])
+
+    async def check() -> bool:
+        result = next(results)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    assert await wait_for_schema(check, asyncio.Event(), initial=1.0, cap=8.0)
+    assert pauses == [1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_schema_jitter_stays_within_half_to_full_delay() -> None:
+    stop = asyncio.Event()
+    calls = 0
+
+    async def check() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 3
+
+    assert await asyncio.wait_for(
+        wait_for_schema(check, stop, initial=0.02, cap=0.04), 2
+    )
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_wait_for_schema_returns_false_when_stopped() -> None:
+    stop = asyncio.Event()
+
+    async def check() -> bool:
+        stop.set()
+        return False
+
+    assert not await asyncio.wait_for(wait_for_schema(check, stop, initial=30.0), 1)
+    assert not await wait_for_schema(check, stop)
+
+
+@pytest.mark.asyncio
+async def test_unset_head_file_skips_the_gate() -> None:
+    settings = WorkerSettings.from_environment({"TEMPORAL_URL": "temporal.test:7233"})
+    assert settings.schema_head_file is None
+    worker = FakeWorker()
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_worker(worker, stop, open_health_server()))
+    await asyncio.wait_for(worker.started.wait(), 1)
+    stop.set()
+    await asyncio.wait_for(task, 1)
+    assert worker.shutdown_calls == 1
+
+
+def test_worker_settings_read_schema_head_file() -> None:
+    settings = WorkerSettings.from_environment(
+        {"TEMPORAL_URL": "temporal.test:7233", "DB_SCHEMA_HEAD_FILE": "/app/head"}
+    )
+    assert settings.schema_head_file == Path("/app/head")
+    blank = WorkerSettings.from_environment(
+        {"TEMPORAL_URL": "temporal.test:7233", "DB_SCHEMA_HEAD_FILE": ""}
+    )
+    assert blank.schema_head_file is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_ready", [True, False])
+async def test_main_gates_worker_on_schema_head_file(
+    tmp_path: Path, schema_ready: bool
+) -> None:
+    head_file = tmp_path / "db_schema_head"
+    head_file.write_text("0001_initial\n", encoding="ascii")
+    settings = WorkerSettings(
+        temporal_url="temporal.test:7233", health_port=8089, schema_head_file=head_file
+    )
+    worker = FakeWorker()
+    loop = asyncio.get_running_loop()
+    real_start_server = asyncio.start_server
+    stop_after_start: list[asyncio.Task[None]] = []
+
+    def register(stop_signal: int, callback: Callable[[], None]) -> None:
+        if stop_signal == signal.SIGTERM:
+            if schema_ready:
+
+                async def stop_once_running() -> None:
+                    await worker.started.wait()
+                    callback()
+
+                stop_after_start.append(asyncio.create_task(stop_once_running()))
+            else:
+                loop.call_later(0.05, callback)
+
+    async def bind_health(*args: object, **kwargs: object) -> asyncio.Server:
+        return await real_start_server(empty_health_connection, "127.0.0.1", 0)
+
+    with (
+        patch(
+            "orchestrator.temporal_worker.Client.connect", new_callable=AsyncMock
+        ) as connect,
+        patch("orchestrator.temporal_worker.Worker", return_value=worker),
+        patch(
+            "orchestrator.temporal_worker.asyncio.start_server", new_callable=AsyncMock
+        ) as bind,
+        patch(
+            "orchestrator.temporal_worker.schema_at_head",
+            new=AsyncMock(return_value=schema_ready),
+        ) as check,
+        patch.object(loop, "add_signal_handler", side_effect=register),
+        patch.object(loop, "remove_signal_handler"),
+    ):
+        connect.return_value = Mock()
+        bind.side_effect = bind_health
+        await asyncio.wait_for(main(settings), 3)
+        for task in stop_after_start:
+            await task
+    assert check.await_count >= 1
+    assert check.await_args is not None
+    assert check.await_args.kwargs == {"head_file": head_file}
+    assert worker.validation_started.is_set() is schema_ready
+    assert worker.shutdown_calls == (1 if schema_ready else 0)
 
 
 @workflow.defn(name="AgentWorkflow", sandboxed=True)

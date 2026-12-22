@@ -28,6 +28,10 @@ PROFILE=${PROFILE:-kind}
 MOCK_TAILNET=${MOCK_TAILNET:-false}
 IMAGE_TAG=${IMAGE_TAG:-local}
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-600s}
+# Platform release only: the schema migrator runs inside the unified-api pod, so this budget covers the lock wait,
+# the pre-migration dump and the DDL. Helm's atomic mode must never be used here: a rollback after a migration runs
+# old code on the new schema, so recovery is a restore from the pre-migration dump.
+MIGRATION_WAIT_TIMEOUT=${MIGRATION_WAIT_TIMEOUT:-900s}
 READINESS_ATTEMPTS=${READINESS_ATTEMPTS:-120}
 READINESS_INTERVAL=${READINESS_INTERVAL:-2}
 KUBE_REQUEST_TIMEOUT=${KUBE_REQUEST_TIMEOUT:-15s}
@@ -36,12 +40,25 @@ SQL_PROBE_TIMEOUT=${SQL_PROBE_TIMEOUT:-15}
 PRIVATE_VALUES_FILE=
 SUBSTRATE_VALUES_FILE=
 KIND_VERIFY_CONFIG=
-cleanup_private_values() {
-    local status=$?
-    trap - EXIT INT TERM
+CONTRACT=
+SUBSTRATE_HELM_ARGS=()
+# Armed immediately before the platform helm upgrade and cleared when the normal flow reaches the substrate step.
+SUBSTRATE_CATCHUP_ARMED=false
+remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
+}
+cleanup_private_values() {
+    local status=$?
+    trap - EXIT
+    # A signal during the catch-up still removes the private files.
+    trap 'remove_private_files; exit 130' INT
+    trap 'remove_private_files; exit 143' TERM
+    # A failed platform release may already have moved RustFS to TLS, which breaks substrate snapshots until the
+    # substrate release follows. Catch up before the files are removed; never on an interrupt.
+    if [[ "$status" -ne 130 && "$status" -ne 143 ]]; then catch_up_substrate || true; fi
+    remove_private_files
     exit "$status"
 }
 trap cleanup_private_values EXIT
@@ -145,6 +162,7 @@ validate_contract() {
     [[ "$MOCK_TAILNET" == false || -n "$CLUSTER_NAME" ]] || fail 'MOCK_TAILNET=true requires a kind cluster named by CLUSTER_NAME.'
     [[ "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || fail 'READINESS_ATTEMPTS must be positive.'
     [[ "$SQL_PROBE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fail 'SQL_PROBE_TIMEOUT must be positive.'
+    [[ "$MIGRATION_WAIT_TIMEOUT" =~ ^[1-9][0-9]*[smh]$ ]] || fail 'MIGRATION_WAIT_TIMEOUT must be a duration such as 900s.'
 }
 
 kube() { run kubectl --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" "$@"; }
@@ -325,13 +343,56 @@ copy_resource() {
 }
 
 wait_deployments() {
-    local namespace="$1" release="$2" names name
+    local namespace="$1" release="$2" timeout="${3:-$WAIT_TIMEOUT}" names name
     names=$(kube get deployments --namespace "$namespace" \
         --selector "app.kubernetes.io/instance=$release" -o json | run jq -r '.items[].metadata.name')
     [[ -n "$names" ]] || fail "No deployments discovered for release $release in $namespace."
     while IFS= read -r name; do
-        kube rollout status "deployment/$name" --namespace "$namespace" --timeout "$WAIT_TIMEOUT"
+        kube rollout status "deployment/$name" --namespace "$namespace" --timeout "$timeout" || return 1
     done <<< "$names"
+}
+
+print_migration_logs() {
+    printf 'Platform rollout did not finish; db-migrate log follows.\n' >&2
+    kube logs --namespace "$NAMESPACE" --selector "app=unified-api,app.kubernetes.io/instance=$RELEASE_NAME" \
+        --container db-migrate --tail=200 >&2 || true
+}
+
+# Copies the RustFS and database trust material into the substrate namespace and upgrades the substrate release.
+# Used by the normal flow and by the EXIT-trap catch-up, so it reports failure instead of calling fail/exit.
+upgrade_substrate() {
+    local rustfs_secret sub_cred_secret trust rustfs_trust
+    IFS=$'\t' read -r rustfs_secret sub_cred_secret trust rustfs_trust < <(
+        run jq -er '[.rustfsSecret, .substrateDatabaseCredentialSecret, .databaseTrustConfigMap, .rustfsTrustConfigMap] | @tsv' <<< "$CONTRACT"
+    ) || return 1
+    run jq -e '.rustfsSnapshotBucket | type == "string" and test("\\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z")' > /dev/null <<< "$CONTRACT" || return 1
+    kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f - || return 1
+    copy_resource secret "$rustfs_secret" || return 1
+    copy_resource secret "$sub_cred_secret" || return 1
+    copy_resource configmap "$trust" || return 1
+    copy_resource configmap "$rustfs_trust" || return 1
+    mkdir -p "$ROOT/.cache/deploy"
+    SUBSTRATE_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/substrate-values.XXXXXXXX") || return 1
+    run jq -n --argjson c "$CONTRACT" --arg ns "$NAMESPACE" --arg tag "$IMAGE_TAG" \
+        '{platformNamespace:$ns,global:{image:{tag:$tag}},database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret,trustConfigMap:$c.rustfsTrustConfigMap,trustKey:$c.rustfsTrustKey},ateapi:{snapshotLocation:("s3://"+$c.rustfsSnapshotBucket)}}' > "$SUBSTRATE_VALUES_FILE" || return 1
+    helm_context upgrade --install "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate \
+        -f "$SUBSTRATE_VALUES_FILE" "${SUBSTRATE_HELM_ARGS[@]}" \
+        --wait --timeout "$WAIT_TIMEOUT"
+}
+
+catch_up_substrate() {
+    [[ "$SUBSTRATE_CATCHUP_ARMED" == true ]] || return 0
+    SUBSTRATE_CATCHUP_ARMED=false
+    local rustfs_deployment rustfs_trust trust_key
+    IFS=$'\t' read -r rustfs_deployment rustfs_trust trust_key < <(
+        run jq -er '[.rustfsService, .rustfsTrustConfigMap, .rustfsTrustKey] | @tsv' <<< "$CONTRACT"
+    ) || return 0
+    kube get deployment "$rustfs_deployment" --namespace "$NAMESPACE" -o json 2>/dev/null | \
+        run jq -e '[.spec.template.spec.containers[].env[]? | select(.name == "RUSTFS_TLS_PATH")] | length > 0' > /dev/null || return 0
+    kube get configmap "$rustfs_trust" --namespace "$NAMESPACE" -o json 2>/dev/null | \
+        run jq -e --arg key "$trust_key" '.data[$key] | type == "string" and length > 0' > /dev/null || return 0
+    printf 'Platform release failed after RustFS moved to TLS; upgrading substrate so snapshots keep working.\n' >&2
+    upgrade_substrate
 }
 
 build_substrate_options() {
@@ -355,10 +416,31 @@ print(ports[0])
     substrate_args+=(--set "ateapi.service.port=$SUBSTRATE_API_PORT")
 }
 
+# Prints the age recipient of the cluster's throwaway backup identity, generating the identity on first use. The
+# identity stays under the gitignored .cache directory and is reused on redeploy; the chart only ever sees the
+# public recipient.
+kind_backup_recipient() {
+    local directory="$ROOT/.cache/clusters/$CLUSTER_NAME"
+    mkdir -p "$directory"
+    run uv run --locked --no-sync python -c '
+import os, pathlib, sys
+import pyrage
+path = pathlib.Path(sys.argv[1])
+if path.exists():
+    identity = pyrage.x25519.Identity.from_str(path.read_text().strip())
+else:
+    identity = pyrage.x25519.Identity.generate()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(str(identity) + "\n")
+print(identity.to_public())
+' "$directory/db-backup-age.key"
+}
+
 build_platform_options() {
     platform_args=(--namespace "$NAMESPACE" --set "workers.image.tag=$IMAGE_TAG" \
         --set "unifiedApi.image.tag=$IMAGE_TAG" --set "frontend.image.tag=$IMAGE_TAG" \
-        --set "caddyTailscale.image.tag=$IMAGE_TAG" \
+        --set "caddyTailscale.image.tag=$IMAGE_TAG" --set "dbMigrator.image.tag=$IMAGE_TAG" \
         --set "workers.substrateNamespace=$SUBSTRATE_NAMESPACE" --set "rustfs.substrateNamespace=$SUBSTRATE_NAMESPACE")
     if [[ -n "$CLUSTER_NAME" || "$PROFILE" == kind ]]; then
         platform_args+=(-f charts/platform/values-kind.yaml)
@@ -368,7 +450,12 @@ build_platform_options() {
         platform_args+=(--set unifiedApi.image.pullPolicy=IfNotPresent \
             --set frontend.image.pullPolicy=IfNotPresent \
             --set workers.image.pullPolicy=IfNotPresent \
-            --set caddyTailscale.image.pullPolicy=IfNotPresent)
+            --set caddyTailscale.image.pullPolicy=IfNotPresent \
+            --set dbMigrator.image.pullPolicy=IfNotPresent)
+        local recipient
+        recipient=$(kind_backup_recipient)
+        [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
+        platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
     fi
     if [[ -n "${DEPLOY_VALUES:-}" ]]; then platform_args+=(-f "$DEPLOY_VALUES"); fi
     mkdir -p "$ROOT/.cache/deploy"
@@ -409,7 +496,9 @@ db_name = pg["metadata"]["name"]
 db_ns = sys.argv[1]
 db_dns = f"{db_name}.{db_ns}.svc.cluster.local"
 db_users = list(pg["spec"]["users"].keys())
-substrate_user = [u for u in db_users if u not in {"platform", "langfuse", "temporal"}][0]
+owners = set(pg["spec"]["databases"].values())
+# The flagless app and probe roles own no database, so they never qualify as the substrate user, whatever their render order.
+substrate_user = [u for u in db_users if u not in {"platform", "langfuse", "temporal"} and u in owners][0]
 substrate_db = [k for k, v in pg["spec"]["databases"].items() if v == substrate_user][0]
 rustfs_svc = [s for s in by_kind("Service") if s.get("spec", {}).get("selector", {}).get("app") == "rustfs"][0]
 rustfs_secret = [s for s in by_kind("Secret") if s["metadata"]["name"].endswith("-rustfs-auth")][0]["metadata"]["name"]
@@ -434,6 +523,12 @@ temporal_svc = temporal_url.split(".")[0]
 temporal_port = temporal_url.rsplit(":", 1)[1]
 trust_cm = [c for c in by_kind("ConfigMap") if c["metadata"]["name"] == f"{db_name}-trust"][0]
 trust_key = list(trust_cm.get("data", {}).keys())[0] if trust_cm.get("data") else "ca.crt"
+rustfs_trust_cm = [c for c in by_kind("ConfigMap") if c["metadata"]["name"].endswith("-rustfs-trust")][0]
+rustfs_trust_data = rustfs_trust_cm.get("data") or {}
+if "service.beta.openshift.io/inject-cabundle" in (rustfs_trust_cm["metadata"].get("annotations") or {}):
+    rustfs_trust_key = "service-ca.crt"
+else:
+    rustfs_trust_key = list(rustfs_trust_data.keys())[0] if rustfs_trust_data else "ca.crt"
 substrate_secret_user = substrate_user.replace("_", "-")
 json.dump({
     "databaseResource": db_name,
@@ -454,6 +549,8 @@ json.dump({
     "rustfsService": rustfs_svc["metadata"]["name"],
     "rustfsPort": str(rustfs_svc["spec"]["ports"][0]["port"]),
     "rustfsSecret": rustfs_secret,
+    "rustfsTrustConfigMap": rustfs_trust_cm["metadata"]["name"],
+    "rustfsTrustKey": rustfs_trust_key,
     "rustfsSnapshotBucket": rustfs_snapshot_bucket,
     "apiService": api_svc["metadata"]["name"],
     "apiPort": str(api_svc["spec"]["ports"][0]["port"]),
@@ -529,12 +626,15 @@ deploy() {
         mock_tailnet up --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --release "$RELEASE_NAME" \
             || fail_mock_stage "$?" 'Installing the mock tailnet'
     fi
+    SUBSTRATE_HELM_ARGS=("${substrate_args[@]}")
+    SUBSTRATE_CATCHUP_ARMED=true
     helm_context upgrade --install "$RELEASE_NAME" charts/platform "${platform_args[@]}" \
-        --wait --wait-for-jobs --timeout "$WAIT_TIMEOUT" || fail_mock_stage "$?" 'The platform upgrade'
+        --wait --wait-for-jobs --timeout "$MIGRATION_WAIT_TIMEOUT" \
+        || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform upgrade'; }
 
-    local db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret
-    IFS=$'\t' read -r db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret < <(
-        run jq -er 'if (.rustfsSnapshotBucket | type == "string" and test("\\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z")) then [.databaseService, .databasePort, .databaseCredentialSecret, .databaseName, .substrateDatabaseCredentialSecret, .substrateDatabaseName, .temporalCredentialSecret, .temporalDatabase, .temporalVisibilityDatabase, .databaseTrustConfigMap, .databaseTrustKey, .rustfsSecret] | if all(.[]; type == "string" and length > 0) then @tsv else error("missing contract field") end else error("invalid rustfsSnapshotBucket") end' <<< "$CONTRACT"
+    local db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_trust rustfs_trust_key rustfs_secret
+    IFS=$'\t' read -r db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_trust rustfs_trust_key rustfs_secret < <(
+        run jq -er 'if (.rustfsSnapshotBucket | type == "string" and test("\\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z")) then [.databaseService, .databasePort, .databaseCredentialSecret, .databaseName, .substrateDatabaseCredentialSecret, .substrateDatabaseName, .temporalCredentialSecret, .temporalDatabase, .temporalVisibilityDatabase, .databaseTrustConfigMap, .databaseTrustKey, .rustfsTrustConfigMap, .rustfsTrustKey, .rustfsSecret] | if all(.[]; type == "string" and length > 0) then @tsv else error("missing contract field") end else error("invalid rustfsSnapshotBucket") end' <<< "$CONTRACT"
     )
     kube wait --for=create "postgresql/$db_service" --namespace "$NAMESPACE" --timeout "$WAIT_TIMEOUT"
     wait_sql "$db_cred_secret" "$db_name" "$db_service" "$db_port"
@@ -544,20 +644,16 @@ deploy() {
         wait_sql "$temp_cred_secret" "$temp_vis_db" "$db_service" "$db_port"
     fi
     wait_configmap_key "$trust" "$trust_key"
+    # On OpenShift the service CA fills this bundle asynchronously; an empty ConfigMap must not be copied.
+    wait_configmap_key "$rustfs_trust" "$rustfs_trust_key"
     wait_configmap_key kube-root-ca.crt ca.crt
-    wait_deployments "$NAMESPACE" "$RELEASE_NAME"
-    if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
+    wait_deployments "$NAMESPACE" "$RELEASE_NAME" "$MIGRATION_WAIT_TIMEOUT" \
+        || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform rollout'; }
 
-    kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
-    copy_resource secret "$rustfs_secret"
-    copy_resource secret "$sub_cred_secret"
-    copy_resource configmap "$trust"
-    SUBSTRATE_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/substrate-values.XXXXXXXX")
-    run jq -n --argjson c "$CONTRACT" --arg ns "$NAMESPACE" --arg tag "$IMAGE_TAG" \
-        '{platformNamespace:$ns,global:{image:{tag:$tag}},database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret},ateapi:{snapshotLocation:("s3://"+$c.rustfsSnapshotBucket)}}' > "$SUBSTRATE_VALUES_FILE"
-    helm_context upgrade --install "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate \
-        -f "$SUBSTRATE_VALUES_FILE" "${substrate_args[@]}" \
-        --wait --timeout "$WAIT_TIMEOUT"
+    # The normal flow owns the substrate step from here, so the EXIT trap must not repeat it.
+    SUBSTRATE_CATCHUP_ARMED=false
+    if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
+    upgrade_substrate
     wait_deployments "$SUBSTRATE_NAMESPACE" "$SUBSTRATE_RELEASE_NAME"
     printf 'Deployed %s profile to context %s; namespace=%s release=%s.\n' "$PROFILE" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE_NAME"
     if [[ "$MOCK_TAILNET" == true ]]; then print_mock_usage; fi
