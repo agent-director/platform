@@ -175,6 +175,34 @@
         "/^github:/"
       ],
       "extractVersion": "^v?(?<version>.+)$"
+    },
+    {
+      "description": [
+        "The platform declares temporalio and nexus-rpc unpinned and only lock maintenance moves them. The toolkit template pins both to the locked versions, and tests/unit/test_toolkit_template.py fails when they drift, so a separate bump of the template pins would break that parity."
+      ],
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "tools/toolkit-template/**"
+      ],
+      "matchPackageNames": [
+        "temporalio",
+        "nexus-rpc"
+      ],
+      "enabled": false
+    },
+    {
+      "description": [
+        "mise.toml and the toolkit template's installer pin the same release of betterleaks and prek, and a unit test compares the installer with mise.lock, so both must move in one pull request."
+      ],
+      "matchPackageNames": [
+        "betterleaks",
+        "betterleaks/betterleaks",
+        "prek",
+        "j178/prek"
+      ],
+      "groupName": "betterleaks-prek"
     }
   ],
   "customManagers": [
@@ -189,6 +217,46 @@
       "matchStrings": [
         "# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>[^\\s]+)(?: versioning=(?<versioning>[^\\s]+))?(?: extractVersion=(?<extractVersion>[^\\s]+))?\\s+(?:(?:ARG|ENV)[ \\t]+)?[A-Za-z0-9_]+[ \\t]*\\??:?=[ \\t]*\"?(?<currentValue>[^\"\\s]+)\"?"
       ]
+    },
+    {
+      "description": [
+        "Exact `name==version` requirements in the toolkit template's pyproject. Entries that must follow the platform lock file are disabled by a package rule above."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^tools/toolkit-template/template/pyproject\\.toml\\.jinja$/"
+      ],
+      "matchStrings": [
+        "\"(?<depName>[A-Za-z0-9_.-]+)==(?<currentValue>[0-9][^\"]*)\""
+      ],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "description": [
+        "The registry image that the toolkit template's end-to-end script starts for its publish check, pinned by digest."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^tools/toolkit-template/scripts/e2e\\.sh$/"
+      ],
+      "matchStrings": [
+        "REGISTRY_IMAGE=\"(?<depName>[^:@\"\\s]+):(?<currentValue>[^@\"\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})\""
+      ],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "REGISTRY_IMAGE=\"{{{depName}}}:{{{newValue}}}@{{{newDigest}}}\""
+    },
+    {
+      "description": [
+        "Release tag and SHA-256 per platform of the tools that the toolkit template's installer downloads. The datasource finds the same archive in the new release and updates its checksum together with the tag. mise.lock records the same versions and checksums, and a unit test compares both."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^tools/toolkit-template/template/scripts/install-tools\\.sh$/"
+      ],
+      "matchStrings": [
+        "=\"(?<currentValue>v[^\"\\s]+) (?<currentDigest>[0-9a-f]{64})\" # (?<depName>\\S+)"
+      ],
+      "datasourceTemplate": "github-release-attachments"
     }
   ]
 }

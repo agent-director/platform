@@ -1,0 +1,14 @@
+{
+  "name": "toolkit-template",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "library",
+  "sourceRoot": "tools/toolkit-template",
+  "implicitDependencies": ["contracts"],
+  "tags": ["scope:tools", "type:template"],
+  "targets": {
+    "e2e": {
+      "command": "tools/toolkit-template/scripts/e2e.sh",
+      "cache": false
+    }
+  }
+}

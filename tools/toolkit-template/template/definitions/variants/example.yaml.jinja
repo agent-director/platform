@@ -1,0 +1,20 @@
+# yaml-language-server: $schema={{ schema_base_url }}/variant.json
+schema_version: 1
+
+# A variant is a prompt prefix that changes how an agent behaves. An agent lists the
+# variants it offers by slug. The sample agent in definitions/agents/ lists this one.
+
+# The identifier other definitions use to refer to this variant. 1 to 63
+# characters: lowercase letters, digits and hyphens, starting with a letter or
+# digit. Unique among variants.
+slug: {{ project_slug }}-concise
+
+# Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
+name: Concise
+
+# Optional. At most 2048 characters.
+description: Asks for shorter answers.
+
+# The text placed in front of the prompt. Required: at least one character that is
+# not a space, tab, carriage return or line feed. At most 65536 characters.
+prompt_prefix: Answer in at most three sentences.

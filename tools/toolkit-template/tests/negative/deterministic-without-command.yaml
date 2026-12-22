@@ -1,0 +1,13 @@
+# schema: block
+# expect: \$: 'command' is a required property
+#
+# A deterministic block runs a command, so it has to carry one.
+schema_version: 1
+slug: negative-block
+name: Negative block
+block_kind: deterministic
+contract:
+  inputs:
+    type: object
+  outputs:
+    type: object

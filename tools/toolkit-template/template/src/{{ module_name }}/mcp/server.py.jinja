@@ -1,0 +1,34 @@
+"""MCP server for {{ project_name }}.
+
+The server speaks the Model Context Protocol over stdio, which is how an
+integration with `transport.kind: stdio` (see `definitions/integrations/`) starts
+it. On stdio, stdout carries only protocol messages: never `print()` here. Write
+diagnostics to stderr or use `logging`, which writes to stderr.
+
+Add tools with `@mcp.tool` and resources with `@mcp.resource(uri)`.
+"""
+
+from fastmcp import FastMCP
+
+mcp = FastMCP({{ project_slug | tojson }})
+
+
+@mcp.tool
+def echo(text: str) -> str:
+    """Return the text unchanged."""
+    return text
+
+
+@mcp.resource("about://{{ project_slug }}")
+def about() -> str:
+    """Describe this server."""
+    return {{ (project_name ~ " MCP server") | tojson }}
+
+
+def main() -> None:
+    """Run the server over stdio. This is the `toolkit-mcp-server` command."""
+    mcp.run(transport="stdio", show_banner=False)
+
+
+if __name__ == "__main__":
+    main()

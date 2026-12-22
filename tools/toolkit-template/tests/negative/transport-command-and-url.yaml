@@ -1,0 +1,12 @@
+# schema: integration
+# expect: \$\.transport: .* is not valid under any of the given schemas
+#
+# A transport sets either `command` (stdio) or `url` (http), never both.
+schema_version: 1
+slug: negative-integration
+name: Negative integration
+kind: sandbox_mcp
+transport:
+  kind: stdio
+  command: ["toolkit-mcp-server"]
+  url: https://mcp.example.com/mcp

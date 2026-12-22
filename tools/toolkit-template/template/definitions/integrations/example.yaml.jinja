@@ -1,0 +1,50 @@
+# yaml-language-server: $schema={{ schema_base_url }}/integration.json
+schema_version: 1
+
+# An integration is a tool server that blocks can require. This one declares the
+# MCP server built from src/{{ module_name }}/mcp/server.py and shipped in the
+# {{ project_slug }}-mcp image. The sample block in definitions/blocks/ requires it.
+#
+# Lines that start with "#" and no space (for example "#key: value") are optional
+# examples: remove the "#" to use one. Plain "# text" lines are explanations.
+
+# The identifier other definitions use to refer to this integration. 1 to 63
+# characters: lowercase letters, digits and hyphens, starting with a letter or
+# digit. Unique among integrations.
+slug: {{ project_slug }}-mcp
+
+# Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
+name: {{ (project_name ~ " MCP server") | tojson }}
+
+# Optional. At most 2048 characters.
+description: Echo tool and about resource served by this toolkit.
+
+# Where the server runs: sandbox_mcp (in the sandbox that runs the block) or
+# platform_mcp (on the platform).
+kind: sandbox_mcp
+
+transport:
+  # How a client reaches the server. A stdio transport starts `command` and speaks
+  # MCP over its stdin and stdout. An http transport connects to `url`.
+  kind: stdio
+
+  # stdio only: the program and its arguments, 1 to 64 elements of at most 4096
+  # characters each. The first element, the program, must not be blank. It runs only
+  # inside the sandbox. toolkit-mcp-server is the console script that pyproject.toml
+  # defines for this repository's server.
+  command: ["toolkit-mcp-server"]
+
+# To reach a server over HTTP instead, replace the two lines under `transport`
+# (kind and command) with the lines below. An http transport sets `url` and no
+# `command`; a stdio transport sets `command` and neither `url` nor `query_params`.
+# `url` must be an https URL with a DNS host name (not an IP address), an
+# optional port and an optional path made of printable ASCII characters. It may not
+# hold credentials, a query string or a fragment. `query_params` takes the place of
+# a query string: unencoded names and values, which the client percent-encodes
+# and appends to the URL. Names that look like credentials (key, token, sig,
+# signature and similar) are refused. Up to 64 entries; values are strings, so
+# quote numbers and dates. Definitions never hold credentials.
+#  kind: http
+#  url: https://mcp.example.com/mcp
+#  query_params:
+#    version: "1"

@@ -1,0 +1,133 @@
+# Runs the checks on pull requests and on main, and publishes images for release
+# tags. All logic lives in the Makefile, so every step can also be run locally.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The secret scan reads the whole history.
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+
+      - name: Install pinned tools
+        run: make tools
+
+      - name: Check the lock file, run the tests and validate the definitions
+        run: make lock-check test validate-definitions
+
+      - name: Scan the history for secrets
+        run: make scan-secrets
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # A job-level block replaces the top-level one, so contents is listed again.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      # The checkout fetches every branch and tag with its own token. The next step
+      # relies on that, because the credentials are not kept for a later fetch.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Anyone who can push a tag could otherwise publish a commit that no review saw.
+      - name: Require the tagged commit to be on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+          if ! git rev-parse --verify --quiet "${ref}^{commit}" > /dev/null; then
+            echo "The default branch ${DEFAULT_BRANCH} was not fetched, so ${GITHUB_REF_NAME} cannot be checked." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "$ref"; then
+            echo "Tag ${GITHUB_REF_NAME} points to $(git rev-parse --short HEAD), which is not on ${DEFAULT_BRANCH}. Merge the commit first, then tag the merged commit." >&2
+            exit 1
+          fi
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.75.0
+
+      - name: Log in to the container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # publish builds and scans the images before it pushes them.
+      - name: Build, scan and publish the images
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make publish
+
+      - name: Read the image names and digests
+        id: images
+        run: |
+          set -euo pipefail
+          found=0
+          for name in nexus mcp; do
+            [ -f "dist/${name}.digest" ] || continue
+            digest="$(< "dist/${name}.digest")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "dist/${name}.digest does not hold a sha256 digest" >&2; exit 1; }
+            echo "${name}-digest=${digest}" >> "$GITHUB_OUTPUT"
+            found=$((found + 1))
+          done
+          [ "$found" -gt 0 ] || { echo "make publish wrote no dist/*.digest file" >&2; exit 1; }
+          make --no-print-directory -s print-image-names >> "$GITHUB_OUTPUT"
+
+      # Attestations on private repositories need GitHub Enterprise Cloud, so they
+      # are made only for public ones. A toolkit that ships one image has one digest.
+      - name: Attest the Nexus worker image
+        if: github.event.repository.visibility == 'public' && steps.images.outputs.nexus-digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.nexus-name }}
+          subject-digest: ${{ steps.images.outputs.nexus-digest }}
+          push-to-registry: true
+
+      - name: Attest the MCP server image
+        if: github.event.repository.visibility == 'public' && steps.images.outputs.mcp-digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.mcp-name }}
+          subject-digest: ${{ steps.images.outputs.mcp-digest }}
+          push-to-registry: true

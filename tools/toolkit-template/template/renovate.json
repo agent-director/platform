@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Pins in template-owned files change only through `copier update`, so Renovate leaves them alone and updates the dependencies you add yourself."
+  ],
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "ignorePaths": [
+    "images/**",
+    ".github/workflows/ci.yml",
+    "scripts/**",
+    "prek.toml",
+    ".python-version"
+  ],
+  "lockFileMaintenance": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": [
+        "pyproject.toml is shared with you. These packages are pinned by the template."
+      ],
+      "matchFileNames": [
+        "pyproject.toml"
+      ],
+      "matchDepNames": [
+        "temporalio",
+        "nexus-rpc",
+        "fastmcp",
+        "pytest",
+        "pytest-asyncio",
+        "check-jsonschema",
+        "uv_build",
+        "uv-build"
+      ],
+      "enabled": false
+    }
+  ]
+}

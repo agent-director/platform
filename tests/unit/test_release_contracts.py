@@ -369,7 +369,7 @@ def test_every_image_workflow_pins_one_exact_mise_version() -> None:
     """
     steps = [
         (path.name, step)
-        for path in discover(IMAGE_WORKFLOWS)
+        for path in [*discover(IMAGE_WORKFLOWS), WORKFLOWS / "toolkit-template.yml"]
         for step in workflow_steps(path)
         if uses_action(step, "jdx/mise-action@")
     ]

@@ -1,0 +1,12 @@
+# schema: agent
+# expect: Additional properties are not allowed \('descripton' was unexpected\)
+#
+# A well-formed agent with one key the schema does not define. Unknown keys are
+# rejected, so a misspelled optional key never passes silently.
+schema_version: 1
+slug: negative-agent
+name: Negative agent
+logical_model: platform-default
+default_tool_scope:
+  tools: [echo]
+descripton: Misspelled key.

@@ -1,0 +1,195 @@
+# Copier template for Agent Director toolkit repositories.
+#
+#   copier copy gh:agent-director/platform <destination> --vcs-ref <commit>
+#
+# The template lives under tools/toolkit-template/template. Pointing Copier at the
+# repository root, instead of that subdirectory, is what makes Copier record the
+# commit it rendered from, which `copier update` needs.
+#
+# Every free-form answer is validated with an anchored pattern (\A...\Z, never ^...$,
+# because $ also matches before a trailing newline) so that an answer cannot carry a
+# quote, a newline or a shell metacharacter into the rendered Makefile, TOML or YAML.
+_min_copier_version: "9.19"
+_subdirectory: tools/toolkit-template/template
+_answers_file: .copier-answers.yml
+
+# User-owned files. `_skip_if_exists` stops a second `copy` into the same directory
+# from overwriting them. `copier update` re-renders the template and would bring back
+# a user file that was deleted or renamed, so `_exclude` leaves src/, tests/ and
+# definitions/ out of every update; the rule below also keeps new template files in
+# those directories from reaching an existing repository.
+_skip_if_exists:
+  - README.md
+  - src/**
+  - tests/**
+  - definitions/**
+
+# Copier replaces its built-in exclusions when `_exclude` is set, so they are repeated.
+# Sample definitions are not rendered at all when include_examples is false, which
+# also keeps `copier update` from adding them later.
+_exclude:
+  - copier.yaml
+  - copier.yml
+  - "~*"
+  - "*.py[co]"
+  - __pycache__
+  - .git
+  - .DS_Store
+  - .svn
+  - "{% if _copier_operation == 'update' %}/src{% endif %}"
+  - "{% if _copier_operation == 'update' %}/tests{% endif %}"
+  - "{% if _copier_operation == 'update' or not include_examples %}/definitions{% endif %}"
+  # A toolkit can ship one artifact. What belongs to the left-out one is not rendered.
+  # `is false` is true only for an answer of false: Copier also evaluates these
+  # patterns when it renders the previous template version, whose answers file has
+  # no include_nexus or include_mcp yet, and that must not leave anything out.
+  - "{% if include_nexus is false %}/src/*/nexus{% endif %}"
+  - "{% if include_nexus is false %}/tests/nexus{% endif %}"
+  - "{% if include_nexus is false %}/images/nexus{% endif %}"
+  - "{% if include_nexus is false %}/deploy{% endif %}"
+  - "{% if include_nexus is false %}/scripts/record_history.py{% endif %}"
+  - "{% if include_nexus is false %}/scripts/e2e-kind.sh{% endif %}"
+  - "{% if include_mcp is false %}/src/*/mcp{% endif %}"
+  - "{% if include_mcp is false %}/tests/mcp{% endif %}"
+  - "{% if include_mcp is false %}/images/mcp{% endif %}"
+  - "{% if include_mcp is false %}/definitions/integrations{% endif %}"
+
+project_name:
+  type: str
+  help: Human-readable name of the toolkit
+  default: My Toolkit
+  validator: >-
+    {% if not (project_name | regex_search('\\A[A-Za-z0-9 ._-]{1,64}\\Z')) %}
+    project_name must be 1 to 64 characters: letters, digits, spaces, dots,
+    underscores and hyphens, on a single line.
+    {% endif %}
+
+project_slug:
+  type: str
+  help: >-
+    Repository, Python distribution and image name. Lowercase letters and digits
+    separated by single hyphens, starting with a letter, 2 to 50 characters.
+  default: >-
+    {{ (project_name | lower | regex_replace('[^a-z0-9]+', '-') | trim('-'))[:50] | trim('-') }}
+  validator: >-
+    {% set reserved = [
+    'abc', 'annotationlib', 'antigravity', 'argparse', 'array', 'ast',
+    'asyncio', 'atexit', 'base64', 'bdb', 'binascii', 'bisect', 'builtins',
+    'bz2', 'calendar', 'cmath', 'cmd', 'code', 'codecs', 'codeop',
+    'collections', 'colorsys', 'compileall', 'compression', 'concurrent',
+    'configparser', 'contextlib', 'contextvars', 'copy', 'copyreg', 'csv',
+    'ctypes', 'curses', 'dataclasses', 'datetime', 'dbm', 'decimal',
+    'difflib', 'dis', 'doctest', 'email', 'encodings', 'ensurepip', 'enum',
+    'errno', 'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch',
+    'fractions', 'ftplib', 'functools', 'gc', 'genericpath', 'getopt',
+    'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib',
+    'heapq', 'hmac', 'html', 'http', 'idlelib', 'imaplib', 'importlib',
+    'inspect', 'io', 'ipaddress', 'itertools', 'json', 'keyword', 'linecache',
+    'locale', 'logging', 'lzma', 'mailbox', 'marshal', 'math', 'mimetypes',
+    'mmap', 'modulefinder', 'msvcrt', 'multiprocessing', 'netrc', 'nt',
+    'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os',
+    'pathlib', 'pdb', 'pickle', 'pickletools', 'pkgutil', 'platform',
+    'plistlib', 'poplib', 'posix', 'posixpath', 'pprint', 'profile', 'pstats',
+    'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc', 'pydoc_data', 'pyexpat',
+    'queue', 'quopri', 'random', 're', 'readline', 'reprlib', 'resource',
+    'rlcompleter', 'runpy', 'sched', 'secrets', 'select', 'selectors',
+    'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtplib', 'socket',
+    'socketserver', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse',
+    'ssl', 'stat', 'statistics', 'string', 'stringprep', 'struct',
+    'subprocess', 'symtable', 'sys', 'sysconfig', 'syslog', 'tabnanny',
+    'tarfile', 'tempfile', 'termios', 'textwrap', 'this', 'threading', 'time',
+    'timeit', 'tkinter', 'token', 'tokenize', 'tomllib', 'trace', 'traceback',
+    'tracemalloc', 'tty', 'turtle', 'turtledemo', 'types', 'typing',
+    'unicodedata', 'unittest', 'urllib', 'uuid', 'venv', 'warnings', 'wave',
+    'weakref', 'webbrowser', 'winreg', 'winsound', 'wsgiref', 'xml', 'xmlrpc',
+    'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo',
+    'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue',
+    'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from',
+    'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or',
+    'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+    'nexus_rpc', 'nexusrpc', 'temporalio', 'fastmcp', 'mcp', 'pytest',
+    'pytest_asyncio', 'check_jsonschema', 'uv_build', 'src', 'tests', 'test',
+    'scenarios', 'changed_workflows', 'conftest',
+    'pydantic', 'pydantic_core', 'pydantic_settings', 'httpx', 'starlette',
+    'uvicorn', 'anyio', 'attr', 'attrs', 'jsonschema', 'google', 'protobuf',
+    'typing_extensions', 'yaml', 'pyyaml', 'rich', 'cryptography'
+    ] %}
+    {% if not (project_slug | regex_search('\\A[a-z][a-z0-9]*(-[a-z0-9]+)*\\Z'))
+    or (project_slug | length) < 2 or (project_slug | length) > 50
+    or (project_slug | replace('-', '_')) in reserved %}
+    project_slug must be 2 to 50 characters: lowercase letters and digits separated
+    by single hyphens, starting with a letter, and not a name Python or this
+    template already uses: a Python keyword, a standard library module such as
+    email or platform, a module of the tests (scenarios, changed-workflows,
+    conftest), or a package the template creates, depends on or commonly pulls in
+    (src, tests, temporalio, nexus-rpc, fastmcp, pytest, pydantic and similar).
+    When it is derived from project_name and does not fit, pass
+    --data project_slug=<slug>.
+    {% endif %}
+
+module_name:
+  type: str
+  when: false
+  default: "{{ project_slug | replace('-', '_') }}"
+  validator: >-
+    {% if module_name != (project_slug | replace('-', '_')) %}
+    module_name is derived from project_slug and cannot be set.
+    {% endif %}
+
+description:
+  type: str
+  help: One-line description (no quotes, backslashes, dollar signs or backticks)
+  default: Agent Director toolkit
+  validator: >-
+    {% if not (description | regex_search('\\A[A-Za-z0-9 ,.;:()/_+-]{0,200}\\Z')) %}
+    description must be at most 200 characters on a single line, using letters,
+    digits, spaces and the punctuation , . ; : ( ) / _ + -
+    {% endif %}
+
+repo_url:
+  type: str
+  help: GitHub URL of the repository this toolkit is published from
+  default: "https://github.com/agent-director/{{ project_slug }}"
+  validator: >-
+    {% if not (repo_url | regex_search('\\Ahttps://github[.]com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\Z'))
+    or repo_url.endswith('.git') %}
+    repo_url must look like https://github.com/<owner>/<repository>, without .git.
+    {% endif %}
+
+image_registry:
+  type: str
+  help: Container registry namespace that images are pushed to
+  default: "ghcr.io/{{ repo_url.split('/')[3] | lower }}"
+  validator: >-
+    {% if not (image_registry | regex_search('\\Aghcr[.]io/[a-z0-9][a-z0-9._-]*\\Z')) %}
+    image_registry must look like ghcr.io/<lowercase-owner>.
+    {% endif %}
+
+schema_base_url:
+  type: str
+  help: Published location of the definition JSON Schemas, used for editor autocomplete
+  default: https://agent-director.github.io/platform/schemas/v1
+  validator: >-
+    {% if not (schema_base_url | regex_search('\\Ahttps://[A-Za-z0-9.-]+(/[A-Za-z0-9._~-]+)*\\Z')) %}
+    schema_base_url must be an https URL without a query string or fragment.
+    {% endif %}
+
+include_nexus:
+  type: bool
+  help: Include the Nexus worker (Temporal service, workflows, image, local end-to-end run)
+  default: true
+
+include_mcp:
+  type: bool
+  help: Include the MCP server (FastMCP server, image, sample integration)
+  default: true
+  validator: >-
+    {% if not include_nexus and not include_mcp %}
+    A toolkit needs at least one artifact: answer include_nexus=true or
+    include_mcp=true.
+    {% endif %}
+
+include_examples:
+  type: bool
+  help: Render sample definitions for every kind
+  default: true

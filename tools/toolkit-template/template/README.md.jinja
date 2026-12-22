@@ -1,0 +1,127 @@
+{% set both = include_nexus and include_mcp -%}
+# {{ project_name }}
+
+{{ description }}
+
+A toolkit for Agent Director. It ships these artifacts, built from this one repository:
+
+- **Definitions**: YAML files under `definitions/`{{ '' if include_examples else ' (add the directory with your first one)' }} that describe integrations, models, instruction profiles, variants, agents, blocks and workflows.
+{%- if include_mcp %}
+- **An MCP server image**: `{{ image_registry }}/{{ project_slug }}-mcp`, a FastMCP server that speaks stdio.
+{%- endif %}
+{%- if include_nexus %}
+- **A Nexus worker image**: `{{ image_registry }}/{{ project_slug }}-nexus`, a Temporal worker that serves a Nexus service.
+{%- endif %}
+
+## First run
+
+You need Python 3.14, [uv](https://docs.astral.sh/uv/), GNU Make, Git and, for the image targets, Docker.
+
+```sh
+git init -b main
+make lock{{ ' record-history' if include_nexus else '' }} test validate-definitions
+git add -A
+git commit -m "feat: initial toolkit"
+git remote add origin {{ repo_url | replace('https://github.com/', 'git@github.com:') }}.git
+git push -u origin main
+```
+
+Then make a branch, change something, push it and open the first pull request. CI runs the same targets.
+
+- `make lock` resolves the dependencies into `uv.lock`. A new repository has none, and `make test` refuses to run without it.
+{%- if include_nexus %}
+- `make record-history` runs one Nexus round trip and stores the history of the workflow it starts in `tests/nexus/histories/example.json`. The replay test checks your workflows against it and fails until one exists. The first run downloads Temporal's test server.
+{%- endif %}
+- `make test` runs the tests.
+- `make validate-definitions` validates `definitions/` against the platform contracts.
+
+Commit `uv.lock`{{ ' and `tests/nexus/histories/*.json`' if include_nexus else '' }}. The {{ 'images build' if both else 'image builds' }} from the lock file{{ ', and the replay test needs the histories' if include_nexus else '' }}.
+
+Install the Git hooks once:
+
+```sh
+make tools
+.cache/bin/prek install
+```
+
+`make tools` downloads prek and betterleaks into `.cache/bin/`. It supports macOS on Apple silicon and Linux on x86_64 and arm64. On another platform, put both binaries in `.cache/bin/` yourself, with the names `prek` and `betterleaks`; `make scan-secrets` and the Git hooks look for them there.
+
+## Adding dependencies
+
+The template owns the pinned packages in `pyproject.toml`. Add what your {{ 'server and worker' if both else ('worker' if include_nexus else 'server') }} needs at runtime to the `toolkit` group; the {{ 'images install' if both else 'image installs' }} it:
+
+```sh
+uv add --group toolkit <package>
+```
+{%- if include_nexus %}
+
+## Adding a workflow
+
+1. Define it in `src/{{ module_name }}/nexus/workflows.py` and list it in `WORKFLOWS` in `src/{{ module_name }}/nexus/worker.py`. The worker and the tests both read that list.
+2. If it runs an activity that does not exist yet, define the activity in `src/{{ module_name }}/nexus/activities.py` and list it in `ACTIVITIES` in `worker.py`.
+3. Give each new activity a stand-in in `STAND_INS` in `src/{{ module_name }}/nexus/roundtrip.py`: a function with the same activity name and signature that returns a fixed answer, like `stub_summarize_text`. Tests and the recorder run on stand-ins, and stop with the missing name when one is absent.
+4. Add a scenario for the workflow to `tests/nexus/scenarios.py`; the file explains how.
+5. Run `make record-history HISTORY=<name>` and commit `tests/nexus/histories/<name>.json`. `make test` now replays it too, and fails for a workflow in `WORKFLOWS` that has no history.
+
+Never replace a history of a workflow that is still running in production. `make record-history` refuses to overwrite a file unless you pass `FORCE=1`.
+{%- endif %}
+
+## Layout
+
+| Path | Contents |
+|------|----------|
+| `definitions/` | YAML definitions, one file per item, in one directory per kind |
+{%- if include_mcp %}
+| `src/{{ module_name }}/mcp/` | The MCP server |
+{%- endif %}
+{%- if include_nexus %}
+| `src/{{ module_name }}/nexus/` | The Nexus service, its handler, workflows, activities and worker |
+{%- endif %}
+| `tests/` | Tests{{ ', including the workflow replay test' if include_nexus else '' }} |
+| `images/` | Dockerfile{{ 's for the two images' if include_nexus and include_mcp else ' for the image' }} |
+{%- if include_nexus %}
+| `deploy/kind/` | Manifest for the optional local end-to-end run |
+{%- endif %}
+
+## Make targets
+
+| Target | What it does |
+|--------|--------------|
+| `make lock`, `make lock-check` | Resolve, or verify, `uv.lock` |
+| `make test` | Run the tests |
+{%- if include_nexus %}
+| `make record-history` | Record a workflow history (`HISTORY=<name>`, default `example`; `FORCE=1` to overwrite) |
+{%- endif %}
+| `make validate-definitions` | Check `definitions/` against the platform contracts |
+| `make build-image` | Build the image{{ 's' if include_nexus and include_mcp else '' }} (`VERSION` defaults to `dev`) |
+| `make scan-local` | Scan the image{{ 's' if include_nexus and include_mcp else '' }} for fixable HIGH and CRITICAL findings (needs [Trivy](https://trivy.dev)) |
+{%- if include_nexus %}
+| `make test-e2e` | Optional end-to-end run on a local kind cluster. Needs `PLATFORM_DIR=<platform checkout>` and kind, kubectl, helm, docker, make, mise and temporal on the PATH |
+{%- endif %}
+| `make publish` | Build, scan and push the image{{ 's' if both else '' }}; needs `VERSION=vMAJOR.MINOR.PATCH` and refuses `dev` |
+| `make tools` | Install pinned `prek` and `betterleaks` into `.cache/bin` |
+
+If `make scan-local` reports a finding in the base image, the fix is in the template, not in your code. Update the template (below). If no update has the fix yet, add the finding to `.trivyignore` with a comment that says why it is safe and when to remove it.
+
+## Releasing
+
+Push a tag named `vMAJOR.MINOR.PATCH` on a commit that is on the default branch. The CI workflow tests, builds, scans and publishes the image{{ 's' if both else '' }} with that tag and, on a public repository, attests {{ 'their' if both else 'its' }} provenance. It refuses to publish a tag whose commit is not on the default branch. Protect `v*` tags with a tag ruleset (Settings, Rules) so only maintainers can create or move them.
+
+A tag can point to a different image later: running the publish job again for the same tag pushes again and replaces the image behind it. Whoever uses the {{ 'images' if both else 'image' }} should pin the digest (`<image>@sha256:<digest>`, shown in the publish job's log and on the package page) and not the tag. Fix a failed or faulty release with a new patch version, not by moving the tag or running the job again.
+
+## Updating from the template
+
+Files such as `Makefile`, `pyproject.toml`, `images/` and `scripts/` come from the template. To update them:
+
+```sh
+git switch -c chore/template-update
+uvx copier==9.19.1 update --vcs-ref <commit>
+```
+
+Resolve any conflicts, then run `make lock test validate-definitions` and commit.
+
+Always pass the platform commit to `--vcs-ref`, so the update uses the one you chose. Without it Copier picks the newest release tag, or the latest commit when there is none.
+
+Updates never touch `src/`, `tests/` or `definitions/`, and they do not bring back files you deleted or renamed there. Two things follow. New template files under those directories do not reach your repository. And your code does not follow API changes behind new version pins: after an update, read the pin changes (`git diff pyproject.toml`) and fix your code by hand. An update does not change this README either, but it creates it again if you deleted it.
+
+To ship one artifact instead of two, pass `--data include_nexus=false` or `--data include_mcp=false` to `copier update`. The template's files for the left-out artifact go away, but yours stay. Delete by hand its `src/{{ module_name }}/nexus/` or `src/{{ module_name }}/mcp/` directory, its tests under `tests/`, and, for the MCP server, its integration in `definitions/integrations/` and the `integrations` entries that name it. Passing `=true` again brings back the template's files, but not your `src/`, `tests/` and `definitions/` files; copy those from a fresh render. See the platform repository's `tools/toolkit-template/ARCHITECTURE.md` for details.

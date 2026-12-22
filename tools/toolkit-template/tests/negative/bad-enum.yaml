@@ -1,0 +1,11 @@
+# schema: integration
+# expect: \$\.kind: .* is not one of
+#
+# A well-formed integration whose kind is not one of the defined values.
+schema_version: 1
+slug: negative-integration
+name: Negative integration
+kind: sandbox_pod
+transport:
+  kind: stdio
+  command: ["toolkit-mcp-server"]

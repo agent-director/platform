@@ -1,0 +1,86 @@
+# This workflow is managed by gh actions-lock.
+
+name: Toolkit Template
+
+# Renders the Copier template, updates a rendered repository, runs the rendered
+# tests, audits the output and builds both images. uv.lock is a trigger because
+# the template pins temporalio and nexus-rpc to the versions it locks; the other
+# root files are the ones the Nx target reads (workspace members, tool versions).
+on:
+  pull_request:
+    paths:
+      - copier.yml
+      - tools/toolkit-template/**
+      - libs/contracts/**
+      - uv.lock
+      - pyproject.toml
+      - pnpm-workspace.yaml
+      - mise.toml
+      - mise.lock
+      - .github/workflows/toolkit-template.yml
+  push:
+    branches: [main]
+    paths:
+      - copier.yml
+      - tools/toolkit-template/**
+      - libs/contracts/**
+      - uv.lock
+      - pyproject.toml
+      - pnpm-workspace.yaml
+      - mise.toml
+      - mise.lock
+      - .github/workflows/toolkit-template.yml
+  # Once a week, on the default branch: the run also depends on what PyPI, GitHub and
+  # the registries serve, which no change in this repository triggers.
+  schedule:
+    - cron: "41 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The event is part of the group. A scheduled run and a push to main share one ref,
+# and a push must not cancel the scheduled run.
+concurrency:
+  group: toolkit-template-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # A depth-1 checkout is enough: Copier renders from HEAD, and the update
+      # test clones this checkout and adds its own commits on top.
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.0
+        with:
+          version: 2026.12.8
+
+      - name: Cache project dependencies and tool caches
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/pnpm
+          key: toolkit-template-cache-${{ runner.os }}-${{ hashFiles('uv.lock', 'pnpm-lock.yaml', 'prek.toml') }}
+          restore-keys: |
+            toolkit-template-cache-${{ runner.os }}-
+
+      - name: Set up project dependencies
+        run: make setup
+
+      # The target is never cached by Nx: it also depends on what PyPI, GitHub and the
+      # registries serve today, which Nx cannot hash. The remote contracts check
+      # fetches the commit under test from GitHub, so it runs only for a push to main
+      # of the public repository, where that commit exists.
+      - name: Render, update, test, audit and build the images
+        env:
+          TOOLKIT_E2E_IMAGES: "1"
+          TOOLKIT_E2E_REMOTE_CONTRACTS: ${{ github.event_name != 'pull_request' && github.repository == 'agent-director/platform' && '1' || '' }}
+        run: mise exec -- pnpm exec nx run toolkit-template:e2e

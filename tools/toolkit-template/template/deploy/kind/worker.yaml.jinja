@@ -1,0 +1,137 @@
+# Runs the Nexus worker on the local kind cluster that `make test-e2e` sets up with the
+# platform's kind profile. There is no namespace here: scripts/e2e-kind.sh applies this
+# file into the platform's namespace, which the temporal-dev Service lives in.
+#
+# The object names, the pod labels and the temporal-dev Service name below assume the
+# platform's default release name, `platform`. Every object is named after the
+# worker, so two toolkits can share one cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ project_slug }}-nexus
+  labels:
+    app.kubernetes.io/name: {{ project_slug }}-nexus
+    app.kubernetes.io/component: nexus-worker
+    app.kubernetes.io/managed-by: toolkit-e2e
+  annotations:
+    ignore-check.kube-linter.io/no-readiness-probe: "The worker only makes outbound calls to Temporal and serves no port, so there is nothing to probe."
+    ignore-check.kube-linter.io/no-liveness-probe: "The worker only makes outbound calls to Temporal and serves no port, so there is nothing to probe."
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ project_slug }}-nexus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ project_slug }}-nexus
+        app.kubernetes.io/component: nexus-worker
+        app.kubernetes.io/managed-by: toolkit-e2e
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          # Loaded into the cluster by the driver, never pulled.
+          image: {{ image_registry }}/{{ project_slug }}-nexus:dev
+          imagePullPolicy: Never
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: platform-temporal-dev:7233
+            - name: TEMPORAL_NAMESPACE
+              value: default
+            - name: HOME
+              value: /workspace
+            - name: TMPDIR
+              value: /workspace
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 256Mi
+---
+# The worker may reach the platform's temporal-dev pods and cluster DNS, and nothing
+# else. No pod may reach the worker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ project_slug }}-nexus-egress
+  labels:
+    app.kubernetes.io/name: {{ project_slug }}-nexus
+    app.kubernetes.io/managed-by: toolkit-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ project_slug }}-nexus
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: temporal-dev
+              app.kubernetes.io/instance: platform
+      ports:
+        - protocol: TCP
+          port: 7233
+    # One entry with both selectors: only the kube-dns pods, not all of kube-system.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# NetworkPolicies add up. The platform's own policy admits only its workers and API to
+# temporal-dev, so this one additionally admits this worker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ project_slug }}-nexus-temporal-ingress
+  labels:
+    app.kubernetes.io/name: {{ project_slug }}-nexus
+    app.kubernetes.io/managed-by: toolkit-e2e
+  annotations:
+    ignore-check.kube-linter.io/dangling-networkpolicy: "The pods this policy selects belong to the platform release, which is deployed separately from this file."
+spec:
+  podSelector:
+    matchLabels:
+      app: temporal-dev
+      app.kubernetes.io/instance: platform
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ project_slug }}-nexus
+      ports:
+        - protocol: TCP
+          port: 7233

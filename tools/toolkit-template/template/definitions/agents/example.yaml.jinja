@@ -1,0 +1,42 @@
+# yaml-language-server: $schema={{ schema_base_url }}/agent.json
+schema_version: 1
+
+# An agent is a model with a tool scope, instruction profiles and variants. The
+# sample block in definitions/blocks/ runs this agent.
+
+# The identifier other definitions use to refer to this agent. 1 to 63 characters:
+# lowercase letters, digits and hyphens, starting with a letter or digit. Unique
+# among agents.
+slug: {{ project_slug }}-agent
+
+# Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
+name: {{ (project_name ~ " agent") | tojson }}
+
+# Optional. At most 2048 characters.
+description: Summarizes the text it is given.
+
+# The logical model the agent uses, by slug. platform-default is provided by the
+# platform, not defined in this repository, so definitions/requires.yaml declares
+# it. A logical model defined here, such as {{ project_slug }}-model, works the same
+# way, and then it must not be declared in requires.yaml.
+logical_model: platform-default
+
+# The tools the agent may call.
+default_tool_scope:
+  # Tool names, each 1 to 256 characters with at least one that is not a space, tab
+  # or line break.
+  tools:{{ '' if include_mcp else ' []' }}
+{%- if include_mcp %}
+    - echo
+{%- endif %}
+
+# Optional. The instruction profiles attached to the agent, by slug. A profile may
+# be attached once per agent.
+instruction_profiles:
+  - profile: {{ project_slug }}-rules
+    # An integer from -2147483648 to 2147483647, written as a number, not as text.
+    priority: 10
+
+# Optional. The slugs of the variants the agent offers. A slug may not repeat.
+variants:
+  - {{ project_slug }}-concise
