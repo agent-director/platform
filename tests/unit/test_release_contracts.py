@@ -2329,7 +2329,8 @@ def test_release_resolve_checks_the_tag_order_only_for_an_unused_version() -> No
     assert "resumable) ;;" in run
     default = run.split("*)")[1].split(";;")[0]
     assert "exit 1" in default and "validate" not in default
-    assert PROMOTE.read_text(encoding="utf-8").count("--tag-order-only") == 1
+    # The promote job repeats the check; nothing else may run it.
+    assert PROMOTE.read_text(encoding="utf-8").count("--tag-order-only") == 2
 
 
 def test_build_status_is_diagnostic_and_runs_only_after_a_failure() -> None:
@@ -2383,9 +2384,15 @@ def test_release_promote_captures_the_tag_state_without_masking_its_exit_code() 
         assert masked not in run, masked
     assert "|" not in lines[1]
     case = run[run.index("case $state in") : run.index("esac")]
-    assert "absent | resumable) ;;" in case
+    # A new tag is checked against the order of the existing ones before any image is
+    # tagged; a resumed tag already was.
+    absent = case.split("absent)")[1].split(";;")[0]
+    assert 'release.py validate "$VERSION" --tag-order-only' in absent
+    assert "resumable) ;;" in case
     # Any other state, including an empty one, ends the step.
     assert "exit 1" in case.split("*)")[1]
+    names = step_names("promote")
+    assert names.index(step["name"]) < names.index("Tag the images")
     # The command writes `state` and `latest` itself; the step writes nothing.
     assert "GITHUB_OUTPUT" not in run
     assert step["id"] == "tag-state"
@@ -2842,9 +2849,30 @@ def test_release_promote_accepts_only_an_exact_state_from_a_successful_tag_state
     ]
     assert (run.returncode == 0) == (accepted is not None)
     # The command records the state and the Latest flag; the step writes no output of
-    # its own, and the version order was checked by resolve.
+    # its own.
     assert run.output == ""
-    assert len(run.argv("uv")) == 1
+    # The order is checked again for a new tag only: a re-run of an older attempt
+    # skips resolve, and a resumed tag already passed it.
+    validation = [*SCRIPT, "validate", "0.0.1", "--tag-order-only"]
+    assert (validation in run.argv("uv")) == (accepted == "absent")
+    assert len(run.argv("uv")) == (2 if accepted == "absent" else 1)
+
+
+def test_release_promote_fails_when_the_tag_order_is_wrong(tmp_path: Path) -> None:
+    rules = [
+        rule("uv", "tag-state", out="absent\n"),
+        rule("uv", "validate", err="must be greater than v0.0.9", rc=1),
+    ]
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Require an unreleased version",
+        rules,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+    )
+    assert run.returncode == 1
+    assert run.argv("uv")[-1] == [*SCRIPT, "validate", "0.0.1", "--tag-order-only"]
 
 
 @pytest.mark.parametrize(("printed", "code", "accepted"), STATES)

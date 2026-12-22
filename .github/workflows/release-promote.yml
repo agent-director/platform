@@ -472,7 +472,12 @@ jobs:
           set -euo pipefail
           state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT" --github-output)
           case $state in
-            absent | resumable) ;;
+            absent)
+              # A re-run of an older attempt skips resolve, so a lower version could
+              # otherwise be tagged after a higher one.
+              mise exec -- uv run --no-project tools/scripts/release.py validate "$VERSION" --tag-order-only
+              ;;
+            resumable) ;;
             *)
               echo "unexpected tag state" >&2
               exit 1
