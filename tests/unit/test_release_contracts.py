@@ -1866,10 +1866,13 @@ RECORD_GUARD = "Require the exercised-image record to be a regular file"
 # Downloaded artifacts are read from a directory of their own, as the names they hold.
 PLAN = "$RUNNER_TEMP/release-images/images.json"
 RECORD = "$RUNNER_TEMP/release-exercised/exercised-images.tsv"
+ENVIRONMENT_STEP = "Require a reviewed release environment"
+CLIENT_ID_VARIABLE = "${{ vars.RELEASE_APP_CLIENT_ID }}"
 RESOLVE_STEPS = [
     "Validate the version",
     "Checkout the workflow ref",
     "Set up mise",
+    ENVIRONMENT_STEP,
     "Log in to GHCR",
     "Resolve the release commit",
     "Require an unreleased version",
@@ -2295,6 +2298,7 @@ def test_release_promote_checks_the_age_of_the_scan_before_any_login_or_write() 
         "VERSION": RESOLVED_VERSION,
         "COMMIT": RESOLVED_COMMIT,
         "SCANNED_AT": "${{ needs.verify.outputs.scanned_at }}",
+        "RELEASE_APP_CLIENT_ID": CLIENT_ID_VARIABLE,
     }
     run = first["run"]
     assert "[[ $SCANNED_AT =~ ^[0-9]{10}$ ]]" in run
@@ -2381,6 +2385,9 @@ def test_release_promote_rechecks_what_verify_checked_at_promote_time() -> None:
 # is supplied as the job and the step declare it, nothing more.
 
 NOW = 1_800_000_000
+CLIENT_ID = "Iv1.0123456789abcdef"
+SEE_GUIDE = "; see Cutting a release in CONTRIBUTING.md\n"
+NO_CLIENT_ID = "the release App client ID is empty" + SEE_GUIDE
 NAMES = ("relay", "ateapi", "unified-api")
 VERSION_ENV = "0.0.1"
 BAD_VERSIONS = [
@@ -2520,6 +2527,7 @@ def test_release_promote_revalidates_what_the_previous_job_resolved(
     env = {"VERSION": version, "COMMIT": commit}
     if job == "promote":
         env["SCANNED_AT"] = str(NOW)
+        env["RELEASE_APP_CLIENT_ID"] = CLIENT_ID
     run = run_promote(tmp_path, job, name, now=NOW, **env)
     assert (run.returncode, run.stderr, run.calls) == (1, message, [])
 
@@ -2540,7 +2548,25 @@ def age_run(tmp_path: Path, scanned_at: str, now: int = NOW) -> StepRun:
         VERSION=VERSION_ENV,
         COMMIT=SHA,
         SCANNED_AT=scanned_at,
+        RELEASE_APP_CLIENT_ID=CLIENT_ID,
     )
+
+
+def test_release_promote_refuses_an_empty_release_app_client_id(
+    tmp_path: Path,
+) -> None:
+    """The variable lives in the environment: an environment that was never set up has none."""
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Validate the resolved release and the age of its scan",
+        now=NOW,
+        VERSION=VERSION_ENV,
+        COMMIT=SHA,
+        SCANNED_AT=str(NOW),
+        RELEASE_APP_CLIENT_ID="",
+    )
+    assert (run.returncode, run.stderr, run.calls) == (1, NO_CLIENT_ID, [])
 
 
 @pytest.mark.parametrize("age", [0, 1, 3600, 86399, 86400])
@@ -2670,6 +2696,171 @@ def test_release_resolve_fails_when_no_commit_resolves(tmp_path: Path) -> None:
         VERSION=VERSION_ENV,
     )
     assert run.returncode == 1
+
+
+READ_ENVIRONMENT = ["api", f"repos/{REPO}/environments/release"]
+UNREADABLE = "the release environment cannot be read" + SEE_GUIDE
+NO_REVIEWER = "the release environment has no required reviewer" + SEE_GUIDE
+NO_BRANCH_POLICY = "the release environment has no deployment branch policy" + SEE_GUIDE
+REVIEWER_RULE = {
+    "id": 1,
+    "type": "required_reviewers",
+    "prevent_self_review": False,
+    "reviewers": [{"type": "User", "reviewer": {"login": "maintainer"}}],
+}
+WAIT_RULE = {"id": 2, "type": "wait_timer", "wait_timer": 0}
+BRANCH_RULE = {"id": 3, "type": "branch_policy"}
+CUSTOM_POLICY = {"protected_branches": False, "custom_branch_policies": True}
+PROTECTED_POLICY = {"protected_branches": True, "custom_branch_policies": False}
+
+
+def environment_body(
+    rules: object = (REVIEWER_RULE,), policy: object = CUSTOM_POLICY
+) -> str:
+    body = {
+        "name": "release",
+        "protection_rules": rules,
+        "deployment_branch_policy": policy,
+    }
+    return json.dumps(body)
+
+
+def environment_run(tmp_path: Path, answer: dict[str, Any]) -> StepRun:
+    run = run_promote(tmp_path, "resolve", ENVIRONMENT_STEP, [answer])
+    # The decision is the only thing the step does, and it reads exactly one resource.
+    assert [call["args"] for call in run.calls] == [READ_ENVIRONMENT]
+    assert in_tree(run, run.calls[0])
+    assert run.calls[0]["token_seen"]
+    assert run.output == ""
+    return run
+
+
+def read(out: str, **result: Any) -> dict[str, Any]:
+    return rule("gh", "environments/release", out=out, **result)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        environment_body(),
+        environment_body([WAIT_RULE, REVIEWER_RULE, BRANCH_RULE]),
+        environment_body([REVIEWER_RULE], PROTECTED_POLICY),
+    ],
+    ids=["reviewer", "reviewer-among-other-rules", "protected-branches-policy"],
+)
+def test_release_resolve_accepts_a_reviewed_environment(
+    tmp_path: Path, body: str
+) -> None:
+    run = environment_run(tmp_path, read(body))
+    assert (run.returncode, run.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        read(
+            '{"message":"Not Found","status":"404"}',
+            err="gh: Not Found (HTTP 404)\n",
+            rc=1,
+        ),
+        read(
+            '{"message":"Server Error","status":"500"}',
+            err="gh: Server Error (HTTP 500)\n",
+            rc=1,
+        ),
+        # A body that would pass, from a call that failed.
+        read(environment_body(), err="gh: Bad Gateway (HTTP 502)\n", rc=1),
+    ],
+    ids=["missing", "server-error", "failed-with-a-good-body"],
+)
+def test_release_resolve_refuses_an_environment_it_cannot_read(
+    tmp_path: Path, answer: dict[str, Any]
+) -> None:
+    run = environment_run(tmp_path, answer)
+    assert run.returncode == 1
+    assert run.stderr.endswith(UNREADABLE)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        environment_body([]),
+        environment_body([BRANCH_RULE]),
+        environment_body([WAIT_RULE]),
+        environment_body([{"id": 1, "type": "required_reviewers", "reviewers": []}]),
+        environment_body([{"id": 1, "type": "required_reviewers"}]),
+        environment_body([{"id": 1, "type": "required_reviewers", "reviewers": None}]),
+        environment_body(None),
+        environment_body("required_reviewers"),
+        json.dumps({"name": "release", "deployment_branch_policy": CUSTOM_POLICY}),
+        json.dumps({"message": "Not Found"}),
+        json.dumps([REVIEWER_RULE]),
+        "required_reviewers",
+        "not json",
+        "",
+    ],
+    ids=[
+        "no-rules",
+        "only-a-branch-rule",
+        "only-a-wait-timer",
+        "empty-reviewers",
+        "no-reviewers-key",
+        "null-reviewers",
+        "null-rules",
+        "rules-not-a-list",
+        "no-rules-key",
+        "error-body-with-status-0",
+        "list-instead-of-object",
+        "text-naming-the-rule",
+        "not-json",
+        "empty-output",
+    ],
+)
+def test_release_resolve_refuses_an_environment_without_a_required_reviewer(
+    tmp_path: Path, body: str
+) -> None:
+    run = environment_run(tmp_path, read(body))
+    # jq says why it could not parse a body before the step gives its own reason.
+    assert run.returncode == 1
+    assert run.stderr.endswith(NO_REVIEWER)
+    assert NO_BRANCH_POLICY not in run.stderr
+
+
+@pytest.mark.parametrize("policy", [None, "all", [], True])
+def test_release_resolve_refuses_an_environment_without_a_deployment_branch_policy(
+    tmp_path: Path, policy: object
+) -> None:
+    run = environment_run(tmp_path, read(environment_body(policy=policy)))
+    assert (run.returncode, run.stderr) == (1, NO_BRANCH_POLICY)
+
+
+def test_release_resolve_refuses_a_missing_branch_policy_key(tmp_path: Path) -> None:
+    body = json.dumps({"name": "release", "protection_rules": [REVIEWER_RULE]})
+    run = environment_run(tmp_path, read(body))
+    assert (run.returncode, run.stderr) == (1, NO_BRANCH_POLICY)
+
+
+def test_release_resolve_checks_the_environment_before_any_registry_or_attestation_work() -> (
+    None
+):
+    names = step_names("resolve")
+    position = names.index(ENVIRONMENT_STEP)
+    # Right after the tools exist, and before anything that reaches a registry.
+    assert names[position - 1] == "Set up mise"
+    step = promote_step("resolve", ENVIRONMENT_STEP)
+    assert step["working-directory"] == "tool"
+    assert "env" not in step and "if" not in step
+    assert "continue-on-error" not in step
+    for earlier in promote_steps("resolve")[:position]:
+        assert "run" not in earlier or earlier["name"] == "Validate the version"
+    first_registry = next(
+        index
+        for index, other in enumerate(promote_steps("resolve"))
+        if re.search(r"crane|docker|release\.py", other.get("run", ""))
+    )
+    assert position < first_registry
+    # The permission to read the environment is one resolve already holds.
+    assert promote_jobs()["resolve"]["permissions"]["actions"] == "read"
 
 
 STATES = [
