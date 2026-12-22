@@ -110,6 +110,16 @@ def test_caddyfile_structural_contract(manifests: list[Manifest]) -> None:
     )
 
 
+def test_waf_setup_precedes_crs_rules(manifests: list[Manifest]) -> None:
+    """CRS rule 901001 answers every request with 500 if its setup version is unset."""
+    config = find_manifest(manifests, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
+    assert config is not None
+    caddyfile = config["data"]["Caddyfile"]
+    assert caddyfile.index("setvar:tx.crs_setup_version=") < caddyfile.index(
+        "Include @owasp_crs/"
+    )
+
+
 def test_ingress_port_overrides(chart_dir: str) -> None:
     rendered = render_chart(
         chart_dir,

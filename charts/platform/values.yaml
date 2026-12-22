@@ -81,11 +81,11 @@ caddyTailscale:
         coraza_waf {
             load_owasp_crs
             directives `
+                SecAction "id:900990,phase:1,nolog,pass,t:none,setvar:tx.crs_setup_version=330"
                 Include @owasp_crs/*.conf
                 SecRuleEngine On
                 SecRequestBodyAccess On
                 SecResponseBodyAccess Off
-                SecAction "id:900990,phase:1,nolog,pass,t:none,setvar:tx.crs_setup_version=330"
             `
         }
         rate_limit {
