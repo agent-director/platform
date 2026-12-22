@@ -22,11 +22,11 @@ The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from 
 The document is assembled for three reasons:
 
 - A route that is `planned` has no FastAPI handler yet, so a document generated from the app could not describe it. The frontend develops against the planned routes.
-- FastAPI names a model used for both a request and a response `Model-Input` and `Model-Output`, and adds a 422 response to every route that validates input. The names and responses would follow from how a handler is written, not from the contract.
+- FastAPI splits a model that is used for both a request and a response into `Model-Input` and `Model-Output` when its two schemas differ, and adds a 422 response to every route that validates input. The names and responses would follow from how a handler is written, not from the contract.
 - `libs/contracts` keeps `pydantic` and `pyyaml` as its only runtime dependencies. The validator that checks the document is a development dependency of the repository.
 
 ### Conformance
-A route conforms when the model classes it declares for the path parameters, query, request body and each response status are the classes the manifest names, and it returns the status codes the manifest lists. Conformance compares classes and status codes, never component names in a JSON document, because FastAPI's component names and automatic 422 responses differ from the assembled ones. A FastAPI route must take its query model as its only query source and its request model as its only body parameter, so that validation errors have the same locations as those the document describes.
+A route conforms when the model classes it declares for the path parameters, query, request body and each response status are the classes the manifest names, and it returns the status codes the manifest lists. Conformance compares classes and status codes, never component names in a JSON document, because FastAPI's component names and automatic 422 responses differ from the assembled ones. A FastAPI route must take its query model as its only query source and its request model as its only body parameter, so that validation errors have the same locations as those the document describes. A multipart route whose handler reads the request stream itself has no request-model parameter, so its request model is not compared.
 
 Today these checks run:
 
@@ -34,7 +34,9 @@ Today these checks run:
 - `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
 - `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route to exist in the FastAPI app.
 
-No test yet compares the models and status codes of FastAPI routes with the manifest. No recorded contract file and no generated TypeScript types exist yet.
+No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file and no generated TypeScript types exist yet.
+
+`POST /v1/chat/completions` stays out of the manifest and is listed in `LEGACY_UNMANIFESTED`. It streams its response, which an OpenAPI response model cannot describe.
 
 ### Authentication and permissions
 The document has no `securitySchemes`, no `security` entries and no `servers`. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential, and a security scheme would make a generated client demand one. A missing `security` entry therefore does not mean an operation is public. Each operation carries:
@@ -58,7 +60,7 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 | `unauthenticated` | 401 | The request has no authenticated identity. |
 | `identity_not_registered` | 403 | The identity is authenticated but has no user record. Unknown logins are rejected until an administrator creates the user. |
 | `forbidden` | 403 | The caller lacks a required permission. |
-| `csrf_failed` | 403 | An unsafe request lacks the CSRF header or has the wrong value. |
+| `csrf_failed` | 403 | An unsafe request failed the CSRF check. |
 | `not_found` | 404 | The resource does not exist or is not visible to the caller. |
 | `conflict` | 409 | The request conflicts with the current state of the resource. |
 | `gone` | 410 | The resource is no longer available. |
@@ -69,7 +71,7 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 | `not_implemented` | 501 | The operation is not implemented. |
 | `unavailable` | 503 | The service is temporarily unavailable. |
 
-`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example cannot differ. It never includes a submitted value.
+`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. The one difference is a request with no body, which FastAPI reports as `Field required` and a bare validator cannot reproduce. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
 
 Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document lists as a required parameter.
 

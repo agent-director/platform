@@ -171,23 +171,26 @@ A `Route` is a frozen dataclass with keyword-only fields:
 
 Each operation is emitted with `x-auth`, `x-permissions`, `x-constraints`, `x-status` and `x-roadmap-entry`. There are no `securitySchemes`: the platform's ingress authenticates the caller, so `x-auth` and `x-permissions` are authoritative. Every operation with an unsafe method also requires the header `X-Platform-CSRF: 1`. Every non-2xx response is an `ErrorResponse`, whose `code` fixes the status (`contracts.ERROR_STATUS`).
 
+The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No test compares either with the document.
+
 ### Writing models
 
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
+- An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
 - A model used as both a request and a response must have the same schema in both modes. A model whose modes differ is named `Model-Input` and `Model-Output` and raises `ContractError`.
 - A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
 - A response model declares no defaults, so a generated client sees every field as present. Shared definitions embedded in a response are the exception.
 - A query field is never null. Write `owner: UUID | None = None` to make it optional; the document lists it as an optional parameter of type string.
-- A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats.
+- A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats. A subclass that sets its own `json_schema_extra` replaces the `x-constraints` of its parent: repeat them, or use `Route.constraints`. A rule across query fields goes in the `description` of each field it concerns as well as in `x-constraints`, so a reader of one parameter sees it.
 - Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
 - A validator message must never contain a submitted value. The message goes into the `detail` of a 422 response.
 
 ### Validation detail
 
-`format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag) and the keys that the toolkit guards append to their messages. Unknown field names, other names that are not plain identifiers, and mapping keys show as `<unknown field>`, `<field>` and `<key>`. Control characters become spaces.
+`format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag) and the keys that the toolkit guards append to their messages. Unknown field names and other names that are not plain identifiers show as `<unknown field>` and `<field>`. A mapping key shows as `<key>` only when the key itself fails validation. Control characters become spaces.
 
-A mapping key that looks like an identifier can still appear in a location. `detail` therefore goes only to the caller who sent the request, and it is not trusted text for logs.
+A mapping key that looks like an identifier and does not fail validation can still appear in a location. `detail` therefore never holds a submitted field value, but it goes only to the caller who sent the request, and it is not trusted text for logs.
 
 ### Regeneration
 

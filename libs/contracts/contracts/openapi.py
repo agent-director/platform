@@ -101,6 +101,18 @@ def schema_names(node: Any) -> set[str]:
     return found
 
 
+def schema_closure(names: set[str], components: dict[str, Any]) -> set[str]:
+    """Return `names` and every component that they refer to, directly or not."""
+    seen: set[str] = set()
+    pending = set(names)
+    while pending:
+        name = pending.pop()
+        if name not in seen:
+            seen.add(name)
+            pending |= schema_names(components[name])
+    return seen
+
+
 def _response_model(
     response: type[BaseModel] | type[Binary] | None,
 ) -> type[BaseModel] | None:
@@ -299,14 +311,8 @@ def _operation(route: Route, schemas: _Schemas) -> dict[str, Any]:
 
 
 def _reachable(paths: dict[str, Any], components: dict[str, Any]) -> dict[str, Any]:
-    seen: set[str] = set()
-    pending = list(schema_names(paths))
-    while pending:
-        name = pending.pop()
-        if name not in seen:
-            seen.add(name)
-            pending += schema_names(components[name])
-    return {name: components[name] for name in sorted(seen)}
+    reached = schema_closure(schema_names(paths), components)
+    return {name: components[name] for name in sorted(reached)}
 
 
 def build_openapi(routes: Sequence[Route] = ROUTES) -> dict[str, Any]:

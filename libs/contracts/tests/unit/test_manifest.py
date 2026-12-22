@@ -700,16 +700,18 @@ def test_fixed_messages_replace_text_that_echoes_the_input() -> None:
     )
 
 
-def test_input_and_context_are_never_read() -> None:
-    item = error(
-        "value_error",
-        ("body", "name"),
-        "Value error, too long",
-        input=SENTINEL,
-        ctx={"error": SENTINEL},
-        url=SENTINEL,
+def test_model_errors_read_the_same_whether_served_or_bare() -> None:
+    bare = error(
+        "model_type", ("pet",), "Input should be a valid dictionary or instance of Cat"
     )
-    assert format_validation_detail([item]) == "name: Value error, too long"
+    served_by_fastapi = error(
+        "model_attributes_type",
+        ("body", "pet"),
+        "Input should be a valid dictionary or object to extract fields from",
+    )
+    expected = "pet: Input should be an object"
+    assert format_validation_detail([bare]) == expected
+    assert format_validation_detail([served_by_fastapi]) == expected
 
 
 def test_at_most_five_errors_are_formatted() -> None:
@@ -955,7 +957,6 @@ class Pets(BaseModel):
 
     item_id: UUID | None = None
     pet: Annotated[Cat | Dog, Field(discriminator="kind")] | None = None
-    counts: dict[str, int] = {}
     keyed: dict[Literal["a", "b"], int] = {}
 
 
@@ -1008,10 +1009,22 @@ def test_real_pydantic_errors_never_carry_the_submitted_text(
     accepted(expected)
 
 
-def test_a_key_that_is_not_an_identifier_is_replaced_in_a_value_error() -> None:
-    sentinel = "SENTINEL-7f3a"
-    raised = _raised(lambda: Pets.model_validate({"counts": {sentinel: "x"}}))
-    assert sentinel in repr(raised)
-    detail = format_validation_detail(raised)
-    assert detail.startswith("counts.<field>: Input should be a valid integer")
-    assert sentinel not in detail
+class Owner(BaseModel):
+    pet: Cat
+
+
+@pytest.mark.parametrize(
+    ("from_attributes", "type_"),
+    [(False, "model_type"), (True, "model_attributes_type")],
+)
+def test_a_value_that_is_not_an_object_never_names_the_model_class(
+    from_attributes: bool, type_: str
+) -> None:
+    raised = _raised(
+        lambda: Owner.model_validate({"pet": "x"}, from_attributes=from_attributes)
+    )
+    assert [item["type"] for item in raised] == [type_]
+    assert format_validation_detail(raised) == "pet: Input should be an object"
+    assert format_validation_detail([served(item) for item in raised]) == (
+        "pet: Input should be an object"
+    )

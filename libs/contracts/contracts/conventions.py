@@ -25,11 +25,9 @@ DETAIL_MAX_LENGTH = 500
 class ErrorCode(StrEnum):
     """The reason an error response was returned.
 
-    Each code is returned with one HTTP status: `bad_request` 400,
-    `unauthenticated` 401, `identity_not_registered`, `forbidden` and
-    `csrf_failed` 403, `not_found` 404, `conflict` 409, `gone` 410,
-    `payload_too_large` 413, `unsupported_media_type` 415, `validation_failed`
-    422, `rate_limited` 429, `not_implemented` 501 and `unavailable` 503.
+    A client branches on the code to tell causes apart that share a status, such
+    as a missing permission, an unregistered identity and a failed CSRF check.
+    `ERROR_STATUS` gives the HTTP status that goes with each code.
     """
 
     bad_request = "bad_request"
@@ -96,7 +94,9 @@ class ErrorResponse(BaseModel):
         max_length=DETAIL_MAX_LENGTH,
         description=(
             "A short explanation for the person using the client. It never "
-            "echoes request headers, upstream response bodies or submitted values."
+            "echoes request headers or upstream response bodies, and never holds "
+            "a submitted field value. A mapping key from the request can appear "
+            "in it, so it is not trusted text for logs."
         ),
     )
     code: ErrorCode = Field(
@@ -142,6 +142,10 @@ _MAX_ERRORS = 5
 _FIXED_MESSAGES = {
     "uuid_parsing": "Input should be a valid UUID",
     "union_tag_invalid": "Input tag does not match any of the expected tags",
+    # `model_type` names a Python class and `model_attributes_type` does not. FastAPI
+    # reports one and a bare validator the other, so both get the same text.
+    "model_type": "Input should be an object",
+    "model_attributes_type": "Input should be an object",
 }
 
 # The guards in contracts.definitions end their messages with " at <location>",

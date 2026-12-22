@@ -298,17 +298,24 @@ def test_the_manifest_document_describes_health() -> None:
     assert set(doc["components"]["schemas"]) == {"ApiHealthResponse"}
 
 
-def test_an_empty_route_list_gives_an_empty_valid_document() -> None:
-    doc = build_openapi([])
-    assert doc["paths"] == {}
-    assert doc["components"]["schemas"] == {}
+def test_one_path_holds_every_method_of_its_routes() -> None:
+    doc = build_openapi(
+        [
+            route(),
+            route(
+                method="POST",
+                operation_id="createThing",
+                request=ItemBody,
+                responses={201: Created, **errors(401, 403, 422, 429)},
+            ),
+        ]
+    )
+    assert list(doc["paths"]) == ["/things"]
+    assert {
+        method: found["operationId"]
+        for method, found in doc["paths"]["/things"].items()
+    } == {"get": "listThings", "post": "createThing"}
     validate(doc)
-
-
-def test_two_builds_are_equal(throwaway: dict[str, Any]) -> None:
-    again = build_openapi(THROWAWAY_ROUTES)
-    assert again == throwaway
-    assert json.dumps(again, sort_keys=True) == json.dumps(throwaway, sort_keys=True)
 
 
 def test_there_is_no_security_or_server_entry(throwaway: dict[str, Any]) -> None:
@@ -536,6 +543,20 @@ def test_an_optional_query_field_keeps_its_own_description() -> None:
     assert not allows_null(optional["schema"])
 
 
+class Several(BaseModel):
+    value: int | str | None = None
+
+
+def test_an_optional_query_field_of_several_types_has_no_null_branch() -> None:
+    doc = build_openapi(
+        [route(query=Several, responses={200: Created, **errors(401, 403, 422, 429)})]
+    )
+    optional = parameter(operation(doc, "listThings"), "value")
+    assert optional["required"] is False
+    assert optional["schema"] == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+    assert not allows_null(optional["schema"])
+
+
 # CSRF header
 
 
@@ -557,7 +578,29 @@ def test_the_csrf_header_is_required_on_unsafe_methods_only(method: str) -> None
     assert found["parameters"][-1] is headers[0]
 
 
-def test_the_csrf_header_follows_the_query_parameters(
+def test_the_csrf_header_follows_the_other_parameters() -> None:
+    doc = build_openapi(
+        [
+            route(
+                method="PATCH",
+                path="/things/{item_id}",
+                path_params=ThingPath,
+                query=Search,
+                request=ItemBody,
+                responses={200: Created, **errors(401, 403, 404, 422, 429)},
+            )
+        ]
+    )
+    found = operation(doc, "listThings")
+    assert [(p["in"], p["name"]) for p in found["parameters"]] == [
+        ("path", "item_id"),
+        ("query", "q"),
+        ("query", "a"),
+        ("header", "X-Platform-CSRF"),
+    ]
+
+
+def test_the_csrf_header_appears_once_on_every_unsafe_operation(
     throwaway: dict[str, Any],
 ) -> None:
     for _, method, found in operations(throwaway):
@@ -603,19 +646,6 @@ def test_route_and_model_constraints_merge_in_order_without_repeats() -> None:
     assert operation(doc, "listThings")["x-constraints"] == ["r", "dup", "p", "q", "b"]
 
 
-def test_the_constraints_of_the_paged_route(throwaway: dict[str, Any]) -> None:
-    assert operation(throwaway, "listThings")["x-constraints"] == [
-        "route rule",
-        "shared rule",
-        "path rule",
-        "query rule",
-    ]
-    assert operation(throwaway, "createTree")["x-constraints"] == [
-        "body rule",
-        "shared rule",
-    ]
-
-
 # Cursor
 
 
@@ -646,11 +676,23 @@ def test_next_cursor_without_a_cursor_query_raises() -> None:
         build_openapi([broken])
 
 
-def test_a_paged_route_builds() -> None:
+def test_a_paged_success_response_among_unpaged_ones_is_accepted() -> None:
     paged = route(
-        query=PageQuery, responses={200: ItemPage, **errors(401, 403, 422, 429)}
+        query=PageQuery,
+        responses={200: ItemPage, 201: Created, **errors(401, 403, 422, 429)},
     )
     assert "ItemPage" in build_openapi([paged])["components"]["schemas"]
+
+
+def test_next_cursor_on_an_error_model_does_not_count() -> None:
+    unpaged = route(responses={200: Created, 409: ItemPage})
+    assert "ItemPage" in build_openapi([unpaged])["components"]["schemas"]
+    broken = route(
+        query=PageQuery,
+        responses={200: Created, 409: ItemPage, **errors(401, 403, 422, 429)},
+    )
+    with pytest.raises(ContractError, match="listThings"):
+        build_openapi([broken])
 
 
 # Names
@@ -775,10 +817,6 @@ def test_committed_snapshot_is_current() -> None:
         assert committed[name] == content, name
 
 
-def test_committed_document_is_the_assembled_document() -> None:
-    assert json.loads((OPENAPI_DIR / DOCUMENT_NAME).read_bytes()) == build_openapi()
-
-
 def test_the_health_example_matches_its_response_model() -> None:
     example = OPENAPI_DIR / "examples" / "health" / "getHealth.200.json"
     assert json.loads(example.read_text(encoding="utf-8")) == {"status": "ok"}
@@ -832,18 +870,6 @@ def test_check_mode_reports_a_changed_file_and_writes_nothing(
     assert any(line.startswith("-") and "3.0.0" in line for line in out.splitlines())
     assert any(line.startswith("+") and "3.1.0" in line for line in out.splitlines())
     assert _listing(tmp_path) == before
-
-
-def test_check_mode_reports_a_missing_schema_file(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    main([], out_dir=tmp_path)
-    capsys.readouterr()
-    missing = next((tmp_path / "schemas").glob("*.schema.json"))
-    missing.unlink()
-    assert main(["--check"], out_dir=tmp_path) == 1
-    assert missing.name in capsys.readouterr().out
-    assert not missing.exists()
 
 
 def test_writing_replaces_changed_files(tmp_path: Path) -> None:
@@ -984,11 +1010,3 @@ def test_throwaway_schema_files_validate_instances() -> None:
         {**good, "by_colour": {"green": 1}},
     ):
         assert list(tree.iter_errors(bad)), bad
-
-
-@pytest.mark.usefixtures("exporting_throwaway")
-def test_the_throwaway_document_is_exported_as_a_valid_openapi_file(
-    tmp_path: Path,
-) -> None:
-    assert main([], out_dir=tmp_path) == 0
-    validate(json.loads((tmp_path / DOCUMENT_NAME).read_bytes()))

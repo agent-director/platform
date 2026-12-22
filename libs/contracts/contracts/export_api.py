@@ -21,6 +21,7 @@ from contracts.openapi import (
     SCHEMA_REF_PREFIX,
     build_openapi,
     map_references,
+    schema_closure,
     schema_names,
 )
 
@@ -36,13 +37,7 @@ def _dump(value: object) -> bytes:
 
 def _schema_file(name: str, components: dict[str, Any]) -> dict[str, Any]:
     """Return a component as a schema that holds everything it refers to."""
-    needed: set[str] = set()
-    pending = schema_names(components[name])
-    while pending:
-        target = pending.pop()
-        if target not in needed:
-            needed.add(target)
-            pending |= schema_names(components[target])
+    needed = schema_closure(schema_names(components[name]), components)
 
     def local(ref: str) -> str:
         return "#/$defs/" + ref.removeprefix(SCHEMA_REF_PREFIX)
