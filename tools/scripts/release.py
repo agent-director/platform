@@ -20,7 +20,7 @@ import tempfile
 import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, cast
 
@@ -29,6 +29,9 @@ SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REGISTRY = "ghcr.io/agent-director"
+REPOSITORY = "agent-director/platform"
+SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/_build-scan-push.yml"
+PLATFORM = "linux/amd64"
 
 # Chart values must be in exactly this form (unquoted version, quoted appVersion);
 # the captured group is the value, so a bump replaces only it.
@@ -56,6 +59,15 @@ CONVENTIONAL_SUBJECT = re.compile(
 BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
 
 MAX_MATRIX_ENTRIES = 250
+FIRST_RELEASE_CHANGES = 200
+
+REVISION_LABEL = "org.opencontainers.image.revision"
+STATUS_LABEL = "io.agent-director.status"
+UPSTREAM_LABEL = "io.agent-director.upstream-version"
+SUBSTRATE_DOCKERFILE = "images/agent-substrate/Dockerfile"
+SUBSTRATE_ARG = re.compile(r"^ARG AGENT_SUBSTRATE_VERSION=(\S+)[ \t]*$", re.MULTILINE)
+# The upstream version becomes part of an image tag.
+UPSTREAM_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,99}")
 
 Bump = Literal["major", "minor", "patch"]
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -427,6 +439,19 @@ def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
     return sorted(tags)
 
 
+def release_subject(version: str) -> re.Pattern[str]:
+    """The squash-merge subject of a release commit: the PR title plus ` (#N)`."""
+    return re.compile(rf"chore\(release\): {re.escape(version)}( \(#[0-9]+\))?")
+
+
+def previous_tag(root: Path, version: str) -> str | None:
+    """The highest release tag below ``version``, which may itself already be tagged."""
+    below = [
+        tag for number, tag in version_tags(root) if number < parse_version(version)
+    ]
+    return below[-1] if below else None
+
+
 @dataclass(frozen=True)
 class Commit:
     sha: str
@@ -642,6 +667,568 @@ def read_expected_digests(path: Path) -> dict[str, str]:
     return expected
 
 
+# --- Images and attestations ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Image:
+    name: str
+    digest: str
+    placeholder: bool
+    upstream: str | None
+
+
+def read_images(path: Path) -> list[Image]:
+    """Parse an image plan; every key and value is checked, duplicates are errors."""
+    try:
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"{path}: {error}") from error
+    entries = cast(list[object], data) if isinstance(data, list) else []
+    if not entries:
+        raise ReleaseError(f"{path}: expected a non-empty JSON array of images")
+    images: list[Image] = []
+    for entry in entries:
+        item = as_object(entry)
+        name, digest = item.get("name"), item.get("digest")
+        placeholder, upstream = item.get("placeholder"), item.get("upstream")
+        if not (
+            set(item) == {"name", "digest", "placeholder", "upstream"}
+            and isinstance(name, str)
+            and images_module().IMAGE_NAME.fullmatch(name)
+            and isinstance(digest, str)
+            and DIGEST.fullmatch(digest)
+            and isinstance(placeholder, bool)
+            and (
+                upstream is None
+                or (isinstance(upstream, str) and UPSTREAM_VERSION.fullmatch(upstream))
+            )
+        ):
+            raise ReleaseError(f"{path}: invalid image {one_line(repr(entry)[:200])}")
+        images.append(Image(name, digest, placeholder, upstream))
+    if len({image.name for image in images}) != len(images):
+        raise ReleaseError(f"{path}: duplicate image names")
+    return images
+
+
+def crane_digest(runner: Runner, reference: str) -> str | None:
+    """The digest ``reference`` points to; None when the registry has no such manifest."""
+    result = runner(["crane", "digest", reference])
+    if result.returncode != 0:
+        if "MANIFEST_UNKNOWN" in result.stderr:
+            return None
+        raise ReleaseError(f"{reference}: {one_line(result.stderr.strip())}")
+    digest = result.stdout.removesuffix("\n")
+    if DIGEST.fullmatch(digest) is None:
+        raise ReleaseError(f"{reference}: malformed digest {one_line(digest[:100])}")
+    return digest
+
+
+def image_labels(runner: Runner, name: str, digest: str) -> dict[str, str]:
+    reference = f"{REGISTRY}/{name}@{digest}"
+    result = runner(["crane", "config", "--platform", PLATFORM, reference])
+    if result.returncode != 0:
+        raise ReleaseError(f"{reference}: {one_line(result.stderr.strip())}")
+    labels = lookup(load_json_object(reference, result.stdout), "config", "Labels")
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict) or not all(
+        isinstance(value, str) for value in cast(dict[str, object], labels).values()
+    ):
+        raise ReleaseError(f"{reference}: the labels are not a string map")
+    return cast(dict[str, str], labels)
+
+
+def substrate_version(source: Source) -> str:
+    """The upstream version the substrate Dockerfile builds, such as ``v1.0.1``."""
+    found = SUBSTRATE_ARG.findall(source.read_text(SUBSTRATE_DOCKERFILE))
+    if len(found) != 1:
+        raise ReleaseError(
+            f"{SUBSTRATE_DOCKERFILE}: expected one ARG AGENT_SUBSTRATE_VERSION=<value>, "
+            f"found {len(found)}"
+        )
+    return found[0]
+
+
+def image_plan(
+    root: Path, sha: str, runner: Runner, tag: str | None = None
+) -> list[Image]:
+    """Read each image's digest from ``:<tag>`` (default ``:<sha>``) and check its labels.
+
+    The revision label must equal ``sha`` whichever tag is read, which binds the image
+    to the release commit even when it was built inside a merge-queue batch.
+    """
+    source = GitCommit(root, sha)
+    plan: list[Image] = []
+    for definition in images_at(source):
+        name = definition["name"]
+        digest = crane_digest(runner, f"{REGISTRY}/{name}:{tag or sha}")
+        if digest is None:
+            raise ReleaseError(f"{name}: the registry has no :{tag or sha} manifest")
+        labels = image_labels(runner, name, digest)
+        if labels.get(REVISION_LABEL) != sha:
+            raise ReleaseError(
+                f"{name}: revision label is {one_line(repr(labels.get(REVISION_LABEL)))}, "
+                f"expected {sha}"
+            )
+        status = labels.get(STATUS_LABEL)
+        if status is not None and status != "placeholder":
+            raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
+        upstream: str | None = None
+        if definition["path"] == SUBSTRATE_DOCKERFILE:
+            declared = substrate_version(source)
+            label = labels.get(UPSTREAM_LABEL)
+            if label != declared:
+                raise ReleaseError(
+                    f"{name}: upstream-version label is {one_line(repr(label))}, "
+                    f"the Dockerfile declares {declared}"
+                )
+            upstream = declared.removeprefix("v")
+            if UPSTREAM_VERSION.fullmatch(upstream) is None:
+                raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
+        plan.append(Image(name, digest, status is not None, upstream))
+    return plan
+
+
+def attestation_argv(name: str, digest: str) -> list[str]:
+    """`gh attestation verify` pinned to the signer workflow and the main branch."""
+    return [
+        "gh",
+        "attestation",
+        "verify",
+        f"oci://{REGISTRY}/{name}@{digest}",
+        "--repo",
+        REPOSITORY,
+        "--signer-workflow",
+        SIGNER_WORKFLOW,
+        "--source-ref",
+        "refs/heads/main",
+        "--deny-self-hosted-runners",
+        "--predicate-type",
+        "https://slsa.dev/provenance/v1",
+        "--format",
+        "json",
+    ]
+
+
+@dataclass(frozen=True)
+class Attestation:
+    subjects: list[tuple[str, str]]  # (name, sha256 hex)
+    trigger: str
+    source_digest: str
+    workflow_sha: str
+
+
+def gh_version(runner: Runner) -> str:
+    result = runner(["gh", "--version"])
+    lines = result.stdout.splitlines() if result.returncode == 0 else []
+    return one_line(lines[0]) if lines else "gh version unknown"
+
+
+def parse_attestation(result: object, runner: Runner) -> Attestation:
+    """Read the fields every check needs; a missing one means gh's output changed."""
+
+    def missing(*keys: str) -> ReleaseError:
+        return ReleaseError(
+            f"attestation JSON lacks {'.'.join(keys)} ({gh_version(runner)})"
+        )
+
+    def text(*keys: str) -> str:
+        value = lookup(result, *keys)
+        if not isinstance(value, str):
+            raise missing(*keys)
+        return value
+
+    certificate = ("verificationResult", "signature", "certificate")
+    subject_path = ("verificationResult", "statement", "subject")
+    listed = lookup(result, *subject_path)
+    subjects: list[tuple[str, str]] = []
+    for subject in as_objects(listed):
+        name, sha256 = subject.get("name"), lookup(subject, "digest", "sha256")
+        if isinstance(name, str) and isinstance(sha256, str):
+            subjects.append((name, sha256))
+    if not isinstance(listed, list) or not subjects:
+        raise missing(*subject_path)
+    return Attestation(
+        subjects,
+        text(*certificate, "githubWorkflowTrigger"),
+        text(*certificate, "sourceRepositoryDigest"),
+        text(*certificate, "githubWorkflowSHA"),
+    )
+
+
+def attestation_problem(
+    attestation: Attestation, image: Image, sha: str, chain: Sequence[str]
+) -> str | None:
+    """Why this attestation does not bind ``image`` to ``sha``, or None if it does.
+
+    Every check looks at the same attestation: separate fields of different results
+    must never add up to a pass.
+    """
+    if (f"{REGISTRY}/{image.name}", image.digest.removeprefix("sha256:")) not in (
+        attestation.subjects
+    ):
+        return "its subject is not this image"
+    if attestation.trigger != "push":
+        return f"it was made by a {one_line(repr(attestation.trigger))} run"
+    source = attestation.source_digest
+    if SHA40.fullmatch(source) is None:
+        return "its source digest is not a commit SHA"
+    if attestation.workflow_sha != source:
+        return "its workflow SHA differs from its source digest"
+    if source not in chain:
+        return "its source commit is not on the first-parent history of origin/main"
+    if sha not in chain[chain.index(source) :]:
+        return "the release commit is not its source commit or an ancestor of it"
+    return None
+
+
+def verify_attestations(
+    root: Path, sha: str, images: Sequence[Image], runner: Runner
+) -> None:
+    """Require, for every image, an attestation that binds its digest to ``sha``."""
+    chain = first_parent(root, "origin/main")
+    for image in images:
+        result = runner(attestation_argv(image.name, image.digest))
+        if result.returncode != 0:
+            raise ReleaseError(
+                f"{image.name}: gh attestation verify failed: "
+                f"{one_line(result.stderr.strip())}"
+            )
+        try:
+            parsed: object = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise ReleaseError(f"{image.name}: gh printed invalid JSON") from error
+        results = cast(list[object], parsed) if isinstance(parsed, list) else []
+        if not results:
+            raise ReleaseError(f"{image.name}: no attestation results")
+        problems: list[str] = []
+        for entry in results:
+            try:
+                attestation = parse_attestation(entry, runner)
+            except ReleaseError as error:
+                raise ReleaseError(f"{image.name}: {error}") from error
+            problem = attestation_problem(attestation, image, sha, chain)
+            if problem is None:
+                break
+            problems.append(problem)
+        else:
+            raise ReleaseError(
+                f"{image.name}: no attestation passes every check: {'; '.join(problems)}"
+            )
+
+
+# --- Promote -----------------------------------------------------------------
+
+
+def write_github_output(values: dict[str, str]) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        raise ReleaseError("GITHUB_OUTPUT is not set")
+    for key, value in values.items():
+        if "\r" in value or "\n" in value:
+            raise ReleaseError(f"output {key} contains a line break")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.writelines(f"{key}={value}\n" for key, value in values.items())
+
+
+def parent_of(root: Path, sha: str) -> str | None:
+    parents = git(root, "rev-list", "--parents", "-n", "1", sha).split()
+    return parents[1] if len(parents) > 1 else None
+
+
+def lock_delta_is_workspace_versions_only(
+    before: bytes, after: bytes, version: str
+) -> bool:
+    """True when two uv.lock files differ only in the version of workspace packages.
+
+    A version is masked only for a package that is virtual or editable on both sides,
+    its source is compared as it is, and every masked version in ``after`` must be
+    ``version``. Packages are compared by position, so a reordering fails too.
+    """
+    try:
+        old = tomllib.loads(before.decode("utf-8"))
+        new = tomllib.loads(after.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return False
+    old_packages = as_objects(old.pop("package", None))
+    new_packages = as_objects(new.pop("package", None))
+    if len(old_packages) != len(new_packages):
+        return False
+
+    def in_workspace(package: dict[str, Any]) -> bool:
+        source = as_object(package.get("source"))
+        return "virtual" in source or "editable" in source
+
+    for old_package, new_package in zip(old_packages, new_packages, strict=True):
+        # Only ``version`` is ever removed, so name and source are compared as they are.
+        if in_workspace(old_package) and in_workspace(new_package):
+            if new_package.get("version") != version:
+                return False
+            old_package = {k: v for k, v in old_package.items() if k != "version"}
+            new_package = {k: v for k, v in new_package.items() if k != "version"}
+        if old_package != new_package:
+            return False
+    return old == new
+
+
+def require_version_bump_only(
+    before: Source, after: Source, changed: Iterable[str], version: str
+) -> None:
+    """Fail unless ``after`` is exactly what `bump <version>` makes of ``before``.
+
+    ``changed`` lists the paths that differ. Besides the bytes, the sets of version
+    files must match, because a file added or removed together with a rename would
+    otherwise slip through.
+    """
+    paths = sorted(set(changed))
+    if version_files(before) != version_files(after):
+        raise ReleaseError("the version files differ from those of the base")
+    allowed = {field.path for field in version_files(after)} | {"uv.lock"}
+    stray = [path for path in paths if path not in allowed]
+    if stray:
+        raise ReleaseError(
+            f"changes outside the version files and uv.lock: {one_line(', '.join(stray))}"
+        )
+    if not paths:
+        raise ReleaseError("nothing changed")
+    for path, expected in render_bump(before, version).items():
+        if after.read_bytes(path) != expected:
+            raise ReleaseError(f"{path} is not what `bump {version}` produces")
+    if "uv.lock" in paths and not lock_delta_is_workspace_versions_only(
+        before.read_bytes("uv.lock"), after.read_bytes("uv.lock"), version
+    ):
+        raise ReleaseError("uv.lock differs by more than workspace package versions")
+
+
+def resolve_release_commit(root: Path, version: str, ref: str) -> str:
+    """The first-parent commit of ``ref`` that bumped every version file to ``version``."""
+    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    paths = sorted({field.path for field in version_files(GitCommit(root, ref))})
+    listing = git(
+        root,
+        "--literal-pathspecs",
+        "log",
+        "--first-parent",
+        "-z",
+        "--format=%H%x00%s",
+        ref,
+        "--",
+        *paths,
+    ).split("\0")
+    pattern = release_subject(version)
+    found: list[str] = []
+    for sha, subject in zip(listing[0::2], listing[1::2], strict=False):
+        if pattern.fullmatch(subject) is None:
+            continue
+        if any(
+            value != version for value in read_versions(GitCommit(root, sha)).values()
+        ):
+            continue
+        # A field that is absent in the parent, such as a new workspace member, is
+        # not a change; only a value that is present and different is.
+        parent = parent_of(root, sha)
+        if parent is not None and not any(
+            value not in (None, version)
+            for value in read_versions(GitCommit(root, parent)).values()
+        ):
+            continue
+        found.append(sha)
+    if not found:
+        raise ReleaseError(f"no commit on {ref} released {version}")
+    if len(found) > 1:
+        raise ReleaseError(f"{len(found)} commits on {ref} released {version}: {found}")
+    sha = found[0]
+    parent = parent_of(root, sha)
+    if parent is None:
+        raise ReleaseError(f"{sha} has no parent to compare with")
+    changed = git_bytes(
+        root, "diff", "--no-renames", "-z", "--name-only", parent, sha
+    ).decode("utf-8")
+    require_version_bump_only(
+        GitCommit(root, parent),
+        GitCommit(root, sha),
+        [path for path in changed.split("\0") if path],
+        version,
+    )
+    return sha
+
+
+def tag_plan(version: str, images: Sequence[Image]) -> list[tuple[Image, list[str]]]:
+    """The tags each image gets: the version, plus ``<upstream>-platform.<version>``."""
+    return [
+        (
+            image,
+            [version]
+            + ([f"{image.upstream}-platform.{version}"] if image.upstream else []),
+        )
+        for image in images
+    ]
+
+
+def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
+    """Point every planned tag at its image digest, never moving an existing tag.
+
+    The preflight reads every tag first and writes nothing when one points elsewhere or
+    cannot be read; only MANIFEST_UNKNOWN means a tag is absent.
+    """
+    plan = [(image, tag) for image, tags in tag_plan(version, images) for tag in tags]
+    absent: list[tuple[Image, str]] = []
+    problems: list[str] = []
+    for image, tag in plan:
+        reference = f"{REGISTRY}/{image.name}:{tag}"
+        try:
+            found = crane_digest(runner, reference)
+        except ReleaseError as error:
+            problems.append(str(error))
+            continue
+        if found is None:
+            absent.append((image, tag))
+        elif found != image.digest:
+            problems.append(f"{reference} is {found}, not {image.digest}")
+    if problems:
+        raise ReleaseError(f"nothing was tagged: {'; '.join(problems)}")
+    for image, tag in absent:
+        result = runner(
+            ["crane", "tag", f"{REGISTRY}/{image.name}@{image.digest}", tag]
+        )
+        if result.returncode != 0:
+            raise ReleaseError(
+                f"tagging {image.name}:{tag} failed: {one_line(result.stderr.strip())}"
+            )
+    for image, tag in plan:
+        reference = f"{REGISTRY}/{image.name}:{tag}"
+        try:
+            found = crane_digest(runner, reference)
+        except ReleaseError as error:
+            problems.append(str(error))
+            continue
+        if found != image.digest:
+            problems.append(f"{reference} is {found}, not {image.digest}")
+    if problems:
+        raise ReleaseError(f"tags do not match after tagging: {'; '.join(problems)}")
+
+
+def escape_pipes(text: str) -> str:
+    """Escape ``|`` for a table cell.
+
+    The table parser reads a backslash and the character after it as one unit, so an
+    even run of backslashes before a pipe needs one more; an odd run already escapes it.
+    """
+    escaped: list[str] = []
+    backslashes = 0
+    for char in text:
+        if char == "|" and backslashes % 2 == 0:
+            escaped.append("\\")
+        escaped.append(char)
+        backslashes = backslashes + 1 if char == "\\" else 0
+    return "".join(escaped)
+
+
+def md_code(text: str, table: bool = False) -> str:
+    """``text`` as one inline code span, which GitHub renders without links or mentions.
+
+    Backslash and entity escapes do not stop mentions and issue links; code spans do.
+    """
+    text = "".join(char if char.isprintable() else " " for char in text) or " "
+    if table:
+        text = escape_pipes(text)
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def command_lines(argv: Sequence[str]) -> str:
+    """A shell command with each option on its own continued line."""
+    groups: list[list[str]] = []
+    for token in argv:
+        if token.startswith("--") or not groups:
+            groups.append([token])
+        else:
+            groups[-1].append(token)
+    return " \\\n    ".join(" ".join(group) for group in groups)
+
+
+def render_notes(
+    version: str,
+    commit: str,
+    images: Sequence[Image],
+    exercised: dict[str, bool],
+    previous: str | None,
+    commits: Sequence[Commit],
+) -> str:
+    tag = f"v{version}"
+    rows = [
+        "| image | digest | tags | integration |",
+        "| --- | --- | --- | --- |",
+    ]
+    for image, tags in tag_plan(version, images):
+        state = "exercised" if exercised[image.name] else "not-exercised"
+        cells = [
+            md_code(image.name, table=True),
+            md_code(image.digest, table=True),
+            ", ".join(md_code(item, table=True) for item in tags),
+            state,
+        ]
+        rows.append(f"| {' | '.join(cells)} |")
+    blocks = [
+        f"# {tag}",
+        f"Commit: {md_code(commit)}",
+        "## Images\n\n" + "\n".join(rows),
+    ]
+    skipped = [
+        f"- {md_code(image.name)}{' (placeholder)' if image.placeholder else ''}"
+        for image in images
+        if not exercised[image.name]
+    ]
+    if skipped:
+        blocks.append(
+            "## Not exercised by the integration suite\n\n" + "\n".join(skipped)
+        )
+    sample = images[0]
+    reference = f"{REGISTRY}/{sample.name}@{sample.digest}"
+    label = "'.config.Labels[\"" + REVISION_LABEL + "\"]'"
+    blocks.append(
+        "## Verify\n\n"
+        "Resolve the commit from the ruleset-protected tag:\n\n"
+        f"```sh\ngh api repos/{REPOSITORY}/commits/tags/{tag} --jq .sha\n```\n\n"
+        "Verify the attestation of an image, and check that the subject name in its "
+        f"output is {md_code(f'{REGISTRY}/{sample.name}')}:\n\n"
+        f"```sh\n{command_lines(attestation_argv(sample.name, sample.digest))}\n```\n\n"
+        "An attestation alone also passes for older `main` builds, so require the "
+        "image's revision label to equal the commit above:\n\n"
+        f"```sh\ncrane config --platform {PLATFORM} {reference} | jq -r {label}\n```"
+    )
+    heading = f"## Changes since {previous}" if previous else "## Changes"
+    shown = commits if previous else commits[:FIRST_RELEASE_CHANGES]
+    lines = [f"- {md_code(item.subject)} ({item.sha[:7]})" for item in shown]
+    if len(shown) < len(commits):
+        lines.append(f"...and {len(commits) - len(shown)} more")
+    blocks.append(heading + "\n\n" + "\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def read_exercised(path: Path, names: Iterable[str]) -> dict[str, bool]:
+    """Parse ``name<TAB>exercised|not-exercised`` lines; they must cover ``names`` exactly."""
+    states = {"exercised": True, "not-exercised": False}
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    result: dict[str, bool] = {}
+    for line in lines:
+        name, tab, state = line.partition("\t")
+        if not tab or state not in states or name in result:
+            raise ReleaseError(
+                f"{path}: invalid or duplicate line {one_line(repr(line))}"
+            )
+        result[name] = states[state]
+    if set(result) != set(names):
+        raise ReleaseError(f"{path}: its names differ from the images")
+    return result
+
+
 # --- Commands ---------------------------------------------------------------
 
 
@@ -719,9 +1306,7 @@ def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> in
             f"{args.version} must be greater than the version in the files "
             f"({'.'.join(map(str, max(files)))})"
         )
-    prepared = re.compile(
-        rf"chore\(release\): {re.escape(args.version)}( \(#[0-9]+\))?"
-    )
+    prepared = release_subject(args.version)
     subjects = git(root, "log", "--first-parent", "-z", "--format=%s", "HEAD")
     if any(prepared.fullmatch(subject) for subject in subjects.split("\0")):
         raise ValueError(
@@ -790,6 +1375,48 @@ def command_exercised(args: argparse.Namespace, root: Path, runner: Runner) -> i
             exercised.add(name)
     for name in names:
         print(f"{name}\t{'exercised' if name in exercised else 'not-exercised'}")
+    return 0
+
+
+def command_resolve(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    sha = resolve_release_commit(root, args.version, args.ref)
+    if args.github_output:
+        write_github_output({"commit": sha})
+    print(sha)
+    return 0
+
+
+def command_images(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    plan = image_plan(root, args.sha, runner)
+    print(json.dumps([asdict(image) for image in plan], separators=(",", ":")))
+    return 0
+
+
+def command_verify_attestations(
+    args: argparse.Namespace, root: Path, runner: Runner
+) -> int:
+    verify_attestations(root, args.sha, read_images(args.images), runner)
+    return 0
+
+
+def command_retag(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    retag(args.version, read_images(args.images), runner)
+    return 0
+
+
+def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    images = read_images(args.images)
+    exercised = read_exercised(args.exercised, (image.name for image in images))
+    previous = previous_tag(root, args.version)
+    text = render_notes(
+        args.version,
+        args.commit,
+        images,
+        exercised,
+        previous,
+        changes(root, previous, args.commit),
+    )
+    args.out.write_text(text, encoding="utf-8")
     return 0
 
 
@@ -878,6 +1505,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="an image the tests use outside the cluster; repeatable",
     )
     exercised.set_defaults(run=command_exercised)
+
+    resolve = commands.add_parser(
+        "resolve", help="print the first-parent commit that released X"
+    )
+    resolve.add_argument("version", type=version_argument)
+    resolve.add_argument("--ref", default="origin/main")
+    resolve.add_argument(
+        "--github-output",
+        action="store_true",
+        help="also append commit=<sha> to $GITHUB_OUTPUT",
+    )
+    resolve.set_defaults(run=command_resolve)
+
+    plan = commands.add_parser(
+        "images", help="print the digest plan of a commit's images as JSON"
+    )
+    plan.add_argument("sha", type=sha_argument)
+    plan.set_defaults(run=command_images)
+
+    verify = commands.add_parser(
+        "verify-attestations", help="require a build attestation for every image"
+    )
+    verify.add_argument("sha", type=sha_argument)
+    verify.add_argument("--images", type=Path, required=True)
+    verify.set_defaults(run=command_verify_attestations)
+
+    promote = commands.add_parser(
+        "retag", help="tag every image digest with the version, never moving a tag"
+    )
+    promote.add_argument("--images", type=Path, required=True)
+    promote.add_argument("--version", type=version_argument, required=True)
+    promote.set_defaults(run=command_retag)
+
+    notes = commands.add_parser("notes", help="write the GitHub Release notes")
+    notes.add_argument("version", type=version_argument)
+    notes.add_argument("--commit", type=sha_argument, required=True)
+    notes.add_argument("--images", type=Path, required=True)
+    notes.add_argument("--exercised", type=Path, required=True)
+    notes.add_argument("--out", type=Path, required=True)
+    notes.set_defaults(run=command_notes)
     return parser
 
 
