@@ -191,7 +191,7 @@ temporalDev:
   enabled: false
   image:
     repository: temporalio/admin-tools
-    tag: "1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754"
+    tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
   service:
     port: 7233
   resources:
@@ -211,7 +211,7 @@ temporal:
     replicaCount: 1
     image:
       repository: temporalio/server
-      tag: "1.32.0@sha256:c3e752127759616bb1615e0f9ba0e21635aeb5fdeb922de4f371c350955f46ae"
+      tag: "1.32.3@sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3"
       pullPolicy: IfNotPresent
     resources:
       requests:
@@ -236,7 +236,7 @@ temporal:
   admintools:
     image:
       repository: temporalio/admin-tools
-      tag: "1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754"
+      tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
       pullPolicy: IfNotPresent
   schema:
     backoffLimit: 100
