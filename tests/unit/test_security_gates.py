@@ -1192,9 +1192,95 @@ def test_attest_validates_the_digest_before_logging_in_or_signing() -> None:
     assert r"^sha256:[0-9a-f]{64}$" in steps[validate]["run"]
 
 
-def test_build_push_setup_builds_a_fresh_matrix_and_never_restores_a_push_cache() -> (
-    None
-):
+def _cache_steps(
+    workflow_name: str,
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Every actions/cache step of a workflow as (job, kind, step).
+
+    The kind is `restore`, `save`, or `both` for the combined action.
+    """
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    for job_name, job in _workflow(workflow_name)["jobs"].items():
+        for step in job.get("steps", ()):
+            action = str(step.get("uses", "")).partition("@")[0]
+            if action == "actions/cache":
+                found.append((job_name, "both", step))
+            elif action in ("actions/cache/restore", "actions/cache/save"):
+                found.append((job_name, action.rpartition("/")[2], step))
+    return found
+
+
+CACHE_WORKFLOWS = (
+    "build-push.yml",
+    "_build-scan.yml",
+    "_build-scan-push.yml",
+    "release-prepare.yml",
+    "release-promote.yml",
+    "image-security-scan.yml",
+)
+NOT_A_PUSH = "github.event_name != 'push'"
+TRIVY_CACHE_PREFIX = "trivy-db-${{ runner.os }}-"
+
+
+def test_no_cache_is_restored_on_a_push_anywhere_in_the_image_pipeline() -> None:
+    restoring = {
+        name: [step for _, kind, step in _cache_steps(name) if kind != "save"]
+        for name in CACHE_WORKFLOWS
+    }
+    # Only the pull request path restores, and only in these two places.
+    assert {name: len(steps) for name, steps in restoring.items() if steps} == {
+        "build-push.yml": 1,
+        "_build-scan.yml": 1,
+    }
+    (warm,) = restoring["build-push.yml"]
+    assert warm["if"] == NOT_A_PUSH
+    # _build-scan.yml has no condition of its own: its only caller does not run on push.
+    callers = [
+        (name, job_name, job)
+        for name in CACHE_WORKFLOWS
+        for job_name, job in _workflow(name)["jobs"].items()
+        if str(job.get("uses", "")).endswith("/_build-scan.yml")
+    ]
+    assert [(name, job_name) for name, job_name, _ in callers] == [
+        ("build-push.yml", "build-scan")
+    ]
+    assert callers[0][2]["if"] == NOT_A_PUSH
+    (restore,) = restoring["_build-scan.yml"]
+    for step in (warm, restore):
+        assert step["with"]["path"] == ".cache/trivy"
+        assert step["with"]["restore-keys"].strip() == TRIVY_CACHE_PREFIX
+    # No step of the signing workflow reads a cache either.
+    assert _cache_steps("_build-scan-push.yml") == []
+
+
+def test_one_save_only_step_keeps_the_trivy_database_warm_for_pull_requests() -> None:
+    saves = [
+        (name, job_name, step)
+        for name in CACHE_WORKFLOWS
+        for job_name, kind, step in _cache_steps(name)
+        if kind == "save"
+    ]
+    assert [(name, job_name) for name, job_name, _ in saves] == [
+        ("build-push.yml", "setup")
+    ]
+    ((_, _, save),) = saves
+    assert save["if"] == "github.event_name == 'push'"
+    assert save["with"] == {
+        "path": ".cache/trivy",
+        "key": f"{TRIVY_CACHE_PREFIX}${{{{ github.run_id }}}}",
+    }
+    # A pull request restores it through the prefix, so the key must start with it.
+    assert save["with"]["key"].startswith(TRIVY_CACHE_PREFIX)
+    steps = _steps(_workflow("build-push.yml"), "setup")
+    names = [s["name"] for s in steps]
+    # After the databases are current, so the cache holds a database that is usable.
+    assert names.index(save["name"]) == (
+        names.index("Ensure Trivy vulnerability databases are current") + 1
+    )
+    assert _cache_steps("_build-scan-push.yml") == []
+
+
+def test_build_push_setup_builds_a_fresh_matrix_from_a_full_checkout_on_push() -> None:
     build_push = _workflow("build-push.yml")
     steps = _steps(build_push, "setup")
     (checkout,) = _uses(steps, "actions/checkout")
@@ -1206,15 +1292,6 @@ def test_build_push_setup_builds_a_fresh_matrix_and_never_restores_a_push_cache(
     assert checkout["with"]["persist-credentials"] is False
     (mise,) = _uses(steps, "jdx/mise-action")
     assert mise["with"]["cache"] is False
-    for workflow_name in ("build-push.yml", "_build-scan-push.yml", "_build-scan.yml"):
-        workflow = _workflow(workflow_name)
-        for job_name, job in workflow["jobs"].items():
-            for step in job.get("steps", ()):
-                if str(step.get("uses", "")).startswith("actions/cache@"):
-                    assert step["if"] == "github.event_name != 'push'", (
-                        workflow_name,
-                        job_name,
-                    )
     matrix_step = next(s for s in steps if s.get("id") == "set-matrix")
     assert "release.py build-matrix --before" in matrix_step["run"]
     assert "release.py build-matrix --after" in matrix_step["run"]
@@ -1330,6 +1407,7 @@ def test_matrix_setup_skips_only_the_push_and_pull_request_specific_steps() -> N
     steps = _steps(_workflow("build-push.yml"), "setup")
     assert {s["name"]: s["if"] for s in steps if "if" in s} == {
         "Warm and cache Trivy vulnerability databases": "github.event_name != 'push'",
+        "Save the Trivy vulnerability databases for pull requests": "github.event_name == 'push'",
         "Package the Trivy vulnerability databases": "github.event_name == 'push'",
         "Upload the Trivy vulnerability databases": "github.event_name == 'push'",
     }

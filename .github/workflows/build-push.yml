@@ -50,6 +50,16 @@ jobs:
           mise exec -- trivy image --config trivy.yaml --download-db-only
           mise exec -- trivy image --config trivy.yaml --download-java-db-only
 
+      # Pull requests restore the newest cache of main, so a push seeds it. It only
+      # saves: nothing on a push restores a cache. A key that already exists, as on a
+      # re-run, does not fail the step.
+      - name: Save the Trivy vulnerability databases for pull requests
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ github.run_id }}
+
       # The build legs of a push share this download instead of fetching both
       # databases each. After 7 days use "Re-run all jobs".
       - name: Package the Trivy vulnerability databases
