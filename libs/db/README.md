@@ -21,6 +21,7 @@
 | `agent_director_db/models/identity.py` | `users`, `user_identities`, `projects`, `project_members`, `repo_bindings` |
 | `agent_director_db/models/catalogue.py` | The catalogue definitions, `credentials`, their join tables, `model_deployments`, `workflow_nodes` and `workflow_edges` |
 | `agent_director_db/models/bindings.py` | `BindingMixin`, one `Project<Entity>Binding` class per `project_<entity>_bindings` table, and the `BINDING_ENTITIES` registry |
+| `agent_director_db/models/spec.py` | `tasks`, `spec_artifacts`, `spec_artifact_phases`, `spec_artifact_approvals`, `phase_transitions` |
 | `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py`, and the linear `versions/` chain |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`) and the head helpers |
@@ -166,3 +167,21 @@ mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit -n 0 -q
 ```
 
 The fixture starts a server on `127.0.0.1` at an ephemeral port with data under `.cache/pytest/pg18/<run-id>/`, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, and probe roles, plus `superuser` (the `initdb` superuser), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+
+## Specification ladder schema
+
+Revision `0004_spec` creates the tables that carry a task up the specification ladder. Every row is owned by a project: `(owner_id, project_id)` references `projects (owner_id, id)`, and each child references its parent through `(project_id, <parent>_id)`, so a child can never point at a parent in another project.
+
+| Table | Purpose |
+|---|---|
+| `tasks` | Id `task-<cuid2>`, generated client-side with no server default, so a root task sets `lineage_root_id` to its own id in one `INSERT` (a raw SQL insert must pass `id`). `task_origin` (`operator`, `github_event`, `supervisor`, `agent`) is separate from the `origin` import-provenance column. Only an operator task may take a `workflow_profile` other than `full`. `parent_task_id` and `lineage_root_id` are composite foreign keys; the root reference is `DEFERRABLE INITIALLY DEFERRED` so a root can reference itself. `lineage_root_id`, `task_origin`, `project_id` and `parent_task_id` are immutable. Four nullable `auto_advance_*_override` booleans inherit the project flag when `NULL`, and `auto_advance_overridden_by` is set exactly when any is non-null. There is no publish override |
+| `spec_artifacts` | One revision of a rung (`questions`, `research`, `design`, `outline`, `plan`); a revision is a new `seq` (1 to 99, `UNIQUE (task_id, seq)`), never an update. Every row is `artifact_class = 'result'`. `shadow_repo_path` must equal `task_id/NN-kind-slug.md`. `content_sha256` is 64 lowercase hex characters. `auto_advanced` and `auto_advanced_actor_kind` are the only columns that may change, once, from false to true |
+| `spec_artifact_phases` | Typed outline frontmatter (`change_class`, `door_class`), keyed by `(artifact_id, position)` with no id of its own |
+| `spec_artifact_approvals` | A human or virtual developer approves an artifact on a `ClientSurface` (`ui`, `cli`, `acp`, `slack`, `api`, `break_glass`). A human approval names its user. Revoking is a new row |
+| `phase_transitions` | `from_phase` to `to_phase` over `LadderPhase`, with the actor, the optional gated artifact and run, and the auto-advance basis. A transition to `publish` is auto-advanced only on the `graduation_6_7b` basis. `run_id` is plain text with no foreign key |
+
+**Append-only.** `spec_artifacts`, `spec_artifact_phases`, `spec_artifact_approvals` and `phase_transitions` are append-only: the app role has no `UPDATE`, `DELETE` or `TRUNCATE`, and a trigger stops the owner role as well. The one exception is the artifact's auto-advance record, a column-level `UPDATE` grant whose trigger accepts only the false-to-true change of those two columns and nothing else in the row.
+
+**Lineage.** A trigger on `INSERT` requires a child task's `lineage_root_id` to equal its parent's. It locks only the parent row, `FOR KEY SHARE`, the lock the foreign key check takes too: a concurrent delete of the parent makes the insert wait and then fail, and an update of other parent columns does not block it. A missing parent raises `23503` in the trigger itself, because the foreign key is checked only at the end of the statement and a multi-row `INSERT` listing a child first would otherwise skip the root comparison (a wrong root, or a two-row cycle). A multi-row `INSERT` must therefore list a parent before its children; a root mismatch raises `P0001`. Because the parent pointer and the root are immutable, the compared value cannot change under a stored child.
+
+**Provenance.** Every table carries the import provenance columns. The `effective_spec_artifact_approvals` view (`security_invoker`, `SELECT` only for the app role) lists only `origin = 'native'` approvals, so an imported approval is never a fresh attestation.

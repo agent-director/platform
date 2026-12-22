@@ -310,6 +310,7 @@ def test_helpers_reject_unsafe_identifiers(bad: str) -> None:
         lambda: helpers.make_min_children(op, bad, "children", "parent_id"),
         lambda: helpers.make_min_children(op, "parents", bad, "parent_id"),
         lambda: helpers.make_min_children(op, "parents", "children", bad),
+        lambda: helpers.create_lineage_parent_trigger(op, bad),
     ]
     for call in calls:
         with pytest.raises(ValueError, match="unsafe|too long"):

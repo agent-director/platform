@@ -65,21 +65,39 @@ def enum_check(enum: type[Enum], column: str, *, name: str) -> CheckConstraint:
 # The catalogue enums belong to ``contracts.enums``; they are re-exported so the
 # models and the import schemas share one definition.
 __all__ = [
+    "ACTOR_KIND",
+    "ARTIFACT_CLASS",
+    "ARTIFACT_KIND",
+    "AUTO_ADVANCE_BASIS",
+    "CHANGE_CLASS",
+    "CLIENT_SURFACE",
     "CREDENTIAL_SCOPE",
     "CREDENTIAL_TYPE",
+    "DOOR_CLASS",
+    "LADDER_PHASE",
     "PLATFORM_ROLE",
     "PROJECT_ROLE",
     "PROJECT_STATE",
+    "TASK_ORIGIN",
     "USER_IDENTITY_SURFACE",
     "WORKFLOW_PROFILE",
+    "ActorKind",
+    "ArtifactClass",
+    "ArtifactKind",
+    "AutoAdvanceBasis",
     "BlockKind",
+    "ChangeClass",
+    "ClientSurface",
     "CredentialScope",
     "CredentialType",
+    "DoorClass",
     "InstructionCategory",
     "IntegrationKind",
+    "LadderPhase",
     "PlatformRole",
     "ProjectRole",
     "ProjectState",
+    "TaskOrigin",
     "TextEnum",
     "TransportKind",
     "UserIdentitySurface",
@@ -112,3 +130,37 @@ ProjectRole = PROJECT_ROLE.enum
 PlatformRole = PLATFORM_ROLE.enum
 CredentialScope = CREDENTIAL_SCOPE.enum
 CredentialType = CREDENTIAL_TYPE.enum
+
+# The specification ladder enums are local to libs/db.
+TASK_ORIGIN = TextEnum(
+    "TaskOrigin", ["operator", "github_event", "supervisor", "agent"]
+)
+CHANGE_CLASS = TextEnum(
+    "ChangeClass", ["structural", "behavioral", "security_or_governance"]
+)
+DOOR_CLASS = TextEnum("DoorClass", ["expand", "migrate", "contract"])
+ARTIFACT_KIND = TextEnum(
+    "ArtifactKind", ["questions", "research", "design", "outline", "plan"]
+)
+ARTIFACT_CLASS = TextEnum("ArtifactClass", ["result", "evidence"])
+LADDER_PHASE = TextEnum(
+    "LadderPhase",
+    ["questions", "research", "design", "outline", "implement", "publish"],
+)
+ACTOR_KIND = TextEnum("ActorKind", ["human", "virtual_developer", "agent", "system"])
+CLIENT_SURFACE = TextEnum(
+    "ClientSurface", ["ui", "cli", "acp", "slack", "api", "break_glass"]
+)
+AUTO_ADVANCE_BASIS = TextEnum(
+    "AutoAdvanceBasis", ["project_flag", "task_override", "graduation_6_7b"]
+)
+
+TaskOrigin = TASK_ORIGIN.enum
+ChangeClass = CHANGE_CLASS.enum
+DoorClass = DOOR_CLASS.enum
+ArtifactKind = ARTIFACT_KIND.enum
+ArtifactClass = ARTIFACT_CLASS.enum
+LadderPhase = LADDER_PHASE.enum
+ActorKind = ACTOR_KIND.enum
+ClientSurface = CLIENT_SURFACE.enum
+AutoAdvanceBasis = AUTO_ADVANCE_BASIS.enum

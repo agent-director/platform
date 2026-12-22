@@ -550,6 +550,57 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     )
 
 
+def create_lineage_parent_trigger(op: Any, table: str) -> None:
+    """Require a new child row's ``lineage_root_id`` to equal its parent's.
+
+    ``table`` has ``id``, ``project_id``, ``parent_task_id`` and
+    ``lineage_root_id``. The trigger fires on ``INSERT`` only, because the parent
+    pointer and the root are immutable afterwards (``make_immutable_columns``), so
+    the compared value can never change under a stored row. It reads the parent
+    ``FOR KEY SHARE``, the same lock the foreign key check takes: a concurrent
+    delete of the parent (``FOR UPDATE``) makes the insert wait, and the insert
+    then finds no parent. The row it locks is the parent's and it takes no
+    other, so no lock order can invert.
+
+    A missing parent raises ``23503`` (foreign key violation) here rather than
+    passing: the foreign key is checked at the end of the statement, so a
+    multi-row ``INSERT`` that listed a child before its parent would otherwise
+    skip the root comparison and could store a wrong root or a cycle. A parent
+    listed earlier in the same statement is visible to this read, so a
+    parent-first multi-row ``INSERT`` is accepted. A root mismatch raises
+    ``P0001``.
+    """
+    table_q = qualified_table(table)
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_lineage_parent"),
+        "  parent_root text;",
+        f"""
+  IF NEW.parent_task_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT p.lineage_root_id INTO parent_root FROM {table_q} AS p
+    WHERE p.project_id = NEW.project_id AND p.id = NEW.parent_task_id
+    FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the parent task of a child task must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  IF parent_root IS DISTINCT FROM NEW.lineage_root_id THEN
+    RAISE EXCEPTION 'a child task must keep the lineage root of its parent'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_lineage_parent"),
+        "BEFORE INSERT",
+        function,
+    )
+
+
 def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
     """Require at least one ``child`` row for every ``parent`` row, at commit.
 
