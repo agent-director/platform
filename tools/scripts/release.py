@@ -571,16 +571,36 @@ def image_name(reference: str) -> str | None:
     return None
 
 
+def declared_images(pod: dict[str, Any]) -> dict[str, str]:
+    """Map each container and init container name to the image its spec declares."""
+    spec = as_object(pod.get("spec"))
+    return {
+        as_text(container.get("name")): as_text(container.get("image"))
+        for key in ("containers", "initContainers")
+        for container in as_objects(spec.get(key))
+    }
+
+
 def started_images(pods: dict[str, Any]) -> list[tuple[str, str]]:
-    """``(image, imageID)`` of every container and init container that has started."""
+    """``(image, imageID)`` of every container and init container that has started.
+
+    containerd reports an image that has lost its tag by its image ID, so a status
+    ``image`` that is an ID is replaced by the image the spec declares for that
+    container. Any other status image is taken as reported.
+    """
     found: list[tuple[str, str]] = []
     for pod in as_objects(pods.get("items")):
         status = as_object(pod.get("status"))
+        declared = declared_images(pod)
         for key in ("containerStatuses", "initContainerStatuses"):
             for container in as_objects(status.get(key)):
                 image_id = as_text(container.get("imageID"))
-                if image_id:
-                    found.append((as_text(container.get("image")), image_id))
+                if not image_id:
+                    continue
+                image = as_text(container.get("image"))
+                if DIGEST.fullmatch(image):
+                    image = declared.get(as_text(container.get("name")), image)
+                found.append((image, image_id))
     return found
 
 

@@ -432,7 +432,11 @@ def test_integration_registry_digest_validation_accepts_a_file_without_final_new
     harness: ScriptHarness,
 ) -> None:
     registry_run(harness, f"unit\t{UNIT_DIGEST}")
-    assert cluster_calls(harness)
+    # The last line must also be found when the digest is looked up for the pull.
+    assert (
+        f"docker pull --platform linux/amd64 ghcr.io/agent-director/unit@{UNIT_DIGEST}"
+        in harness.commands
+    )
 
 
 @pytest.mark.parametrize(
@@ -559,6 +563,99 @@ def test_integration_help_lists_the_image_environment() -> None:
         "IMAGE_DIGESTS_FILE",
     ):
         assert name in result.stdout
+
+
+# The harness's mise has no tools for the recording step, so this one adds them and
+# hands everything else to it. FAIL_RECORD names the one tool that must fail.
+RECORDING_MISE = r"""#!/bin/bash
+set -euo pipefail
+shift 2
+note() { printf '%s\n' "$*" >> "$FAKE_LOG"; }
+broken() { [[ "${FAIL_RECORD:-}" != "$1" ]] || exit 60; }
+case " $* " in
+  ' kind get nodes '*) note "$*"; broken nodes; printf '%s\n' owned-unit-control-plane ;;
+  ' kubectl '*' get pods -A -o json '*) note "$*"; broken pods; printf '%s' '{"items":[]}' ;;
+  ' docker exec '*' crictl images -o json '*) note "$*"; broken crictl; printf '%s' '{"images":[]}' ;;
+  ' uv run --no-project tools/scripts/release.py exercised '*)
+    note "$*"; broken exercised; printf 'unit\texercised\n' ;;
+  ' crane manifest '*) note "$*"; printf '{"config":{"digest":"sha256:%s"}}' "$CONFIG_HEX" ;;
+  *) exec "$BASE_MISE" exec -- "$@" ;;
+esac
+"""
+CONFIG_DIGEST = "sha256:" + "cd" * 32
+RECORDING_STEPS = ["nodes", "pods", "crictl", "exercised"]
+
+
+def recording_run(
+    harness: ScriptHarness, **env: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the whole script, including the recording step, with stub tools."""
+    bin_dir = harness.root / "bin"
+    (bin_dir / "mise").rename(bin_dir / "mise-base")
+    (bin_dir / "mise").write_text(RECORDING_MISE, encoding="utf-8")
+    (bin_dir / "mise").chmod(0o755)
+    harness.env.update(
+        {
+            "BASE_MISE": str(bin_dir / "mise-base"),
+            "CONFIG_HEX": CONFIG_DIGEST.removeprefix("sha256:"),
+            **env,
+        }
+    )
+    return harness.run("test-integration.sh", "owned-unit")
+
+
+def exercised_command(harness: ScriptHarness) -> str:
+    (command,) = (c for c in harness.commands if "release.py exercised " in c)
+    return command
+
+
+def test_integration_records_what_ran_in_every_mode(harness: ScriptHarness) -> None:
+    result = recording_run(harness)
+    assert result.returncode == 0, result.stderr
+    records = harness.root / ".cache/integration"
+    assert (records / "exercised-images.tsv").read_text() == "unit\texercised\n"
+    command = exercised_command(harness)
+    assert f"--pods {records}/pods.json" in command
+    assert (
+        f"--node-images {records}/node-images-owned-unit-control-plane.json" in command
+    )
+    assert "--extra-image ghcr.io/agent-director/caddy-tailscale:local" in command
+    assert "--expected" not in command
+
+
+def test_integration_registry_mode_compares_the_record_with_the_pulled_digests(
+    harness: ScriptHarness,
+) -> None:
+    digests = harness.root / "digests.tsv"
+    digests.write_text(f"unit\t{UNIT_DIGEST}\n", encoding="utf-8")
+    result = recording_run(
+        harness,
+        IMAGE_SOURCE="registry",
+        IMAGE_TAG="0.0.1",
+        IMAGE_DIGESTS_FILE=str(digests),
+    )
+    assert result.returncode == 0, result.stderr
+    expected = harness.root / ".cache/integration/expected-ids.tsv"
+    assert expected.read_text() == f"unit\t{CONFIG_DIGEST}\n"
+    assert f"--expected {expected}" in exercised_command(harness)
+
+
+@pytest.mark.parametrize("step", RECORDING_STEPS)
+def test_integration_fails_when_a_recording_step_fails(
+    harness: ScriptHarness, step: str
+) -> None:
+    result = recording_run(harness, FAIL_RECORD=step)
+    assert result.returncode != 0
+    assert "Integration suite passed" not in result.stdout
+    # The step ran; it was not skipped.
+    assert harness.commands[-1].startswith(
+        {
+            "nodes": "kind get nodes",
+            "pods": "kubectl",
+            "crictl": "docker exec",
+            "exercised": "uv run --no-project tools/scripts/release.py exercised",
+        }[step]
+    )
 
 
 def test_integration_registry_mode_contract() -> None:

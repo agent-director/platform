@@ -145,10 +145,11 @@ fi
 
 digest_for() {
     local wanted="$1" name digest
-    while IFS=$'\t' read -r name digest; do
+    # The last line may lack a newline, which makes read fail after filling its variables.
+    while IFS=$'\t' read -r name digest || [[ -n "$name" ]]; do
         if [[ "$name" == "$wanted" ]]; then printf '%s' "$digest"; return 0; fi
     done < "$IMAGE_DIGESTS_FILE"
-    return 1
+    fail "No digest for $wanted in $IMAGE_DIGESTS_FILE"
 }
 
 run_owned "$ROOT/tools/scripts/deploy.sh" check-cluster

@@ -1629,6 +1629,145 @@ def test_exercised_reads_what_a_kind_node_really_reports(
     }
 
 
+def write_declared_pods(
+    root: Path,
+    containers: Sequence[tuple[str, str, str, str]],
+    init_containers: Sequence[tuple[str, str, str, str]] = (),
+) -> Path:
+    """Pods whose spec declares an image per ``(name, declared, status image, imageID)``."""
+
+    def specs(entries: Sequence[tuple[str, str, str, str]]) -> list[dict[str, str]]:
+        return [{"name": name, "image": declared} for name, declared, _, _ in entries]
+
+    def statuses(entries: Sequence[tuple[str, str, str, str]]) -> list[dict[str, str]]:
+        return [
+            {"name": name, "image": image, "imageID": image_id}
+            for name, _, image, image_id in entries
+        ]
+
+    pod = {
+        "spec": {
+            "containers": specs(containers),
+            "initContainers": specs(init_containers),
+        },
+        "status": {
+            "containerStatuses": statuses(containers),
+            "initContainerStatuses": statuses(init_containers),
+        },
+    }
+    return write_json(root, "pods.json", {"items": [pod]})
+
+
+UNTAGGED = digest_of("9")
+
+
+def test_exercised_identifies_an_untagged_container_by_its_declared_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # containerd reports an image that lost its tag by its ID.
+    pods = write_declared_pods(
+        exercised_root,
+        [
+            ("api", f"{REGISTRY}/ateapi:0.0.1", UNTAGGED, IMPORT_ID),
+            ("web", "quay.io/other/web:1", UNTAGGED, IMPORT_ID),
+        ],
+    )
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID])])
+    expected = write_expected(exercised_root, ateapi=ATEAPI_CONFIG)
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert code == 0
+    assert [name for name, state in rows.items() if state == "exercised"] == ["ateapi"]
+
+
+def test_exercised_rejects_an_untagged_container_running_another_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_declared_pods(
+        exercised_root,
+        [
+            ("api", f"{REGISTRY}/ateapi:0.0.1", f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID),
+            ("web", f"{REGISTRY}/relay:0.0.1", UNTAGGED, "sha256:" + "7" * 64),
+        ],
+    )
+    node = write_node(
+        exercised_root,
+        [(ATEAPI_CONFIG, [IMPORT_ID]), (digest_of("7"), [])],
+    )
+    expected = write_expected(
+        exercised_root, ateapi=ATEAPI_CONFIG, relay=digest_of("c")
+    )
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected
+    )
+    assert (code, rows) == (1, {})
+    assert err.startswith("release: relay: running image ")
+
+
+def test_exercised_rejects_an_untagged_container_missing_from_the_node_list(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_declared_pods(
+        exercised_root, [("api", f"{REGISTRY}/ateapi:0.0.1", UNTAGGED, IMPORT_ID)]
+    )
+    node = write_node(exercised_root, [(digest_of("d"), [])])
+    expected = write_expected(exercised_root, ateapi=ATEAPI_CONFIG)
+    code, _, err = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert code == 1
+    assert "ateapi: image ID" in err
+
+
+def test_exercised_identifies_an_untagged_init_container_by_its_declared_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_declared_pods(
+        exercised_root,
+        [("api", f"{REGISTRY}/ateapi:0.0.1", f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)],
+        [("migrate", f"{REGISTRY}/unified-api:0.0.1", UNTAGGED, IMPORT_ID)],
+    )
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert code == 0
+    assert (rows["ateapi"], rows["unified-api"]) == ("exercised", "exercised")
+
+
+def test_exercised_ignores_a_declared_first_party_image_behind_a_third_party_status(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Only a status that names an image ID falls back to the declaration.
+    pods = write_declared_pods(
+        exercised_root,
+        [
+            ("api", f"{REGISTRY}/ateapi:0.0.1", f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID),
+            (
+                "web",
+                f"{REGISTRY}/relay:0.0.1",
+                "quay.io/other/web:1",
+                "other@" + UNTAGGED,
+            ),
+        ],
+    )
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID])])
+    expected = write_expected(exercised_root, ateapi=ATEAPI_CONFIG)
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node, expected=expected)
+    assert (code, rows["relay"]) == (0, "not-exercised")
+
+
+def test_exercised_untagged_third_party_container_never_fails_a_build_run(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods = write_declared_pods(
+        exercised_root,
+        [
+            ("api", f"{REGISTRY}/ateapi:0.0.1", f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID),
+            ("db", "docker.io/library/postgres:18", UNTAGGED, "pg@" + UNTAGGED),
+            ("gone", "", UNTAGGED, "pg@" + UNTAGGED),
+        ],
+    )
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert (code, rows["ateapi"]) == (0, "exercised")
+
+
 def test_exercised_flags_are_required_and_node_images_repeat() -> None:
     parser = release.build_parser()
     args = parser.parse_args(
