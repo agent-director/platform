@@ -28,9 +28,9 @@ Required text must hold something. `name`, a deployment's `provider` and `upstre
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
-Version 1 is stable from the change that introduces it. Within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`.
+Version 1 is stable from the change that introduces it. Within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
 
-Version 1 checks only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
+Apart from the checks that apply to every string, version 1 limits only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
 
 ## Secret guard
 
