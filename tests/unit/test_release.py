@@ -1917,6 +1917,7 @@ def release_commit(
     lock: str | None = None,
     edit: Edit | None = None,
     files: dict[str, str] | None = None,
+    with_lock: bool = True,
 ) -> str:
     """Commit what `bump` would produce, optionally altered by ``edit`` or extra files."""
     rendered = release.render_bump(WorkingTree(root), version)
@@ -1924,7 +1925,8 @@ def release_commit(
         edit(rendered)
     for path, data in rendered.items():
         (root / path).write_bytes(data)
-    write(root, "uv.lock", lock if lock is not None else lock_text(version))
+    if with_lock:
+        write(root, "uv.lock", lock if lock is not None else lock_text(version))
     for path, text in (files or {}).items():
         write(root, path, text)
     git(root, "add", ".")
@@ -2078,6 +2080,57 @@ def test_resolve_rejects_a_lock_change_beyond_workspace_versions(
     code, _, err = resolve(lock_repo, capsys)
     assert code == 1
     assert "uv.lock" in err
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        lock_text(ZERO),
+        lock_text("0.0.1").replace('version = "0.0.1"', 'version = "0.0.0"', 1),
+        lock_text("0.0.1").replace(
+            '"ws"\nversion = "0.0.1"', '"ws"\nversion = "0.0.0"'
+        ),
+    ],
+    ids=["lock untouched", "first workspace entry stale", "root entry stale"],
+)
+def test_resolve_rejects_a_stale_lock_even_when_it_is_not_in_the_diff(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str], lock: str
+) -> None:
+    release_commit(lock_repo, lock=lock)
+    code, _, err = resolve(lock_repo, capsys)
+    assert code == 1
+    assert "uv.lock" in err
+
+
+def test_resolve_rejects_a_release_commit_that_adds_the_lock(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release_commit(repo)
+    code, _, err = resolve(repo, capsys)
+    assert code == 1
+    assert "uv.lock" in err
+
+
+def test_resolve_rejects_a_release_commit_that_deletes_the_lock(
+    lock_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for path, data in release.render_bump(WorkingTree(lock_repo), "0.0.1").items():
+        (lock_repo / path).write_bytes(data)
+    (lock_repo / "uv.lock").unlink()
+    git(lock_repo, "add", ".")
+    commit(lock_repo, "chore(release): 0.0.1 (#6)")
+    code, _, err = resolve(lock_repo, capsys)
+    assert code == 1
+    assert "uv.lock" in err
+
+
+def test_resolve_without_any_lock_compares_nothing(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Neither side has a lock, so there is nothing to compare: the fixture trees
+    # without one are valid. A real repository always has one.
+    released = release_commit(repo, with_lock=False)
+    assert resolve(repo, capsys)[:2] == (0, released + "\n")
 
 
 def test_resolve_rejects_two_release_commits_for_the_same_version(

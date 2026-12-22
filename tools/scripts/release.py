@@ -461,7 +461,8 @@ class Commit:
 
 def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
     """First-parent commits in ``previous_tag..ref`` (all of ``ref`` without a tag), newest first."""
-    revisions = f"{previous_tag}..{ref}" if previous_tag else ref
+    # The explicit ref form can never mean a branch of the same name.
+    revisions = f"refs/tags/{previous_tag}^{{commit}}..{ref}" if previous_tag else ref
     output = git(
         root, "log", "--first-parent", "-z", "--format=%H%x00%s%x00%b", revisions
     )
@@ -995,10 +996,16 @@ def require_version_bump_only(
     for path, expected in render_bump(before, version).items():
         if after.read_bytes(path) != expected:
             raise ReleaseError(f"{path} is not what `bump {version}` produces")
-    if "uv.lock" in paths and not lock_delta_is_workspace_versions_only(
+    # Compared whatever ``changed`` says: an untouched lock still holds the old workspace
+    # versions. A tree with no lock on either side has nothing to compare; a lock on one
+    # side only fails in read_bytes.
+    has_lock = before.exists("uv.lock") or after.exists("uv.lock")
+    if has_lock and not lock_delta_is_workspace_versions_only(
         before.read_bytes("uv.lock"), after.read_bytes("uv.lock"), version
     ):
-        raise ReleaseError("uv.lock differs by more than workspace package versions")
+        raise ReleaseError(
+            f"uv.lock differs by more than workspace package versions set to {version}"
+        )
 
 
 def resolve_release_commit(root: Path, version: str, ref: str) -> str:
