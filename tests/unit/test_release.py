@@ -982,6 +982,90 @@ def test_suggest_covers_the_whole_history_without_a_tag(
     assert lines[-1] == "suggested bump: patch (0.0.1)"
 
 
+def prepare(root: Path, version: str, number: int) -> None:
+    """Merge a release commit, as a squash merge of the release PR does."""
+    assert release.main(["bump", version, "--no-lock"], root=root) == 0
+    git(root, "add", ".")
+    commit(root, f"chore(release): {version} (#{number})")
+
+
+def after_no_release(repo: Path) -> None:
+    commit(repo, "fix: one")
+
+
+def after_a_normal_release(repo: Path) -> None:
+    prepare(repo, "0.0.1", 1)
+    tag(repo, "v0.0.1")
+    commit(repo, "fix: one")
+
+
+def after_a_skipped_version(repo: Path) -> None:
+    after_a_normal_release(repo)
+    prepare(repo, "0.0.2", 2)
+    commit(repo, "fix: the reason it was skipped")
+
+
+def after_a_skipped_version_and_a_feature(repo: Path) -> None:
+    after_a_normal_release(repo)
+    prepare(repo, "0.1.0", 2)
+    commit(repo, "feat: new")
+
+
+def after_a_reverted_release_commit(repo: Path) -> None:
+    prepare(repo, "0.0.1", 1)
+    git(repo, "revert", "--no-edit", "HEAD")
+    commit(repo, "fix: one")
+
+
+def after_two_reverted_release_commits(repo: Path) -> None:
+    after_a_reverted_release_commit(repo)
+    prepare(repo, "0.0.2", 2)
+    git(repo, "revert", "--no-edit", "HEAD")
+    commit(repo, "fix: two")
+
+
+def after_a_reverted_higher_release_commit(repo: Path) -> None:
+    prepare(repo, "0.0.5", 1)
+    git(repo, "revert", "--no-edit", "HEAD")
+    commit(repo, "fix: one")
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        (after_no_release, "patch (0.0.1)"),
+        (after_a_normal_release, "patch (0.0.2)"),
+        (after_a_skipped_version, "patch (0.0.3)"),
+        (after_a_skipped_version_and_a_feature, "minor (0.1.1)"),
+        (after_a_reverted_release_commit, "patch (0.0.2)"),
+        (after_two_reverted_release_commits, "patch (0.0.3)"),
+        # Only the prepared version itself is refused: 0.0.1 is still free.
+        (after_a_reverted_higher_release_commit, "patch (0.0.1)"),
+    ],
+    ids=[
+        "no tags",
+        "normal release",
+        "skipped version",
+        "skipped minor",
+        "reverted release commit",
+        "two reverted release commits",
+        "reverted higher release commit",
+    ],
+)
+def test_suggest_never_prints_a_version_that_validate_refuses(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    history: Callable[[Path], None],
+    expected: str,
+) -> None:
+    history(repo)
+    line = suggest(repo, capsys)[-1]
+    assert line == f"suggested bump: {expected}"
+    version = line.split("(")[1].rstrip(")")
+    assert validate(repo, version) == 0
+    assert suggest_markdown(repo, capsys)[0][-1] == f"Suggested bump: {expected}"
+
+
 def test_suggest_wraps_untrusted_subjects_in_a_stop_commands_block(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -4686,6 +4770,20 @@ def build_job(name: str, conclusion: str = "success") -> dict[str, object]:
     return {"name": name, "conclusion": conclusion}
 
 
+def leg(
+    sha: str, image: str = "relay", conclusion: str = "success"
+) -> dict[str, object]:
+    """A build leg of a push run; its name holds the commit it builds."""
+    return build_job(f"build-push ({sha}, {image}) / build", conclusion)
+
+
+def no_build(sha: str) -> str:
+    return (
+        f"no push run built {sha}; a CI skip directive in the push that carried it "
+        "is a likely cause, so prepare the next higher version instead\n"
+    )
+
+
 def build_api(
     runs: Sequence[dict[str, object]],
     jobs: Mapping[int, Sequence[Sequence[dict[str, object]]]] | None = None,
@@ -4730,13 +4828,14 @@ def test_build_status_reports_a_build_that_is_still_running(
 def test_build_status_reports_a_build_that_succeeded(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    api = build_api([build_run(chain[2], 7, conclusion="success")])
+    jobs = {7: [[leg(chain[2])]]}
+    api = build_api([build_run(chain[2], 7, conclusion="success")], jobs)
     assert run_build_status(repo, capsys, chain[2], api) == (
         0,
         "build succeeded, the image or attestation check itself failed\n",
         "",
     )
-    assert api.paths() == [RUNS]
+    assert api.paths() == [RUNS, jobs_path(7)]
 
 
 @pytest.mark.usefixtures("platform_repository")
@@ -4744,14 +4843,18 @@ def test_build_status_names_the_failed_jobs_and_the_way_to_recover(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     pages = [
-        [build_job("build (relay)"), build_job("scan (ateapi)", "failure")],
-        [build_job("scan (unified-api)", "failure"), build_job("skipped", "skipped")],
+        [leg(chain[2], "relay"), leg(chain[2], "ateapi", "failure")],
+        [
+            leg(chain[2], "unified-api", "failure"),
+            build_job("skipped", "skipped"),
+        ],
     ]
     api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
     code, out, err = run_build_status(repo, capsys, chain[2], api)
     assert (code, err) == (0, "")
     assert out == (
-        "build failed in `scan (ateapi)`, `scan (unified-api)`; re-run failed jobs on "
+        f"build failed in `build-push ({chain[2]}, ateapi) / build`, "
+        f"`build-push ({chain[2]}, unified-api) / build`; re-run failed jobs on "
         "run 7 (all jobs if it is older than 7 days); if the scan fails again, "
         "this version can't be released\n"
     )
@@ -4764,43 +4867,84 @@ def test_build_status_names_the_failed_jobs_and_the_way_to_recover(
 def test_build_status_treats_every_unsuccessful_end_as_failed(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], conclusion: str
 ) -> None:
-    jobs = {7: [[build_job("scan", conclusion)]]}
+    jobs = {7: [[leg(chain[2], "relay", conclusion)]]}
     api = build_api([build_run(chain[2], 7, conclusion=conclusion)], jobs)
     out = run_build_status(repo, capsys, chain[2], api)[1]
-    assert out.startswith("build failed in `scan`; re-run failed jobs on run 7")
+    assert out.startswith("build failed in `build-push (")
+    assert "re-run failed jobs on run 7" in out
 
 
 @pytest.mark.usefixtures("platform_repository")
-def test_build_status_without_a_failed_job_still_says_failed(
+def test_build_status_ignores_a_failure_that_belongs_to_another_commit_of_the_batch(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    api = build_api([build_run(chain[2], 7, conclusion="startup_failure")], {7: [[]]})
+    pages = [[leg(chain[1], "relay", "failure"), leg(chain[2], "relay")]]
+    api = build_api([build_run(chain[3], 7, conclusion="failure")], {7: pages})
     out = run_build_status(repo, capsys, chain[2], api)[1]
-    assert out.startswith("build failed in no job; re-run failed jobs on run 7")
+    assert out == "build succeeded, the image or attestation check itself failed\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    "jobs", [[build_job("setup", "failure")], []], ids=["failed setup", "no job"]
+)
+def test_build_status_reports_a_run_that_failed_before_any_build_leg(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    jobs: list[dict[str, object]],
+) -> None:
+    run = build_run(chain[2], 7, conclusion="startup_failure")
+    out = run_build_status(repo, capsys, chain[2], build_api([run], {7: [jobs]}))[1]
+    shown = "`setup`" if jobs else "no job"
+    assert out.startswith(f"build failed in {shown}; re-run failed jobs on run 7")
 
 
 @pytest.mark.usefixtures("platform_repository")
 def test_build_status_caps_a_long_list_of_failed_jobs(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    pages = [[build_job(f"scan {n}", "failure") for n in range(14)]]
+    pages = [[leg(chain[2], f"scan {n}", "failure") for n in range(14)]]
     api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
     out = run_build_status(repo, capsys, chain[2], api)[1]
-    assert "`scan 9`, and 4 more;" in out and "`scan 10`" not in out
+    assert ", scan 9) / build`, and 4 more;" in out and "scan 10" not in out
 
 
 @pytest.mark.usefixtures("platform_repository")
 def test_build_status_keeps_job_names_inert(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    name = "scan\r\n::error::injected @user [x](https://example.com) `tick`"
+    name = f"build-push ({chain[2]})\r\n::error::injected @user [x](https://example.com) `tick`"
     pages = [[build_job(name, "failure")]]
     api = build_api([build_run(chain[2], 7, conclusion="failure")], {7: pages})
     code, out, err = run_build_status(repo, capsys, chain[2], api)
     assert (code, err) == (0, "")
     assert out.count("\n") == 1 and "\r" not in out
     assert not out.startswith("::")
-    assert release.md_code(name.replace("\r\n", "  ")) in out
+    # A job name is cut at 100 characters before it is quoted.
+    assert release.md_code(name[:100].replace("\r\n", "  ")) in out
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_build_status_says_no_run_built_a_commit_that_no_leg_names(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], conclusion: str
+) -> None:
+    # The run is for a later head, but its push started after the commit's own push,
+    # which a skip directive suppressed: no leg builds the commit.
+    jobs = {7: [[leg(chain[3], "relay", conclusion), build_job("images-gate")]]}
+    api = build_api([build_run(chain[3], 7, conclusion=conclusion)], jobs)
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, out, err) == (0, no_build(chain[2]), "")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_says_no_run_built_the_commit_when_a_run_has_no_legs_at_all(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    jobs = {7: [[build_job("setup"), build_job("images-gate")]]}
+    api = build_api([build_run(chain[3], 7, conclusion="success")], jobs)
+    assert run_build_status(repo, capsys, chain[2], api)[1] == no_build(chain[2])
 
 
 @pytest.mark.usefixtures("platform_repository")
@@ -4824,7 +4968,8 @@ def test_build_status_prefers_the_oldest_commit_and_then_the_newest_run(
         build_run(chain[1], 10, conclusion="success"),
     ]
     # chain[1] is the release commit, so its own run is the oldest candidate.
-    out = run_build_status(repo, capsys, chain[1], build_api(runs))[1]
+    jobs = {10: [[leg(chain[1])]]}
+    out = run_build_status(repo, capsys, chain[1], build_api(runs, jobs))[1]
     assert out == "build succeeded, the image or attestation check itself failed\n"
     out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
     assert out == "build still running, wait for run 25, then re-dispatch\n"
@@ -4841,7 +4986,7 @@ def test_build_status_ignores_runs_that_cannot_have_built_the_commit(
         build_run("f" * 40, 3, "in_progress"),
     ]
     out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
-    assert out == f"no push run found for {chain[2]}\n"
+    assert out == no_build(chain[2])
 
 
 @pytest.mark.usefixtures("platform_repository")
@@ -4850,7 +4995,7 @@ def test_build_status_reports_no_run_for_a_sha_that_is_not_on_origin_main(
 ) -> None:
     api = build_api([build_run(chain[4], 2, "in_progress")])
     out = run_build_status(repo, capsys, chain[4], api)[1]
-    assert out == f"no push run found for {chain[4]}\n"
+    assert out == no_build(chain[4])
 
 
 @pytest.mark.usefixtures("platform_repository")
@@ -4862,7 +5007,7 @@ def test_build_status_reports_no_run_when_there_is_none(
     runs: list[dict[str, object]],
 ) -> None:
     out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
-    assert out == f"no push run found for {chain[2]}\n"
+    assert out == no_build(chain[2])
 
 
 @pytest.mark.usefixtures("platform_repository")

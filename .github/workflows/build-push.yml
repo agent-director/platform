@@ -95,6 +95,8 @@ jobs:
       image: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
 
   build-push:
+    # `release.py build-status` reads the commit from this name to tell which run built it.
+    name: build-push (${{ matrix.commit }}, ${{ matrix.name }})
     needs: setup
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     strategy:

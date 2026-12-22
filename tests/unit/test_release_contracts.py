@@ -2350,6 +2350,16 @@ def test_build_status_is_diagnostic_and_runs_only_after_a_failure() -> None:
     assert 'tee -a "$GITHUB_STEP_SUMMARY"' in steps[0]["run"]
 
 
+def test_push_build_legs_are_named_for_the_commit_that_build_status_looks_for() -> None:
+    workflow = yaml.safe_load(
+        (WORKFLOWS / "build-push.yml").read_text(encoding="utf-8")
+    )
+    name = workflow["jobs"]["build-push"]["name"]
+    assert name.startswith(f"{release.BUILD_LEG} (${{{{ matrix.commit }}}}")
+    # Every leg is one entry of the matrix that holds the commit.
+    assert "matrix.commit" in workflow["jobs"]["build-push"]["with"]["commit"]
+
+
 def test_release_promote_checks_the_age_of_the_scan_before_any_login_or_write() -> None:
     names = step_names("promote")
     first = promote_step("promote", names[0])

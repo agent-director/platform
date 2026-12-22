@@ -475,6 +475,9 @@ def is_newest_release(root: Path, version: str) -> bool:
     return all(number <= parse_version(version) for number, _ in version_tags(root))
 
 
+RELEASE_COMMIT = re.compile(r"chore\(release\): (\S+)( \(#[0-9]+\))?")
+
+
 def release_subject(version: str) -> re.Pattern[str]:
     """The squash-merge subject of a release commit: the PR title plus ` (#N)`."""
     return re.compile(rf"chore\(release\): {re.escape(version)}( \(#[0-9]+\))?")
@@ -1243,6 +1246,8 @@ def retag(version: str, images: Sequence[Image], runner: Runner) -> None:
 # that means "not found".
 HTTP_NOT_FOUND = re.compile(r"\(HTTP 404\)$", re.MULTILINE)
 BUILD_WORKFLOW = "build-push.yml"
+# Every build leg of a push run is named for the commit it builds, after this job id.
+BUILD_LEG = "build-push"
 # A run in one of these states has not finished.
 UNFINISHED_RUN = {"queued", "in_progress", "waiting", "requested", "pending"}
 # A job that ended in one of these states did not fail the run.
@@ -1318,8 +1323,8 @@ def gh_json(runner: Runner, path: str, *flags: str) -> object:
         raise ReleaseError(f"gh api {path} printed invalid JSON") from error
 
 
-def failed_job_names(runner: Runner, repository: str, run_id: int) -> list[str]:
-    """Names of the jobs of a run that did not pass; every page of jobs is read."""
+def run_jobs(runner: Runner, repository: str, run_id: int) -> list[tuple[str, object]]:
+    """Name and conclusion of every job of a run; every page of jobs is read."""
     pages = gh_json(
         runner,
         f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
@@ -1329,10 +1334,9 @@ def failed_job_names(runner: Runner, repository: str, run_id: int) -> list[str]:
     if not isinstance(pages, list):
         raise ReleaseError(f"the jobs of run {run_id} are not a list of pages")
     return [
-        as_text(job.get("name"))
+        (as_text(job.get("name")), job.get("conclusion"))
         for page in as_objects(pages)
         for job in as_objects(page.get("jobs"))
-        if job.get("conclusion") not in PASSING_JOB
     ]
 
 
@@ -1341,6 +1345,10 @@ def build_status(root: Path, sha: str, runner: Runner) -> str:
 
     A merge-queue batch is built by one run keyed to the batch head, so the run that
     matters is the one for the oldest first-parent commit that is ``sha`` or later.
+    That run builds ``sha`` only if the push it belongs to started before ``sha``: a
+    push that a CI skip directive suppressed leaves its commits unbuilt, and the next
+    push builds only its own. A finished run built ``sha`` when one of its build legs
+    names it.
     """
     repository = github_repository()
     chain = first_parent(root, MAIN_REF)
@@ -1363,14 +1371,24 @@ def build_status(root: Path, sha: str, runner: Runner) -> str:
             and not isinstance(run_id, bool)
         ):
             found.append((candidates.index(head), run_id, run))
+    unbuilt = (
+        f"no push run built {sha}; a CI skip directive in the push that carried it "
+        "is a likely cause, so prepare the next higher version instead"
+    )
     if not found:
-        return f"no push run found for {sha}"
+        return unbuilt
     _, run_id, run = max(found, key=lambda item: item[:2])
     if as_text(run.get("status")) in UNFINISHED_RUN:
         return f"build still running, wait for run {run_id}, then re-dispatch"
-    if run.get("conclusion") == "success":
+    jobs = run_jobs(runner, repository, run_id)
+    legs = [job for job in jobs if job[0].startswith(BUILD_LEG)]
+    mine = [job for job in legs if sha in job[0]]
+    # A run that failed before its build legs started has none: it built nothing.
+    if (legs and not mine) or (not legs and run.get("conclusion") == "success"):
+        return unbuilt
+    names = [name for name, conclusion in mine or jobs if conclusion not in PASSING_JOB]
+    if mine and not names:
         return "build succeeded, the image or attestation check itself failed"
-    names = failed_job_names(runner, repository, run_id)
     shown = [md_code(name[:100]) for name in names[:MAX_FAILED_JOBS]]
     if len(names) > MAX_FAILED_JOBS:
         shown.append(f"and {len(names) - MAX_FAILED_JOBS} more")
@@ -1846,6 +1864,29 @@ def command_bump(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
+def file_versions(root: Path) -> list[tuple[int, int, int]]:
+    """The versions the files of the working tree hold."""
+    return [
+        parse_version(value)
+        for value in read_versions(WorkingTree(root)).values()
+        if value is not None
+    ]
+
+
+def prepared_versions(root: Path) -> set[tuple[int, int, int]]:
+    """Versions with a release commit on the first-parent history of HEAD.
+
+    A reverted release commit still counts: its version was prepared once.
+    """
+    subjects = git(root, "log", "--first-parent", "-z", "--format=%s", "HEAD")
+    found = (RELEASE_COMMIT.fullmatch(subject) for subject in subjects.split("\0"))
+    return {
+        parse_version(match[1])
+        for match in found
+        if match and SEMVER.fullmatch(match[1])
+    }
+
+
 def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     version = parse_version(args.version)
     tags = version_tags(root)
@@ -1854,23 +1895,43 @@ def command_validate(args: argparse.Namespace, root: Path, runner: Runner) -> in
         raise ValueError(f"{args.version} must be greater than {latest[1]}")
     if args.tag_order_only:
         return 0
-    files = [
-        parse_version(value)
-        for value in read_versions(WorkingTree(root)).values()
-        if value is not None
-    ]
+    files = file_versions(root)
     if files and version <= max(files):
         raise ValueError(
             f"{args.version} must be greater than the version in the files "
             f"({'.'.join(map(str, max(files)))})"
         )
-    prepared = release_subject(args.version)
-    subjects = git(root, "log", "--first-parent", "-z", "--format=%s", "HEAD")
-    if any(prepared.fullmatch(subject) for subject in subjects.split("\0")):
+    if version in prepared_versions(root):
         raise ValueError(
             f"{args.version} was already prepared; choose a higher version"
         )
     return 0
+
+
+def usable_version(
+    root: Path, base: tuple[int, int, int], level: Bump
+) -> tuple[int, int, int]:
+    """The version ``level`` asks for above ``base``, or the first above it that validate accepts.
+
+    ``validate`` also refuses a version that is not above the files, and one that
+    was prepared before: after a skipped or reverted release the newest tag is behind both.
+    """
+    major, minor, patch = parse_version(apply_bump(base, level))
+    files = file_versions(root)
+    if files and (major, minor, patch) <= max(files):
+        major, minor, patch = max(files)
+        patch += 1
+    prepared = prepared_versions(root)
+    while (major, minor, patch) in prepared:
+        patch += 1
+    return major, minor, patch
+
+
+def level_of(base: tuple[int, int, int], version: tuple[int, int, int]) -> Bump:
+    """How far ``version`` is above ``base``."""
+    if version[0] != base[0]:
+        return "major"
+    return "minor" if version[1] != base[1] else "patch"
 
 
 def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int:
@@ -1883,7 +1944,11 @@ def command_suggest(args: argparse.Namespace, root: Path, runner: Runner) -> int
     # Below 1.0.0 a breaking change bumps MINOR.
     if level == "major" and base[0] == 0:
         level = "minor"
-    suggestion = "none" if level is None else f"{level} ({apply_bump(base, level)})"
+    if level is None:
+        suggestion = "none"
+    else:
+        version = usable_version(root, base, level)
+        suggestion = f"{level_of(base, version)} ({'.'.join(map(str, version))})"
     if args.format == "markdown":
         # Every subject sits in a code span, so no marker is needed for the PR body. The
         # body becomes the squash commit message, hence the skip directives.
