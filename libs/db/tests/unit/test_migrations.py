@@ -290,7 +290,9 @@ def test_helpers_reject_unsafe_identifiers(bad: str) -> None:
         ),
         lambda: helpers.create_view(op, bad, "SELECT 1"),
         lambda: helpers.create_check_function(op, bad, "n integer", "SELECT true"),
-        lambda: helpers.create_purge_project_function(op, [bad, "projects"]),
+        lambda: helpers.create_purge_project_function(
+            op, [bad, "projects"], AUDIT_PATTERN
+        ),
         lambda: helpers.quote_literal(bad),
         lambda: helpers.create_override_triggers(
             op, bad, "project_thing_bindings", "thing_id"
@@ -429,8 +431,10 @@ def test_generated_statements_qualify_every_object_with_public() -> None:
 
 def test_purge_functions_share_one_renderer_with_the_same_invariants() -> None:
     project_op, runs_op = RecordingOp(), RecordingOp()
-    helpers.create_purge_project_function(project_op, ["child", "projects"])
-    helpers.create_purge_runs_function(runs_op)
+    helpers.create_purge_project_function(
+        project_op, ["child", "projects"], AUDIT_PATTERN
+    )
+    helpers.create_purge_runs_function(runs_op, RUN_REFERENCES, AUDIT_PATTERN)
     for op in (project_op, runs_op):
         create, revoke = op.statements
         assert "SECURITY DEFINER" in create
@@ -448,12 +452,16 @@ def test_purge_functions_share_one_renderer_with_the_same_invariants() -> None:
 def test_purge_project_requires_the_projects_table_last() -> None:
     op = RecordingOp()
     with pytest.raises(ValueError, match="end with 'projects'"):
-        helpers.create_purge_project_function(op, ["projects", "child"])
+        helpers.create_purge_project_function(op, ["projects", "child"], AUDIT_PATTERN)
     with pytest.raises(ValueError, match="repeat"):
-        helpers.create_purge_project_function(op, ["child", "child", "projects"])
+        helpers.create_purge_project_function(
+            op, ["child", "child", "projects"], AUDIT_PATTERN
+        )
     assert op.statements == []
 
 
+AUDIT_PATTERN = uids.id_pattern("audit")
+RUN_REFERENCES = ("phase_transitions", "decisions")
 OWNER = "user-c" + "0" * 23
 
 
@@ -461,8 +469,9 @@ def _create_purge_fixture_tables(connection: "psycopg.Connection[Any]") -> None:
     # The fixture builds minimal tables of its own, so it clears the real ones
     # first; the head template holds no rows.
     connection.execute(
-        "DROP TABLE public.repo_bindings, public.project_members, "
-        "public.user_identities, public.projects, public.users CASCADE"
+        "DROP TABLE public.audit_events, public.repo_bindings, "
+        "public.project_members, public.user_identities, public.projects, "
+        "public.users CASCADE"
     )
     connection.execute(
         "CREATE TABLE public.projects (id text primary key, "
@@ -491,7 +500,7 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
     with engine.begin() as connection:
         op = ConnectionOp(connection)
         helpers.make_append_only(op, "child")
-        helpers.create_purge_project_function(op, ["child", "projects"])
+        helpers.create_purge_project_function(op, ["child", "projects"], AUDIT_PATTERN)
     engine.dispose()
 
     archived, active = "project-a" + "0" * 23, "project-b" + "0" * 23
@@ -581,8 +590,8 @@ def test_purge_functions_have_the_audit_id_signatures(migrated_db: DbEnv) -> Non
     engine = create_sync(migrated_db.owner)
     with engine.begin() as connection:
         op = ConnectionOp(connection)
-        helpers.create_purge_project_function(op, ["projects"])
-        helpers.create_purge_runs_function(op)
+        helpers.create_purge_project_function(op, ["projects"], AUDIT_PATTERN)
+        helpers.create_purge_runs_function(op, RUN_REFERENCES, AUDIT_PATTERN)
     engine.dispose()
     signatures = {
         name: scalar(
@@ -607,7 +616,9 @@ def test_purge_functions_have_the_audit_id_signatures(migrated_db: DbEnv) -> Non
 def test_purge_functions_parse(migrated_db: DbEnv) -> None:
     engine = create_sync(migrated_db.owner)
     with engine.begin() as connection:
-        helpers.create_purge_runs_function(ConnectionOp(connection))
+        helpers.create_purge_runs_function(
+            ConnectionOp(connection), RUN_REFERENCES, AUDIT_PATTERN
+        )
     engine.dispose()
     assert scalar(
         migrated_db.owner,

@@ -311,7 +311,8 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
 class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     """A move of a task from one ladder phase to another. Append-only.
 
-    ``run_id`` is a plain text column until the runs table exists.
+    ``run_id`` names the run that made the move, when one did, and is held to the
+    same project as the transition.
     """
 
     __tablename__ = "phase_transitions"
@@ -350,6 +351,11 @@ class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
             ForeignKeyConstraint(
                 ["project_id", "gated_artifact_id"],
                 ["spec_artifacts.project_id", "spec_artifacts.id"],
+                ondelete="RESTRICT",
+            ),
+            ForeignKeyConstraint(
+                ["project_id", "run_id"],
+                ["runs.project_id", "runs.id"],
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),

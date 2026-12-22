@@ -144,6 +144,18 @@ class Rows:
         row.update(columns)
         return _insert(self.connection, "spec_artifact_approvals", row)
 
+    def run(self, project: str, **columns: object) -> str:
+        identifier = make_id("run")
+        row: dict[str, object] = {
+            "id": identifier,
+            "owner_id": self.owner,
+            "project_id": project,
+            "temporal_workflow_id": f"wf-{identifier}",
+            "temporal_run_id": f"tr-{identifier}",
+        }
+        row.update(columns)
+        return _insert(self.connection, "runs", row)
+
     def transition(self, project: str, task: str, **columns: object) -> str:
         row: dict[str, object] = {
             "id": make_id("transition"),
@@ -358,10 +370,10 @@ def test_natural_keys_and_the_phase_key() -> None:
     assert key == ["artifact_id", "position"]
 
 
-def test_phase_transitions_run_id_is_plain_text() -> None:
-    column = _meta("phase_transitions").c.run_id
-    assert column.nullable is True
-    assert not column.foreign_keys
+def test_phase_transitions_run_id_is_a_same_project_reference() -> None:
+    table = _meta("phase_transitions")
+    assert table.c.run_id.nullable is True
+    assert_composite_fk(table, ("project_id", "run_id"), "runs", ("project_id", "id"))
 
 
 def test_no_publish_override_or_secret_column_exists() -> None:
@@ -1290,13 +1302,33 @@ def test_a_human_transition_needs_a_user(world: World) -> None:
     )
     assert _check_name(error) == "ck_phase_transitions_human_actor_has_user"
     with connect(world.env) as connection:
+        run = Rows(connection, world.owner).run(world.project)
         Rows(connection, world.owner).transition(
             world.project,
             world.task,
             actor_kind="human",
             actor_user_id=world.human,
             gated_artifact_id=world.artifact,
-            run_id=make_id("run"),
+            run_id=run,
+        )
+
+
+def test_a_transition_names_a_run_of_its_own_project_or_none(world: World) -> None:
+    with connect(world.env) as connection:
+        other_run = Rows(connection, world.owner).run(world.other_project)
+        own_run = Rows(connection, world.owner).run(world.project)
+        Rows(connection, world.owner).transition(
+            world.project, world.task, run_id=own_run
+        )
+        Rows(connection, world.owner).transition(world.project, world.task)
+    for run in (other_run, make_id("run")):
+        error = _fails(
+            world,
+            lambda r, run=run: r.transition(world.project, world.task, run_id=run),
+        )
+        assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+        assert (
+            error.diag.constraint_name == "fk_phase_transitions_project_id_run_id_runs"
         )
 
 

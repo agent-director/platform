@@ -302,10 +302,12 @@ def test_only_registered_functions_exist(
         for table, trigger, function in triggers
         if (table, trigger) in registered
     }
+    assert set(frozen_registries.purge_functions) == PURGE_FUNCTIONS
     assert names == {
         helpers.REJECT_MUTATION_FUNCTION,
         *frozen_registries.check_functions,
         *trigger_functions,
+        *frozen_registries.purge_functions,
     }
     assert helpers.REJECT_MUTATION_FUNCTION in names
     assert "agent_director_command_ok" in frozen_registries.check_functions
@@ -476,7 +478,9 @@ def test_helper_made_objects_pass_the_checker(migrated_db: DbEnv) -> None:
                 "CHECK (public.agent_director_pos_ok(v))"
             )
         )
-        helpers.create_purge_runs_function(op)
+        helpers.create_purge_runs_function(
+            op, ("phase_transitions", "decisions"), "^audit-[a-z][a-z0-9]{23}$"
+        )
     engine.dispose()
     with connect(migrated_db.owner) as connection:
         assert privilege_violations(connection) == []

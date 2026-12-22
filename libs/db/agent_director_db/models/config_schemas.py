@@ -43,11 +43,13 @@ from contracts.definitions import (
 
 __all__ = [
     "MAX_JSON_DEPTH",
+    "AuditDetails",
     "DeploymentRow",
     "EmptyBindingConfig",
     "GuardedModel",
     "IntegrationBindingConfig",
     "RowValidationError",
+    "RunEventPayload",
     "ValidationCommand",
     "ValidationPipeline",
     "clone_url_is_valid",
@@ -113,6 +115,23 @@ class IntegrationBindingConfig(GuardedModel):
 
 class EmptyBindingConfig(GuardedModel):
     """The config of a binding that has none: only ``{}`` is accepted."""
+
+
+class RunEventPayload(GuardedModel):
+    """The payload of a run event: free-form, but guarded.
+
+    The event vocabulary belongs to the producer, so any field is accepted. A key
+    that names a credential and a URL with userinfo are rejected at every depth;
+    values are not scanned for credential-shaped tokens.
+    """
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+
+
+class AuditDetails(GuardedModel):
+    """The details of an audit event: free-form, but guarded the same way."""
+
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
 
 class DeploymentRow(ModelDeployment):

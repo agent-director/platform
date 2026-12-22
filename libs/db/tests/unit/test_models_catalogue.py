@@ -2916,6 +2916,43 @@ def test_a_json_server_default_is_already_the_canonical_form(world: World) -> No
         for entity, definition in _entity_definitions(world).items():
             cls = BINDING_ENTITIES[entity]
             rows[cls.__tablename__] = builder.binding(entity, world.project, definition)
+        run = make_id("run")
+        _insert_row(
+            connection,
+            "runs",
+            {
+                "id": run,
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "temporal_workflow_id": f"wf-{run}",
+                "temporal_run_id": f"tr-{run}",
+            },
+        )
+        rows["run_events"] = make_id("event")
+        _insert_row(
+            connection,
+            "run_events",
+            {
+                "id": rows["run_events"],
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "run_id": run,
+                "seq": 1,
+                "event_type": "e",
+            },
+        )
+        rows["audit_events"] = make_id("audit")
+        _insert_row(
+            connection,
+            "audit_events",
+            {
+                "id": rows["audit_events"],
+                "owner_id": world.owner,
+                "event_type": "e",
+                "actor_kind": "system",
+                "surface": "api",
+            },
+        )
     registered = registered_json_columns()
     models = {
         model

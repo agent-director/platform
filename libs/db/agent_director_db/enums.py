@@ -73,11 +73,13 @@ __all__ = [
     "CLIENT_SURFACE",
     "CREDENTIAL_SCOPE",
     "CREDENTIAL_TYPE",
+    "DECISION_KIND",
     "DOOR_CLASS",
     "LADDER_PHASE",
     "PLATFORM_ROLE",
     "PROJECT_ROLE",
     "PROJECT_STATE",
+    "RUN_STATUS",
     "TASK_ORIGIN",
     "USER_IDENTITY_SURFACE",
     "WORKFLOW_PROFILE",
@@ -90,6 +92,7 @@ __all__ = [
     "ClientSurface",
     "CredentialScope",
     "CredentialType",
+    "DecisionKind",
     "DoorClass",
     "InstructionCategory",
     "IntegrationKind",
@@ -97,6 +100,7 @@ __all__ = [
     "PlatformRole",
     "ProjectRole",
     "ProjectState",
+    "RunStatus",
     "TaskOrigin",
     "TextEnum",
     "TransportKind",
@@ -155,6 +159,23 @@ AUTO_ADVANCE_BASIS = TextEnum(
     "AutoAdvanceBasis", ["project_flag", "task_override", "graduation_6_7b"]
 )
 
+# The run and decision enums are local to libs/db.
+RUN_STATUS = TextEnum(
+    "RunStatus", ["pending", "running", "paused", "succeeded", "failed", "cancelled"]
+)
+DECISION_KIND = TextEnum(
+    "DecisionKind",
+    [
+        "task_arbitration",
+        "virtual_developer",
+        "permission",
+        "definition_proposal",
+        "memory_promotion",
+        "module_review_approval",
+        "stratum_graduation",
+    ],
+)
+
 TaskOrigin = TASK_ORIGIN.enum
 ChangeClass = CHANGE_CLASS.enum
 DoorClass = DOOR_CLASS.enum
@@ -164,3 +185,5 @@ LadderPhase = LADDER_PHASE.enum
 ActorKind = ACTOR_KIND.enum
 ClientSurface = CLIENT_SURFACE.enum
 AutoAdvanceBasis = AUTO_ADVANCE_BASIS.enum
+RunStatus = RUN_STATUS.enum
+DecisionKind = DECISION_KIND.enum

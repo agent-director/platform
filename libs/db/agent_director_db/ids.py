@@ -100,6 +100,19 @@ def id_check_sql(column: str, prefix: str) -> str:
     return f"{_checked_column(column)} ~ '{uids.id_pattern(prefix)}'"
 
 
+def first_party_id_sql(column: str) -> str:
+    """Return the SQL predicate that holds when ``column`` is a first-party id.
+
+    The prefixes are every first-party prefix, sorted; an external-proxy prefix
+    does not match. It checks a pointer column that names a row of any platform
+    table and has no foreign key.
+    """
+    prefixes = sorted(uids.FIRST_PARTY_PREFIXES.values())
+    alternatives = "|".join(prefixes)
+    # A plain group: a ``(?:`` colon would read as a bind parameter in text().
+    return f"{_checked_column(column)} ~ '^({alternatives})-{uids.CUID2_BODY_PATTERN}$'"
+
+
 def not_an_id_sql(column: str) -> str:
     """Return the SQL predicate that holds when ``column`` is not a registered id.
 

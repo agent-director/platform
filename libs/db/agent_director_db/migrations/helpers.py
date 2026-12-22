@@ -730,19 +730,37 @@ $body$
     REGISTERED_PURGE_FUNCTIONS.add(name)
 
 
-# The purge bodies name columns of tables that later revisions create
-# (projects, runs, run_events, phase_transitions, decisions, audit_events); the
-# revision that creates them must reconcile these column names with its schema.
+# The purge bodies name columns of tables that other revisions create (projects,
+# runs, run_events, phase_transitions, decisions, audit_events); a revision that
+# renders them must reconcile these column names with the schema it builds.
 _AUDIT_INSERT = """
   INSERT INTO public.audit_events
     (id, owner_id, event_type, actor_kind, surface, project_id, details)
   VALUES (p_audit_id, v_owner, {event}, 'system', 'cli', p_project_id,
-          jsonb_build_object({details}, 'reason', p_reason, 'session_user', session_user));
+          jsonb_build_object({details}, 'reason', p_reason, 'session_user', session_user,
+                             'client_addr', host(inet_client_addr())));
 """
 
-_OWNER_LOOKUP = """
-  SELECT owner_id INTO v_owner FROM public.projects WHERE id = p_project_id;
-  IF v_owner IS NULL THEN
+# The project row is read with a lock before anything else is read or deleted,
+# so every purge takes its locks project first, then the project's rows. The
+# project purge needs ``FOR UPDATE`` (a concurrent un-archive or insert of a
+# child waits for it); the run purge needs only ``FOR KEY SHARE``, which still
+# conflicts with that and with a delete of the project.
+_PROJECT_LOCK_ARCHIVED = """
+  SELECT owner_id, state INTO v_owner, v_state
+    FROM public.projects WHERE id = p_project_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'project not found';
+  END IF;
+  IF v_state <> 'archived' THEN
+    RAISE EXCEPTION 'project must be archived';
+  END IF;
+"""
+
+_PROJECT_LOCK_SHARED = """
+  SELECT owner_id INTO v_owner
+    FROM public.projects WHERE id = p_project_id FOR KEY SHARE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'project not found';
   END IF;
 """
@@ -754,7 +772,31 @@ _REASON_GUARD = """
 """
 
 
-def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> None:
+def _audit_id_guard(audit_id_pattern: str) -> str:
+    """Reject a malformed or already used ``p_audit_id`` before any delete.
+
+    It raises what the ``audit_events`` ``CHECK`` and primary key would raise
+    later, so the caller sees the same error either way; those constraints stay
+    the authority. ``audit_id_pattern`` is the revision's frozen copy of the
+    ``audit_events.id`` pattern.
+    """
+    assert _STRING_LITERAL is not None
+    pattern = _STRING_LITERAL(audit_id_pattern)
+    return f"""
+  IF p_audit_id IS NULL OR p_audit_id !~ {pattern} THEN
+    RAISE EXCEPTION 'p_audit_id is not a valid audit id'
+      USING ERRCODE = '23514', CONSTRAINT = 'ck_audit_events_id_format';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.audit_events WHERE id = p_audit_id) THEN
+    RAISE EXCEPTION 'p_audit_id is already used'
+      USING ERRCODE = '23505', CONSTRAINT = 'pk_audit_events';
+  END IF;
+"""
+
+
+def create_purge_project_function(
+    op: Any, ordered_tables: Sequence[str], audit_id_pattern: str
+) -> None:
     """(Re)create ``agent_director_purge_project(p_project_id, p_reason, p_audit_id)``.
 
     ``ordered_tables`` is an explicit, foreign-key-safe list (children before
@@ -763,7 +805,11 @@ def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> Non
     ``projects`` is filtered by ``project_id``; ``projects`` by ``id``. The audit
     row takes its ``owner_id`` from the project, read before anything is deleted,
     and its ``id`` from the caller's ``p_audit_id`` (the ``audit_events.id``
-    CHECK rejects a malformed one, which rolls the whole purge back).
+    CHECK rejects a malformed one, which rolls the whole purge back). A guard
+    before the first delete raises the same errors early.
+
+    The project row is locked ``FOR UPDATE`` and checked for ``archived`` in one
+    read before any delete, so a concurrent un-archive cannot interleave.
 
     The body names columns of tables that later revisions create (``projects``
     with ``owner_id`` and ``state``, and ``audit_events``); the revision that
@@ -786,14 +832,8 @@ def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> Non
         )
     statements = (
         _REASON_GUARD
-        + """
-  IF NOT EXISTS (
-    SELECT 1 FROM public.projects WHERE id = p_project_id AND state = 'archived'
-  ) THEN
-    RAISE EXCEPTION 'project must be archived';
-  END IF;
-"""
-        + _OWNER_LOOKUP
+        + _audit_id_guard(audit_id_pattern)
+        + _PROJECT_LOCK_ARCHIVED
         + "".join(deletes)
         + _AUDIT_INSERT.format(
             event="'db.purge_project'", details="'deleted', v_deleted"
@@ -804,41 +844,56 @@ def create_purge_project_function(op: Any, ordered_tables: Sequence[str]) -> Non
         name=PURGE_PROJECT_FUNCTION,
         parameters="p_project_id text, p_reason text, p_audit_id text",
         declarations=(
-            "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n  v_owner text;"
+            "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n  v_owner text;\n"
+            "  v_state text;"
         ),
         statements=statements,
         result="v_deleted",
     )
 
 
-def create_purge_runs_function(op: Any) -> None:
+def create_purge_runs_function(
+    op: Any, referencing_tables: Sequence[str], audit_id_pattern: str
+) -> None:
     """(Re)create ``agent_director_purge_runs_before``.
 
     The signature is ``(p_project_id, p_before, p_reason, p_audit_id)``.
 
     Deletes the project's runs that ended before ``p_before`` together with
-    their events. A run referenced by a phase transition or a decision, or that
-    is the parent of a run that is kept, is kept as well, and the count of kept
-    candidates is reported. The audit row takes its ``owner_id`` from the project
-    and its ``id`` from the caller's ``p_audit_id``.
+    their events. A run is kept when a row of one of ``referencing_tables`` (each
+    has a ``run_id`` column; a revision freezes the list) names it, or when it is
+    the parent of a run that is kept. ``kept_runs`` counts every run of the
+    project that ended before ``p_before`` and still exists afterwards. The
+    candidates are selected ``FOR UPDATE``, so a run reopened concurrently is
+    re-checked after the wait and dropped. The audit row takes its ``owner_id``
+    from the project and its ``id`` from the caller's ``p_audit_id``, which is
+    checked up front as in the project purge.
 
-    The body names columns of tables that later revisions create (``runs``,
-    ``run_events``, ``phase_transitions``, ``decisions``, ``projects``,
-    ``audit_events``); the revision that creates them must reconcile those names
-    with this body.
+    The body names columns of tables that other revisions create (``runs``,
+    ``run_events``, ``projects``, ``audit_events`` and every referencing table);
+    the revision that renders it must reconcile those names with its schema.
     """
+    tables = list(referencing_tables)
+    if len(set(tables)) != len(tables):
+        raise ValueError("referencing_tables must not repeat a table")
+    references = "".join(
+        f"\n      AND NOT EXISTS (SELECT 1 FROM {qualified_table(table)} AS x"
+        " WHERE x.run_id = r.id)"
+        for table in tables
+    )
     statements = (
         _REASON_GUARD
-        + _OWNER_LOOKUP
-        + """
-  SELECT coalesce(array_agg(r.id), ARRAY[]::text[]) INTO v_ids
-    FROM public.runs AS r
+        + _audit_id_guard(audit_id_pattern)
+        + _PROJECT_LOCK_SHARED
+        + f"""
+  SELECT coalesce(array_agg(c.id), ARRAY[]::text[]) INTO v_ids FROM (
+    SELECT r.id FROM public.runs AS r
     WHERE r.project_id = p_project_id
       AND r.ended_at IS NOT NULL
-      AND r.ended_at < p_before
-      AND NOT EXISTS (SELECT 1 FROM public.phase_transitions AS t WHERE t.run_id = r.id)
-      AND NOT EXISTS (SELECT 1 FROM public.decisions AS d WHERE d.run_id = r.id);
-  v_candidates := cardinality(v_ids);
+      AND r.ended_at < p_before{references}
+    ORDER BY r.id
+    FOR UPDATE OF r
+  ) AS c;
   LOOP
     SELECT coalesce(array_agg(x.id), ARRAY[]::text[]) INTO v_next
       FROM unnest(v_ids) AS x(id)
@@ -857,10 +912,13 @@ def create_purge_runs_function(op: Any) -> None:
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   v_deleted := v_deleted || jsonb_build_array(
     jsonb_build_object('table', 'runs', 'rows', v_rows));
+  SELECT count(*) INTO v_kept FROM public.runs AS r
+    WHERE r.project_id = p_project_id AND r.ended_at IS NOT NULL
+      AND r.ended_at < p_before;
 """
         + _AUDIT_INSERT.format(
             event="'db.purge_runs'",
-            details="'deleted', v_deleted, 'kept_runs', v_candidates - cardinality(v_ids)",
+            details="'deleted', v_deleted, 'kept_runs', v_kept",
         )
     )
     _render_purge_function(
@@ -871,12 +929,9 @@ def create_purge_runs_function(op: Any) -> None:
         ),
         declarations=(
             "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n"
-            "  v_ids text[];\n  v_next text[];\n  v_candidates integer;\n"
+            "  v_ids text[];\n  v_next text[];\n  v_kept bigint;\n"
             "  v_owner text;"
         ),
         statements=statements,
-        result=(
-            "jsonb_build_object('deleted', v_deleted, "
-            "'kept_runs', v_candidates - cardinality(v_ids))"
-        ),
+        result="jsonb_build_object('deleted', v_deleted, 'kept_runs', v_kept)",
     )
