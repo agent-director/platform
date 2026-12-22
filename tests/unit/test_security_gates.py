@@ -1002,7 +1002,9 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     cluster_up_idx = kind_commands.index("make cluster-up")
     assert mirror_idx < cluster_up_idx
 
-    # Both build paths use the same mirrored buildx driver.
+    # Both build paths use the same mirrored buildx driver, pinned by version and by
+    # digest: the build that main signs runs in it, and a PR must test that builder.
+    builders: set[str] = set()
     for workflow_name, job_name in (
         ("_build-scan.yml", "build-scan"),
         ("_build-scan-push.yml", "push-scan"),
@@ -1015,14 +1017,20 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
             for step in reusable_build["jobs"][job_name]["steps"]
             if str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
         )
-        assert (
-            "image=mirror.gcr.io/moby/buildkit:buildx-stable-1"
-            in buildx_step["with"]["driver-opts"]
+        (image,) = [
+            line.removeprefix("image=")
+            for line in buildx_step["with"]["driver-opts"].splitlines()
+            if line.startswith("image=")
+        ]
+        assert re.fullmatch(
+            r"mirror\.gcr\.io/moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", image
         ), workflow_name
+        builders.add(image)
         buildkitd_config = tomllib.loads(buildx_step["with"]["buildkitd-config-inline"])
         assert buildkitd_config["registry"]["docker.io"]["mirrors"] == [
             "mirror.gcr.io"
         ], workflow_name
+    assert len(builders) == 1, builders
 
 
 # --- Image build, scan and attest pipeline -----------------------------------

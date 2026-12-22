@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -357,6 +358,30 @@ def test_release_workflows_disable_mise_cache(path: Path) -> None:
     # The action's default is true.
     mise = [s for s in workflow_steps(path) if uses_action(s, "jdx/mise-action@")]
     assert [s for s in mise if s.get("with", {}).get("cache") is not False] == []
+
+
+def test_every_image_workflow_pins_one_exact_mise_version() -> None:
+    """Without `version`, the action installs the newest mise release it finds.
+
+    That binary runs beside the id-token and package-write permissions. The version is
+    one literal release, the same everywhere, and not below the floor of mise.toml, so a
+    Renovate bump of it must change every step at once.
+    """
+    steps = [
+        (path.name, step)
+        for path in discover(IMAGE_WORKFLOWS)
+        for step in workflow_steps(path)
+        if uses_action(step, "jdx/mise-action@")
+    ]
+    assert steps, "no workflow sets up mise"
+    versions = {str(step.get("with", {}).get("version")) for _, step in steps}
+    assert len(versions) == 1, versions
+    (version,) = versions
+    assert re.fullmatch(r"\d{4}\.\d{1,2}\.\d{1,2}", version), version
+    floor = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))[
+        "min_version"
+    ]
+    assert tuple(map(int, version.split("."))) >= tuple(map(int, floor.split(".")))
 
 
 @pytest.mark.parametrize("path", discover(NO_CACHE_WORKFLOWS), ids=lambda p: p.name)
@@ -2115,9 +2140,11 @@ def test_release_promote_mise_steps_name_the_tree_they_install() -> None:
     for job in promote_jobs():
         mise = [s for s in promote_steps(job) if uses_action(s, "jdx/mise-action@")]
         trees = ["tool", "release"] if job == "verify" else ["tool"]
-        assert [s["with"] for s in mise] == [
-            {"cache": False, "working_directory": tree} for tree in trees
-        ], job
+        # The version is checked once, for every workflow, by its own test.
+        assert [
+            {key: value for key, value in s["with"].items() if key != "version"}
+            for s in mise
+        ] == [{"cache": False, "working_directory": tree} for tree in trees], job
 
 
 def test_release_promote_runs_each_tool_from_the_tree_that_owns_its_policy() -> None:
