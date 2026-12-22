@@ -1,7 +1,7 @@
 # ADR 004: Shunt Middleware Removal
 
 ## Status
-Accepted
+Accepted. LiteLLM forwarding, load balancing, and retries are superseded by ADR 006.
 
 ## Context
 The Shunt Middleware (and the broader Omnigent concept) was originally introduced to intercept and optimize LLM requests passing through the Unified API gateway. It provided caching and specific routing rules. However, it tightly coupled the gateway logic to specific agent patterns, increased the complexity of the Unified API, and was difficult to maintain.
