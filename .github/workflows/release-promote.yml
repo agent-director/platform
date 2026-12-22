@@ -193,11 +193,23 @@ jobs:
           mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_PASSWORD"
 
+      # An artifact is unpacked into a directory of its own, never into the workspace:
+      # its file names are not trusted, and an entry such as tool/tools/scripts/release.py
+      # would replace the code this workflow runs. Only the named file is read, and only
+      # as a regular file.
       - name: Download the image plan
         uses: actions/download-artifact@v8.0.2
         with:
           name: release-images
-          path: ${{ github.workspace }}
+          path: ${{ runner.temp }}/release-images
+
+      - name: Require the image plan to be a regular file
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/release-images/images.json" || -L "$RUNNER_TEMP/release-images/images.json" ]]; then
+            echo "the downloaded image plan is not a regular file" >&2
+            exit 1
+          fi
 
       # Catches registry drift since resolve, and re-validates every digest.
       - name: Check the image plan against the registry
@@ -207,14 +219,14 @@ jobs:
         run: |
           set -euo pipefail
           mise exec -- uv run --no-project tools/scripts/release.py images "$COMMIT" > "$GITHUB_WORKSPACE/images-now.json"
-          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$GITHUB_WORKSPACE/images.json" "$GITHUB_WORKSPACE/images-now.json"
+          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$RUNNER_TEMP/release-images/images.json" "$GITHUB_WORKSPACE/images-now.json"
 
       # The integration suite reads this list, and the scan below reads the plan itself.
       - name: Write the digest list
         working-directory: tool
         run: |
           set -euo pipefail
-          mise exec -- jq -r '.[] | [.name, .digest] | @tsv' "$GITHUB_WORKSPACE/images.json" > "$GITHUB_WORKSPACE/digests.tsv"
+          mise exec -- jq -r '.[] | [.name, .digest] | @tsv' "$RUNNER_TEMP/release-images/images.json" > "$GITHUB_WORKSPACE/digests.tsv"
 
       # No cache action: the databases are always fresh.
       - name: Download the Trivy vulnerability databases
@@ -234,8 +246,8 @@ jobs:
           TRIVY_IMAGE_FLAGS: --skip-db-update --skip-java-db-update
         run: |
           set -euo pipefail
-          expected=$(mise exec -- jq length "$GITHUB_WORKSPACE/images.json")
-          listing=$(mise exec -- jq -r '.[] | "ghcr.io/agent-director/\(.name)@\(.digest)"' "$GITHUB_WORKSPACE/images.json")
+          expected=$(mise exec -- jq length "$RUNNER_TEMP/release-images/images.json")
+          listing=$(mise exec -- jq -r '.[] | "ghcr.io/agent-director/\(.name)@\(.digest)"' "$RUNNER_TEMP/release-images/images.json")
           refs=()
           while IFS= read -r ref; do
             if ! [[ $ref =~ ^ghcr\.io/agent-director/[a-z0-9][a-z0-9._-]*@sha256:[0-9a-f]{64}$ ]]; then
@@ -302,18 +314,26 @@ jobs:
           IMAGE_TAG: ${{ needs.resolve.outputs.version }}
         run: make test-integration
 
-      # upload-artifact skips hidden directories, so the record leaves .cache first.
+      # The record is written by release-tree code. upload-artifact skips hidden
+      # directories, so the record leaves .cache, and it goes into a directory that must
+      # not exist yet, so no earlier step can have placed anything there. Only a regular
+      # file is copied: a directory would make the artifact carry its whole contents.
       - name: Keep the exercised-image record
         working-directory: release
         run: |
           set -euo pipefail
-          cp .cache/integration/exercised-images.tsv "$GITHUB_WORKSPACE/exercised-images.tsv"
+          if [[ ! -f .cache/integration/exercised-images.tsv || -L .cache/integration/exercised-images.tsv ]]; then
+            echo "the exercised-image record is not a regular file" >&2
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/exercised"
+          cp .cache/integration/exercised-images.tsv "$RUNNER_TEMP/exercised/exercised-images.tsv"
 
       - name: Upload the exercised-image record
         uses: actions/upload-artifact@v7.0.2
         with:
           name: release-exercised
-          path: ${{ github.workspace }}/exercised-images.tsv
+          path: ${{ runner.temp }}/exercised/exercised-images.tsv
           if-no-files-found: error
           retention-days: 30
           overwrite: true
@@ -391,17 +411,36 @@ jobs:
           mise exec -- crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
 
+      # Each artifact is unpacked into a directory of its own, outside the checkout: an
+      # entry such as tool/tools/scripts/release.py in the workspace would replace the
+      # code that runs below with write permissions.
       - name: Download the image plan
         uses: actions/download-artifact@v8.0.2
         with:
           name: release-images
-          path: ${{ github.workspace }}
+          path: ${{ runner.temp }}/release-images
+
+      - name: Require the image plan to be a regular file
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/release-images/images.json" || -L "$RUNNER_TEMP/release-images/images.json" ]]; then
+            echo "the downloaded image plan is not a regular file" >&2
+            exit 1
+          fi
 
       - name: Download the exercised-image record
         uses: actions/download-artifact@v8.0.2
         with:
           name: release-exercised
-          path: ${{ github.workspace }}
+          path: ${{ runner.temp }}/release-exercised
+
+      - name: Require the exercised-image record to be a regular file
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/release-exercised/exercised-images.tsv" || -L "$RUNNER_TEMP/release-exercised/exercised-images.tsv" ]]; then
+            echo "the downloaded exercised-image record is not a regular file" >&2
+            exit 1
+          fi
 
       # Approval may come days later, so the digests are read again.
       - name: Check the image plan against the registry
@@ -411,7 +450,7 @@ jobs:
         run: |
           set -euo pipefail
           mise exec -- uv run --no-project tools/scripts/release.py images "$COMMIT" > "$GITHUB_WORKSPACE/images-now.json"
-          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$GITHUB_WORKSPACE/images.json" "$GITHUB_WORKSPACE/images-now.json"
+          mise exec -- uv run --no-project tools/scripts/release.py images-equal "$RUNNER_TEMP/release-images/images.json" "$GITHUB_WORKSPACE/images-now.json"
 
       - name: Verify the attestations again
         working-directory: tool
@@ -419,8 +458,10 @@ jobs:
           COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          mise exec -- uv run --no-project tools/scripts/release.py verify-attestations "$COMMIT" --images "$GITHUB_WORKSPACE/images.json"
+          mise exec -- uv run --no-project tools/scripts/release.py verify-attestations "$COMMIT" --images "$RUNNER_TEMP/release-images/images.json"
 
+      # The command writes `state` and `latest` itself. Its exit code is kept by a plain
+      # assignment, because it prints a state even when it refuses.
       - name: Require an unreleased version
         id: tag-state
         working-directory: tool
@@ -429,7 +470,7 @@ jobs:
           COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT")
+          state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "$VERSION" --commit "$COMMIT" --github-output)
           case $state in
             absent | resumable) ;;
             *)
@@ -437,7 +478,6 @@ jobs:
               exit 1
               ;;
           esac
-          echo "state=$state" >> "$GITHUB_OUTPUT"
 
       - name: Tag the images
         working-directory: tool
@@ -445,7 +485,7 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          mise exec -- uv run --no-project tools/scripts/release.py retag --images "$GITHUB_WORKSPACE/images.json" --version "$VERSION"
+          mise exec -- uv run --no-project tools/scripts/release.py retag --images "$RUNNER_TEMP/release-images/images.json" --version "$VERSION"
 
       - name: Write the release notes
         working-directory: tool
@@ -454,7 +494,7 @@ jobs:
           COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          mise exec -- uv run --no-project tools/scripts/release.py notes "$VERSION" --commit "$COMMIT" --images "$GITHUB_WORKSPACE/images.json" --exercised "$GITHUB_WORKSPACE/exercised-images.tsv" --out "$GITHUB_WORKSPACE/notes.md"
+          mise exec -- uv run --no-project tools/scripts/release.py notes "$VERSION" --commit "$COMMIT" --images "$RUNNER_TEMP/release-images/images.json" --exercised "$RUNNER_TEMP/release-exercised/exercised-images.tsv" --out "$GITHUB_WORKSPACE/notes.md"
 
       # The release App's policy trusts only this workflow on main in the release
       # environment. Without the Workflows permission, creating a tag at an older commit
@@ -469,21 +509,28 @@ jobs:
           permission-contents: write
           permission-workflows: write
 
+      # Only the newest release is marked Latest: resuming an older version after a newer
+      # one was released must not take the label from it.
       - name: Create the tag and the GitHub Release
         working-directory: tool
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           STATE: ${{ steps.tag-state.outputs.state }}
+          LATEST: ${{ steps.tag-state.outputs.latest }}
           VERSION: ${{ needs.resolve.outputs.version }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
+          if [[ $LATEST != true && $LATEST != false ]]; then
+            echo "unexpected latest flag" >&2
+            exit 1
+          fi
           case $STATE in
             absent)
-              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest
+              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest="$LATEST"
               ;;
             resumable)
-              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest
+              mise exec -- gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" --notes-file "$GITHUB_WORKSPACE/notes.md" --latest="$LATEST"
               ;;
             *)
               echo "unexpected tag state" >&2
@@ -514,7 +561,7 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          names=$(mise exec -- jq -r '.[].name' "$GITHUB_WORKSPACE/images.json")
+          names=$(mise exec -- jq -r '.[].name' "$RUNNER_TEMP/release-images/images.json")
           anonymous=$(mktemp -d "$RUNNER_TEMP/anonymous.XXXXXXXX")
           private=""
           while IFS= read -r name; do

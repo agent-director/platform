@@ -6,7 +6,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -503,6 +503,63 @@ def test_release_workflows_hold_no_personal_or_stored_credentials(path: Path) ->
     ] == []
 
 
+@pytest.mark.parametrize("path", discover(("*.yml",)), ids=lambda p: p.name)
+def test_no_workflow_asks_mise_to_persist_its_token(path: Path) -> None:
+    """mise-action exports its GitHub token to every later step only when asked to."""
+    assert "persist_github_token" not in path.read_text(encoding="utf-8")
+    assert [
+        step
+        for step in workflow_steps(path)
+        if uses_action(step, "jdx/mise-action@")
+        and "persist_github_token" in step.get("with", {})
+    ] == []
+
+
+DOWNLOAD_PATH = re.compile(r"\$\{\{ runner\.temp \}\}/([a-z][a-z0-9-]*)")
+
+
+@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+def test_downloaded_artifacts_are_unpacked_apart_and_read_as_regular_files(
+    path: Path,
+) -> None:
+    """An artifact's file names are not trusted.
+
+    Unpacked into the workspace, an entry such as tool/tools/scripts/release.py would
+    replace the code a later step runs. So each artifact gets a directory of its own under
+    the runner's temporary directory, and later steps read only the files they name there,
+    after checking that each is a regular file and not a symlink.
+    """
+    for name, job in workflow_jobs(path).items():
+        steps = job.get("steps", [])
+        unpacked: list[str] = []
+        for index, step in enumerate(steps):
+            if not uses_action(step, "actions/download-artifact@"):
+                continue
+            where = f"{path.name}:{name}:{step.get('name')}"
+            inputs = step["with"]
+            # One named artifact into one fresh directory: no pattern, no merging.
+            assert set(inputs) == {"name", "path"}, where
+            target = DOWNLOAD_PATH.fullmatch(inputs["path"])
+            assert target is not None, where
+            directory = target[1]
+            assert directory not in unpacked, where
+            unpacked.append(directory)
+            reads = re.compile(rf"\$RUNNER_TEMP/{re.escape(directory)}[^\s\"')]*")
+            files: dict[str, str] = {}
+            for later in steps[index + 1 :]:
+                code = code_lines(later.get("run", ""))
+                for file in reads.findall(code):
+                    # Only a named file, never the directory or a pattern in it.
+                    assert re.fullmatch(
+                        rf"\$RUNNER_TEMP/{re.escape(directory)}/[A-Za-z0-9._-]+", file
+                    ), (where, file)
+                    if file not in files:
+                        guard = next(ln for ln in code.splitlines() if file in ln)
+                        assert "! -f" in guard and "-L" in guard, (where, guard)
+                        files[file] = str(later.get("name"))
+            assert files, where
+
+
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
 def test_run_blocks_name_the_main_branch_only_by_its_full_ref(path: Path) -> None:
     """`origin/main` is looked up in refs/tags first, so a tag of that name wins."""
@@ -810,10 +867,13 @@ args = sys.argv[1:]
 reads = "--input" in args or "--password-stdin" in args or os.environ.get("STUB_READ_STDIN")
 stdin = sys.stdin.read() if reads else ""
 tool = os.path.basename(sys.argv[0])
+script = next((arg for arg in args if arg.endswith("release.py")), None)
 entry = {
     "tool": tool,
     "args": args,
     "stdin": stdin,
+    # What a `uv run <script>` would execute: the file as it is in the working directory.
+    "script": open(script, encoding="utf-8").read() if script and os.path.isfile(script) else None,
     "cwd": os.getcwd(),
     "token_seen": os.environ.get("GH_TOKEN") == os.environ.get("STUB_EXPECT_TOKEN"),
     "docker_config": os.environ.get("DOCKER_CONFIG"),
@@ -911,13 +971,15 @@ def run_script(
     *,
     declared: Iterable[str] | None = None,
     files: dict[str, str] | None = None,
+    temp_files: dict[str, str] | None = None,
     now: int | None = None,
     swallow_stdin: bool = False,
 ) -> StepRun:
     """Run one step's script with bash against stub tools.
 
     ``declared`` names the environment the job and the step declare; ``env`` must
-    supply exactly that, and a file path is relative to the workspace.
+    supply exactly that. A path in ``files`` is relative to the workspace, one in
+    ``temp_files`` to the runner's temporary directory.
     """
     expected = set(step.get("env", {})) if declared is None else set(declared)
     assert set(env) == expected, "set exactly the env the step declares"
@@ -937,10 +999,12 @@ def run_script(
     assert real_jq, (
         "jq is a pinned tool of the repository, so run the tests through mise"
     )
-    (tools_dir / "jq").symlink_to(real_jq)
-    for relative, text in (files or {}).items():
-        (workspace / relative).parent.mkdir(parents=True, exist_ok=True)
-        (workspace / relative).write_text(text, encoding="utf-8")
+    if not (tools_dir / "jq").is_symlink():
+        (tools_dir / "jq").symlink_to(real_jq)
+    for base, contents in ((workspace, files), (temp, temp_files)):
+        for relative, text in (contents or {}).items():
+            (base / relative).parent.mkdir(parents=True, exist_ok=True)
+            (base / relative).write_text(text, encoding="utf-8")
     rules_file = tmp_path / "rules.json"
     rules_file.write_text(json.dumps(list(rules)), encoding="utf-8")
     log = tmp_path / "calls.log"
@@ -1806,6 +1870,11 @@ RESOLVED_VERSION = "${{ needs.resolve.outputs.version }}"
 RESOLVED_COMMIT = "${{ needs.resolve.outputs.commit }}"
 SCAN_STEP = "Scan every image at the full thresholds"
 CREATE_STEP = "Create the tag and the GitHub Release"
+PLAN_GUARD = "Require the image plan to be a regular file"
+RECORD_GUARD = "Require the exercised-image record to be a regular file"
+# Downloaded artifacts are read from a directory of their own, as the names they hold.
+PLAN = "$RUNNER_TEMP/release-images/images.json"
+RECORD = "$RUNNER_TEMP/release-exercised/exercised-images.tsv"
 RESOLVE_STEPS = [
     "Validate the version",
     "Checkout the workflow ref",
@@ -1824,6 +1893,7 @@ VERIFY_STEPS = [
     "Set up mise for the workflow ref",
     "Log in to GHCR",
     "Download the image plan",
+    PLAN_GUARD,
     "Check the image plan against the registry",
     "Write the digest list",
     "Download the Trivy vulnerability databases",
@@ -1844,7 +1914,9 @@ PROMOTE_STEPS = [
     "Set up mise",
     "Log in to GHCR",
     "Download the image plan",
+    PLAN_GUARD,
     "Download the exercised-image record",
+    RECORD_GUARD,
     "Check the image plan against the registry",
     "Verify the attestations again",
     "Require an unreleased version",
@@ -2020,12 +2092,19 @@ def test_release_promote_runs_each_tool_from_the_tree_that_owns_its_policy() -> 
                 assert step.get("working-directory") == "tool", where
             if step.get("working-directory") == "release":
                 assert job == "verify", where
-    # Workspace files are shared through absolute paths.
+    # Files the tools write are shared through absolute workspace paths. A downloaded
+    # artifact is read from the directory it was unpacked into, never from the workspace.
+    artifact_dirs = {"verify": "release-images", "promote": "release-images"}
     for name in ("images.json", "images-now.json", "digests.tsv", "notes.md"):
         for job in promote_jobs():
             for step in promote_steps(job):
                 for use in re.findall(rf"\S*{re.escape(name)}\S*", step.get("run", "")):
-                    assert use.startswith('"$GITHUB_WORKSPACE/'), (name, use)
+                    if name == "images.json" and job in artifact_dirs:
+                        assert use.startswith(f'"$RUNNER_TEMP/{artifact_dirs[job]}/'), (
+                            use
+                        )
+                    else:
+                        assert use.startswith('"$GITHUB_WORKSPACE/'), (name, use)
 
 
 def uses_release_tree(step: dict[str, Any]) -> bool:
@@ -2088,7 +2167,7 @@ def test_release_verify_scan_loop_proves_coverage_before_it_writes_the_timestamp
     assert "refs=()" in run and 'refs+=("$ref")' in run
     assert "mapfile" not in run and "readarray" not in run
     assert "| while" not in run and "| make" not in run
-    assert 'expected=$(mise exec -- jq length "$GITHUB_WORKSPACE/images.json")' in run
+    assert f'expected=$(mise exec -- jq length "{PLAN}")' in run
     assert "[[ $expected =~ ^[1-9][0-9]*$ ]]" in run
     assert "[[ ${#refs[@]} -ne $expected ]]" in run
     assert run.count("scanned_at") == 1
@@ -2120,18 +2199,21 @@ def test_release_verify_runs_the_suite_on_the_registry_digests() -> None:
     digests = promote_run_text("verify", "Write the digest list")
     assert digests.splitlines()[1] == (
         "mise exec -- jq -r '.[] | [.name, .digest] | @tsv' "
-        '"$GITHUB_WORKSPACE/images.json" > "$GITHUB_WORKSPACE/digests.tsv"'
+        f'"{PLAN}" > "$GITHUB_WORKSPACE/digests.tsv"'
     )
 
 
 def test_release_verify_publishes_the_exercised_record_from_a_visible_path() -> None:
     copy = promote_run_text("verify", "Keep the exercised-image record")
-    assert copy.splitlines()[1] == (
-        'cp .cache/integration/exercised-images.tsv "$GITHUB_WORKSPACE/exercised-images.tsv"'
+    # The directory is made without -p, so an existing one stops the step.
+    assert 'mkdir "$RUNNER_TEMP/exercised"' in copy.splitlines()
+    assert copy.splitlines()[-1] == (
+        "cp .cache/integration/exercised-images.tsv "
+        '"$RUNNER_TEMP/exercised/exercised-images.tsv"'
     )
     upload = promote_step("verify", "Upload the exercised-image record")
     assert upload["with"]["name"] == "release-exercised"
-    assert upload["with"]["path"] == "${{ github.workspace }}/exercised-images.tsv"
+    assert upload["with"]["path"] == "${{ runner.temp }}/exercised/exercised-images.tsv"
     assert upload["with"]["if-no-files-found"] == "error"
 
 
@@ -2172,11 +2254,14 @@ def test_release_images_and_exercised_record_travel_as_artifacts() -> None:
         for s in promote_steps(job)
         if uses_action(s, "actions/download-artifact@")
     ]
-    where = "${{ github.workspace }}"
+    temp = "${{ runner.temp }}"
     assert downloads == [
-        ("verify", {"name": "release-images", "path": where}),
-        ("promote", {"name": "release-images", "path": where}),
-        ("promote", {"name": "release-exercised", "path": where}),
+        ("verify", {"name": "release-images", "path": f"{temp}/release-images"}),
+        ("promote", {"name": "release-images", "path": f"{temp}/release-images"}),
+        (
+            "promote",
+            {"name": "release-exercised", "path": f"{temp}/release-exercised"},
+        ),
     ]
     upload = promote_step("resolve", "Upload the image plan")
     assert upload["with"]["path"] == "${{ github.workspace }}/images.json"
@@ -2252,7 +2337,7 @@ def test_release_promote_captures_the_tag_state_without_masking_its_exit_code() 
     lines = run.splitlines()
     assert lines[1] == (
         "state=$(mise exec -- uv run --no-project tools/scripts/release.py tag-state "
-        '"$VERSION" --commit "$COMMIT")'
+        '"$VERSION" --commit "$COMMIT" --github-output)'
     )
     for masked in ("export state", "local state", "declare", "readonly", "||"):
         assert masked not in run, masked
@@ -2261,7 +2346,8 @@ def test_release_promote_captures_the_tag_state_without_masking_its_exit_code() 
     assert "absent | resumable) ;;" in case
     # Any other state, including an empty one, ends the step.
     assert "exit 1" in case.split("*)")[1]
-    assert run.index("esac") < run.index('echo "state=$state"')
+    # The command writes `state` and `latest` itself; the step writes nothing.
+    assert "GITHUB_OUTPUT" not in run
     assert step["id"] == "tag-state"
 
 
@@ -2285,6 +2371,7 @@ def test_release_promote_app_token_reaches_only_the_release_creation() -> None:
     assert create["env"] == {
         "GH_TOKEN": APP_TOKEN_EXPRESSION,
         "STATE": "${{ steps.tag-state.outputs.state }}",
+        "LATEST": "${{ steps.tag-state.outputs.latest }}",
         "VERSION": RESOLVED_VERSION,
         "COMMIT": RESOLVED_COMMIT,
     }
@@ -2304,12 +2391,18 @@ def test_release_promote_creates_the_tag_only_through_a_guarded_state_case() -> 
         '--repo "$GITHUB_REPOSITORY"',
         '--title "v$VERSION"',
         '--notes-file "$GITHUB_WORKSPACE/notes.md"',
-        "--latest",
+        '--latest="$LATEST"',
     )
     assert len(commands) == 2
     for command in commands:
         assert command.startswith('mise exec -- gh release create "v$VERSION" ')
         assert all(part in command for part in common)
+        # Latest is never forced on: a resumed older version would take it from a newer one.
+        assert not re.search(r"--latest(\s|$)", command)
+    # Only the exact strings true and false pass, and before anything is created.
+    check = "if [[ $LATEST != true && $LATEST != false ]]; then"
+    assert check in run
+    assert run.index(check) < run.index("case $STATE in") < run.index(commands[0])
     absent, resumable = commands
     assert '--target "$COMMIT"' in absent and "--verify-tag" not in absent
     assert "--verify-tag" in resumable and "--target" not in resumable
@@ -2362,14 +2455,12 @@ def test_release_promote_rechecks_what_verify_checked_at_promote_time() -> None:
         "Create the release token"
     )
     assert (
-        f'{SCRIPT_PREFIX}release.py retag --images "$GITHUB_WORKSPACE/images.json" '
-        '--version "$VERSION"'
+        f'{SCRIPT_PREFIX}release.py retag --images "{PLAN}" --version "$VERSION"'
     ) in promote_run_text("promote", "Tag the images")
     notes = promote_run_text("promote", "Write the release notes")
     assert (
         'release.py notes "$VERSION" --commit "$COMMIT" '
-        '--images "$GITHUB_WORKSPACE/images.json" '
-        '--exercised "$GITHUB_WORKSPACE/exercised-images.tsv" '
+        f'--images "{PLAN}" --exercised "{RECORD}" '
         '--out "$GITHUB_WORKSPACE/notes.md"'
     ) in notes
 
@@ -2441,8 +2532,9 @@ def run_promote(
     /,
     **options: Any,
 ) -> StepRun:
-    """Run one step; files, now and swallow_stdin are options, the rest is env."""
+    """Run one step; files, temp_files, now and swallow_stdin are options, the rest is env."""
     files: dict[str, str] | None = options.pop("files", None)
+    temp_files: dict[str, str] | None = options.pop("temp_files", None)
     now: int | None = options.pop("now", None)
     swallow_stdin: bool = options.pop("swallow_stdin", False)
     env: dict[str, str] = options
@@ -2458,6 +2550,7 @@ def run_promote(
         env,
         declared=job_env | set(step.get("env", {})),
         files=files,
+        temp_files=temp_files,
         now=now,
         swallow_stdin=swallow_stdin,
     )
@@ -2699,12 +2792,18 @@ def test_release_promote_accepts_only_an_exact_state_from_a_successful_tag_state
         VERSION=VERSION_ENV,
         COMMIT=SHA,
     )
-    assert run.argv("uv")[0] == [*SCRIPT, "tag-state", "0.0.1", "--commit", SHA]
-    if accepted is None:
-        assert (run.returncode, run.output) == (1, "")
-    else:
-        assert (run.returncode, run.output) == (0, f"state={accepted}\n")
-    # Promote only records the state; the version order was checked by resolve.
+    assert run.argv("uv")[0] == [
+        *SCRIPT,
+        "tag-state",
+        "0.0.1",
+        "--commit",
+        SHA,
+        "--github-output",
+    ]
+    assert (run.returncode == 0) == (accepted is not None)
+    # The command records the state and the Latest flag; the step writes no output of
+    # its own, and the version order was checked by resolve.
+    assert run.output == ""
     assert len(run.argv("uv")) == 1
 
 
@@ -2822,7 +2921,8 @@ def test_release_promote_compares_the_plan_with_a_fresh_read_of_the_registry(
         COMMIT=SHA,
     )
     assert run.returncode == 0
-    ours, fresh = run.workspace / "images.json", run.workspace / "images-now.json"
+    ours = run.temp / "release-images/images.json"
+    fresh = run.workspace / "images-now.json"
     assert run.argv("uv") == [
         [*SCRIPT, "images", SHA],
         [*SCRIPT, "images-equal", str(ours), str(fresh)],
@@ -2854,7 +2954,7 @@ def test_release_verify_lists_the_digests_the_suite_pulls(tmp_path: Path) -> Non
         tmp_path,
         "verify",
         "Write the digest list",
-        files={"images.json": plan_text()},
+        temp_files={"release-images/images.json": plan_text()},
     )
     assert run.returncode == 0
     assert (run.workspace / "digests.tsv").read_text() == "".join(
@@ -2888,7 +2988,7 @@ def scan(
         "verify",
         SCAN_STEP,
         rules,
-        files={"images.json": plan_text(names)},
+        temp_files={"release-images/images.json": plan_text(names)},
         now=NOW,
         TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
         **options,
@@ -2957,7 +3057,7 @@ def test_release_verify_scans_nothing_from_a_plan_it_cannot_trust(
         "verify",
         SCAN_STEP,
         [rule("make", "scan-image")],
-        files={"images.json": plan},
+        temp_files={"release-images/images.json": plan},
         now=NOW,
         TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
     )
@@ -2976,7 +3076,7 @@ def test_release_verify_scans_nothing_when_a_later_entry_is_invalid(
         "verify",
         SCAN_STEP,
         [rule("make", "scan-image")],
-        files={"images.json": json.dumps([good, bad])},
+        temp_files={"release-images/images.json": json.dumps([good, bad])},
         now=NOW,
         TRIVY_IMAGE_FLAGS="--skip-db-update --skip-java-db-update",
     )
@@ -2994,13 +3094,16 @@ def test_release_verify_keeps_the_exercised_record_where_artifacts_can_see_it(
         files={f"release/{record}": "relay\texercised\n"},
     )
     assert run.returncode == 0
-    assert (run.workspace / "exercised-images.tsv").read_text() == "relay\texercised\n"
+    kept = run.temp / "exercised/exercised-images.tsv"
+    assert kept.read_text() == "relay\texercised\n"
+    assert not kept.is_symlink()
+    assert [path.name for path in run.temp.iterdir()] == ["exercised"]
 
 
 def test_release_verify_fails_without_an_exercised_record(tmp_path: Path) -> None:
     run = run_promote(tmp_path, "verify", "Keep the exercised-image record")
     assert run.returncode != 0
-    assert not (run.workspace / "exercised-images.tsv").exists()
+    assert not (run.temp / "exercised").exists()
 
 
 def test_release_promote_verifies_the_attestations_again(tmp_path: Path) -> None:
@@ -3017,7 +3120,7 @@ def test_release_promote_verifies_the_attestations_again(tmp_path: Path) -> None
             "verify-attestations",
             SHA,
             "--images",
-            str(run.workspace / "images.json"),
+            str(run.temp / "release-images/images.json"),
         ]
     ]
 
@@ -3036,7 +3139,7 @@ def test_release_promote_retags_with_the_verified_plan(tmp_path: Path) -> None:
             *SCRIPT,
             "retag",
             "--images",
-            str(run.workspace / "images.json"),
+            str(run.temp / "release-images/images.json"),
             "--version",
             "0.0.1",
         ]
@@ -3054,7 +3157,6 @@ def test_release_promote_writes_the_notes_from_the_plan_and_the_exercised_record
         VERSION=VERSION_ENV,
         COMMIT=SHA,
     )
-    space = run.workspace
     assert run.argv("uv") == [
         [
             *SCRIPT,
@@ -3063,11 +3165,11 @@ def test_release_promote_writes_the_notes_from_the_plan_and_the_exercised_record
             "--commit",
             SHA,
             "--images",
-            str(space / "images.json"),
+            str(run.temp / "release-images/images.json"),
             "--exercised",
-            str(space / "exercised-images.tsv"),
+            str(run.temp / "release-exercised/exercised-images.tsv"),
             "--out",
-            str(space / "notes.md"),
+            str(run.workspace / "notes.md"),
         ]
     ]
 
@@ -3076,6 +3178,7 @@ def create_release(
     tmp_path: Path,
     state: str,
     rules: Sequence[dict[str, Any]] = (rule("gh", "release create"),),
+    latest: str = "true",
 ) -> StepRun:
     return run_promote(
         tmp_path,
@@ -3084,12 +3187,13 @@ def create_release(
         rules,
         GH_TOKEN=SECRET,
         STATE=state,
+        LATEST=latest,
         VERSION=VERSION_ENV,
         COMMIT=SHA,
     )
 
 
-def release_command(run: StepRun, *middle: str) -> list[str]:
+def release_command(run: StepRun, *middle: str, latest: str = "true") -> list[str]:
     notes = str(run.workspace / "notes.md")
     return [
         "release",
@@ -3102,7 +3206,7 @@ def release_command(run: StepRun, *middle: str) -> list[str]:
         "v0.0.1",
         "--notes-file",
         notes,
-        "--latest",
+        f"--latest={latest}",
     ]
 
 
@@ -3123,6 +3227,32 @@ def test_release_promote_resumes_a_tag_that_exists_without_moving_it(
     run = create_release(tmp_path, "resumable")
     assert run.returncode == 0
     assert run.argv("gh") == [release_command(run, "--verify-tag")]
+
+
+@pytest.mark.parametrize("state", ["absent", "resumable"])
+def test_release_promote_marks_only_the_newest_release_as_latest(
+    tmp_path: Path, state: str
+) -> None:
+    run = create_release(tmp_path, state, latest="false")
+    assert run.returncode == 0
+    (command,) = run.argv("gh")
+    assert command[-1] == "--latest=false"
+    assert "--latest" not in command
+
+
+@pytest.mark.parametrize(
+    "latest", ["", "True", "false ", "true\n", "yes", "true\nfalse", "--latest"]
+)
+@pytest.mark.parametrize("state", ["absent", "resumable"])
+def test_release_promote_creates_nothing_for_a_latest_flag_that_is_not_exact(
+    tmp_path: Path, state: str, latest: str
+) -> None:
+    run = create_release(tmp_path, state, latest=latest)
+    assert (run.returncode, run.stderr, run.calls) == (
+        1,
+        "unexpected latest flag\n",
+        [],
+    )
 
 
 @pytest.mark.parametrize(
@@ -3220,7 +3350,7 @@ def visibility(
         "promote",
         "Warn about packages that are not public",
         rules,
-        files={"images.json": plan_text(names)},
+        temp_files={"release-images/images.json": plan_text(names)},
         VERSION=VERSION_ENV,
     )
 
@@ -3275,7 +3405,7 @@ def test_release_promote_names_no_package_that_is_not_a_valid_image_name(
         "promote",
         "Warn about packages that are not public",
         [rule("crane", "digest", err="denied", rc=1)],
-        files={"images.json": json.dumps([entry])},
+        temp_files={"release-images/images.json": json.dumps([entry])},
         VERSION=VERSION_ENV,
     )
     assert run.returncode == 1
@@ -3285,3 +3415,305 @@ def test_release_promote_names_no_package_that_is_not_a_valid_image_name(
             r"ghcr\.io/agent-director/[a-z0-9][a-z0-9._-]*:0\.0\.1", call["args"][1]
         )
     assert no_command_lines(run.stdout) and no_command_lines(run.stderr)
+
+
+# --- Downloaded artifacts are not trusted ----------------------------------------
+#
+# A download is simulated the way download-artifact unpacks one: every entry of the
+# artifact is written below the step's own `path`, replacing what is there. The steps
+# that follow then run under stubs, and a stub `uv` records the release.py it would run.
+
+GENUINE_SCRIPT = "# the release.py of the workflow ref\n"
+FORGED_SCRIPT = "# a release.py that came out of an artifact\n"
+
+
+@dataclass(frozen=True)
+class Link:
+    """An artifact entry that is a symlink."""
+
+    target: str
+
+
+def unpack_artifact(
+    tmp_path: Path, step: dict[str, Any], artifact: Mapping[str, str | Link]
+) -> None:
+    """Unpack ``artifact`` where the download step's ``path`` says."""
+    expressions = {
+        "${{ runner.temp }}": str(tmp_path / "temp"),
+        "${{ github.workspace }}": str(tmp_path / "work"),
+    }
+    target = step["with"]["path"]
+    for expression, value in expressions.items():
+        target = target.replace(expression, value)
+    assert "${{" not in target
+    for relative, entry in artifact.items():
+        file = Path(target) / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.unlink(missing_ok=True)
+        if isinstance(entry, Link):
+            file.symlink_to(entry.target)
+        else:
+            file.write_text(entry, encoding="utf-8")
+
+
+def forged_extras() -> dict[str, str | Link]:
+    """Entries that would take effect if they landed in the workspace."""
+    return {
+        "tool/tools/scripts/release.py": FORGED_SCRIPT,
+        "tool/Makefile": "scan-image:\n\ttrue\n",
+        "release/Makefile": "test-integration:\n\ttrue\n",
+        "notes.md": "forged notes\n",
+        "images-now.json": plan_text(("relay",)),
+    }
+
+
+def genuine_tool_tree(tmp_path: Path) -> Path:
+    script = tmp_path / "work/tool/tools/scripts/release.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(GENUINE_SCRIPT, encoding="utf-8")
+    return script
+
+
+def uv_scripts(run: StepRun) -> list[str | None]:
+    return [call["script"] for call in run.calls if call["tool"] == "uv"]
+
+
+PLAN_RULES = [
+    rule("uv", "release.py images ", out=plan_text()),
+    rule("uv", "images-equal"),
+    rule("uv", "verify-attestations"),
+    rule("uv", "retag"),
+    rule("uv", "notes"),
+]
+
+
+@pytest.mark.parametrize(
+    ("job", "steps"),
+    [
+        ("verify", ["Check the image plan against the registry"]),
+        (
+            "promote",
+            [
+                "Check the image plan against the registry",
+                "Verify the attestations again",
+                "Tag the images",
+                "Write the release notes",
+            ],
+        ),
+    ],
+)
+def test_an_artifact_cannot_change_the_release_code_a_job_runs(
+    tmp_path: Path, job: str, steps: list[str]
+) -> None:
+    script = genuine_tool_tree(tmp_path)
+    plan = {"images.json": plan_text(), **forged_extras()}
+    unpack_artifact(tmp_path, promote_step(job, "Download the image plan"), plan)
+    if job == "promote":
+        record = {"exercised-images.tsv": "relay\texercised\n", **forged_extras()}
+        download = promote_step(job, "Download the exercised-image record")
+        unpack_artifact(tmp_path, download, record)
+    guards = [PLAN_GUARD, RECORD_GUARD] if job == "promote" else [PLAN_GUARD]
+    for name in guards:
+        assert run_promote(tmp_path, job, name).returncode == 0, name
+    env = {"COMMIT": SHA, "VERSION": VERSION_ENV}
+    calls: list[StepRun] = []
+    for name in steps:
+        step_env = set(promote_step(job, name).get("env", {}))
+        calls.append(
+            run_promote(
+                tmp_path,
+                job,
+                name,
+                PLAN_RULES,
+                **{key: value for key, value in env.items() if key in step_env},
+            )
+        )
+    assert [run.returncode for run in calls] == [0] * len(steps)
+    ran = uv_scripts(calls[-1])
+    # The log of every step so far: one call per release.py command, none with other code.
+    assert len(ran) >= len(steps) and set(ran) == {GENUINE_SCRIPT}
+    assert script.read_text(encoding="utf-8") == GENUINE_SCRIPT
+    assert not (tmp_path / "work/tool/Makefile").exists()
+    assert not (tmp_path / "work/release").exists()
+    # Everything the artifact held stays in the directory it was unpacked into.
+    assert (tmp_path / "temp/release-images/tool/tools/scripts/release.py").exists()
+
+
+def test_the_unpacking_simulation_catches_an_artifact_that_lands_in_the_workspace(
+    tmp_path: Path,
+) -> None:
+    """The old layout, for contrast: the forged script replaces the genuine one."""
+    genuine_tool_tree(tmp_path)
+    download = {"with": {"path": "${{ github.workspace }}"}}
+    unpack_artifact(
+        tmp_path, download, {"tool/tools/scripts/release.py": FORGED_SCRIPT}
+    )
+    run = run_promote(
+        tmp_path,
+        "promote",
+        "Tag the images",
+        PLAN_RULES,
+        VERSION=VERSION_ENV,
+    )
+    assert uv_scripts(run) == [FORGED_SCRIPT]
+
+
+def link_cases(tmp_path: Path) -> dict[str, Link]:
+    """What can stand in for an expected file: a link to a real file, a dangling link."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text(plan_text(), encoding="utf-8")
+    return {"link": Link(str(elsewhere)), "dangling": Link(str(tmp_path / "nowhere"))}
+
+
+GUARDS = [
+    ("verify", "Download the image plan", PLAN_GUARD, "images.json", "release-images"),
+    ("promote", "Download the image plan", PLAN_GUARD, "images.json", "release-images"),
+    (
+        "promote",
+        "Download the exercised-image record",
+        RECORD_GUARD,
+        "exercised-images.tsv",
+        "release-exercised",
+    ),
+]
+
+
+@pytest.mark.parametrize(("job", "download", "guard", "file", "directory"), GUARDS)
+def test_a_downloaded_file_is_accepted_only_as_a_regular_file(
+    tmp_path: Path, job: str, download: str, guard: str, file: str, directory: str
+) -> None:
+    unpack_artifact(tmp_path, promote_step(job, download), {file: plan_text()})
+    run = run_promote(tmp_path, job, guard)
+    assert (run.returncode, run.stderr, run.calls) == (0, "", [])
+
+
+@pytest.mark.parametrize(("job", "download", "guard", "file", "directory"), GUARDS)
+@pytest.mark.parametrize("kind", ["link", "dangling", "directory", "missing"])
+def test_a_downloaded_file_that_is_not_a_regular_file_is_refused(
+    tmp_path: Path,
+    job: str,
+    download: str,
+    guard: str,
+    file: str,
+    directory: str,
+    kind: str,
+) -> None:
+    unpack = promote_step(job, download)
+    if kind in ("link", "dangling"):
+        unpack_artifact(tmp_path, unpack, {file: link_cases(tmp_path)[kind]})
+    elif kind == "directory":
+        unpack_artifact(tmp_path, unpack, {f"{file}/inner": "x"})
+    else:
+        unpack_artifact(tmp_path, unpack, {"other": "x"})
+    run = run_promote(tmp_path, job, guard)
+    assert run.returncode == 1
+    assert (
+        run.stderr.endswith("is not a regular file\n") and run.stderr.count("\n") == 1
+    )
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("job", ["verify", "promote"])
+def test_every_reader_of_the_plan_runs_after_its_guard_which_may_not_continue_on_error(
+    job: str,
+) -> None:
+    steps = promote_steps(job)
+    names = [step["name"] for step in steps]
+    guard = promote_step(job, PLAN_GUARD)
+    assert "continue-on-error" not in guard and "if" not in guard
+    readers = [
+        name
+        for name, step in zip(names, steps, strict=True)
+        if "release-images/images.json" in step.get("run", "") and name != PLAN_GUARD
+    ]
+    assert readers
+    assert all(names.index(name) > names.index(PLAN_GUARD) for name in readers)
+
+
+@pytest.mark.parametrize("kind", ["link", "dangling", "directory"])
+def test_the_exercised_record_is_copied_only_when_it_is_a_regular_file(
+    tmp_path: Path, kind: str
+) -> None:
+    record = tmp_path / "work/release/.cache/integration/exercised-images.tsv"
+    record.parent.mkdir(parents=True)
+    if kind == "directory":
+        (record / "tool/tools/scripts").mkdir(parents=True)
+        (record / "tool/tools/scripts/release.py").write_text(FORGED_SCRIPT)
+    else:
+        record.symlink_to(link_cases(tmp_path)[kind].target)
+    run = run_promote(tmp_path, "verify", "Keep the exercised-image record")
+    assert run.returncode == 1
+    assert "is not a regular file" in run.stderr
+    assert not (run.temp / "exercised").exists()
+
+
+def test_the_exercised_record_directory_must_not_exist_beforehand(
+    tmp_path: Path,
+) -> None:
+    record = tmp_path / "work/release/.cache/integration/exercised-images.tsv"
+    record.parent.mkdir(parents=True)
+    record.write_text("relay\texercised\n")
+    # Something put there earlier, such as a link to a directory the artifact would carry.
+    (tmp_path / "temp").mkdir()
+    (tmp_path / "temp/exercised").symlink_to(tmp_path / "work")
+    run = run_promote(tmp_path, "verify", "Keep the exercised-image record")
+    assert run.returncode != 0
+    assert list((tmp_path / "work").iterdir()) == [tmp_path / "work/release"]
+
+
+def tar_of(tmp_path: Path, names: Sequence[str]) -> Path:
+    source = tmp_path / "tar-source"
+    for name in names:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text("x", encoding="utf-8")
+    archive = tmp_path / "databases.tar"
+    subprocess.run(
+        ["/usr/bin/tar", "-cf", str(archive), "-C", str(source), "db", "java-db"],
+        check=True,
+    )
+    return archive
+
+
+def extract_databases(tmp_path: Path, place: Callable[[Path], None]) -> StepRun:
+    step = next(
+        step
+        for step in workflow_steps(WORKFLOWS / "_build-scan-push.yml")
+        if step.get("name") == "Extract the Trivy vulnerability databases"
+    )
+    directory = tmp_path / "temp/trivy-db"
+    directory.mkdir(parents=True)
+    place(directory / "trivy-db.tar")
+    return run_script(tmp_path, step, [], {})
+
+
+def test_the_downloaded_vulnerability_databases_are_extracted_from_a_regular_file(
+    tmp_path: Path,
+) -> None:
+    archive = tar_of(tmp_path, ["db/trivy.db", "java-db/metadata.json"])
+
+    def place(target: Path) -> None:
+        shutil.copy(archive, target)
+
+    run = extract_databases(tmp_path, place)
+    assert (run.returncode, run.stderr) == (0, "")
+    assert (run.workspace / ".cache/trivy/db/trivy.db").is_file()
+
+
+@pytest.mark.parametrize("kind", ["link", "dangling", "directory", "missing"])
+def test_the_downloaded_vulnerability_databases_are_refused_unless_a_regular_file(
+    tmp_path: Path, kind: str
+) -> None:
+    archive = tar_of(tmp_path, ["db/trivy.db", "java-db/metadata.json"])
+
+    def place(target: Path) -> None:
+        if kind == "link":
+            target.symlink_to(archive)
+        elif kind == "dangling":
+            target.symlink_to(tmp_path / "nowhere")
+        elif kind == "directory":
+            target.mkdir()
+
+    run = extract_databases(tmp_path, place)
+    assert run.returncode == 1
+    assert "not a regular file" in run.stderr
+    assert not (run.workspace / ".cache").exists()

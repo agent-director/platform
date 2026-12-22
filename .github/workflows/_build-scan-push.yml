@@ -78,6 +78,8 @@ jobs:
             exit 1
           fi
 
+      # The artifact is unpacked into a directory of its own, and only the named file is
+      # read, as a regular file.
       - name: Download the Trivy vulnerability databases
         uses: actions/download-artifact@v8.0.2
         with:
@@ -87,6 +89,10 @@ jobs:
       - name: Extract the Trivy vulnerability databases
         run: |
           set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/trivy-db/trivy-db.tar" || -L "$RUNNER_TEMP/trivy-db/trivy-db.tar" ]]; then
+            echo "the downloaded vulnerability databases are not a regular file" >&2
+            exit 1
+          fi
           mkdir -p .cache/trivy
           tar -xf "$RUNNER_TEMP/trivy-db/trivy-db.tar" -C .cache/trivy
           test -f .cache/trivy/db/trivy.db

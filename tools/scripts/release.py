@@ -470,6 +470,11 @@ def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
     return sorted(tags)
 
 
+def is_newest_release(root: Path, version: str) -> bool:
+    """True when no strict release tag is above ``version``; its own tag may exist."""
+    return all(number <= parse_version(version) for number, _ in version_tags(root))
+
+
 def release_subject(version: str) -> re.Pattern[str]:
     """The squash-merge subject of a release commit: the PR title plus ` (#N)`."""
     return re.compile(rf"chore\(release\): {re.escape(version)}( \(#[0-9]+\))?")
@@ -1729,6 +1734,10 @@ def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> i
         raise ReleaseError(
             f"v{args.version} points at a commit other than {args.commit}"
         )
+    if args.github_output:
+        # Resuming an older version must not make it the Latest release.
+        latest = is_newest_release(root, args.version)
+        write_github_output({"state": state, "latest": "true" if latest else "false"})
     return 0
 
 
@@ -1906,6 +1915,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     state.add_argument("version", type=version_argument)
     state.add_argument("--commit", type=sha_argument, required=True)
+    state.add_argument(
+        "--github-output",
+        action="store_true",
+        help="also append state=<state> and latest=true|false to $GITHUB_OUTPUT",
+    )
     state.set_defaults(run=command_tag_state)
 
     equal = commands.add_parser(

@@ -4343,6 +4343,115 @@ def test_tag_state_arguments_are_usage_errors(arguments: list[str]) -> None:
     assert api.calls == []
 
 
+def tag_state_outputs(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: FakeApi,
+    tags: Sequence[str],
+) -> tuple[int, str, str]:
+    """Run `tag-state --github-output` with local tags; return the exit code, stdout and file."""
+    for name in tags:
+        tag(repo, name)
+    output = repo / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    capsys.readouterr()
+    code = release.main(
+        ["tag-state", "0.0.1", "--commit", RELEASED_COMMIT, "--github-output"],
+        root=repo,
+        runner=api,
+    )
+    written = output.read_text() if output.exists() else ""
+    return code, capsys.readouterr().out, written
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("tags", "latest"),
+    [
+        # No tag at all: the version becomes the newest.
+        ([], "true"),
+        # The version is the highest tag, whether or not its own tag exists locally.
+        (["v0.0.1"], "true"),
+        (["v0.0.1", "v0.0.0"], "true"),
+        # A higher tag exists: resuming this version must not take Latest from it.
+        (["v0.0.1", "v0.0.2"], "false"),
+        (["v0.0.2"], "false"),
+        (["v0.0.1", "v1.0.0"], "false"),
+        # Numeric order, not text order: 0.0.10 is higher than 0.0.9.
+        (["v0.0.1", "v0.0.10"], "false"),
+        # Tags that are not strict release tags never count.
+        (["v0.0.1", "graph-latest"], "true"),
+        (["v0.0.1", "v0.0.2-rc1", "v0.1", "v0.0.2+build", "vnext"], "true"),
+        (["v0.0.1", "v00.0.2", "v0.0.2١"], "true"),
+    ],
+)
+def test_tag_state_reports_whether_the_version_is_the_newest_release(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tags: list[str],
+    latest: str,
+) -> None:
+    code, out, written = tag_state_outputs(repo, monkeypatch, capsys, pointing(), tags)
+    assert (code, out) == (0, "resumable\n")
+    assert written == f"state=resumable\nlatest={latest}\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_reports_the_newest_release_for_an_absent_tag(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, written = tag_state_outputs(
+        repo, monkeypatch, capsys, tag_api(), ["v0.0.9"]
+    )
+    assert (code, out) == (0, "absent\n")
+    assert written == "state=absent\nlatest=false\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    "api", [pointing(released=True), pointing("b" * 40)], ids=["released", "conflict"]
+)
+def test_tag_state_writes_no_output_when_it_refuses(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: FakeApi,
+) -> None:
+    code, _, written = tag_state_outputs(repo, monkeypatch, capsys, api, [])
+    assert (code, written) == (1, "")
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_needs_github_output_for_its_flag(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    capsys.readouterr()
+    code = release.main(
+        ["tag-state", "0.0.1", "--commit", RELEASED_COMMIT, "--github-output"],
+        root=repo,
+        runner=pointing(),
+    )
+    assert code == 1
+    assert "GITHUB_OUTPUT" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_tag_state_without_the_flag_writes_no_output(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = repo / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    code = release.main(
+        ["tag-state", "0.0.1", "--commit", RELEASED_COMMIT],
+        root=repo,
+        runner=pointing(),
+    )
+    assert (code, capsys.readouterr().out, output.exists()) == (0, "resumable\n", False)
+
+
 def write_plan(root: Path, name: str, images: Sequence[dict[str, object]]) -> Path:
     return write_json(root, name, list(images))
 
