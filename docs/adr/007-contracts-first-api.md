@@ -9,7 +9,7 @@ This record currently covers only the toolchain. The rules for the contracts the
 The frontend and the Unified API are built separately, so both need one description of the API that is checked on each side. That description is an OpenAPI 3.1 document assembled from the Pydantic models in `libs/contracts`. Three tools have to work with it:
 
 - a generator that turns the document into TypeScript types for `apps/ui`;
-- a recorder that turns the frontend's Mock Service Worker (MSW) handlers into a Pact contract file, so the mocks and the contract cannot differ;
+- a recorder that turns the frontend's Mock Service Worker (MSW) handlers into a contract file, so the mocks and the contract cannot differ. The file uses the Pact format: a list of example requests with the response expected for each;
 - a verifier that replays the contract file against the FastAPI app. The file is committed, so no Pact broker is needed.
 
 Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compatibility table in the recorder's README lists only MSW 2 for version 4. Its package accepts MSW 2 or newer. `apps/ui` also uses TypeScript 7.0.2, whose main export no longer has the compiler API that type generators call.
@@ -42,15 +42,15 @@ Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `
 
 Two markers drive the merge:
 
-- `x-mock-scenario-key` is a response header that every mock handler sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`.
-- `x-status` is a field on each operation in the OpenAPI document. It is `implemented` when the API has the route, and `planned` when it does not yet.
+- `x-mock-scenario-key` is a response header that every mock handler must set. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`.
+- `x-status` is a field that every operation in the OpenAPI document must carry. It is `implemented` when the API has the route, and `planned` otherwise.
 
 The merge script:
 
 1. Reads fragments in code-unit filename order. It never uses `localeCompare`.
 2. Matches each request path to an OpenAPI path template, trying templates with fewer parameters first. A path that matches nothing is dropped with a warning.
 3. Fails if the operation named in `x-mock-scenario-key` differs from the matched `operationId`.
-4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is one of those chosen for recording.
+4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is one of those chosen for recording. It leaves out routes with a multipart request or a binary response, and any 422 caused by the request body.
 5. Rebuilds each interaction from an allowlist. Request headers: `content-type` and `x-platform-csrf`. Response headers: `content-type`. An empty request body is dropped. `X-Platform-CSRF` is the planned CSRF header. It replaces `X-Requested-With`, which the API checks today.
 6. Writes the description (`GET /api/me -> 200`), the provider state (`getMe:200`), and Pact specification version 3.0.0, replacing what the adapter wrote.
 7. Converts query strings to the version 3 map form.
@@ -58,12 +58,14 @@ The merge script:
 9. Removes identical interactions, fails if two different ones share a description, sorts interactions and object keys, and writes two-space JSON with a trailing newline.
 
 ### Identity headers in provider states
+A provider state names the situation the API must be in before a request is replayed, such as `getMe:200`. A handler in the tests sets it up.
+
 Some interactions need a signed-in caller and some need none. `pact-python` cannot set a header for one interaction: `add_custom_header` applies to every request.
 
 The verifier therefore runs the FastAPI app inside a small ASGI wrapper that exists only in the tests. The handler for each provider state tells the wrapper which identity headers to add. This needs one verifier run and keeps identity headers out of the committed contract. Headers that are the same for every request, such as `Origin` and `X-Platform-CSRF`, can use `add_custom_header`.
 
 ## Spike Results
-The tests ran on 2026-12-21 on macOS arm64 with Node 26.14.0, pnpm 12.27.0, and Python 3.14. All rows are runtime results. The FastAPI test app returned a different UUID, timestamp, and cursor from the recorded ones.
+The tests ran on 2026-12-21 on macOS arm64 with Node 26.14.0, pnpm 12.27.0, and Python 3.14, the version CI uses. All rows are runtime results. The FastAPI test app returned a different UUID, timestamp, and cursor from the recorded ones.
 
 ### Recording and verification
 
@@ -84,7 +86,7 @@ The tests ran on 2026-12-21 on macOS arm64 with Node 26.14.0, pnpm 12.27.0, and 
 | An extra response field fails | Exit 0: Pact ignores it | runtime | Fail |
 | An unmerged fragment verifies | Exit 1 on `x-mock-scenario-key` | runtime | Fail (expected) |
 | Provider-state handlers run inside the test process | Setup and teardown were called for each state, on a thread that `pact-python` starts | runtime | Pass |
-| `pact-python` fits the locked Python dependencies | Resolves for Python 3.11; only `pact-python` and `pact-python-ffi` are new | runtime | Pass |
+| `pact-python` fits the locked Python dependencies | Resolves for Python 3.11, the repository's minimum; only `pact-python` and `pact-python-ffi` are new | runtime | Pass |
 | Example JSON embedded in a `.ts` module type-checks under TypeScript 7 | Exit 0 with the repository `tsconfig.json`; a wrong assignment gives TS2322 | runtime | Pass |
 
 ### Identity per interaction
@@ -163,7 +165,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 
 ### Positive
 - The mocks the frontend develops against are the source of the contract the API is checked against.
-- The contract and the generated types are byte-stable, so a drift check can compare files.
+- The contract and the generated types came out byte-identical in repeated runs on macOS arm64, so a drift check can compare files.
 - No Pact broker and no provider-state endpoint are added to the deployed system.
 
 ### Negative
@@ -175,7 +177,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 **For the MSW handlers:**
 
 - Read request bodies from a clone: `await request.clone().json()` or `.clone().formData()`. The adapter clones the request after the handler has run, so a direct read makes it fail and lose every interaction in that test file. This applies to multipart handlers too. It also happens on MSW 2.15.0, so an older MSW does not help.
-- Set `x-mock-scenario-key` on every response. The merge script depends on it.
+- Record one request per scenario key. Give a 422 caused by the request body a suffix, such as `<operationId>:422.body`, so the merge script can leave it out.
 - Give each test file its own `pactOutDir`, and empty the parent folder before recording. The adapter names its file after the consumer and provider only, so test files that share a folder overwrite each other (read in its source).
 - Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. The default is 200 ms. A slower request is left out of the recording, and only `verifyTest()` fails because of it (read in its source). The tests used 1000 ms.
 - Pass the adapter a silent `logger`; it logs every match by default.
@@ -189,12 +191,13 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 - Make state handlers thread-safe. They run on a different thread from the test.
 - Reproduce nulls exactly. A timestamp recorded as `null` fails if the API returns a value.
 - Check for extra response fields in a separate conformance test between FastAPI and `libs/contracts`.
+- On the first Linux CI run, compare the hashes of the contract and the generated types with a macOS run. When MSW, the adapter, or `pact-python` changes version, repeat the recording and verification checks. When either TypeScript or the generator changes, repeat the type generation checks.
 
 **For the OpenAPI document and type generation:**
 
 - Mark pagination cursors in the document, so the merge script can give them a type match. The tests used a made-up `x-cursor: true`; the real marker, or a field-name rule, is still to be chosen.
 - Set `defaultNonNullable: false`. Otherwise a request field with a default becomes mandatory in TypeScript.
-- Do not declare defaults on response models. With that setting, a response field with a default becomes optional in TypeScript.
+- Do not declare defaults on response models. With that setting, a response field with a default becomes optional in TypeScript. Shared definitions embedded in a response are the exception: there, the UI treats a missing field as its default.
 - Avoid volatile values inside free-form maps. The merge script does not walk `additionalProperties`, so those values must match exactly.
 - Run the generator through the `generate` package script with absolute paths, because the script runs in the package directory.
 - Add the generator and compiler versions to the generated file's header. The default header has no version.
