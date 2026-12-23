@@ -1,5 +1,6 @@
 # One pod that holds every client node of the mock tailnet. tools/scripts/mock_tailnet.py applies it
-# and sets the image with its pull policy, API_ADDRESS and the pod checksum.
+# and sets the image with its pull policy, API_ADDRESS, the API's port in the network policy and
+# the pod checksum.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,6 +70,7 @@ spec:
             httpGet:
               path: /health
               port: health
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /health

@@ -33,7 +33,7 @@ from tests.integration.conftest import (
 from tests.integration.tailnet_client import UNREACHABLE, IngressClient, Tailnet
 from tests.integration.test_smoke import ATTACK_TEXT
 
-# The first test also waits for the ingress, which can take 170 s including the diagnosis.
+# A test that is run alone also waits for the ingress, like the first one below.
 pytestmark = pytest.mark.timeout(300)
 
 ingress_client = tailnet_client.ingress_client
@@ -63,6 +63,34 @@ def submitted_by(response: httpx.Response) -> str:
     """The user that the API took a workflow request from."""
     assert response.status_code == 200, response.text
     return response.json()["user"]
+
+
+def ingress_deployment(integration_env: IntegrationEnvironment) -> Resource:
+    (deployment,) = [
+        resource
+        for resource in integration_env.platform_manifest
+        if resource["kind"] == "Deployment"
+        and resource["spec"]["selector"]["matchLabels"].get("app") == INGRESS_APP
+    ]
+    return deployment
+
+
+# First in this file: on a cluster that is kept, a deploy of a rebuilt image with the same tag leaves
+# the old ingress pod running. The tests below must judge the new image.
+# It also waits for the ingress, which can take 170 s including the diagnosis.
+@pytest.mark.timeout(420)
+def test_ingress_rejoins_after_a_restart(
+    integration_env: IntegrationEnvironment, tailnet_ready: Tailnet
+) -> None:
+    contract = integration_env.contract
+    ingress = ingress_deployment(integration_env)["metadata"]["name"]
+    tailnet_ready.joined.clear()
+    target = (f"deployment/{ingress}", "--namespace", contract.namespace)
+    contract.kubectl("rollout", "restart", *target)
+    # From here on only the new pod exists, so an answer cannot come from the old one.
+    contract.kubectl("rollout", "status", *target, "--timeout=120s")
+    response = tailnet_ready.wait_answer("admin", timeout=60)
+    assert response.status_code == 200, response.text
 
 
 def test_tailnet_login_reaches_the_api(ingress_client: IngressClient) -> None:
@@ -204,30 +232,6 @@ def test_waf_filters_requests_from_the_tailnet(ingress_client: IngressClient) ->
     assert blocked.status_code == 403
     # The API's own 403 carries a JSON detail.
     assert "detail" not in blocked.text
-
-
-def ingress_deployment(integration_env: IntegrationEnvironment) -> Resource:
-    (deployment,) = [
-        resource
-        for resource in integration_env.platform_manifest
-        if resource["kind"] == "Deployment"
-        and resource["spec"]["selector"]["matchLabels"].get("app") == INGRESS_APP
-    ]
-    return deployment
-
-
-def test_ingress_rejoins_after_a_restart(
-    integration_env: IntegrationEnvironment, tailnet_ready: Tailnet
-) -> None:
-    contract = integration_env.contract
-    ingress = ingress_deployment(integration_env)["metadata"]["name"]
-    tailnet_ready.joined.clear()
-    target = (f"deployment/{ingress}", "--namespace", contract.namespace)
-    contract.kubectl("rollout", "restart", *target)
-    # From here on only the new pod exists, so an answer cannot come from the old one.
-    contract.kubectl("rollout", "status", *target, "--timeout=120s")
-    response = tailnet_ready.wait_answer("admin", timeout=60)
-    assert response.status_code == 200, response.text
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,10 @@ import json
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -34,6 +37,7 @@ from scripts.mock_tailnet import (
     MockTailnetError,
     Target,
 )
+from tests.integration.tailnet_client import WITHOUT_ACCESS
 from tests.unit.test_chart_contracts import render
 
 ROOT = Path(__file__).absolute().parents[2]
@@ -41,7 +45,8 @@ MANIFESTS = ROOT / "tests/integration/tailnet"
 SERVER = "https://127.0.0.1:6443"
 NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
 TARGET = Target("apps", "demo")
-API_ADDRESS = "demo-platform-unified-api.apps.svc.cluster.local:8000"
+# Another port than the one in client.yaml.
+API_ADDRESS = "demo-platform-unified-api.apps.svc.cluster.local:18000"
 IMAGE = "ghcr.io/agent-director/caddy-tailscale:test"
 KEY_PREFIX = "hsk" + "ey-auth-"
 
@@ -59,7 +64,11 @@ TLS_SECRET = ("secret", TARGET.namespace, INGRESS["tls"]["secretName"])
 CLIENT_SECRET = ("secret", "mock-tailnet", "tailnet-client-keys")
 CA = ("configmap", "mock-tailnet", "mock-tailnet-ca")
 RECORD = ("namespace", "", "mock-tailnet")
+USERS = [name for name, identity in IDENTITIES.items() if identity.tag is None]
+# One for each client node and one for the ingress.
+KEYS = len(IDENTITIES) + 1
 HEADSCALE = ("deployment", "mock-tailnet", "headscale")
+INGRESS_LABELS = "app=caddy-tailscale,app.kubernetes.io/instance=demo"
 # How long nodes stayed offline after a restart of Headscale in a kind cluster.
 RECONNECTED = timedelta(seconds=18)
 
@@ -90,6 +99,10 @@ class FakeCluster:
         # When the Headscale Deployment became available, and when its container started.
         self.available_since: datetime | None = None
         self.running_since: datetime | None = None
+        # When the ingress container started, and whether its startup probe has passed.
+        self.ingress_since: datetime | None = None
+        self.ingress_started = True
+        self.ingress_stopping = False
 
     def restart_headscale(self) -> None:
         self.available_since = self.running_since = self.now
@@ -144,10 +157,21 @@ class FakeCluster:
                 assert "--ignore-not-found" in rest
                 scope = rest[1] if rest[0] == "--namespace" else ""
                 self.objects.pop((kind, scope, name), None)
+                if (kind, name) == RECORD[::2]:
+                    self.forget_mock()
                 return ""
             case ["rollout" | "logs", *_]:
                 return ""
         raise AssertionError(f"unexpected kubectl call: {arguments}")
+
+    def forget_mock(self) -> None:
+        """The namespace takes Headscale and its volume with it."""
+        self.objects = {
+            key: item for key, item in self.objects.items() if key[1] != RECORD[2]
+        }
+        for listed in (self.users, self.auth_keys, self.nodes):
+            listed.clear()
+        self.available_since = self.running_since = None
 
     def annotations(self, key: tuple[str, str, str]) -> dict[str, str]:
         return self.objects[key]["metadata"].setdefault("annotations", {})
@@ -182,11 +206,12 @@ class FakeCluster:
                 found = {**found, "status": self.headscale_status()}
             return "" if found is None else json.dumps(found)
         if kind == "pod":
-            assert (namespace, option("--selector")) == (
-                "mock-tailnet",
-                "app=headscale",
-            )
-            return json.dumps({"kind": "List", "items": [self.headscale_pod()]})
+            pods = {
+                ("mock-tailnet", "app=headscale"): self.headscale_pod(),
+                ("apps", INGRESS_LABELS): self.ingress_pod(),
+            }
+            pod = pods[namespace, option("--selector")]
+            return json.dumps({"kind": "List", "items": [pod] if pod else []})
         wanted = dict(pair.split("=") for pair in option("--selector").split(","))
         items = [
             item
@@ -215,7 +240,19 @@ class FakeCluster:
             if self.running_since
             else {"waiting": {"reason": "CrashLoopBackOff"}}
         )
-        return {"status": {"containerStatuses": [{"state": state}]}}
+        started = self.running_since is not None
+        container = {"state": state, "started": started}
+        return {"metadata": {}, "status": {"containerStatuses": [container]}}
+
+    def ingress_pod(self) -> Resource | None:
+        if self.ingress_since is None:
+            return None
+        status = {
+            "state": {"running": {"startedAt": kubernetes_time(self.ingress_since)}},
+            "started": self.ingress_started,
+        }
+        metadata = {"deletionTimestamp": "now"} if self.ingress_stopping else {}
+        return {"metadata": metadata, "status": {"containerStatuses": [status]}}
 
     def reported_nodes(self) -> list[Resource]:
         """The node list; no node is online until it had time to reconnect."""
@@ -243,7 +280,7 @@ class FakeCluster:
             case ["preauthkeys", "create", *rest]:
                 key = synthetic_key(len(self.minted))
                 self.minted.append(key)
-                number = len(self.minted)
+                number = max((item["id"] for item in self.auth_keys), default=0) + 1
                 masked = key.rsplit("-", 1)[0] + "-***"
                 self.auth_keys.append({"id": number, "key": masked, "arguments": rest})
                 return json.dumps({"id": number, "key": key})
@@ -407,8 +444,15 @@ def test_up_refuses_ingress_state_that_the_mock_does_not_own(
     fake: FakeCluster, owner: str | None
 ) -> None:
     fake.apply(ingress_claim(owner))
-    with pytest.raises(MockTailnetError, match="demo-platform-tailscale-data"):
+    with pytest.raises(
+        MockTailnetError, match="demo-platform-tailscale-data"
+    ) as caught:
         run_up(fake)
+    # A claim that a pod uses is not removed, so the order matters.
+    assert re.search(
+        f"delete the Deployment labelled {INGRESS_LABELS}.*, then the claim",
+        str(caught.value),
+    )
     assert fake.applied() == []
     assert not any(" delete " in f" {command} " for command in fake.commands())
 
@@ -426,7 +470,7 @@ def test_up_creates_each_user_once(fake: FakeCluster) -> None:
     run_up(fake)
     run_up(fake)
     assert [(user["name"], user["email"]) for user in fake.users] == [
-        (name, f"{name}@kind.test") for name in ("admin", "member", "outsider")
+        (name, f"{name}@kind.test") for name in USERS
     ]
 
 
@@ -438,10 +482,15 @@ def test_up_mints_one_reusable_ephemeral_key_per_node_for_its_owner(
     json_output = ["--output", "json"]
     assert [key["arguments"] for key in fake.auth_keys] == [
         [*common, "--tags", "tag:agent-director", *json_output],
-        [*common, "--user", "1", *json_output],
-        [*common, "--user", "2", *json_output],
-        [*common, "--user", "3", *json_output],
-        [*common, "--tags", "tag:ci-client", *json_output],
+        *(
+            [*common, *owner, *json_output]
+            for name, identity in IDENTITIES.items()
+            for owner in [
+                ["--tags", identity.tag]
+                if identity.tag
+                else ["--user", str(USERS.index(name) + 1)]
+            ]
+        ),
     ]
     assert data(fake.objects[AUTH_SECRET]) == {"TS_AUTHKEY": fake.minted[0]}
     assert data(fake.objects[CLIENT_SECRET]) == dict(
@@ -459,7 +508,7 @@ def test_an_unchanged_second_up_changes_nothing(fake: FakeCluster) -> None:
     fake.calls.clear()
     run_up(fake, now=NOW + timedelta(days=1))
     assert fake.objects == before
-    assert len(fake.minted) == 5
+    assert len(fake.minted) == KEYS
     assert not [
         command
         for command in fake.commands()
@@ -468,17 +517,17 @@ def test_an_unchanged_second_up_changes_nothing(fake: FakeCluster) -> None:
 
 
 @pytest.mark.parametrize(
-    ("age", "minted"), [(timedelta(days=19), 5), (timedelta(days=20), 10)]
+    ("age", "replaced"), [(timedelta(days=19), False), (timedelta(days=20), True)]
 )
 def test_up_replaces_keys_that_are_twenty_days_old(
-    fake: FakeCluster, age: timedelta, minted: int
+    fake: FakeCluster, age: timedelta, replaced: bool
 ) -> None:
     run_up(fake)
     run_up(fake, now=NOW + age)
-    assert len(fake.minted) == minted
+    assert len(fake.minted) == KEYS * (1 + replaced)
     assert (
         data(fake.objects[AUTH_SECRET])["TS_AUTHKEY"]
-        == fake.minted[0 if minted == 5 else 5]
+        == (fake.minted[KEYS if replaced else 0])
     )
 
 
@@ -486,8 +535,8 @@ def test_up_replaces_a_key_that_headscale_no_longer_lists(fake: FakeCluster) -> 
     run_up(fake)
     del fake.auth_keys[0]
     run_up(fake)
-    assert len(fake.minted) == 6
-    assert data(fake.objects[AUTH_SECRET])["TS_AUTHKEY"] == fake.minted[5]
+    assert len(fake.minted) == KEYS + 1
+    assert data(fake.objects[AUTH_SECRET])["TS_AUTHKEY"] == fake.minted[-1]
 
 
 def test_up_replaces_a_key_of_an_earlier_headscale_with_the_same_id(
@@ -497,7 +546,33 @@ def test_up_replaces_a_key_of_an_earlier_headscale_with_the_same_id(
     for key in fake.auth_keys:
         key["key"] = f"{KEY_PREFIX}anotherprefix-***"
     run_up(fake)
-    assert len(fake.minted) == 10
+    assert len(fake.minted) == 2 * KEYS
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "{not json",
+        "[]",
+        "null",
+        '{"TS_AUTHKEY": 1}',
+        '{"TS_AUTHKEY": {}}',
+        '{"TS_AUTHKEY": {"id": [], "created": "2026-12-23T12:00:00+00:00"}}',
+        '{"TS_AUTHKEY": {"id": 1, "created": "yesterday"}}',
+        # A time without a zone cannot be compared.
+        '{"TS_AUTHKEY": {"id": 1, "created": "2026-12-23T12:00:00"}}',
+    ],
+)
+def test_up_replaces_a_key_whose_record_is_damaged(
+    fake: FakeCluster, record: str
+) -> None:
+    run_up(fake)
+    fake.annotations(AUTH_SECRET)[mock_tailnet.ISSUED_KEYS] = record
+    run_up(fake)
+    assert len(fake.minted) == KEYS + 1
+    assert data(fake.objects[AUTH_SECRET])["TS_AUTHKEY"] == fake.minted[-1]
+    run_up(fake)
+    assert len(fake.minted) == KEYS + 1
 
 
 def test_up_restarts_an_existing_ingress_only_for_a_new_key_or_certificate(
@@ -519,6 +594,83 @@ def test_up_restarts_an_existing_ingress_only_for_a_new_key_or_certificate(
     run_up(fake)
     assert fake.commands().count(restart) == 2
     assert not [command for command in fake.commands() if "other-platform" in command]
+
+
+INGRESS_NODE: Resource = {"id": 1, "name": "ingress", "online": True}
+OLD_INGRESS_NODE: Resource = {"id": 2, "name": "ingress"}
+
+
+@pytest.mark.parametrize(
+    ("nodes", "headscale", "ingress", "started", "restarted"),
+    [
+        pytest.param([], 61, 61, True, True, id="no entry"),
+        pytest.param([OLD_INGRESS_NODE], 61, 61, True, True, id="offline entry"),
+        pytest.param([INGRESS_NODE], 61, 61, True, False, id="online"),
+        pytest.param(
+            [OLD_INGRESS_NODE, INGRESS_NODE], 61, 61, True, False, id="old entry left"
+        ),
+        # Living nodes may still be offline, or not listed yet.
+        pytest.param([], 59, 3600, True, False, id="Headscale just restarted"),
+        pytest.param([], None, 3600, True, False, id="Headscale is down"),
+        pytest.param([], 3600, 59, True, False, id="ingress just started"),
+        pytest.param([], 3600, 200, False, False, id="ingress still starting"),
+        pytest.param([], 3600, None, True, False, id="no ingress pod"),
+    ],
+)
+def test_up_restarts_an_ingress_only_when_its_node_is_lost(
+    fake: FakeCluster,
+    nodes: list[Resource],
+    headscale: int | None,
+    ingress: int | None,
+    started: bool,
+    restarted: bool,
+) -> None:
+    def before(seconds: int | None) -> datetime | None:
+        return None if seconds is None else now - timedelta(seconds=seconds)
+
+    now = NOW + timedelta(days=1)
+    run_up(fake)
+    fake.apply(ingress_deployment())
+    fake.nodes = copy.deepcopy(nodes)
+    fake.available_since = fake.running_since = before(headscale)
+    fake.ingress_since, fake.ingress_started = before(ingress), started
+    fake.calls.clear()
+    run_up(fake, now=now)
+    commands = fake.commands()
+    restarts = [
+        index
+        for index, command in enumerate(commands)
+        if command.startswith("rollout restart")
+    ]
+    assert len(restarts) == int(restarted)
+    # The new pod must find the current policies, key and certificate.
+    assert all(
+        index < restart
+        for restart in restarts
+        for index, command in enumerate(commands)
+        if command.startswith("apply")
+    )
+
+
+def test_up_leaves_an_ingress_alone_that_is_being_replaced(fake: FakeCluster) -> None:
+    run_up(fake)
+    fake.apply(ingress_deployment())
+    fake.ingress_since, fake.ingress_stopping = NOW, True
+    run_up(fake, now=NOW + timedelta(hours=1))
+    assert not [line for line in fake.commands() if line.startswith("rollout restart")]
+
+
+def test_a_failed_restart_of_a_lost_ingress_is_repeated(fake: FakeCluster) -> None:
+    run_up(fake)
+    fake.apply(ingress_deployment())
+    fake.ingress_since = NOW
+    fake.replies["rollout restart"] = lambda: subprocess.CompletedProcess([], 1, "", "")
+    with pytest.raises(MockTailnetError):
+        run_up(fake, now=NOW + timedelta(hours=1))
+    fake.replies.clear()
+    fake.calls.clear()
+    run_up(fake, now=NOW + timedelta(hours=1))
+    assert any(line.startswith("rollout restart") for line in fake.commands())
 
 
 def test_an_ingress_restart_that_failed_is_repeated(fake: FakeCluster) -> None:
@@ -621,11 +773,11 @@ def test_waiting_commands_take_any_namespace_and_outlast_their_own_timeout(
         "delete namespace mock-tailnet --ignore-not-found --timeout 180s"
     )
     assert fake.timeouts[-1] > 180
-    cluster.wait_rollout("ingress", "apps", timeout=60)
+    cluster.wait_rollout("ingress", "apps")
     assert fake.commands()[-1] == (
-        "rollout status deployment/ingress --namespace apps --timeout 60s"
+        "rollout status deployment/ingress --namespace apps --timeout 300s"
     )
-    assert fake.timeouts[-1] > 60
+    assert fake.timeouts[-1] > 300
 
 
 def test_a_changed_policy_changes_the_headscale_pod_template(
@@ -723,8 +875,7 @@ def test_down_removes_the_ingress_first_and_the_namespace_last(
         "delete namespace mock-tailnet --ignore-not-found --timeout 180s"
     )
     assert all(" --namespace apps " in command for command in commands[:-1])
-    left = {key for key in fake.objects if key[1] != "mock-tailnet"}
-    assert left == {
+    assert fake.objects.keys() == {
         ("deployment", "apps", "other-platform-caddy-tailscale"),
         ("persistentvolumeclaim", "apps", "other-platform-tailscale-data"),
         ("secret", "apps", "tailscale-auth"),
@@ -781,7 +932,13 @@ def test_up_installs_the_mock_again_after_down(fake: FakeCluster) -> None:
     fake.apply(ingress_deployment())
     fake.apply(ingress_claim())
     assert run_down(fake) == 0
+    assert fake.objects == {}
+    first = list(fake.minted)
     run_up(fake, Target("elsewhere", "demo"))
+    assert [user["name"] for user in fake.users] == USERS
+    assert len(fake.minted) == 2 * len(first)
+    stored = fake.objects[("secret", "elsewhere", INGRESS["secretName"])]
+    assert data(stored)["TS_AUTHKEY"] not in first
 
 
 # The rendered ingress
@@ -949,6 +1106,14 @@ def test_check_render_refuses_an_import_among_the_tailscale_settings(
         mock_tailnet.check_render(documents)
 
 
+def test_check_render_refuses_a_second_container() -> None:
+    documents, _, deployment = rendered_ingress()
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    containers.append({"name": "sidecar", "image": "sidecar"})
+    with pytest.raises(MockTailnetError, match="one container, not 2"):
+        mock_tailnet.check_render(documents)
+
+
 @pytest.mark.parametrize("change", ["secret", "literal", "per-host", "missing"])
 def test_check_render_refuses_another_source_of_the_key(change: str) -> None:
     documents, _, deployment = rendered_ingress()
@@ -969,13 +1134,17 @@ def test_check_render_refuses_another_source_of_the_key(change: str) -> None:
     assert synthetic_key(1) not in str(caught.value)
 
 
-@pytest.mark.parametrize("change", ["secret", "missing"])
+@pytest.mark.parametrize("change", ["secret", "missing", "no mounts", "no volumes"])
 def test_check_render_refuses_another_certificate(change: str) -> None:
     documents, _, deployment = rendered_ingress()
     volumes = deployment["spec"]["template"]["spec"]["volumes"]
     (volume,) = [item for item in volumes if item["name"] == "tls"]
     if change == "secret":
         volume["secret"]["secretName"] = "other-certificate"
+    elif change == "no mounts":
+        del deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    elif change == "no volumes":
+        del deployment["spec"]["template"]["spec"]["volumes"]
     else:
         volumes.remove(volume)
     with pytest.raises(MockTailnetError, match=INGRESS["tls"]["secretName"]):
@@ -1077,6 +1246,12 @@ def test_clients_sets_image_pull_policy_api_address_and_checksum_together(
     assert container["imagePullPolicy"] == "IfNotPresent"
     environment = {entry["name"]: entry.get("value") for entry in container["env"]}
     assert environment["API_ADDRESS"] == API_ADDRESS
+    policy = fake.objects[("networkpolicy", "mock-tailnet", "tailnet-client")]
+    shipped = manifest("client.yaml", "NetworkPolicy")["spec"]["egress"]
+    assert policy["spec"]["egress"] == [
+        *shipped[:-1],
+        {**shipped[-1], "ports": [{"protocol": "TCP", "port": 18000}]},
+    ]
     assert pod_annotations(deployment)
     config = fake.objects[("configmap", "mock-tailnet", "tailnet-client-config")]
     assert config["data"]["Caddyfile"] == (MANIFESTS / "client.Caddyfile").read_text()
@@ -1332,6 +1507,8 @@ def test_a_failed_ordinary_command_shows_its_redacted_error(fake: FakeCluster) -
 def test_diagnose_redacts_and_survives_a_broken_cluster(
     fake: FakeCluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    run_up(fake)
+    fake.calls.clear()
     tailscale_key = "tsk" + "ey-auth-abc123-DEF_456"
     text = f'login with {synthetic_key(1)} and "{tailscale_key}", then ready\n'
     fake.replies["logs"] = lambda: subprocess.CompletedProcess([], 0, text, "")
@@ -1346,7 +1523,30 @@ def test_diagnose_redacts_and_survives_a_broken_cluster(
     assert "refused" in output
     logs = [command for command in fake.commands() if command.startswith("logs")]
     assert len(logs) == 3 and all("--tail 60" in command for command in logs)
-    assert sum("--namespace apps" in command for command in logs) == 1
+    (ingress,) = [command for command in logs if "--namespace apps" in command]
+    assert f"--selector {INGRESS_LABELS} " in ingress
+
+
+@pytest.mark.parametrize("state", ["foreign claim", "other namespace", "unreadable"])
+def test_diagnose_shows_no_log_of_an_ingress_outside_the_mock(
+    fake: FakeCluster, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    """The log of an ingress in a real tailnet names its nodes and its login URL."""
+    base = ["--context", "kind-demo", "--namespace", "apps"]
+    if state == "foreign claim":
+        fake.apply(ingress_claim())
+        assert mock_tailnet.main(["up", *base, "--release", "demo"], runner=fake) == 1
+    elif state == "other namespace":
+        run_up(fake, Target("elsewhere", "demo"))
+    else:
+        fake.replies["get namespace"] = lambda: subprocess.CompletedProcess(
+            [], 1, "", "connection refused"
+        )
+    fake.calls.clear()
+    assert mock_tailnet.main(["diagnose", *base], runner=fake) == 0
+    logs = [command for command in fake.commands() if command.startswith("logs")]
+    assert len(logs) == 2 and not [line for line in logs if "--namespace apps" in line]
+    assert "--- Ingress log" in capsys.readouterr().out
 
 
 # probe
@@ -1534,6 +1734,28 @@ def test_port_forward_reports_a_child_that_exits(
     assert key not in str(caught.value)
 
 
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_ends_the_script_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signum: signal.Signals
+) -> None:
+    started = tmp_path / "started"
+    fake_kubectl(
+        tmp_path, monkeypatch, f"touch {shlex.quote(str(started))}; exec sleep 30"
+    )
+    process = subprocess.Popen(
+        [sys.executable, mock_tailnet.__file__, "down", "--context", "kind-demo"],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 60
+    while not started.exists():
+        assert time.monotonic() < deadline and process.poll() is None
+        time.sleep(0.05)
+    process.send_signal(signum)
+    _, error = process.communicate(timeout=30)
+    assert (process.returncode, error) == (128 + signum, "")
+
+
 # The manifests
 
 
@@ -1629,24 +1851,31 @@ def test_listeners_nodes_and_keys_match_the_identities() -> None:
     }
 
 
-def test_only_the_outsider_is_missing_from_the_policy() -> None:
+def test_only_identities_without_access_are_missing_from_the_policy() -> None:
     policy = json.loads((MANIFESTS / "policy.hujson").read_text())
-    (grant,) = policy["grants"]
-    members = {
-        login
-        for source in grant["src"]
-        for login in policy["groups"].get(source, [source])
-    }
+
+    def members(grant: Resource) -> set[str]:
+        return {
+            login
+            for source in grant["src"]
+            for login in policy["groups"].get(source, [source])
+        }
+
+    # Other grants give an application capability, not network access.
+    (network,) = [grant for grant in policy["grants"] if "ip" in grant]
     identities = {
         identity.tag or identity.login: name for name, identity in IDENTITIES.items()
     }
-    assert {name for who, name in identities.items() if who not in members} == {
-        "outsider"
+    denied = {name for who, name in identities.items() if who not in members(network)}
+    assert denied == WITHOUT_ACCESS and "outsider" in denied
+    for grant in policy["grants"]:
+        assert IDENTITIES["outsider"].login not in members(grant)
+        assert members(grant) <= identities.keys()
+    assert network["dst"] == ["tag:agent-director"] and network["ip"] == ["tcp:443"]
+    assert set(policy["tagOwners"]) == {
+        "tag:agent-director",
+        *(identity.tag for identity in IDENTITIES.values() if identity.tag),
     }
-    assert "outsider" not in json.dumps(policy)
-    assert members <= identities.keys()
-    assert grant["dst"] == ["tag:agent-director"] and grant["ip"] == ["tcp:443"]
-    assert set(policy["tagOwners"]) == {"tag:agent-director", "tag:ci-client"}
     assert overlay()["adminAllowlist"] == [IDENTITIES["admin"].login]
 
 
@@ -1690,6 +1919,8 @@ def test_pods_run_with_the_ingress_security_settings(name: str) -> None:
         "capabilities": {"drop": ["ALL"]},
     }
     assert container["resources"].keys() == {"requests", "limits"}
+    # Every deploy waits for these pods; the default interval is 10 s.
+    assert container["readinessProbe"]["periodSeconds"] == 2
 
 
 def pods(app: str) -> Resource:

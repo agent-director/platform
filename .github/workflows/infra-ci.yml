@@ -47,7 +47,7 @@ jobs:
           restore-keys: |
             nx-cache-${{ runner.os }}-
 
-      # Compiled packages only: the Go modules download in seconds, and a cache of them would be larger than this one.
+      # Compiled packages only: the Go modules download in seconds, while compiling them takes over a minute.
       # A step of its own, because the kind job restores the shared cache by its exact path list.
       - name: Cache Go build results
         uses: actions/cache@v6.1.0

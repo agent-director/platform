@@ -938,6 +938,148 @@ def platform_chart_harness(mock_harness: ScriptHarness) -> ScriptHarness:
     return mock_harness
 
 
+def tool_commands(harness: ScriptHarness) -> list[str]:
+    """The commands that reach a cluster or read a chart, without what differs between runs."""
+    text = "\n".join(harness.commands).replace(str(harness.root), "ROOT")
+    text = re.sub(r"(verify|private-values|substrate-values)\.\w{8}", r"\1.TEMP", text)
+    text = re.sub(r"(?<= --version )\S+", "VERSION", text)
+    text = text.replace(
+        "kubectl --context kind-owned-unit --request-timeout=15s ", "kubectl "
+    )
+    # Both sides of a pipe start at once, so the order in the log varies.
+    return sorted(re.findall(r"(?m)^(?:kubectl|helm|kind) .*$", text))
+
+
+def normal_deploy_commands() -> list[str]:
+    """What ``tool_commands`` shows for a full deploy with a real tailnet and without the mock."""
+    pull = "image.pullPolicy=IfNotPresent"
+    cluster = (
+        "--timeout 600s --kube-context kind-owned-unit"
+        " --kubeconfig ROOT/.cache/clusters/owned-unit/kubeconfig"
+    )
+    platform = " ".join(
+        [
+            "release-unit charts/platform --namespace platform-unit",
+            *(
+                f"--set {component}.image.tag=local"
+                for component in ("workers", "unifiedApi", "frontend", "caddyTailscale")
+            ),
+            "--set workers.substrateNamespace=substrate-unit",
+            "--set rustfs.substrateNamespace=substrate-unit",
+            "-f charts/platform/values-kind.yaml",
+            *(
+                f"--set {component}.{pull}"
+                for component in ("unifiedApi", "frontend", "workers", "caddyTailscale")
+            ),
+            "-f ROOT/.cache/deploy/private-values.TEMP",
+            "--set-string caddyTailscale.tailnet=real.example.ts.net",
+            "--set workers.substratePort=50051 --set temporal.enabled=true",
+            "--set temporalDev.enabled=false --set workers.enabled=true",
+        ]
+    )
+    substrate = "--namespace substrate-unit " + " ".join(
+        f"--set {component}.{pull}"
+        for component in ("ateapi", "atecontroller", "objectstorePlugin")
+    )
+    psql = (
+        "bash -c IFS= read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=require"
+        ' PGCONNECT_TIMEOUT=5; export PGOPTIONS="-c statement_timeout=5000 -c'
+        ' lock_timeout=5000"; exec psql --host "$1" --port "$2" --username "$3" --dbname "$4"'
+        ' --no-psqlrc --tuples-only --no-align --command "SELECT 1" readiness'
+        " release-unit-db 5432 platform_test"
+    )
+    credentials = "release-unit-db.credentials.postgresql.acid.zalan.do"
+    databases = [
+        ("platform", "platform"),
+        ("agent-substrate", "agent_substrate"),
+        ("temporal", "temporal"),
+        ("temporal", "temporal_visibility"),
+    ]
+    releases = [
+        ("provider-unit", "provider-release-unit"),
+        ("platform-unit", "release-unit"),
+        ("substrate-unit", "substrate-release-unit"),
+    ]
+    verify = "kubectl --kubeconfig ROOT/.cache/clusters/owned-unit/verify.TEMP --context kind-owned-unit"
+    return sorted(
+        [
+            "kubectl config view --minify -o jsonpath={.clusters[0].cluster.server}",
+            "kubectl get namespace kube-system -o jsonpath={.metadata.uid}",
+            "kind get kubeconfig --name owned-unit",
+            f"{verify} --request-timeout=15s get namespace kube-system -o jsonpath={{.metadata.uid}}",
+            f"{verify} config view --minify -o jsonpath={{.clusters[0].cluster.server}}",
+            f"kubectl {MOCK_LOOKUP}",
+            (
+                f"helm template substrate-release-unit charts/agent-substrate {substrate}"
+                " --set platformNamespace=platform-unit --show-only templates/deployment-ateapi.yaml"
+            ),
+            f"helm template {platform}",
+            (
+                "helm upgrade --install provider-release-unit postgres-operator"
+                " --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
+                " --version VERSION --namespace provider-unit --create-namespace"
+                f" -f charts/postgres-operator-values.yaml --wait {cluster}"
+            ),
+            "kubectl wait --for=condition=Established crd/postgresqls.acid.zalan.do --timeout 600s",
+            "kubectl create namespace platform-unit --dry-run=client -o json",
+            # The two namespaces and the Secret tailscale-auth.
+            *["kubectl apply -f -"] * 3,
+            f"helm upgrade --install {platform} --wait --wait-for-jobs {cluster}",
+            (
+                "kubectl wait --for=create postgresql/release-unit-db --namespace platform-unit"
+                " --timeout 600s"
+            ),
+            *(
+                command
+                for user, database in databases
+                for command in (
+                    *[
+                        f"kubectl get secret {user}.{credentials} --namespace platform-unit -o json"
+                    ]
+                    * 2,
+                    (
+                        "kubectl get pods --namespace platform-unit"
+                        " --selector cluster-name=release-unit-db,spilo-role=master -o json"
+                    ),
+                    f"kubectl exec --namespace platform-unit -i db-unit -- {psql} {database}",
+                )
+            ),
+            "kubectl get configmap kube-root-ca.crt --namespace platform-unit -o json",
+            # The first reads the trust settings, the second copies them.
+            *[
+                "kubectl get configmap release-unit-db-trust --namespace platform-unit -o json"
+            ]
+            * 2,
+            "kubectl create namespace substrate-unit --dry-run=client -o json",
+            (
+                "kubectl get secret release-unit-platform-rustfs-auth --namespace platform-unit"
+                " -o json"
+            ),
+            f"kubectl get secret agent-substrate.{credentials} --namespace platform-unit -o json",
+            *["kubectl apply --namespace substrate-unit -f -"] * 3,
+            (
+                "helm upgrade --install substrate-release-unit charts/agent-substrate"
+                f" -f ROOT/.cache/deploy/substrate-values.TEMP {substrate}"
+                f" --set ateapi.service.port=50051 --wait {cluster}"
+            ),
+            *(
+                command
+                for namespace, release in releases
+                for command in (
+                    (
+                        f"kubectl get deployments --namespace {namespace}"
+                        f" --selector app.kubernetes.io/instance={release} -o json"
+                    ),
+                    (
+                        f"kubectl rollout status deployment/controller-unit --namespace {namespace}"
+                        " --timeout 600s"
+                    ),
+                )
+            ),
+        ]
+    )
+
+
 @pytest.mark.parametrize("value", [None, "", "false"])
 def test_deploy_without_the_mock_only_looks_for_an_installed_one(
     harness: ScriptHarness, value: str | None
@@ -951,8 +1093,7 @@ def test_deploy_without_the_mock_only_looks_for_an_installed_one(
     assert mock_commands(harness) == [
         f"kubectl --context kind-owned-unit --request-timeout=15s {MOCK_LOOKUP}"
     ]
-    upgrade = only_command(harness, PLATFORM_UPGRADE)
-    assert "--set-string caddyTailscale.tailnet=real.example.ts.net" in upgrade
+    assert tool_commands(harness) == normal_deploy_commands()
     assert any('name:"tailscale-auth"' in line for line in harness.commands)
     assert "synthetic-auth-value" not in "\n".join(
         [*harness.commands, result.stdout, result.stderr]

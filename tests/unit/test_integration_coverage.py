@@ -11,7 +11,6 @@ import copy
 import difflib
 import json
 import re
-import shlex
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -186,10 +185,15 @@ def is_generated(values_file: str) -> bool:
 
 
 def recorded_upgrade(commands: Sequence[str], chart: str) -> Upgrade | None:
-    """The recorded ``helm upgrade`` of ``charts/<chart>``, or None when there is none."""
+    """The recorded ``helm upgrade`` of ``charts/<chart>``, or None when there is none.
+
+    A command is the line the fake ``helm`` logged: the arguments after the shell removed its
+    quotes, joined by blanks. Splitting at blanks restores them; ``shlex`` would strip quotes
+    and backslashes that belong to a value.
+    """
     recorded = [
         words
-        for words in map(shlex.split, commands)
+        for words in map(str.split, commands)
         if words[:2] == ["helm", "upgrade"] and f"charts/{chart}" in words
     ]
     if not recorded:
@@ -400,11 +404,32 @@ def test_the_integration_run_covers_every_default_object(commands: list[str]) ->
     assert not problems, report(problems)
 
 
+# What helm template answers differently than an install: the cluster's API versions, and
+# whether the release exists. ``lookup`` is not listed: it returns nothing without a cluster,
+# and the templates that use it must render the same objects either way.
+RENDER_DEPENDENT = re.compile(r"\.Capabilities\b|\.Release\.Is(?:Upgrade|Install)\b")
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ('{{ if .Capabilities.APIVersions.Has "x/v1" }}', True),
+        ("{{ if $.Capabilities.KubeVersion.Minor }}", True),
+        ("{{- if .Release.IsUpgrade }}", True),
+        ("{{ if not $.Release.IsInstall }}", True),
+        ('{{ lookup "v1" "Secret" .Release.Namespace "x" }}', False),
+        ("{{ .Release.Name }}-{{ .Release.Service }}", False),
+    ],
+)
+def test_the_cluster_dependent_template_names_are_found(text: str, found: bool) -> None:
+    assert bool(RENDER_DEPENDENT.search(text)) is found
+
+
 def test_no_chart_template_depends_on_the_cluster_it_is_rendered_for() -> None:
     """The guard renders without a cluster, so such a template would escape it."""
     templates = REPO_ROOT.glob("charts/*/templates/**/*.*")
     assert [
-        str(path) for path in templates if ".Capabilities" in path.read_text()
+        str(path) for path in templates if RENDER_DEPENDENT.search(path.read_text())
     ] == []
 
 
@@ -486,6 +511,21 @@ def test_guard_names_the_list_for_an_unknown_generated_values_file() -> None:
     command = f"helm upgrade p charts/platform -f {GENERATED_DIRECTORY}new.Ab12"
     with pytest.raises(AssertionError, match="GENERATED_VALUES"):
         recorded_upgrade([command], "platform")
+
+
+def test_guard_keeps_quotes_and_backslashes_of_the_recorded_values() -> None:
+    """The log holds the words after the shell removed its quotes, so none is left to strip."""
+    command = (
+        'helm upgrade p charts/platform --namespace n --set-json x=["age1"] '
+        r"--set y=a\,b --set-string z=it's"
+    )
+    upgrade = recorded_upgrade([command], "platform")
+    assert upgrade is not None
+    assert upgrade.values == (
+        *("--set-json", 'x=["age1"]'),
+        *("--set", r"y=a\,b"),
+        *("--set-string", "z=it's"),
+    )
 
 
 def test_guard_reports_a_new_workload_that_the_kind_values_disable(

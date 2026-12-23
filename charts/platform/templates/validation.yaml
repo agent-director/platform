@@ -41,8 +41,12 @@
 {{- fail (printf "caddyConfig has another `tls` directive next to the required `tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key` line (%d tls tokens with an argument, %d of them that line); remove it. A bare `tls`, as in `transport http { tls }`, is allowed, but a `tls` token followed by an argument counts wherever it stands, also quoted or inside a one-line block" $tlsWithArgument $tlsExact) }}
 {{- end }}
 {{- end }}
-{{- /* Caddy answers a path without a handler with an empty 200, and a respond, redir or rewrite can answer before the proxy, so only the shipped block shows that a Ready pod has joined its tailnet. Any other mention of /ready could bypass it. */}}
 {{- $node := include "platform.tailscaleHostname" . }}
+{{- /* A site that binds another node, or none, is never served on this pod's tailnet node, so /ready could not succeed. The line must be exactly the one the shipped config has; an inline comment, trailing blanks and a CR are tolerated. */}}
+{{- if not (regexMatch (printf `(?m)^[ \t]*bind tailscale/%s(?:[ \t]+#.*)?[ \t\r]*$` (regexQuoteMeta $node)) $caddyfile) }}
+{{- fail (printf "caddyConfig has no `bind tailscale/%s` line; add it to the site block, or the site is not served on this pod's tailnet node and the pod never becomes Ready" $node) }}
+{{- end }}
+{{- /* Caddy answers a path without a handler with an empty 200, and a respond, redir or rewrite can answer before the proxy, so only the shipped block shows that a Ready pod has joined its tailnet. Any other mention of /ready could bypass it. */}}
 {{- $host := regexQuoteMeta (printf "%s.%s" $node .Values.caddyTailscale.tailnet) }}
 {{- $ready := printf `(?m)^[ \t]*:8080 \{[^{}]*^[ \t]*handle /ready \{\s+reverse_proxy http://%s:80 \{\s+header_up Host %s\s+transport tailscale %s\s+handle_response \{\s+respond 200\s+\}\s+\}\s+\}` $host $host (regexQuoteMeta $node) }}
 {{- if or (not (regexMatch $ready $caddyfile)) (ne (len (regexFindAll `/ready` $caddyfile -1)) 1) }}

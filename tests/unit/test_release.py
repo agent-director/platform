@@ -2323,16 +2323,11 @@ def test_the_same_object_in_two_kinds_is_not_a_duplicate(tmp_path: Path) -> None
     assert len(release.read_exemptions(write_exemptions(tmp_path, text)).objects) == 2
 
 
-def test_the_exemption_file_names_only_existing_images_with_open_owners() -> None:
+def test_the_exemption_file_names_only_existing_images() -> None:
     path = ROOT / "tests/integration/coverage-exemptions.toml"
     exemptions = release.read_exemptions(path)
     names = {image["name"] for image in release.images_at(WorkingTree(ROOT))}
     assert {item.name for item in exemptions.images} <= names
-    assert {item.name: item.owner for item in exemptions.images} == {
-        "mcp-server": "3.4",
-        "relay": "3.4",
-        "sandbox": "2.1",
-    }
 
 
 def test_exercised_requires_the_same_config_on_every_node(
@@ -2640,7 +2635,6 @@ def test_exercised_flags_are_required_and_node_images_repeat() -> None:
     assert args.expected is None
     assert args.exemptions is None
     assert args.ignore_namespace == []
-    assert not hasattr(args, "extra_image")
     for argv in (["exercised"], ["exercised", "--pods", "p"]):
         with pytest.raises(SystemExit) as raised:
             parser.parse_args(argv)

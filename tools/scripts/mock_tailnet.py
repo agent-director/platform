@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -181,10 +181,11 @@ class Cluster:
             raise MockTailnetError(f"{command} failed: {detail}") from None
         return result.stdout
 
-    def get(self, *arguments: str, secret: bool = False) -> dict[str, Any] | None:
-        text = self.run(
-            "get", *arguments, "--ignore-not-found", "-o", "json", secret=secret
-        )
+    def get(
+        self, *arguments: str, timeout: float = COMMAND_TIMEOUT, secret: bool = False
+    ) -> dict[str, Any] | None:
+        options = ("--ignore-not-found", "-o", "json")
+        text = self.run("get", *arguments, *options, timeout=timeout, secret=secret)
         return parse_json(text, f"kubectl get {arguments[0]}") if text.strip() else None
 
     def find(self, kind: str, namespace: str, selector: str) -> list[dict[str, Any]]:
@@ -204,9 +205,7 @@ class Cluster:
             secret=secret,
         )
 
-    def wait_rollout(
-        self, name: str, namespace: str, timeout: float = ROLLOUT_TIMEOUT
-    ) -> None:
+    def wait_rollout(self, name: str, namespace: str) -> None:
         self.run(
             "rollout",
             "status",
@@ -214,8 +213,8 @@ class Cluster:
             "--namespace",
             namespace,
             "--timeout",
-            f"{timeout:.0f}s",
-            timeout=timeout + COMMAND_TIMEOUT,
+            f"{ROLLOUT_TIMEOUT:.0f}s",
+            timeout=ROLLOUT_TIMEOUT + COMMAND_TIMEOUT,
         )
 
     def delete(
@@ -416,6 +415,10 @@ def check_render(documents: Iterable[Any]) -> str:
         )
     values = ingress_values()
     pod = deployments[0]["spec"]["template"]["spec"]
+    if len(pod["containers"]) != 1:
+        raise MockTailnetError(
+            f"The rendered ingress must have one container, not {len(pod['containers'])}"
+        )
     (container,) = pod["containers"]
 
     # Counts mentions like the chart's templates/validation.yaml: a quoted name, a one-line block
@@ -464,12 +467,12 @@ def check_render(documents: Iterable[Any]) -> str:
         )
     mounts = {
         mount["name"]
-        for mount in container["volumeMounts"]
+        for mount in container.get("volumeMounts") or []
         if mount["mountPath"] == "/etc/caddy/tls"
     }
     certificates = [
         (volume.get("secret") or {}).get("secretName")
-        for volume in pod["volumes"]
+        for volume in pod.get("volumes") or []
         if volume["name"] in mounts
     ]
     if certificates != [values["tls"]["secretName"]]:
@@ -521,12 +524,19 @@ def delete_node(cluster: Cluster, node_id: int) -> None:
     headscale(cluster, "nodes", "delete", "--identifier", str(node_id), "--force")
 
 
-def delete_offline_nodes(cluster: Cluster) -> None:
-    """Remove entries of dead nodes, which would keep their DNS name from a successor."""
-    names = (ingress_values()["hostname"], *IDENTITIES)
+def delete_offline_nodes(cluster: Cluster) -> bool:
+    """Remove entries of dead nodes, which would keep their DNS name from a successor.
+
+    Return whether the ingress is online.
+    """
+    ingress = ingress_values()["hostname"]
+    ingress_online = False
     for node in list_nodes(cluster, ""):
-        if node["name"].startswith(names) and not node.get("online", False):
+        if node.get("online", False):
+            ingress_online |= node["name"].startswith(ingress)
+        elif node["name"].startswith((ingress, *IDENTITIES)):
             delete_node(cluster, node["id"])
+    return ingress_online
 
 
 def ensure_users(cluster: Cluster) -> dict[str, int]:
@@ -574,7 +584,9 @@ def ensure_keys(
     stored = cluster.get("secret", name, "--namespace", namespace, secret=True)
     data = secret_data(stored)
     annotations = (stored or {}).get("metadata", {}).get("annotations") or {}
-    issued = parse_json(annotations.get(ISSUED_KEYS, "{}"), f"Annotation of {name}")
+    issued: Any = None
+    with suppress(ValueError):
+        issued = json.loads(annotations.get(ISSUED_KEYS, "{}"))
     # A listed key ends in ***. Ids start again at 1 in a new Headscale, so the id is not enough.
     known = {
         key["id"]: key["key"].removesuffix("***")
@@ -582,15 +594,13 @@ def ensure_keys(
     }
 
     def usable(field: str) -> bool:
-        if field not in data or field not in issued:
+        try:
+            prefix = known[issued[field]["id"]]
+            age = now - datetime.fromisoformat(issued[field]["created"])
+            return bool(prefix) and data[field].startswith(prefix) and age < KEY_REUSE
+        except (KeyError, TypeError, ValueError):
+            # No record, or a damaged one: a new key is always safe.
             return False
-        prefix = known.get(issued[field]["id"])
-        created = datetime.fromisoformat(issued[field]["created"])
-        return (
-            bool(prefix)
-            and data[field].startswith(prefix)
-            and now - created < KEY_REUSE
-        )
 
     keys: dict[str, str] = {}
     records: dict[str, Any] = {}
@@ -733,9 +743,11 @@ def ensure_certificate(
 # Commands
 
 
-def recorded_target(cluster: Cluster) -> Target | None:
+def recorded_target(
+    cluster: Cluster, timeout: float = COMMAND_TIMEOUT
+) -> Target | None:
     """The release the installed mock belongs to; None when it is not installed."""
-    namespace = cluster.get("namespace", NAMESPACE)
+    namespace = cluster.get("namespace", NAMESPACE, timeout=timeout)
     if namespace is None:
         return None
     annotations = namespace["metadata"].get("annotations") or {}
@@ -759,8 +771,12 @@ def ingress_claims(cluster: Cluster, namespace: str, release: str | None) -> lis
     ]
 
 
+def ingress_selector(release: str) -> str:
+    return f"app={INGRESS_APP},app.kubernetes.io/instance={release}"
+
+
 def ingress_deployments(cluster: Cluster, target: Target) -> list[str]:
-    selector = f"app={INGRESS_APP},app.kubernetes.io/instance={target.release}"
+    selector = ingress_selector(target.release)
     return [
         deployment["metadata"]["name"]
         for deployment in cluster.find("deployment", target.namespace, selector)
@@ -787,37 +803,55 @@ def check_target(cluster: Cluster, target: Target) -> bool:
     if claims:
         raise MockTailnetError(
             f"PVC {', '.join(claims)} in namespace {target.namespace} holds the state of an "
-            "ingress that did not join this mock; delete it first if you no longer need it"
+            "ingress that did not join this mock. If you no longer need it, delete the "
+            f"Deployment labelled {ingress_selector(target.release)}, if there is one, then "
+            "the claim; Kubernetes keeps a claim that a pod still uses"
         )
     return False
+
+
+def running_since(cluster: Cluster, namespace: str, selector: str) -> datetime | None:
+    """When the newest container of these pods started.
+
+    None unless every container runs and has passed its startup probe, and no pod is stopping.
+    """
+    pods = cluster.find("pod", namespace, selector)
+    containers = [
+        container
+        for pod in pods
+        for container in pod["status"].get("containerStatuses", [])
+    ]
+    if not containers or any("deletionTimestamp" in pod["metadata"] for pod in pods):
+        return None
+    if not all(
+        item.get("started") and "running" in item["state"] for item in containers
+    ):
+        return None
+    return max(
+        datetime.fromisoformat(item["state"]["running"]["startedAt"])
+        for item in containers
+    )
 
 
 def headscale_settled(cluster: Cluster, now: datetime) -> bool:
     """Whether Headscale has run long enough for every living node to be online again."""
     deployment = cluster.get("deployment", SERVER, "--namespace", NAMESPACE) or {}
     times = [
-        condition["lastTransitionTime"]
+        datetime.fromisoformat(condition["lastTransitionTime"])
         for condition in deployment.get("status", {}).get("conditions", [])
         if condition["type"] == "Available" and condition["status"] == "True"
     ]
-    if not times:
-        return False
     # A crash can be too short to change the condition, so the container's start counts as well.
-    states = [
-        container["state"]
-        for pod in cluster.find("pod", NAMESPACE, f"app={SERVER}")
-        for container in pod["status"].get("containerStatuses", [])
-    ]
-    if not states or not all("running" in state for state in states):
+    started = running_since(cluster, NAMESPACE, f"app={SERVER}")
+    if not times or started is None:
         return False
-    times += [state["running"]["startedAt"] for state in states]
-    return now - max(map(datetime.fromisoformat, times)) >= RECONNECT_TIME
+    return now - max(started, *times) >= RECONNECT_TIME
 
 
-def restart_changed_ingress(
-    cluster: Cluster, target: Target, *inputs: Mapping[str, str]
+def restart_ingress(
+    cluster: Cluster, target: Target, *inputs: Mapping[str, str], lost: bool
 ) -> None:
-    """Restart an ingress that still runs with an earlier key or certificate.
+    """Restart an ingress that is lost, or still runs with an earlier key or certificate.
 
     The checksum is recorded last, so a restart that failed is repeated by the next ``up``.
     """
@@ -826,7 +860,7 @@ def restart_changed_ingress(
     recorded = (namespace.get("metadata", {}).get("annotations") or {}).get(
         INGRESS_CHECKSUM
     )
-    if recorded == current:
+    if recorded == current and not lost:
         return
     for name in ingress_deployments(cluster, target):
         cluster.run(
@@ -847,11 +881,21 @@ def restart_changed_ingress(
 
 def up(cluster: Cluster, target: Target, now: datetime) -> None:
     """Install Headscale with its users, keys and the ingress certificate. Safe to repeat."""
+    lost = False
     if check_target(cluster, target) and headscale_settled(cluster, now):
         # Every node is offline for a moment after a restart of Headscale, which the apply
         # below can cause, so dead nodes can only be told apart before it. A living node whose
         # entry is deleted does not register again. Otherwise Headscale's own timeout cleans up.
-        delete_offline_nodes(cluster)
+        ingress_online = delete_offline_nodes(cluster)
+        # A running ingress without a node never joins again by itself. It is then not Ready, but
+        # its startup probe has passed, unlike that of one that is still joining.
+        selector = ingress_selector(target.release)
+        started = running_since(cluster, target.namespace, selector)
+        lost = (
+            not ingress_online
+            and started is not None
+            and now - started >= RECONNECT_TIME
+        )
     namespace, resources = headscale_manifests(target)
     cluster.apply(namespace)
     try:
@@ -887,7 +931,7 @@ def up(cluster: Cluster, target: Target, now: datetime) -> None:
         now,
     )
     certificate = ensure_certificate(cluster, target.namespace, now)
-    restart_changed_ingress(cluster, target, ingress_key, certificate)
+    restart_ingress(cluster, target, ingress_key, certificate, lost=lost)
 
 
 def clients(cluster: Cluster, image: str, api_address: str) -> None:
@@ -916,6 +960,12 @@ def clients(cluster: Cluster, image: str, api_address: str) -> None:
     container["imagePullPolicy"] = "IfNotPresent"
     (address,) = [entry for entry in container["env"] if entry["name"] == "API_ADDRESS"]
     address["value"] = api_address
+    (ports,) = [
+        rule["ports"]
+        for rule in manifests["NetworkPolicy"]["spec"]["egress"]
+        if "unified-api" in json.dumps(rule["to"])
+    ]
+    ports[0]["port"] = int(api_address.rpartition(":")[2])
     cluster.apply(config_map("tailnet-client-config", config), *manifests.values())
     cluster.wait_rollout(CLIENT, NAMESPACE)
 
@@ -930,8 +980,7 @@ def down(cluster: Cluster) -> None:
     if target is None:
         print("The mock tailnet is not installed; nothing was removed.")
         return
-    # Scaling to 0 would stop the pods too, but kubectl scale takes ownership of the replicas from
-    # Helm, whose next upgrade would conflict with it. Helm creates a missing Deployment again.
+    # Helm creates a missing Deployment again.
     for name in ingress_deployments(cluster, target):
         cluster.delete(
             "deployment", name, target.namespace, POD_DELETE_TIMEOUT, foreground=True
@@ -1038,9 +1087,16 @@ def probe(cluster: Cluster, deadline: float) -> None:
 def diagnose(cluster: Cluster, namespace: str) -> None:
     """Print the state of the mock and the ingress; a part that fails does not stop the rest."""
 
-    def logs(where: str, app: str) -> list[str]:
-        selector = ["--selector", f"app={app}"]
+    def logs(where: str, selected: str) -> list[str]:
+        selector = ["--selector", selected]
         return ["logs", "--namespace", where, *selector, "--tail", "60", "--prefix"]
+
+    def ingress_logs(timeout: float) -> list[str]:
+        # An ingress outside the mock would show the nodes and the login URL of a real tailnet.
+        target = recorded_target(cluster, timeout)
+        if target is None or target.namespace != namespace:
+            raise MockTailnetError("Not shown: the ingress did not join this mock")
+        return logs(namespace, ingress_selector(target.release))
 
     nodes = ["exec", "--namespace", NAMESPACE, f"deployment/{SERVER}", "--"]
     deadline = time.monotonic() + DIAGNOSE_TIMEOUT
@@ -1048,13 +1104,13 @@ def diagnose(cluster: Cluster, namespace: str) -> None:
         ("Mock pods", ["get", "pods", "--namespace", NAMESPACE, "-o", "wide"]),
         ("Platform pods", ["get", "pods", "--namespace", namespace, "-o", "wide"]),
         ("Tailnet nodes", [*nodes, "headscale", "nodes", "list"]),
-        ("Headscale log", logs(NAMESPACE, SERVER)),
-        ("Client log", logs(NAMESPACE, CLIENT)),
-        ("Ingress log", logs(namespace, INGRESS_APP)),
+        ("Headscale log", logs(NAMESPACE, f"app={SERVER}")),
+        ("Client log", logs(NAMESPACE, f"app={CLIENT}")),
+        ("Ingress log", None),
     ):
+        limit = max(1.0, min(10.0, deadline - time.monotonic()))
         try:
-            remaining = deadline - time.monotonic()
-            text = cluster.run(*arguments, timeout=max(1.0, min(10.0, remaining)))
+            text = cluster.run(*(arguments or ingress_logs(limit)), timeout=limit)
         except MockTailnetError as error:
             text = str(error)
         print(f"--- {title}\n{redact(text).rstrip()}")
@@ -1145,6 +1201,8 @@ def stop(signum: int, _frame: object) -> NoReturn:
 
 
 if __name__ == "__main__":
-    # A plain SIGTERM would leave the port-forward of probe running.
+    # By default SIGTERM would leave the port-forward of probe running, and Ctrl-C would print
+    # a traceback.
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     raise SystemExit(main())

@@ -754,15 +754,34 @@ def test_rendered_caddy_config_with_built_plugin_image(
     )
 
 
+COMPARED_MODULES = (
+    "github.com/caddyserver/caddy/v2",
+    "github.com/tailscale/caddy-tailscale",
+    "tailscale.com",
+)
+
+
+def go_suite_versions() -> dict[str, str]:
+    """The module versions that go.mod of the ingress plugin's Go suite requires.
+
+    Go refuses to build when a selected version differs from go.mod, so its text is enough.
+    """
+    module = REPO_ROOT / "images/caddy-tailscale/identitytest/go.mod"
+    return dict(
+        re.findall(r"^\t(\S+) (v\S+)", module.read_text(encoding="utf-8"), re.MULTILINE)
+    )
+
+
+def replaced_modules(build_info: str) -> set[str]:
+    """The modules that ``caddy build-info`` shows with a ``=>`` line: a replace directive."""
+    return set(re.findall(r"^dep\t(\S+)\t[^\n]*\n=>\t", build_info, re.MULTILINE))
+
+
 def test_built_plugin_image_and_go_suite_use_the_same_versions(
     integration_env: IntegrationEnvironment, chart_dir: str
 ) -> None:
     """The Go suite tests the ingress only if it compiles the modules the image runs."""
-    module = REPO_ROOT / "images/caddy-tailscale/identitytest/go.mod"
-    # Go refuses to build when a selected version differs from go.mod, so its text is enough.
-    suite = dict(
-        re.findall(r"^\t(\S+) (v\S+)", module.read_text(encoding="utf-8"), re.MULTILINE)
-    )
+    suite = go_suite_versions()
     _, ingress = render_ingress(integration_env, chart_dir)
     build_info = run_hardened(
         ingress,
@@ -771,15 +790,12 @@ def test_built_plugin_image_and_go_suite_use_the_same_versions(
         "build-info",
         options=("--rm", "--network", "none", "--entrypoint", "/usr/bin/caddy"),
     ).stdout
-    assert "\n=>\t" not in build_info, "the image replaces a module"
+    # The plugin and Caddy may replace other modules, but not one that the suite compiles.
+    replaced = replaced_modules(build_info) & set(COMPARED_MODULES)
+    assert not replaced, f"the image replaces {sorted(replaced)}"
     image = dict(re.findall(r"^dep\t(\S+)\t(v\S+)", build_info, re.MULTILINE))
-    names = (
-        "github.com/caddyserver/caddy/v2",
-        "github.com/tailscale/caddy-tailscale",
-        "tailscale.com",
-    )
-    assert {name: image[name] for name in names} == {
-        name: suite[name] for name in names
+    assert {name: image[name] for name in COMPARED_MODULES} == {
+        name: suite[name] for name in COMPARED_MODULES
     }
 
 

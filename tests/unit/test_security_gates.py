@@ -21,6 +21,10 @@ from typing import Any, NamedTuple
 import pytest
 import yaml
 
+from scripts.mock_tailnet import PLACEHOLDER_IMAGE
+from scripts.mock_tailnet import images as mock_tailnet_images
+from tests.integration.test_smoke import go_suite_versions, replaced_modules
+
 ROOT = Path(__file__).absolute().parents[2]
 
 
@@ -3035,30 +3039,6 @@ def _mock_manifests() -> list[str]:
     return manifests
 
 
-def _image_references(value: object) -> list[str]:
-    if isinstance(value, dict):
-        return [
-            reference
-            for key, child in value.items()
-            for reference in (
-                [child] if key == "image" and isinstance(child, str) else []
-            )
-            + _image_references(child)
-        ]
-    if isinstance(value, list):
-        return [reference for child in value for reference in _image_references(child)]
-    return []
-
-
-def _mock_images() -> list[str]:
-    return [
-        reference
-        for manifest in _mock_manifests()
-        for document in yaml.safe_load_all((ROOT / manifest).read_text())
-        for reference in _image_references(document)
-    ]
-
-
 def _make_commands(target: str) -> list[list[str]]:
     result = subprocess.run(
         ["make", "--dry-run", "--no-print-directory", "-C", str(ROOT), target],
@@ -3327,8 +3307,8 @@ def test_renovate_moves_the_headscale_tag_and_digest_together_and_skips_the_plac
             for pattern in config["kubernetes"]["ignorePaths"]
         ), manifest
 
-    images = _mock_images()
-    pinned = [image for image in images if not image.startswith("ghcr.io/")]
+    # The images the scan lists: every one but the platform's own placeholder.
+    pinned = mock_tailnet_images()
     assert len(pinned) == 1
     pin = re.fullmatch(
         r"(?P<name>[^:@\s]+):(?P<tag>[^@\s]+)@(?P<digest>sha256:[0-9a-f]{64})",
@@ -3352,12 +3332,12 @@ def test_renovate_moves_the_headscale_tag_and_digest_together_and_skips_the_plac
     disabled = [rule for rule in rules if rule.get("enabled") is False]
     assert len(disabled) == 1
     assert disabled[0]["matchPackageNames"] == ["ghcr.io/agent-director/**"]
-    placeholders = [image for image in images if image.startswith("ghcr.io/")]
-    assert placeholders
-    for image in placeholders:
-        assert image.startswith("ghcr.io/agent-director/"), image
-        name = image.split(":", 1)[0]
-        assert fnmatch.fnmatchcase(name, disabled[0]["matchPackageNames"][0]), name
+    assert any(
+        PLACEHOLDER_IMAGE in (ROOT / manifest).read_text()
+        for manifest in _mock_manifests()
+    )
+    name = PLACEHOLDER_IMAGE.split(":", 1)[0]
+    assert fnmatch.fnmatchcase(name, disabled[0]["matchPackageNames"][0]), name
 
 
 def _copy_mock_manifests(directory: Path) -> list[str]:
@@ -3434,12 +3414,6 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-def _go_suite_versions() -> dict[str, str]:
-    """The module versions that go.mod of the ingress plugin's Go suite requires."""
-    text = (ROOT / GO_SUITE / "go.mod").read_text()
-    return dict(re.findall(r"^\t(\S+) (v\S+)", text, re.MULTILINE))
-
-
 def test_go_is_locked_for_every_platform_and_keeps_its_caches_in_the_workspace() -> (
     None
 ):
@@ -3511,9 +3485,29 @@ def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
     builder = re.search(r"^FROM caddy:(\S+)-builder@sha256:", dockerfile, re.MULTILINE)
     plugin = re.search(r"^ARG CADDY_TAILSCALE_VERSION=(\S+)$", dockerfile, re.MULTILINE)
     assert builder is not None and plugin is not None
-    versions = _go_suite_versions()
+    versions = go_suite_versions()
     assert versions[CADDY_MODULE] == f"v{builder.group(1)}"
     assert versions[CADDY_PLUGIN_MODULE] == plugin.group(1)
+
+
+BUILD_INFO = (
+    "path\tgithub.com/caddyserver/caddy/v2/cmd/caddy\n"
+    "mod\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:a\n"
+    "dep\tgithub.com/example/other\tv1.0.0\th1:b\n"
+    "=>\tgithub.com/fork/other\tv1.0.1\th1:c\n"
+    "dep\ttailscale.com\tv1.90.0\th1:d\n"
+    "dep\tgithub.com/example/last\tv0.1.0\th1:e\n"
+)
+
+
+def test_replaced_modules_lists_the_dep_lines_that_a_replacement_follows() -> None:
+    assert replaced_modules(BUILD_INFO) == {"github.com/example/other"}
+
+
+@pytest.mark.parametrize("module", [CADDY_MODULE, CADDY_PLUGIN_MODULE, "tailscale.com"])
+def test_replaced_modules_finds_a_replacement_of_a_compared_module(module: str) -> None:
+    build_info = BUILD_INFO + f"dep\t{module}\tv1.2.3\th1:f\n=>\t./local\n"
+    assert module in replaced_modules(build_info)
 
 
 def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
@@ -3526,7 +3520,7 @@ def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
         return [rule for rule in rules if name in rule.get("matchPackageNames", [])]
 
     # The image takes tailscale.com from the plugin, so go mod tidy moves it here too.
-    assert "tailscale.com" in _go_suite_versions()
+    assert "tailscale.com" in go_suite_versions()
     (tailscale,) = rules_for("tailscale.com")
     assert tailscale["matchManagers"] == ["gomod"]
     assert tailscale["enabled"] is False
@@ -3544,7 +3538,7 @@ def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
     # With 'pin', which the shared configuration sets, Renovate skips an outdated pseudo-version.
     assert plugin["rangeStrategy"] == "replace"
     cap = _renovate_pattern(plugin["allowedVersions"])
-    assert cap.search(_go_suite_versions()[CADDY_PLUGIN_MODULE])
+    assert cap.search(go_suite_versions()[CADDY_PLUGIN_MODULE])
     assert cap.search("v1.0.0") and not cap.search("v2.0.0")
 
     caddy = group_of("caddy")
