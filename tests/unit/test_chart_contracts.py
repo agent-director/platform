@@ -3144,3 +3144,68 @@ def test_workers_have_no_database_access_without_the_migrator(chart_dir: str) ->
     assert "timeoutSeconds" not in container["readinessProbe"]
     policy = resource(documents, "NetworkPolicy", f"{FULLNAME}-workers-netpol")
     assert egress_ports_to(policy, DATABASE_SELECTOR) == set()
+
+
+def i16_profiles(chart: Path) -> dict[str, list[Manifest]]:
+    kind = [chart / "values-kind.yaml"]
+    return {
+        "default": render(chart),
+        "kind": render(chart, values_files=kind),
+        "kind-full-temporal": render(
+            chart,
+            {"temporal.enabled": True, "temporalDev.enabled": False},
+            values_files=kind,
+        ),
+    }
+
+
+def test_i16_no_deployed_profile_sets_env_dev_on_unified_api(chart_dir: str) -> None:
+    for profile, documents in i16_profiles(Path(chart_dir)).items():
+        pod = unified_api_pod(documents)["template"]["spec"]
+        containers = [*pod.get("initContainers", EMPTY_ITEMS), *pod["containers"]]
+        assert [container["name"] for container in pod["containers"]] == [
+            "unified-api"
+        ], profile
+        for container in containers:
+            assert "ENV" not in environment(container), (profile, container["name"])
+            # A bulk source could carry ENV without naming it in `env`.
+            assert not container.get("envFrom"), (profile, container["name"])
+
+
+def test_i16_profiles_render_the_temporal_variants_they_claim(chart_dir: str) -> None:
+    profiles = i16_profiles(Path(chart_dir))
+    temporal = {
+        name: bool(temporal_deployments(documents))
+        for name, documents in profiles.items()
+    }
+    assert temporal == {"default": True, "kind": False, "kind-full-temporal": True}
+
+
+def test_i16_values_schema_offers_no_env_passthrough_for_unified_api(
+    chart_dir: str,
+) -> None:
+    schema = json.loads((Path(chart_dir) / "values.schema.json").read_text("utf-8"))
+    assert schema["additionalProperties"] is False
+    unified = schema["properties"]["unifiedApi"]
+    assert unified["additionalProperties"] is False
+    assert not {
+        name
+        for name in unified["properties"]
+        if "env" in name.lower() or name.lower() == "extraenvfrom"
+    }
+
+
+@pytest.mark.parametrize(
+    "key,rejected",
+    [
+        ("unifiedApi.env.ENV", "env"),
+        ("unifiedApi.extraEnv", "extraEnv"),
+        ("env", "env"),
+    ],
+)
+def test_i16_env_passthrough_values_are_rejected_by_the_schema(
+    chart_dir: str, key: str, rejected: str
+) -> None:
+    stderr = render_error(Path(chart_dir), {key: "dev"})
+    assert SCHEMA_ERROR in stderr
+    assert f"additional properties '{rejected}' not allowed" in stderr

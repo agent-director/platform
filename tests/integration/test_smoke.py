@@ -871,6 +871,45 @@ def _assert_no_session_switch_execute(
     )
 
 
+# Spilo's PUBLIC-executable function set, held as an accepted residual: the images
+# install these with EXECUTE granted to PUBLIC and the platform owner cannot revoke them.
+SPILO_PUBLIC_FUNCTIONS = {
+    "public.pg_stat_kcache()",
+    "public.pg_stat_statements(boolean)",
+    "public.pg_stat_statements_info()",
+    "public.reset_user()",
+    "public.reset_user(text)",
+    "user_management.random_password(integer)",
+}
+# Functions the schema grants to a role on purpose, by schema-qualified name. They are
+# matched by name (the registry in the db helpers fills only while migrations run).
+APP_GRANTED_FUNCTIONS = {"public.agent_director_command_ok"}
+PROBE_GRANTED_FUNCTIONS: set[str] = set()
+
+
+def _assert_executable_functions_are_exactly_expected(
+    connection: psycopg.Connection[tuple[Any, ...]], granted: set[str]
+) -> None:
+    rows = connection.execute(
+        "SELECT n.nspname || '.' || p.proname, oidvectortypes(p.proargtypes)"
+        " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+        " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')"
+        " AND has_function_privilege(current_user, p.oid, 'EXECUTE')"
+    ).fetchall()
+    executable = {f"{name}({arguments})" for name, arguments in rows}
+    expected = SPILO_PUBLIC_FUNCTIONS | {
+        signature for signature in executable if signature.split("(", 1)[0] in granted
+    }
+    assert executable == expected, (
+        f"unexpected: {sorted(executable - expected)}, "
+        f"missing: {sorted(expected - executable)}"
+    )
+    for name in granted:
+        assert any(s.split("(", 1)[0] == name for s in executable), (
+            f"granted function {name} is not executable"
+        )
+
+
 def test_platform_app_role_is_least_privilege(
     integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
 ) -> None:
@@ -887,6 +926,84 @@ def test_platform_app_role_is_least_privilege(
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         connection.execute("UPDATE alembic_version SET version_num = version_num")
     _assert_no_session_switch_execute(connection)
+    _assert_executable_functions_are_exactly_expected(connection, APP_GRANTED_FUNCTIONS)
+    _assert_audit_trail_is_append_only(connection)
+    with pytest.raises(
+        psycopg.errors.InsufficientPrivilege,
+        match=r"permission denied for view effective_spec_artifact_approvals",
+    ):
+        connection.execute(
+            "UPDATE effective_spec_artifact_approvals SET surface = surface"
+        )
+    with pytest.raises(
+        psycopg.errors.InsufficientPrivilege,
+        match=r"permission denied for function agent_director_purge_project",
+    ):
+        connection.execute(
+            "SELECT agent_director_purge_project(%s::text, %s::text, %s::text)",
+            (
+                "project-" + IMPOSSIBLE_ID_BODY,
+                "least-privilege check",
+                "audit-" + IMPOSSIBLE_ID_BODY,
+            ),
+        )
+    probe = role_endpoint(
+        integration_env, database_endpoint, "databaseProbeCredentialSecret"
+    )
+    with connect_role(probe) as probe_connection:
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table audit_events",
+        ):
+            probe_connection.execute("SELECT 1 FROM audit_events LIMIT 1")
+        _assert_executable_functions_are_exactly_expected(
+            probe_connection, PROBE_GRANTED_FUNCTIONS
+        )
+
+
+# A well-formed id body that no row carries: a letter then 23 characters of [a-z0-9].
+IMPOSSIBLE_ID_BODY = "z" + "0" * 23
+
+
+class _RollBack(Exception):
+    """Raised inside a transaction to discard everything it wrote."""
+
+
+def _assert_audit_trail_is_append_only(
+    connection: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    """The app role can append an audit row but cannot rewrite or remove it.
+
+    The owner row and the audit row are written in one transaction that is
+    rolled back, so the permanent trail stays untouched.
+    """
+    owner_id = "user-a" + "1" * 23
+    audit_id = "audit-a" + "2" * 23
+    with pytest.raises(_RollBack), connection.transaction():
+        connection.execute(
+            "INSERT INTO users (id, login, display_name) VALUES (%s, %s, %s)",
+            (owner_id, "least-privilege-owner", "Least privilege owner"),
+        )
+        inserted = connection.execute(
+            "INSERT INTO audit_events"
+            " (id, owner_id, event_type, actor_kind, surface)"
+            " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (audit_id, owner_id, "least_privilege.check", "system", "cli"),
+        ).fetchone()
+        assert inserted == (audit_id,)
+        for statement in (
+            "UPDATE audit_events SET event_type = event_type",
+            "DELETE FROM audit_events",
+        ):
+            with (
+                pytest.raises(
+                    psycopg.errors.InsufficientPrivilege,
+                    match=r"permission denied for table audit_events",
+                ),
+                connection.transaction(),
+            ):
+                connection.execute(statement)
+        raise _RollBack
 
 
 def test_db_backup_bucket_is_write_only(
