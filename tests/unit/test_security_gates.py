@@ -2467,11 +2467,13 @@ def test_scan_image_evidence_is_not_left_behind_when_writing_fails(
             id="commit-uppercase",
         ),
         pytest.param("missing", {"evidence": ""}, id="directory-empty-string"),
+        pytest.param("missing", {"evidence": "/"}, id="directory-is-the-root"),
         pytest.param("file", {}, id="directory-is-a-file"),
         pytest.param("symlink", {}, id="directory-is-a-symlink"),
         pytest.param("symlink/", {}, id="directory-is-a-symlink-with-slash"),
         pytest.param("dotfile", {}, id="directory-holds-a-dotfile"),
         pytest.param("missing", {"flags": "--ignorefile=x"}, id="flag-ignorefile"),
+        pytest.param("missing", {"flags": "--cache-dir"}, id="flag-without-value"),
         pytest.param(
             "missing",
             {"env": {"TRIVY_IGNOREFILE": "sentinel-ignore-value"}},
