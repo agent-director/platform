@@ -12,7 +12,7 @@ The API currently proxies model requests and manages its existing configuration 
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
-| `libs/db/` | Canonical PostgreSQL data model package (`agent-director-db`): engine factory, declarative base, and the PostgreSQL 18 test fixture; unit tests in `libs/db/tests/unit/`. |
+| `libs/db/` | Canonical PostgreSQL data model package (`agent-director-db`): the SQLAlchemy models, the forward-only Alembic chain and its advisory-lock runner, the pre-migration backup, the definitions and records export and import, and the `director-db` CLI; unit tests in `libs/db/tests/unit/` run against a PostgreSQL 18 server. See [libs/db/README.md](libs/db/README.md). |
 | `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), the release CLI (`release.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`) with a disposable tailnet for the ingress (`mock_tailnet.py`). |
 | `tools/toolkit-template/` | Copier template for toolkit repositories (see [Toolkit template](#toolkit-template)), its Nx `e2e` target and its negative definition samples. Not a workspace member. |
 | `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts). |
@@ -85,11 +85,50 @@ Deploy notes for any cluster:
 
 See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/platform/README.md) for test and deployment profiles.
 
+## Database
+
+PostgreSQL is the canonical store for projects, users, the model and agent catalogue, specification artifacts, runs, decisions, the audit trail and the pull-request risk records. [libs/db/README.md](libs/db/README.md) describes every table, the privilege model and the export format; this section covers what an operator needs.
+
+**Local prerequisite.** The database tests start their own PostgreSQL 18 server from the binaries that `mise.toml` pins (`github:theseus-rs/postgresql-binaries`). `make setup` runs `mise install --locked`, which installs them. No Docker and no host PostgreSQL are needed, and a host server on port 5432 is never touched.
+
+**The CLI.** `director-db` is the console script of `libs/db`, and `director db <args>` replaces the `director` process with `director-db <args>`. If `director-db` is not installed, `director db` prints `director-db not found; install agent-director-db (uv sync --all-packages)` and exits 127. `apps/core` does not depend on `libs/db`, so the API and worker images carry no database tooling.
+
+```sh
+mise exec -- uv run --locked director-db heads
+mise exec -- uv run --locked director db heads
+```
+
+| Command | Purpose |
+|---|---|
+| `upgrade` | Take the migration lock, back up, and apply pending revisions. The `db-migrate` initContainer of `unified-api` runs it |
+| `current`, `check`, `heads` | Print the stored revision, exit 0 only at head, print the revision heads (no connection) |
+| `revision` | Developer only: create a revision on a database at head |
+| `export`, `pack`, `import` | Move definitions, and with `--include-records` run records, between two databases at the same schema revision, as a signed YAML bundle |
+
+The connection comes from the libpq `PG*` variables only. A `DATABASE_URL` is refused, and no command takes a credential in argv.
+
+**Rollback.** Revisions are forward-only and `helm rollback` does not undo a migration. Never use `helm rollback` or `--atomic` for this release. Before every migration with pending revisions the migrator uploads an age-encrypted `pg_dump` to a write-only bucket, and the migrator prints a summary line that names the object and both digests (`sha256(cipher)` and `sha256(plain)`): copy that line off-cluster. Restoring is a recreated database, never `pg_restore --clean` over the live one. The full procedure is in [libs/db/README.md](libs/db/README.md#restore-the-only-rollback):
+
+1. Decrypt to a file with `age -d`, and check the digests of the encrypted object and of the decrypted file against the summary line.
+2. Stop the writers (scale `unified-api` and the workers to 0).
+3. As the cluster superuser, `DROP DATABASE platform WITH (FORCE)` and `CREATE DATABASE platform OWNER platform`. This is the only step that needs the superuser.
+4. Filter the archive's table of contents with `pg_restore -l`, dropping the `public` schema and extension entries.
+5. As `platform`, run `pg_restore -L <list> --no-owner --exit-on-error` without `--role`.
+6. Scale back up. The migrator re-asserts the grants and applies any newer revision.
+
+**Keys.** Generate each backup identity off-cluster with `age-keygen -pq=false` (the post-quantum `age1pq1` form is rejected), keep the private key off the cluster, and configure at least two recipients. If every identity is lost, the dumps cannot be restored.
+
+**Migration lock.** A migrator that cannot take the lock logs the holder's pid, user, application and client address and exits 75, which the kubelet retries. If the holder is a stuck session, an operator may end it with `SELECT pg_terminate_backend(<pid>)` after confirming it is not a migration in progress.
+
+**Signed bundles.** `import --apply` needs an OpenSSH signature over `manifest.yaml`, made with `ssh-keygen -Y sign -n agent-director-export@v1`, and a trusted-keys file (`--trusted-keys` or `DB_IMPORT_TRUSTED_KEYS_FILE`, `authorized_keys` format, ed25519). An unsigned import is a dry run: it reports the counts, the conflicts and `role_grants_sha256`, but it cannot see the rules that only the write path enforces. A bundle that would create a platform role, a project admin, a login for an existing user or a credential reference is applied only with `--allow-role-grants --role-grants-sha256 <hash>`, where the hash is the one the dry run printed. To merge definitions into a running platform, export with `--references-only-users` or `--kinds`.
+
+**A definitions-only bundle is not a disaster-recovery backup.** Importing it generates new ids for the definitions, so a surviving record that points at an old id would dangle. Recover from the pre-migration dump, or from an `--include-records` bundle imported into an empty database. A records restore keeps stratum graduations and module-review checkpoints as they were, which is a deliberate exception to the rule that an imported attestation never counts as a fresh one.
+
 ## Releases and images
 
 A release has one version, `X.Y.Z`. The git tag `vX.Y.Z`, the chart `version` and `appVersion`, every package version and the tag of every released image all carry it. [CONTRIBUTING.md](CONTRIBUTING.md#cutting-a-release) describes how a release is cut, and [ADR 009](docs/adr/009-release-and-promotion.md) explains why.
 
-- **Images.** Every image that `tools/scripts/images.py` discovers under `images/` is released as `ghcr.io/agent-director/<name>`. One Dockerfile can export several images, as `images/agent-substrate` does. Run `mise exec -- uv run --no-project tools/scripts/images.py --format tsv` to list them. The packages are private until the maintainers make them public after the first release. The Release notes list every image and digest, and flag images that the integration suite did not exercise.
+- **Images.** Every image that `tools/scripts/images.py` discovers under `images/` is released as `ghcr.io/agent-director/<name>`. One Dockerfile can export several images, as `images/agent-substrate` does. Run `mise exec -- uv run --no-project tools/scripts/images.py --format tsv` to list them. The packages are private until the maintainers make them public after the first release. The `db-migrator` package is no exception: after its first release a maintainer must switch it to public by hand in the package settings, and it needs no secret to be public, because the image holds none (keys, recipients and credentials reach it through environment variables and mounts at run time). The Release notes list every image and digest, and flag images that the integration suite did not exercise.
 - **Tags.** Pull `ghcr.io/agent-director/<name>:X.Y.Z`, or better, pull by digest: `ghcr.io/agent-director/<name>@sha256:<digest>`. The substrate images (`ateapi`, `atecontroller` and `objectstore-plugin`) also carry `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`. There are no floating tags such as `latest`, `X.Y` or `X`. CONTRIBUTING.md shows how to verify an image's attestation and revision label.
 - **Vikunja.** `images/vikunja` builds the API of [Vikunja](https://vikunja.io/), the task tracker, from an upstream release tag. The image is an unmodified build of that tag under the AGPL-3.0-or-later, without the web UI. Its source is the upstream tag named by the `io.agent-director.upstream-source` label, for example `https://github.com/go-vikunja/vikunja/tree/v2.9.1`. The licence text is at `/licenses/vikunja/LICENSE` in the image. Mount a directory that user 10001 can write to, and name it in `VIKUNJA_SERVICE_ROOTPATH`. The root file system can then be read-only. It exits at start unless `VIKUNJA_SERVICE_PUBLICURL` is set or `VIKUNJA_CORS_ENABLE` is `false`. Probe `/health`: paths outside the API, such as `/`, return 500 because there is no web UI. No chart in this repository uses the image yet.
 - **Charts.** Charts are not published to a registry. Install them from a checkout of the tag `vX.Y.Z`. In the first-party images of both charts, an empty `image.tag` means the chart's `appVersion`, which at a release tag is the release version. A chart checked out from `main` needs an explicit image tag (`unifiedApi.image.tag`, `frontend.image.tag`, `workers.image.tag`, `caddyTailscale.image.tag`, `dbMigrator.image.tag`, and `global.image.tag` for the substrate chart), because the default tag may not exist. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
