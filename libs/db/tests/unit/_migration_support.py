@@ -1,8 +1,10 @@
 """Shared helpers for the migration, runner, privilege, and CLI tests."""
 
+import importlib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 from typing import Any, LiteralString, Protocol, cast
 
 import psycopg
@@ -10,6 +12,7 @@ from sqlalchemy import Connection
 
 from agent_director_db import migrate
 from agent_director_db.backup_types import BackupReceipt
+from agent_director_db.migrations import versions
 
 
 class DbEnv(Protocol):
@@ -163,6 +166,18 @@ def write_test_revision(
 
 def packaged_head() -> str:
     return migrate.schema_head(migrate.alembic_config([]))
+
+
+def last_revision_with(attribute: str) -> ModuleType:
+    """The last packaged revision module, in file order, that defines ``attribute``."""
+    modules = [
+        importlib.import_module(f"{versions.__name__}.{path.stem}")
+        for path in sorted(migrate.VERSIONS_DIR.glob("[0-9]*.py"))
+    ]
+    matching = [module for module in modules if hasattr(module, attribute)]
+    if not matching:
+        raise LookupError(f"no packaged revision defines {attribute}")
+    return matching[-1]
 
 
 @contextmanager

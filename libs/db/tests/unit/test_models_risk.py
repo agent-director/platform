@@ -1,7 +1,6 @@
 """Risk profiles, evaluations, review checkpoints, grades and calibration state."""
 
 import hashlib
-import importlib
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -13,7 +12,7 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
-from _migration_support import DbEnv, connect, run_sql, scalar
+from _migration_support import DbEnv, connect, last_revision_with, run_sql, scalar
 from psycopg.types.json import Jsonb
 from schema_asserts import (
     assert_append_only,
@@ -79,7 +78,7 @@ RISK_VIEWS = (
     "matured_pr_operator_grades",
     "pr_grade_losses",
 )
-_REVISION = importlib.import_module("agent_director_db.migrations.versions.0006_risk")
+_REVISION = last_revision_with("_GRADUATION_DECISION_WINDOW")
 NO_ITEMS: list[object] = []
 NO_FACTS: dict[str, object] = {}
 SHA1 = "a" * 40

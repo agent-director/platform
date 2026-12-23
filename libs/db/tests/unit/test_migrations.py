@@ -507,6 +507,109 @@ def test_roles_default_and_allow_a_hyphen(monkeypatch: pytest.MonkeyPatch) -> No
     assert helpers.quote_identifier("platform-app") == '"platform-app"'
 
 
+_EXTRA_ROLE = helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", "platform_extra")
+
+
+def _with_extra_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(helpers, "RUNTIME_ROLES", (*helpers.RUNTIME_ROLES, _EXTRA_ROLE))
+
+
+def test_runtime_roles_default_to_the_app_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    assert [role.x_key for role in helpers.RUNTIME_ROLES] == ["app_role"]
+    assert helpers.runtime_roles() == ("platform_app",)
+    assert helpers.app_role() == helpers.runtime_roles()[0]
+
+
+def test_runtime_roles_resolve_from_x_arguments_then_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _with_extra_role(monkeypatch)
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    monkeypatch.delenv("PLATFORM_EXTRA_ROLE", raising=False)
+    assert helpers.runtime_roles() == ("platform_app", "platform_extra")
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "env_extra")
+    assert helpers.runtime_roles() == ("platform_app", "env_extra")
+    with _x_arguments("extra_role=x_extra", "app_role=x_app"):
+        assert helpers.runtime_roles() == ("x_app", "x_extra")
+        assert helpers.app_role() == "x_app"
+
+
+def test_runtime_roles_refuse_duplicates_and_the_probe_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _with_extra_role(monkeypatch)
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "platform_app")
+    with pytest.raises(ValueError, match="same name"):
+        helpers.runtime_roles()
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", helpers.probe_role())
+    with pytest.raises(ValueError, match="probe role"):
+        helpers.runtime_roles()
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "bad'role")
+    with pytest.raises(ValueError, match="unsafe"):
+        helpers.runtime_roles()
+
+
+def test_every_grant_and_revoke_names_every_runtime_role_in_one_statement() -> None:
+    roles = ("platform_app", "platform_extra")
+    one = helpers.baseline_grant_statements(
+        "platform", roles[:1], "platform_probe", alembic_version_exists=True
+    )
+    two = helpers.baseline_grant_statements(
+        "platform", roles, "platform_probe", alembic_version_exists=True
+    )
+    assert len(one) == len(two)
+    assert (
+        "GRANT USAGE ON SCHEMA public TO platform_app, platform_extra, platform_probe"
+        in two
+    )
+    assert (
+        "GRANT SELECT ON public.alembic_version TO "
+        "platform_app, platform_extra, platform_probe"
+    ) in two
+    defaults = helpers.default_privilege_statements("platform", roles)
+    assert len(defaults) == 2
+    assert all(
+        statement.endswith("platform_app, platform_extra") for statement in defaults
+    )
+
+
+def test_helpers_render_every_runtime_role_once_per_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def render(extra: bool) -> list[str]:
+        with monkeypatch.context() as patch:
+            if extra:
+                _with_extra_role(patch)
+            patch.delenv("PLATFORM_APP_ROLE", raising=False)
+            patch.delenv("PLATFORM_EXTRA_ROLE", raising=False)
+            op = RecordingOp()
+            helpers.make_append_only(op, "ledger")
+            helpers.make_append_only(
+                op, "docs", allowed_update=helpers.AllowedUpdate(["state"], "true")
+            )
+            helpers.make_delete_guarded(op, "guarded")
+            helpers.create_view(op, "v", "SELECT 1")
+            helpers.create_check_function(
+                op, "agent_director_ok", "n integer", "SELECT true"
+            )
+            helpers.create_purge_runs_function(
+                op, ("decisions",), "^audit-[a-z][a-z0-9]{23}$"
+            )
+            return op.statements
+
+    single, double = render(False), render(True)
+    assert len(single) == len(double)
+    for statement in double:
+        if statement.lstrip().startswith(("REVOKE", "GRANT")):
+            assert "platform_app" in statement and "platform_extra" in statement
+    revokes = [s for s in double if s.lstrip().startswith("REVOKE EXECUTE ON FUNCTION")]
+    assert revokes and all("platform_probe" in s for s in revokes)
+
+
 def _x_arguments(*pairs: str) -> EnvironmentContext:
     config = migrate.alembic_config([])
     config.cmd_opts = argparse.Namespace(x=list(pairs))

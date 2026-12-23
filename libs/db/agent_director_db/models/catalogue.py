@@ -77,7 +77,7 @@ CONDITION_MAX = 4096
 LONG_TEXT_MAX = 65536
 
 COMMAND_FUNCTION = "agent_director_command_ok"
-"""The CHECK function of ``blocks.command``; revision 0003 creates it."""
+"""The CHECK function of ``blocks.command``; the baseline revision creates it."""
 
 
 def _checked_pattern(pattern: str) -> str:

@@ -8,7 +8,6 @@ that name the current revision.
 """
 
 import hashlib
-import importlib
 import re
 import threading
 import time
@@ -21,7 +20,14 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
-from _migration_support import DbEnv, RecordingOp, connect, run_sql, scalar
+from _migration_support import (
+    DbEnv,
+    RecordingOp,
+    connect,
+    last_revision_with,
+    run_sql,
+    scalar,
+)
 from psycopg.types.json import Jsonb
 from schema_asserts import (
     assert_append_only,
@@ -1546,16 +1552,9 @@ def test_the_sequential_revision_helper_rejects_unsafe_names(
     assert op.statements == []
 
 
-def test_the_frozen_purge_list_grows_by_exactly_the_new_binding_tables() -> None:
-    previous = importlib.import_module(
-        "agent_director_db.migrations.versions.0006_risk"
-    )
-    current = importlib.import_module(
-        "agent_director_db.migrations.versions.0007_openappa"
-    )
-    added = set(current._PURGE_TABLES) - set(previous._PURGE_TABLES)
-    assert added == set(NEW_BINDING_TABLES)
-    assert set(previous._PURGE_TABLES) <= set(current._PURGE_TABLES)
+def test_the_frozen_purge_list_covers_every_binding_table() -> None:
+    current = last_revision_with("_PURGE_TABLES")
+    assert set(NEW_BINDING_TABLES) <= set(current._PURGE_TABLES)
     assert len(current._PURGE_TABLES) == len(set(current._PURGE_TABLES))
     # Every binding table of the registry is purged.
     assert {cls.__tablename__ for cls in BINDING_ENTITIES.values()} <= set(

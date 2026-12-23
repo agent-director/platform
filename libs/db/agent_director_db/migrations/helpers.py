@@ -50,6 +50,30 @@ class AllowedUpdate:
     condition_sql: str
 
 
+@dataclass(frozen=True)
+class RuntimeRole:
+    """One runtime database role and where its name comes from.
+
+    The name resolves from ``-x <x_key>=``, then the ``env_key`` environment
+    variable, then ``default``.
+    """
+
+    x_key: str
+    env_key: str
+    default: str
+
+
+# Every role here receives the same privileges: default table and sequence
+# privileges, schema ``USAGE``, ``SELECT`` on ``alembic_version``,
+# ``EXECUTE`` on every CHECK function, ``SELECT`` on every view and the column
+# ``UPDATE`` of every append-only table. Every ``REVOKE`` names every one of
+# them. A stream that needs another runtime role appends an entry here, and one
+# whose role needs less than the app adds the narrowing field in the same edit.
+RUNTIME_ROLES: tuple[RuntimeRole, ...] = (
+    RuntimeRole("app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE),
+)
+
+
 # Objects emitted by the helpers in this process, read by the catalog tests.
 REGISTERED_APPEND_ONLY_TABLES: set[str] = set()
 REGISTERED_TRIGGERS: set[tuple[str, str]] = set()
@@ -105,9 +129,13 @@ def _role_from_environment(x_key: str, env_key: str, default: str) -> str:
     )
 
 
+def _resolve(role: RuntimeRole) -> str:
+    return _role_from_environment(role.x_key, role.env_key, role.default)
+
+
 def app_role() -> str:
-    """Name of the runtime role: ``-x app_role=``, ``PLATFORM_APP_ROLE``, or default."""
-    return _role_from_environment("app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE)
+    """Name of the app role, the first entry of ``RUNTIME_ROLES``."""
+    return _resolve(RUNTIME_ROLES[0])
 
 
 def probe_role() -> str:
@@ -115,6 +143,25 @@ def probe_role() -> str:
     return _role_from_environment(
         "probe_role", "PLATFORM_PROBE_ROLE", DEFAULT_PROBE_ROLE
     )
+
+
+def runtime_roles() -> tuple[str, ...]:
+    """The resolved name of every role in ``RUNTIME_ROLES``, in list order.
+
+    Raises ``ValueError`` when two entries resolve to one name or an entry
+    resolves to the probe role, which is not a runtime role.
+    """
+    names = tuple(_resolve(role) for role in RUNTIME_ROLES)
+    if len(set(names)) != len(names):
+        raise ValueError("two runtime roles resolve to the same name")
+    if probe_role() in names:
+        raise ValueError("a runtime role resolves to the probe role name")
+    return names
+
+
+def _grantees(roles: Sequence[str], what: str = "runtime role name") -> str:
+    """Quote ``roles`` as one grantee list."""
+    return ", ".join(quote_identifier(role, what) for role in roles)
 
 
 def _execute(op: Operations, sql: str) -> None:
@@ -131,29 +178,47 @@ def _bind(op: Any) -> Any:
 
 
 def baseline_grant_statements(
-    owner: str, app: str, probe: str, *, alembic_version_exists: bool
+    owner: str,
+    runtime_roles: Sequence[str],
+    probe: str,
+    *,
+    alembic_version_exists: bool,
 ) -> list[str]:
     """The grants that a filtered restore or a recreated role can lose.
 
     Callers execute them in order; the revision that first establishes the
     baseline and the runner that re-asserts it on every run share this list.
+    Every runtime role and the probe role are granted in one statement.
     """
     owner_q = quote_identifier(owner, "owner role name")
-    app_q = quote_identifier(app, "app role name")
-    probe_q = quote_identifier(probe, "probe role name")
+    grantees = _grantees([*runtime_roles, probe], "runtime or probe role name")
     statements = [
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
-        f"GRANT USAGE ON SCHEMA public TO {app_q}, {probe_q}",
+        f"GRANT USAGE ON SCHEMA public TO {grantees}",
         (
             f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} "
             "REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
         ),
     ]
     if alembic_version_exists:
-        statements.append(
-            f"GRANT SELECT ON public.alembic_version TO {app_q}, {probe_q}"
-        )
+        statements.append(f"GRANT SELECT ON public.alembic_version TO {grantees}")
     return statements
+
+
+def default_privilege_statements(owner: str, runtime_roles: Sequence[str]) -> list[str]:
+    """Default privileges that give every runtime role the tables the owner creates."""
+    owner_q = quote_identifier(owner, "owner role name")
+    grantees = _grantees(runtime_roles)
+    return [
+        (
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA public "
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {grantees}"
+        ),
+        (
+            f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA public "
+            f"GRANT USAGE, SELECT ON SEQUENCES TO {grantees}"
+        ),
+    ]
 
 
 def reject_mutation_function_sql(owner: str) -> str:
@@ -185,8 +250,8 @@ $body$
 def make_append_only(
     op: Any, table: str, *, allowed_update: AllowedUpdate | None = None
 ) -> None:
-    """Make ``table`` append-only for the app role, with trigger defence in depth."""
-    app_q = quote_identifier(app_role(), "app role name")
+    """Make ``table`` append-only for every runtime role, with trigger defence in depth."""
+    roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
     trigger = _derived_name(table, "", "_append_only")
     truncate_trigger = _derived_name(table, "", "_append_only_truncate")
@@ -194,7 +259,7 @@ def make_append_only(
     truncate_trigger_q = quote_identifier(truncate_trigger, "trigger name")
 
     if allowed_update is None:
-        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {app_q}")
+        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
         _execute(
             op,
             f"CREATE TRIGGER {trigger_q} BEFORE UPDATE OR DELETE ON {table_q} "
@@ -245,8 +310,8 @@ END
 $body$
 """,
         )
-        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {app_q}")
-        _execute(op, f"GRANT UPDATE ({column_list}) ON {table_q} TO {app_q}")
+        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
+        _execute(op, f"GRANT UPDATE ({column_list}) ON {table_q} TO {roles_q}")
         _execute(
             op,
             f"CREATE TRIGGER {trigger_q} BEFORE UPDATE OR DELETE ON {table_q} "
@@ -305,13 +370,13 @@ $body$
 def create_check_function(
     op: Any, name: str, arguments: str, body: str, *, returns: str = "boolean"
 ) -> None:
-    """Create a function for a ``CHECK`` constraint and grant it to the app role.
+    """Create a function for a ``CHECK`` constraint and grant it to every runtime role.
 
     New functions are not executable by ``PUBLIC``, so without the grant every
     app-role insert into a table whose constraint calls it would fail.
     """
     function_q = quote_identifier(name, "function name")
-    app_q = quote_identifier(app_role(), "app role name")
+    roles_q = _grantees(runtime_roles())
     if "$agent_director_body$" in body:
         raise ValueError("function body must not contain its own dollar-quote tag")
     create_sql = f"""
@@ -324,7 +389,7 @@ $agent_director_body$
 """
     _execute(op, create_sql)
     _execute(
-        op, f"GRANT EXECUTE ON FUNCTION public.{function_q}({arguments}) TO {app_q}"
+        op, f"GRANT EXECUTE ON FUNCTION public.{function_q}({arguments}) TO {roles_q}"
     )
     REGISTERED_CHECK_FUNCTIONS[name] = create_sql
 
@@ -745,17 +810,17 @@ def create_native_recency_trigger(
 def make_delete_guarded(op: Any, table: str) -> None:
     """Allow rows of ``table`` to be removed only by the purge functions.
 
-    The app role loses ``DELETE`` and ``TRUNCATE``, and triggers reject both for
+    Every runtime role loses ``DELETE`` and ``TRUNCATE``, and triggers reject both for
     every other writer, exactly as for an append-only table: the owner role may
     delete only while the transaction-local purge setting is on. Updates stay
     allowed. A row therefore cannot be deleted and inserted again under the same
     key to shed what its constraints remember.
     """
-    app_q = quote_identifier(app_role(), "app role name")
+    roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
     delete_trigger = _derived_name(table, "", "_delete_guard")
     truncate_trigger = _derived_name(table, "", "_delete_guard_truncate")
-    _execute(op, f"REVOKE DELETE, TRUNCATE ON {table_q} FROM {app_q}")
+    _execute(op, f"REVOKE DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
     _execute(
         op,
         f"CREATE TRIGGER {quote_identifier(delete_trigger, 'trigger name')} "
@@ -985,12 +1050,12 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
 
 
 def create_view(op: Any, name: str, select_sql: str) -> None:
-    """Create a ``security_invoker`` view the app role can only ``SELECT`` from."""
+    """Create a ``security_invoker`` view the runtime roles can only ``SELECT`` from."""
     view_q = f"public.{quote_identifier(name, 'view name')}"
-    app_q = quote_identifier(app_role(), "app role name")
+    roles_q = _grantees(runtime_roles())
     _execute(op, f"CREATE VIEW {view_q} WITH (security_invoker = true) AS {select_sql}")
-    _execute(op, f"REVOKE ALL ON {view_q} FROM {app_q}")
-    _execute(op, f"GRANT SELECT ON {view_q} TO {app_q}")
+    _execute(op, f"REVOKE ALL ON {view_q} FROM {roles_q}")
+    _execute(op, f"GRANT SELECT ON {view_q} TO {roles_q}")
     REGISTERED_VIEWS.add(name)
 
 
@@ -1007,14 +1072,12 @@ def _render_purge_function(
 
     Every function this renders pins ``search_path``, brackets its work with the
     transaction-local purge setting, schema-qualifies what it touches, and has
-    ``EXECUTE`` revoked from ``PUBLIC`` and the app and probe roles. Restating
+    ``EXECUTE`` revoked from ``PUBLIC``, every runtime role and the probe role. Restating
     all of it on every ``CREATE OR REPLACE`` matters: a replacement without
     its ``SET`` clause silently drops the pinned ``search_path``.
     """
     function_q = quote_identifier(name, "function name")
-    roles = ", ".join(
-        quote_identifier(role, "role name") for role in (app_role(), probe_role())
-    )
+    roles = _grantees([*runtime_roles(), probe_role()], "runtime or probe role name")
     _execute(
         op,
         f"""

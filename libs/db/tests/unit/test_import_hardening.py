@@ -255,14 +255,16 @@ def test_a_bundle_from_another_revision_is_refused_in_both_modes(
     bundle, signer = _bundle(source, tmp_path)
     manifest = parse_manifest((bundle / "manifest.yaml").read_bytes())
     (bundle / "manifest.yaml").write_bytes(
-        emit_manifest(dataclasses.replace(manifest, alembic_revision="0006_risk"))
+        emit_manifest(
+            dataclasses.replace(manifest, alembic_revision="0000_not_a_revision")
+        )
     )
     signer.sign_directory(bundle)
     for apply in (False, True):
         error = _rejected(lambda apply=apply: _run(target, bundle, signer, apply=apply))
         assert error.code is ImportRejectCode.REVISION_MISMATCH
         assert str(error) == (
-            f"revision mismatch: the bundle is at 0006_risk, the database at "
+            f"revision mismatch: the bundle is at 0000_not_a_revision, the database at "
             f"{manifest.alembic_revision}; migrate the source or the target first"
         )
 

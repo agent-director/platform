@@ -1,13 +1,17 @@
 """Privilege hygiene at head: views, SECURITY DEFINER functions, grants, triggers."""
 
+import uuid
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import psycopg
+import psycopg.sql
 import pytest
 from _migration_support import ConnectionOp, DbEnv, connect, run_sql
 from sqlalchemy import text
 
+from agent_director_db import migrate
+from agent_director_db.backup_types import NoBackupConfigured
 from agent_director_db.engine import create_sync
 from agent_director_db.migrations import helpers
 
@@ -451,6 +455,104 @@ def test_checker_flags_each_violation(
         assert any(
             expected in problem for problem in privilege_violations(connection)
         ), privilege_violations(connection)
+
+
+_PRIVILEGE_MATRIX = """
+    SELECT 'table', c.relname, a.privilege
+    FROM pg_class c
+    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE',
+                            'REFERENCES', 'TRIGGER']) AS a(privilege)
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v')
+      AND has_table_privilege(%(role)s, c.oid, a.privilege)
+    UNION ALL
+    SELECT 'sequence', c.relname, a.privilege
+    FROM pg_class c
+    CROSS JOIN unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) AS a(privilege)
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'S'
+      AND has_sequence_privilege(%(role)s, c.oid, a.privilege)
+    UNION ALL
+    SELECT 'column', c.relname || '.' || t.attname, 'UPDATE'
+    FROM pg_class c JOIN pg_attribute t ON t.attrelid = c.oid
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+      AND t.attnum > 0 AND NOT t.attisdropped
+      AND has_column_privilege(%(role)s, c.oid, t.attnum, 'UPDATE')
+    UNION ALL
+    SELECT 'function', p.oid::regprocedure::text, 'EXECUTE'
+    FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                      AND d.objid = p.oid AND d.deptype = 'e')
+      AND has_function_privilege(%(role)s, p.oid, 'EXECUTE')
+    UNION ALL
+    SELECT 'schema', 'public', 'USAGE'
+    WHERE has_schema_privilege(%(role)s, 'public', 'USAGE')
+"""
+
+
+def _matrix(connection: "psycopg.Connection[Any]", role: str) -> set[tuple[Any, ...]]:
+    return set(
+        connection.execute(
+            cast("LiteralString", _PRIVILEGE_MATRIX), {"role": role}
+        ).fetchall()
+    )
+
+
+def test_a_second_runtime_role_gets_what_the_app_role_gets(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = f"platform_extra_{uuid.uuid4().hex[:8]}"
+    with connect(fresh_db.superuser) as admin:
+        admin.execute(
+            psycopg.sql.SQL("CREATE ROLE {} LOGIN").format(
+                psycopg.sql.Identifier(extra)
+            )
+        )
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", extra)
+    monkeypatch.setattr(
+        helpers,
+        "RUNTIME_ROLES",
+        (
+            *helpers.RUNTIME_ROLES,
+            helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
+        ),
+    )
+    migrate.upgrade(fresh_db.owner, lock_timeout_s=60, backup=NoBackupConfigured())
+
+    with connect(fresh_db.owner) as connection:
+        app_matrix = _matrix(connection, APP)
+        assert app_matrix == _matrix(connection, extra)
+        assert {kind for kind, *_ in app_matrix} == {
+            "table",
+            "column",
+            "function",
+            "schema",
+        }
+        assert privilege_violations(connection) == []
+        for table in sorted(helpers.REGISTERED_APPEND_ONLY_TABLES):
+            for privilege in ("DELETE", "TRUNCATE"):
+                assert not scalar_in(
+                    connection,
+                    f"SELECT has_table_privilege('{extra}', 'public.{table}', '{privilege}')",
+                )
+        for function in PURGE_FUNCTIONS:
+            assert not scalar_in(
+                connection,
+                f"SELECT bool_or(has_function_privilege('{extra}', p.oid, 'EXECUTE')) "
+                f"FROM pg_proc p WHERE p.proname = '{function}'",
+            )
+        run_sql(connection, f'REVOKE USAGE ON SCHEMA public FROM "{extra}"')
+        run_sql(connection, f'REVOKE SELECT ON public.alembic_version FROM "{extra}"')
+
+    engine = create_sync(fresh_db.owner)
+    with engine.begin() as connection:
+        migrate.reassert_baseline_grants(connection)
+    engine.dispose()
+    with connect(fresh_db.owner) as connection:
+        assert _matrix(connection, extra) == app_matrix
+        assert scalar_in(
+            connection,
+            f"SELECT has_table_privilege('{extra}', 'public.alembic_version', 'SELECT')",
+        )
 
 
 def test_helper_made_objects_pass_the_checker(migrated_db: DbEnv) -> None:

@@ -139,7 +139,7 @@ def test_the_module_entrypoint_matches_the_console_script() -> None:
 @pytest.mark.parametrize(
     ("message", "existing", "expected"),
     [
-        ("Add users table", ["0001_roles_and_privileges"], "0002_add_users_table"),
+        ("Add users table", ["0001_baseline"], "0002_add_users_table"),
         ("x", [], "0001_x"),
         ("!!!", ["0009_a"], "0010_revision"),
         ("a" * 80, ["0001_a"], "0002_" + "a" * 27),

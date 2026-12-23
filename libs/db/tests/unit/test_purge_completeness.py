@@ -6,26 +6,23 @@ adds a project-owned table adds its seeder here, and the introspection test belo
 fails with ``unseeded project table: <name>`` until it does.
 """
 
-import importlib
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import psycopg
 import psycopg.errors
 import pytest
-from _migration_support import DbEnv, connect, run_sql, scalar
+from _migration_support import DbEnv, connect, last_revision_with, run_sql, scalar
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
 import agent_director_db.models  # noqa: F401
 from agent_director_db import ids
 from agent_director_db.ids import make_id
-from agent_director_db.migrations import versions
 from agent_director_db.models.audit import AuditEvent
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.config_schemas import validate_row
@@ -36,22 +33,9 @@ PURGE_RUNS = "agent_director_purge_runs_before"
 GOOD_CONTRACT: dict[str, object] = {"inputs": {}, "outputs": {}}
 # Tables that carry a ``project_id`` but are never purged.
 KEPT_TABLES = frozenset({"audit_events"})
-_REVISION = importlib.import_module(
-    "agent_director_db.migrations.versions.0005_runs_audit"
-)
-
-
-# The revision that last re-created the project purge function.
-def _last_purge_revision() -> Any:
-    directory = Path(next(iter(versions.__path__)))
-    modules = [
-        importlib.import_module(f"{versions.__name__}.{path.stem}")
-        for path in sorted(directory.glob("[0-9]*.py"))
-    ]
-    return [module for module in modules if hasattr(module, "_PURGE_TABLES")][-1]
-
-
-_PROJECT_PURGE_REVISION = _last_purge_revision()
+# The revisions that last froze the run-purge references and the project-purge list.
+_RUN_PURGE_REVISION = last_revision_with("_RUN_REFERENCES")
+_PROJECT_PURGE_REVISION = last_revision_with("_PURGE_TABLES")
 # The tables whose run_id keeps a run from the run purge, as the revision froze them.
 RUN_REFERENCES = ("phase_transitions", "decisions")
 
@@ -1479,9 +1463,9 @@ def test_a_risk_row_written_while_its_project_is_purged_is_refused(
 
 
 def test_the_frozen_revision_literals_match_the_registry() -> None:
-    assert _REVISION._AUDIT_ID_PATTERN == uids.id_pattern("audit")
+    assert _RUN_PURGE_REVISION._AUDIT_ID_PATTERN == uids.id_pattern("audit")
     assert _PROJECT_PURGE_REVISION._AUDIT_ID_PATTERN == uids.id_pattern("audit")
-    assert _REVISION._AUDIT_ID_PATTERN == ids.id_check_sql("id", "audit").split(" ~ ")[
-        1
-    ].strip("'")
-    assert tuple(_REVISION._RUN_REFERENCES) == RUN_REFERENCES
+    assert _RUN_PURGE_REVISION._AUDIT_ID_PATTERN == ids.id_check_sql(
+        "id", "audit"
+    ).split(" ~ ")[1].strip("'")
+    assert tuple(_RUN_PURGE_REVISION._RUN_REFERENCES) == RUN_REFERENCES

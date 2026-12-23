@@ -1,6 +1,6 @@
 """The advisory-lock migration runner.
 
-``upgrade`` waits for the database and the app and probe roles, takes the
+``upgrade`` waits for the database and every runtime and probe role, takes the
 session-level migration lock on a dedicated autocommit connection, decides
 between a fresh install, an up-to-date schema and a pending upgrade, runs the
 backup hook before touching a managed schema, applies Alembic on a second
@@ -210,7 +210,7 @@ def reassert_baseline_grants(conn: Connection) -> None:
     owner = conn.execute(text("SELECT current_user")).scalar_one()
     for statement in helpers.baseline_grant_statements(
         owner,
-        helpers.app_role(),
+        helpers.runtime_roles(),
         helpers.probe_role(),
         alembic_version_exists=_version_table_exists(conn),
     ):
@@ -257,7 +257,7 @@ def upgrade(
     head = schema_head(config)
 
     engine = _wait_for_readiness(
-        environ, (helpers.app_role(), helpers.probe_role()), deadline
+        environ, (*helpers.runtime_roles(), helpers.probe_role()), deadline
     )
     try:
         with engine.connect() as lock_conn:

@@ -45,7 +45,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 
 | Command | Behaviour |
 |---|---|
-| `director-db upgrade [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Wait for the database and the app and probe roles, take the migration lock, back up, and apply pending revisions. Default lock timeout 120 s, default dump budget 600 s |
+| `director-db upgrade [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Wait for the database and every runtime and probe role, take the migration lock, back up, and apply pending revisions. Default lock timeout 120 s, default dump budget 600 s |
 | `director-db current` | Print the stored revision, or `none` |
 | `director-db check` | Exit 0 only when the schema is at head |
 | `director-db heads` | Print the revision heads; opens no database connection |
@@ -67,7 +67,7 @@ Alembic runs on a second connection that the runner hands over untouched, one tr
 
 Every revision is forward-only: `downgrade()` raises. The only rollback is restoring the pre-migration dump. The migrator must reach PostgreSQL directly, not through a transaction-mode pooler, because session-level advisory locks do not survive one.
 
-Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`.
+Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`. The runtime roles are the `RUNTIME_ROLES` list in `migrations/helpers.py` (today only the app role). Every listed role receives what the app role receives, every `REVOKE` names every listed role, and the runner waits for each of them and re-asserts their baseline grants on every run.
 
 ## Pre-migration backup
 
@@ -115,7 +115,7 @@ Never run `pg_restore --clean` over the live database: it removes only what the 
 
 ## Identity schema
 
-Revision `0002_identity` creates five tables. Every id is a TEXT `<prefix>-<cuid2>` with a named `id_format` CHECK built from the registry.
+The baseline's identity section creates five tables. Every id is a TEXT `<prefix>-<cuid2>` with a named `id_format` CHECK built from the registry.
 
 | Table | Purpose |
 |---|---|
@@ -127,13 +127,13 @@ Revision `0002_identity` creates five tables. Every id is a TEXT `<prefix>-<cuid
 
 **Owner scoping (I5).** Every row carries `owner_id` (`NOT NULL`, references `users.id`) except `users`, which is the owner principal. A project reference is the composite foreign key `(owner_id, project_id)` to `projects (owner_id, id)`, so a row can never point at another tenant's project. Foreign keys to `projects` and `users` are `ON DELETE RESTRICT`.
 
-**Id-shaped text is refused.** `users.login` and every slug column carry a CHECK that refuses `<registered prefix>-<24-character cuid2 body>`, so a human name can never be mistaken for an id. The CHECK is frozen as a literal in the revision; registering a prefix later needs a forward revision that rewrites it, and `test_catalog_matches_models` fails until it exists.
+**Id-shaped text is refused.** `users.login` and every slug column carry a CHECK that refuses `<registered prefix>-<24-character cuid2 body>`, so a human name can never be mistaken for an id. The CHECK is frozen as a literal in the baseline; registering a prefix later needs it rewritten (in place before the first release, in a forward revision after), and `test_catalog_matches_models` fails until it is.
 
 **`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
 
 ## Catalogue schema
 
-Revision `0003_catalogue` creates the catalogue definitions and the per-entity project bindings (I5: a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
+The baseline's catalogue section creates the catalogue definitions and the per-entity project bindings (I5: a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
 
 | Table | Purpose |
 |---|---|
@@ -174,7 +174,7 @@ The fixture starts a server on `127.0.0.1` at an ephemeral port with data under 
 
 ## Specification ladder schema
 
-Revision `0004_spec` creates the tables that carry a task up the specification ladder. Every row is owned by a project: `(owner_id, project_id)` references `projects (owner_id, id)`, and each child references its parent through `(project_id, <parent>_id)`, so a child can never point at a parent in another project.
+The baseline's spec section creates the tables that carry a task up the specification ladder. Every row is owned by a project: `(owner_id, project_id)` references `projects (owner_id, id)`, and each child references its parent through `(project_id, <parent>_id)`, so a child can never point at a parent in another project.
 
 | Table | Purpose |
 |---|---|
@@ -192,7 +192,7 @@ Revision `0004_spec` creates the tables that carry a task up the specification l
 
 ## Runs, decisions and the audit trail
 
-Revision `0005_runs_audit` creates the execution records and adds the `(project_id, run_id)` foreign key to `phase_transitions`.
+The baseline's runs-and-audit section creates the execution records and adds the `(project_id, run_id)` foreign key to `phase_transitions`.
 
 | Table | Purpose |
 |---|---|
@@ -212,11 +212,11 @@ Revision `0005_runs_audit` creates the execution records and adds the `(project_
 - `agent_director_purge_project(p_project_id, p_reason, p_audit_id)` locks the project row `FOR UPDATE`, needs `state = 'archived'` (a concurrent un-archive waits and then fails the call), deletes every row the project owns (children before parents, ending with `projects`) and returns the `deleted` list. It leaves `audit_events` alone.
 - `agent_director_purge_runs_before(p_project_id, p_before, p_reason, p_audit_id)` deletes the project's runs that ended before `p_before`, with their events, and returns `{"deleted": [...], "kept_runs": n}`. A run that a phase transition or a decision names, a run that has not ended, and a run with a retained fork child stay. `kept_runs` counts every run of the project that ended before `p_before` and still exists afterwards. The candidates are locked `FOR UPDATE` while they are selected, so a run reopened concurrently is re-checked and kept. The list of tables whose `run_id` keeps a run is frozen in the revision, and a test fails when a foreign key into `runs` is missing from it.
 
-The purge list is frozen in the revision. A later revision that adds a table with a `project_id` column re-creates `agent_director_purge_project` with the table added (`create_purge_project_function`) and adds a seeder to `SEEDERS` in `tests/unit/test_purge_completeness.py`, which fails with `unseeded project table: <name>` until it does.
+The purge list is frozen in the baseline and the purge functions are created once, over the final list. A change that adds a table with a `project_id` column adds the table to that list (before the first release) or re-creates `agent_director_purge_project` with the table added in a forward revision (`create_purge_project_function`), and adds a seeder to `SEEDERS` in `tests/unit/test_purge_completeness.py`, which fails with `unseeded project table: <name>` until it does.
 
 ## Pull-request risk governance
 
-Revision `0006_risk` creates the records the risk funnel and its calibration read. Every row is owned by a project: each child references its parents through `(project_id, <parent>_id)`, and a decision is cited through `(project_id, <decision>_id)` against `decisions (project_id, id)`, so a global decision (no project) can never back a project's record. Every foreign key is `ON DELETE RESTRICT`. The Git object names (`base_sha`, `head_sha`, `last_human_reviewed_sha`, `introduced_sha`) are lowercase hexadecimal of 40 (SHA-1) or 64 (SHA-256) characters; uppercase and any other length are refused.
+The baseline's risk section creates the records the risk funnel and its calibration read. Every row is owned by a project: each child references its parents through `(project_id, <parent>_id)`, and a decision is cited through `(project_id, <decision>_id)` against `decisions (project_id, id)`, so a global decision (no project) can never back a project's record. Every foreign key is `ON DELETE RESTRICT`. The Git object names (`base_sha`, `head_sha`, `last_human_reviewed_sha`, `introduced_sha`) are lowercase hexadecimal of 40 (SHA-1) or 64 (SHA-256) characters; uppercase and any other length are refused.
 
 | Table | Purpose |
 |---|---|
@@ -247,11 +247,11 @@ Revision `0006_risk` creates the records the risk funnel and its calibration rea
 
 **Breaker.** After a breaker trip sets `mode` back to `SHADOW`, `mode` can return to `GRADUATED_AUTO_MERGE` without a new decision. That is left for the breaker's owner.
 
-**Purge.** Revision `0006_risk` re-creates `agent_director_purge_project` with every risk table, children before parents (grade outcomes, grades, dormant symbols, checkpoints and calibration state, evaluations, zone overrides, profiles), before `decisions`, `tasks` and `repo_bindings`. No risk table references `runs`, so the run purge's list is unchanged. A test checks that the frozen list is foreign-key safe and covers every table with a `project_id`.
+**Purge.** `agent_director_purge_project` lists every risk table, children before parents (grade outcomes, grades, dormant symbols, checkpoints and calibration state, evaluations, zone overrides, profiles), before `decisions`, `tasks` and `repo_bindings`. No risk table references `runs`, so the run purge's list is unchanged. A test checks that the frozen list is foreign-key safe and covers every table with a `project_id`.
 
 ## OpenAPPA policies and batteries
 
-Revision `0007_openappa` stores the inputs of the effective-policy compiler: hierarchical policies, reusable batteries, and a revision chain for each. The schema stores and versions the TOML; compiling it into an effective policy per project and agent context, validating it, publishing it and reloading it belong to the policy compiler and are not database behaviour.
+The baseline's OpenAPPA section stores the inputs of the effective-policy compiler: hierarchical policies, reusable batteries, and a revision chain for each. The schema stores and versions the TOML; compiling it into an effective policy per project and agent context, validating it, publishing it and reloading it belong to the policy compiler and are not database behaviour.
 
 | Table | Purpose |
 |---|---|
@@ -268,7 +268,7 @@ Revision `0007_openappa` stores the inputs of the effective-policy compiler: hie
 
 **Current revision.** `openappa_policy_current_revisions` and `openappa_battery_current_revisions` (`security_invoker`, `SELECT` only for the app role) list the highest published revision of each definition, so there is no mutable pointer.
 
-**Purge.** Revision `0007_openappa` re-creates `agent_director_purge_project` with the two new binding tables. The policies, batteries and their revisions are owned by a user and carry no `project_id`, so a project purge leaves them alone. No new table references `runs`, so the run purge's list is unchanged.
+**Purge.** `agent_director_purge_project` lists the two binding tables. The policies, batteries and their revisions are owned by a user and carry no `project_id`, so a project purge leaves them alone. None of these tables references `runs`, so the run purge's list does not include them.
 
 ## Definitions export and import
 

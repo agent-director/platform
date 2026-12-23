@@ -1,5 +1,6 @@
 """Independent rendered contracts; these tests never deploy or run containers."""
 
+import ast
 import base64
 import hashlib
 import json
@@ -2661,6 +2662,60 @@ def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
     custom_users = resource(custom, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert {"svc_app", "svc_probe"} <= set(custom_users)
     assert "platform_app" not in custom_users
+
+
+def runtime_role_slots() -> list[tuple[str, str]]:
+    """``(env_key, default)`` of every ``RUNTIME_ROLES`` entry, read without importing."""
+    source = (
+        Path(__file__).absolute().parents[2]
+        / "libs/db/agent_director_db/migrations/helpers.py"
+    )
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    strings = {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+
+    def text(node: ast.expr) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        assert isinstance(node, ast.Name), ast.dump(node)
+        return strings[node.id]
+
+    entries = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "RUNTIME_ROLES"
+        and isinstance(node.value, ast.Tuple)
+    ]
+    assert len(entries) == 1
+    slots = []
+    for call in entries[0].elts:
+        assert isinstance(call, ast.Call) and len(call.args) == 3
+        slots.append((text(call.args[1]), text(call.args[2])))
+    return slots
+
+
+def test_every_runtime_role_is_rendered_on_the_migrator_and_is_a_database_user(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    pod = unified_api_pod(documents)["template"]["spec"]
+    env = environment(
+        next(item for item in pod["initContainers"] if item["name"] == "db-migrate")
+    )
+    slots = runtime_role_slots()
+    assert slots
+    for env_key, default in slots:
+        assert env[env_key] == default
+        assert default in users
 
 
 def test_unified_api_runs_the_migrator_as_a_recreate_initcontainer(
