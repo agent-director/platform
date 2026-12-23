@@ -253,6 +253,14 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     assert isolation["matchPackageNames"] == ["agent-substrate/substrate"]
     assert isolation["groupName"] == "agent-substrate"
     assert isolation["automerge"] is False
+    vikunja = next(
+        r
+        for r in renovate["packageRules"]
+        if "go-vikunja/vikunja" in r.get("matchPackageNames", [])
+    )
+    assert vikunja["matchPackageNames"] == ["go-vikunja/vikunja"]
+    assert vikunja["groupName"] == "vikunja"
+    assert vikunja["automerge"] is False
     manager_patterns = renovate["customManagers"][0]["managerFilePatterns"]
     assert "/^tools/scripts/.*\\.(?:sh|py)$/" in manager_patterns
     assert not any(pattern.startswith("/^scripts/") for pattern in manager_patterns)
@@ -279,6 +287,7 @@ def test_updater_callers_stage_selected_output_sets() -> None:
             "github.com/mholt/caddy-ratelimit",
             1,
         ),
+        ("images/vikunja/Dockerfile", "go-vikunja/vikunja", 1),
         ("images/mcp-server/Dockerfile", "python", 1),
         ("images/platform-worker/Dockerfile", "python", 1),
         ("images/relay/Dockerfile", "python", 1),

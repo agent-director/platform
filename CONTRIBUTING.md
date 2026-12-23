@@ -266,6 +266,15 @@ The SBOM generator image `docker/buildkit-syft-scanner` is pinned by version and
 1. Pick the new release, for example `X.Y.Z`, and read its digest with `mise exec -- crane digest docker.io/docker/buildkit-syft-scanner:X.Y.Z`.
 2. Replace the value of `sbom` with `generator=docker/buildkit-syft-scanner:X.Y.Z@sha256:<digest>`. Keep the name free of a registry prefix. That makes it a `docker.io` image, which the builder pulls through the `mirror.gcr.io` mirror of its `buildkitd-config-inline`. A test in `tests/unit/test_security_gates.py` fails if the value is not pinned by both version and digest.
 
+The Vikunja image (`images/vikunja/Dockerfile`) builds the upstream tag in `VIKUNJA_VERSION`. Renovate opens a separate pull request for each new release, and it never merges that pull request by itself. Releases can carry database migrations, so every bump needs a person. To review one:
+
+1. The build fails at first, because the pull request changes `VIKUNJA_VERSION` but not `VIKUNJA_COMMIT`. The error prints the commit that the new tag points to. Compare it with the commit on the upstream release page before you copy it into `VIKUNJA_COMMIT`. A tag can be moved, and this check is the only guard.
+2. The build may then fail on the migration check. Copy the printed `VIKUNJA_MIGRATION_HEAD` and `VIKUNJA_MIGRATION_COUNT` into the Dockerfile.
+3. If the new release needs a newer Go than the builder image has, the build fails, because `GOTOOLCHAIN=local` stops Go from downloading another toolchain. Update the pinned `golang` builder image first.
+4. Before you approve, read the new migrations in `pkg/migration` upstream, and look for changes to the `users` and `api_tokens` tables. Also compare the `Dockerfile` of both upstream tags. No check reports a new runtime setting there, such as the `GODEBUG` value that this image copies.
+
+If the commit check fails on a version that built before, upstream moved the tag. Find out why, and review the new commit like a new release before you pin it.
+
 ### `release.py` commands
 
 `tools/scripts/release.py` holds all of the release logic. It needs only the Python standard library. Run it with `mise exec -- uv run --no-project tools/scripts/release.py <command>`. A unit test compares this list with the commands the script defines.
