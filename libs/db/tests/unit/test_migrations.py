@@ -218,6 +218,228 @@ def test_immutable_columns_reject_changes_and_allow_the_rest(
     assert error.sqlstate == "P0001"
 
 
+def test_every_function_helper_renders_create_or_replace() -> None:
+    op = RecordingOp()
+    helpers.create_check_function(op, "scratch_ok", "v integer", "SELECT v > 0")
+    helpers.make_immutable_columns(op, "scratch_t", ["a"])
+    helpers.make_append_only(
+        op,
+        "scratch_u",
+        allowed_update=helpers.AllowedUpdate(columns=["a"], condition_sql="true"),
+    )
+    helpers.create_not_in_future_trigger(op, "scratch_v", "at")
+    op.statements.append(helpers.reject_mutation_function_sql("platform"))
+    created = [
+        s for s in op.statements if re.search(r"CREATE\s+(OR REPLACE\s+)?FUNCTION", s)
+    ]
+    assert len(created) == 5
+    for statement in created:
+        assert "CREATE OR REPLACE FUNCTION public." in statement, statement
+
+
+def test_a_function_helper_called_again_replaces_the_body_in_place(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE public.versioned (a int, b int)"))
+        op = ConnectionOp(connection)
+        helpers.make_immutable_columns(op, "versioned", ["a"])
+        helpers.drop_derived_trigger(op, "versioned", "_immutable_columns")
+        helpers.make_immutable_columns(op, "versioned", ["a", "b"])
+        connection.execute(text("INSERT INTO public.versioned VALUES (1, 1)"))
+    engine.dispose()
+
+    error = _error_of(migrated_db.owner, "UPDATE public.versioned SET b = 2")
+    assert error.sqlstate == "P0001"
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT count(*) FROM pg_proc "
+            "WHERE proname = 'agent_director_versioned_immutable'",
+        )
+        == 1
+    )
+
+
+def test_drop_derived_trigger_unregisters_and_fails_for_an_absent_trigger(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE public.dropped (a int)"))
+        op = ConnectionOp(connection)
+        helpers.make_immutable_columns(op, "dropped", ["a"])
+        assert ("dropped", "dropped_immutable_columns") in helpers.REGISTERED_TRIGGERS
+        helpers.drop_derived_trigger(op, "dropped", "_immutable_columns")
+    assert ("dropped", "dropped_immutable_columns") not in helpers.REGISTERED_TRIGGERS
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT count(*) FROM pg_trigger WHERE tgname = 'dropped_immutable_columns'",
+        )
+        == 0
+    )
+    with (
+        pytest.raises(Exception, match="dropped_immutable_columns"),
+        engine.begin() as connection,
+    ):
+        helpers.drop_derived_trigger(
+            ConnectionOp(connection), "dropped", "_immutable_columns"
+        )
+    engine.dispose()
+
+
+def test_replace_trigger_recreates_the_trigger_with_the_new_event(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE public.retimed (a int, b int)"))
+        op = ConnectionOp(connection)
+        helpers.make_immutable_columns(op, "retimed", ["a"])
+        helpers.replace_trigger(
+            op,
+            "retimed",
+            "_immutable_columns",
+            "BEFORE UPDATE OF a",
+            "agent_director_retimed_immutable",
+        )
+    engine.dispose()
+
+    definition = scalar(
+        migrated_db.owner,
+        "SELECT pg_get_triggerdef(oid) FROM pg_trigger "
+        "WHERE tgname = 'retimed_immutable_columns'",
+    )
+    assert "BEFORE UPDATE OF a ON public.retimed" in definition
+    assert ("retimed", "retimed_immutable_columns") in helpers.REGISTERED_TRIGGERS
+    with pytest.raises(ValueError):
+        helpers.replace_trigger(
+            RecordingOp(), "retimed", "_x", "BEFORE UPDATE", "f; DROP"
+        )
+
+
+def test_postgresql_refuses_to_replace_a_constraint_trigger(migrated_db: DbEnv) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE public.deferred (a int)"))
+        connection.execute(
+            text(
+                "CREATE FUNCTION public.deferred_fn() RETURNS trigger "
+                "LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'"
+            )
+        )
+    with (
+        pytest.raises(Exception, match="CREATE OR REPLACE CONSTRAINT TRIGGER"),
+        engine.begin() as connection,
+    ):
+        connection.execute(
+            text(
+                "CREATE OR REPLACE CONSTRAINT TRIGGER deferred_trg AFTER INSERT "
+                "ON public.deferred DEFERRABLE INITIALLY DEFERRED "
+                "FOR EACH ROW EXECUTE FUNCTION public.deferred_fn()"
+            )
+        )
+    engine.dispose()
+
+
+def test_replace_check_renders_drop_add_not_valid_then_validate() -> None:
+    op = RecordingOp()
+    helpers.replace_check(op, "things", "ck_things_size", "size > 0")
+    assert op.statements == [
+        "ALTER TABLE public.things DROP CONSTRAINT ck_things_size",
+        (
+            "ALTER TABLE public.things ADD CONSTRAINT ck_things_size "
+            "CHECK (size > 0) NOT VALID"
+        ),
+        "ALTER TABLE public.things VALIDATE CONSTRAINT ck_things_size",
+    ]
+    with pytest.raises(ValueError):
+        helpers.replace_check(op, "things", "bad; name", "true")
+
+
+def test_replace_check_validates_existing_rows_and_rolls_back_on_failure(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE public.sized (size int, "
+                "CONSTRAINT ck_sized_size CHECK (size >= 0))"
+            )
+        )
+        connection.execute(text("INSERT INTO public.sized VALUES (0), (5)"))
+    with pytest.raises(Exception, match="ck_sized_size"), engine.begin() as connection:
+        helpers.replace_check(
+            ConnectionOp(connection), "sized", "ck_sized_size", "size > 0"
+        )
+    definition = scalar(
+        migrated_db.owner,
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'ck_sized_size'",
+    )
+    assert definition == "CHECK ((size >= 0))"
+
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM public.sized WHERE size = 0"))
+        helpers.replace_check(
+            ConnectionOp(connection), "sized", "ck_sized_size", "size > 0"
+        )
+    engine.dispose()
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT pg_get_constraintdef(oid) || ' ' || convalidated "
+            "FROM pg_constraint WHERE conname = 'ck_sized_size'",
+        )
+        == "CHECK ((size > 0)) true"
+    )
+
+
+def test_prefix_addition_precheck_passes_on_a_clean_database(
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        helpers.prefix_addition_precheck(ConnectionOp(connection), "zebra")
+    engine.dispose()
+
+
+def test_prefix_addition_precheck_names_every_offending_column(
+    migrated_db: DbEnv,
+) -> None:
+    clash = "zebra-" + "a" * 24
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        for table in ("clash_a", "clash_b"):
+            connection.execute(
+                text(
+                    f"CREATE TABLE public.{table} (slug text, CONSTRAINT "
+                    f"ck_{table}_slug_not_an_id CHECK (slug !~ '^user-[a-z]'))"
+                )
+            )
+        connection.execute(text(f"INSERT INTO public.clash_a VALUES ('{clash}')"))
+        connection.execute(text("INSERT INTO public.clash_b VALUES ('zebra-short')"))
+    with (
+        pytest.raises(ValueError, match="clash_a.slug: 1 row") as excinfo,
+        engine.begin() as connection,
+    ):
+        helpers.prefix_addition_precheck(ConnectionOp(connection), "zebra")
+    engine.dispose()
+    assert "clash_b" not in str(excinfo.value)
+    assert "zebra" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("prefix", ["", "Zebra", "ze-bra", "zebra'", "1zebra"])
+def test_prefix_addition_precheck_rejects_a_malformed_prefix(prefix: str) -> None:
+    op = RecordingOp()
+    with pytest.raises(ValueError, match="unsafe id prefix"):
+        helpers.prefix_addition_precheck(op, prefix)
+    assert op.statements == []
+
+
 def test_create_view_is_security_invoker_and_select_only(migrated_db: DbEnv) -> None:
     engine = create_sync(migrated_db.owner)
     with engine.begin() as connection:
@@ -363,7 +585,9 @@ def test_the_risk_trigger_helpers_register_and_render_one_function_each() -> Non
         ("stamped", "stamped_not_in_future"),
         ("reviews", "reviews_decision_check"),
     }
-    functions = [s for s in op.statements if s.lstrip().startswith("CREATE FUNCTION")]
+    functions = [
+        s for s in op.statements if s.lstrip().startswith("CREATE OR REPLACE FUNCTION")
+    ]
     assert len(functions) == 2
     for statement in functions:
         assert "SET search_path = pg_catalog, pg_temp" in statement
@@ -421,7 +645,7 @@ def test_the_event_and_recency_helpers_render_and_validate() -> None:
 def test_the_recency_lower_bound_is_the_transaction_time_in_the_rendered_sql() -> None:
     op = RecordingOp()
     helpers.create_native_recency_trigger(op, "graded", "at", tolerance_seconds=300)
-    body = next(s for s in op.statements if "CREATE FUNCTION" in s)
+    body = next(s for s in op.statements if "CREATE OR REPLACE FUNCTION" in s)
     assert "< now() - interval '300 seconds'" in body
     assert "> statement_timestamp()" in body
 
@@ -453,7 +677,7 @@ def test_the_decision_window_and_clearing_rule_render_and_validate() -> None:
         at_column="at",
         at_window_seconds=604800,
     )
-    body = next(s for s in op.statements if "CREATE FUNCTION" in s)
+    body = next(s for s in op.statements if "CREATE OR REPLACE FUNCTION" in s)
     assert "interval '604800 seconds'" in body
     assert "cannot be cleared" in body
     for bad in (0, -1):

@@ -1470,7 +1470,9 @@ def test_the_sequential_revision_helper_registers_and_renders_one_function() -> 
     assert set(helpers.REGISTERED_TRIGGERS) - before == {
         ("things", "things_sequential")
     }
-    functions = [s for s in op.statements if s.lstrip().startswith("CREATE FUNCTION")]
+    functions = [
+        s for s in op.statements if s.lstrip().startswith("CREATE OR REPLACE FUNCTION")
+    ]
     assert len(functions) == 1
     statement = functions[0]
     assert "SET search_path = pg_catalog, pg_temp" in statement

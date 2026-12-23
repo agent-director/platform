@@ -10,6 +10,18 @@ constants in revision files and are never derived from the environment, an
 Trigger functions call no other user-defined function: a nested call inside a
 trigger body is privilege-checked against the invoking role, and new functions
 are not executable by ``PUBLIC``.
+
+The helpers render the DDL of every revision that calls them, so editing one
+changes what a fresh install of an old revision produces while databases that
+already ran it keep the old DDL. ``test_revision_fingerprints.py`` pins the
+catalog each revision produces and fails on such an edit. A change to a helper
+either adds a keyword whose default renders what every existing call rendered,
+or ships as a new revision. Functions are created with ``CREATE OR REPLACE`` so
+a later revision can re-render a body in place; triggers use plain
+``CREATE TRIGGER`` (a constraint trigger cannot be replaced, and a plain create
+keeps an accidental name collision an error), so ``replace_trigger`` and
+``drop_derived_trigger`` change them. ``replace_check`` rewrites a CHECK, and
+``prefix_addition_precheck`` guards the revision that registers a new id prefix.
 """
 
 import os
@@ -23,6 +35,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.sqltypes import String
 
 from agent_director_db.locks import MIGRATION_LOCK_KEY
+from contracts import uids
 
 IDENTIFIER_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,62}$")
 DEFAULT_APP_ROLE = "platform_app"
@@ -254,7 +267,7 @@ def reject_mutation_function_sql(owner: str) -> str:
     """
     owner_literal = quote_literal(owner, "owner role name")
     return f"""
-CREATE FUNCTION public.{REJECT_MUTATION_FUNCTION}() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.{REJECT_MUTATION_FUNCTION}() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $body$
@@ -305,7 +318,7 @@ def make_append_only(
         _execute(
             op,
             f"""
-CREATE FUNCTION public.{function_q}() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.{function_q}() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $body$
@@ -369,7 +382,7 @@ def make_immutable_columns(op: Any, table: str, columns: Sequence[str]) -> None:
     _execute(
         op,
         f"""
-CREATE FUNCTION public.{function_q}() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.{function_q}() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $body$
@@ -404,7 +417,7 @@ def create_check_function(
     if "$agent_director_body$" in body:
         raise ValueError("function body must not contain its own dollar-quote tag")
     create_sql = f"""
-CREATE FUNCTION public.{function_q}({arguments}) RETURNS {returns}
+CREATE OR REPLACE FUNCTION public.{function_q}({arguments}) RETURNS {returns}
 LANGUAGE sql IMMUTABLE PARALLEL SAFE SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
 AS $agent_director_body$
@@ -424,7 +437,7 @@ def _create_trigger_function(op: Any, name: str, declarations: str, body: str) -
     _execute(
         op,
         f"""
-CREATE FUNCTION public.{function_q}() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.{function_q}() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $body$
@@ -449,6 +462,112 @@ def _create_trigger(
         f"FOR EACH ROW EXECUTE FUNCTION public.{function_q}()",
     )
     REGISTERED_TRIGGERS.add((table, trigger))
+
+
+def drop_derived_trigger(op: Any, table: str, suffix: str) -> None:
+    """Drop the trigger a helper named ``<table><suffix>`` and unregister it.
+
+    ``suffix`` is the helper's own suffix, for example ``"_recent"`` or
+    ``"_immutable_columns"``. The statement fails when the trigger is absent, so
+    a revision cannot drop one that never existed. The trigger function stays:
+    drop it with a separate statement once nothing else calls it.
+    """
+    trigger = _derived_name(table, "", suffix)
+    _execute(
+        op,
+        f"DROP TRIGGER {quote_identifier(trigger, 'trigger name')} "
+        f"ON {qualified_table(table)}",
+    )
+    REGISTERED_TRIGGERS.discard((table, trigger))
+
+
+def replace_trigger(
+    op: Any, table: str, suffix: str, timing_and_event: str, function: str
+) -> None:
+    """Drop the trigger named ``<table><suffix>`` and create it again.
+
+    The new trigger is a row-level trigger that runs ``function`` (an existing
+    ``public`` function) on ``timing_and_event``, rendered exactly as the
+    helpers render theirs. To change only a function body, call the helper that
+    created the function again: ``CREATE OR REPLACE`` re-renders it in place and
+    the trigger needs no change. A constraint trigger cannot be replaced; drop it
+    with ``drop_derived_trigger`` and create the new one in the revision.
+    """
+    drop_derived_trigger(op, table, suffix)
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", suffix),
+        timing_and_event,
+        quote_identifier(function, "function name"),
+    )
+
+
+def replace_check(op: Any, table: str, name: str, condition_sql: str) -> None:
+    """Replace the CHECK ``name`` on ``table`` with ``condition_sql``.
+
+    The old constraint is dropped, the new one is added ``NOT VALID`` and then
+    validated, so the existing rows are checked by a separate statement that
+    names the constraint when it fails. The revision's transaction still holds
+    the table lock from the drop until it commits, so schedule the revision for
+    a quiet window and run ``prefix_addition_precheck`` or an equivalent count
+    first. ``condition_sql`` is a developer-authored constant in the revision.
+    """
+    table_q = qualified_table(table)
+    name_q = quote_identifier(name, "constraint name")
+    _execute(op, f"ALTER TABLE {table_q} DROP CONSTRAINT {name_q}")
+    _execute(
+        op,
+        f"ALTER TABLE {table_q} ADD CONSTRAINT {name_q} "
+        f"CHECK ({condition_sql}) NOT VALID",
+    )
+    _execute(op, f"ALTER TABLE {table_q} VALIDATE CONSTRAINT {name_q}")
+
+
+_NOT_AN_ID_COLUMNS = """
+SELECT c.conrelid::regclass::text, a.attname::text
+FROM pg_constraint c
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+WHERE c.contype = 'c'
+  AND c.connamespace = 'public'::regnamespace
+  AND c.conname LIKE '%\\_not\\_an\\_id'
+ORDER BY 1, 2
+"""
+_PREFIX = re.compile(r"^[a-z][a-z0-9]*$")
+
+
+def prefix_addition_precheck(op: Any, prefix: str) -> None:
+    """Fail before any ``ALTER`` when a stored value already looks like a new id.
+
+    A revision that registers ``prefix`` rewrites every not-an-id CHECK (a
+    constraint named ``*_not_an_id``) so the column rejects ``<prefix>-<body>``.
+    A row that already holds such a value would fail that rewrite midway. This
+    counts the matching rows in each of those columns and raises ``ValueError``
+    naming every table, column and count, so the operator can correct the data
+    before the migration starts.
+    """
+    if not _PREFIX.fullmatch(prefix):
+        raise ValueError(f"unsafe id prefix {prefix!r}: lowercase letters and digits")
+    assert _STRING_LITERAL is not None
+    pattern = _STRING_LITERAL(f"^{prefix}-{uids.CUID2_BODY_PATTERN}$")
+    bind = _bind(op)
+    columns = bind.execute(sa.text(_NOT_AN_ID_COLUMNS)).fetchall()
+    offenders: list[str] = []
+    for table, column in columns:
+        count = bind.execute(
+            sa.text(
+                f"SELECT count(*) FROM {table} "
+                f"WHERE {quote_identifier(column, 'column name')} ~ {pattern}"
+            )
+        ).scalar_one()
+        if count:
+            offenders.append(f"{table}.{column}: {count} row(s)")
+    if offenders:
+        raise ValueError(
+            f"cannot add the id prefix {prefix!r}: stored values already match "
+            f"'{prefix}-<id body>' in {'; '.join(offenders)}. Rename or remove "
+            "them before the migration."
+        )
 
 
 def create_override_triggers(

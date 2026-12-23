@@ -236,6 +236,18 @@ def _stop_server(run: _Run) -> None:
     shutil.rmtree(run.run_dir, ignore_errors=True)
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--update-revision-fingerprints",
+        action="store_true",
+        default=False,
+        help=(
+            "rewrite the fingerprint line of every revision that is not in "
+            "RELEASED_REVISIONS (test_revision_fingerprints.py)"
+        ),
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     if hasattr(config, "workerinput") or not _includes_db_tests(config):
         return
