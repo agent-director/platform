@@ -15,7 +15,8 @@
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.checkov.yaml",
-        "{workspaceRoot}/.schemas/**/*"
+        "{workspaceRoot}/.schemas/**/*",
+        "{workspaceRoot}/tests/integration/tailnet/**/*"
       ]
     }
   }

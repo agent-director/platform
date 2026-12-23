@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 import pytest
@@ -711,8 +712,8 @@ def _makefile_var(name: str) -> str:
     return match.group(1)
 
 
-def _run_checkov_helm(
-    directory: Path, *extra_args: str
+def _run_checkov(
+    directory: Path, framework: str, *extra_args: str
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     proxy_vars = {
         "http_proxy",
@@ -731,7 +732,7 @@ def _run_checkov_helm(
             "uvx",
             f"checkov@{_makefile_var('CHECKOV_VERSION')}",
             "--framework",
-            "helm",
+            framework,
             "--config-file",
             ".checkov.yaml",
             "--quiet",
@@ -775,7 +776,7 @@ def test_checkov_helm_charts_pass_cleanly(
     tmp_path: Path, charts: tuple[str, ...], args: tuple[str, ...]
 ) -> None:
     _prepare_checkov_workspace(tmp_path, charts)
-    result, reports = _run_checkov_helm(tmp_path, *args)
+    result, reports = _run_checkov(tmp_path, "helm", *args)
     assert result.returncode == 0, result.stdout + result.stderr
     passed = sum(report["summary"]["passed"] for report in reports)
     failed = sum(report["summary"]["failed"] for report in reports)
@@ -791,8 +792,8 @@ def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
     original = frontend_tpl.read_text()
     assert "runAsUser: 65532" in original
     frontend_tpl.write_text(original.replace("runAsUser: 65532", "runAsUser: 1000", 1))
-    violating_result, violating_reports = _run_checkov_helm(
-        tmp_path, "-d", "charts/platform"
+    violating_result, violating_reports = _run_checkov(
+        tmp_path, "helm", "-d", "charts/platform"
     )
     assert violating_result.returncode != 0, (
         violating_result.stdout + violating_result.stderr
@@ -3010,3 +3011,416 @@ def test_ripwire_makefile_targets_execute_and_propagate_exit_codes(
     assert "<test-gate" in dirty_gate.stdout
     assert "test_math_ops.py" in dirty_gate.stdout
     assert "Error 4" in dirty_gate.stderr
+
+
+MOCK_TAILNET_DIRECTORY = ROOT / "tests/integration/tailnet"
+MOCK_HEADSCALE = "docker.io/headscale/headscale"
+
+
+def _mock_manifests() -> list[str]:
+    """The files of the mock tailnet that hold Kubernetes objects, relative to ROOT."""
+    manifests = []
+    for path in sorted(MOCK_TAILNET_DIRECTORY.glob("*.yaml")):
+        documents = [
+            document for document in yaml.safe_load_all(path.read_text()) if document
+        ]
+        if documents and all(
+            isinstance(document, dict) and {"apiVersion", "kind"} <= set(document)
+            for document in documents
+        ):
+            manifests.append(path.relative_to(ROOT).as_posix())
+    return manifests
+
+
+def _image_references(value: object) -> list[str]:
+    if isinstance(value, dict):
+        return [
+            reference
+            for key, child in value.items()
+            for reference in (
+                [child] if key == "image" and isinstance(child, str) else []
+            )
+            + _image_references(child)
+        ]
+    if isinstance(value, list):
+        return [reference for child in value for reference in _image_references(child)]
+    return []
+
+
+def _mock_images() -> list[str]:
+    return [
+        reference
+        for manifest in _mock_manifests()
+        for document in yaml.safe_load_all((ROOT / manifest).read_text())
+        for reference in _image_references(document)
+    ]
+
+
+def _make_commands(target: str) -> list[list[str]]:
+    result = subprocess.run(
+        ["make", "--dry-run", "--no-print-directory", "-C", str(ROOT), target],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    text = result.stdout.replace("\\\n", " ")
+    return [shlex.split(line) for line in text.splitlines() if line.strip()]
+
+
+def _manifest_runs(target: str) -> list[list[str]]:
+    return [
+        command
+        for command in _make_commands(target)
+        if any(token.startswith("tests/integration/tailnet/") for token in command)
+    ]
+
+
+MOCK_TAILNET_OTHER_FILES = {
+    "client.Caddyfile",
+    "config.yaml",
+    "policy.hujson",
+    "values.yaml",
+}
+
+
+def test_every_file_of_the_mock_tailnet_directory_is_a_manifest_or_a_known_other() -> (
+    None
+):
+    assert _mock_manifests() == [
+        "tests/integration/tailnet/client.yaml",
+        "tests/integration/tailnet/headscale.yaml",
+        "tests/integration/tailnet/peer-policy.yaml",
+    ]
+    entries = sorted(MOCK_TAILNET_DIRECTORY.iterdir())
+    assert all(entry.is_file() for entry in entries), entries
+    assert {entry.name for entry in entries} == {
+        Path(manifest).name for manifest in _mock_manifests()
+    } | MOCK_TAILNET_OTHER_FILES
+
+
+SOFT_FAIL_TOKENS = {
+    "|",
+    "||",
+    "&&",
+    ";",
+    "true",
+    "false",
+    "-ignore-missing-schemas",
+    "--ignore-missing-schemas",
+}
+
+
+@pytest.mark.parametrize(
+    ("target", "tool"),
+    [
+        ("lint-kubernetes", "kube-linter"),
+        ("check-schema", "kubeconform"),
+        ("lint-checkov", "checkov"),
+    ],
+)
+def test_each_lint_recipe_reads_every_mock_tailnet_manifest_in_one_run(
+    target: str, tool: str
+) -> None:
+    manifests = set(_mock_manifests())
+    runs = _manifest_runs(target)
+    assert len(runs) == 1, runs
+    command = runs[0]
+    assert {
+        token for token in command if token.startswith("tests/integration/tailnet/")
+    } == manifests
+    assert any(token.split("@")[0] == tool for token in command), command
+    assert not SOFT_FAIL_TOKENS & set(command), command
+    assert not [token for token in command if token.startswith("--soft-fail")]
+    if tool == "kube-linter":
+        assert command[command.index("--config") + 1] == ".kube-linter.yaml"
+    elif tool == "kubeconform":
+        assert "-strict" in command
+        assert [token for token in command if token.startswith("-skip")] == ["-skip"]
+        assert command[command.index("-skip") + 1] == "KataConfig"
+    else:
+        assert command[command.index("--framework") + 1] == "kubernetes"
+        assert command[command.index("--config-file") + 1] == ".checkov.yaml"
+        assert not [token for token in command if token.startswith("--skip")]
+        assert all(
+            command[index - 1] == "-f"
+            for index, token in enumerate(command)
+            if token in manifests
+        )
+
+
+def test_the_mock_tailnet_manifests_are_named_once_in_the_makefile() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    definition = re.search(r"^MOCK_TAILNET_MANIFESTS := (.+)$", makefile, re.MULTILINE)
+    assert definition is not None
+    assert sorted(definition.group(1).split()) == _mock_manifests()
+    assert makefile.count("tests/integration/tailnet/") == len(_mock_manifests())
+    for target in ("lint-kubernetes", "check-schema", "lint-checkov"):
+        recipe = re.search(rf"^{target}:.*\n((?:\t.*\n)+)", makefile, re.MULTILINE)
+        assert recipe is not None, target
+        assert recipe.group(1).count("$(MOCK_TAILNET_MANIFESTS)") == 1, target
+    assert makefile.count("$(MOCK_TAILNET_MANIFESTS)") == 3
+
+
+def test_lint_hooks_and_the_charts_nx_target_watch_the_mock_tailnet() -> None:
+    hooks = {
+        hook["id"]: hook
+        for repo in tomllib.loads((ROOT / "prek.toml").read_text())["repos"]
+        for hook in repo["hooks"]
+    }
+    for hook_id in ("checkov", "kube-linter", "kubeconform"):
+        pattern = re.compile(hooks[hook_id]["files"])
+        for manifest in _mock_manifests():
+            assert pattern.search(manifest), (hook_id, manifest)
+        assert not pattern.search("tests/integration/unrelated.yaml"), hook_id
+    inputs = json.loads((ROOT / "charts/project.json").read_text())["targets"]["lint"][
+        "inputs"
+    ]
+    assert "{workspaceRoot}/tests/integration/tailnet/**/*" in inputs
+
+
+def test_infra_ci_scans_the_mock_tailnet_images_after_the_iac_scan() -> None:
+    steps = yaml.safe_load((ROOT / ".github/workflows/infra-ci.yml").read_text())[
+        "jobs"
+    ]["scan-and-lint"]["steps"]
+    commands = [step.get("run") for step in steps]
+    assert commands.count("make scan-mock-images") == 1
+    assert commands.index("make scan-mock-images") > commands.index("make scan-iac")
+    step = steps[commands.index("make scan-mock-images")]
+    assert not step.get("continue-on-error")
+    assert "if" not in step
+
+
+FAKE_MOCK_SCAN_MISE = r"""#!/bin/bash
+set -euo pipefail
+if [[ "$1" == exec && "$2" == -- && "$3" == uv ]]; then
+  printf '%s\n' "$*" >> "$FAKE_SCAN_LOG"
+  [[ -n "${FAKE_MOCK_IMAGES+x}" ]] || exit 3
+  [[ -z "$FAKE_MOCK_IMAGES" ]] || printf '%s\n' "$FAKE_MOCK_IMAGES"
+  exit 0
+fi
+if [[ "$1" == exec && "$2" == -- && "$3" == trivy && "$4" == image ]]; then
+  report="$FAKE_TRIVY_REPORT"
+  [[ "${@: -1}" != "${FAKE_BAD_IMAGE:-}" ]] || report="$FAKE_BAD_REPORT"
+  FAKE_TRIVY_REPORT="$report" exec "$FAKE_SCAN_MISE" "$@"
+fi
+exec "$FAKE_SCAN_MISE" "$@"
+"""
+
+MOCK_SCAN_IMAGES = (
+    "docker.io/example/control:v1.2.3@sha256:" + "ab" * 32,
+    "docker.io/example/other:v4.5.6@sha256:" + "cd" * 32,
+)
+HIGH_LIBRARY_FINDING = [
+    {
+        "Target": "Go",
+        "Class": "lang-pkgs",
+        "Vulnerabilities": [{"VulnerabilityID": "CVE-1", "Severity": "HIGH"}],
+    }
+]
+CRITICAL_OS_FINDING = [
+    {
+        "Target": "debian",
+        "Class": "os-pkgs",
+        "Vulnerabilities": [{"VulnerabilityID": "CVE-2", "Severity": "CRITICAL"}],
+    }
+]
+
+
+@pytest.mark.parametrize(
+    ("findings", "bad_index", "listing", "expected_ok"),
+    [
+        pytest.param([], None, MOCK_SCAN_IMAGES, True, id="clean"),
+        pytest.param(
+            HIGH_LIBRARY_FINDING, 0, MOCK_SCAN_IMAGES, False, id="bad-then-good"
+        ),
+        pytest.param(
+            HIGH_LIBRARY_FINDING, 1, MOCK_SCAN_IMAGES, False, id="good-then-bad"
+        ),
+        pytest.param(
+            CRITICAL_OS_FINDING, 0, MOCK_SCAN_IMAGES, False, id="critical-os-first"
+        ),
+        pytest.param([], None, (), False, id="empty-listing"),
+        pytest.param([], None, None, False, id="listing-fails"),
+    ],
+)
+def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_image(
+    tmp_path: Path,
+    findings: list[dict[str, Any]],
+    bad_index: int | None,
+    listing: tuple[str, ...] | None,
+    expected_ok: bool,
+) -> None:
+    shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
+    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    (tmp_path / "tools/scripts").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "tools/scripts/scan-images.sh",
+        tmp_path / "tools/scripts/scan-images.sh",
+    )
+    fake_mise = tmp_path / "fake-mock-mise"
+    fake_mise.write_text(FAKE_MOCK_SCAN_MISE, encoding="utf-8")
+    fake_mise.chmod(0o755)
+    clean_report = tmp_path / "clean-report.json"
+    clean_report.write_text(json.dumps({"Results": []}), encoding="utf-8")
+    bad_report = tmp_path / "bad-report.json"
+    bad_report.write_text(json.dumps({"Results": findings}), encoding="utf-8")
+    log_path = tmp_path / "scan.log"
+    env = {
+        **os.environ,
+        "FAKE_SCAN_LOG": str(log_path),
+        "FAKE_SCAN_MISE": str(_write_fake_scan_mise(tmp_path)),
+        "FAKE_TRIVY_REPORT": str(clean_report),
+        "FAKE_BAD_REPORT": str(bad_report),
+        "FAKE_REPO_ROOT": str(tmp_path),
+        "REAL_JQ": _tool_binary("jq"),
+        "REAL_PYTHON": sys.executable,
+    }
+    env.pop("FAKE_MOCK_IMAGES", None)
+    if listing is not None:
+        env["FAKE_MOCK_IMAGES"] = "\n".join(listing)
+        if bad_index is not None:
+            env["FAKE_BAD_IMAGE"] = listing[bad_index]
+    result = subprocess.run(
+        ["make", "-C", str(tmp_path), f"MISE={fake_mise}", "scan-mock-images"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log = log_path.read_text().splitlines()
+    assert any("mock_tailnet.py images" in line for line in log)
+    scanned = [line.split()[-1] for line in log if line.startswith("trivy image ")]
+    if expected_ok:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert scanned == list(listing or ())
+        assert scanned
+    else:
+        assert result.returncode != 0, result.stdout + result.stderr
+        if bad_index is None:
+            assert scanned == []
+        else:
+            assert scanned[-1] == (listing or ())[bad_index]
+
+
+def _renovate_pattern(pattern: str) -> re.Pattern[str]:
+    assert pattern.startswith("/") and pattern.endswith("/"), pattern
+    return re.compile(pattern[1:-1])
+
+
+def test_renovate_moves_the_headscale_tag_and_digest_together_and_skips_the_placeholder() -> (
+    None
+):
+    config = json.loads((ROOT / "renovate.json").read_text())
+    patterns = config["kubernetes"]["managerFilePatterns"]
+    for manifest in _mock_manifests():
+        assert any(
+            _renovate_pattern(pattern).search(manifest) for pattern in patterns
+        ), manifest
+        # The shared configuration ignores every tests directory unless the manager
+        # sets its own list.
+        assert not any(
+            PurePosixPath(manifest).full_match(pattern)
+            for pattern in config["kubernetes"]["ignorePaths"]
+        ), manifest
+
+    images = _mock_images()
+    pinned = [image for image in images if not image.startswith("ghcr.io/")]
+    assert len(pinned) == 1
+    pin = re.fullmatch(
+        r"(?P<name>[^:@\s]+):(?P<tag>[^@\s]+)@(?P<digest>sha256:[0-9a-f]{64})",
+        pinned[0],
+    )
+    assert pin is not None, pinned
+    assert pin["name"] == MOCK_HEADSCALE
+
+    rules = [
+        rule
+        for rule in config["packageRules"]
+        if rule.get("matchManagers") == ["kubernetes"]
+    ]
+    headscale = [
+        rule for rule in rules if rule.get("matchPackageNames") == [MOCK_HEADSCALE]
+    ]
+    assert len(headscale) == 1
+    assert headscale[0]["pinDigests"] is True
+    assert headscale[0].get("enabled", True) is True
+
+    disabled = [rule for rule in rules if rule.get("enabled") is False]
+    assert len(disabled) == 1
+    assert disabled[0]["matchPackageNames"] == ["ghcr.io/agent-director/**"]
+    placeholders = [image for image in images if image.startswith("ghcr.io/")]
+    assert placeholders
+    for image in placeholders:
+        assert image.startswith("ghcr.io/agent-director/"), image
+        name = image.split(":", 1)[0]
+        assert fnmatch.fnmatchcase(name, disabled[0]["matchPackageNames"][0]), name
+
+
+def _copy_mock_manifests(directory: Path) -> list[str]:
+    manifests = _mock_manifests()
+    for manifest in manifests:
+        destination = directory / manifest
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / manifest, destination)
+    return manifests
+
+
+def test_kube_linter_needs_the_dangling_policy_annotation_of_the_peer_policy(
+    tmp_path: Path, kube_linter_binary: str
+) -> None:
+    manifests = _copy_mock_manifests(tmp_path)
+    command = [
+        kube_linter_binary,
+        "lint",
+        "--config",
+        str(ROOT / ".kube-linter.yaml"),
+        *manifests,
+    ]
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    peer_path = tmp_path / "tests/integration/tailnet/peer-policy.yaml"
+    peer = yaml.safe_load(peer_path.read_text())
+    assert list(peer["metadata"]["annotations"]) == [
+        "ignore-check.kube-linter.io/dangling-networkpolicy"
+    ]
+    del peer["metadata"]["annotations"]
+    peer_path.write_text(yaml.safe_dump(peer))
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "dangling-networkpolicy" in result.stdout + result.stderr
+
+
+def test_checkov_kubernetes_passes_the_mock_manifests_and_fails_a_privileged_pod(
+    tmp_path: Path,
+) -> None:
+    _prepare_checkov_workspace(tmp_path, ())
+    manifests = _copy_mock_manifests(tmp_path)
+    files = [argument for manifest in manifests for argument in ("-f", manifest)]
+    result, reports = _run_checkov(tmp_path, "kubernetes", *files)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sum(report["summary"]["passed"] for report in reports) > 0
+    assert sum(report["summary"]["failed"] for report in reports) == 0
+    assert sum(report["summary"]["parsing_errors"] for report in reports) == 0
+
+    headscale_path = tmp_path / "tests/integration/tailnet/headscale.yaml"
+    documents = list(yaml.safe_load_all(headscale_path.read_text()))
+    deployment = next(
+        document for document in documents if document["kind"] == "Deployment"
+    )
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    container.setdefault("securityContext", {})["privileged"] = True
+    headscale_path.write_text(yaml.safe_dump_all(documents))
+    violating, violating_reports = _run_checkov(tmp_path, "kubernetes", *files)
+    assert violating.returncode != 0, violating.stdout + violating.stderr
+    failed_check_ids = {
+        check["check_id"]
+        for report in violating_reports
+        for check in report.get("results", {}).get("failed_checks", ())
+    }
+    assert "CKV_K8S_16" in failed_check_ids

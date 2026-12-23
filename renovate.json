@@ -8,6 +8,14 @@
       "/^tools/scripts/.*\\.py$/"
     ]
   },
+  "kubernetes": {
+    "ignorePaths": [
+      "**/node_modules/**"
+    ],
+    "managerFilePatterns": [
+      "/^tests/integration/tailnet/.+\\.yaml$/"
+    ]
+  },
   "packageRules": [
     {
       "matchDatasources": [
@@ -303,6 +311,30 @@
       "prBodyNotes": [
         "Read the trust block of each changed image in charts/image-policy/files/third-party-images.yaml: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true."
       ]
+    },
+    {
+      "description": [
+        "The mock tailnet's Headscale image in tests/integration/tailnet/headscale.yaml. The tag and the digest move in one update, and make scan-mock-images scans the new image in CI."
+      ],
+      "matchManagers": [
+        "kubernetes"
+      ],
+      "matchPackageNames": [
+        "docker.io/headscale/headscale"
+      ],
+      "pinDigests": true
+    },
+    {
+      "description": [
+        "The platform's own images carry a placeholder tag in the mock's manifests that mock_tailnet.py replaces when it applies them. They must stay as written."
+      ],
+      "matchManagers": [
+        "kubernetes"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/agent-director/**"
+      ],
+      "enabled": false
     }
   ],
   "customManagers": [

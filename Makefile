@@ -14,6 +14,9 @@ NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform 
 # renovate: datasource=pypi depName=checkov
 CHECKOV_VERSION ?= 3.4.14
 KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location default -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+# The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
+# pods in another file. config.yaml and values.yaml in the directory are not manifests.
+MOCK_TAILNET_MANIFESTS := tests/integration/tailnet/headscale.yaml tests/integration/tailnet/client.yaml tests/integration/tailnet/peer-policy.yaml
 CLUSTER_NAME ?= platform-dev
 KUBE_CONTEXT ?= $(if $(CLUSTER_NAME),kind-$(CLUSTER_NAME),)
 KUBECONFIG := $(if $(CLUSTER_NAME),$(CURDIR)/.cache/clusters/$(CLUSTER_NAME)/kubeconfig,$(KUBECONFIG))
@@ -35,13 +38,14 @@ export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE I
 .PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
 .PHONY: cluster-up cluster-down check-cluster deploy mock-tailnet-down teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube update-schemas check-schema
-.PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local actions-lock verify-actions-lock
+.PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local scan-mock-images actions-lock verify-actions-lock
 
 help:
 	@printf '%s\n' 'setup / typecheck / build-frontend / lint / format / pytest-unit' \
 	  'cluster-up [CLUSTER_NAME=platform-dev] [REUSE_CLUSTER=true]' \
 	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>] [MOCK_TAILNET=true]' \
 	  'mock-tailnet-down [CLUSTER_NAME=platform-dev] (removes the mock tailnet and its ingress)' \
+	  'scan-mock-images (Trivy scan of the mock tailnet'"'"'s third-party images)' \
 	  'test-integration [CLUSTER_NAME=platform-dev] (uses an existing cluster and the mock tailnet)' \
 	  'teardown [CLUSTER_NAME=platform-dev] (owned local kind cluster only)'
 
@@ -162,6 +166,8 @@ lint-checkov:
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/values-kind.yaml --config-file .checkov.yaml --quiet --compact
+	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework kubernetes $(addprefix -f ,$(MOCK_TAILNET_MANIFESTS)) --config-file .checkov.yaml --quiet --compact
 
 lint-kube: lint-kubernetes
 
@@ -169,11 +175,13 @@ lint-kubernetes:
 	$(RUN) helm template platform charts/platform --namespace platform | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) kube-linter lint $(MOCK_TAILNET_MANIFESTS) --config .kube-linter.yaml
 
 check-schema:
 	$(RUN) helm template platform charts/platform --namespace platform | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) kubeconform $(KUBECONFORM_FLAGS) $(MOCK_TAILNET_MANIFESTS)
 
 scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret .
@@ -191,6 +199,14 @@ scan-image:
 
 scan-local:
 	MISE="$(MISE)" ./tools/scripts/scan-images.sh scan-local "$(IMAGE)"
+
+# The mock tailnet's third-party images get the same thresholds as the repository's own.
+scan-mock-images:
+	images="$$($(RUN) uv run --locked --no-sync python tools/scripts/mock_tailnet.py images)" || exit 1; \
+	[[ -n "$$images" ]] || { printf '%s\n' 'ERROR: no image listed for the mock tailnet' >&2; exit 1; }; \
+	for image in $$images; do \
+	  $(MAKE) --no-print-directory scan-image IMAGE_REF="$$image" || exit 1; \
+	done
 
 actions-lock:
 	gh actions-lock --ignore-local-actions
