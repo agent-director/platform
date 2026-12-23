@@ -218,7 +218,7 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
     dev_image = yaml.safe_load((Path(chart_dir) / "values.yaml").read_text())[
         "temporalDev"
     ]["image"]
-    assert dev_image["repository"] == "temporalio/admin-tools"
+    assert dev_image["repository"] == "docker.io/temporalio/admin-tools"
     assert re.fullmatch(r"[\w.-]+@sha256:[0-9a-f]{64}", dev_image["tag"])
     assert cli["image"] == f"{dev_image['repository']}:{dev_image['tag']}"
     assert cli["args"][cli["args"].index("--port") + 1] == "7339"
@@ -1862,6 +1862,69 @@ def test_chart_values_use_renovate_compatible_image_mappings(chart_dir: str) -> 
     for values_file in sorted(charts_root.glob("*/values*.yaml")):
         rel = f"{values_file.parent.name}/{values_file.name}"
         check_images(yaml.safe_load(values_file.read_text()), rel)
+
+
+PINNED_IMAGE = re.compile(
+    r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?/[a-z0-9._/-]+"
+    r":\w[\w.-]*@sha256:[0-9a-f]{64}"
+)
+FIRST_PARTY_IMAGES = "ghcr.io/agent-director/"
+
+
+def image_references(node: Any, path: str = "") -> dict[str, str]:
+    """Every image that a values tree names, by its path in the tree."""
+    if isinstance(node, str):
+        # `dockerImage: name`, or an entry of a `sidecar_images` map or list.
+        is_image = re.search(r"(image|images\.[^.]+)$", path, re.IGNORECASE)
+        return {path: node} if is_image else {}
+    found: dict[str, str] = {}
+    if isinstance(node, dict) and "repository" in node:
+        registry = f"{node['registry']}/" if node.get("registry") else ""
+        found[path] = f"{registry}{node['repository']}:{node.get('tag') or ''}"
+    items = node.items() if isinstance(node, dict) else ()
+    if isinstance(node, list):
+        items = enumerate(node)
+    for key, value in items:
+        found |= image_references(value, f"{path}.{key}" if path else str(key))
+    return found
+
+
+def test_image_references_finds_every_form_of_image_value() -> None:
+    values = {
+        "image": {"registry": "ghcr.io", "repository": "a/mapping", "tag": "1"},
+        "nested": {"jobImage": "inline", "imagePullPolicy": "Always"},
+        "sidecar_docker_images": {"proxy": "in-map"},
+        "extraImages": ["in-list", {"repository": "mapping-in-list"}],
+    }
+    assert image_references(values) == {
+        "image": "ghcr.io/a/mapping:1",
+        "nested.jobImage": "inline",
+        "sidecar_docker_images.proxy": "in-map",
+        "extraImages.0": "in-list",
+        "extraImages.1": "mapping-in-list:",
+    }
+
+
+def test_third_party_images_name_their_registry_and_digest(chart_dir: str) -> None:
+    charts_root = Path(chart_dir).parent
+    operator_values = charts_root / "postgres-operator-values.yaml"
+    third_party: dict[Path, dict[str, str]] = {}
+    for values_file in [*sorted(charts_root.glob("*/values*.yaml")), operator_values]:
+        images = image_references(yaml.safe_load(values_file.read_text()))
+        third_party[values_file] = {
+            path: image
+            for path, image in images.items()
+            if not image.startswith(FIRST_PARTY_IMAGES)
+        }
+    assert third_party[Path(chart_dir) / "values.yaml"]
+    # Without these keys the operator chart falls back to images without a digest.
+    assert {"image", "configGeneral.docker_image"} <= set(third_party[operator_values])
+    for values_file, images in third_party.items():
+        for path, image in images.items():
+            assert PINNED_IMAGE.fullmatch(image), (
+                f"{values_file.name}: write {path} as "
+                f"<registry>/<repository>:<tag>@sha256:<digest>, got {image!r}"
+            )
 
 
 def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
