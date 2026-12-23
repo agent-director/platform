@@ -507,6 +507,34 @@ def test_merge_is_refused_for_a_records_bundle_before_any_connection(
         )
 
 
+def test_a_records_bundle_from_another_revision_names_the_restore_route(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+    manifest = parse_manifest((bundle / "manifest.yaml").read_bytes())
+    (bundle / "manifest.yaml").write_bytes(
+        emit_manifest(
+            dataclasses.replace(manifest, alembic_revision="0000_not_a_revision")
+        )
+    )
+    signer.sign_directory(bundle)
+    for apply in (False, True):
+        with pytest.raises(ImportRejected) as error:
+            _dry(target, bundle, signer, apply=apply, allow_role_grants=True)
+        assert error.value.code is ImportRejectCode.REVISION_MISMATCH
+        assert str(error.value) == (
+            f"revision mismatch: the bundle is at 0000_not_a_revision, the database "
+            f"at {manifest.alembic_revision}; a records bundle imports only at the "
+            "schema it was exported at: restore the bundle with the release whose "
+            "SCHEMA_HEAD is 0000_not_a_revision (find it with "
+            "`git log -- libs/db/agent_director_db/SCHEMA_HEAD`) into a scratch "
+            "database, then upgrade that database forward, or use the pg_dump route"
+        )
+    assert scalar(target.owner, "SELECT count(*) FROM users") == 0
+
+
 def test_a_concurrent_user_insert_waits_for_the_records_import(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -975,6 +1003,7 @@ def test_the_member_cap_of_an_unsigned_bundle_counts_every_read(
 
 FUTURE_TIME_MESSAGE = "a record time is later than this database's clock"
 FUTURE_TIMES = {
+    "decisions": "UPDATE decisions SET occurred_at = now() + interval '2 days'",
     "module_review_checkpoints": (
         "UPDATE module_review_checkpoints SET reviewed_at = now() + interval '2 days'"
     ),

@@ -16,6 +16,12 @@ from fixtures.seed_records import seed_records
 from agent_director_db import cli, locks
 from agent_director_db.engine import create_sync
 from agent_director_db.yamlio import import_ as importer
+from agent_director_db.yamlio.errors import (
+    ExportRefused,
+    ImportRejectCode,
+    ImportRejected,
+    SignatureRejected,
+)
 
 DIRECTOR_DB = Path(sys.executable).parent / "director-db"
 SENTINEL_VALUE = "s3cr3t" + "@:/%pw"
@@ -186,8 +192,8 @@ def test_a_stale_hash_exits_one_and_writes_nothing(
     )
     assert result.returncode == 1
     assert (
-        "ImportRejected: role grants: the grant list changed since the hash was taken"
-        in result.stderr
+        "ImportRejected[role_grants_refused]: role grants: the grant list changed "
+        "since the hash was taken" in result.stderr
     )
     with owner_engine(target.owner).connect() as connection:
         assert (
@@ -225,6 +231,70 @@ def test_a_held_migration_lock_exits_75(
             ]
         )
     assert code == cli.EXIT_TEMPFAIL == 75
+
+
+def test_a_refusal_line_carries_the_reject_code(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _exported(source, tmp_path)
+    (bundle / "manifest.yaml.sig").unlink()
+    result = _run(
+        [
+            "import",
+            "--dir",
+            str(bundle),
+            "--trusted-keys",
+            str(signer.trusted),
+            "--apply",
+        ],
+        target.app,
+    )
+    assert result.returncode == 1
+    assert (
+        "SignatureRejected[signature_absent]: signature: manifest.yaml.sig is absent"
+        in result.stderr
+    )
+
+
+def test_the_describe_line_names_the_code_of_every_import_refusal() -> None:
+    for code in ImportRejectCode:
+        assert cli._describe(ImportRejected("a message", code)) == (
+            f"ImportRejected[{code.value}]: a message"
+        )
+    assert cli._describe(SignatureRejected("a message")) == (
+        "SignatureRejected[signature_invalid]: a message"
+    )
+    assert cli._describe(ExportRefused("a message")) == "ExportRefused: a message"
+
+
+def test_pack_refusals_exit_one_as_export_refused(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, _target = pair
+    bundle, _signer = _exported(source, tmp_path)
+    (bundle / "extra.yaml").write_bytes(b"[]\n")
+    tar = tmp_path / "bundle.tar.gz"
+    result = _run(["pack", "--dir", str(bundle), "--tar", str(tar)], {})
+    assert result.returncode == 1
+    assert "ExportRefused: pack: a file is not listed in the manifest" in result.stderr
+    assert not tar.exists()
+
+
+def test_a_held_migration_lock_makes_an_export_exit_75(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, _target = pair
+    for name, value in source.app.items():
+        monkeypatch.setenv(name, value)
+    holder = create_sync(source.owner)
+    out = tmp_path / "out"
+    with holder.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        locks.acquire_migration_lock(connection, timeout_s=5)
+        code = cli.main(["export", "--out", str(out), "--lock-timeout", "0.3"])
+    holder.dispose()
+    assert code == cli.EXIT_TEMPFAIL == 75
+    assert not out.exists()
 
 
 def test_export_options_reach_the_exporter(

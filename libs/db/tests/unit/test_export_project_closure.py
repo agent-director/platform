@@ -433,7 +433,7 @@ def test_a_record_of_another_project_is_refused(pair: Any, tmp_path: Path) -> No
     )
     with pytest.raises(ImportRejected) as error:
         _dry(target, bundle, signer)
-    _claim(error, "manifest: a row of tasks is outside the named project")
+    _claim(error, "tasks: a row is outside the named project")
 
 
 def test_an_audit_row_of_another_project_or_of_none_is_refused(
@@ -452,7 +452,7 @@ def test_an_audit_row_of_another_project_or_of_none_is_refused(
         )
         with pytest.raises(ImportRejected) as error:
             _dry(target, bundle, signer)
-        _claim(error, "manifest: a row of audit_events is outside the named project")
+        _claim(error, "audit_events: a row is outside the named project")
 
 
 def test_a_project_less_decision_that_no_record_points_at_is_refused(
@@ -469,7 +469,7 @@ def test_a_project_less_decision_that_no_record_points_at_is_refused(
     rewrite_rows(bundle, signer, "decisions.0001.yaml", edit)
     with pytest.raises(ImportRejected) as error:
         _dry(target, bundle, signer)
-    _claim(error, "manifest: a row of decisions is outside the named project")
+    _claim(error, "decisions: a row is outside the named project")
 
 
 def test_a_project_less_decision_pointed_at_only_by_another_one_is_refused(
@@ -490,4 +490,4 @@ def test_a_project_less_decision_pointed_at_only_by_another_one_is_refused(
     rewrite_rows(bundle, signer, "decisions.0001.yaml", edit)
     with pytest.raises(ImportRejected) as error:
         _dry(target, bundle, signer)
-    _claim(error, "manifest: a row of decisions is outside the named project")
+    _claim(error, "decisions: a row is outside the named project")

@@ -226,6 +226,57 @@ def test_check_exits_nonzero_when_the_schema_is_behind_head(
     assert cli.main(["check"]) == 1
 
 
+def test_check_reports_a_database_ahead_of_the_image_with_the_typed_message(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "UPDATE public.alembic_version SET version_num = '0007_openappa'"
+        )
+
+    assert cli.main(["check"]) == cli.EXIT_ERROR == 1
+
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[-1] == (
+        "SchemaAheadError: the database is at 0007_openappa, which this image does "
+        f"not know (its head is {packaged_head()}): the image is older than the "
+        "schema; roll forward to the release that wrote 0007_openappa, or restore"
+    )
+    assert not any(line.startswith("schema is at") for line in lines)
+
+
+def test_check_reports_a_known_revision_behind_head_with_the_plain_message(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    stored = packaged_head()
+    monkeypatch.setattr(migrate, "schema_head", lambda config=None: "9999_ahead")
+
+    assert cli.main(["check"]) == cli.EXIT_ERROR
+
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[-1] == f"schema is at {stored}, expected 9999_ahead"
+
+
+def test_the_dump_timeout_help_says_it_covers_the_whole_backup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["upgrade", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert (
+        "one time budget for the whole backup: the version check, pg_dump, "
+        "pg_restore --list, encryption and the upload" in help_text
+    )
+
+
 def test_upgrade_refuses_a_database_ahead_of_the_image_with_exit_1(
     migrated_db: DbEnv,
     monkeypatch: pytest.MonkeyPatch,

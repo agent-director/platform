@@ -1,7 +1,7 @@
 """``director-db``: migration and definitions export/import commands.
 
-Exit codes: 0 success, 1 error, 75 lock, row-lock or readiness timeout
-(``EX_TEMPFAIL``).
+Exit codes: 0 success, 1 error, 75 lock, row-lock, readiness or database
+availability failure that a retry can clear (``EX_TEMPFAIL``).
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
@@ -30,6 +30,7 @@ from agent_director_db.backup_types import (
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout
+from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -55,6 +56,8 @@ def _describe(exc: BaseException) -> str:
     if isinstance(exc, DBAPIError):
         first = str(exc.orig).strip().splitlines()
         return f"{type(exc).__name__}: {first[0] if first else 'database error'}"
+    if isinstance(exc, ImportRejected):
+        return f"{type(exc).__name__}[{exc.code.value}]: {exc}"
     return f"{type(exc).__name__}: {exc}"
 
 
@@ -115,6 +118,15 @@ def _cmd_check(_: argparse.Namespace) -> int:
     revision = _current_revision(os.environ)
     head = migrate.schema_head()
     if revision != head:
+        if revision is not None:
+            from alembic.script import ScriptDirectory
+
+            script = ScriptDirectory.from_config(migrate.alembic_config())
+            try:
+                migrate._require_known_revision(script, revision, head)
+            except migrate.SchemaAheadError as ahead:
+                sys.stderr.write(f"{_describe(ahead)}\n")
+                return EXIT_ERROR
         sys.stderr.write(f"schema is at {revision or 'none'}, expected {head}\n")
         return EXIT_ERROR
     return EXIT_OK
@@ -212,7 +224,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         None if args.kinds is None else [name for name in args.kinds.split(",") if name]
     )
     if args.tar is not None and os.path.lexists(args.tar):
-        raise ExportRefused("the output file already exists")
+        raise ExportRefused(OUTPUT_EXISTS_MESSAGE)
     if args.include_records:
         if not args.i_understand_records_contain_sensitive_data:
             raise ExportRefused(
@@ -228,6 +240,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             references_only_users=args.references_only_users,
             kinds=kinds,
             include_records=args.include_records,
+            lock_timeout_s=args.lock_timeout,
         )
     finally:
         engine.dispose()
@@ -307,7 +320,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_DUMP_TIMEOUT_S,
         metavar="SECONDS",
-        help="time budget for pg_dump and for pg_restore --list "
+        help="one time budget for the whole backup: the version check, pg_dump, "
+        "pg_restore --list, encryption and the upload "
         f"(default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry, before any DDL",
     )
     upgrade.set_defaults(handler=_cmd_upgrade)
@@ -364,6 +378,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--i-understand-records-contain-sensitive-data",
         action="store_true",
         help="acknowledge that a records bundle holds personal data and audit rows",
+    )
+    export.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the migration lock, which an export holds in "
+        f"shared mode (default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
     )
     export.set_defaults(handler=_cmd_export)
 

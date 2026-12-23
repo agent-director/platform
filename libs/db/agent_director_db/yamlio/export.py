@@ -16,13 +16,18 @@ import io
 import os
 import stat
 import tarfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
 from sqlalchemy import Engine
 
 from agent_director_db import migrate
+from agent_director_db.locks import (
+    acquire_migration_shared_lock,
+    release_migration_shared_lock,
+)
 from agent_director_db.yamlio.closure import (
     ProjectRef,
     RecordSelection,
@@ -33,6 +38,7 @@ from agent_director_db.yamlio.closure import (
 )
 from agent_director_db.yamlio.emit import Fields, dump_documents, tree_stats
 from agent_director_db.yamlio.errors import (
+    OUTPUT_EXISTS_MESSAGE,
     ExportRefused,
     ImportRejectCode,
     ImportRejected,
@@ -70,10 +76,35 @@ from agent_director_db.yamlio.registry import (
 )
 from agent_director_db.yamlio.snapshot import Snapshot, read_snapshot, render_kind
 
-__all__ = ["export_definitions", "pack_bundle"]
+__all__ = ["LOCK_TIMEOUT_S", "export_definitions", "pack_bundle"]
 
 _USER_KINDS: Final = ("users", "user_identities")
 _NEW_FILE: Final = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+
+LOCK_TIMEOUT_S: float = 120.0
+"""How long an export waits for the migration lock before ``LockTimeout``."""
+
+
+@contextmanager
+def _shared_migration_lock(engine: Engine, timeout_s: float) -> Generator[None]:
+    """Hold the migration lock in shared mode on a connection of its own.
+
+    The lock is taken before the export's snapshot transaction begins, so the
+    snapshot never straddles a migration. The connection is dropped, not pooled,
+    if the lock cannot be released, so no session lock outlives the export.
+    """
+    connection = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    try:
+        acquire_migration_shared_lock(connection, timeout_s=timeout_s)
+        try:
+            yield
+        finally:
+            try:
+                release_migration_shared_lock(connection)
+            except Exception:  # noqa: BLE001 - the session ends with the connection
+                connection.invalidate()
+    finally:
+        connection.close()
 
 
 def _check_options(
@@ -111,7 +142,7 @@ def _check_empty_directory(path: Path) -> bool:
 
 def _check_new_file(path: Path) -> None:
     if os.path.lexists(path):
-        raise ExportRefused("the output file already exists")
+        raise ExportRefused(OUTPUT_EXISTS_MESSAGE)
 
 
 def _render_files(
@@ -196,8 +227,14 @@ def export_definitions(
     references_only_users: bool = False,
     kinds: Sequence[str] | None = None,
     include_records: bool = False,
+    lock_timeout_s: float = LOCK_TIMEOUT_S,
 ) -> str:
     """Write the bundle to ``out_dir`` and return the manifest's SHA-256.
+
+    The export holds the migration lock in shared mode for its whole run, so a
+    migration or an import cannot change the schema or the rows under it. If the
+    lock stays held by another session for ``lock_timeout_s`` seconds this raises
+    ``locks.LockTimeout`` before anything is read or written.
 
     ``out_dir`` must not exist or must be an empty directory the invoking user
     owns. The connecting role must be an application role: export refuses a
@@ -218,7 +255,7 @@ def export_definitions(
     chosen = _check_options(references_only_users, kinds, include_records)
     existed = _check_empty_directory(out_dir)
     scope: Scope = RECORDS_SCOPE if include_records else DEFINITIONS_SCOPE
-    with engine.connect() as raw:
+    with _shared_migration_lock(engine, lock_timeout_s), engine.connect() as raw:
         connection = raw.execution_options(
             isolation_level="REPEATABLE READ", postgresql_readonly=True
         )
@@ -396,10 +433,20 @@ def pack_bundle(directory: Path, tar_path: Path) -> str:
     bundle), not a signature: ``pack`` is an operator-local tool that reads the
     operator's own directory, whereas an importer grants the larger caps only to
     a bundle whose signature verified.
+
+    Every refusal (the source is not a directory, an unlisted file, a hash that
+    does not match, an output that exists, a lineage an importer would refuse) is
+    an ``ExportRefused``; ``ImportRejected`` is reserved for a bundle offered to
+    an import.
     """
     _check_new_file(tar_path)
-    manifest_bytes, signature, manifest = _read_head(directory)
-    _check_listed(directory, manifest)
-    caps = RECORDS_CAPS if manifest.scope == RECORDS_SCOPE else DEFINITIONS_CAPS
-    _write_tar(directory, tar_path, manifest, manifest_bytes, signature, caps)
+    try:
+        manifest_bytes, signature, manifest = _read_head(directory)
+        _check_listed(directory, manifest)
+        caps = RECORDS_CAPS if manifest.scope == RECORDS_SCOPE else DEFINITIONS_CAPS
+        _write_tar(directory, tar_path, manifest, manifest_bytes, signature, caps)
+    except ImportRejected as error:
+        # The shared readers refuse with the importer's type; for a pack the
+        # operator's own directory is what was refused.
+        raise ExportRefused(str(error)) from None
     return sha256_hex(manifest_bytes)

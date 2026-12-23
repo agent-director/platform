@@ -498,7 +498,7 @@ def test_two_tailnet_identities_are_two_grants(pair: Any, tmp_path: Path) -> Non
     rewrite_rows(bundle, signer, "user_identities.yaml", verify)
     report = _run(target, bundle, signer)
     tailnets = sorted(
-        str(entry["tailnet"])
+        entry["tailnet"]
         for entry in report.role_grants
         if entry["scope"] == "identity" and entry["tailnet"]
     )

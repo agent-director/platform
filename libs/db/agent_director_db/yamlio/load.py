@@ -12,6 +12,7 @@ is read once, whole, into bounded memory, and the caller hashes and parses those
 same bytes. Sizes are counted on the bytes actually read, never on a header.
 """
 
+import fcntl
 import gzip
 import hashlib
 import io
@@ -315,6 +316,33 @@ def _check_name(name: str) -> None:
         raise ImportRejected("bundle: a member name is not allowed")
 
 
+def _open_regular(
+    target: str | Path, *, dir_fd: int | None, refusal: str, not_opened: str
+) -> IO[bytes]:
+    """Open a regular file for reading without ever blocking on a special file.
+
+    ``O_NONBLOCK`` lets the open of a named pipe return at once, the type is
+    checked on the descriptor itself (so a file swapped for a pipe after any
+    earlier check is still caught), and only then is blocking mode restored.
+    """
+    try:
+        fd = os.open(
+            target,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        raise ImportRejected(not_opened) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ImportRejected(refusal)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class BundleSource(Protocol):
     """A bundle opened for reading.
 
@@ -353,12 +381,14 @@ class _DirectorySource:
             info = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise ImportRejected("bundle: a member is not a regular file")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._fd)
         except OSError:
             raise ImportRejected("bundle: a member cannot be opened") from None
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ImportRejected("bundle: a member is not a regular file")
+        with _open_regular(
+            name,
+            dir_fd=self._fd,
+            refusal="bundle: a member is not a regular file",
+            not_opened="bundle: a member cannot be opened",
+        ) as handle:
             data = _read_bounded(handle, limit, "a member")
         self._budget.add_member_bytes(name, len(data))
         return data
@@ -436,10 +466,12 @@ class _ArchiveSource:
     def __init__(self, path: Path, caps: Caps, budget: Budget | None) -> None:
         self._caps = caps
         self._budget = Budget(caps) if budget is None else budget
-        try:
-            self._file = open(path, "rb")  # noqa: SIM115 - closed in close()
-        except OSError:
-            raise ImportRejected("bundle: not a readable file") from None
+        self._file = _open_regular(
+            path,
+            dir_fd=None,
+            refusal="bundle: the source is not a regular file",
+            not_opened="bundle: not a readable file",
+        )
         # A small buffer: a refused archive has decompressed little past its cap.
         self._stream: IO[bytes] = io.BufferedReader(
             _CountingStream(gzip.GzipFile(fileobj=self._file, mode="rb"), self._budget),

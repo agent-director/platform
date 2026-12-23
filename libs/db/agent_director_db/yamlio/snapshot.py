@@ -7,7 +7,7 @@ exporter would write for it.
 """
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -224,18 +224,3 @@ def render_kind(
 
 def _row_sort_key(keyed: KeyedRow) -> tuple[tuple[int, bytes], ...]:
     return tuple(sort_bytes(part) for part in keyed.key)
-
-
-def render_all(
-    snapshot: Snapshot,
-    kinds: Iterable[ExportKind] = DEFINITION_KINDS,
-    scope: Scope = DEFINITIONS_SCOPE,
-    *,
-    only: Callable[[ExportKind], bool] | None = None,
-) -> dict[str, list[KeyedRow]]:
-    """Render every kind (or the ones ``only`` accepts) by kind name."""
-    return {
-        kind.name: render_kind(kind, snapshot, scope)
-        for kind in kinds
-        if only is None or only(kind)
-    }

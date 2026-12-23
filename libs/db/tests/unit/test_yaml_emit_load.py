@@ -1,10 +1,13 @@
 """The canonical emitter, the hardened loader and the safe bundle readers."""
 
+import contextlib
 import gzip
 import io
 import os
+import signal
 import tarfile
 import zlib
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -735,6 +738,59 @@ def test_a_fifo_member_in_a_directory_is_refused(tmp_path: Path) -> None:
     directory = directory_with(tmp_path, manifest__yaml=b"m\n")
     os.mkfifo(directory / "a.yaml")
     reject_bundle(directory, "bundle: a member is not a regular file")
+
+
+@contextlib.contextmanager
+def _must_not_block(seconds: float = 5.0) -> Generator[None]:
+    """Fail the test instead of hanging when the body blocks on a named pipe."""
+
+    def give_up(signum: int, frame: object) -> None:
+        raise AssertionError("the read blocked on a named pipe")
+
+    previous = signal.signal(signal.SIGALRM, give_up)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_named_pipe_as_the_archive_is_refused_without_blocking(
+    tmp_path: Path,
+) -> None:
+    pipe = tmp_path / "bundle.tar.gz"
+    os.mkfifo(pipe)
+    with _must_not_block(), pytest.raises(ImportRejected) as caught:
+        open_bundle(pipe)
+    assert str(caught.value) == "bundle: the source is not a regular file"
+
+
+def test_a_member_swapped_for_a_named_pipe_after_the_check_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = directory_with(tmp_path, manifest__yaml=b"m\n")
+    os.mkfifo(directory / "a.yaml")
+    plain = tmp_path / "plain.yaml"
+    plain.write_bytes(b"[]\n")
+    real_stat = os.stat
+
+    def looks_regular(
+        path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        # The check sees a regular file; the open then meets the pipe.
+        if dir_fd is not None and path == "a.yaml":
+            return real_stat(plain)
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", looks_regular)
+    with _must_not_block():
+        reject_bundle(directory, "bundle: a member is not a regular file")
+
+
+def test_a_regular_member_is_read_in_blocking_mode(tmp_path: Path) -> None:
+    directory = directory_with(tmp_path, manifest__yaml=b"m\n", a__yaml=b"[]\n")
+    assert read_all(directory)["a.yaml"] == b"[]\n"
 
 
 def test_a_symlink_as_the_bundle_directory_is_refused(tmp_path: Path) -> None:

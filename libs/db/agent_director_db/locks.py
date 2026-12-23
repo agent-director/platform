@@ -32,6 +32,16 @@ class LockConflict(LockTimeout):
     """
 
 
+class DatabaseUnavailable(LockTimeout):
+    """The database dropped the connection, shut down, ran out of a resource or
+    timed the statement out; the work was rolled back or never started.
+
+    It is retryable and maps to the same exit code as the lock timeout. A
+    connection error during ``COMMIT`` is ambiguous: the work may have committed,
+    so a caller checks with a dry run before it retries.
+    """
+
+
 def lock_halves(key: int = MIGRATION_LOCK_KEY) -> tuple[int, int]:
     """Return the ``(classid, objid)`` that ``pg_locks`` shows for a 64-bit key.
 
@@ -146,6 +156,38 @@ def acquire_migration_xact_lock(
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
         deadline=deadline,
+    )
+
+
+def acquire_migration_shared_lock(
+    conn: Connection,
+    *,
+    timeout_s: float,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    deadline: float | None = None,
+) -> None:
+    """Take the migration lock in shared mode for the session, polling until free.
+
+    Any number of readers hold it together, and it excludes the runner's session
+    lock and the importer's transaction lock, which both take the same key
+    exclusively. ``conn`` must be an autocommit connection that the caller keeps
+    open for as long as the lock must be held, and the caller releases it with
+    :func:`release_migration_shared_lock`. Waiting, logging and the timeout behave
+    as for the exclusive lock.
+    """
+    _poll_for_lock(
+        conn,
+        "SELECT pg_try_advisory_lock_shared(:key)",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
+        deadline=deadline,
+    )
+
+
+def release_migration_shared_lock(conn: Connection) -> None:
+    """Release the shared session lock that ``conn`` took."""
+    conn.execute(
+        text("SELECT pg_advisory_unlock_shared(:key)"), {"key": MIGRATION_LOCK_KEY}
     )
 
 

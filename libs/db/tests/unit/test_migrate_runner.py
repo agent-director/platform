@@ -31,6 +31,7 @@ from agent_director_db.backup_types import BackupHook
 from agent_director_db.locks import (
     MIGRATION_LOCK_KEY,
     LockTimeout,
+    lock_halves,
     lock_held_by_session,
 )
 from agent_director_db.migrate import (
@@ -522,7 +523,10 @@ def test_losing_the_lock_session_rolls_the_ddl_back_before_a_second_runner_start
         holder = scalar(
             migrated_db.superuser,
             "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
-            "AND objsubid = 1",
+            "AND database = (SELECT oid FROM pg_database "
+            "WHERE datname = current_database()) "
+            f"AND classid::bigint = {lock_halves()[0]} "
+            f"AND objid::bigint = {lock_halves()[1]} AND objsubid = 1",
         )
         assert holder == ddl_pid, (
             f"the migration lock is held by pid {holder}, not the DDL session {ddl_pid}"
@@ -627,8 +631,6 @@ def test_a_database_ahead_of_the_image_is_refused_before_any_backup(
 
 
 def test_lock_connection_halves_match_pg_locks(fresh_db: DbEnv) -> None:
-    from agent_director_db.locks import lock_halves
-
     classid, objid = lock_halves()
     with connect(fresh_db.owner) as connection:
         connection.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))

@@ -24,8 +24,14 @@ from sqlalchemy import MetaData, text
 from agent_director_db import models  # noqa: F401  (registers every table)
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
+from agent_director_db.locks import (
+    LockTimeout,
+    acquire_migration_lock,
+    acquire_migration_shared_lock,
+)
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
-from agent_director_db.yamlio.errors import ExportRefused
+from agent_director_db.yamlio import export as export_module
+from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ExportRefused
 from agent_director_db.yamlio.export import export_definitions, pack_bundle
 from agent_director_db.yamlio.import_ import import_bundle
 from agent_director_db.yamlio.registry import (
@@ -277,6 +283,57 @@ def test_pack_twice_gives_identical_bytes_and_round_trips(
     first = read_tree(bundle)
     first.pop("manifest.yaml.sig")
     assert first == read_tree(tmp_path / "again")
+
+
+def _packable(pair: Any, tmp_path: Path) -> Path:
+    source, _target = pair
+    seed_definitions(owner_engine(source.owner), 3)
+    return export_signed(app_engine(source), Signer(tmp_path), tmp_path / "dir")
+
+
+def test_pack_refuses_a_source_that_is_not_a_directory_with_export_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    archive = tmp_path / "first.tar.gz"
+    pack_bundle(_packable(pair, tmp_path), archive)
+    with pytest.raises(ExportRefused) as error:
+        pack_bundle(archive, tmp_path / "second.tar.gz")
+    assert str(error.value) == "pack: the source is not a directory"
+    assert not (tmp_path / "second.tar.gz").exists()
+
+
+def test_pack_refuses_an_unlisted_file_with_export_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle = _packable(pair, tmp_path)
+    (bundle / "extra.yaml").write_bytes(b"[]\n")
+    with pytest.raises(ExportRefused) as error:
+        pack_bundle(bundle, tmp_path / "out.tar.gz")
+    assert str(error.value) == "pack: a file is not listed in the manifest"
+    assert not (tmp_path / "out.tar.gz").exists()
+
+
+def test_pack_refuses_a_changed_file_with_export_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle = _packable(pair, tmp_path)
+    (bundle / "blocks.yaml").write_bytes(b"[]\n")
+    with pytest.raises(ExportRefused) as error:
+        pack_bundle(bundle, tmp_path / "out.tar.gz")
+    assert str(error.value) == "sha256 mismatch: blocks.yaml"
+    assert not (tmp_path / "out.tar.gz").exists()
+
+
+def test_pack_refuses_an_existing_output_with_the_shared_message(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle = _packable(pair, tmp_path)
+    taken = tmp_path / "taken.tar.gz"
+    taken.write_bytes(b"keep")
+    with pytest.raises(ExportRefused) as error:
+        pack_bundle(bundle, taken)
+    assert str(error.value) == OUTPUT_EXISTS_MESSAGE == "the output file already exists"
+    assert taken.read_bytes() == b"keep"
 
 
 def test_imported_rows_carry_import_provenance_and_one_batch(
@@ -558,6 +615,62 @@ def test_export_refuses_the_database_owner(pair: Any, tmp_path: Path) -> None:
         "owner role"
     )
     assert not (tmp_path / "out").exists()
+
+
+def test_export_times_out_on_a_held_migration_lock_and_writes_nothing(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    holder = owner_engine(source.owner)
+    with holder.connect().execution_options(isolation_level="AUTOCOMMIT") as held:
+        acquire_migration_lock(held, timeout_s=5)
+        with pytest.raises(LockTimeout) as error:
+            export_definitions(app_engine(source), tmp_path / "out", lock_timeout_s=0.3)
+    holder.dispose()
+    assert type(error.value) is LockTimeout
+    assert str(error.value) == "timed out waiting for the migration lock"
+    assert not (tmp_path / "out").exists()
+
+
+def test_export_shares_the_migration_lock_with_other_readers(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    holder = owner_engine(source.owner)
+    with holder.connect().execution_options(isolation_level="AUTOCOMMIT") as other:
+        acquire_migration_shared_lock(other, timeout_s=5)
+        export_definitions(app_engine(source), tmp_path / "out", lock_timeout_s=0.3)
+    holder.dispose()
+    assert (tmp_path / "out" / "manifest.yaml").is_file()
+
+
+def test_export_holds_the_lock_while_it_runs_and_releases_it_after(
+    pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, _target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    holder = owner_engine(source.owner)
+    outcomes: list[str] = []
+    real = export_module._render_files
+
+    def render_while_a_migration_waits(*args: Any, **kwargs: Any) -> Any:
+        with holder.connect().execution_options(isolation_level="AUTOCOMMIT") as other:
+            try:
+                acquire_migration_lock(other, timeout_s=0.2)
+            except LockTimeout:
+                outcomes.append("held")
+            else:
+                outcomes.append("free")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(export_module, "_render_files", render_while_a_migration_waits)
+    exporter = app_engine(source)
+    export_definitions(exporter, tmp_path / "out")
+    assert outcomes == ["held"]
+    with holder.connect().execution_options(isolation_level="AUTOCOMMIT") as after:
+        acquire_migration_lock(after, timeout_s=0.2)
+    holder.dispose()
+    exporter.dispose()
 
 
 def test_export_writes_private_files_in_a_private_directory(

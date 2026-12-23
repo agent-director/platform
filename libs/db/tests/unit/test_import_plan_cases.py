@@ -2,8 +2,11 @@
 
 import copy
 import dataclasses
+import hashlib
+import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import psycopg.errors
@@ -24,15 +27,25 @@ from fixtures.seed_definitions import seed_definitions
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
 
+import agent_director_db.yamlio as yamlio_package
 from agent_director_db.engine import create_sync
+from agent_director_db.locks import DatabaseUnavailable, LockConflict, LockTimeout
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio import import_ as importer
+from agent_director_db.yamlio import snapshot as snapshot_module
 from agent_director_db.yamlio.export import export_definitions
-from agent_director_db.yamlio.grants import ENTRY_KEYS, role_grants_sha256
+from agent_director_db.yamlio.grants import (
+    ENTRY_KEYS,
+    RoleGrantEntry,
+    lock_targets,
+    role_grants_sha256,
+)
+from agent_director_db.yamlio.guards import translate_database_error
 from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
 from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
 from agent_director_db.yamlio.registry import DEFINITION_KINDS, kind_by_name
 from agent_director_db.yamlio.schemas import validate_rows
+from agent_director_db.yamlio.snapshot import read_snapshot
 from contracts.definitions import (
     BlockDefinition,
     InstructionProfileDefinition,
@@ -690,11 +703,359 @@ def test_a_deferred_constraint_fails_before_the_hook_runs(
     assert _count(target.owner, "SELECT count(*) FROM users") == 0
 
 
+# --- Database errors become typed outcomes -------------------------------------------
+
+
+class _Driver(Exception):
+    """A driver error with a SQLSTATE, as psycopg raises it."""
+
+    def __init__(
+        self, sqlstate: str | None, *, table: str | None = None, name: str | None = None
+    ) -> None:
+        super().__init__(f"driver message DETAIL: Key (x)=({LEAK_SENTINEL})")
+        self.sqlstate = sqlstate
+        self.diag = SimpleNamespace(
+            table_name=table, constraint_name=name, message_primary=None
+        )
+
+
+def _db_error(sqlstate: str | None, **place: str) -> DBAPIError:
+    return DBAPIError("SELECT 1", {}, _Driver(sqlstate, **place))
+
+
+_UNAVAILABLE = (
+    "the database was unavailable or interrupted the work (SQLSTATE class {}); "
+    "retry the import"
+)
+
+
+@pytest.mark.parametrize("state", ["55P03", "40P01"])
+def test_a_lock_timeout_and_a_deadlock_are_a_lock_conflict(state: str) -> None:
+    result = translate_database_error(_db_error(state))
+    assert type(result) is LockConflict
+    assert str(result) == (
+        "a row lock timed out or a deadlock was detected; nothing was written, "
+        "retry the import"
+    )
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "08000",
+        "08003",
+        "08006",
+        "40001",
+        "40002",
+        "40003",
+        "53100",
+        "53200",
+        "53300",
+        "57014",
+        "57P01",
+        "57P03",
+        "58030",
+    ],
+)
+def test_a_connection_resource_or_system_error_is_database_unavailable(
+    state: str,
+) -> None:
+    result = translate_database_error(_db_error(state))
+    assert type(result) is DatabaseUnavailable
+    assert isinstance(result, LockTimeout)
+    assert str(result) == _UNAVAILABLE.format(state[:2])
+    assert LEAK_SENTINEL not in str(result)
+
+
+@pytest.mark.parametrize(
+    "state", ["22P02", "22012", "23502", "23503", "23514", "P0001"]
+)
+def test_a_data_integrity_or_trigger_error_is_invalid(state: str) -> None:
+    result = translate_database_error(_db_error(state))
+    assert isinstance(result, ImportRejected)
+    assert result.code is ImportRejectCode.INVALID
+    assert str(result) == f"the database refused the data with SQLSTATE {state}"
+
+
+def test_an_invalid_verdict_names_the_table_and_constraint_only() -> None:
+    result = translate_database_error(
+        _db_error("23503", table="tasks", name="tasks_project_fk")
+    )
+    assert isinstance(result, ImportRejected)
+    assert str(result) == (
+        "the database refused the data with SQLSTATE 23503 "
+        "(table tasks constraint tasks_project_fk)"
+    )
+
+
+def test_a_unique_violation_is_a_conflict() -> None:
+    result = translate_database_error(_db_error("23505", table="users"))
+    assert isinstance(result, ImportRejected)
+    assert result.code is ImportRejectCode.CONFLICT
+    assert str(result) == "conflict: the database refused a duplicate key (table users)"
+
+
+@pytest.mark.parametrize("state", ["42501", "XX000", "0A000", "25P02", None])
+def test_any_other_database_error_is_returned_unchanged(state: str | None) -> None:
+    error = _db_error(state)
+    assert translate_database_error(error) is error
+
+
+def test_database_unavailable_is_a_lock_timeout_that_exits_75() -> None:
+    assert issubclass(DatabaseUnavailable, LockTimeout)
+    assert not issubclass(DatabaseUnavailable, LockConflict)
+    assert yamlio_package.DatabaseUnavailable is DatabaseUnavailable
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_transient_error_outside_the_apply_transaction_is_database_unavailable(
+    exported: Any, monkeypatch: pytest.MonkeyPatch, apply: bool
+) -> None:
+    full, signer, _source, target = exported
+
+    def broken(connection: Connection) -> str:
+        raise _db_error("08006")
+
+    monkeypatch.setattr(importer, "principal_problem", broken)
+    with pytest.raises(DatabaseUnavailable) as error:
+        _dry(target, full, signer, apply=apply, allow_role_grants=True)
+    assert str(error.value) == _UNAVAILABLE.format("08")
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_database_error_that_is_not_transient_outside_the_transaction_is_unchanged(
+    exported: Any, monkeypatch: pytest.MonkeyPatch, apply: bool
+) -> None:
+    full, signer, _source, target = exported
+    raised = _db_error("42501")
+
+    def broken(connection: Connection) -> str:
+        raise raised
+
+    monkeypatch.setattr(importer, "principal_problem", broken)
+    with pytest.raises(DBAPIError) as error:
+        _dry(target, full, signer, apply=apply, allow_role_grants=True)
+    assert error.value is raised
+
+
+@pytest.mark.parametrize("state", ["57P01", "40001", "08006"])
+def test_a_transient_error_inside_the_apply_transaction_rolls_back_and_is_retryable(
+    exported: Any, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    full, signer, _source, target = exported
+
+    def broken(connection: Connection, plan: Any, provenance: Any) -> None:
+        raise _db_error(state)
+
+    monkeypatch.setattr(importer, "_insert_plan", broken)
+    with pytest.raises(DatabaseUnavailable) as error:
+        _dry(target, full, signer, apply=True, allow_role_grants=True)
+    assert str(error.value) == _UNAVAILABLE.format(state[:2])
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+def test_a_transient_database_error_in_before_commit_is_still_reraised_unchanged(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    raised = _db_error("08006")
+
+    def hook(connection: Connection, report: ImportReport) -> None:
+        raise raised
+
+    with pytest.raises(DBAPIError) as error:
+        _dry(
+            target, full, signer, apply=True, allow_role_grants=True, before_commit=hook
+        )
+    assert error.value is raised
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+# --- The package path and the report's types -----------------------------------------
+
+
+def test_import_bundle_is_importable_from_the_package() -> None:
+    assert yamlio_package.import_bundle is import_bundle
+    assert yamlio_package.ImportReport is ImportReport
+    assert yamlio_package.RoleGrantEntry is RoleGrantEntry
+    assert yamlio_package.SignatureState is importer.SignatureState
+
+
+def test_a_role_grant_entry_has_exactly_the_fourteen_contracted_keys(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    assert tuple(RoleGrantEntry.__annotations__) == ENTRY_KEYS
+    assert len(ENTRY_KEYS) == 14
+    report = _dry(target, full, signer)
+    assert report.role_grants
+    for entry in report.role_grants:
+        assert set(entry) == set(ENTRY_KEYS)
+
+
+def test_the_report_fields_and_reject_codes_are_unchanged() -> None:
+    assert [field.name for field in dataclasses.fields(ImportReport)] == [
+        "counts",
+        "conflicts",
+        "role_grants",
+        "role_grants_sha256",
+        "signature",
+        "applied",
+    ]
+    assert [code.value for code in ImportRejectCode] == [
+        "signature_absent",
+        "signature_invalid",
+        "revision_mismatch",
+        "hash_mismatch",
+        "role_grants_refused",
+        "conflict",
+        "invalid",
+    ]
+
+
+# --- The audit row holds digests of credential targets -------------------------------
+
+TOKEN = "sk-" + "Q" * 8 + "wp" + "Z" * 12  # synthetic and secret-shaped
+CLEAR_DEPLOYMENT_FIELDS = {"provider", "upstream_model", "api_base"}
+
+
+def _canonical_sha256(value: object) -> str:
+    text_form = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(text_form.encode("utf-8")).hexdigest()
+
+
+def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+
+    def edit(rows: list[Any]) -> None:
+        for row in rows:
+            for deployment in row["deployments"]:
+                if deployment["credential_ref"] is not None:
+                    deployment["extra_body"] = {"metadata": {"note": TOKEN}}
+
+    rewrite_rows(full, signer, "logical_models.yaml", edit)
+    dry = _dry(target, full, signer)
+    assert TOKEN in json.dumps(dry.role_grants)
+    report = _dry(target, full, signer, apply=True, allow_role_grants=True)
+    assert report.role_grants_sha256 == dry.role_grants_sha256
+    assert report.role_grants_sha256 == role_grants_sha256(report.role_grants)
+
+    assert (
+        _count(
+            target.owner,
+            f"SELECT count(*) FROM model_deployments WHERE extra_body::text LIKE '%{TOKEN}%'",
+        )
+        >= 1
+    )
+    with connect(target.owner) as connection:
+        audits = [
+            row[0]
+            for row in run_sql(
+                connection,
+                "SELECT details FROM audit_events WHERE event_type = 'db.import'",
+            ).fetchall()
+        ]
+    assert audits
+    assert all(TOKEN not in json.dumps(details) for details in audits)
+
+    full_targets: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    for granted in report.role_grants:
+        if granted["target"] is not None:
+            full_targets[(granted["credential_ref"], granted["used_by"])] = granted[
+                "target"
+            ]
+    seen_deployment = seen_binding = False
+    for details in audits:
+        for entry in details["role_grants"]:
+            if entry["target"] is None:
+                continue
+            original = full_targets[(entry["credential_ref"], entry["used_by"])]
+            if "provider" in original:
+                seen_deployment = True
+                assert entry["target"] == {
+                    "provider": original["provider"],
+                    "upstream_model": original["upstream_model"],
+                    "api_base": original["api_base"],
+                    "query_params_sha256": _canonical_sha256(original["query_params"]),
+                    "extra_body_sha256": _canonical_sha256(original["extra_body"]),
+                }
+            else:
+                seen_binding = True
+                assert entry["target"] == {
+                    "transport": original["transport"],
+                    "config_sha256": _canonical_sha256(original["config"]),
+                }
+    assert seen_deployment and seen_binding
+
+
+# --- Every granting kind is locked --------------------------------------------------
+
+
+def _grants_and_locks(
+    target: DbEnv, bundle: Path, signer: Signer
+) -> tuple[list[Any], Any]:
+    options = importer._Options(False, True, False, None, ACTOR, signer.trusted)
+    parsed = importer._read_bundle(bundle, options)
+    engine = app_engine(target)
+    with engine.connect() as connection:
+        snapshot = read_snapshot(connection)
+        connection.rollback()
+    plan, _conflicts, grants, existing = importer._plan_and_grants(
+        parsed, options, snapshot
+    )
+    return grants, lock_targets(plan, snapshot, existing)
+
+
+def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
+    exported: Any, tmp_path: Path
+) -> None:
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, "DELETE FROM project_integration_bindings")
+    uses: set[str] = set()
+
+    def rename(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+
+    def keep(rows: list[Any]) -> None:
+        del rows
+
+    for kind, edit in (
+        ("logical_models", rename),
+        ("project_integration_bindings", keep),
+    ):
+        bundle = export_signed(
+            app_engine(source), signer, tmp_path / kind, kinds=[kind]
+        )
+        rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
+        grants, targets = _grants_and_locks(target, bundle, signer)
+        credential_grants = [g for g in grants if g["scope"] == "credential"]
+        assert credential_grants, kind
+        for grant in credential_grants:
+            uses.add(str(grant["used_by"]).split(":")[0])
+            assert grant["credential_id"] in targets.credentials, grant["used_by"]
+            if str(grant["used_by"]).startswith("project_integration_bindings:"):
+                assert targets.integrations
+    assert uses == {"model_deployments", "project_integration_bindings"}
+
+
+def test_render_all_is_gone_because_export_renders_through_render_kind() -> None:
+    assert not hasattr(snapshot_module, "render_all")
+    assert hasattr(snapshot_module, "render_kind")
+
+
 # --- Role grants: each type alone is refused without the flag -------------------------
 
 
 def _grant_scopes(report: ImportReport) -> list[str]:
-    return sorted(str(entry["scope"]) for entry in report.role_grants)
+    return sorted(entry["scope"] for entry in report.role_grants)
 
 
 def _refused_then_nothing_written(

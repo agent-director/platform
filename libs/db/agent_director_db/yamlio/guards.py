@@ -11,7 +11,7 @@ from typing import Final
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
 
-from agent_director_db.locks import LockConflict
+from agent_director_db.locks import DatabaseUnavailable, LockConflict
 from agent_director_db.yamlio.errors import ImportRejectCode, ImportRejected
 
 __all__ = [
@@ -27,6 +27,8 @@ LOCK_NOT_AVAILABLE: Final = "55P03"
 DEADLOCK: Final = "40P01"
 _UNIQUE_VIOLATION: Final = "23505"
 _RAISE_EXCEPTION: Final = "P0001"
+_TRANSIENT_CLASSES: Final = frozenset({"08", "40", "53", "57", "58"})
+_INVALID_CLASSES: Final = frozenset({"22", "23"})
 FUTURE_TIME_MESSAGE: Final = "a record time is later than this database's clock"
 # The not-in-future triggers raise this with the table's name and no value.
 _FUTURE_TIME = re.compile(r"a time recorded in ([a-z0-9_]+) cannot be in the future")
@@ -69,12 +71,17 @@ def read_revision(connection: Connection) -> str | None:
 
 
 def translate_database_error(error: DBAPIError) -> Exception:
-    """Map a database error to a typed refusal, naming only the schema objects.
+    """Map a database error to a typed outcome, naming only the schema objects.
 
-    A lock timeout or a deadlock is retryable and becomes ``LockConflict``; a
-    unique violation is a ``conflict``; every other integrity, data, trigger or
-    privilege error is ``invalid``. The caller raises the result after the
-    transaction has been rolled back.
+    A lock timeout or a deadlock is retryable and becomes ``LockConflict``. A
+    connection error, a transaction rollback other than a deadlock, a resource
+    shortage, an operator intervention or a system error (SQLSTATE classes 08,
+    40, 53, 57 and 58) is retryable too and becomes ``DatabaseUnavailable``. A
+    unique violation is a ``conflict``; a data or integrity error (classes 22
+    and 23) and a trigger's ``RAISE EXCEPTION`` are ``invalid``. Anything else
+    is returned unchanged, so a caller sees the driver's own error rather than a
+    verdict about the bundle. The caller raises the result after the transaction
+    has been rolled back.
     """
     state = getattr(error.orig, "sqlstate", None)
     if state in (LOCK_NOT_AVAILABLE, DEADLOCK):
@@ -82,6 +89,15 @@ def translate_database_error(error: DBAPIError) -> Exception:
             "a row lock timed out or a deadlock was detected; nothing was written, "
             "retry the import"
         )
+    if isinstance(state, str) and state[:2] in _TRANSIENT_CLASSES:
+        return DatabaseUnavailable(
+            f"the database was unavailable or interrupted the work (SQLSTATE class "
+            f"{state[:2]}); retry the import"
+        )
+    if not isinstance(state, str) or not (
+        state in (_UNIQUE_VIOLATION, _RAISE_EXCEPTION) or state[:2] in _INVALID_CLASSES
+    ):
+        return error
     diag = getattr(error.orig, "diag", None)
     constraint = getattr(diag, "constraint_name", None)
     table = getattr(diag, "table_name", None)

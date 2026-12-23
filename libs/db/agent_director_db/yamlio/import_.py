@@ -53,7 +53,11 @@ from sqlalchemy.exc import DBAPIError
 from agent_director_db import migrate
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
-from agent_director_db.locks import LockConflict, acquire_migration_xact_lock
+from agent_director_db.locks import (
+    DatabaseUnavailable,
+    LockConflict,
+    acquire_migration_xact_lock,
+)
 from agent_director_db.models.audit import AuditEvent
 from agent_director_db.models.config_schemas import RowValidationError, validate_row
 from agent_director_db.yamlio.errors import (
@@ -63,6 +67,8 @@ from agent_director_db.yamlio.errors import (
 )
 from agent_director_db.yamlio.grants import (
     LockTargets,
+    RoleGrantEntry,
+    audit_view,
     compute_role_grants,
     lock_targets,
     role_grants_sha256,
@@ -117,6 +123,8 @@ __all__ = [
     "LOCK_TIMEOUT_S",
     "ROW_LOCK_TIMEOUT_MS",
     "ImportReport",
+    "RoleGrantEntry",
+    "SignatureState",
     "import_bundle",
     "run_import",
 ]
@@ -128,6 +136,12 @@ ROW_LOCK_TIMEOUT_MS: int = 5000
 """``lock_timeout`` of an apply: a row-lock wait longer than this is a ``LockConflict``."""
 
 _LOCK_PASSES: Final = 5
+RECORDS_REVISION_ADVICE: Final = (
+    "a records bundle imports only at the schema it was exported at: restore the "
+    "bundle with the release whose SCHEMA_HEAD is {revision} (find it with "
+    "`git log -- libs/db/agent_director_db/SCHEMA_HEAD`) into a scratch database, "
+    "then upgrade that database forward, or use the pg_dump route"
+)
 SignatureState = Literal["valid", "absent", "invalid"]
 
 
@@ -137,7 +151,7 @@ class ImportReport:
 
     counts: dict[str, int]
     conflicts: list[str]
-    role_grants: list[dict[str, object]]
+    role_grants: list[RoleGrantEntry]
     role_grants_sha256: str
     signature: SignatureState
     applied: bool
@@ -198,9 +212,22 @@ def import_bundle(
     ``allow_role_grants``. This function does not compare the grant list with a
     hash the caller saw earlier: a caller that needs that must compare
     ``report.role_grants_sha256`` inside ``before_commit`` and raise to roll back.
-    An exception from the hook is re-raised unchanged. ``ImportRejected`` carries a typed code; a lock timeout
-    raises ``locks.LockTimeout`` and a row-lock timeout or deadlock raises
-    ``locks.LockConflict``.
+    An exception from the hook is re-raised unchanged.
+
+    What can escape: ``ImportRejected`` (and its ``SignatureRejected``) carries a
+    typed code and means the bundle or the target was refused. A wait for the
+    migration lock that runs out raises ``locks.LockTimeout``; a row-lock timeout
+    or a deadlock raises ``locks.LockConflict``; a lost connection, a shutdown, a
+    resource shortage or a statement timeout (SQLSTATE classes 08, 40, 53, 57 and
+    58) raises ``locks.DatabaseUnavailable``. All three are retryable and nothing
+    was written, with one exception: a class 08 error during ``COMMIT`` is
+    ambiguous because the import may already have committed, so run a dry run
+    before retrying. A database error of any other kind is re-raised as
+    ``DBAPIError`` unchanged.
+
+    The containers of ``ImportReport`` (``counts``, ``conflicts``,
+    ``role_grants``) are plain lists and dicts inside a frozen dataclass: the
+    report cannot be reassigned, but a caller must not mutate them.
     """
     return _import(
         engine,
@@ -239,9 +266,21 @@ def run_import(
 
 def _import(engine: Engine, source: Path, options: _Options) -> ImportReport:
     bundle = _read_bundle(source, options)
-    if options.apply:
-        return _apply(engine, bundle, options)
-    return _dry_run(engine, bundle, options)
+    try:
+        if options.apply:
+            return _apply(engine, bundle, options)
+        return _dry_run(engine, bundle, options)
+    except _HookFailure as failure:
+        # The caller's own failure is re-raised unchanged, a database error included.
+        raise failure.original from None
+    except DBAPIError as error:
+        # A database error outside the apply transaction (the principal check,
+        # the dry run, the lock wait, a failed rollback) is translated only when
+        # it is transient; any other reaches the caller unchanged.
+        translated = translate_database_error(error)
+        if isinstance(translated, (LockConflict, DatabaseUnavailable)):
+            raise translated from None
+        raise
 
 
 # --- Reading and checking the bundle (no database) -----------------------------------
@@ -381,10 +420,14 @@ def _require_principal(connection: Connection) -> None:
 def _require_head(connection: Connection, manifest: Manifest) -> None:
     stored = read_revision(connection)
     if stored != manifest.alembic_revision:
+        advice = (
+            "migrate the source or the target first"
+            if manifest.scope != RECORDS_SCOPE
+            else RECORDS_REVISION_ADVICE.format(revision=manifest.alembic_revision)
+        )
         raise ImportRejected(
             f"revision mismatch: the bundle is at {manifest.alembic_revision}, "
-            f"the database at {stored or 'none'}; migrate the source or the target "
-            "first",
+            f"the database at {stored or 'none'}; {advice}",
             ImportRejectCode.REVISION_MISMATCH,
         )
     if stored != migrate.schema_head():
@@ -396,7 +439,7 @@ def _require_head(connection: Connection, manifest: Manifest) -> None:
 
 def _plan_and_grants(
     bundle: _Bundle, options: _Options, snapshot: Snapshot
-) -> tuple[Plan, list[str], list[dict[str, Any]], frozenset[Any]]:
+) -> tuple[Plan, list[str], list[RoleGrantEntry], frozenset[Any]]:
     index = target_index(snapshot)
     resolvable: dict[Any, str] | None = None
     if options.merge:
@@ -455,7 +498,9 @@ def _future_time_conflicts(connection: Connection, bundle: _Bundle) -> list[str]
     ]
 
 
-def _records_plan(bundle: _Bundle) -> tuple[Plan, list[dict[str, Any]], dict[str, int]]:
+def _records_plan(
+    bundle: _Bundle,
+) -> tuple[Plan, list[RoleGrantEntry], dict[str, int]]:
     """The plan, the role grants and the row counts of a records bundle.
 
     A records bundle goes only into an empty database, so its grants are those of
@@ -514,9 +559,9 @@ def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
         try:
             report = _apply_locked(connection, bundle, options)
             connection.commit()
-        except _HookFailure as failure:
+        except _HookFailure:
             connection.rollback()
-            raise failure.original from None
+            raise
         except DBAPIError as error:
             connection.rollback()
             raise translate_database_error(error) from None
@@ -706,7 +751,7 @@ def _write_audit(
         "batch_id": batch,
         "manifest_sha256": bundle.manifest_sha256,
         "signer": bundle.signer.fingerprint if bundle.signer else None,
-        "role_grants": [dict(entry) for entry in grants],
+        "role_grants": audit_view(grants),
         "session_user": session_user,
         "actor": options.actor,
     }

@@ -20,9 +20,9 @@ changes the hash.
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Final, TypedDict, cast
 
 from agent_director_db.yamlio.plan import Key, Plan, PlannedRow
 from agent_director_db.yamlio.snapshot import Snapshot
@@ -30,10 +30,37 @@ from agent_director_db.yamlio.snapshot import Snapshot
 __all__ = [
     "ENTRY_KEYS",
     "LockTargets",
+    "RoleGrantEntry",
+    "audit_view",
     "compute_role_grants",
     "lock_targets",
     "role_grants_sha256",
 ]
+
+
+class RoleGrantEntry(TypedDict):
+    """One grant: the same 14 keys in every entry, ``None`` where a key does not apply.
+
+    ``target`` holds a credential grant's endpoint for a deployment (``provider``,
+    ``upstream_model``, ``api_base``, ``query_params``, ``extra_body``) or its
+    transport and ``config`` for an integration binding.
+    """
+
+    scope: str
+    login: str | None
+    role: str | None
+    project_owner: str | None
+    project_slug: str | None
+    identity: str | None
+    tailnet: str | None
+    verified: bool | None
+    memberships: list[str] | None
+    break_glass: bool
+    credential_ref: str | None
+    credential_id: str | None
+    used_by: str | None
+    target: dict[str, Any] | None
+
 
 ENTRY_KEYS: Final = (
     "scope",
@@ -161,9 +188,70 @@ def _transport_of(world: _World, integration_id: str) -> Any:
     return world.target.row("integrations", integration_id)["transport"]
 
 
+@dataclass(frozen=True)
+class _CredentialUse:
+    """One inserted row that sends a credential somewhere.
+
+    The grant entry and the rows to lock are both built from these, so a kind
+    that is granted is also locked.
+    """
+
+    credential_id: str
+    used_by: str
+    target: dict[str, Any]
+    integration_id: str | None = None
+
+
+def _deployment_uses(world: _World) -> Iterator[_CredentialUse]:
+    for row in world.rows("logical_models"):
+        owner, slug = row.key
+        deployments = next(
+            rows for child, rows in row.children if child.field == "deployments"
+        )
+        for index, deployment in enumerate(deployments):
+            if deployment["credential_id"] is None:
+                continue
+            yield _CredentialUse(
+                deployment["credential_id"],
+                f"model_deployments:{owner}/{slug}/{index}",
+                {
+                    "provider": deployment["provider"],
+                    "upstream_model": deployment["upstream_model"],
+                    "api_base": deployment["api_base"],
+                    "query_params": deployment["query_params"],
+                    "extra_body": deployment["extra_body"],
+                },
+            )
+
+
+def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
+    for row in world.rows("project_integration_bindings"):
+        owner, project, integration = row.key
+        if row.values["credential_id"] is None:
+            continue
+        yield _CredentialUse(
+            row.values["credential_id"],
+            f"project_integration_bindings:{owner}/{project}/{integration}",
+            {
+                "transport": _transport_of(world, row.values["integration_id"]),
+                "config": row.values["config"],
+            },
+            row.values["integration_id"],
+        )
+
+
+# One extractor per kind that carries a credential or an integration reference.
+_USE_EXTRACTORS: Final = (_deployment_uses, _binding_uses)
+
+
+def _credential_uses(world: _World) -> Iterator[_CredentialUse]:
+    for extract in _USE_EXTRACTORS:
+        yield from extract(world)
+
+
 def compute_role_grants(
     plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
-) -> list[dict[str, Any]]:
+) -> list[RoleGrantEntry]:
     """The sorted grant entries for ``plan`` against ``target``.
 
     ``existing`` holds the ``(kind, natural key)`` of every row the target already
@@ -236,49 +324,51 @@ def compute_role_grants(
             )
         )
 
-    for row in world.rows("logical_models"):
-        owner, slug = row.key
-        deployments = next(
-            rows for child, rows in row.children if child.field == "deployments"
-        )
-        for index, deployment in enumerate(deployments):
-            if deployment["credential_id"] is None:
-                continue
-            reference, identifier = names[deployment["credential_id"]]
-            entries.append(
-                _entry(
-                    "credential",
-                    credential_ref=reference,
-                    credential_id=identifier,
-                    used_by=f"model_deployments:{owner}/{slug}/{index}",
-                    target={
-                        "provider": deployment["provider"],
-                        "upstream_model": deployment["upstream_model"],
-                        "api_base": deployment["api_base"],
-                        "query_params": deployment["query_params"],
-                        "extra_body": deployment["extra_body"],
-                    },
-                )
-            )
-
-    for row in world.rows("project_integration_bindings"):
-        owner, project, integration = row.key
-        if row.values["credential_id"] is None:
-            continue
-        reference, identifier = names[row.values["credential_id"]]
+    for use in _credential_uses(world):
+        reference, identifier = names[use.credential_id]
         entries.append(
             _entry(
                 "credential",
                 credential_ref=reference,
                 credential_id=identifier,
-                used_by=f"project_integration_bindings:{owner}/{project}/{integration}",
-                target={
-                    "transport": _transport_of(world, row.values["integration_id"]),
-                    "config": row.values["config"],
-                },
+                used_by=use.used_by,
+                target=use.target,
             )
         )
-    return sorted(entries, key=_dumps)
+    return cast("list[RoleGrantEntry]", sorted(entries, key=_dumps))
+
+
+_CLEAR_TARGET_FIELDS: Final = frozenset(
+    {"provider", "upstream_model", "api_base", "transport"}
+)
+
+
+def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The grant list as the permanent audit row stores it.
+
+    The audit trail is append-only, so a value that can be edited or purged in its
+    own row must not be copied into it. In a credential grant's ``target`` the
+    endpoint and the transport stay in clear and every other field (the
+    deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
+    becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
+    ``role_grants_sha256`` hashes. The import's own ``role_grants_sha256`` still
+    binds the whole target, so an operator can tell what was approved.
+    """
+    shown: list[dict[str, Any]] = []
+    for entry in entries:
+        item = dict(entry)
+        target = item.get("target")
+        if isinstance(target, Mapping):
+            item["target"] = {
+                (name if name in _CLEAR_TARGET_FIELDS else f"{name}_sha256"): (
+                    value
+                    if name in _CLEAR_TARGET_FIELDS
+                    else hashlib.sha256(_dumps(value).encode("utf-8")).hexdigest()
+                )
+                for name, value in target.items()
+            }
+        shown.append(item)
+    return shown
 
 
 @dataclass(frozen=True)
@@ -312,24 +402,14 @@ def lock_targets(
     bundle_integrations = {row.id for row in plan.rows.get("integrations", [])}
     credentials: set[str] = set()
     integrations: set[str] = set()
-    for row in world.rows("logical_models"):
-        for child, rows in row.children:
-            if child.field != "deployments":
-                continue
-            credentials.update(
-                item["credential_id"]
-                for item in rows
-                if item["credential_id"]
-                and item["credential_id"] not in bundle_credentials
-            )
-    for row in world.rows("project_integration_bindings"):
-        credential = row.values["credential_id"]
-        if credential is None:
-            continue
-        if credential not in bundle_credentials:
-            credentials.add(credential)
-        if row.values["integration_id"] not in bundle_integrations:
-            integrations.add(row.values["integration_id"])
+    for use in _credential_uses(world):
+        if use.credential_id not in bundle_credentials:
+            credentials.add(use.credential_id)
+        if (
+            use.integration_id is not None
+            and use.integration_id not in bundle_integrations
+        ):
+            integrations.add(use.integration_id)
     return LockTargets(
         tuple(users), tuple(sorted(credentials)), tuple(sorted(integrations))
     )

@@ -14,7 +14,9 @@ manifest, parsed and validated, and then forgotten, so a file is the most that i
 in memory. The pass checks the claims the manifest makes, keeps each kind's rows
 in ascending order, counts rows, and keeps for ``tasks`` and ``runs`` (the kinds
 that point at their own kind) only a compact index of ``id -> parent`` that ends
-as ``id -> level``.
+as ``id -> level``. Those two maps (``id -> parent`` and ``id -> file``) are the
+exception to the one-file memory bound: they are linear in the number of rows of
+a self-referencing kind, about 165 MB per million rows.
 
 Import, pass two. Every file is read again from the bundle on disk, hashed
 again against the same manifest hash, and its rows are inserted. A file that
@@ -644,9 +646,7 @@ class RecordImport:
     def _check_project(
         self, kind: RecordKind, dumped: Mapping[str, Any], label: str
     ) -> None:
-        outside = ImportRejected(
-            f"manifest: a row of {kind.name} is outside the named project"
-        )
+        outside = ImportRejected(f"{kind.name}: a row is outside the named project")
         if kind.name == "audit_events":
             if dumped["project_id"] != self._project_id:
                 raise outside
@@ -708,9 +708,7 @@ class RecordImport:
         if self._project_id is not None and not (
             self._global_decisions <= self._pointed_decisions
         ):
-            raise ImportRejected(
-                "manifest: a row of decisions is outside the named project"
-            )
+            raise ImportRejected("decisions: a row is outside the named project")
         for kind in RECORD_KINDS:
             if kind.self_reference is not None:
                 self._level(kind, self.scans[kind.name], archive_size)

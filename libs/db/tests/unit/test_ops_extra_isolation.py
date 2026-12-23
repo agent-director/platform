@@ -78,6 +78,42 @@ for name in ("ruamel", "cryptography", "yaml"):
     assert result.returncode == 0, result.stderr
 
 
+def test_the_package_alone_loads_no_import_module_until_a_name_is_used() -> None:
+    program = """
+import sys
+import agent_director_db.yamlio as yamlio
+assert "agent_director_db.yamlio.import_" not in sys.modules
+assert "ruamel" not in sys.modules
+assert yamlio.DatabaseUnavailable.__name__ == "DatabaseUnavailable"
+try:
+    yamlio.not_a_name
+except AttributeError as error:
+    assert str(error) == "module 'agent_director_db.yamlio' has no attribute 'not_a_name'"
+else:
+    raise SystemExit("an unknown name did not raise")
+"""
+    result = _run(program)
+    assert result.returncode == 0, result.stderr
+
+
+def test_import_bundle_is_importable_from_the_package_and_is_the_same_object() -> None:
+    program = """
+from agent_director_db.yamlio import (
+    ImportReport,
+    RoleGrantEntry,
+    SignatureState,
+    import_bundle,
+)
+from agent_director_db.yamlio import import_ as module
+assert import_bundle is module.import_bundle
+assert ImportReport is module.ImportReport
+assert RoleGrantEntry is module.RoleGrantEntry
+assert SignatureState is module.SignatureState
+"""
+    result = _run(program)
+    assert result.returncode == 0, result.stderr
+
+
 def test_the_backup_modules_are_not_imported_by_the_cli_or_the_hook_type() -> None:
     program = """
 import sys

@@ -5,6 +5,10 @@ to exit codes needs no operational dependency.
 """
 
 from enum import StrEnum
+from typing import Final
+
+OUTPUT_EXISTS_MESSAGE: Final = "the output file already exists"
+"""Why an export or a pack refused a ``.tar.gz`` path that is already taken."""
 
 
 class ImportRejectCode(StrEnum):
@@ -22,7 +26,10 @@ class ImportRejectCode(StrEnum):
 class ImportRejected(Exception):
     """The bundle or the target was refused.
 
-    The message names the rule and the place, never a submitted value.
+    The message names the rule and the place. A conflict message may name the
+    natural-key parts of a row (logins, slugs, ``owner/project#position``), which
+    are validated for shape and are not secret; every other message names no
+    submitted value.
     """
 
     def __init__(
@@ -44,4 +51,8 @@ class SignatureRejected(ImportRejected):
 
 
 class ExportRefused(Exception):
-    """An export was refused before anything was written."""
+    """An export or a pack was refused before anything was written.
+
+    It is separate from ``ImportRejected``: the operator's own request or
+    directory is at fault, not a bundle offered for import.
+    """
