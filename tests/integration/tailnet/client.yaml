@@ -1,0 +1,164 @@
+# One pod that holds every client node of the mock tailnet. tools/scripts/mock_tailnet.py applies it
+# and sets the image with its pull policy, API_ADDRESS and the pod checksum.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tailnet-client
+  namespace: mock-tailnet
+  labels:
+    app: tailnet-client
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: tailnet-client
+  template:
+    metadata:
+      labels:
+        app: tailnet-client
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caddy
+          image: ghcr.io/agent-director/caddy-tailscale:local
+          imagePullPolicy: Always
+          env:
+            # The Tailscale plugin keeps each node under the user config directory and ignores
+            # TS_STATE_DIR; without a writable one the process does not start.
+            - name: XDG_CONFIG_HOME
+              value: /data/config
+            - name: XDG_DATA_HOME
+              value: /data/data
+            - name: SSL_CERT_FILE
+              value: /etc/caddy/ca/ca.crt
+            - name: API_ADDRESS
+              value: platform-unified-api.platform.svc.cluster.local:8000
+            - name: KEY_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: tailnet-client-keys
+                  key: KEY_ADMIN
+            - name: KEY_MEMBER
+              valueFrom:
+                secretKeyRef:
+                  name: tailnet-client-keys
+                  key: KEY_MEMBER
+            - name: KEY_OUTSIDER
+              valueFrom:
+                secretKeyRef:
+                  name: tailnet-client-keys
+                  key: KEY_OUTSIDER
+            - name: KEY_TAGGED
+              valueFrom:
+                secretKeyRef:
+                  name: tailnet-client-keys
+                  key: KEY_TAGGED
+          ports:
+            - name: health
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/caddy/Caddyfile
+              subPath: Caddyfile
+              readOnly: true
+            - name: ca
+              mountPath: /etc/caddy/ca
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: tailnet-client-config
+        - name: ca
+          configMap:
+            name: mock-tailnet-ca
+        - name: scratch
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tailnet-client
+  namespace: mock-tailnet
+spec:
+  podSelector:
+    matchLabels:
+      app: tailnet-client
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app: caddy-tailscale
+      ports:
+        - protocol: UDP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: headscale
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app: caddy-tailscale
+      ports:
+        - protocol: UDP
+    # Port 9005 must be stopped by the API's own policy, not by this one.
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app: unified-api
+      ports:
+        - protocol: TCP
+          port: 8000

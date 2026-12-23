@@ -1,0 +1,51 @@
+# Headscale settings of the mock tailnet.
+server_url: http://10.96.0.80:8080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+unix_socket: /var/lib/headscale/headscale.sock
+unix_socket_permission: "0770"
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+# Only the embedded relay is listed, so no node looks for Tailscale's public relays. Clients cannot
+# use it over plain HTTP: traffic between nodes is direct UDP.
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: mock
+    region_name: Mock
+    verify_clients: true
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+dns:
+  magic_dns: true
+  # Equals caddyTailscale.tailnet in values.yaml.
+  base_domain: kind.test.ts.net
+  override_local_dns: false
+  nameservers:
+    global: []
+node:
+  ephemeral:
+    # While a dead node's entry exists, a new node with the same name gets another DNS name.
+    inactivity_timeout: 2m
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+log:
+  level: info
+logtail:
+  enabled: false
+disable_check_updates: true

@@ -1,0 +1,16 @@
+{
+  "groups": {
+    "group:agent-director-users": ["admin@kind.test", "member@kind.test"]
+  },
+  "tagOwners": {
+    "tag:agent-director": ["admin@kind.test"],
+    "tag:ci-client": ["admin@kind.test"]
+  },
+  "grants": [
+    {
+      "src": ["group:agent-director-users", "tag:ci-client"],
+      "dst": ["tag:agent-director"],
+      "ip": ["tcp:443"]
+    }
+  ]
+}
