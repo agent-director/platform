@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -58,6 +58,9 @@ POD_CHECKSUM = "checksum/config"
 
 COMMAND_TIMEOUT = 30.0
 ROLLOUT_TIMEOUT = 300.0
+# Longer than the 30 s a pod may take to stop.
+POD_DELETE_TIMEOUT = 90.0
+NAMESPACE_DELETE_TIMEOUT = 180.0
 FORWARD_TIMEOUT = 30.0
 # Together under the 180 s that the integration tests give a command.
 PROBE_TIMEOUT = 120.0
@@ -221,9 +224,15 @@ class Cluster:
         name: str,
         namespace: str | None = None,
         timeout: float = COMMAND_TIMEOUT,
+        *,
+        foreground: bool = False,
     ) -> None:
-        """Delete an object if it exists, and wait up to ``timeout`` until it is gone."""
+        """Delete an object if it exists, and wait up to ``timeout`` until it is gone.
+
+        With ``foreground`` it is gone only after everything it owns, such as its pods.
+        """
         scope = ["--namespace", namespace] if namespace else []
+        cascade = ["--cascade=foreground"] if foreground else []
         limit = ["--timeout", f"{timeout:.0f}s"]
         self.run(
             "delete",
@@ -231,6 +240,7 @@ class Cluster:
             name,
             *scope,
             "--ignore-not-found",
+            *cascade,
             *limit,
             timeout=timeout + COMMAND_TIMEOUT,
         )
@@ -370,6 +380,104 @@ def images() -> list[str]:
     if not listed:
         raise MockTailnetError(f"No image found in {MANIFESTS}")
     return listed
+
+
+def tailscale_settings(caddyfile: str) -> Iterator[str]:
+    """The words inside every ``tailscale`` block, without quotes and comments."""
+    depth = 0
+    previous = ""
+    pattern = r'#.*|"((?:\\.|[^"\\])*)"|`([^`]*)`|(\S+)'
+    for match in re.finditer(pattern, caddyfile):
+        word = match[3]
+        if depth:
+            depth += (word == "{") - (word == "}")
+            yield match[match.lastindex or 0]
+        elif previous == "tailscale" and word == "{":
+            depth = 1
+        previous = word
+
+
+def check_render(documents: Iterable[Any]) -> str:
+    """Return the image of the rendered ingress, after checking that it can only join the mock.
+
+    The render contains the caller's own Helm values, so this judges what takes effect, however it
+    was set. Errors never quote the Caddyfile, which could contain a real key.
+    """
+    resources = [document for document in documents if isinstance(document, dict)]
+    deployments = [
+        resource
+        for resource in resources
+        if resource.get("kind") == "Deployment"
+        and (resource["metadata"].get("labels") or {}).get("app") == INGRESS_APP
+    ]
+    if len(deployments) != 1:
+        raise MockTailnetError(
+            f"The platform chart must render one ingress, not {len(deployments)}"
+        )
+    values = ingress_values()
+    pod = deployments[0]["spec"]["template"]["spec"]
+    (container,) = pod["containers"]
+
+    # Counts mentions like the chart's templates/validation.yaml: a quoted name, a one-line block
+    # or a continued line is a mention, but not the exact line.
+    caddyfile = re.sub(
+        r"(?m)^[ \t]*#.*$",
+        "",
+        "\n".join(
+            (resource.get("data") or {}).get("Caddyfile", "")
+            for resource in resources
+            if resource.get("kind") == "ConfigMap"
+        ),
+    )
+    mentions = len(re.findall("control_url", caddyfile))
+    exact = re.findall(
+        rf"(?m)(?<!\\\n)^[ \t]*control_url[ \t]+{re.escape(values['controlUrl'])}"
+        r"(?:[ \t]+#.*)?[ \t\r]*$",
+        caddyfile,
+    )
+    if not mentions or mentions != len(exact):
+        raise MockTailnetError(
+            f"The rendered ingress must use only `control_url {values['controlUrl']}`: "
+            f"{len(exact)} of {mentions} mentions of control_url are that line"
+        )
+    if "auth_key" in caddyfile:
+        raise MockTailnetError(
+            "The rendered ingress has an auth_key directive; the mock gives it its key"
+        )
+
+    if "import" in tailscale_settings(caddyfile):
+        raise MockTailnetError(
+            "The rendered ingress has an import in its tailscale block; the settings it adds "
+            "cannot be checked"
+        )
+
+    # The plugin also reads TS_AUTHKEY_<HOST>, which wins over TS_AUTHKEY.
+    keys = [
+        variable
+        for variable in container.get("env") or []
+        if variable["name"].startswith("TS_AUTH")
+    ]
+    reference = {"name": values["secretName"], "key": "TS_AUTHKEY"}
+    if keys != [{"name": "TS_AUTHKEY", "valueFrom": {"secretKeyRef": reference}}]:
+        raise MockTailnetError(
+            f"The rendered ingress must take its key only from Secret {values['secretName']}"
+        )
+    mounts = {
+        mount["name"]
+        for mount in container["volumeMounts"]
+        if mount["mountPath"] == "/etc/caddy/tls"
+    }
+    certificates = [
+        (volume.get("secret") or {}).get("secretName")
+        for volume in pod["volumes"]
+        if volume["name"] in mounts
+    ]
+    if certificates != [values["tls"]["secretName"]]:
+        raise MockTailnetError(
+            "The rendered ingress must take its certificate from Secret "
+            f"{values['tls']['secretName']}"
+        )
+    return container["image"]
 
 
 # Headscale
@@ -639,16 +747,23 @@ def recorded_target(cluster: Cluster) -> Target | None:
         ) from None
 
 
-def ingress_claims(cluster: Cluster, target: Target) -> list[str]:
-    """Volume claims with the state of the release's ingress node."""
-    owner = "meta.helm.sh/release-name"
+def ingress_claims(cluster: Cluster, namespace: str, release: str | None) -> list[str]:
+    """Volume claims with ingress state that Helm assigns to ``release``, or to none."""
     return [
         claim["metadata"]["name"]
         for claim in cluster.find(
-            "persistentvolumeclaim", target.namespace, f"app={INGRESS_APP}"
+            "persistentvolumeclaim", namespace, f"app={INGRESS_APP}"
         )
-        if (claim["metadata"].get("annotations") or {}).get(owner, target.release)
-        == target.release
+        if (claim["metadata"].get("annotations") or {}).get("meta.helm.sh/release-name")
+        == release
+    ]
+
+
+def ingress_deployments(cluster: Cluster, target: Target) -> list[str]:
+    selector = f"app={INGRESS_APP},app.kubernetes.io/instance={target.release}"
+    return [
+        deployment["metadata"]["name"]
+        for deployment in cluster.find("deployment", target.namespace, selector)
     ]
 
 
@@ -664,7 +779,11 @@ def check_target(cluster: Cluster, target: Target) -> bool:
             f"The mock tailnet belongs to namespace {recorded.namespace}, "
             f"release {recorded.release}"
         )
-    claims = ingress_claims(cluster, target)
+    claims = [
+        name
+        for release in (target.release, None)
+        for name in ingress_claims(cluster, target.namespace, release)
+    ]
     if claims:
         raise MockTailnetError(
             f"PVC {', '.join(claims)} in namespace {target.namespace} holds the state of an "
@@ -709,9 +828,7 @@ def restart_changed_ingress(
     )
     if recorded == current:
         return
-    selector = f"app={INGRESS_APP},app.kubernetes.io/instance={target.release}"
-    for deployment in cluster.find("deployment", target.namespace, selector):
-        name = deployment["metadata"]["name"]
+    for name in ingress_deployments(cluster, target):
         cluster.run(
             "rollout",
             "restart",
@@ -801,6 +918,43 @@ def clients(cluster: Cluster, image: str, api_address: str) -> None:
     address["value"] = api_address
     cluster.apply(config_map("tailnet-client-config", config), *manifests.values())
     cluster.wait_rollout(CLIENT, NAMESPACE)
+
+
+def down(cluster: Cluster) -> None:
+    """Remove the mock and the ingress that joined it. Safe to repeat.
+
+    The namespace holds the record of the target, so it goes last: a run that stopped earlier
+    can be repeated.
+    """
+    target = recorded_target(cluster)
+    if target is None:
+        print("The mock tailnet is not installed; nothing was removed.")
+        return
+    # Scaling to 0 would stop the pods too, but kubectl scale takes ownership of the replicas from
+    # Helm, whose next upgrade would conflict with it. Helm creates a missing Deployment again.
+    for name in ingress_deployments(cluster, target):
+        cluster.delete(
+            "deployment", name, target.namespace, POD_DELETE_TIMEOUT, foreground=True
+        )
+    # Kubernetes keeps a claim until no pod uses it.
+    for name in ingress_claims(cluster, target.namespace, target.release):
+        cluster.delete("persistentvolumeclaim", name, target.namespace)
+    for name in (PEER_POLICY, BYPASS_POLICY):
+        cluster.delete("networkpolicy", name, target.namespace)
+    values = ingress_values()
+    for name in (values["secretName"], values["tls"]["secretName"]):
+        cluster.delete("secret", name, target.namespace)
+    unowned = ingress_claims(cluster, target.namespace, None)
+    cluster.delete("namespace", NAMESPACE, timeout=NAMESPACE_DELETE_TIMEOUT)
+    print(
+        f"Removed the mock tailnet and the ingress of release {target.release} "
+        f"in namespace {target.namespace}."
+    )
+    if unowned:
+        print(
+            f"Left PVC {', '.join(unowned)}, which belongs to no Helm release. Delete it "
+            "yourself before you install the mock again."
+        )
 
 
 def forwarded_port(process: subprocess.Popen[bytes], timeout: float) -> int:
@@ -928,14 +1082,29 @@ def build_parser() -> argparse.ArgumentParser:
     add("probe", "Wait until the API answers a request through the ingress.")
     command = add("diagnose", "Print pod states, nodes and logs without keys.")
     command.add_argument("--namespace", required=True, help="namespace of the platform")
-    text = "Print the third-party images of the mock, one per line."
-    commands.add_parser("images", help=text, description=text)
+    add("down", "Remove the mock tailnet and the ingress that joined it.")
+    for name, text in (
+        ("images", "Print the third-party images of the mock, one per line."),
+        (
+            "check-render",
+            "Check that the ingress in a rendered platform chart (stdin) can only join the mock.",
+        ),
+    ):
+        commands.add_parser(name, help=text, description=text)
     return parser
 
 
 def run_command(args: argparse.Namespace, runner: Runner) -> None:
     if args.command == "images":
         print("\n".join(images()))
+        return
+    if args.command == "check-render":
+        try:
+            documents = list(yaml.safe_load_all(sys.stdin))
+        except (yaml.YAMLError, ValueError):
+            # The original error can quote the render, which contains Secrets.
+            raise MockTailnetError("The rendered chart is not valid YAML") from None
+        print(check_render(documents))
         return
     started = time.monotonic()
     cluster = connect(args.context, runner)
@@ -946,6 +1115,8 @@ def run_command(args: argparse.Namespace, runner: Runner) -> None:
             clients(cluster, args.image, args.api_address)
         case "diagnose":
             diagnose(cluster, args.namespace)
+        case "down":
+            down(cluster)
         case "probe":
             target = recorded_target(cluster)
             if target is None:

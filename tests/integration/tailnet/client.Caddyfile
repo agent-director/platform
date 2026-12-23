@@ -45,11 +45,13 @@ http://:9004 {
 	import ingress_as tagged
 }
 
-# Straight to the API, around the ingress. The API's NetworkPolicy must block it.
+# Straight to the API, around the ingress. The API's NetworkPolicy must block it. Every request dials
+# anew, because a connection that is already open can outlive a change of the policy.
 http://:9005 {
 	reverse_proxy {$API_ADDRESS} {
 		transport http {
 			dial_timeout 5s
+			keepalive off
 		}
 	}
 }

@@ -25,6 +25,7 @@ SUBSTRATE_RELEASE_NAME=${SUBSTRATE_RELEASE_NAME:-agent-substrate}
 PROVIDER_NAMESPACE=${PROVIDER_NAMESPACE:-$NAMESPACE}
 PROVIDER_RELEASE_NAME=${PROVIDER_RELEASE_NAME:-postgres-operator}
 PROFILE=${PROFILE:-kind}
+MOCK_TAILNET=${MOCK_TAILNET:-false}
 IMAGE_TAG=${IMAGE_TAG:-local}
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-600s}
 READINESS_ATTEMPTS=${READINESS_ATTEMPTS:-120}
@@ -53,7 +54,7 @@ load_application_settings() {
     APPLICATION_SETTINGS=$(run uv run --no-project python -c '
 import json, os, pathlib, shlex, sys
 allowed = ("GH_USER", "GH_PAT", "TAILSCALE_AUTH_KEY", "TAILSCALE_DOMAIN", "LANGFUSE_NEXTAUTH_SECRET", "LANGFUSE_SALT")
-protected = {"CLUSTER_NAME", "KUBE_CONTEXT", "KUBECONFIG", "NAMESPACE", "RELEASE_NAME", "SUBSTRATE_NAMESPACE", "SUBSTRATE_RELEASE_NAME", "PROVIDER_NAMESPACE", "PROVIDER_RELEASE_NAME", "PROFILE", "KUBE_API_URL"}
+protected = {"CLUSTER_NAME", "KUBE_CONTEXT", "KUBECONFIG", "NAMESPACE", "RELEASE_NAME", "SUBSTRATE_NAMESPACE", "SUBSTRATE_RELEASE_NAME", "PROVIDER_NAMESPACE", "PROVIDER_RELEASE_NAME", "PROFILE", "KUBE_API_URL", "MOCK_TAILNET"}
 values = {}
 path = pathlib.Path(sys.argv[1])
 if path.exists():
@@ -76,6 +77,15 @@ json.dump({key: os.environ.get(key, values.get(key, "")) for key in allowed}, sy
 ' "$ROOT/.env")
 }
 
+ignore_real_tailnet() {
+    # The mock's ingress must never hold a key or a name of a real tailnet.
+    if run jq -e '.TAILSCALE_AUTH_KEY + .TAILSCALE_DOMAIN | length > 0' > /dev/null <<< "$APPLICATION_SETTINGS"; then
+        printf '%s\n' 'MOCK_TAILNET=true: ignoring TAILSCALE_AUTH_KEY and TAILSCALE_DOMAIN; the ingress joins only the mock tailnet.'
+    fi
+    APPLICATION_SETTINGS=$(run jq '.TAILSCALE_AUTH_KEY = "" | .TAILSCALE_DOMAIN = ""' <<< "$APPLICATION_SETTINGS")
+    unset TAILSCALE_AUTH_KEY TAILSCALE_DOMAIN
+}
+
 validate_value_option() {
     local expression="$1"
     local reserved='(^|,)[[:space:]]*(temporal|temporalDev|workers)([.]enabled)?[[:space:]]*='
@@ -88,6 +98,11 @@ validate_helm_options() {
     local index=0 option
     while [[ "$index" -lt "${#HELM_OPTIONS[@]}" ]]; do
         option=${HELM_OPTIONS[$index]}
+        # Helm applies --set-file after every other option, so it could replace the mock's own values.
+        # Its keys can be escaped, so no pattern recognises the harmless ones.
+        if [[ "$MOCK_TAILNET" == true && ( "$option" == --set-file || "$option" == --set-file=* ) ]]; then
+            fail 'MOCK_TAILNET=true does not allow --set-file; use a values file.'
+        fi
         case "$option" in
             -f|--values|--set|--set-string|--set-json|--set-file)
                 index=$((index + 1))
@@ -107,7 +122,9 @@ usage() {
         'Usage: tools/scripts/deploy.sh cluster-up|check-cluster|deploy [Helm options after --]' \
         'Set CLUSTER_NAME (defaults to platform-dev), NAMESPACE, RELEASE_NAME and PROFILE=kind|full.' \
         'Existing clusters require REUSE_CLUSTER=true and are not newly owned.' \
-        'DEPLOY_VALUES and SUBSTRATE_VALUES optionally name Helm values files.'
+        'DEPLOY_VALUES and SUBSTRATE_VALUES optionally name Helm values files.' \
+        'MOCK_TAILNET=true deploys the Tailscale ingress of a kind cluster against a disposable control server' \
+        'and ignores TAILSCALE_AUTH_KEY and TAILSCALE_DOMAIN; make mock-tailnet-down removes it.'
 }
 
 validate_name() {
@@ -124,6 +141,8 @@ validate_contract() {
         validate_name "$name" "${!name}"
     done
     [[ "$PROFILE" == kind || "$PROFILE" == full ]] || fail 'PROFILE must be kind or full.'
+    [[ "$MOCK_TAILNET" == true || "$MOCK_TAILNET" == false ]] || fail 'MOCK_TAILNET must be true or false.'
+    [[ "$MOCK_TAILNET" == false || -n "$CLUSTER_NAME" ]] || fail 'MOCK_TAILNET=true requires a kind cluster named by CLUSTER_NAME.'
     [[ "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || fail 'READINESS_ATTEMPTS must be positive.'
     [[ "$SQL_PROBE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fail 'SQL_PROBE_TIMEOUT must be positive.'
 }
@@ -172,6 +191,27 @@ check_cluster() {
         rm -f "$KIND_VERIFY_CONFIG"
         KIND_VERIFY_CONFIG=
     fi
+}
+
+mock_tailnet() { run uv run --locked python tools/scripts/mock_tailnet.py "$@"; }
+
+refuse_installed_mock() {
+    # The ingress volume would still hold a node of the mock tailnet. Only kind clusters can have the mock.
+    if [[ "$MOCK_TAILNET" == true || "$KUBE_CONTEXT" != kind-* ]]; then return 0; fi
+    local installed cluster=${KUBE_CONTEXT#kind-}
+    installed=$(kube get namespace mock-tailnet --ignore-not-found -o name) \
+        || fail 'Could not determine whether the mock tailnet is installed.'
+    [[ -z "$installed" ]] || fail "The mock tailnet is installed in $cluster. Run 'make mock-tailnet-down CLUSTER_NAME=$cluster' first, or deploy with MOCK_TAILNET=true."
+}
+
+fail_mock_stage() {
+    # Shows why the mock or its ingress failed, then ends with the status of the failed command.
+    local status="$1" stage="$2"
+    if [[ "$MOCK_TAILNET" == true ]]; then
+        mock_tailnet diagnose --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" >&2 || true
+        printf 'ERROR: %s failed with status %s; its error is above the diagnosis.\n' "$stage" "$status" >&2
+    fi
+    exit "$status"
 }
 
 cluster_up() {
@@ -323,6 +363,7 @@ build_platform_options() {
     if [[ -n "$CLUSTER_NAME" || "$PROFILE" == kind ]]; then
         platform_args+=(-f charts/platform/values-kind.yaml)
     fi
+    if [[ "$MOCK_TAILNET" == true ]]; then platform_args+=(-f tests/integration/tailnet/values.yaml); fi
     if [[ -n "$CLUSTER_NAME" ]]; then
         platform_args+=(--set unifiedApi.image.pullPolicy=IfNotPresent \
             --set frontend.image.pullPolicy=IfNotPresent \
@@ -344,6 +385,15 @@ build_platform_options() {
         platform_args+=(--set temporal.enabled=false --set temporalDev.enabled=true --set workers.enabled=true)
     else
         platform_args+=(--set temporal.enabled=true --set temporalDev.enabled=false --set workers.enabled=true)
+    fi
+    if [[ "$MOCK_TAILNET" == true ]]; then
+        # Last, so that neither DEPLOY_VALUES nor a Helm option can connect the ingress to another tailnet.
+        platform_args+=(--set caddyTailscale.enabled=true \
+            --set-string caddyTailscale.hostname=ingress \
+            --set-string caddyTailscale.tailnet=kind.test.ts.net \
+            --set-string caddyTailscale.controlUrl=http://10.96.0.80:8080 \
+            --set-string caddyTailscale.secretName=mock-tailnet-ingress-auth \
+            --set-string caddyTailscale.tls.secretName=mock-tailnet-ingress-tls)
     fi
 }
 
@@ -415,14 +465,45 @@ json.dump({
 ' "$NAMESPACE")
 }
 
+check_mock_render() {
+    run helm template "$RELEASE_NAME" charts/platform "${platform_args[@]}" "$@" | mock_tailnet check-render
+}
+
+start_tailnet_clients() {
+    # The clients use the image of the ingress, and the API's full name because they run in another namespace.
+    local api_address
+    api_address=$(run jq -er --arg namespace "$NAMESPACE" '"\(.apiService).\($namespace).svc.cluster.local:\(.apiPort)"' <<< "$CONTRACT")
+    mock_tailnet clients --context "$KUBE_CONTEXT" --image "$INGRESS_IMAGE" --api-address "$api_address" \
+        || fail_mock_stage "$?" 'Deploying the tailnet clients'
+    # A failed probe prints the diagnosis itself.
+    mock_tailnet probe --context "$KUBE_CONTEXT"
+}
+
+print_mock_usage() {
+    printf '%s\n' 'The ingress serves the mock tailnet. Each port of the client pod sends requests as one user:' \
+        '  9001  admin@kind.test' \
+        '  9002  member@kind.test' \
+        '  9003  outsider@kind.test (has no access)' \
+        '  9004  tag:ci-client, a tagged device' \
+        "  mise exec -- kubectl --kubeconfig '$KUBECONFIG' --context $KUBE_CONTEXT --namespace mock-tailnet port-forward --address 127.0.0.1 deployment/tailnet-client 9001" \
+        "Remove the mock with: make mock-tailnet-down CLUSTER_NAME=$CLUSTER_NAME"
+}
+
 deploy() {
     validate_helm_options
     check_cluster
+    refuse_installed_mock
     load_application_settings
+    if [[ "$MOCK_TAILNET" == true ]]; then ignore_real_tailnet; fi
     local platform_args=() substrate_args=()
     build_substrate_options
     build_platform_options
     resolve_platform_contract
+    if [[ "$MOCK_TAILNET" == true ]]; then
+        # A template can depend on whether the release is installed or upgraded.
+        check_mock_render --is-upgrade > /dev/null
+        INGRESS_IMAGE=$(check_mock_render)
+    fi
 
     helm_context upgrade --install "$PROVIDER_RELEASE_NAME" postgres-operator \
         --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
@@ -444,8 +525,12 @@ deploy() {
             <<< "$APPLICATION_SETTINGS" | kube apply -f -
     fi
 
+    if [[ "$MOCK_TAILNET" == true ]]; then
+        mock_tailnet up --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --release "$RELEASE_NAME" \
+            || fail_mock_stage "$?" 'Installing the mock tailnet'
+    fi
     helm_context upgrade --install "$RELEASE_NAME" charts/platform "${platform_args[@]}" \
-        --wait --wait-for-jobs --timeout "$WAIT_TIMEOUT"
+        --wait --wait-for-jobs --timeout "$WAIT_TIMEOUT" || fail_mock_stage "$?" 'The platform upgrade'
 
     local db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret
     IFS=$'\t' read -r db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_secret < <(
@@ -461,6 +546,7 @@ deploy() {
     wait_configmap_key "$trust" "$trust_key"
     wait_configmap_key kube-root-ca.crt ca.crt
     wait_deployments "$NAMESPACE" "$RELEASE_NAME"
+    if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
 
     kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
     copy_resource secret "$rustfs_secret"
@@ -474,6 +560,7 @@ deploy() {
         --wait --timeout "$WAIT_TIMEOUT"
     wait_deployments "$SUBSTRATE_NAMESPACE" "$SUBSTRATE_RELEASE_NAME"
     printf 'Deployed %s profile to context %s; namespace=%s release=%s.\n' "$PROFILE" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE_NAME"
+    if [[ "$MOCK_TAILNET" == true ]]; then print_mock_usage; fi
 }
 
 COMMAND=${1:-}

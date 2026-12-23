@@ -6,6 +6,7 @@ Keys are nonfunctional and assembled only at run time, so no secret scanner sees
 import base64
 import copy
 import hashlib
+import io
 import ipaddress
 import json
 import re
@@ -15,6 +16,7 @@ import subprocess
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any, Self
 
@@ -138,7 +140,12 @@ class FakeCluster:
             case ["exec", "--namespace", "mock-tailnet", "deployment/headscale", *rest]:
                 assert rest[:2] == ["--", "headscale"]
                 return self.headscale(rest[2:])
-            case ["delete" | "rollout" | "logs", *_]:
+            case ["delete", kind, name, *rest]:
+                assert "--ignore-not-found" in rest
+                scope = rest[1] if rest[0] == "--namespace" else ""
+                self.objects.pop((kind, scope, name), None)
+                return ""
+            case ["rollout" | "logs", *_]:
                 return ""
         raise AssertionError(f"unexpected kubectl call: {arguments}")
 
@@ -317,6 +324,7 @@ def pod_annotations(resource: Resource) -> dict[str, str]:
         ["clients", "--image", IMAGE, "--api-address", API_ADDRESS],
         ["probe"],
         ["diagnose", "--namespace", "apps"],
+        ["down"],
     ],
 )
 @pytest.mark.parametrize("context", ["production", "my-kind-demo", ""])
@@ -635,6 +643,343 @@ def test_a_changed_policy_changes_the_headscale_pod_template(
     assert before and pod_annotations(fake.objects[deployment]) != before
     config = fake.objects[("configmap", "mock-tailnet", "headscale-config")]
     assert "tcp:80" in config["data"]["policy.hujson"]
+
+
+# down
+
+
+def run_down(fake: FakeCluster) -> int:
+    return mock_tailnet.main(["down", "--context", "kind-demo"], runner=fake)
+
+
+def installed(fake: FakeCluster) -> FakeCluster:
+    """A cluster with the mock, its ingress, and objects that ``down`` must leave alone."""
+    run_up(fake)
+    foreign_claim = ingress_claim("other")
+    foreign_claim["metadata"]["name"] = "other-platform-tailscale-data"
+    for item in (
+        ingress_deployment(),
+        ingress_deployment("other"),
+        ingress_claim(),
+        foreign_claim,
+        {
+            "kind": "Secret",
+            "metadata": {"name": "tailscale-auth", "namespace": TARGET.namespace},
+        },
+        {
+            "kind": "NetworkPolicy",
+            "metadata": {"name": BYPASS_POLICY, "namespace": TARGET.namespace},
+        },
+    ):
+        fake.apply(item)
+    fake.calls.clear()
+    return fake
+
+
+def test_down_leaves_and_names_a_claim_that_helm_does_not_own(
+    fake: FakeCluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed(fake)
+    manual = ingress_claim(None)
+    manual["metadata"]["name"] = "manual-claim"
+    fake.apply(manual)
+    assert run_down(fake) == 0
+    assert not [command for command in fake.commands() if "manual-claim" in command]
+    assert ("persistentvolumeclaim", "apps", "manual-claim") in fake.objects
+    assert deletions(fake)[-1].startswith("delete namespace mock-tailnet ")
+    output = capsys.readouterr().out
+    assert "manual-claim" in output
+    assert "other-platform-tailscale-data" not in output
+
+
+def deletions(fake: FakeCluster) -> list[str]:
+    return [command for command in fake.commands() if command.startswith("delete ")]
+
+
+# The pods must be gone before the volume claim: Kubernetes keeps a claim that is in use.
+DELETED = [
+    ("deployment", "demo-platform-caddy-tailscale"),
+    ("persistentvolumeclaim", "demo-platform-tailscale-data"),
+    ("networkpolicy", PEER_POLICY),
+    ("networkpolicy", BYPASS_POLICY),
+    ("secret", INGRESS["secretName"]),
+    ("secret", INGRESS["tls"]["secretName"]),
+    ("namespace", "mock-tailnet"),
+]
+
+
+def test_down_removes_the_ingress_first_and_the_namespace_last(
+    fake: FakeCluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed(fake)
+    assert run_down(fake) == 0
+    commands = deletions(fake)
+    assert [tuple(command.split()[1:3]) for command in commands] == DELETED
+    assert commands[0] == (
+        "delete deployment demo-platform-caddy-tailscale --namespace apps"
+        " --ignore-not-found --cascade=foreground --timeout 90s"
+    )
+    assert commands[-1] == (
+        "delete namespace mock-tailnet --ignore-not-found --timeout 180s"
+    )
+    assert all(" --namespace apps " in command for command in commands[:-1])
+    left = {key for key in fake.objects if key[1] != "mock-tailnet"}
+    assert left == {
+        ("deployment", "apps", "other-platform-caddy-tailscale"),
+        ("persistentvolumeclaim", "apps", "other-platform-tailscale-data"),
+        ("secret", "apps", "tailscale-auth"),
+    }
+    assert not any("tailscale-auth" in command for command in fake.commands())
+    assert "apps" in capsys.readouterr().out
+
+
+def test_down_does_nothing_without_the_mock(
+    fake: FakeCluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake.apply(ingress_deployment())
+    fake.apply(ingress_claim())
+    assert run_down(fake) == 0
+    assert [command.split()[0] for command in fake.commands()] == ["config", "get"]
+    assert "not installed" in capsys.readouterr().out
+
+
+def test_down_accepts_that_everything_but_the_namespace_is_gone(
+    fake: FakeCluster,
+) -> None:
+    run_up(fake)
+    for key in list(fake.objects):
+        if key[1] == TARGET.namespace:
+            del fake.objects[key]
+    assert run_down(fake) == 0
+    assert RECORD not in fake.objects
+
+
+@pytest.mark.parametrize("failed", [" ".join(entry) for entry in DELETED[:-1]])
+def test_down_keeps_its_record_until_everything_else_is_gone(
+    fake: FakeCluster, failed: str
+) -> None:
+    installed(fake)
+    fake.replies[f"delete {failed}"] = lambda: subprocess.CompletedProcess(
+        [], 1, "", "timed out waiting for the condition"
+    )
+    assert run_down(fake) == 1
+    assert RECORD in fake.objects
+    assert deletions(fake)[-1].startswith(f"delete {failed} ")
+    fake.replies.clear()
+    assert run_down(fake) == 0
+    assert RECORD not in fake.objects
+
+
+def test_down_refuses_a_namespace_that_up_did_not_create(fake: FakeCluster) -> None:
+    fake.objects[RECORD] = {"kind": "Namespace", "metadata": {"name": "mock-tailnet"}}
+    assert run_down(fake) == 1
+    assert deletions(fake) == []
+
+
+def test_up_installs_the_mock_again_after_down(fake: FakeCluster) -> None:
+    run_up(fake)
+    fake.apply(ingress_deployment())
+    fake.apply(ingress_claim())
+    assert run_down(fake) == 0
+    run_up(fake, Target("elsewhere", "demo"))
+
+
+# The rendered ingress
+
+
+CONTROL_LINE = f"control_url {INGRESS['controlUrl']}"
+OTHER_SERVER = "control_url http://control.example.com"
+
+
+@cache
+def rendered_platform() -> str:
+    documents = render(
+        ROOT / "charts/platform",
+        {"caddyTailscale.image.tag": "test"},
+        values_files=[MANIFESTS / "values.yaml"],
+    )
+    return json.dumps(documents)
+
+
+def rendered_ingress() -> tuple[list[Resource], Resource, Resource]:
+    """A new copy of the whole render, with its ingress config and Deployment."""
+    documents: list[Resource] = json.loads(rendered_platform())
+    (config,) = [item for item in documents if "Caddyfile" in (item.get("data") or {})]
+    (deployment,) = [
+        item
+        for item in documents
+        if item["kind"] == "Deployment"
+        and item["metadata"].get("labels", {}).get("app") == "caddy-tailscale"
+    ]
+    return documents, config, deployment
+
+
+def test_check_render_prints_the_image_of_the_ingress(
+    fake: FakeCluster,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    documents, _, _ = rendered_ingress()
+    monkeypatch.setattr("sys.stdin", io.StringIO(yaml.safe_dump_all(documents)))
+    assert mock_tailnet.main(["check-render"], runner=fake) == 0
+    assert capsys.readouterr().out == f"{IMAGE}\n"
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("text", ["", "a: [", "kind: ConfigMap\n"])
+def test_check_render_refuses_a_render_without_an_ingress(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(text))
+    assert mock_tailnet.main(["check-render"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("mock-tailnet: ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a: [ {marker}",
+        "a: *{marker}",
+        "a: !{marker} b",
+        "a: !!int {marker}",
+        "a: b\n{marker}",
+        "a: {marker}\x07",
+    ],
+)
+def test_check_render_does_not_quote_a_malformed_render(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    marker = "marker0of0a0secret"
+    monkeypatch.setattr("sys.stdin", io.StringIO(text.format(marker=marker)))
+    assert mock_tailnet.main(["check-render"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not valid YAML" in captured.err
+    assert marker not in captured.err
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        f"{CONTROL_LINE}  # the mock",
+        f"# {OTHER_SERVER}\n{CONTROL_LINE}",
+        f"# auth_key {{env.OTHER}}\n{CONTROL_LINE}",
+        f"{CONTROL_LINE}\n{CONTROL_LINE}",
+        f"{CONTROL_LINE} # import nothing",
+        f"{CONTROL_LINE}\n}}\nservers {{\nimport snippet",
+    ],
+)
+def test_check_render_accepts_the_mock_control_server(replacement: str) -> None:
+    documents, config, _ = rendered_ingress()
+    text = config["data"]["Caddyfile"]
+    assert text.count(CONTROL_LINE) == 1
+    config["data"]["Caddyfile"] = text.replace(CONTROL_LINE, replacement)
+    assert mock_tailnet.check_render(documents) == IMAGE
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "",
+        f"# {CONTROL_LINE}",
+        OTHER_SERVER,
+        f"{CONTROL_LINE}\n{OTHER_SERVER}",
+        f"{CONTROL_LINE}.evil.example",
+        f'{CONTROL_LINE}\n"control_url" http://control.example.com',
+        f"{CONTROL_LINE}\n`control_url` http://control.example.com",
+        f"{CONTROL_LINE}\ningress {{ {OTHER_SERVER} }}",
+        f"{CONTROL_LINE}\ncontrol_url \\\nhttp://control.example.com",
+        f"{CONTROL_LINE} \\\nhttp://control.example.com",
+        # Here the exact line only continues the arguments of the directive before it.
+        f"ephemeral \\\n{CONTROL_LINE}",
+    ],
+)
+def test_check_render_refuses_any_other_control_server(replacement: str) -> None:
+    documents, config, _ = rendered_ingress()
+    text = config["data"]["Caddyfile"]
+    config["data"]["Caddyfile"] = text.replace(CONTROL_LINE, replacement)
+    with pytest.raises(MockTailnetError, match="control_url"):
+        mock_tailnet.check_render(documents)
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "auth_key {}",
+        '"auth_key" {}',
+        "auth_key \\\n{}",
+        "ingress {{ auth_key {} }}",
+    ],
+)
+def test_check_render_refuses_an_auth_key_without_showing_it(directive: str) -> None:
+    documents, config, _ = rendered_ingress()
+    key = synthetic_key(1)
+    text = config["data"]["Caddyfile"]
+    config["data"]["Caddyfile"] = text.replace(
+        CONTROL_LINE, f"{CONTROL_LINE}\n{directive.format(key)}"
+    )
+    with pytest.raises(MockTailnetError, match="auth_key") as caught:
+        mock_tailnet.check_render(documents)
+    assert key not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "import settings",
+        '"import" settings',
+        "`import` settings",
+        "ingress {\nimport settings\n}",
+        "ingress {\nhostname {env.HOST}\n}\nimport settings",
+        "webui # }\nimport settings",
+        'hostname "}"\nimport settings',
+    ],
+)
+def test_check_render_refuses_an_import_among_the_tailscale_settings(
+    directive: str,
+) -> None:
+    """The arguments of a snippet can form a directive that no search of the text finds."""
+    documents, config, _ = rendered_ingress()
+    text = config["data"]["Caddyfile"]
+    config["data"]["Caddyfile"] = text.replace(
+        CONTROL_LINE, f"{CONTROL_LINE}\n{directive}"
+    )
+    with pytest.raises(MockTailnetError, match="import"):
+        mock_tailnet.check_render(documents)
+
+
+@pytest.mark.parametrize("change", ["secret", "literal", "per-host", "missing"])
+def test_check_render_refuses_another_source_of_the_key(change: str) -> None:
+    documents, _, deployment = rendered_ingress()
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    (entry,) = [item for item in container["env"] if item["name"] == "TS_AUTHKEY"]
+    if change == "secret":
+        entry["valueFrom"]["secretKeyRef"]["name"] = "tailscale-auth"
+    elif change == "literal":
+        del entry["valueFrom"]
+        entry["value"] = synthetic_key(1)
+    elif change == "per-host":
+        # The plugin prefers this variable to TS_AUTHKEY.
+        container["env"].append({"name": "TS_AUTHKEY_INGRESS", "value": "other"})
+    else:
+        container["env"].remove(entry)
+    with pytest.raises(MockTailnetError, match=INGRESS["secretName"]) as caught:
+        mock_tailnet.check_render(documents)
+    assert synthetic_key(1) not in str(caught.value)
+
+
+@pytest.mark.parametrize("change", ["secret", "missing"])
+def test_check_render_refuses_another_certificate(change: str) -> None:
+    documents, _, deployment = rendered_ingress()
+    volumes = deployment["spec"]["template"]["spec"]["volumes"]
+    (volume,) = [item for item in volumes if item["name"] == "tls"]
+    if change == "secret":
+        volume["secret"]["secretName"] = "other-certificate"
+    else:
+        volumes.remove(volume)
+    with pytest.raises(MockTailnetError, match=INGRESS["tls"]["secretName"]):
+        mock_tailnet.check_render(documents)
 
 
 # The certificate
@@ -1253,10 +1598,13 @@ def test_client_nodes_are_ephemeral_and_other_listeners_use_no_tailnet() -> None
     )
     direct = re.findall(
         r"http://:(\d+) \{\n\treverse_proxy (\S+) \{\n"
-        r"\t\ttransport http \{\n\t\t\tdial_timeout 5s\n\t\t\}\n\t\}\n\}\n",
+        r"\t\ttransport http \{\n((?:\t\t\t.+\n)+)\t\t\}\n\t\}\n\}\n",
         caddyfile,
     )
-    assert direct == [("9005", "{$API_ADDRESS}"), ("9006", headscale)]
+    assert [(port, upstream, lines.split()) for port, upstream, lines in direct] == [
+        ("9005", "{$API_ADDRESS}", ["dial_timeout", "5s", "keepalive", "off"]),
+        ("9006", headscale, ["dial_timeout", "5s"]),
+    ]
 
 
 def test_listeners_nodes_and_keys_match_the_identities() -> None:

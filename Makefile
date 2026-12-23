@@ -24,23 +24,25 @@ SUBSTRATE_RELEASE_NAME ?= agent-substrate
 PROVIDER_NAMESPACE ?= $(NAMESPACE)
 PROVIDER_RELEASE_NAME ?= postgres-operator
 PROFILE ?= kind
+MOCK_TAILNET ?= false
 IMAGE_TAG ?= local
 CADDY_IMAGE ?= ghcr.io/agent-director/caddy-tailscale:$(IMAGE_TAG)
 PYTEST_ARGS ?=
 
 export CLUSTER_NAME KUBE_CONTEXT KUBECONFIG NAMESPACE RELEASE_NAME SUBSTRATE_NAMESPACE
-export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE
+export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE MOCK_TAILNET
 
 .PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
-.PHONY: cluster-up cluster-down check-cluster deploy teardown test-integration pytest-integration
+.PHONY: cluster-up cluster-down check-cluster deploy mock-tailnet-down teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube update-schemas check-schema
 .PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local actions-lock verify-actions-lock
 
 help:
 	@printf '%s\n' 'setup / typecheck / build-frontend / lint / format / pytest-unit' \
 	  'cluster-up [CLUSTER_NAME=platform-dev] [REUSE_CLUSTER=true]' \
-	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>]' \
-	  'test-integration [CLUSTER_NAME=platform-dev] (uses an existing cluster)' \
+	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>] [MOCK_TAILNET=true]' \
+	  'mock-tailnet-down [CLUSTER_NAME=platform-dev] (removes the mock tailnet and its ingress)' \
+	  'test-integration [CLUSTER_NAME=platform-dev] (uses an existing cluster and the mock tailnet)' \
 	  'teardown [CLUSTER_NAME=platform-dev] (owned local kind cluster only)'
 
 setup:
@@ -132,6 +134,9 @@ check-cluster:
 deploy:
 	./tools/scripts/deploy.sh deploy
 
+mock-tailnet-down: check-cluster
+	$(RUN) uv run --locked python tools/scripts/mock_tailnet.py down --context "$(KUBE_CONTEXT)"
+
 teardown:
 	./tools/scripts/teardown.sh "$(CLUSTER_NAME)"
 
@@ -139,7 +144,7 @@ test-integration:
 	./tools/scripts/test-integration.sh "$(CLUSTER_NAME)" $(PYTEST_ARGS)
 
 pytest-integration: check-cluster
-	$(RUN) uv run --locked pytest tests/integration/ -n 0 $(PYTEST_ARGS)
+	$(RUN) uv run --locked pytest tests/integration/ -n 0 --basetemp=.cache/pytest/tmp-integration $(PYTEST_ARGS)
 
 lint-helm:
 	@for chart in charts/*/Chart.yaml; do \

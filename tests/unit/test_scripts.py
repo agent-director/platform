@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -16,6 +17,8 @@ from typing import Any, TextIO, cast
 import pytest
 import yaml
 
+from scripts.mock_tailnet import CLIENT, IDENTITIES, ingress_values
+from scripts.mock_tailnet import NAMESPACE as MOCK_NAMESPACE
 from tests.integration import conftest as fixtures
 from tests.integration.conftest import (
     REPO_ROOT,
@@ -72,6 +75,12 @@ case "$command" in
         if [[ "$args" == *'/verify.'* ]]; then printf '%s' "${FAKE_BACKEND_UID:-${FAKE_UID:-owned-uid}}";
         else printf '%s' "${FAKE_UID:-owned-uid}"; fi
         ;;
+      *' get namespace mock-tailnet --ignore-not-found -o name '*)
+        case "${FAKE_MOCK_NAMESPACE:-}" in
+          installed) printf '%s\n' namespace/mock-tailnet ;;
+          unknown) exit 47 ;;
+        esac
+        ;;
       *' get configmap '*)
         if [[ "${FAIL_STAGE:-}" == ca ]]; then printf '%s' '{"data":{}}';
         else printf '%s' '{"data":{"ca.crt":"public-ca"}}'; fi
@@ -107,6 +116,7 @@ case "$command" in
         if [[ "$3" == charts/agent-substrate ]]; then
           if [[ -n "${FAKE_HELM:-}" ]]; then exec "$FAKE_HELM" "$@"; fi
           printf '%s' '{"kind":"Service","spec":{"selector":{"app.kubernetes.io/component":"ateapi"},"ports":[{"name":"grpc","port":50051}]}}'
+        elif [[ -n "${FAKE_PLATFORM_HELM:-}" ]]; then exec "$FAKE_PLATFORM_HELM" "$@"
         else printf '%s' "$(< "$FAKE_PLATFORM_MANIFEST")"; fi
         ;;
       upgrade)
@@ -133,6 +143,16 @@ case "$command" in
       *' tools/scripts/images.py '*)
         [[ "${FAIL_STAGE:-}" != discovery ]] || exit 53
         exec "$FAKE_PYTHON" "$FAKE_ROOT/tools/scripts/images.py" --format tsv
+        ;;
+      *' tools/scripts/mock_tailnet.py '*)
+        [[ "$1 $2 $3 $4" == 'run --locked python tools/scripts/mock_tailnet.py' ]] || exit 94
+        if [[ -n "${TAILSCALE_AUTH_KEY:-}${TAILSCALE_DOMAIN:-}" ]]; then exit 96; fi
+        if [[ "$5" == check-render ]]; then exec "$FAKE_PYTHON" "$FAKE_ROOT/$4" "$5"; fi
+        if [[ "$5" == diagnose ]]; then printf '%s\n' 'state of the mock'; exit "${FAKE_DIAGNOSE_STATUS:-0}"; fi
+        if [[ "${FAIL_STAGE:-}" == "mock-$5" ]]; then
+          printf '%s\n' "original error of $5" >&2
+          exit 49
+        fi
         ;;
       *' python -c '*)
         [[ "$1" == run && ( "$2" == --locked || "$2" == --no-project ) && "$3" == python && "$4" == -c ]] || exit 94
@@ -166,8 +186,16 @@ class ScriptHarness:
         self.root = directory
         scripts = directory / "tools/scripts"
         scripts.mkdir(parents=True)
-        for name in ("deploy.sh", "teardown.sh", "test-integration.sh", "images.py"):
+        for name in (
+            "deploy.sh",
+            "teardown.sh",
+            "test-integration.sh",
+            "images.py",
+            "mock_tailnet.py",
+        ):
             shutil.copy(REPO_ROOT / "tools/scripts" / name, scripts / name)
+        mock_manifests = Path("tests/integration/tailnet")
+        shutil.copytree(REPO_ROOT / mock_manifests, directory / mock_manifests)
         bin_dir = directory / "bin"
         bin_dir.mkdir()
         (bin_dir / "mise").write_text(FAKE_MISE, encoding="utf-8")
@@ -207,6 +235,8 @@ class ScriptHarness:
         for key in (
             "GH_PAT",
             "TAILSCALE_AUTH_KEY",
+            "TAILSCALE_DOMAIN",
+            "MOCK_TAILNET",
             "LANGFUSE_SALT",
             "LANGFUSE_NEXTAUTH_SECRET",
             "KUBE_API_URL",
@@ -215,10 +245,14 @@ class ScriptHarness:
             "REUSE_CLUSTER",
             "FAIL_STAGE",
             "FAKE_HELM",
+            "FAKE_PLATFORM_HELM",
+            "FAKE_MOCK_NAMESPACE",
+            "FAKE_DIAGNOSE_STATUS",
             "FAKE_TEST_PID_FILE",
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
         ):
             self.env.pop(key, None)
+        ingress = ingress_values()
         manifest_docs: list[dict[str, Any]] = [
             {
                 "kind": "postgresql",
@@ -317,6 +351,60 @@ class ScriptHarness:
                     },
                 },
             },
+            {
+                "kind": "ConfigMap",
+                "metadata": {"name": "release-unit-platform-caddy-config"},
+                "data": {
+                    "Caddyfile": (
+                        "{\n    tailscale {\n"
+                        f"        control_url {ingress['controlUrl']}\n"
+                        "    }\n}\n"
+                    )
+                },
+            },
+            {
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "release-unit-platform-caddy-tailscale",
+                    "labels": {"app": "caddy-tailscale"},
+                },
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "image": "registry.example/ingress:unit",
+                                    "env": [
+                                        {
+                                            "name": "TS_AUTHKEY",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": ingress["secretName"],
+                                                    "key": "TS_AUTHKEY",
+                                                }
+                                            },
+                                        }
+                                    ],
+                                    "volumeMounts": [
+                                        {
+                                            "name": "tls",
+                                            "mountPath": "/etc/caddy/tls",
+                                        }
+                                    ],
+                                }
+                            ],
+                            "volumes": [
+                                {
+                                    "name": "tls",
+                                    "secret": {
+                                        "secretName": ingress["tls"]["secretName"]
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                },
+            },
         ]
         manifest_path = directory / "FAKE_PLATFORM_MANIFEST.yaml"
         manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
@@ -341,7 +429,8 @@ class ScriptHarness:
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=15,
+            # Only stops a hang; a loaded host needs far longer than an idle one.
+            timeout=60,
             check=False,
         )
 
@@ -803,6 +892,440 @@ def test_dotenv_cannot_replace_destination_or_execute_shell(
     )
     assert harness.run("deploy.sh", "deploy").returncode == 0
     assert not (harness.root / "should-never-exist").exists()
+
+
+def only_command(harness: ScriptHarness, start: str) -> str:
+    (command,) = (line for line in harness.commands if line.startswith(start))
+    return command
+
+
+def mock_commands(harness: ScriptHarness) -> list[str]:
+    pattern = re.compile(r"mock[-_]tailnet|integration/tailnet")
+    return [command for command in harness.commands if pattern.search(command)]
+
+
+def cluster_changes(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if command.startswith(("helm upgrade", "kind create", "kind delete"))
+        or re.match(r"kubectl .* (apply|create|delete|patch|scale) ", command)
+        or re.search(r" mock_tailnet\.py (up|clients|probe|down)\b", command)
+    ]
+
+
+PLATFORM_UPGRADE = "helm upgrade --install release-unit charts/platform"
+MOCK_COMMAND = "uv run --locked python tools/scripts/mock_tailnet.py"
+MOCK_LOOKUP = "get namespace mock-tailnet --ignore-not-found -o name"
+MOCK_OVERLAY = "-f tests/integration/tailnet/values.yaml"
+
+
+@pytest.fixture
+def mock_harness(harness: ScriptHarness) -> ScriptHarness:
+    harness.env["MOCK_TAILNET"] = "true"
+    return harness
+
+
+@pytest.fixture
+def platform_chart_harness(mock_harness: ScriptHarness) -> ScriptHarness:
+    """Renders the real platform chart with the values that the script passes."""
+    shutil.copytree(
+        REPO_ROOT / "charts/platform", mock_harness.root / "charts/platform"
+    )
+    helm = shutil.which("helm")
+    assert helm is not None
+    mock_harness.env["FAKE_PLATFORM_HELM"] = helm
+    return mock_harness
+
+
+@pytest.mark.parametrize("value", [None, "", "false"])
+def test_deploy_without_the_mock_only_looks_for_an_installed_one(
+    harness: ScriptHarness, value: str | None
+) -> None:
+    if value is not None:
+        harness.env["MOCK_TAILNET"] = value
+    harness.env["TAILSCALE_DOMAIN"] = "real.example.ts.net"
+    harness.env["TAILSCALE_AUTH_KEY"] = "synthetic-auth-value"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert mock_commands(harness) == [
+        f"kubectl --context kind-owned-unit --request-timeout=15s {MOCK_LOOKUP}"
+    ]
+    upgrade = only_command(harness, PLATFORM_UPGRADE)
+    assert "--set-string caddyTailscale.tailnet=real.example.ts.net" in upgrade
+    assert any('name:"tailscale-auth"' in line for line in harness.commands)
+    assert "synthetic-auth-value" not in "\n".join(
+        [*harness.commands, result.stdout, result.stderr]
+    )
+
+
+def test_deploy_without_a_kind_cluster_knows_nothing_of_the_mock(
+    harness: ScriptHarness,
+) -> None:
+    harness.env.update({"CLUSTER_NAME": "", "KUBE_CONTEXT": "prod-kind-cluster"})
+    harness.env["FAKE_MOCK_NAMESPACE"] = "installed"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert not mock_commands(harness)
+
+
+@pytest.mark.parametrize("cluster_name", ["owned-unit", ""])
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        ("installed", "make mock-tailnet-down CLUSTER_NAME=owned-unit"),
+        ("unknown", "Could not determine"),
+    ],
+)
+def test_deploy_without_the_mock_stops_before_any_change_when_it_may_be_installed(
+    harness: ScriptHarness, state: str, message: str, cluster_name: str
+) -> None:
+    harness.env["CLUSTER_NAME"] = cluster_name
+    harness.env["FAKE_MOCK_NAMESPACE"] = state
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert cluster_changes(harness) == []
+
+
+def test_mock_deploy_runs_the_mock_around_the_platform_upgrade(
+    mock_harness: ScriptHarness,
+) -> None:
+    mock_harness.env["FAKE_MOCK_NAMESPACE"] = "installed"
+    mock_harness.env["DEPLOY_VALUES"] = "caller-values.yaml"
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    context = "--context kind-owned-unit"
+    api = "release-unit-platform-unified-api.platform-unit.svc.cluster.local:18000"
+    steps = [
+        "helm upgrade --install provider-release-unit",
+        "kubectl --context kind-owned-unit --request-timeout=15s create namespace platform-unit",
+        f"{MOCK_COMMAND} up {context} --namespace platform-unit --release release-unit",
+        PLATFORM_UPGRADE,
+        f"{MOCK_COMMAND} clients {context} --image registry.example/ingress:unit --api-address {api}",
+        f"{MOCK_COMMAND} probe {context}",
+        "helm upgrade --install substrate-release-unit",
+    ]
+    positions = [
+        mock_harness.commands.index(only_command(mock_harness, step)) for step in steps
+    ]
+    assert positions == sorted(positions)
+    checks = [
+        index
+        for index, command in enumerate(mock_harness.commands)
+        if command == f"{MOCK_COMMAND} check-render"
+    ]
+    assert len(checks) == 2 and max(checks) < positions[0]
+    assert not [line for line in mock_harness.commands if "diagnose" in line]
+    assert not [line for line in mock_harness.commands if MOCK_LOOKUP in line]
+    upgrade = only_command(mock_harness, PLATFORM_UPGRADE)
+    assert (
+        upgrade.index("-f charts/platform/values-kind.yaml")
+        < upgrade.index(MOCK_OVERLAY)
+        < upgrade.index("-f caller-values.yaml")
+    )
+
+
+def test_mock_deploy_applies_the_ingress_values_of_the_mock_last(
+    mock_harness: ScriptHarness,
+) -> None:
+    mock_harness.env["DEPLOY_VALUES"] = "caller-values.yaml"
+    result = mock_harness.run(
+        "deploy.sh",
+        "deploy",
+        "--",
+        "--set",
+        "caddyTailscale.enabled=false",
+        "--set-string=caddyTailscale.secretName=tailscale-auth",
+    )
+    assert result.returncode == 0, result.stderr
+    words = shlex.split(only_command(mock_harness, PLATFORM_UPGRADE))
+    expected = ingress_values()
+    settings = {
+        "enabled": str(expected["enabled"]).lower(),
+        **{
+            key: expected[key]
+            for key in ("hostname", "tailnet", "controlUrl", "secretName")
+        },
+        "tls.secretName": expected["tls"]["secretName"],
+    }
+    options = [
+        word
+        for key, value in settings.items()
+        for word in (
+            "--set" if key == "enabled" else "--set-string",
+            f"caddyTailscale.{key}={value}",
+        )
+    ]
+    end = words.index("--wait")
+    assert words[end - len(options) : end] == options
+
+
+def test_mock_deploy_overrules_every_caller_value_in_the_real_chart(
+    platform_chart_harness: ScriptHarness,
+) -> None:
+    harness = platform_chart_harness
+    values = harness.root / "caller-values.yaml"
+    caller = {
+        "secretName": "tailscale-auth",
+        "controlUrl": "https://control.example.com",
+        "tls": {"secretName": "other-certificate"},
+    }
+    values.write_text(yaml.safe_dump({"caddyTailscale": caller}), encoding="utf-8")
+    harness.env["DEPLOY_VALUES"] = str(values)
+    options = [
+        word
+        for option in ("--set", "--set-string")
+        for word in (
+            option,
+            "caddyTailscale.secretName=tailscale-auth",
+            option,
+            "caddyTailscale.controlUrl=https://control.example.com",
+        )
+    ]
+    json_option = ["--set-json", f"caddyTailscale={json.dumps(caller)}"]
+    result = harness.run("deploy.sh", "deploy", "--", *options, *json_option)
+    assert result.returncode == 0, result.stderr
+    clients = only_command(harness, f"{MOCK_COMMAND} clients")
+    assert "--image ghcr.io/agent-director/caddy-tailscale:local " in clients
+    assert "-platform-unified-api.platform-unit.svc.cluster.local:8000" in clients
+
+
+@pytest.mark.parametrize(
+    ("directive", "message"),
+    [
+        ("auth_key synthetic-auth-value", "auth_key"),
+        (
+            "{{ if .Release.IsUpgrade }}auth_key synthetic-auth-value{{ end }}",
+            "auth_key",
+        ),
+        (
+            "{{ if .Release.IsInstall }}auth_key synthetic-auth-value{{ end }}",
+            "auth_key",
+        ),
+        ('"control_url" https://control.example.com', "control_url"),
+    ],
+)
+def test_mock_deploy_checks_the_rendered_ingress_before_any_change(
+    platform_chart_harness: ScriptHarness, directive: str, message: str
+) -> None:
+    harness = platform_chart_harness
+    chart = yaml.safe_load((harness.root / "charts/platform/values.yaml").read_text())
+    config = chart["caddyTailscale"]["caddyConfig"].replace(
+        "tailscale {\n", f"tailscale {{\n        {directive}\n", 1
+    )
+    assert directive in config
+    values = harness.root / "caller-values.yaml"
+    values.write_text(
+        yaml.safe_dump({"caddyTailscale": {"caddyConfig": config}}), encoding="utf-8"
+    )
+    harness.env["DEPLOY_VALUES"] = str(values)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert "synthetic-auth-value" not in result.stdout + result.stderr
+    assert cluster_changes(harness) == []
+
+
+@pytest.mark.parametrize("source", ["environment", "dotenv"])
+def test_mock_deploy_ignores_a_real_tailnet_and_says_so(
+    mock_harness: ScriptHarness, source: str
+) -> None:
+    settings = {
+        "TAILSCALE_AUTH_KEY": "synthetic-auth-value",
+        "TAILSCALE_DOMAIN": "real.example.ts.net",
+    }
+    if source == "environment":
+        mock_harness.env.update(settings)
+    else:
+        (mock_harness.root / ".env").write_text(
+            "".join(f"{key}={value}\n" for key, value in settings.items()),
+            encoding="utf-8",
+        )
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert "ignoring TAILSCALE_AUTH_KEY and TAILSCALE_DOMAIN" in result.stdout
+    assert not [line for line in mock_harness.commands if "tailscale-auth" in line]
+    text = "\n".join([*mock_harness.commands, result.stdout, result.stderr])
+    assert not [value for value in settings.values() if value in text]
+
+
+def test_mock_deploy_without_a_real_tailnet_prints_no_notice(
+    mock_harness: ScriptHarness,
+) -> None:
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert "ignoring" not in result.stdout
+
+
+def test_mock_deploy_explains_which_port_is_which_user(
+    mock_harness: ScriptHarness,
+) -> None:
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert re.findall(r"(?m)^  (\d+)  ([^\s,]+)", result.stdout) == [
+        (str(identity.port), identity.tag or identity.login)
+        for identity in IDENTITIES.values()
+    ]
+    kubeconfig = mock_harness.root / ".cache/clusters/owned-unit/kubeconfig"
+    assert (
+        f"kubectl --kubeconfig '{kubeconfig}' --context kind-owned-unit"
+        f" --namespace {MOCK_NAMESPACE} port-forward --address 127.0.0.1"
+        f" deployment/{CLIENT} {IDENTITIES['admin'].port}"
+    ) in result.stdout
+    assert "make mock-tailnet-down CLUSTER_NAME=owned-unit" in result.stdout
+
+
+@pytest.mark.parametrize("diagnose_status", ["0", "1"])
+@pytest.mark.parametrize(
+    ("stage", "status", "error", "diagnosed"),
+    [
+        ("mock-up", 49, "original error of up", True),
+        ("platform", 48, "The platform upgrade failed with status 48", True),
+        ("mock-clients", 49, "original error of clients", True),
+        # The probe prints the diagnosis itself.
+        ("mock-probe", 49, "original error of probe", False),
+    ],
+)
+def test_a_failed_mock_deploy_is_diagnosed_and_keeps_its_own_status(
+    mock_harness: ScriptHarness,
+    stage: str,
+    status: int,
+    error: str,
+    diagnosed: bool,
+    diagnose_status: str,
+) -> None:
+    mock_harness.env["FAIL_STAGE"] = stage
+    mock_harness.env["FAKE_DIAGNOSE_STATUS"] = diagnose_status
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == status
+    assert error in result.stderr
+    diagnoses = [line for line in mock_harness.commands if " diagnose " in line]
+    assert diagnoses == [
+        f"{MOCK_COMMAND} diagnose --context kind-owned-unit --namespace platform-unit"
+    ] * int(diagnosed)
+    assert ("state of the mock" in result.stderr) is diagnosed
+    assert not [
+        line
+        for line in mock_harness.commands
+        if line.startswith("helm upgrade --install substrate-release-unit")
+    ]
+
+
+def test_a_failed_platform_upgrade_without_the_mock_is_not_diagnosed(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "platform"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 48
+    assert not [line for line in harness.commands if "mock_tailnet.py" in line]
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"MOCK_TAILNET": "yes"}, "MOCK_TAILNET must be true or false"),
+        ({"MOCK_TAILNET": "TRUE"}, "MOCK_TAILNET must be true or false"),
+        (
+            {
+                "MOCK_TAILNET": "true",
+                "CLUSTER_NAME": "",
+                "KUBE_CONTEXT": "kind-owned-unit",
+            },
+            "requires a kind cluster",
+        ),
+    ],
+)
+def test_an_invalid_mock_setting_fails_before_any_tool(
+    harness: ScriptHarness, env: dict[str, str], message: str
+) -> None:
+    harness.env.update(env)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert harness.commands == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--set-file", "caddyTailscale.secretName=name.txt"],
+        ["--set-file=caddyTailscale.secretName=name.txt"],
+        ["--set-file", r"caddy\Tailscale.secretName=name.txt"],
+        ["--set", "a=b", "--set-file", "unrelated=name.txt"],
+    ],
+)
+def test_mock_deploy_rejects_every_set_file(
+    harness: ScriptHarness, arguments: list[str]
+) -> None:
+    (harness.root / "name.txt").write_text("tailscale-auth", encoding="utf-8")
+    assert harness.run("deploy.sh", "deploy", "--", *arguments).returncode == 0
+    (harness.root / "commands.log").unlink()
+    harness.env["MOCK_TAILNET"] = "true"
+    result = harness.run("deploy.sh", "deploy", "--", *arguments)
+    assert result.returncode != 0
+    assert "--set-file" in result.stderr
+    assert harness.commands == []
+
+
+@pytest.mark.parametrize("environment", ["true", "false", None])
+def test_dotenv_cannot_choose_the_mock(
+    harness: ScriptHarness, environment: str | None
+) -> None:
+    (harness.root / ".env").write_text("export MOCK_TAILNET=true\n", encoding="utf-8")
+    if environment is not None:
+        harness.env["MOCK_TAILNET"] = environment
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "forbidden in .env: MOCK_TAILNET" in result.stderr
+    assert cluster_changes(harness) == []
+
+
+@pytest.mark.parametrize("value", [None, "false"])
+def test_integration_always_deploys_the_mock_and_uses_its_own_base_directory(
+    harness: ScriptHarness, value: str | None
+) -> None:
+    if value is not None:
+        harness.env["MOCK_TAILNET"] = value
+    harness.env["FAIL_STAGE"] = "pytest"
+    result = harness.run("test-integration.sh", "owned-unit", "--basetemp=caller")
+    assert result.returncode == 50, result.stderr
+    only_command(harness, f"{MOCK_COMMAND} up ")
+    assert MOCK_OVERLAY in only_command(harness, PLATFORM_UPGRADE)
+    # The caller's own option comes later and wins.
+    assert only_command(harness, "uv run --locked pytest").endswith(
+        " -n 0 --basetemp=.cache/pytest/tmp-integration --basetemp=caller"
+    )
+
+
+def test_make_pytest_integration_uses_the_base_directory_of_the_script() -> None:
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert (
+        "pytest tests/integration/ -n 0"
+        " --basetemp=.cache/pytest/tmp-integration $(PYTEST_ARGS)\n"
+    ) in makefile
+
+
+def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> None:
+    result = subprocess.run(
+        ["make", "--dry-run", "mock-tailnet-down", "CLUSTER_NAME=owned-unit"],
+        cwd=REPO_ROOT,
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"KUBE_CONTEXT", "MAKEFLAGS", "MFLAGS", "MAKELEVEL"}
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "./tools/scripts/deploy.sh check-cluster",
+        f'mise exec -- {MOCK_COMMAND} down --context "kind-owned-unit"',
+    ]
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^export .*\bMOCK_TAILNET\b", makefile)
+    assert re.search(r"(?m)^export .*\bKUBECONFIG\b", makefile)
 
 
 @pytest.mark.parametrize("port", [None, 51159])
