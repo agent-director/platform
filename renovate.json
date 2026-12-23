@@ -246,6 +246,16 @@
         "docker.io/langfuse/langfuse"
       ],
       "separateMajorMinor": true
+    },
+    {
+      "description": [
+        "Vikunja releases can carry database migrations. The Dockerfile pins the release commit and the migration head and count, so a bump needs a manual update of those ARGs and a read of the new migrations: the upgrade gets its own PR and is never merged automatically."
+      ],
+      "matchPackageNames": [
+        "go-vikunja/vikunja"
+      ],
+      "groupName": "vikunja",
+      "automerge": false
     }
   ],
   "customManagers": [

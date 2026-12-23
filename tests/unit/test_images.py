@@ -1,8 +1,16 @@
+import re
 from pathlib import Path
 
 import pytest
 
 from scripts.images import exported_targets, image_definitions
+from tests.unit.test_release_contracts import (
+    ROOT,
+    exported_stage,
+    labels,
+    logical_lines,
+    stage_blocks,
+)
 
 
 def write_dockerfile(root: Path, text: str, name: str = "service") -> Path:
@@ -112,3 +120,183 @@ def test_repository_inventory_exports_substrate_and_frontend_correctly() -> None
     assert images["frontend"]["path"] == "images/frontend/Dockerfile"
     assert images["frontend"]["target"] in {"runner", "runtime"}
     assert "agent-substrate" not in images
+
+
+VIKUNJA_DOCKERFILE = "images/vikunja/Dockerfile"
+
+
+def vikunja_text() -> str:
+    return (ROOT / VIKUNJA_DOCKERFILE).read_text()
+
+
+def vikunja_stages() -> tuple[str, str]:
+    """The builder instructions and the instructions of the exported stage."""
+    blocks = stage_blocks(vikunja_text())
+    assert list(blocks) == ["builder", ""]
+    return blocks["builder"], blocks[""]
+
+
+def build_args(text: str) -> dict[str, str]:
+    """Default value of every ARG that is declared before the first FROM."""
+    args: dict[str, str] = {}
+    for line in logical_lines(text):
+        if line.startswith("FROM "):
+            break
+        name, _, value = line.removeprefix("ARG ").partition("=")
+        args[name] = value
+    return args
+
+
+def instructions(stage: str, keyword: str) -> list[str]:
+    return [line for line in logical_lines(stage) if line.startswith(f"{keyword} ")]
+
+
+def test_repository_inventory_exports_vikunja() -> None:
+    assert {
+        "name": "vikunja",
+        "path": VIKUNJA_DOCKERFILE,
+        "target": "",
+    } in image_definitions(ROOT)
+
+
+def test_vikunja_pins_a_release_commit_and_migrations() -> None:
+    args = build_args(vikunja_text())
+    assert set(args) == {
+        "VIKUNJA_VERSION",
+        "VIKUNJA_COMMIT",
+        "VIKUNJA_MIGRATION_HEAD",
+        "VIKUNJA_MIGRATION_COUNT",
+    }
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", args["VIKUNJA_VERSION"])
+    assert re.fullmatch(r"[0-9a-f]{40}", args["VIKUNJA_COMMIT"])
+    assert re.fullmatch(r"\d{14}", args["VIKUNJA_MIGRATION_HEAD"])
+    assert int(args["VIKUNJA_MIGRATION_COUNT"]) > 0
+
+
+def test_vikunja_renovate_tracks_only_the_version() -> None:
+    lines = vikunja_text().splitlines()
+    tracked = [i for i, line in enumerate(lines) if line.startswith("# renovate:")]
+    assert [lines[i] for i in tracked] == [
+        "# renovate: datasource=github-tags depName=go-vikunja/vikunja"
+    ]
+    assert lines[tracked[0] + 1].startswith("ARG VIKUNJA_VERSION=")
+
+
+def test_vikunja_builder_is_pinned_by_tag_and_digest() -> None:
+    builder, _ = vikunja_stages()
+    assert re.fullmatch(
+        r"FROM \S+:[^@\s]+@sha256:[0-9a-f]{64} AS builder", logical_lines(builder)[0]
+    )
+
+
+def test_vikunja_build_stops_on_the_first_failure() -> None:
+    builder, _ = vikunja_stages()
+    assert 'SHELL ["/bin/bash", "-eo", "pipefail", "-c"]' in instructions(
+        builder, "SHELL"
+    )
+    # A clone that fails inside an && list does not stop bash -e: the next command
+    # would run and report a missing commit instead of git's own error.
+    (clone,) = [line for line in instructions(builder, "RUN") if "git clone" in line]
+    assert re.search(r"git clone [^;&|]*;", clone)
+    assert "&&" not in clone
+
+
+def test_vikunja_clone_must_match_the_pinned_commit() -> None:
+    builder, _ = vikunja_stages()
+    (clone,) = [line for line in instructions(builder, "RUN") if "git clone" in line]
+    assert '-b "${VIKUNJA_VERSION}"' in clone
+    assert "--depth 1" in clone
+    assert '"$(git rev-parse HEAD)"' in clone
+    assert re.search(r'\[\[ "\$commit" != "\$VIKUNJA_COMMIT" \]\]', clone)
+    assert clone.endswith("; exit 1; fi")
+
+
+def test_vikunja_build_compares_migration_head_and_count() -> None:
+    builder, _ = vikunja_stages()
+    (check,) = [
+        " ".join(line.split())
+        for line in instructions(builder, "RUN")
+        if "pkg/migration" in line
+    ]
+    # The head is the newest ID and the count is the number of IDs, both from the
+    # same list of 14-digit migration file names.
+    assert "[0-9]{14}" in check
+    assert "sort" in check
+    assert "tail -n 1" in check
+    assert "wc -l" in check
+    comparison = re.search(r"if \[\[ (.*?) \]\]; then", check)
+    assert comparison
+    assert re.fullmatch(
+        r'"\$head" != "\$VIKUNJA_MIGRATION_HEAD" \|\| '
+        r'"\$count" != "\$VIKUNJA_MIGRATION_COUNT"',
+        comparison[1],
+    )
+    # The message names both values to set, taken from the source tree.
+    assert "VIKUNJA_MIGRATION_HEAD=$head" in check
+    assert "VIKUNJA_MIGRATION_COUNT=$count" in check
+    assert check.endswith("exit 1; fi")
+
+
+def test_vikunja_compiler_cannot_switch_toolchains() -> None:
+    builder, _ = vikunja_stages()
+    env = instructions(builder, "ENV")
+    assert "ENV GOTOOLCHAIN=local" in env
+    # The toolchain is fixed before the first command that runs go.
+    first_go = next(
+        i for i, line in enumerate(logical_lines(builder)) if "go build" in line
+    )
+    assert logical_lines(builder).index("ENV GOTOOLCHAIN=local") < first_go
+
+
+def test_vikunja_binary_keeps_its_version_visible_to_scanners() -> None:
+    builder, _ = vikunja_stages()
+    (build,) = [line for line in instructions(builder, "RUN") if "go build" in line]
+    assert "-buildvcs=false" in build
+    assert "-trimpath" not in " ".join(logical_lines(vikunja_text()))
+    assert "-X code.vikunja.io/api/pkg/version.Version=${VIKUNJA_VERSION}" in build
+
+
+def test_vikunja_embeds_no_web_ui() -> None:
+    lines = logical_lines(vikunja_text())
+    # go:embed needs a file under frontend/dist, and index.html would serve a UI.
+    assert [line for line in lines if re.search(r"touch frontend/dist/\.\S+", line)]
+    assert not [line for line in lines if "index.html" in line]
+    assert not [line for line in lines if "frontend" in line and "dist" not in line]
+    assert not [line for line in lines if re.search(r"\b(pnpm|npm|yarn)\b", line)]
+    assert not [
+        line for line in lines if line.startswith("FROM ") and "node" in line.lower()
+    ]
+
+
+def test_vikunja_runs_as_a_non_root_user_in_an_empty_image() -> None:
+    (image,) = [i for i in image_definitions(ROOT) if i["name"] == "vikunja"]
+    stage = exported_stage(image)
+    assert logical_lines(stage)[0] == "FROM scratch"
+    assert instructions(stage, "USER") == ["USER 10001:10001"]
+    assert instructions(stage, "STOPSIGNAL") == ["STOPSIGNAL SIGINT"]
+    assert instructions(stage, "ENTRYPOINT") == [
+        'ENTRYPOINT ["/usr/local/bin/vikunja"]'
+    ]
+
+
+def test_vikunja_labels_the_upstream_version_source_and_licence() -> None:
+    _, final = vikunja_stages()
+    assert "ARG VIKUNJA_VERSION" in logical_lines(final)
+    values: dict[str, list[str]] = {}
+    for key, value in labels(final):
+        values.setdefault(key, []).append(value)
+    assert values == {
+        "io.agent-director.upstream-version": ["${VIKUNJA_VERSION}"],
+        "org.opencontainers.image.licenses": ["AGPL-3.0-or-later"],
+        "io.agent-director.upstream-source": [
+            "https://github.com/go-vikunja/vikunja/tree/${VIKUNJA_VERSION}"
+        ],
+    }
+
+
+def test_vikunja_ships_the_licence_it_is_built_under() -> None:
+    _, final = vikunja_stages()
+    assert (
+        "COPY --from=builder /build/LICENSE /licenses/vikunja/LICENSE"
+        in instructions(final, "COPY")
+    )
