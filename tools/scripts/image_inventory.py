@@ -22,21 +22,24 @@ QUOTING = frozenset("'\"\\")
 # Anything but a newline and printable ASCII. U+0085, U+2028 and U+2029 end a YAML
 # comment and look like nothing in an editor, so the file may not hold them.
 FORBIDDEN_TEXT = re.compile(r"[^\n -~]")
+# YAML drops the rest of a line after ` #`, so a reason would lose its end.
+TRAILING_COMMENT = re.compile(r"^ *[^ #\n].* #", re.MULTILINE)
 HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
 SEGMENT = r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*"
 # No port: a port could hide a first-party name from the prefix test.
 REPOSITORY = re.compile(rf"{HOST}(?:/{SEGMENT})+")
 VERSION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-PUBLISHER = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+GITHUB_REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._-]+"
+PUBLISHER = re.compile(GITHUB_REPOSITORY)
 SIGNER_WORKFLOW = re.compile(
-    r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml"
+    rf"{GITHUB_REPOSITORY}/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml"
 )
-SOURCE_REF = re.compile(r"refs/(?:heads|tags)/[A-Za-z0-9._/+-]+")
+SOURCE_REF = re.compile(r"refs/(?:heads|tags)(?:/[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*)+")
 # A tag pattern that is anchored, and holds only literal characters, `[.]`, `[+]` and
 # classes such as `[0-9]+`: no group, alternation, wildcard or bare dot.
 SOURCE_REF_PATTERN = re.compile(
-    r"\^refs/tags/(?:[A-Za-z0-9_/-]|\[[.+]\]|\[(?:0-9|a-z|A-Z)+\]\+?)+\$"
+    r"\^refs/tags/(?:[A-Za-z0-9_/@-]|\[[.+]\]|\[(?:0-9|a-z|A-Z)+\]\+?)+\$"
 )
 UPSTREAM = re.compile(r"https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/#?=&%+-]+")
 STR_TAG = "tag:yaml.org,2002:str"
@@ -104,7 +107,10 @@ class InventoryLoader(yaml.SafeLoader):
             and node.tag == STR_TAG
             and AMBIGUOUS.fullmatch(node.value)
         ):
-            raise InventoryError(f"{line}: put {node.value} in quotes")
+            raise InventoryError(
+                f"{line}: put {node.value} in quotes, or write it as "
+                "2027-06-30 if it is a date"
+            )
         return node
 
     @override
@@ -298,6 +304,13 @@ def parse_inventory(text: str, name: str) -> list[Image]:
         line = text.count("\n", 0, forbidden.start()) + 1
         raise InventoryError(
             f"{name}: line {line} holds {forbidden[0]!r}; only printable ASCII is allowed"
+        )
+    comment = TRAILING_COMMENT.search(text)
+    if comment is not None:
+        line = text.count("\n", 0, comment.start()) + 1
+        raise InventoryError(
+            f"{name}: line {line} holds ' #', which starts a comment unless it is "
+            "quoted; leave out the #, and write comments on their own line"
         )
     try:
         data = yaml.load(text, Loader=InventoryLoader)

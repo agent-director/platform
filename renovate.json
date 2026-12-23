@@ -271,7 +271,7 @@
       "groupName": "third-party-images",
       "automerge": false,
       "prBodyNotes": [
-        "Renovate changes only the version and digest in charts/image-policy/files/third-party-images.yaml. Read the trust block of each changed image: if the new version is signed, replace the exception with verified; otherwise check that the reason is still true. A new digest for an unchanged version means that the tag was pushed again; find out why before merging."
+        "Renovate changes only the version and digest in charts/image-policy/files/third-party-images.yaml. Read the trust block of each changed image: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true. A new digest for an unchanged version means that the tag was pushed again; find out why before merging."
       ]
     },
     {
@@ -301,7 +301,7 @@
         "ghcr.io/zalando/spilo-*"
       ],
       "prBodyNotes": [
-        "Read the trust block of each changed image in charts/image-policy/files/third-party-images.yaml: if the new version is signed, replace the exception with verified; otherwise check that the reason is still true."
+        "Read the trust block of each changed image in charts/image-policy/files/third-party-images.yaml: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true."
       ]
     }
   ],
@@ -384,7 +384,8 @@
       "matchStrings": [
         "- repository: (?<depName>\\S+)\\n +version: \"(?<currentValue>[^\"\\s]+)\"\\n +digest: (?<currentDigest>sha256:[0-9a-f]{64})"
       ],
-      "datasourceTemplate": "docker"
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "- repository: {{{depName}}}\n    version: \"{{{newValue}}}\"\n    digest: {{{newDigest}}}"
     }
   ]
 }

@@ -603,8 +603,8 @@ def test_infra_ci_smoke_tests_locked_update_crds() -> None:
 INVENTORY_FILE = "charts/image-policy/files/third-party-images.yaml"
 
 
-def _renovate_inventory_entries(text: str) -> list[re.Match[str]]:
-    """What Renovate's custom manager for the image inventory extracts."""
+def _renovate_inventory_manager() -> dict[str, Any]:
+    """Renovate's custom manager for the image inventory."""
     renovate = json.loads((ROOT / "renovate.json").read_text())
     (manager,) = [
         m
@@ -612,9 +612,27 @@ def _renovate_inventory_entries(text: str) -> list[re.Match[str]]:
         if any(re.search(p[1:-1], INVENTORY_FILE) for p in m["managerFilePatterns"])
     ]
     assert manager["datasourceTemplate"] == "docker"
-    assert "autoReplaceStringTemplate" not in manager
-    (pattern,) = manager["matchStrings"]
+    return manager
+
+
+def _renovate_inventory_entries(text: str) -> list[re.Match[str]]:
+    """What the manager extracts from the text of an inventory."""
+    (pattern,) = _renovate_inventory_manager()["matchStrings"]
     return list(re.finditer(pattern.replace("(?<", "(?P<"), text))
+
+
+def _renovate_update(text: str, match: re.Match[str], version: str, digest: str) -> str:
+    """The text after Renovate moves one entry to another version and digest."""
+    assert text.count(match[0]) == 1
+    replacement = _renovate_inventory_manager()["autoReplaceStringTemplate"]
+    for field, value in (
+        ("depName", match["depName"]),
+        ("newValue", version),
+        ("newDigest", digest),
+    ):
+        replacement = replacement.replace(f"{{{{{{{field}}}}}}}", value)
+    assert "{" not in replacement
+    return text.replace(match[0], replacement)
 
 
 def test_renovate_reads_and_replaces_every_inventory_entry() -> None:
@@ -627,15 +645,12 @@ def test_renovate_reads_and_replaces_every_inventory_entry() -> None:
 
     new_value, new_digest = "99.9", f"sha256:{'0' * 64}"
     for match in matches:
-        assert text.count(match[0]) == 1
-        # Renovate replaces every occurrence of the old value inside the matched text.
-        replacement = (
-            match[0]
-            .replace(match["currentValue"], new_value)
-            .replace(match["currentDigest"], new_digest)
+        same = _renovate_update(
+            text, match, match["currentValue"], match["currentDigest"]
         )
-        changed = parse_inventory(text.replace(match[0], replacement), INVENTORY_FILE)
-        assert changed == [
+        assert same == text
+        changed = _renovate_update(text, match, new_value, new_digest)
+        assert parse_inventory(changed, INVENTORY_FILE) == [
             replace(image, version=new_value, digest=new_digest)
             if image.name == f"{match['depName']}@{match['currentDigest']}"
             else image
@@ -643,12 +658,22 @@ def test_renovate_reads_and_replaces_every_inventory_entry() -> None:
         ]
 
 
-def test_renovate_replaces_the_digest_of_a_floating_tag() -> None:
-    old, new = f"sha256:{'a' * 64}", f"sha256:{'b' * 64}"
+@pytest.mark.parametrize(
+    ("repository", "version", "new_version"),
+    [
+        pytest.param("cgr.dev/example/client", "latest", "latest", id="floating-tag"),
+        # The old tag also occurs in the repository and in the old digest.
+        pytest.param("docker.io/example/redis7", "7", "8", id="short-tag"),
+    ],
+)
+def test_renovate_changes_only_the_version_and_digest(
+    repository: str, version: str, new_version: str
+) -> None:
+    old, new = f"sha256:{'7a' * 32}", f"sha256:{'b' * 64}"
     text = (
         "images:\n"
-        "  - repository: cgr.dev/chainguard/minio-client\n"
-        '    version: "latest"\n'
+        f"  - repository: {repository}\n"
+        f'    version: "{version}"\n'
         f"    digest: {old}\n"
         "    scope: platform\n"
         "    trust:\n"
@@ -660,13 +685,13 @@ def test_renovate_replaces_the_digest_of_a_floating_tag() -> None:
     )
     (match,) = _renovate_inventory_entries(text)
     assert (match["depName"], match["currentValue"], match["currentDigest"]) == (
-        "cgr.dev/chainguard/minio-client",
-        "latest",
+        repository,
+        version,
         old,
     )
-    changed = text.replace(match[0], match[0].replace(old, new))
+    changed = _renovate_update(text, match, new_version, new)
     (image,) = parse_inventory(changed, INVENTORY_FILE)
-    assert image.reference == f"cgr.dev/chainguard/minio-client:latest@{new}"
+    assert image.reference == f"{repository}:{new_version}@{new}"
 
 
 def test_renovate_groups_every_inventory_image_and_does_not_merge_it() -> None:

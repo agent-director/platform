@@ -147,6 +147,18 @@ def test_a_valid_inventory_with_every_kind_of_entry_is_parsed() -> None:
     assert old.trust.review_by == date(1999, 1, 1)
 
 
+@pytest.mark.parametrize(
+    "ref",
+    [
+        {"source_ref": "refs/tags/pkg@1.2.3"},
+        {"source_ref": None, "source_ref_pattern": "^refs/tags/pkg@[0-9]+$"},
+    ],
+    ids=["tag", "pattern"],
+)
+def test_a_tag_that_names_a_package_is_accepted(ref: dict[str, str | None]) -> None:
+    assert parsed(inventory(entry(trust=verified(**ref))))
+
+
 def with_line(text: str, old: str, new: str) -> str:
     assert old in text
     return text.replace(old, new)
@@ -183,6 +195,11 @@ REFUSED_FORMATS = [
     ),
     pytest.param(f"# note\tmore\n{inventory(entry())}", PRINTABLE_ASCII, id="tab"),
     pytest.param(f"\ufeff{inventory(entry())}", PRINTABLE_ASCII, id="bom"),
+    pytest.param(
+        inventory(entry(trust=exception(reason="Not signed, see #12."))),
+        "line 8 holds .* on their own line",
+        id="trailing-comment",
+    ),
     # What YAML may do.
     pytest.param(ALIASED_TRUST, "line 16: .* not an alias", id="alias"),
     pytest.param(
@@ -227,6 +244,11 @@ REFUSED_FORMATS = [
         inventory(entry(trust=exception(probe_tag="12e45"))),
         "put 12e45 in quotes",
         id="unquoted-probe-tag",
+    ),
+    pytest.param(
+        inventory(entry(trust=exception(review_by="2027-6-30"))),
+        "write it as 2027-06-30 if it is a date",
+        id="short-date",
     ),
     pytest.param("images: []\n", "non-empty list", id="empty-list"),
     pytest.param("images:\n", "non-empty list", id="no-list"),
@@ -398,6 +420,19 @@ REFUSED_FORMATS = [
         inventory(entry(trust=verified(source_ref="main"))),
         r"verified\.source_ref",
         id="source-ref",
+    ),
+    *(
+        pytest.param(
+            inventory(entry(trust=verified(source_ref=ref))),
+            r"verified\.source_ref",
+            id=f"source-ref-{ref}",
+        )
+        for ref in ("refs/heads//", "refs/heads/../x")
+    ),
+    pytest.param(
+        inventory(entry(trust=verified(repository="example/.."))),
+        r"verified\.repository",
+        id="publisher-parent",
     ),
     pytest.param(
         inventory(entry(trust=verified(source_ref="null"))),
@@ -680,7 +715,7 @@ def parity_errors(
     return errors
 
 
-def image(
+def make_image(
     version: str = "1.2.3", digest: str = DIGEST, scope: str = "platform"
 ) -> Image:
     return Image(
@@ -693,20 +728,22 @@ def image(
     )
 
 
-def reference(version: str = "1.2.3", digest: str = DIGEST) -> str:
-    return image(version, digest).reference
+def make_reference(version: str = "1.2.3", digest: str = DIGEST) -> str:
+    return make_image(version, digest).reference
 
 
 @pytest.mark.parametrize(
     ("images", "used", "files"),
     [
-        pytest.param([image()], {reference()}, {}, id="equal"),
-        pytest.param([image("latest")], {reference("latest")}, {}, id="floating-tag"),
-        pytest.param([image(scope="runtime")], set(), {}, id="runtime-not-run"),
+        pytest.param([make_image()], {make_reference()}, {}, id="equal"),
         pytest.param(
-            [image(scope="test")],
+            [make_image("latest")], {make_reference("latest")}, {}, id="floating-tag"
+        ),
+        pytest.param([make_image(scope="runtime")], set(), {}, id="runtime-not-run"),
+        pytest.param(
+            [make_image(scope="test")],
             set(),
-            {"tests/integration/a.py": f"x {reference()} y"},
+            {"tests/integration/a.py": f"x {make_reference()} y"},
             id="test-image-in-a-test",
         ),
     ],
@@ -722,45 +759,47 @@ def test_parity_accepts_an_inventory_that_matches(
     [
         pytest.param(
             [],
-            {reference()},
+            {make_reference()},
             {},
-            [reference(), INVENTORY_FILE, "1.2.3", DIGEST, "third-party-images"],
+            [make_reference(), INVENTORY_FILE, "1.2.3", DIGEST, "third-party-images"],
             id="missing",
         ),
-        pytest.param([image()], set(), {}, [reference(), "no chart runs"], id="unused"),
         pytest.param(
-            [image(digest=OTHER_DIGEST)],
-            {reference()},
+            [make_image()], set(), {}, [make_reference(), "no chart runs"], id="unused"
+        ),
+        pytest.param(
+            [make_image(digest=OTHER_DIGEST)],
+            {make_reference()},
             {},
-            [reference(), reference(digest=OTHER_DIGEST)],
+            [make_reference(), make_reference(digest=OTHER_DIGEST)],
             id="changed-digest",
         ),
         pytest.param(
-            [image("1.2.4")],
-            {reference()},
+            [make_image("1.2.4")],
+            {make_reference()},
             {},
-            [reference(), reference("1.2.4")],
+            [make_reference(), make_reference("1.2.4")],
             id="changed-version",
         ),
         pytest.param(
-            [image(scope="test")],
-            {reference()},
-            {"tests/integration/a.py": reference()},
-            [reference(), "scope test"],
+            [make_image(scope="test")],
+            {make_reference()},
+            {"tests/integration/a.py": make_reference()},
+            [make_reference(), "scope test"],
             id="test-image-rendered",
         ),
         pytest.param(
-            [image(scope="test")],
+            [make_image(scope="test")],
             set(),
             {"tests/integration/a.py": "nothing"},
-            [reference(), "tests/integration"],
+            [make_reference(), "tests/integration"],
             id="test-image-not-in-a-test",
         ),
         pytest.param(
-            [image(scope="runtime")],
-            {reference()},
+            [make_image(scope="runtime")],
+            {make_reference()},
             {},
-            [reference(), "scope runtime"],
+            [make_reference(), "scope runtime"],
             id="runtime-image-rendered",
         ),
     ],
@@ -844,12 +883,38 @@ def test_the_inventory_matches_the_images_the_charts_run(chart_dir: str) -> None
     )
 
 
+def literal_image(line: str) -> bool:
+    """Whether a template line writes a part of an image name itself."""
+    match = re.search(r"^[^#]*\b\w*[iI]mage: *(.+)", line)
+    if match is None:
+        return False
+    outside = re.sub(r"\{\{.*?\}\}", "", match[1])
+    return bool(re.search(r'/|\bdefault +"[^"]', match[1]) or re.search(r"\w", outside))
+
+
+@pytest.mark.parametrize(
+    ("line", "literal"),
+    [
+        ('image: "{{ .Values.a.repository }}:{{ .Values.a.tag }}"', False),
+        ('image: {{ include "firstPartyImage" . | quote }}', False),
+        ("imagePullPolicy: Always", False),
+        ("# the image: see the values", False),
+        ("image: busybox", True),
+        ('image: {{ .Values.image | default "busybox:1" }}', True),
+        ('dockerImage: "docker.io/a/b:{{ .Values.tag }}"', True),
+        ('image: {{ .Values.image | default "docker.io/a/b:1" }}', True),
+    ],
+)
+def test_literal_image_reads_a_template_line(line: str, literal: bool) -> None:
+    assert literal_image(line) is literal
+
+
 def test_chart_templates_take_every_image_from_the_values(chart_dir: str) -> None:
     """A literal image in a branch that is off by default would be in no render."""
     literals = [
         f"{path.name}: {line.strip()}"
-        for path in Path(chart_dir).parent.glob("*/templates/**/*.yaml")
+        for path in Path(chart_dir).parent.glob("*/templates/**/*.*")
         for line in path.read_text().splitlines()
-        if re.search(r"\b\w*[iI]mage: *[^ {]", line) and "{{" not in line
+        if literal_image(line)
     ]
     assert literals == []
