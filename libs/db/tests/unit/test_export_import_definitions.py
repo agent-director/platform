@@ -32,6 +32,7 @@ from agent_director_db.yamlio.registry import (
     DEFINITION_KINDS,
     DEFINITIONS_SCOPE,
     NOT_EXPORTED,
+    RECORD_KINDS,
     RECORD_PENDING,
     ChildKind,
     ExportKind,
@@ -53,8 +54,9 @@ def uncovered_tables(metadata: MetaData) -> set[str]:
 
 
 def kind_and_children() -> list[ExportKind | ChildKind]:
+    """Every definition and record kind, each followed by its nested children."""
     items: list[ExportKind | ChildKind] = []
-    for kind in DEFINITION_KINDS:
+    for kind in (*DEFINITION_KINDS, *RECORD_KINDS):
         items.append(kind)
         items.extend(kind.children)
     return items
@@ -65,6 +67,51 @@ def kind_and_children() -> list[ExportKind | ChildKind]:
 
 def test_every_table_is_registered_pending_or_not_exported() -> None:
     assert uncovered_tables(Base.metadata) == set()
+
+
+def test_no_record_table_is_left_pending_and_every_exclusion_has_a_reason() -> None:
+    assert RECORD_PENDING == frozenset()
+    assert all(NOT_EXPORTED.values()), "a table is not exported without a reason"
+    record_tables = {kind.table for kind in RECORD_KINDS}
+    record_tables |= {child.table for kind in RECORD_KINDS for child in kind.children}
+    assert record_tables <= registered_tables()
+    assert record_tables.isdisjoint(kind.table for kind in DEFINITION_KINDS)
+
+
+def test_every_table_with_a_project_is_a_registered_kind() -> None:
+    """A table that carries a ``project_id`` holds project data: it must be exported,
+    in one scope or the other, or listed as not exported with a reason."""
+    projected = {
+        name for name, table in Base.metadata.tables.items() if "project_id" in table.c
+    }
+    assert projected <= registered_tables() | set(NOT_EXPORTED)
+
+
+def test_every_table_but_users_is_owned_by_a_user() -> None:
+    """The records import locks ``users`` to keep writers out of an empty database;
+    that holds only while no row can exist without a user, so every other table
+    has an ``owner_id`` that references ``users.id``."""
+    for name, table in Base.metadata.tables.items():
+        if name == "users":
+            continue
+        owner = table.c.get("owner_id")
+        assert owner is not None, f"{name} has no owner_id"
+        targets = {fk.column.table.name for fk in owner.foreign_keys}
+        assert "users" in targets, name
+
+
+def test_record_kinds_load_after_what_they_reference() -> None:
+    """Each record kind's foreign keys to other record tables point at a table that
+    loads earlier (or, for tasks and runs, at the kind itself)."""
+    position = {kind.table: number for number, kind in enumerate(RECORD_KINDS)}
+    for kind in RECORD_KINDS:
+        for column in kind.model.__table__.columns:
+            for key in column.foreign_keys:
+                target = key.column.table.name
+                if target in position and target != kind.table:
+                    assert position[target] < position[kind.table], (kind.table, target)
+        if kind.self_reference is not None:
+            assert kind.self_reference in kind.model.__table__.c
 
 
 def test_a_table_added_to_the_metadata_fails_the_coverage_test() -> None:
@@ -487,13 +534,6 @@ def test_a_secret_shaped_config_key_is_rejected(pair: Any, tmp_path: Path) -> No
 
 
 # --- Export options and output hygiene -----------------------------------------------
-
-
-def test_export_refuses_a_project_until_records_are_supported(
-    pair: Any, tmp_path: Path
-) -> None:
-    with pytest.raises(ExportRefused):
-        export_definitions(app_engine(pair[0]), tmp_path / "out", project="alpha")
 
 
 def test_export_refuses_an_unknown_kind(pair: Any, tmp_path: Path) -> None:

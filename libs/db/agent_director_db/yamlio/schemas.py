@@ -21,8 +21,10 @@ position, the field location and the rule, never the input.
 """
 
 import hashlib
+import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from decimal import Decimal
 from functools import cache
 from typing import Annotated, Any, ClassVar, Final, TypeVar
 
@@ -40,18 +42,36 @@ from pydantic import (
 )
 
 from agent_director_db.enums import (
+    ACTOR_KIND,
+    ARTIFACT_CLASS,
+    ARTIFACT_KIND,
     AUDIENCE,
+    AUTO_ADVANCE_BASIS,
+    CHANGE_CLASS,
+    CLIENT_SURFACE,
     CREDENTIAL_SCOPE,
     CREDENTIAL_TYPE,
+    DECISION_KIND,
+    DOOR_CLASS,
     FINANCIAL_COMPLIANCE,
     FIPS199,
+    GRADE_OUTCOME,
+    GRADE_SEVERITY,
+    GRADE_VERDICT,
+    LADDER_PHASE,
     LANDING_POSTURE,
+    MISS_TAG,
     PLATFORM_ROLE,
     POLICY_LAYER,
     PROJECT_ROLE,
     PROJECT_STATE,
     RISK_TIER,
+    ROUTING_MODE,
+    RUN_STATUS,
     SAFETY_NETS,
+    STRATUM_MODE,
+    SYMBOL_KIND,
+    TASK_ORIGIN,
     USER_IDENTITY_SURFACE,
     VERIFICATION_ORACLE,
     WORKFLOW_PROFILE,
@@ -74,20 +94,35 @@ from contracts.definitions import (
     scan_secret_values,
 )
 from contracts.uids import (
+    FIRST_PARTY_PREFIXES,
     AgentId,
+    ApprovalId,
+    ArtifactId,
+    AuditEventId,
     BatteryId,
     BatteryRevisionId,
     BindingId,
     BlockId,
     CredentialId,
+    DecisionId,
+    DormantSymbolId,
+    GradeOutcomeId,
     InstructionProfileId,
     IntegrationId,
     LogicalModelId,
+    OperatorGradeId,
     PolicyId,
     PolicyRevisionId,
     ProjectId,
     RepoBindingId,
+    ReviewCheckpointId,
+    RiskEvaluationId,
     RiskProfileId,
+    RunEventId,
+    RunId,
+    StratumStateId,
+    TaskId,
+    TransitionId,
     UserId,
     UserIdentityId,
     VariantId,
@@ -472,6 +507,279 @@ class BundleRiskProfile(BundleModel):
     error_budget_policy: JsonObject | None
     created_at: Timestamp
     path_zone_overrides: list[BundleZoneOverride]
+
+
+# --- Records ------------------------------------------------------------------------
+#
+# A record row names definitions by login and slug and other records by id. A
+# pointer (an audit row's project, run and subject) is an id with no row behind
+# it that has to exist, so it is checked for its shape only.
+
+_FIRST_PARTY_ID = re.compile(
+    "(?:" + "|".join(sorted(FIRST_PARTY_PREFIXES.values())) + ")-[a-z][a-z0-9]{23}"
+)
+
+
+def _first_party_id(value: str) -> str:
+    if _FIRST_PARTY_ID.fullmatch(value) is None:
+        raise ValueError("not a first-party id")
+    return value
+
+
+PointerId = Annotated[str, AfterValidator(_first_party_id)]
+FixedDecimal = Annotated[Decimal, Field(strict=False, allow_inf_nan=False)]
+"""A ``numeric`` value. YAML gives fixed-scale text, so this one is lax."""
+
+TaskOriginValue = Annotated[str, AfterValidator(_member_of(TASK_ORIGIN))]
+ChangeClassValue = Annotated[str, AfterValidator(_member_of(CHANGE_CLASS))]
+DoorClassValue = Annotated[str, AfterValidator(_member_of(DOOR_CLASS))]
+ArtifactKindValue = Annotated[str, AfterValidator(_member_of(ARTIFACT_KIND))]
+ArtifactClassValue = Annotated[str, AfterValidator(_member_of(ARTIFACT_CLASS))]
+ActorKindValue = Annotated[str, AfterValidator(_member_of(ACTOR_KIND))]
+ClientSurfaceValue = Annotated[str, AfterValidator(_member_of(CLIENT_SURFACE))]
+LadderPhaseValue = Annotated[str, AfterValidator(_member_of(LADDER_PHASE))]
+AutoAdvanceBasisValue = Annotated[str, AfterValidator(_member_of(AUTO_ADVANCE_BASIS))]
+RunStatusValue = Annotated[str, AfterValidator(_member_of(RUN_STATUS))]
+DecisionKindValue = Annotated[str, AfterValidator(_member_of(DECISION_KIND))]
+RoutingModeValue = Annotated[str, AfterValidator(_member_of(ROUTING_MODE))]
+SymbolKindValue = Annotated[str, AfterValidator(_member_of(SYMBOL_KIND))]
+GradeVerdictValue = Annotated[str, AfterValidator(_member_of(GRADE_VERDICT))]
+GradeSeverityValue = Annotated[str, AfterValidator(_member_of(GRADE_SEVERITY))]
+MissTagValue = Annotated[str, AfterValidator(_member_of(MISS_TAG))]
+GradeOutcomeValue = Annotated[str, AfterValidator(_member_of(GRADE_OUTCOME))]
+StratumModeValue = Annotated[str, AfterValidator(_member_of(STRATUM_MODE))]
+
+
+class BundleTask(BundleModel):
+    id: TaskId | None = None
+    owner: str
+    project: Slug
+    title: str
+    task_origin: TaskOriginValue
+    workflow_profile: WorkflowProfileValue
+    workflow_profile_overridden_by: str | None
+    parent_task_id: TaskId | None
+    lineage_root_id: TaskId
+    change_class: ChangeClassValue | None
+    auto_advance_questions_to_research_override: bool | None
+    auto_advance_research_to_design_override: bool | None
+    auto_advance_design_to_outline_override: bool | None
+    auto_advance_outline_to_implement_override: bool | None
+    auto_advance_overridden_by: str | None
+    created_at: Timestamp
+    updated_at: Timestamp
+    version: int
+
+
+class BundleArtifactPhase(BundleModel):
+    position: int
+    change_class: ChangeClassValue
+    door_class: DoorClassValue
+
+
+class BundleArtifact(BundleModel):
+    id: ArtifactId | None = None
+    owner: str
+    project: Slug
+    task_id: TaskId
+    seq: int
+    kind: ArtifactKindValue
+    artifact_class: ArtifactClassValue
+    slug: Slug
+    shadow_repo_path: str
+    content_sha256: str
+    blob_object_key: str | None
+    created_by_actor_kind: ActorKindValue
+    created_by: str | None
+    auto_advanced: bool
+    auto_advanced_actor_kind: ActorKindValue | None
+    created_at: Timestamp
+    phases: list[BundleArtifactPhase]
+
+
+class BundleApproval(BundleModel):
+    id: ApprovalId | None = None
+    owner: str
+    project: Slug
+    artifact_id: ArtifactId
+    actor_kind: ActorKindValue
+    user: str | None
+    surface: ClientSurfaceValue
+    decided_at: Timestamp
+
+
+class BundleRun(BundleModel):
+    id: RunId | None = None
+    owner: str
+    project: Slug
+    task_id: TaskId | None
+    temporal_workflow_id: str
+    temporal_run_id: str
+    parent_run_id: RunId | None
+    workflow: Slug | None
+    workflow_version: int | None
+    workflow_profile: WorkflowProfileValue | None
+    status: RunStatusValue
+    current_node_key: str | None
+    state_object_key: str | None
+    started_at: Timestamp
+    ended_at: Timestamp | None
+    created_at: Timestamp
+    updated_at: Timestamp
+
+
+class BundleRunEvent(BundleModel):
+    id: RunEventId | None = None
+    owner: str
+    project: Slug
+    run_id: RunId
+    seq: int
+    event_type: str
+    node_key: str | None
+    payload: JsonObject
+    payload_object_key: str | None
+    occurred_at: Timestamp
+
+
+class BundleTransition(BundleModel):
+    id: TransitionId | None = None
+    owner: str
+    project: Slug
+    task_id: TaskId
+    run_id: RunId | None
+    from_phase: LadderPhaseValue
+    to_phase: LadderPhaseValue
+    gated_artifact_id: ArtifactId | None
+    auto_advanced: bool
+    auto_advance_basis: AutoAdvanceBasisValue | None
+    actor_kind: ActorKindValue
+    actor: str | None
+    occurred_at: Timestamp
+
+
+class BundleDecision(BundleModel):
+    id: DecisionId | None = None
+    owner: str
+    project: Slug | None
+    decision_kind: DecisionKindValue
+    subject_type: str
+    subject_id: PointerId
+    outcome: str
+    reason: str
+    actor_kind: ActorKindValue
+    actor: str | None
+    surface: ClientSurfaceValue
+    run_id: RunId | None
+    prompt_object_key: str | None
+    reasoning: str | None
+    research_object_key: str | None
+    occurred_at: Timestamp
+
+
+class BundleEvaluation(BundleModel):
+    id: RiskEvaluationId | None = None
+    owner: str
+    project: Slug
+    repo: Slug
+    pr_number: int
+    base_sha: str
+    head_sha: str
+    change_stratum: str
+    routing_mode: RoutingModeValue
+    stage_facts: JsonObject
+    verdict: str
+    verdict_rule_version: str
+    lineage_root_id: TaskId | None
+    evaluated_at: Timestamp
+
+
+class BundleCheckpoint(BundleModel):
+    id: ReviewCheckpointId | None = None
+    owner: str
+    project: Slug
+    repo: Slug
+    module_path: str
+    last_human_reviewed_sha: str
+    reviewed_by: str
+    review_decision_id: DecisionId
+    reviewed_at: Timestamp
+
+
+class BundleDormantSymbol(BundleModel):
+    id: DormantSymbolId | None = None
+    owner: str
+    project: Slug
+    repo: Slug
+    module_path: str
+    symbol: str
+    symbol_kind: SymbolKindValue
+    introduced_sha: str
+    introduced_evaluation_id: RiskEvaluationId
+    cleared_by_checkpoint_id: ReviewCheckpointId | None
+    cleared_at: Timestamp | None
+    created_at: Timestamp
+
+
+class BundleGrade(BundleModel):
+    id: OperatorGradeId | None = None
+    owner: str
+    project: Slug
+    evaluation_id: RiskEvaluationId
+    verdict: GradeVerdictValue
+    severity: GradeSeverityValue | None
+    miss_tag: MissTagValue | None
+    grader: str
+    graded_at: Timestamp
+
+
+class BundleGradeOutcome(BundleModel):
+    id: GradeOutcomeId | None = None
+    owner: str
+    project: Slug
+    grade_id: OperatorGradeId
+    outcome: GradeOutcomeValue
+    observed_at: Timestamp
+    evidence_ref: str
+
+
+class BundleStratumState(BundleModel):
+    id: StratumStateId | None = None
+    owner: str
+    project: Slug
+    repo: Slug
+    zone: str
+    change_stratum: str
+    author_family: str
+    mode: StratumModeValue
+    alpha: FixedDecimal
+    n_min: int
+    n_observed: int
+    graduated_at: Timestamp | None
+    graduation_expires_at: Timestamp | None
+    graduation_decision_id: DecisionId | None
+    breaker_tripped_at: Timestamp | None
+    honeypot_frozen_at: Timestamp | None
+    canary_sample_rate: FixedDecimal
+    e_process_state: JsonObject
+    created_at: Timestamp
+    updated_at: Timestamp
+    version: int
+
+
+class BundleAuditEvent(BundleModel):
+    id: AuditEventId | None = None
+    owner: str
+    project_id: ProjectId | None
+    event_type: str
+    actor_kind: ActorKindValue
+    actor: str | None
+    actor_identity_id: UserIdentityId | None
+    surface: ClientSurfaceValue
+    subject_type: str | None
+    subject_id: PointerId | None
+    details: JsonObject
+    run_id: RunId | None
+    occurred_at: Timestamp
 
 
 # --- Validation --------------------------------------------------------------------

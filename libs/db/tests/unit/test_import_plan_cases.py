@@ -124,11 +124,13 @@ def test_a_named_project_with_rows_of_another_project_is_refused(exported: Any) 
     signer.sign_directory(full)
     _claim(
         _rejection(target, full, signer),
-        "manifest: a projects row is outside the named project",
+        "manifest: a row of projects is outside the named project",
     )
 
 
-def test_the_records_scope_is_refused(exported: Any) -> None:
+def test_a_records_manifest_over_a_definitions_file_set_is_refused(
+    exported: Any,
+) -> None:
     full, signer, _source, target = exported
     manifest = parse_manifest((full / "manifest.yaml").read_bytes())
     (full / "manifest.yaml").write_bytes(
@@ -137,7 +139,7 @@ def test_the_records_scope_is_refused(exported: Any) -> None:
     signer.sign_directory(full)
     _claim(
         _rejection(target, full, signer),
-        "manifest: this version imports only the definitions scope",
+        "manifest: the tasks files are not numbered from 0001 without a gap",
     )
 
 

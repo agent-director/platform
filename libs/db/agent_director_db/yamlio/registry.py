@@ -18,7 +18,15 @@ Writing a row follows each column's ``render``:
 * ``credential`` is a bare slug (a deployment's credential is always global);
   ``credential_ref`` is ``{scope, slug}``, because a global and a project
   credential may share a slug;
-* ``node_key`` writes the key of a workflow node of the same workflow.
+* ``node_key`` writes the key of a workflow node of the same workflow;
+* ``numeric`` writes a ``numeric`` column as a fixed-scale decimal string.
+
+Record kinds (``RecordKind``) are written only in the records scope. Each is
+keyed and sorted by its ``id`` (``ORDER BY id COLLATE "C"``, so the bytes never
+depend on the server collation), written to numbered files, and references
+other records by id (``plain``) and definitions by login or slug. A column that
+points at a row with no foreign key (the pointers of the audit trail) is
+``plain`` as well, because the row it names may be gone.
 """
 
 from collections.abc import Mapping
@@ -31,6 +39,7 @@ from pydantic import BaseModel
 import agent_director_db.models  # noqa: F401 - registers every table on the metadata
 from agent_director_db.base import Base, ImportProvenance
 from agent_director_db.models import risk as risk_models
+from agent_director_db.models.audit import AuditEvent, Decision
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.catalogue import (
     Agent,
@@ -61,6 +70,14 @@ from agent_director_db.models.policy import (
     OpenappaPolicy,
     OpenappaPolicyRevision,
 )
+from agent_director_db.models.runs import Run, RunEvent
+from agent_director_db.models.spec import (
+    PhaseTransition,
+    SpecArtifact,
+    SpecArtifactApproval,
+    SpecArtifactPhase,
+    Task,
+)
 from agent_director_db.yamlio import schemas
 from contracts.definitions import (
     AgentInstructionProfile as AgentInstructionProfileItem,
@@ -71,22 +88,39 @@ from contracts.definitions import WorkflowNode as WorkflowNodeItem
 __all__ = [
     "DEFINITIONS_SCOPE",
     "DEFINITION_KINDS",
+    "IMPORT_EVENT_TYPE",
     "NOT_EXPORTED",
+    "RECORDS_SCOPE",
+    "RECORD_KINDS",
     "RECORD_PENDING",
     "ChildKind",
     "Col",
     "ExportKind",
+    "RecordKind",
     "Render",
     "kind_by_name",
+    "record_kind_by_name",
     "registered_tables",
+    "writes_id",
 ]
 
 Render = Literal[
-    "plain", "json", "time", "login", "slug", "credential", "credential_ref", "node_key"
+    "plain",
+    "json",
+    "time",
+    "login",
+    "slug",
+    "credential",
+    "credential_ref",
+    "node_key",
+    "numeric",
 ]
 IdPolicy = Literal["always", "records", "never"]
 Scope = Literal["definitions", "definitions+records"]
 DEFINITIONS_SCOPE: Final[Scope] = "definitions"
+RECORDS_SCOPE: Final[Scope] = "definitions+records"
+IMPORT_EVENT_TYPE: Final = "db.import"
+"""The ``event_type`` of the audit row an import writes; a bundle never carries one."""
 
 PROVENANCE: Final[Mapping[str, str]] = MappingProxyType(
     dict.fromkeys(ImportProvenance.__annotations__, "provenance")
@@ -154,21 +188,47 @@ class ExportKind:
         return f"{self.name}.yaml"
 
 
+@dataclass(frozen=True)
+class RecordKind(ExportKind):
+    """A record kind: numbered files, rows keyed and sorted by ``id``.
+
+    ``order_by`` names the columns of the export cursor's ``ORDER BY`` (each
+    compared with ``COLLATE "C"`` when it is text). ``self_reference`` is the
+    column that points at a row of the same kind; such rows are inserted parent
+    first. ``omitted`` lists ``(column, value)`` pairs whose rows are never
+    exported. ``pointer`` names the ``(type, id)`` columns of a row that points at
+    another row without a foreign key.
+    """
+
+    order_by: tuple[str, ...] = ("id",)
+    self_reference: str | None = None
+    omitted: tuple[tuple[str, str], ...] = ()
+    pointer: tuple[str, str] | None = None
+
+    @property
+    def file(self) -> str:  # pyrefly: ignore[missing-override-decorator]
+        raise TypeError("a record kind is written to numbered files")
+
+    def file_name(self, number: int) -> str:
+        return f"{self.name}.{number:04d}.yaml"
+
+
 def allowlist(kind: ExportKind | ChildKind, scope: Scope) -> tuple[Col, ...]:
     """The columns written for ``kind`` in ``scope``, in emission order."""
-    if _writes_id(kind.id_policy, scope):
+    if writes_id(kind.id_policy, scope):
         return (Col("id", "id"), *kind.cols)
     return kind.cols
 
 
 def excluded_columns(kind: ExportKind | ChildKind, scope: Scope) -> Mapping[str, str]:
     """Every column of ``kind``'s table that ``scope`` does not write, with its reason."""
-    if _writes_id(kind.id_policy, scope) or "id" not in kind.model.__table__.c:
+    if writes_id(kind.id_policy, scope) or "id" not in kind.model.__table__.c:
         return kind.excluded
     return {**kind.excluded, "id": "id-not-exported"}
 
 
-def _writes_id(policy: IdPolicy, scope: Scope) -> bool:
+def writes_id(policy: IdPolicy, scope: Scope) -> bool:
+    """Whether a table with ``policy`` writes its ``id`` in ``scope``."""
     return policy == "always" or (policy == "records" and scope != DEFINITIONS_SCOPE)
 
 
@@ -669,26 +729,317 @@ _BY_NAME: Final[Mapping[str, ExportKind]] = MappingProxyType(
     {kind.name: kind for kind in DEFINITION_KINDS}
 )
 
-RECORD_PENDING: Final[frozenset[str]] = frozenset(
-    {
-        "tasks",
-        "spec_artifacts",
-        "spec_artifact_phases",
-        "spec_artifact_approvals",
-        "phase_transitions",
-        "runs",
-        "run_events",
-        "decisions",
-        "audit_events",
-        "pr_risk_evaluations",
-        "module_review_checkpoints",
-        "dormant_symbol_registry",
-        "pr_operator_grades",
-        "pr_grade_outcomes",
-        "stratum_calibration_state",
-    }
+_PHASES = ChildKind(
+    field="phases",
+    model=SpecArtifactPhase,
+    schema=schemas.BundleArtifactPhase,
+    parent_column="artifact_id",
+    cols=(
+        Col("position", "position"),
+        Col("change_class", "change_class"),
+        Col("door_class", "door_class"),
+    ),
+    excluded={
+        "owner_id": _SAME_AS_PARENT,
+        "project_id": _SAME_AS_PARENT,
+        "artifact_id": _SAME_AS_PARENT,
+        **PROVENANCE,
+    },
+    order=("position",),
 )
-"""Record tables that no kind covers yet; the records scope registers them."""
+
+
+def _record(
+    name: str,
+    model: type[Base],
+    schema: type[BaseModel],
+    *specific: Col,
+    children: tuple[ChildKind, ...] = (),
+    order_by: tuple[str, ...] = ("id",),
+    self_reference: str | None = None,
+    omitted: tuple[tuple[str, str], ...] = (),
+    pointer: tuple[str, str] | None = None,
+) -> RecordKind:
+    return RecordKind(
+        name=name,
+        model=model,
+        schema=schema,
+        cols=(_OWNER, _PROJECT, *specific),
+        natural_key=("id",),
+        excluded=dict(PROVENANCE),
+        children=children,
+        order_by=order_by,
+        self_reference=self_reference,
+        omitted=omitted,
+        pointer=pointer,
+    )
+
+
+def _user(bundle: str, column: str) -> Col:
+    return Col(bundle, column, "login", "users")
+
+
+def _repo() -> Col:
+    return Col("repo", "repo_binding_id", "slug", "repo_bindings")
+
+
+def _build_record_kinds() -> tuple[RecordKind, ...]:
+    """The record kinds in load order: every reference points to an earlier kind
+    (or, within ``tasks`` and ``runs``, to an earlier level of the same kind)."""
+    overrides = (
+        "auto_advance_questions_to_research_override",
+        "auto_advance_research_to_design_override",
+        "auto_advance_design_to_outline_override",
+        "auto_advance_outline_to_implement_override",
+    )
+    tasks = _record(
+        "tasks",
+        Task,
+        schemas.BundleTask,
+        Col("title", "title"),
+        Col("task_origin", "task_origin"),
+        Col("workflow_profile", "workflow_profile"),
+        _user("workflow_profile_overridden_by", "workflow_profile_overridden_by"),
+        Col("parent_task_id", "parent_task_id"),
+        Col("lineage_root_id", "lineage_root_id"),
+        Col("change_class", "change_class"),
+        *(Col(name, name) for name in overrides),
+        _user("auto_advance_overridden_by", "auto_advance_overridden_by"),
+        *_STAMPS,
+        _VERSION,
+        self_reference="parent_task_id",
+    )
+    artifacts = _record(
+        "spec_artifacts",
+        SpecArtifact,
+        schemas.BundleArtifact,
+        Col("task_id", "task_id"),
+        Col("seq", "seq"),
+        Col("kind", "kind"),
+        Col("artifact_class", "artifact_class"),
+        Col("slug", "slug"),
+        Col("shadow_repo_path", "shadow_repo_path"),
+        Col("content_sha256", "content_sha256"),
+        Col("blob_object_key", "blob_object_key"),
+        Col("created_by_actor_kind", "created_by_actor_kind"),
+        _user("created_by", "created_by_user_id"),
+        Col("auto_advanced", "auto_advanced"),
+        Col("auto_advanced_actor_kind", "auto_advanced_actor_kind"),
+        Col("created_at", "created_at", "time"),
+        children=(_PHASES,),
+    )
+    approvals = _record(
+        "spec_artifact_approvals",
+        SpecArtifactApproval,
+        schemas.BundleApproval,
+        Col("artifact_id", "artifact_id"),
+        Col("actor_kind", "actor_kind"),
+        _user("user", "user_id"),
+        Col("surface", "surface"),
+        Col("decided_at", "decided_at", "time"),
+    )
+    runs = _record(
+        "runs",
+        Run,
+        schemas.BundleRun,
+        Col("task_id", "task_id"),
+        Col("temporal_workflow_id", "temporal_workflow_id"),
+        Col("temporal_run_id", "temporal_run_id"),
+        Col("parent_run_id", "parent_run_id"),
+        Col("workflow", "workflow_id", "slug", "workflows"),
+        Col("workflow_version", "workflow_version"),
+        Col("workflow_profile", "workflow_profile"),
+        Col("status", "status"),
+        Col("current_node_key", "current_node_key"),
+        Col("state_object_key", "state_object_key"),
+        Col("started_at", "started_at", "time"),
+        Col("ended_at", "ended_at", "time"),
+        *_STAMPS,
+        self_reference="parent_run_id",
+    )
+    events = _record(
+        "run_events",
+        RunEvent,
+        schemas.BundleRunEvent,
+        Col("run_id", "run_id"),
+        Col("seq", "seq"),
+        Col("event_type", "event_type"),
+        Col("node_key", "node_key"),
+        Col("payload", "payload", "json"),
+        Col("payload_object_key", "payload_object_key"),
+        Col("occurred_at", "occurred_at", "time"),
+        order_by=("run_id", "seq"),
+    )
+    transitions = _record(
+        "phase_transitions",
+        PhaseTransition,
+        schemas.BundleTransition,
+        Col("task_id", "task_id"),
+        Col("run_id", "run_id"),
+        Col("from_phase", "from_phase"),
+        Col("to_phase", "to_phase"),
+        Col("gated_artifact_id", "gated_artifact_id"),
+        Col("auto_advanced", "auto_advanced"),
+        Col("auto_advance_basis", "auto_advance_basis"),
+        Col("actor_kind", "actor_kind"),
+        _user("actor", "actor_user_id"),
+        Col("occurred_at", "occurred_at", "time"),
+    )
+    decisions = _record(
+        "decisions",
+        Decision,
+        schemas.BundleDecision,
+        Col("decision_kind", "decision_kind"),
+        Col("subject_type", "subject_type"),
+        Col("subject_id", "subject_id"),
+        Col("outcome", "outcome"),
+        Col("reason", "reason"),
+        Col("actor_kind", "actor_kind"),
+        _user("actor", "actor_user_id"),
+        Col("surface", "surface"),
+        Col("run_id", "run_id"),
+        Col("prompt_object_key", "prompt_object_key"),
+        Col("reasoning", "reasoning"),
+        Col("research_object_key", "research_object_key"),
+        Col("occurred_at", "occurred_at", "time"),
+        pointer=("subject_type", "subject_id"),
+    )
+    evaluations = _record(
+        "pr_risk_evaluations",
+        risk_models.PrRiskEvaluation,
+        schemas.BundleEvaluation,
+        _repo(),
+        Col("pr_number", "pr_number"),
+        Col("base_sha", "base_sha"),
+        Col("head_sha", "head_sha"),
+        Col("change_stratum", "change_stratum"),
+        Col("routing_mode", "routing_mode"),
+        Col("stage_facts", "stage_facts", "json"),
+        Col("verdict", "verdict"),
+        Col("verdict_rule_version", "verdict_rule_version"),
+        Col("lineage_root_id", "lineage_root_id"),
+        Col("evaluated_at", "evaluated_at", "time"),
+    )
+    checkpoints = _record(
+        "module_review_checkpoints",
+        risk_models.ModuleReviewCheckpoint,
+        schemas.BundleCheckpoint,
+        _repo(),
+        Col("module_path", "module_path"),
+        Col("last_human_reviewed_sha", "last_human_reviewed_sha"),
+        _user("reviewed_by", "reviewed_by_user_id"),
+        Col("review_decision_id", "review_decision_id"),
+        Col("reviewed_at", "reviewed_at", "time"),
+    )
+    symbols = _record(
+        "dormant_symbol_registry",
+        risk_models.DormantSymbolRegistry,
+        schemas.BundleDormantSymbol,
+        _repo(),
+        Col("module_path", "module_path"),
+        Col("symbol", "symbol"),
+        Col("symbol_kind", "symbol_kind"),
+        Col("introduced_sha", "introduced_sha"),
+        Col("introduced_evaluation_id", "introduced_evaluation_id"),
+        Col("cleared_by_checkpoint_id", "cleared_by_checkpoint_id"),
+        Col("cleared_at", "cleared_at", "time"),
+        Col("created_at", "created_at", "time"),
+    )
+    grades = _record(
+        "pr_operator_grades",
+        risk_models.PrOperatorGrade,
+        schemas.BundleGrade,
+        Col("evaluation_id", "evaluation_id"),
+        Col("verdict", "verdict"),
+        Col("severity", "severity"),
+        Col("miss_tag", "miss_tag"),
+        _user("grader", "grader_user_id"),
+        Col("graded_at", "graded_at", "time"),
+    )
+    outcomes = _record(
+        "pr_grade_outcomes",
+        risk_models.PrGradeOutcome,
+        schemas.BundleGradeOutcome,
+        Col("grade_id", "grade_id"),
+        Col("outcome", "outcome"),
+        Col("observed_at", "observed_at", "time"),
+        Col("evidence_ref", "evidence_ref"),
+    )
+    strata = _record(
+        "stratum_calibration_state",
+        risk_models.StratumCalibrationState,
+        schemas.BundleStratumState,
+        _repo(),
+        Col("zone", "zone"),
+        Col("change_stratum", "change_stratum"),
+        Col("author_family", "author_family"),
+        Col("mode", "mode"),
+        Col("alpha", "alpha", "numeric"),
+        Col("n_min", "n_min"),
+        Col("n_observed", "n_observed"),
+        Col("graduated_at", "graduated_at", "time"),
+        Col("graduation_expires_at", "graduation_expires_at", "time"),
+        Col("graduation_decision_id", "graduation_decision_id"),
+        Col("breaker_tripped_at", "breaker_tripped_at", "time"),
+        Col("honeypot_frozen_at", "honeypot_frozen_at", "time"),
+        Col("canary_sample_rate", "canary_sample_rate", "numeric"),
+        Col("e_process_state", "e_process_state", "json"),
+        *_STAMPS,
+        _VERSION,
+    )
+    # The audit trail points at projects, runs and subjects without a foreign
+    # key (a record outlives the row it names), so those columns stay ids.
+    audit = RecordKind(
+        name="audit_events",
+        model=AuditEvent,
+        schema=schemas.BundleAuditEvent,
+        cols=(
+            _OWNER,
+            Col("project_id", "project_id"),
+            Col("event_type", "event_type"),
+            Col("actor_kind", "actor_kind"),
+            _user("actor", "actor_user_id"),
+            Col("actor_identity_id", "actor_identity_id", "plain", "user_identities"),
+            Col("surface", "surface"),
+            Col("subject_type", "subject_type"),
+            Col("subject_id", "subject_id"),
+            Col("details", "details", "json"),
+            Col("run_id", "run_id"),
+            Col("occurred_at", "occurred_at", "time"),
+        ),
+        natural_key=("id",),
+        excluded=dict(PROVENANCE),
+        # The import's own audit rows describe the destination database.
+        omitted=(("event_type", IMPORT_EVENT_TYPE),),
+        pointer=("subject_type", "subject_id"),
+    )
+    return (
+        tasks,
+        artifacts,
+        approvals,
+        runs,
+        events,
+        transitions,
+        decisions,
+        evaluations,
+        checkpoints,
+        symbols,
+        grades,
+        outcomes,
+        strata,
+        audit,
+    )
+
+
+RECORD_KINDS: Final[tuple[RecordKind, ...]] = _build_record_kinds()
+"""Every record kind, in the order a records bundle loads them."""
+
+_RECORDS_BY_NAME: Final[Mapping[str, RecordKind]] = MappingProxyType(
+    {kind.name: kind for kind in RECORD_KINDS}
+)
+
+RECORD_PENDING: Final[frozenset[str]] = frozenset()
+"""Record tables that no kind covers yet; empty, and a self-test keeps it empty."""
 
 NOT_EXPORTED: Final[Mapping[str, str]] = MappingProxyType({})
 """Tables that are deliberately never exported, each with its reason."""
@@ -698,10 +1049,14 @@ def kind_by_name(name: str) -> ExportKind:
     return _BY_NAME[name]
 
 
+def record_kind_by_name(name: str) -> RecordKind:
+    return _RECORDS_BY_NAME[name]
+
+
 def registered_tables() -> frozenset[str]:
-    """Every table a kind or a nested child covers."""
+    """Every table a kind or a nested child covers, definitions and records."""
     tables: set[str] = set()
-    for kind in DEFINITION_KINDS:
+    for kind in (*DEFINITION_KINDS, *RECORD_KINDS):
         tables.add(kind.table)
         tables.update(child.table for child in kind.children)
     return frozenset(tables)

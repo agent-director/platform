@@ -25,7 +25,9 @@ from agent_director_db.yamlio.registry import (
     ChildKind,
     Col,
     ExportKind,
+    Scope,
     allowlist,
+    writes_id,
 )
 from agent_director_db.yamlio.snapshot import Snapshot, key_text, render_kind
 
@@ -36,11 +38,12 @@ __all__ = [
     "build_plan",
     "conflict_error",
     "find_conflicts",
+    "resolve_column",
     "target_index",
 ]
 
 Key = tuple[object, ...]
-_JSON_RENDERS: Final = frozenset({"json"})
+_PASSED_THROUGH: Final = frozenset({"json", "plain", "time", "numeric"})
 
 
 def target_index(snapshot: Snapshot) -> dict[tuple[str, Key], str]:
@@ -144,13 +147,17 @@ def _resolve(
 ) -> object:
     if value is None:
         return None
-    if col.render in _JSON_RENDERS or col.render in ("plain", "time"):
+    if col.render in _PASSED_THROUGH:
         return value.value if isinstance(value, Enum) else value
     kind, key = _target_key(col, value, owner, project)
     found = resolver.lookup(kind, key)
     if found is None:
         raise _refuse(f"{label}: unresolved reference {col.bundle}")
     return found
+
+
+resolve_column = _resolve
+"""Resolve one exported value of ``col`` to the value the database stores."""
 
 
 def _canonical(model: Any, values: dict[str, Any], label: str) -> dict[str, Any]:
@@ -171,11 +178,13 @@ def _child_rows(
     owner: str | None,
     project: str | None,
     node_ids: Mapping[str, str],
+    scope: Scope,
 ) -> list[dict[str, Any]]:
-    cols = allowlist(child, DEFINITIONS_SCOPE)
+    cols = allowlist(child, scope)
     rows: list[dict[str, Any]] = []
     counters: dict[object, int] = defaultdict(int)
-    has_id = "id" in child.model.__table__.c
+    # A child whose id the bundle carries keeps it; any other gets a new one.
+    has_id = "id" in child.model.__table__.c and not writes_id(child.id_policy, scope)
     for index, item in enumerate(items):
         label = f"{parent_label}.{child.field}[{index}]"
         dumped = {cols[0].bundle: item} if child.scalar else item
@@ -219,6 +228,7 @@ def _plan_children(
     resolver: Resolver,
     owner: str | None,
     project: str | None,
+    scope: Scope,
 ) -> list[tuple[ChildKind, list[dict[str, Any]]]]:
     planned: list[tuple[ChildKind, list[dict[str, Any]]]] = []
     by_field: dict[str, list[dict[str, Any]]] = {}
@@ -233,43 +243,56 @@ def _plan_children(
             owner,
             project,
             node_ids,
+            scope,
         )
         by_field[child.field] = rows
         planned.append((child, rows))
     return planned
 
 
-def _require_id_rule(kind: ExportKind, model: BaseModel, label: str) -> None:
+def _id_not_allowed(scope: Scope) -> str:
+    if scope == DEFINITIONS_SCOPE:
+        return "id is not allowed in the definitions scope"
+    return "id is not allowed for this kind"
+
+
+def _require_id_rule(
+    kind: ExportKind, model: BaseModel, label: str, scope: Scope
+) -> None:
+    """A row carries its id exactly when the kind writes it in ``scope``."""
     identifier = getattr(model, "id", None)
-    if kind.id_policy == "always":
+    if writes_id(kind.id_policy, scope):
         if identifier is None:
             raise _refuse(f"{label}: id is required")
     elif identifier is not None:
-        raise _refuse(f"{label}: id is not allowed in the definitions scope")
+        raise _refuse(f"{label}: {_id_not_allowed(scope)}")
     for child in kind.children:
-        items = getattr(model, child.field, [])
         if child.scalar:
             continue
-        if any(getattr(item, "id", None) is not None for item in items):
-            raise _refuse(
-                f"{label}.{child.field}: id is not allowed in the definitions scope"
-            )
+        for position, item in enumerate(getattr(model, child.field, [])):
+            carried = getattr(item, "id", None)
+            if writes_id(child.id_policy, scope):
+                if carried is None:
+                    raise _refuse(f"{label}.{child.field}[{position}]: id is required")
+            elif carried is not None:
+                raise _refuse(f"{label}.{child.field}: {_id_not_allowed(scope)}")
 
 
 def _assign_ids(
-    parsed: Mapping[str, Sequence[BaseModel]],
+    parsed: Mapping[str, Sequence[BaseModel]], scope: Scope
 ) -> dict[tuple[str, Key], str]:
     index: dict[tuple[str, Key], str] = {}
+    seen_child_ids: dict[str, set[str]] = defaultdict(set)
     for kind in DEFINITION_KINDS:
         seen_ids: set[str] = set()
         for position, model in enumerate(parsed.get(kind.name, ())):
             label = f"{kind.name}[{position}]"
-            _require_id_rule(kind, model, label)
+            _require_id_rule(kind, model, label, scope)
             dumped = model.model_dump(by_alias=True)
             key = _key_of(kind, dumped)
             if (kind.name, key) in index:
                 raise _refuse(f"{label}: the natural key repeats an earlier row")
-            if kind.id_policy == "always":
+            if writes_id(kind.id_policy, scope):
                 identifier = str(dumped["id"])
                 if identifier in seen_ids:
                     raise _refuse(f"{label}: the id repeats an earlier row")
@@ -278,6 +301,16 @@ def _assign_ids(
                 identifier = make_id(prefix_for(kind.table))
             else:
                 identifier = ""
+            for child in kind.children:
+                if child.scalar or not writes_id(child.id_policy, scope):
+                    continue
+                for item in dumped[child.field]:
+                    child_id = str(item["id"])
+                    if child_id in seen_child_ids[child.table]:
+                        raise _refuse(
+                            f"{label}.{child.field}: the id repeats an earlier row"
+                        )
+                    seen_child_ids[child.table].add(child_id)
             index[(kind.name, key)] = identifier
     return index
 
@@ -285,14 +318,20 @@ def _assign_ids(
 def build_plan(
     parsed: Mapping[str, Sequence[BaseModel]],
     target: Mapping[tuple[str, Key], str] | None,
+    scope: Scope = DEFINITIONS_SCOPE,
 ) -> Plan:
     """Resolve and check every row; ``target`` (when given) resolves references the
-    bundle does not define."""
-    resolver = Resolver(_assign_ids(parsed), target)
+    bundle does not define.
+
+    In the records scope every row that has an id keeps the one the bundle
+    carries (a deployment, node or edge gets a new one, as they have no id in a
+    bundle); in the definitions scope only credentials do.
+    """
+    resolver = Resolver(_assign_ids(parsed, scope), target)
     rows: dict[str, list[PlannedRow]] = {}
     for kind in DEFINITION_KINDS:
         planned: list[PlannedRow] = []
-        columns = allowlist(kind, DEFINITIONS_SCOPE)
+        columns = allowlist(kind, scope)
         for position, model in enumerate(parsed.get(kind.name, ())):
             label = f"{kind.name}[{position}]"
             dumped = model.model_dump(by_alias=True)
@@ -311,7 +350,7 @@ def build_plan(
                 )
             values = _canonical(kind.model, values, label)
             children = _plan_children(
-                kind, dumped, values, label, resolver, owner, project
+                kind, dumped, values, label, resolver, owner, project, scope
             )
             planned.append(
                 PlannedRow(

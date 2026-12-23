@@ -31,6 +31,7 @@ from ruamel.yaml.scalarstring import (
 )
 
 __all__ = [
+    "Dumper",
     "Fields",
     "TreeStats",
     "dump_documents",
@@ -164,6 +165,32 @@ def dump_documents(records: Sequence[Mapping[str, object]]) -> bytes:
     return _dump(
         [record if isinstance(record, Fields) else Fields(record) for record in records]
     )
+
+
+class Dumper:
+    """The same canonical output as :func:`dump_documents`, with one emitter reused.
+
+    A records export writes one row at a time to measure each against the file
+    limits; building a fresh emitter for every row would dominate its run time.
+    The bytes of a list are exactly the bytes of its one-row lists joined, so a
+    file's size is the sum of its rows' sizes.
+    """
+
+    def __init__(self) -> None:
+        self._yaml = _build()
+
+    def dump(self, records: Sequence[Mapping[str, object]]) -> bytes:
+        stream = io.BytesIO()
+        self._yaml.dump(
+            _prepare(
+                [
+                    record if isinstance(record, Fields) else Fields(record)
+                    for record in records
+                ]
+            ),
+            stream,
+        )
+        return stream.getvalue()
 
 
 def dump_mapping(data: Mapping[str, object]) -> bytes:

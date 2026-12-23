@@ -5,6 +5,7 @@ Nothing here echoes a row: a database error carries the offending values in its
 ``DETAIL``, so only the SQLSTATE and the constraint and table names are used.
 """
 
+import re
 from typing import Final
 
 from sqlalchemy import Connection, text
@@ -15,6 +16,7 @@ from agent_director_db.yamlio.errors import ImportRejectCode, ImportRejected
 
 __all__ = [
     "DEADLOCK",
+    "FUTURE_TIME_MESSAGE",
     "LOCK_NOT_AVAILABLE",
     "principal_problem",
     "read_revision",
@@ -24,6 +26,10 @@ __all__ = [
 LOCK_NOT_AVAILABLE: Final = "55P03"
 DEADLOCK: Final = "40P01"
 _UNIQUE_VIOLATION: Final = "23505"
+_RAISE_EXCEPTION: Final = "P0001"
+FUTURE_TIME_MESSAGE: Final = "a record time is later than this database's clock"
+# The not-in-future triggers raise this with the table's name and no value.
+_FUTURE_TIME = re.compile(r"a time recorded in ([a-z0-9_]+) cannot be in the future")
 
 _PRINCIPAL = text(
     """
@@ -93,6 +99,12 @@ def translate_database_error(error: DBAPIError) -> Exception:
             f"conflict: the database refused a duplicate key{detail}",
             ImportRejectCode.CONFLICT,
         )
+    if state == _RAISE_EXCEPTION:
+        future = _FUTURE_TIME.fullmatch(getattr(diag, "message_primary", None) or "")
+        if future is not None:
+            return ImportRejected(
+                f"{FUTURE_TIME_MESSAGE} (table {future.group(1)})",
+            )
     return ImportRejected(
         f"the database refused the data with SQLSTATE {state or 'unknown'}{detail}"
     )

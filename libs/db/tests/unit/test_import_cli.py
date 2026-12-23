@@ -11,6 +11,7 @@ import pytest
 from _import_support import Signer, owner_engine, read_tree
 from _migration_support import DbEnv
 from fixtures.seed_definitions import seed_definitions
+from fixtures.seed_records import seed_records
 
 from agent_director_db import cli, locks
 from agent_director_db.engine import create_sync
@@ -286,3 +287,60 @@ def test_an_existing_tar_target_is_refused_before_anything_is_written(
     assert "ExportRefused: the output file already exists" in result.stderr
     assert not out.exists()
     assert tar.read_bytes() == b"keep"
+
+
+def test_include_records_needs_the_acknowledgement(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, _target = pair
+    out = tmp_path / "out"
+    result = _run(["export", "--out", str(out), "--include-records"], source.app)
+    assert result.returncode == 1
+    assert (
+        "ExportRefused: --include-records needs "
+        "--i-understand-records-contain-sensitive-data" in result.stderr
+    )
+    assert not out.exists()
+
+
+def test_a_records_bundle_warns_and_round_trips_through_the_binary(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, target = pair
+    seed_records(owner_engine(source.owner), 1)
+    signer = Signer(tmp_path)
+    bundle = tmp_path / "bundle"
+    ack = ["--include-records", "--i-understand-records-contain-sensitive-data"]
+    exported = _run(["export", "--out", str(bundle), *ack], _with_secret(source.app))
+    assert exported.returncode == 0, exported.stderr
+    assert cli.RECORDS_WARNING in exported.stderr
+    assert (bundle / "tasks.0001.yaml").is_file()
+    signer.sign_directory(bundle)
+    env = _with_secret(target.app)
+    keys = ["--trusted-keys", str(signer.trusted)]
+    dry = _run(["import", "--dir", str(bundle), *keys], env)
+    assert dry.returncode == 0, dry.stderr
+    digest = json.loads(dry.stdout)["role_grants_sha256"]
+    applied = _run(
+        [
+            "import",
+            "--dir",
+            str(bundle),
+            *keys,
+            "--apply",
+            "--allow-role-grants",
+            "--role-grants-sha256",
+            digest,
+        ],
+        env,
+    )
+    assert applied.returncode == 0, applied.stderr
+    assert json.loads(applied.stdout)["applied"] is True
+    again = tmp_path / "again"
+    second = _run(["export", "--out", str(again), *ack], env)
+    assert second.returncode == 0, second.stderr
+    first = read_tree(bundle)
+    first.pop("manifest.yaml.sig")
+    assert first == read_tree(again)
+    for result in (exported, dry, applied, second):
+        assert SENTINEL_VALUE not in result.stdout + result.stderr

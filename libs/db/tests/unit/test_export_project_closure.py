@@ -1,0 +1,493 @@
+"""``--project``: the rows a project's bundle carries, and nothing of another project."""
+
+import dataclasses
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from _import_support import (
+    Signer,
+    app_engine,
+    export_signed,
+    owner_engine,
+    read_tree,
+    rewrite_rows,
+)
+from _migration_support import DbEnv, scalar
+from fixtures.seed_records import RecordsInfo, seed_records
+from sqlalchemy import insert
+from sqlalchemy.orm import Session
+
+from agent_director_db.base import Base
+from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
+from agent_director_db.models.catalogue import Block
+from agent_director_db.models.identity import Project, User
+from agent_director_db.yamlio import ImportRejected
+from agent_director_db.yamlio.errors import ExportRefused
+from agent_director_db.yamlio.export import export_definitions
+from agent_director_db.yamlio.import_ import import_bundle
+from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
+from agent_director_db.yamlio.registry import DEFINITION_KINDS, RECORD_KINDS
+
+ACTOR = "tests@host"
+
+
+def _load(bundle: Path, name: str) -> list[Any]:
+    return yaml.safe_load((bundle / name).read_bytes())
+
+
+def _slugs(bundle: Path, kind: str, field: str = "slug") -> list[str]:
+    return sorted(row[field] for row in _load(bundle, f"{kind}.yaml"))
+
+
+def _record_rows(bundle: Path, kind: str) -> list[Any]:
+    return [
+        row
+        for path in sorted(bundle.glob(f"{kind}.[0-9][0-9][0-9][0-9].yaml"))
+        for row in yaml.safe_load(path.read_bytes())
+    ]
+
+
+def _seed(env: DbEnv) -> RecordsInfo:
+    """The records seed, and a block that only ``beta`` binds next to an agent both bind."""
+    info = seed_records(owner_engine(env.owner), 0)
+    owner = info.definitions.users["alice"]
+    beta = info.definitions.projects["beta"]
+    with Session(owner_engine(env.owner), expire_on_commit=False) as session:
+        block = Block(
+            owner_id=owner,
+            slug="beta-only",
+            name="Beta only",
+            block_kind="deterministic",
+            contract={"inputs": {}, "outputs": {}},
+            command=["make"],
+        )
+        session.add(block)
+        session.flush()
+        for entity, subject in (
+            ("blocks", block.id),
+            ("agents", info.definitions.definitions["reviewer"]),
+        ):
+            binding = BINDING_ENTITIES[entity]
+            values: dict[str, Any] = {
+                "owner_id": owner,
+                "project_id": beta,
+                "auto_created": False,
+                entity_column(binding.__tablename__): subject,
+            }
+            session.add(binding(**values))
+        session.commit()
+    return info
+
+
+def _export(
+    env: DbEnv, signer: Signer, directory: Path, project: str, **options: Any
+) -> Path:
+    return export_signed(app_engine(env), signer, directory, project=project, **options)
+
+
+def _apply(env: DbEnv, bundle: Path, signer: Signer, **options: Any) -> Any:
+    return import_bundle(
+        app_engine(env),
+        bundle,
+        apply=True,
+        allow_role_grants=True,
+        actor=ACTOR,
+        trusted_keys=signer.trusted,
+        **options,
+    )
+
+
+# --- What the closure holds -----------------------------------------------------------
+
+
+def test_a_project_bundle_holds_the_project_and_what_it_binds(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+    manifest = parse_manifest((bundle / "manifest.yaml").read_bytes())
+    assert manifest.project == "alice/alpha"
+    assert manifest.scope == "definitions"
+    assert manifest.kinds is None
+    assert _slugs(bundle, "projects") == ["alpha"]
+    assert _slugs(bundle, "repo_bindings") == ["app", "docs"]
+    blocks = _slugs(bundle, "blocks")
+    assert "ask" in blocks
+    assert "beta-only" not in blocks
+    # The shared agent comes with its model, and the model with its credential.
+    assert "reviewer" in _slugs(bundle, "agents")
+    assert "code-writer" in _slugs(bundle, "logical_models")
+    assert "model-key" in _slugs(bundle, "credentials")
+    # The project's own credential is there; the other project binds none.
+    assert any(row["project"] == "alpha" for row in _load(bundle, "credentials.yaml"))
+    assert {row["project"] for row in _load(bundle, "project_block_bindings.yaml")} == {
+        "alpha"
+    }
+    # The owner and the members come with every identity they have; nobody else.
+    assert _slugs(bundle, "users", "login") == ["alice", "bob", "carol"]
+    assert {row["user"] for row in _load(bundle, "user_identities.yaml")} == {
+        "alice",
+        "bob",
+        "carol",
+    }
+    for kind in RECORD_KINDS:
+        assert not list(bundle.glob(f"{kind.name}.*"))
+
+
+def test_a_project_bundle_follows_nested_workflows_and_overrides(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+    workflows = _slugs(bundle, "workflows")
+    assert {"a-parent", "z-child"} <= set(workflows)
+    # The override of a global agent brings its global target.
+    agents = _slugs(bundle, "agents")
+    assert ("custom-agent" in agents) == ("base-agent" in agents)
+
+
+def test_the_closure_ends_when_workflows_nest_each_other(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    info = _seed(source)
+    owner = info.definitions.users["alice"]
+    parent = info.definitions.definitions["a-parent"]
+    child = info.definitions.definitions["z-child"]
+    with owner_engine(source.owner).begin() as connection:
+        connection.execute(
+            insert(Base.metadata.tables["workflow_nodes"]),
+            [
+                {
+                    "id": "wnode-" + "q" * 24,
+                    "owner_id": owner,
+                    "workflow_id": child,
+                    "node_key": "back",
+                    "node_kind": "workflow",
+                    "child_workflow_id": parent,
+                }
+            ],
+        )
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+    assert {"a-parent", "z-child"} <= set(_slugs(bundle, "workflows"))
+
+
+def test_a_project_bundle_round_trips_byte_identically(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    first = _export(source, signer, tmp_path / "one", "alpha")
+    report = _apply(target, first, signer)
+    assert report.applied is True
+    second = tmp_path / "two"
+    export_definitions(app_engine(target), second, project="alice/alpha")
+    expected = read_tree(first)
+    expected.pop("manifest.yaml.sig")
+    assert expected == read_tree(second)
+    assert scalar(target.owner, "SELECT count(*) FROM projects") == 1
+
+
+def test_a_project_bundle_with_records_holds_only_that_projects_records(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    info = _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(
+        source, signer, tmp_path / "alpha", "alice/alpha", include_records=True
+    )
+    alpha, beta = info.projects["alpha"], info.projects["beta"]
+    manifest = parse_manifest((bundle / "manifest.yaml").read_bytes())
+    assert manifest.scope == "definitions+records"
+    assert manifest.project == "alice/alpha"
+    for kind in RECORD_KINDS:
+        rows = _record_rows(bundle, kind.name)
+        if kind.name == "audit_events":
+            # Only the project's own rows: not beta's, not the global one, and not
+            # the row the purge wrote for a project that no longer exists.
+            assert {row["project_id"] for row in rows} == {alpha.project}
+            continue
+        if kind.name == "decisions":
+            assert {row["project"] for row in rows} == {"alpha", None}
+            assert [row["id"] for row in rows if row["project"] is None] == [
+                info.global_decision
+            ]
+            continue
+        assert {row["project"] for row in rows} == {"alpha"}, kind.name
+    runs = {row["id"] for row in _record_rows(bundle, "runs")}
+    assert runs == set(alpha.runs)
+    assert runs.isdisjoint(beta.runs)
+    # The global decision's actor comes with it.
+    assert "carol" in _slugs(bundle, "users", "login")
+
+
+def test_a_project_records_bundle_round_trips_byte_identically(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    first = _export(source, signer, tmp_path / "one", "alpha", include_records=True)
+    report = _apply(target, first, signer)
+    assert report.applied is True
+    second = tmp_path / "two"
+    export_definitions(
+        app_engine(target), second, project="alice/alpha", include_records=True
+    )
+    expected = read_tree(first)
+    expected.pop("manifest.yaml.sig")
+    assert expected == read_tree(second)
+    assert scalar(target.owner, "SELECT count(*) FROM tasks") == 4
+    assert scalar(target.owner, "SELECT count(*) FROM projects") == 1
+
+
+def test_a_project_owned_by_an_existing_user_exports_by_reference_and_merges(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(
+        source, signer, tmp_path / "ref", "alpha", references_only_users=True
+    )
+    assert _load(bundle, "users.yaml") == []
+    assert _load(bundle, "user_identities.yaml") == []
+    with Session(owner_engine(target.owner)) as session:
+        session.add_all(
+            [
+                User(login=login, display_name=login)
+                for login in ("alice", "bob", "carol")
+            ]
+        )
+        session.commit()
+    report = import_bundle(
+        app_engine(target),
+        bundle,
+        merge=True,
+        actor=ACTOR,
+        trusted_keys=signer.trusted,
+    )
+    assert report.conflicts == []
+    applied = _apply(target, bundle, signer, merge=True)
+    assert applied.applied is True
+    assert scalar(target.owner, "SELECT count(*) FROM projects") == 1
+    assert scalar(target.owner, "SELECT count(*) FROM users") == 3
+
+
+def test_a_project_with_kinds_writes_only_those_kinds_of_the_closure(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    out = tmp_path / "out"
+    export_definitions(
+        app_engine(source), out, project="alpha", kinds=["agents", "projects"]
+    )
+    assert _slugs(out, "projects") == ["alpha"]
+    assert "reviewer" in _slugs(out, "agents")
+    assert "beta-only" not in _slugs(out, "agents")
+    for kind in DEFINITION_KINDS:
+        if kind.name not in ("agents", "projects"):
+            assert _load(out, f"{kind.name}.yaml") == [], kind.name
+    manifest = parse_manifest((out / "manifest.yaml").read_bytes())
+    assert manifest.kinds == ("agents", "projects")
+    assert manifest.project == "alice/alpha"
+
+
+# --- Naming the project ---------------------------------------------------------------
+
+
+def _second_alpha(env: DbEnv) -> None:
+    with Session(owner_engine(env.owner)) as session:
+        bob = session.query(User).filter_by(login="bob").one()
+        session.add(Project(owner_id=bob.id, slug="alpha", name="Bob's alpha"))
+        session.commit()
+
+
+def test_an_ambiguous_bare_slug_is_refused_with_the_owners(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    _second_alpha(source)
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(app_engine(source), tmp_path / "out", project="alpha")
+    assert str(error.value) == (
+        "more than one project has that slug; name it as <owner login>/<slug> with "
+        "one of the owners: alice, bob"
+    )
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_qualified_name_picks_one_of_two_projects_with_one_slug(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    _second_alpha(source)
+    bobs = tmp_path / "bobs"
+    export_definitions(app_engine(source), bobs, project="bob/alpha")
+    assert _load(bobs, "projects.yaml")[0]["owner"] == "bob"
+    assert [row["slug"] for row in _load(bobs, "projects.yaml")] == ["alpha"]
+    assert parse_manifest((bobs / "manifest.yaml").read_bytes()).project == "bob/alpha"
+    alices = tmp_path / "alices"
+    export_definitions(app_engine(source), alices, project="alice/alpha")
+    assert [row["owner"] for row in _load(alices, "projects.yaml")] == ["alice"]
+
+
+@pytest.mark.parametrize(
+    ("argument", "message"),
+    [
+        ("project-" + "a" * 24, "--project takes a project slug, never a project id"),
+        (
+            "alice/project-" + "a" * 24,
+            "--project takes a project slug, never a project id",
+        ),
+        ("nope", "no project matches --project"),
+        ("bob/beta", "no project matches --project"),
+        ("a/b/c", "--project takes <slug> or <owner login>/<slug>"),
+        ("/alpha", "--project takes <slug> or <owner login>/<slug>"),
+        ("alice/", "--project takes <slug> or <owner login>/<slug>"),
+    ],
+)
+def test_the_project_argument_is_a_slug_and_is_never_echoed(
+    argument: str, message: str, pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    _seed(source)
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(app_engine(source), tmp_path / "out", project=argument)
+    assert str(error.value) == message
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_hostile_project_argument_is_never_sql(pair: Any, tmp_path: Path) -> None:
+    source, _target = pair
+    _seed(source)
+    hostile = "x'; DROP TABLE users; --"
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(app_engine(source), tmp_path / "out", project=hostile)
+    assert str(error.value) == "no project matches --project"
+    assert scalar(source.owner, "SELECT count(*) FROM users") > 0
+
+
+# --- A bundle must match its claim ----------------------------------------------------
+
+
+def _claim(error: pytest.ExceptionInfo[ImportRejected], message: str) -> None:
+    assert error.value.code.value == "invalid"
+    assert str(error.value) == message
+
+
+def _records_closure(env: DbEnv, tmp_path: Path) -> tuple[Path, Signer]:
+    _seed(env)
+    signer = Signer(tmp_path)
+    return (
+        _export(env, signer, tmp_path / "alpha", "alpha", include_records=True),
+        signer,
+    )
+
+
+def _dry(target: DbEnv, bundle: Path, signer: Signer) -> Any:
+    return import_bundle(
+        app_engine(target), bundle, actor=ACTOR, trusted_keys=signer.trusted
+    )
+
+
+def test_a_whole_bundle_that_names_a_project_is_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "whole", include_records=True
+    )
+    manifest = parse_manifest((bundle / "manifest.yaml").read_bytes())
+    (bundle / "manifest.yaml").write_bytes(
+        emit_manifest(dataclasses.replace(manifest, project="alice/alpha"))
+    )
+    signer.sign_directory(bundle)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, "manifest: a row of projects is outside the named project")
+
+
+def test_a_record_of_another_project_is_refused(pair: Any, tmp_path: Path) -> None:
+    source, target = pair
+    bundle, signer = _records_closure(source, tmp_path)
+    rewrite_rows(
+        bundle,
+        signer,
+        "tasks.0001.yaml",
+        lambda rows: rows[0].update(project="beta"),
+    )
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, "manifest: a row of tasks is outside the named project")
+
+
+def test_an_audit_row_of_another_project_or_of_none_is_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha", include_records=True)
+    for replacement in (info.projects["beta"].project, None):
+        rewrite_rows(
+            bundle,
+            signer,
+            "audit_events.0001.yaml",
+            lambda rows, value=replacement: rows[0].update(project_id=value),
+        )
+        with pytest.raises(ImportRejected) as error:
+            _dry(target, bundle, signer)
+        _claim(error, "manifest: a row of audit_events is outside the named project")
+
+
+def test_a_project_less_decision_that_no_record_points_at_is_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _records_closure(source, tmp_path)
+
+    def edit(rows: list[Any]) -> None:
+        # A decision of the project becomes a project-less one nobody points at.
+        row = next(row for row in rows if row["project"] == "alpha")
+        row["project"] = None
+
+    rewrite_rows(bundle, signer, "decisions.0001.yaml", edit)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, "manifest: a row of decisions is outside the named project")
+
+
+def test_a_project_less_decision_pointed_at_only_by_another_one_is_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _records_closure(source, tmp_path)
+
+    def edit(rows: list[Any]) -> None:
+        first = next(row for row in rows if row["project"] is None)
+        extra = {**first, "id": "decision-" + "z" * (len(first["id"]) - 9)}
+        # The project's audit row reaches the first global decision; the first
+        # one reaches the extra one; nothing of the project reaches that one.
+        first["subject_type"] = "decisions"
+        first["subject_id"] = extra["id"]
+        rows.append(extra)
+
+    rewrite_rows(bundle, signer, "decisions.0001.yaml", edit)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, "manifest: a row of decisions is outside the named project")

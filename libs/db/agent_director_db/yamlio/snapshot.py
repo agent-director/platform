@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Connection, select
@@ -18,9 +19,11 @@ from agent_director_db.yamlio.emit import Fields
 from agent_director_db.yamlio.registry import (
     DEFINITION_KINDS,
     DEFINITIONS_SCOPE,
+    RECORDS_SCOPE,
     ChildKind,
     Col,
     ExportKind,
+    RecordKind,
     Scope,
     allowlist,
 )
@@ -33,6 +36,7 @@ __all__ = [
     "natural_key",
     "read_snapshot",
     "render_kind",
+    "render_record",
     "sort_bytes",
 ]
 
@@ -119,6 +123,9 @@ def _render_value(col: Col, value: object, snapshot: Snapshot) -> object:
         case "time":
             assert isinstance(value, datetime)
             return format_time(value)
+        case "numeric":
+            assert isinstance(value, Decimal)
+            return format(value, "f")
         case "login":
             assert col.target is not None
             return snapshot.row("users", str(value))["login"]
@@ -170,6 +177,26 @@ def _render_children(
         else:
             written[child.field] = [Fields(item) for _, item in items]
     return written
+
+
+def render_record(
+    kind: RecordKind, row: Row, children: Sequence[Row], snapshot: Snapshot
+) -> Fields:
+    """Render one record row, with its nested rows, in the records scope.
+
+    ``children`` are the rows of the kind's one nested table that belong to
+    ``row``. References to definitions resolve against ``snapshot``.
+    """
+    fields = Fields(_render_cols(allowlist(kind, RECORDS_SCOPE), row, snapshot))
+    for child in kind.children:
+        cols = allowlist(child, RECORDS_SCOPE)
+        items = []
+        for child_row in children:
+            rendered = _render_cols(cols, child_row, snapshot)
+            items.append((_order_key(child, rendered, child_row), rendered))
+        items.sort(key=lambda item: item[0])
+        fields[child.field] = [Fields(item) for _, item in items]
+    return fields
 
 
 @dataclass(frozen=True)

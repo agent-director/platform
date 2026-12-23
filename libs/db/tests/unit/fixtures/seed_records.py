@@ -1,0 +1,534 @@
+"""A dataset of records on top of the definitions seed.
+
+``seed_records`` calls ``seed_definitions`` and then adds, for two projects
+(``alpha`` and ``beta``, both owned by ``alice``), a row of every record kind:
+tasks with lineage, artifacts with phases, approvals by a human and by a virtual
+developer, transitions including a graduated publish, runs with a fork parent and
+events, decisions (one with no project), audit rows (one written by the purge
+function for a project that no longer exists), risk evaluations, a cleared and an
+active dormant symbol, grades with an outcome, and calibration state with a
+graduation. The order in which independent rows are inserted depends on
+``order_seed``, so two databases built from different seeds hold the same data in a
+different physical layout.
+"""
+
+import random
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import Engine, insert, select, text
+
+from agent_director_db.base import Base
+from agent_director_db.ids import make_id
+from fixtures.seed_definitions import SeedInfo, seed_definitions
+
+PURGE_REASON = "seed: project retired"
+
+
+@dataclass
+class ProjectRecords:
+    """The ids of one project's records, by role."""
+
+    project: str
+    owner: str
+    repo: str
+    tasks: list[str] = field(default_factory=list)
+    artifacts: list[str] = field(default_factory=list)
+    runs: list[str] = field(default_factory=list)
+    decisions: list[str] = field(default_factory=list)
+    evaluation: str = ""
+    checkpoint: str = ""
+    grades: list[str] = field(default_factory=list)
+    stratum: str = ""
+
+
+@dataclass
+class RecordsInfo:
+    definitions: SeedInfo
+    projects: dict[str, ProjectRecords]
+    global_decision: str
+    purged_project: str
+
+
+def _table(name: str) -> Any:
+    return Base.metadata.tables[name]
+
+
+def _insert(
+    connection: Any, order: random.Random, table: str, rows: list[dict[str, Any]]
+) -> None:
+    """Insert ``rows`` in a shuffled order (a parent must not be in the same batch
+    as a child that needs it; the caller batches by level)."""
+    shuffled = list(rows)
+    order.shuffle(shuffled)
+    for row in shuffled:
+        # One statement per row: the rows of a batch name different columns.
+        connection.execute(insert(_table(table)).values(**row))
+
+
+def seed_records(engine: Engine, order_seed: int = 0) -> RecordsInfo:
+    """Insert the definitions seed, then the records, as the owner role."""
+    order = random.Random(order_seed)
+    definitions = seed_definitions(engine, order_seed)
+    now = datetime.now(UTC)
+    users = definitions.users
+    alice, bob, carol = users["alice"], users["bob"], users["carol"]
+    projects: dict[str, ProjectRecords] = {}
+    with engine.begin() as connection:
+        repo_ids = {
+            (row.project_id, row.slug): row.id
+            for row in connection.execute(
+                select(
+                    _table("repo_bindings").c.id,
+                    _table("repo_bindings").c.project_id,
+                    _table("repo_bindings").c.slug,
+                )
+            )
+        }
+        identity = connection.execute(
+            select(_table("user_identities").c.id).where(
+                _table("user_identities").c.surface == "slack"
+            )
+        ).scalar_one()
+        workflow = definitions.definitions["a-parent"]
+        for name, repo_slug in (("alpha", "app"), ("beta", "tool")):
+            project = definitions.projects[name]
+            projects[name] = ProjectRecords(
+                project, alice, repo_ids[(project, repo_slug)]
+            )
+        for name, records in projects.items():
+            _seed_project(
+                connection, order, records, name, workflow, alice, bob, carol, now
+            )
+        global_decision = make_id("decision")
+        _insert(
+            connection,
+            order,
+            "decisions",
+            [
+                {
+                    "id": global_decision,
+                    "owner_id": alice,
+                    "project_id": None,
+                    "decision_kind": "definition_proposal",
+                    "subject_type": "agents",
+                    "subject_id": definitions.definitions["reviewer"],
+                    "outcome": "accept",
+                    "reason": "A global decision that a project's audit row points at.",
+                    "actor_kind": "human",
+                    "actor_user_id": carol,
+                    "surface": "cli",
+                }
+            ],
+        )
+        alpha = projects["alpha"]
+        audit = [
+            {
+                "id": make_id("audit"),
+                "owner_id": alice,
+                "project_id": alpha.project,
+                "event_type": "test.pointer",
+                "actor_kind": "human",
+                "actor_user_id": alice,
+                "actor_identity_id": identity,
+                "surface": "ui",
+                "subject_type": "decisions",
+                "subject_id": global_decision,
+                "details": {"note": "points at a decision that has no project"},
+                "run_id": alpha.runs[0],
+            },
+            {
+                "id": make_id("audit"),
+                "owner_id": alice,
+                "project_id": None,
+                "event_type": "test.global",
+                "actor_kind": "system",
+                "surface": "api",
+                "details": dict[str, Any](),
+            },
+            {
+                "id": make_id("audit"),
+                "owner_id": alice,
+                "project_id": projects["beta"].project,
+                "event_type": "test.beta",
+                "actor_kind": "system",
+                "surface": "api",
+                "subject_type": "tasks",
+                "subject_id": projects["beta"].tasks[0],
+                "details": {"other": "project"},
+            },
+        ]
+        _insert(connection, order, "audit_events", audit)
+        purged = _purge_a_project(connection, alice)
+    return RecordsInfo(definitions, projects, global_decision, purged)
+
+
+def _purge_a_project(connection: Any, owner: str) -> str:
+    """Archive a throwaway project and purge it: its audit row outlives it."""
+    project = make_id("project")
+    connection.execute(
+        insert(_table("projects")),
+        [{"id": project, "owner_id": owner, "slug": "delta", "name": "Delta"}],
+    )
+    connection.execute(
+        text(
+            "UPDATE projects SET state = 'archived', archived_at = now() WHERE id = :p"
+        ),
+        {"p": project},
+    )
+    connection.execute(
+        text("SELECT public.agent_director_purge_project(:p, :r, :a)"),
+        {"p": project, "r": PURGE_REASON, "a": make_id("audit")},
+    )
+    return project
+
+
+def _seed_project(
+    connection: Any,
+    order: random.Random,
+    records: ProjectRecords,
+    name: str,
+    workflow: str,
+    alice: str,
+    bob: str,
+    carol: str,
+    now: datetime,
+) -> None:
+    base = {"owner_id": records.owner, "project_id": records.project}
+
+    def rows(table: str, items: list[dict[str, Any]]) -> None:
+        _insert(connection, order, table, [{**base, **item} for item in items])
+
+    # Tasks: two roots, a child and a grandchild, inserted level by level.
+    root, other, child, grandchild = (make_id("task") for _ in range(4))
+    common = {"task_origin": "operator", "workflow_profile": "full"}
+    rows(
+        "tasks",
+        [
+            {"id": root, "title": f"{name} root", "lineage_root_id": root, **common},
+            {"id": other, "title": f"{name} other", "lineage_root_id": other, **common},
+        ],
+    )
+    rows(
+        "tasks",
+        [
+            {
+                "id": child,
+                "title": f"{name} child",
+                "parent_task_id": root,
+                "lineage_root_id": root,
+                "change_class": "structural",
+                "auto_advance_questions_to_research_override": True,
+                "auto_advance_overridden_by": alice,
+                **common,
+            }
+        ],
+    )
+    rows(
+        "tasks",
+        [
+            {
+                "id": grandchild,
+                "title": f"{name} grandchild",
+                "parent_task_id": child,
+                "lineage_root_id": root,
+                **common,
+            }
+        ],
+    )
+    records.tasks = [root, other, child, grandchild]
+
+    # Artifacts: a questions artifact, an outline with two phases (positions with a
+    # gap) and one advanced past automatically.
+    def artifact(
+        task: str, seq: int, kind: str, slug: str, **more: Any
+    ) -> dict[str, Any]:
+        return {
+            "id": make_id("artifact"),
+            "task_id": task,
+            "seq": seq,
+            "kind": kind,
+            "artifact_class": "result",
+            "slug": slug,
+            "shadow_repo_path": f"{task}/{seq:02d}-{kind}-{slug}.md",
+            "content_sha256": "a" * 64,
+            "created_by_actor_kind": "system",
+            **more,
+        }
+
+    questions = artifact(
+        root, 1, "questions", "q", auto_advanced=True, auto_advanced_actor_kind="system"
+    )
+    outline = artifact(
+        root, 2, "outline", "o", created_by_actor_kind="human", created_by_user_id=carol
+    )
+    rows("spec_artifacts", [questions, outline])
+    records.artifacts = [questions["id"], outline["id"]]
+    rows(
+        "spec_artifact_phases",
+        [
+            {
+                "artifact_id": outline["id"],
+                "position": 0,
+                "change_class": "structural",
+                "door_class": "expand",
+            },
+            {
+                "artifact_id": outline["id"],
+                "position": 3,
+                "change_class": "behavioral",
+                "door_class": "contract",
+            },
+        ],
+    )
+    rows(
+        "spec_artifact_approvals",
+        [
+            {
+                "id": make_id("approval"),
+                "artifact_id": outline["id"],
+                "actor_kind": "human",
+                "user_id": carol,
+                "surface": "ui",
+            },
+            {
+                "id": make_id("approval"),
+                "artifact_id": outline["id"],
+                "actor_kind": "virtual_developer",
+                "surface": "api",
+            },
+        ],
+    )
+
+    # Runs: a run and a fork of it.
+    first, forked = make_id("run"), make_id("run")
+    ended = now - timedelta(days=3)
+
+    def run(identifier: str, **more: Any) -> dict[str, Any]:
+        return {
+            "id": identifier,
+            "temporal_workflow_id": f"wf-{identifier}",
+            "temporal_run_id": f"tr-{identifier}",
+            "status": "succeeded",
+            "ended_at": ended,
+            **more,
+        }
+
+    rows(
+        "runs",
+        [run(first, task_id=root, workflow_id=workflow, workflow_version=1)],
+    )
+    rows("runs", [run(forked, parent_run_id=first, status="failed")])
+    records.runs = [first, forked]
+    rows(
+        "run_events",
+        [
+            {
+                "id": make_id("event"),
+                "run_id": run_id,
+                "seq": seq,
+                "event_type": "node.started",
+                "payload": {"n": seq, "text": "multi\nline  "},
+            }
+            for run_id in (first, forked)
+            for seq in (1, 2, 3)
+        ],
+    )
+    rows(
+        "phase_transitions",
+        [
+            {
+                "id": make_id("transition"),
+                "task_id": root,
+                "run_id": first,
+                "from_phase": "questions",
+                "to_phase": "research",
+                "gated_artifact_id": questions["id"],
+                "actor_kind": "system",
+            },
+            {
+                "id": make_id("transition"),
+                "task_id": root,
+                "from_phase": "implement",
+                "to_phase": "publish",
+                "auto_advanced": True,
+                "auto_advance_basis": "graduation_6_7b",
+                "actor_kind": "system",
+            },
+        ],
+    )
+
+    # Decisions: a plain one, a human module-review approval, and the human
+    # graduation decision of a calibration row (the decision names the row).
+    plain = make_id("decision")
+    review = make_id("decision")
+    stratum = make_id("stratum")
+    graduated = now - timedelta(seconds=30)
+    graduation = make_id("decision")
+    rows(
+        "decisions",
+        [
+            {
+                "id": plain,
+                "decision_kind": "task_arbitration",
+                "subject_type": "tasks",
+                "subject_id": root,
+                "outcome": "accept",
+                "reason": "Arbitrated.",
+                "actor_kind": "system",
+                "surface": "api",
+                "run_id": first,
+            },
+            {
+                "id": review,
+                "decision_kind": "module_review_approval",
+                "subject_type": "repo_bindings",
+                "subject_id": records.repo,
+                "outcome": "accept",
+                "reason": "Reviewed.",
+                "actor_kind": "human",
+                "actor_user_id": carol,
+                "surface": "ui",
+            },
+            {
+                "id": graduation,
+                "decision_kind": "stratum_graduation",
+                "subject_type": "stratum_calibration_state",
+                "subject_id": stratum,
+                "outcome": "accept",
+                "reason": "Graduated.",
+                "actor_kind": "human",
+                "actor_user_id": alice,
+                "surface": "ui",
+                "occurred_at": graduated - timedelta(hours=1),
+            },
+        ],
+    )
+    records.decisions = [plain, review, graduation]
+
+    # Risk records.
+    evaluation = make_id("riskeval")
+    rows(
+        "pr_risk_evaluations",
+        [
+            {
+                "id": evaluation,
+                "repo_binding_id": records.repo,
+                "pr_number": 7,
+                "base_sha": "a" * 40,
+                "head_sha": "b" * 64,
+                "change_stratum": "behavioral",
+                "routing_mode": "SHADOW",
+                # The canonical form the write path stores: absent stages are null.
+                "stage_facts": {
+                    "stage0": {"touches_auth": True, "files": 3},
+                    "stage1": None,
+                    "stage1_5": None,
+                    "stage2": None,
+                },
+                "verdict": "review",
+                "verdict_rule_version": "v1",
+                "lineage_root_id": root,
+            }
+        ],
+    )
+    records.evaluation = evaluation
+    checkpoint = make_id("chkpt")
+    rows(
+        "module_review_checkpoints",
+        [
+            {
+                "id": checkpoint,
+                "repo_binding_id": records.repo,
+                "module_path": "src/a",
+                "last_human_reviewed_sha": "c" * 40,
+                "reviewed_by_user_id": carol,
+                "review_decision_id": review,
+            }
+        ],
+    )
+    records.checkpoint = checkpoint
+    rows(
+        "dormant_symbol_registry",
+        [
+            {
+                "id": make_id("symbol"),
+                "repo_binding_id": records.repo,
+                "module_path": "src/a",
+                "symbol": symbol,
+                "symbol_kind": "function",
+                "introduced_sha": "d" * 40,
+                "introduced_evaluation_id": evaluation,
+                **(
+                    {"cleared_by_checkpoint_id": checkpoint, "cleared_at": now}
+                    if cleared
+                    else {}
+                ),
+            }
+            for symbol, cleared in (("kept", False), ("done", True))
+        ],
+    )
+    review_grade, allow_grade = make_id("grade"), make_id("grade")
+    rows(
+        "pr_operator_grades",
+        [
+            {
+                "id": review_grade,
+                "evaluation_id": evaluation,
+                "verdict": "REVIEW_IN_FUTURE",
+                "severity": "tweak",
+                "miss_tag": "subtle_bug",
+                "grader_user_id": carol,
+            },
+            {
+                "id": allow_grade,
+                "evaluation_id": evaluation,
+                "verdict": "ALLOW_IN_FUTURE",
+                "grader_user_id": bob,
+            },
+        ],
+    )
+    records.grades = [review_grade, allow_grade]
+    rows(
+        "pr_grade_outcomes",
+        [
+            {
+                "id": make_id("outcome"),
+                "grade_id": review_grade,
+                "outcome": "revert",
+                "evidence_ref": "revert of the change",
+            }
+        ],
+    )
+    rows(
+        "stratum_calibration_state",
+        [
+            {
+                "id": stratum,
+                "repo_binding_id": records.repo,
+                "zone": "core",
+                "change_stratum": "behavioral",
+                "author_family": "agent-a",
+                "mode": "GRADUATED_AUTO_MERGE",
+                "alpha": "0.1000",
+                "n_min": 30,
+                "n_observed": 41,
+                "graduated_at": graduated,
+                "graduation_expires_at": graduated + timedelta(days=30),
+                "graduation_decision_id": graduation,
+                "canary_sample_rate": "0.250",
+                "e_process_state": {"wealth": 1.5, "history": [1, 2]},
+            },
+            {
+                "id": make_id("stratum"),
+                "repo_binding_id": records.repo,
+                "zone": "docs",
+                "change_stratum": "structural",
+                "author_family": "agent-a",
+                "alpha": "0.0500",
+                "n_min": 10,
+            },
+        ],
+    )
+    records.stratum = stratum

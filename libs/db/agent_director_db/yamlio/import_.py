@@ -13,6 +13,11 @@ order of checks is fixed:
    in a documented order, then re-checks everything under them and inserts in one
    transaction.
 
+A bundle in the records scope takes ``_read_records_bundle``: it is read in two
+passes (see ``records``), imports only into an empty database, and an apply takes
+``LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`` right after the advisory lock so
+no row can arrive while the emptiness check and the inserts run.
+
 Lock order of an apply (every row lock is taken after ``SET LOCAL lock_timeout``
 with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 
@@ -42,10 +47,11 @@ from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, Table, insert, text
+from sqlalchemy import Connection, Engine, Table, exists, insert, select, text
 from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import migrate
+from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from agent_director_db.locks import (
     MIGRATION_LOCK_KEY,
@@ -66,21 +72,30 @@ from agent_director_db.yamlio.grants import (
     role_grants_sha256,
 )
 from agent_director_db.yamlio.guards import (
+    FUTURE_TIME_MESSAGE,
     principal_problem,
     read_revision,
     translate_database_error,
 )
 from agent_director_db.yamlio.load import (
     DEFINITIONS_CAPS,
+    RECORDS_CAPS,
+    Budget,
+    Caps,
     load_document,
     open_bundle,
+    read_members,
     sha256_hex,
 )
 from agent_director_db.yamlio.manifest import (
     Manifest,
     check_claims,
+    check_manifest,
     check_project_claim,
+    definition_files,
+    member_order,
     parse_manifest,
+    record_files,
 )
 from agent_director_db.yamlio.plan import (
     Plan,
@@ -89,7 +104,11 @@ from agent_director_db.yamlio.plan import (
     find_conflicts,
     target_index,
 )
-from agent_director_db.yamlio.registry import DEFINITION_KINDS
+from agent_director_db.yamlio.records import RecordImport
+from agent_director_db.yamlio.registry import (
+    DEFINITION_KINDS,
+    RECORDS_SCOPE,
+)
 from agent_director_db.yamlio.schemas import validate_rows
 from agent_director_db.yamlio.signing import (
     SignerInfo,
@@ -154,6 +173,10 @@ class _Bundle:
     signature: SignatureState
     signer: SignerInfo | None
     models: dict[str, list[BaseModel]]
+    # Set for a records bundle: the definitions plan (every id kept, nothing
+    # resolved against the target) and the record files, already read once.
+    plan: Plan | None = None
+    records: RecordImport | None = None
 
 
 def import_bundle(
@@ -258,12 +281,73 @@ def _rows_of(document: Any, name: str) -> list[Any]:
     return document
 
 
+def _read_records_bundle(
+    source: Path,
+    options: _Options,
+    manifest: Manifest,
+    manifest_bytes: bytes,
+    state: SignatureState,
+    signer: SignerInfo | None,
+) -> _Bundle:
+    """Pass one over a records bundle: the definitions, then every record file.
+
+    The manifest alone is checked first: a merge, a file set with a gap and a
+    narrowed records bundle are refused before a member is read. The records
+    limits (2,000 members, 20 GiB) apply only when the signature verified against
+    a trusted key; an unverified bundle is held to the definitions limits, a dry
+    run included.
+    """
+    if options.merge:
+        raise ImportRejected(
+            "a records bundle imports only into an empty database; --merge is not "
+            "allowed with it"
+        )
+    check_manifest(manifest)
+    files = record_files(manifest)
+    caps: Caps = RECORDS_CAPS if state == "valid" else DEFINITIONS_CAPS
+    digest = sha256_hex(manifest_bytes)
+    # One budget for every read of this pass, rescans included, and one required
+    # archive order, so the whole of pass one decompresses an archive a bounded
+    # number of times and never more than the caps allow in total.
+    budget = Budget(caps)
+    order = member_order(manifest)
+    documents: dict[str, list[Any]] = {}
+    for name, data in read_members(
+        source,
+        caps,
+        sorted(definition_files()),
+        manifest_sha256=digest,
+        budget=budget,
+        order=order,
+    ):
+        if sha256_hex(data) != manifest.files[name]:
+            raise ImportRejected(
+                f"sha256 mismatch: {name}", ImportRejectCode.HASH_MISMATCH
+            )
+        documents[name] = _rows_of(load_document(data, caps), name)
+    check_claims(manifest, documents)
+    models: dict[str, list[BaseModel]] = {}
+    for kind in DEFINITION_KINDS:
+        models[kind.name] = list(
+            validate_rows(kind.name, kind.schema, documents[kind.file])
+        )
+    check_project_claim(manifest, models)
+    plan = build_plan(models, None, RECORDS_SCOPE)
+    records = RecordImport(source, caps, manifest, digest, files, plan)
+    records.scan(budget, order)
+    return _Bundle(manifest, digest, state, signer, models, plan, records)
+
+
 def _read_bundle(source: Path, options: _Options) -> _Bundle:
     reader = open_bundle(source, DEFINITIONS_CAPS)
     try:
         manifest_bytes, signature_bytes = reader.head()
         state, signer = _check_signature(manifest_bytes, signature_bytes, options)
         manifest = parse_manifest(manifest_bytes)
+        if manifest.scope == RECORDS_SCOPE:
+            return _read_records_bundle(
+                source, options, manifest, manifest_bytes, state, signer
+            )
         documents: dict[str, list[Any]] = {}
         for name, data in reader.members():
             expected = manifest.files.get(name)
@@ -331,6 +415,61 @@ def _plan_and_grants(
     return plan, conflicts, grants, existing
 
 
+def _non_empty_tables(connection: Connection) -> list[str]:
+    """The name of every platform table that holds a row, sorted.
+
+    The set of tables is the ORM metadata's, so a table added by a later
+    revision is checked without anyone listing it.
+    """
+    return sorted(
+        table.name
+        for table in Base.metadata.tables.values()
+        if connection.execute(select(exists().select_from(table))).scalar_one()
+    )
+
+
+def _empty_target_conflicts(connection: Connection) -> list[str]:
+    return [f"{name}: target not empty" for name in _non_empty_tables(connection)]
+
+
+def _future_time_conflicts(connection: Connection, bundle: _Bundle) -> list[str]:
+    """The tables whose latest recorded time is later than this database's clock.
+
+    The write path refuses such a time (a trigger on each of these columns), so a
+    dry run says so too. It compares the latest time of each of those columns in
+    the bundle with the target's ``now()`` and names only the table.
+    """
+    latest: dict[str, datetime] = (
+        {} if bundle.records is None else dict(bundle.records.latest)
+    )
+    attested = [
+        row.override_attested_at
+        for row in bundle.models.get("project_risk_profiles", [])
+        if getattr(row, "override_attested_at", None) is not None
+    ]
+    if attested:
+        latest["project_risk_profiles"] = max(attested)
+    if not latest:
+        return []
+    now = connection.execute(text("SELECT now()")).scalar_one()
+    return [
+        f"{table}: {FUTURE_TIME_MESSAGE}"
+        for table, newest in sorted(latest.items())
+        if newest > now
+    ]
+
+
+def _records_plan(bundle: _Bundle) -> tuple[Plan, list[dict[str, Any]], dict[str, int]]:
+    """The plan, the role grants and the row counts of a records bundle.
+
+    A records bundle goes only into an empty database, so its grants are those of
+    the whole bundle: nothing in the target changes what a row confers.
+    """
+    assert bundle.plan is not None and bundle.records is not None
+    grants = compute_role_grants(bundle.plan, Snapshot(), frozenset())
+    return bundle.plan, grants, {**bundle.plan.counts(), **bundle.records.counts}
+
+
 def _dry_run(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
     with engine.connect() as raw:
         connection = raw.execution_options(
@@ -338,9 +477,24 @@ def _dry_run(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport
         )
         _require_principal(connection)
         _require_head(connection, bundle.manifest)
+        if bundle.records is not None:
+            conflicts = _empty_target_conflicts(connection)
+            conflicts += _future_time_conflicts(connection, bundle)
+            connection.rollback()
+            _plan, grants, counts = _records_plan(bundle)
+            return ImportReport(
+                counts,
+                conflicts,
+                grants,
+                role_grants_sha256(grants),
+                bundle.signature,
+                False,
+            )
         snapshot = read_snapshot(connection)
+        future = _future_time_conflicts(connection, bundle)
         connection.rollback()
     plan, conflicts, grants, _ = _plan_and_grants(bundle, options, snapshot)
+    conflicts = [*conflicts, *future]
     return ImportReport(
         plan.counts(),
         conflicts,
@@ -427,6 +581,21 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
     return bool(users or credentials or integrations)
 
 
+def _lock_empty_target(connection: Connection) -> list[str]:
+    """Hold off every writer, then report the tables that are not empty.
+
+    "The database is empty" is checked, so it must be true until the commit. Every
+    table has an ``owner_id`` that references ``users`` (a registry self-test
+    asserts it), so a row can reach an empty database only after a user row is
+    inserted, and ``SHARE ROW EXCLUSIVE`` on ``users`` makes that insert wait: a
+    writer that holds an uncommitted user makes this lock wait for it, and the
+    check that follows sees its row. The migration advisory lock is already
+    held, so no migration or second import runs.
+    """
+    connection.execute(text("LOCK TABLE public.users IN SHARE ROW EXCLUSIVE MODE"))
+    return _empty_target_conflicts(connection)
+
+
 def _apply_locked(
     connection: Connection, bundle: _Bundle, options: _Options
 ) -> ImportReport:
@@ -436,14 +605,22 @@ def _apply_locked(
     )
     _require_head(connection, bundle.manifest)
 
-    held: set[str] = set()
-    for _ in range(_LOCK_PASSES):
-        snapshot = read_snapshot(connection)
-        plan, conflicts, grants, existing = _plan_and_grants(bundle, options, snapshot)
-        if not _lock_rows(connection, lock_targets(plan, snapshot, existing), held):
-            break
+    if bundle.records is not None:
+        plan, grants, _counts = _records_plan(bundle)
+        conflicts = _lock_empty_target(connection)
     else:
-        raise LockConflict("the rows to lock kept changing; nothing was written, retry")
+        held: set[str] = set()
+        for _ in range(_LOCK_PASSES):
+            snapshot = read_snapshot(connection)
+            plan, conflicts, grants, existing = _plan_and_grants(
+                bundle, options, snapshot
+            )
+            if not _lock_rows(connection, lock_targets(plan, snapshot, existing), held):
+                break
+        else:
+            raise LockConflict(
+                "the rows to lock kept changing; nothing was written, retry"
+            )
 
     if conflicts:
         raise conflict_error(conflicts)
@@ -465,14 +642,15 @@ def _apply_locked(
 
     batch = make_id("import")
     now = datetime.now(UTC)
-    _insert_plan(
-        connection,
-        plan,
-        {"origin": "import", "import_batch_id": batch, "imported_at": now},
-    )
+    provenance = {"origin": "import", "import_batch_id": batch, "imported_at": now}
+    _insert_plan(connection, plan, provenance)
+    counts = plan.counts()
+    if bundle.records is not None:
+        bundle.records.insert(connection, provenance)
+        counts = {**counts, **bundle.records.counts}
     _write_audit(connection, plan, bundle, options, batch, grants)
     connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
-    report = ImportReport(plan.counts(), [], grants, digest, bundle.signature, True)
+    report = ImportReport(counts, [], grants, digest, bundle.signature, True)
     if options.before_commit is not None:
         try:
             options.before_commit(connection, copy.deepcopy(report))

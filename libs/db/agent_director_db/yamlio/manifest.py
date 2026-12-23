@@ -17,7 +17,13 @@ from pydantic import BaseModel
 from agent_director_db.yamlio.emit import Fields, dump_mapping
 from agent_director_db.yamlio.errors import ImportRejected
 from agent_director_db.yamlio.load import MEMBER_NAME, load_document
-from agent_director_db.yamlio.registry import DEFINITION_KINDS, ExportKind
+from agent_director_db.yamlio.registry import (
+    DEFINITION_KINDS,
+    DEFINITIONS_SCOPE,
+    RECORD_KINDS,
+    RECORDS_SCOPE,
+    ExportKind,
+)
 
 __all__ = [
     "FORMAT_VERSION",
@@ -25,13 +31,18 @@ __all__ = [
     "Manifest",
     "check_claims",
     "check_kind_options",
+    "check_manifest",
+    "check_project_claim",
+    "definition_files",
     "emit_manifest",
-    "expected_files",
+    "member_order",
     "parse_manifest",
+    "record_files",
 ]
 
 FORMAT_VERSION: Final = 1
-SUPPORTED_SCOPES: Final = ("definitions",)
+SUPPORTED_SCOPES: Final = (DEFINITIONS_SCOPE, RECORDS_SCOPE)
+_NUMBERED = re.compile(r"([a-z0-9_]+)\.([0-9]{4})\.yaml")
 _FIELDS: Final = (
     "format_version",
     "alembic_revision",
@@ -159,27 +170,89 @@ def check_kind_options(
     return chosen
 
 
-def expected_files(manifest: Manifest) -> frozenset[str]:
-    """The file names the registry defines for the manifest's scope."""
+def definition_files() -> frozenset[str]:
+    """The file names of the definition kinds: one unnumbered file each."""
     return frozenset(kind.file for kind in DEFINITION_KINDS)
 
 
-def check_claims(manifest: Manifest, documents: Mapping[str, list[Any]]) -> None:
-    """Hold the documents to the manifest's file set and narrowing claims.
+def record_files(manifest: Manifest) -> dict[str, list[str]]:
+    """The numbered files of each record kind, in number order.
 
-    ``documents`` maps a file name to its parsed rows. Every violation raises
-    ``ImportRejected`` with code ``invalid``.
+    Raises ``ImportRejected`` (code ``invalid``) unless the manifest lists
+    exactly the definition files and, for every record kind, files numbered from
+    ``0001`` without a gap (at least one). A definitions manifest lists no record
+    file.
+    """
+    definitions = definition_files()
+    numbers: dict[str, list[int]] = {kind.name: [] for kind in RECORD_KINDS}
+    for name in manifest.files:
+        if name in definitions:
+            continue
+        matched = _NUMBERED.fullmatch(name)
+        if matched is None or matched.group(1) not in numbers:
+            raise _refuse("the listed files are not the file set of the declared scope")
+        numbers[matched.group(1)].append(int(matched.group(2)))
+    if manifest.scope == DEFINITIONS_SCOPE:
+        if any(numbers.values()):
+            raise _refuse("the listed files are not the file set of the declared scope")
+        if not definitions <= set(manifest.files):
+            raise _refuse("the listed files are not the file set of the declared scope")
+        return {}
+    if not definitions <= set(manifest.files):
+        raise _refuse("the listed files are not the file set of the declared scope")
+    files: dict[str, list[str]] = {}
+    for kind in RECORD_KINDS:
+        found = sorted(numbers[kind.name])
+        if found != list(range(1, len(found) + 1)) or not found:
+            raise _refuse(
+                f"the {kind.name} files are not numbered from 0001 without a gap"
+            )
+        files[kind.name] = [kind.file_name(number) for number in found]
+    return files
+
+
+def member_order(manifest: Manifest) -> list[str]:
+    """The listed files in archive order: definition files sorted, then each
+    record kind's files in load order, so that an archive is read in one scan.
+
+    The order of ``RECORD_KINDS`` is part of the bytes of a packed archive;
+    changing it needs a new ``FORMAT_VERSION``.
+    """
+    definitions = sorted(definition_files() & set(manifest.files))
+    numbered = record_files(manifest)
+    return [*definitions, *(name for names in numbered.values() for name in names)]
+
+
+def check_manifest(manifest: Manifest) -> None:
+    """Hold the manifest to the registry before any file is read.
+
+    The listed files must be the file set of the declared scope (record files
+    numbered from ``0001`` without a gap), and the narrowing options must be a
+    combination export allows: a records bundle is never narrowed. Every
+    violation raises ``ImportRejected`` with code ``invalid``.
     """
     if manifest.scope not in SUPPORTED_SCOPES:
-        raise _refuse("this version imports only the definitions scope")
-    if set(manifest.files) != set(expected_files(manifest)):
-        raise _refuse("the listed files are not the file set of the declared scope")
+        raise _refuse("the scope is not one this version imports")
+    record_files(manifest)
+    if manifest.scope == RECORDS_SCOPE and (
+        manifest.kinds is not None or manifest.references_only_users
+    ):
+        raise _refuse("a records bundle cannot be narrowed")
     try:
         check_kind_options(manifest.kinds, manifest.references_only_users)
     except ValueError:
         raise _refuse(
             "kinds and references_only_users are not a combination export allows"
         ) from None
+
+
+def check_claims(manifest: Manifest, documents: Mapping[str, list[Any]]) -> None:
+    """Hold the documents to the manifest's file set and narrowing claims.
+
+    ``documents`` maps a definition file name to its parsed rows. Every violation
+    raises ``ImportRejected`` with code ``invalid``.
+    """
+    check_manifest(manifest)
     for kind in DEFINITION_KINDS:
         rows = documents[kind.file]
         empty = manifest.narrowed(kind) or (
@@ -210,4 +283,4 @@ def check_project_claim(
             if row_project is None and kind.name == "credentials":
                 continue
             if row_project != slug or getattr(row, "owner", None) != owner:
-                raise _refuse(f"a {kind.name} row is outside the named project")
+                raise _refuse(f"a row of {kind.name} is outside the named project")

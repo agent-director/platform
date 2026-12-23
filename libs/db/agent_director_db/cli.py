@@ -188,6 +188,10 @@ def _cmd_revision(args: argparse.Namespace) -> int:
 
 TRUSTED_KEYS_ENV = "DB_IMPORT_TRUSTED_KEYS_FILE"
 _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+RECORDS_WARNING = (
+    "warning: a records bundle holds personal data, the audit trail and whatever a "
+    "run event's payload leaked; keep it private, sign it and delete it when done\n"
+)
 
 
 def _actor() -> str:
@@ -209,13 +213,21 @@ def _cmd_export(args: argparse.Namespace) -> int:
     )
     if args.tar is not None and os.path.lexists(args.tar):
         raise ExportRefused("the output file already exists")
+    if args.include_records:
+        if not args.i_understand_records_contain_sensitive_data:
+            raise ExportRefused(
+                "--include-records needs --i-understand-records-contain-sensitive-data"
+            )
+        sys.stderr.write(RECORDS_WARNING)
     engine = create_sync(os.environ)
     try:
         digest = export_definitions(
             engine,
             Path(args.out),
+            project=args.project,
             references_only_users=args.references_only_users,
             kinds=kinds,
+            include_records=args.include_records,
         )
     finally:
         engine.dispose()
@@ -317,7 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     revision.set_defaults(handler=_cmd_revision)
 
     export = commands.add_parser(
-        "export", help="write the definitions bundle to a new directory"
+        "export",
+        help="write the definitions bundle (and optionally records) to a new directory",
     )
     export.add_argument("--out", required=True, metavar="DIR")
     export.add_argument(
@@ -333,6 +346,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export.add_argument(
         "--kinds", metavar="A,B", help="export only these kinds; the rest are empty"
+    )
+    export.add_argument(
+        "--project",
+        metavar="SLUG",
+        help="export one project and what it needs: <slug> or <owner login>/<slug> "
+        "(a slug, never an id)",
+    )
+    export.add_argument(
+        "--include-records",
+        action="store_true",
+        help="also export the records (tasks, runs, decisions, audit rows, ...); "
+        "needs --i-understand-records-contain-sensitive-data and cannot be "
+        "combined with --references-only-users or --kinds",
+    )
+    export.add_argument(
+        "--i-understand-records-contain-sensitive-data",
+        action="store_true",
+        help="acknowledge that a records bundle holds personal data and audit rows",
     )
     export.set_defaults(handler=_cmd_export)
 
