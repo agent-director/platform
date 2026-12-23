@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
@@ -1942,12 +1942,26 @@ case "$cmd" in
   trivy)
     subcmd="$1"
     shift
+    if [[ "$subcmd" == version ]]; then
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --format|--cache-dir) shift 2 ;;
+          --cache-dir=*) shift ;;
+          *) exit 91 ;;
+        esac
+      done
+      printf 'INFO\tfake trivy log line\n' >&2
+      printf '%s\n' "${FAKE_TRIVY_VERSION:-}"
+      exit 0
+    fi
     if [[ "$subcmd" == image ]]; then
       if [[ " $* " == *" --download-db-only "* ]]; then
         mkdir -p .cache/trivy/db
         : > .cache/trivy/db/trivy.db
         exit 0
       fi
+      sbom=0
+      [[ " $* " == *" --format spdx-json "* ]] && sbom=1
       out=""
       while [[ $# -gt 0 ]]; do
         if [[ "$1" == "--output" ]]; then
@@ -1957,6 +1971,10 @@ case "$cmd" in
           shift
         fi
       done
+      if [[ "$sbom" == 1 ]]; then
+        printf '{"spdxVersion":"SPDX-2.3","packages":[]}\n' > "$out"
+        exit "${FAKE_SBOM_EXIT:-0}"
+      fi
       cp "$FAKE_TRIVY_REPORT" "$out"
       exit 0
     elif [[ "$subcmd" == convert ]]; then
@@ -2090,6 +2108,508 @@ def test_makefile_scan_image_splits_os_and_library_severity_gates(
     else:
         assert proc.returncode != 0, proc.stdout + proc.stderr
     assert list((tmp_path / ".cache/trivy/reports").glob("*.json")) == []
+
+
+_SCAN_REF = "ghcr.io/agent-director/unified-api@sha256:" + "a" * 64
+_SCAN_COMMIT = "b" * 40
+_SCAN_VERSION = json.dumps(
+    {
+        "Version": "0.75.0",
+        "VulnerabilityDB": {"Version": 2, "UpdatedAt": "2026-12-22T06:00:00.5Z"},
+    }
+)
+_SCAN_POLICY = (
+    "no fixable HIGH or CRITICAL library finding, "
+    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret"
+)
+_SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+class _ScanRun(NamedTuple):
+    proc: subprocess.CompletedProcess[str]
+    log: list[str]
+    reports: list[Path]
+
+
+def _scan_vulns(kind: str, severity: str, count: int = 1) -> dict[str, Any]:
+    vulns = [
+        {"VulnerabilityID": f"CVE-{n}", "Severity": severity} for n in range(count)
+    ]
+    return {"Target": kind, "Class": kind, "Vulnerabilities": vulns}
+
+
+def _scan_secret(kind: str, severity: str) -> dict[str, Any]:
+    return {
+        "Target": kind,
+        "Class": kind,
+        "Secrets": [{"RuleID": "rule", "Severity": severity}],
+    }
+
+
+def _run_scan(
+    tmp_path: Path,
+    *,
+    command: str = "scan-image",
+    ref: str = _SCAN_REF,
+    results: list[dict[str, Any]] | None = None,
+    artifact: str | None = None,
+    evidence: str | None = None,
+    flags: str = "",
+    env: dict[str, str | None] | None = None,
+) -> _ScanRun:
+    """Run scan-images.sh in a sandbox with the fake mise.
+
+    TRIVY_* and SCAN_EVIDENCE_* of the caller's shell are dropped. `scan-image` goes
+    through make, `scan-local` runs the script itself so that its exit code is seen.
+    """
+    repo = tmp_path / "repo"
+    (repo / "tools/scripts").mkdir(parents=True)
+    for rel in ("Makefile", "trivy.yaml", "tools/scripts/scan-images.sh"):
+        shutil.copy2(ROOT / rel, repo / rel)
+    fake_mise = _write_fake_scan_mise(tmp_path)
+    report = tmp_path / "fixture-report.json"
+    report.write_text(
+        json.dumps({"ArtifactName": artifact or ref, "Results": results or []}),
+        encoding="utf-8",
+    )
+    log = tmp_path / "scan.log"
+    child_env: dict[str, str] = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_"))
+        and k not in ("IMAGE_REF", "IMAGE")
+    }
+    child_env.update(
+        FAKE_SCAN_LOG=str(log),
+        FAKE_TRIVY_REPORT=str(report),
+        FAKE_TRIVY_VERSION=_SCAN_VERSION,
+        FAKE_REPO_ROOT=str(repo),
+        REAL_JQ=_tool_binary("jq"),
+        REAL_PYTHON=sys.executable,
+        MISE=str(fake_mise),
+        TRIVY_IMAGE_FLAGS=flags,
+    )
+    if evidence is not None:
+        child_env["SCAN_EVIDENCE_DIR"] = evidence
+        child_env["SCAN_EVIDENCE_COMMIT"] = _SCAN_COMMIT
+    for key, value in (env or {}).items():
+        if value is None:
+            child_env.pop(key, None)
+        else:
+            child_env[key] = value
+    if command == "scan-image":
+        argv = [
+            "make",
+            "-C",
+            str(repo),
+            f"MISE={fake_mise}",
+            command,
+            f"IMAGE_REF={ref}",
+        ]
+    else:
+        argv = [str(repo / "tools/scripts/scan-images.sh"), command]
+    proc = subprocess.run(
+        argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
+    )
+    commands: list[str] = []
+    for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
+        # a jq program spans several lines; only a command starts a new entry
+        if re.match(r"(trivy|jq|uv|docker) ", line) or not commands:
+            commands.append(line)
+        else:
+            commands[-1] += "\n" + line
+    return _ScanRun(
+        proc, commands, list((repo / ".cache/trivy/reports").glob("*.json"))
+    )
+
+
+def _scan_commands(run: _ScanRun, evidence: str | None = None) -> list[str]:
+    """The logged commands, without the random names of the temporary reports."""
+    lines = [re.sub(r"\.[A-Za-z0-9]{8}\.json", ".TMP.json", line) for line in run.log]
+    return [
+        line.replace(evidence, "<evidence>") if evidence else line for line in lines
+    ]
+
+
+def _gate_commands(ref: str = _SCAN_REF, flags: str = "") -> list[str]:
+    reports = ".cache/trivy/reports"
+    extra = f" {flags}" if flags else ""
+    jq = 'if .Results then .Results |= map(select(.Class {} "os-pkgs")) else . end'
+    convert = "trivy convert --config trivy.yaml --scanners {} --format table"
+    image = (
+        f"trivy image --config trivy.yaml{extra} --scanners vuln,secret "
+        "--pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
+        f"--format json --output {reports}/full.TMP.json {ref}"
+    )
+    lib_gate = (
+        f"{convert.format('vuln,secret')} --severity HIGH,CRITICAL --exit-code 1 "
+        f"{reports}/lib.TMP.json"
+    )
+    os_high = (
+        f"{convert.format('vuln')} --severity HIGH --exit-code 0 {reports}/os.TMP.json"
+    )
+    os_gate = (
+        f"{convert.format('vuln')} --severity CRITICAL --exit-code 1 "
+        f"{reports}/os.TMP.json"
+    )
+    return [
+        image,
+        f"jq {jq.format('!=')} {reports}/full.TMP.json",
+        f"jq {jq.format('==')} {reports}/full.TMP.json",
+        lib_gate,
+        os_high,
+        os_gate,
+    ]
+
+
+def _lay_out(tmp_path: Path, layout: str) -> str:
+    """Prepare the evidence path; return the value for SCAN_EVIDENCE_DIR."""
+    target = tmp_path / "evidence dir's"
+    if layout == "empty":
+        target.mkdir()
+    elif layout == "file":
+        target.write_text("x", encoding="utf-8")
+    elif layout == "dotfile":
+        target.mkdir()
+        (target / ".hidden").write_text("x", encoding="utf-8")
+    elif layout in ("symlink", "symlink/"):
+        (tmp_path / "real").mkdir()
+        target.symlink_to(tmp_path / "real")
+    return str(target) + ("/" if layout.endswith("/") else "")
+
+
+def test_scan_image_without_evidence_runs_the_gate_commands_only(
+    tmp_path: Path,
+) -> None:
+    run = _run_scan(tmp_path)
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert _scan_commands(run) == _gate_commands()
+    assert run.reports == []
+
+
+def test_scan_image_writes_the_sbom_and_scan_result_through_make(
+    tmp_path: Path,
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    flags = "--cache-dir cache --skip-db-update --skip-java-db-update"
+    results = [
+        _scan_vulns("os-pkgs", "HIGH", 2),
+        {"Target": "app", "Class": "lang-pkgs"},
+    ]
+    run = _run_scan(tmp_path, results=results, evidence=evidence, flags=flags)
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    directory = Path(evidence)
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "sbom.spdx.json",
+        "scan.json",
+    ]
+    assert run.reports == []
+
+    commands = _scan_commands(run, evidence)
+    assert commands[:6] == _gate_commands(flags=flags)
+    assert len(commands) == 9
+    assert commands[6] == "trivy version --format json --cache-dir cache"
+    assert commands[7].startswith("jq -n ")
+    assert commands[8] == (
+        "trivy image --config trivy.yaml --cache-dir cache --skip-db-update "
+        "--skip-java-db-update --scanners vuln --format spdx-json --exit-code 0 "
+        f"--output <evidence>/.sbom.partial {_SCAN_REF}"
+    )
+    assert json.loads((directory / "sbom.spdx.json").read_text())["spdxVersion"]
+
+    scan = json.loads((directory / "scan.json").read_text())
+    started = scan["metadata"]["scanStartedOn"]
+    finished = scan["metadata"]["scanFinishedOn"]
+    assert _SCAN_TIME.match(started)
+    assert _SCAN_TIME.match(finished)
+    assert started <= finished
+    expected = {
+        "invocation": {"image": _SCAN_REF, "commit": _SCAN_COMMIT},
+        "scanner": {
+            "uri": "https://github.com/aquasecurity/trivy",
+            "version": "0.75.0",
+            "db": {
+                "uri": "mirror.gcr.io/aquasec/trivy-db:2",
+                "version": "2",
+                "lastUpdate": "2026-12-22T06:00:00.5Z",
+            },
+            "result": {
+                "policy": _SCAN_POLICY,
+                "passed": True,
+                "counts": {
+                    "library": {"high": 0, "critical": 0},
+                    "os": {"high": 2, "critical": 0},
+                    "secrets": 0,
+                },
+            },
+        },
+        "metadata": {"scanStartedOn": started, "scanFinishedOn": finished},
+    }
+    # dumps compares the order of the keys as well as their values
+    assert json.dumps(scan) == json.dumps(expected)
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        pytest.param([_scan_vulns("lang-pkgs", "HIGH")], id="library-high"),
+        pytest.param([_scan_vulns("os-pkgs", "CRITICAL")], id="os-critical"),
+        pytest.param([_scan_secret("secret", "HIGH")], id="secret"),
+    ],
+)
+def test_scan_image_evidence_is_not_written_when_a_gate_fails(
+    tmp_path: Path, results: list[dict[str, Any]]
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    run = _run_scan(tmp_path, results=results, evidence=evidence)
+    assert run.proc.returncode != 0
+    assert os.listdir(evidence) == []
+    assert not [c for c in run.log if c.startswith("trivy version") or "spdx-json" in c]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            {"env": {"FAKE_TRIVY_VERSION": '{"Version": "0.75.0"}'}}, id="no-database"
+        ),
+        pytest.param(
+            {
+                "env": {
+                    "FAKE_TRIVY_VERSION": json.dumps(
+                        {
+                            "Version": "0.75.0",
+                            "VulnerabilityDB": {"Version": 2, "UpdatedAt": ""},
+                        }
+                    )
+                }
+            },
+            id="empty-update-date",
+        ),
+        pytest.param(
+            {"env": {"FAKE_TRIVY_VERSION": "not json"}}, id="version-not-json"
+        ),
+        pytest.param({"env": {"FAKE_SBOM_EXIT": "3"}}, id="sbom-fails"),
+        pytest.param(
+            # the fake os gate already refuses it, so nothing is written
+            {"results": [_scan_secret("os-pkgs", "CRITICAL")], "stops_at_gate": True},
+            id="critical-secret-in-os",
+        ),
+        pytest.param(
+            {"results": [_scan_secret("secret", "MEDIUM")]}, id="secret-below-gate"
+        ),
+        pytest.param(
+            {"artifact": "ghcr.io/agent-director/other@sha256:" + "c" * 64},
+            id="report-of-another-image",
+        ),
+        pytest.param({"mv_fails_second_time": True}, id="second-rename-fails"),
+    ],
+)
+def test_scan_image_evidence_is_not_left_behind_when_writing_fails(
+    tmp_path: Path, case: dict[str, Any]
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    env: dict[str, str | None] = dict(case.get("env", {}))
+    if case.get("mv_fails_second_time"):
+        shim = tmp_path / "bin"
+        shim.mkdir()
+        (shim / "mv").write_text(
+            '#!/bin/bash\n[[ -e "$MV_SHIM_STATE" ]] && exit 1\n: > "$MV_SHIM_STATE"\n'
+            'exec /bin/mv "$@"\n',
+            encoding="utf-8",
+        )
+        (shim / "mv").chmod(0o755)
+        env["PATH"] = f"{shim}{os.pathsep}{os.environ['PATH']}"
+        env["MV_SHIM_STATE"] = str(tmp_path / "mv-state")
+    run = _run_scan(
+        tmp_path,
+        results=case.get("results"),
+        artifact=case.get("artifact"),
+        evidence=evidence,
+        env=env,
+    )
+    assert run.proc.returncode != 0
+    reached_writer = any(c.startswith("trivy version") for c in run.log)
+    assert reached_writer == (not case.get("stops_at_gate", False))
+    assert os.listdir(evidence) == []
+    assert run.reports == []
+
+
+@pytest.mark.parametrize(
+    ("layout", "change"),
+    [
+        pytest.param(
+            "missing",
+            {"ref": "ghcr.io/agent-director/unified-api:latest"},
+            id="ref-without-digest",
+        ),
+        pytest.param("missing", {"ref": _SCAN_REF[:-1]}, id="short-digest"),
+        pytest.param(
+            "missing",
+            {"ref": "ghcr.io/agent-director/unified-api@sha256:" + "A" * 64},
+            id="uppercase-digest",
+        ),
+        pytest.param(
+            "missing", {"env": {"SCAN_EVIDENCE_COMMIT": None}}, id="commit-missing"
+        ),
+        pytest.param(
+            "missing", {"env": {"SCAN_EVIDENCE_COMMIT": "b" * 39}}, id="commit-short"
+        ),
+        pytest.param(
+            "missing",
+            {"env": {"SCAN_EVIDENCE_COMMIT": "B" * 40}},
+            id="commit-uppercase",
+        ),
+        pytest.param("missing", {"evidence": ""}, id="directory-empty-string"),
+        pytest.param("file", {}, id="directory-is-a-file"),
+        pytest.param("symlink", {}, id="directory-is-a-symlink"),
+        pytest.param("symlink/", {}, id="directory-is-a-symlink-with-slash"),
+        pytest.param("dotfile", {}, id="directory-holds-a-dotfile"),
+        pytest.param("missing", {"flags": "--ignorefile=x"}, id="flag-ignorefile"),
+        pytest.param(
+            "missing",
+            {"env": {"TRIVY_IGNOREFILE": "sentinel-ignore-value"}},
+            id="exported-ignorefile",
+        ),
+    ],
+)
+def test_scan_image_refuses_a_request_evidence_cannot_meet(
+    tmp_path: Path, layout: str, change: dict[str, Any]
+) -> None:
+    run = _run_scan(
+        tmp_path,
+        ref=change.get("ref", _SCAN_REF),
+        evidence=change.get("evidence", _lay_out(tmp_path, layout)),
+        flags=change.get("flags", ""),
+        env=change.get("env"),
+    )
+    assert run.proc.returncode != 0
+    assert "ERROR" in run.proc.stderr
+    assert run.log == []
+    assert "sentinel-ignore-value" not in run.proc.stdout + run.proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("ref", "layout", "env"),
+    [
+        pytest.param(_SCAN_REF, "missing", {}, id="ghcr-missing-directory"),
+        pytest.param(
+            "localhost:5001/unified-api@sha256:" + "d" * 64,
+            "empty",
+            {},
+            id="local-registry-empty-directory",
+        ),
+        pytest.param(
+            _SCAN_REF, "missing", {"TRIVY_CACHE_DIR": "cache"}, id="cache-dir"
+        ),
+    ],
+)
+def test_scan_image_accepts_a_request_evidence_can_meet(
+    tmp_path: Path, ref: str, layout: str, env: dict[str, str | None]
+) -> None:
+    evidence = _lay_out(tmp_path, layout)
+    run = _run_scan(tmp_path, ref=ref, evidence=evidence, env=env)
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert sorted(os.listdir(evidence)) == ["sbom.spdx.json", "scan.json"]
+
+
+@pytest.mark.parametrize("form", ["--cache-dir cache", "--cache-dir=cache"])
+def test_scan_image_gives_trivy_version_only_the_cache_dir(
+    tmp_path: Path, form: str
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    run = _run_scan(
+        tmp_path,
+        evidence=evidence,
+        flags=f"{form} --skip-db-update --skip-java-db-update",
+    )
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert [c for c in run.log if c.startswith("trivy version")] == [
+        f"trivy version --format json {form}"
+    ]
+
+
+def test_scan_image_policy_text_states_the_gates() -> None:
+    script = (ROOT / "tools/scripts/scan-images.sh").read_text(encoding="utf-8")
+    script = script.replace("\\\n", " ")
+    blocking: dict[str, str] = {}
+    for match in re.finditer(
+        r'^\s*run trivy convert (?P<args>.*) "\$(?P<report>lib|os)_report"$',
+        script,
+        re.MULTILINE,
+    ):
+        if "--exit-code 1" in match["args"]:
+            blocking[match["report"]] = match["args"]
+    assert sorted(blocking) == ["lib", "os"]
+
+    def option(args: str, name: str) -> str:
+        (value,) = re.findall(rf"--{name} (\S+)", args)
+        return value
+
+    (image_call,) = re.findall(r"run trivy image [^\n]*--format json", script)
+    config = yaml.safe_load((ROOT / "trivy.yaml").read_text(encoding="utf-8"))
+    fixable = "fixable " if config["vulnerability"]["ignore-unfixed"] else ""
+
+    def either(severities: str) -> str:
+        return " or ".join(severities.split(","))
+
+    library = option(blocking["lib"], "severity")
+    assert "secret" in option(blocking["lib"], "scanners").split(",")
+    secrets = [
+        s for s in option(image_call, "severity").split(",") if s in library.split(",")
+    ]
+    expected = (
+        f"no {fixable}{either(library)} library finding, "
+        f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
+        f"no {either(','.join(secrets))} secret"
+    )
+    (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
+    assert policy == expected
+
+    for name in (".trivyignore", ".trivyignore.yaml", "trivy-secret.yaml"):
+        assert not (ROOT / name).exists()
+    assert config["vulnerability"] == {"ignore-unfixed": True}
+
+    def keys(node: Any) -> set[str]:
+        if isinstance(node, dict):
+            return set(node) | {k for v in node.values() for k in keys(v)}
+        if isinstance(node, list):
+            return {k for v in node for k in keys(v)}
+        return set()
+
+    assert not keys(config) & {
+        "ignorefile",
+        "ignore-file",
+        "ignore-policy",
+        "vex",
+        "secret",
+    }
+
+
+def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None:
+    script = (ROOT / "tools/scripts/scan-images.sh").read_text(encoding="utf-8")
+    (uri,) = re.findall(r'^TRIVY_DB_URI="([^"]+)"$', script, re.MULTILINE)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRIVY_")}
+    help_text = subprocess.run(
+        [_tool_binary("trivy"), "image", "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    match = re.search(r"--db-repository strings.*\(default \[([^\],\s]+)", help_text)
+    assert match is not None
+    assert uri == match[1]
+    config = yaml.safe_load((ROOT / "trivy.yaml").read_text(encoding="utf-8"))
+    assert "db" not in config
+
+
+def test_scan_local_refuses_scan_evidence_and_runs_nothing(tmp_path: Path) -> None:
+    run = _run_scan(tmp_path, command="scan-local", evidence=str(tmp_path / "evidence"))
+    assert run.proc.returncode == 2
+    assert "SCAN_EVIDENCE_DIR" in run.proc.stderr
+    assert run.log == []
 
 
 def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
