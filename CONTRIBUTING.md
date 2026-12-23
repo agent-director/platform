@@ -326,3 +326,43 @@ The browser-facing API is described by the route manifest in `libs/contracts`, a
 3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/`.
 4. Add an MSW handler in `apps/ui/src/mocks/`. Write its path as a double-quoted string literal, because `tests/unit/test_module_boundaries.py` finds handlers by reading the source.
 5. Implement the route in `apps/core` with the models from the manifest, then change the route's `status` to `"implemented"` and rerun `make contracts-export`.
+
+### Adding or updating a third-party image
+Every image that the platform runs and does not build has an entry in [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml). Images built here (`ghcr.io/agent-director/`) have none. The pull request that first uses an image adds its entry, and the one that stops using it removes the entry. `tests/unit/test_image_inventory.py` compares the entries with the images that the charts render and with the operator values, and it names each image that differs.
+1. Write the entry with the registry host, repository, version and digest exactly as the chart writes them. Read the digest with `mise exec -- crane digest <repository>:<version>`. A floating tag such as `latest` is allowed when the digest is pinned. Keep `repository`, `version` and `digest` next to each other, in this order, with only the version in quotes: Renovate reads them with a regular expression. Elsewhere in the entry, put text such as `1e3` in quotes, because Helm would read it as a number.
+2. Choose the scope. `platform` is for an image that a chart or the operator values start. `runtime` is for an image that a controller starts and no chart renders, such as a substrate worker image, and it needs a `note` that names the controller. `test` is for an image that only the integration tests start, and its reference must appear in a file below `tests/integration`.
+3. Choose the trust. Use `exception` unless the publisher signs the image. Name the `upstream` issue or pull request if there is one, or write `null`. `probe_tag` is the tag to check for a signature, and `null` means the pinned version. `review_by` is a date without quotes. Use `verified` only after you have run `gh attestation verify` with the values of the entry, for example `gh attestation verify oci://<repository>@<digest> --repo <repository of the trust block> --signer-workflow <signer_workflow> --source-ref <source_ref> --deny-self-hosted-runners`. For an entry with `source_ref_pattern`, pass the tag of the pinned version, for example `refs/tags/v1.2.3`, and check that it matches the pattern.
+4. Add the repository to the `third-party-images` rule in `renovate.json`, unless a rule there already names it. The rule makes Renovate change the chart and the entry in one pull request, which a person merges. Read the `trust` block of each image in that pull request: replace an `exception` with `verified` when the new version is signed, and check that its `reason` is still true. Only Docker Hub reports release dates, and only for version tags, so an image from another registry or with a tag such as `latest` also needs a rule with `minimumReleaseAgeBehaviour: timestamp-optional`; without it, its updates stay pending. An image with scope `test` needs a rule with its own `groupName` and `automerge: false`: Renovate does not read files below `tests/`, so change the reference there by hand in the same pull request.
+5. Run `make image-inventory-check`. It proves the format only: it makes no network call and checks no signature. Also run `make pytest-unit PYTEST_ARGS=tests/unit/test_image_inventory.py` to compare the entries with the charts.
+
+An exception for an image that nobody signs:
+
+```yaml
+images:
+  - repository: docker.io/example/plain
+    version: "1.2.3"
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-30
+```
+
+An image that the publisher signs from a release workflow. Write a dot in a tag pattern as `[.]`, and use `source_ref` instead of `source_ref_pattern` for a branch or one tag:
+
+```yaml
+images:
+  - repository: ghcr.io/example/signed
+    version: "1.2.3"
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    scope: platform
+    trust:
+      verified:
+        repository: example/signed
+        signer_workflow: example/signed/.github/workflows/release.yml
+        source_ref_pattern: ^refs/tags/v[0-9]+[.][0-9]+[.][0-9]+$
+        trigger: push
+```

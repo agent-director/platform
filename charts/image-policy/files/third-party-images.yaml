@@ -1,0 +1,84 @@
+# The third-party images that the platform runs and does not build, one entry each.
+# Renovate reads repository, version and digest with a regular expression. Keep them
+# next to each other, in this order, with only the version in quotes.
+images:
+  - repository: docker.io/amazon/aws-cli
+    version: "2.38.5"
+    digest: sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
+  - repository: docker.io/langfuse/langfuse
+    version: "2.95.11"
+    digest: sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
+  - repository: docker.io/rustfs/rustfs
+    version: "1.0.7"
+    digest: sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    scope: platform
+    trust:
+      exception:
+        reason: RustFS added image signing after release 1.1.0. This exception ends with the first signed release.
+        upstream: https://github.com/rustfs/rustfs/pull/10684
+        probe_tag: latest
+        review_by: 2027-06-23
+  - repository: docker.io/temporalio/admin-tools
+    version: "1.32.3"
+    digest: sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
+  - repository: docker.io/temporalio/server
+    version: "1.32.3"
+    digest: sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
+  - repository: ghcr.io/berriai/litellm
+    version: "main-v1.79.0-stable"
+    digest: sha256:169a2446b37d5a02ebc12f1c94692ba1ed4c3525475ced3f31a462960c0a90a7
+    scope: platform
+    trust:
+      exception:
+        reason: This release is older than the keyless signing of the publisher. The first-party gateway replaces this image.
+        upstream: null
+        probe_tag: main-stable
+        review_by: 2027-06-23
+  - repository: ghcr.io/zalando/postgres-operator
+    version: "v2.0.3"
+    digest: sha256:2d3a7ca3950f8583fc16addaee94037dd6cd9e5b3f13836c486c958b2f228443
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image. The upstream issue asks only for Helm chart provenance.
+        upstream: https://github.com/zalando/postgres-operator/issues/2841
+        probe_tag: null
+        review_by: 2027-06-23
+  - repository: ghcr.io/zalando/spilo-18
+    version: "4.1-p2"
+    digest: sha256:258a87d34699387f3b6b45d30874c21c6b838ed51c9371ae2a70151d57137990
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image. The upstream issue asks only for Helm chart provenance.
+        upstream: https://github.com/zalando/postgres-operator/issues/2841
+        probe_tag: null
+        review_by: 2027-06-23

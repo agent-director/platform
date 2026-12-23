@@ -6,12 +6,15 @@ import re
 import shutil
 import subprocess
 import tomllib
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import yaml
+
+from scripts.image_inventory import load_inventory, parse_inventory
 
 ROOT = Path(__file__).absolute().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -460,7 +463,9 @@ def _renovate_settings(package: str) -> dict[str, Any]:
             assert matchers == {"matchPackageNames"}, (
                 f"this helper cannot tell whether {matchers} select {package}"
             )
-            settings |= rule
+            # Renovate joins the notes of all rules; other settings are replaced.
+            notes = settings.get("prBodyNotes", []) + rule.get("prBodyNotes", [])
+            settings |= rule | {"prBodyNotes": notes}
     return settings
 
 
@@ -593,3 +598,102 @@ def test_infra_ci_smoke_tests_locked_update_crds() -> None:
         "uv run --locked tools/scripts/update-crds.py --help" in cmd
         for cmd in scan_commands
     )
+
+
+INVENTORY_FILE = "charts/image-policy/files/third-party-images.yaml"
+
+
+def _renovate_inventory_entries(text: str) -> list[re.Match[str]]:
+    """What Renovate's custom manager for the image inventory extracts."""
+    renovate = json.loads((ROOT / "renovate.json").read_text())
+    (manager,) = [
+        m
+        for m in renovate["customManagers"]
+        if any(re.search(p[1:-1], INVENTORY_FILE) for p in m["managerFilePatterns"])
+    ]
+    assert manager["datasourceTemplate"] == "docker"
+    assert "autoReplaceStringTemplate" not in manager
+    (pattern,) = manager["matchStrings"]
+    return list(re.finditer(pattern.replace("(?<", "(?P<"), text))
+
+
+def test_renovate_reads_and_replaces_every_inventory_entry() -> None:
+    text = (ROOT / INVENTORY_FILE).read_text()
+    images = parse_inventory(text, INVENTORY_FILE)
+    matches = _renovate_inventory_entries(text)
+    assert [(m["depName"], m["currentValue"], m["currentDigest"]) for m in matches] == [
+        (image.repository, image.version, image.digest) for image in images
+    ]
+
+    new_value, new_digest = "99.9", f"sha256:{'0' * 64}"
+    for match in matches:
+        assert text.count(match[0]) == 1
+        # Renovate replaces every occurrence of the old value inside the matched text.
+        replacement = (
+            match[0]
+            .replace(match["currentValue"], new_value)
+            .replace(match["currentDigest"], new_digest)
+        )
+        changed = parse_inventory(text.replace(match[0], replacement), INVENTORY_FILE)
+        assert changed == [
+            replace(image, version=new_value, digest=new_digest)
+            if image.name == f"{match['depName']}@{match['currentDigest']}"
+            else image
+            for image in images
+        ]
+
+
+def test_renovate_replaces_the_digest_of_a_floating_tag() -> None:
+    old, new = f"sha256:{'a' * 64}", f"sha256:{'b' * 64}"
+    text = (
+        "images:\n"
+        "  - repository: cgr.dev/chainguard/minio-client\n"
+        '    version: "latest"\n'
+        f"    digest: {old}\n"
+        "    scope: platform\n"
+        "    trust:\n"
+        "      exception:\n"
+        "        reason: The publisher does not sign this image.\n"
+        "        upstream: null\n"
+        "        probe_tag: null\n"
+        "        review_by: 2027-06-30\n"
+    )
+    (match,) = _renovate_inventory_entries(text)
+    assert (match["depName"], match["currentValue"], match["currentDigest"]) == (
+        "cgr.dev/chainguard/minio-client",
+        "latest",
+        old,
+    )
+    changed = text.replace(match[0], match[0].replace(old, new))
+    (image,) = parse_inventory(changed, INVENTORY_FILE)
+    assert image.reference == f"cgr.dev/chainguard/minio-client:latest@{new}"
+
+
+def test_renovate_groups_every_inventory_image_and_does_not_merge_it() -> None:
+    for image in load_inventory():
+        settings = _renovate_settings(image.repository)
+        assert settings.get("groupName"), (
+            f"add {image.repository} to the 'third-party-images' rule in renovate.json"
+        )
+        assert settings.get("automerge") is False, image.repository
+        assert "tag was pushed again" in " ".join(settings["prBodyNotes"])
+        # Only Docker Hub reports release dates, and only for version tags.
+        dated = image.repository.startswith("docker.io/") and re.match(
+            r"v?\d", image.version
+        )
+        behaviour = settings.get("minimumReleaseAgeBehaviour")
+        assert dated or behaviour == "timestamp-optional", (
+            f"{image.repository}:{image.version} has no release date, so its updates "
+            "stay pending: add it to a rule in renovate.json that sets "
+            "minimumReleaseAgeBehaviour to timestamp-optional"
+        )
+        if image.scope == "test":
+            assert settings["groupName"] != "third-party-images", (
+                f"give {image.repository} its own group in renovate.json: Renovate does "
+                "not read files below tests/, so its update fails until a person edits "
+                "that file, and it must not hold up the other images"
+            )
+
+
+def test_renovate_offers_rustfs_only_releases_after_1_1_0() -> None:
+    assert _renovate_settings("docker.io/rustfs/rustfs")["allowedVersions"] == ">1.1.0"
