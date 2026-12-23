@@ -226,6 +226,29 @@ def test_check_exits_nonzero_when_the_schema_is_behind_head(
     assert cli.main(["check"]) == 1
 
 
+def test_upgrade_refuses_a_database_ahead_of_the_image_with_exit_1(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "UPDATE public.alembic_version SET version_num = '0007_openappa'"
+        )
+
+    assert cli.main(["upgrade"]) == cli.EXIT_ERROR == 1
+
+    err = capsys.readouterr().err
+    assert (
+        "SchemaAheadError: the database is at 0007_openappa, which this image does not know"
+        in err
+    )
+    assert f"(its head is {packaged_head()})" in err
+    assert "ResolutionError" not in err
+
+
 def _no_connections(*_: object, **__: object) -> None:
     raise AssertionError("a database connection was opened")
 

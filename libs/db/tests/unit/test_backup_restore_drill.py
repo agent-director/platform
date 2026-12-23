@@ -33,6 +33,7 @@ from _migration_support import (
     write_test_revision,
 )
 from psycopg import sql
+from test_db_privileges import privilege_violations
 
 from agent_director_db import backup, migrate
 
@@ -189,6 +190,10 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         [
             "CREATE TABLE public.after_dump (id int)",
             "INSERT INTO public.drill_rows VALUES (4, 'later')",
+            (
+                "CREATE FUNCTION public.drill_after_dump() RETURNS int "
+                "LANGUAGE sql AS 'SELECT 1'"
+            ),
         ],
     )
     migrate.upgrade(
@@ -262,3 +267,17 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     assert outcome.outcome == migrate.UpgradeOutcome.UPGRADED
     assert scalar(owner, "SELECT version_num FROM alembic_version") == _NEXT_REVISION
     assert "after_dump" in _tables(owner)
+
+    # The restored database lost its default privileges, so the function the
+    # revision created must still not be executable by PUBLIC or the probe.
+    with connect(owner) as connection:
+        assert privilege_violations(connection) == []
+    for grantee in ("public", "platform_probe"):
+        assert (
+            scalar(
+                owner,
+                f"SELECT has_function_privilege('{grantee}', "
+                "'public.drill_after_dump()', 'EXECUTE')",
+            )
+            is False
+        ), grantee

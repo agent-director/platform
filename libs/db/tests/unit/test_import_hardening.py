@@ -188,7 +188,7 @@ def test_the_principal_is_checked_in_both_modes_and_before_any_lock(
     def no_lock(*_: Any, **__: Any) -> None:
         raise AssertionError("the migration lock was taken before the principal check")
 
-    monkeypatch.setattr(importer, "acquire_migration_lock", no_lock)
+    monkeypatch.setattr(importer, "acquire_migration_xact_lock", no_lock)
     suffix = uuid.uuid4().hex[:8]
     cases: list[tuple[str, Mapping[str, str], str]] = [
         ("owner", target.owner, PRINCIPAL_OWNER),
@@ -876,6 +876,68 @@ def test_a_deadlock_with_another_session_ends_in_a_lock_conflict(
     assert _rows(
         target.owner, "SELECT count(*) FROM user_identities WHERE origin = 'import'"
     ) == [(0,)]
+
+
+def _lock_holder_pids(env: DbEnv) -> list[int]:
+    rows = _rows(
+        env.superuser,
+        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
+        f"AND database = (SELECT oid FROM pg_database WHERE datname = '{env.database}') "
+        f"AND objsubid = 1 AND classid::bigint = {locks.lock_halves()[0]} "
+        f"AND objid::bigint = {locks.lock_halves()[1]} ORDER BY pid",
+    )
+    return [row[0] for row in rows]
+
+
+def _lock_is_free(env: DbEnv) -> bool:
+    with connect(env.owner) as other:
+        row = run_sql(
+            other, "SELECT pg_try_advisory_lock(%s)", (locks.MIGRATION_LOCK_KEY,)
+        ).fetchone()
+        assert row is not None
+        if row[0]:
+            run_sql(other, "SELECT pg_advisory_unlock(%s)", (locks.MIGRATION_LOCK_KEY,))
+        return bool(row[0])
+
+
+def test_an_apply_holds_the_migration_lock_on_its_own_transaction(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _blocks_only(source, target, tmp_path)
+    seen: dict[str, Any] = {}
+
+    def inspect(connection: Connection, report: ImportReport) -> None:
+        pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        seen["apply_pid"] = pid
+        seen["holders"] = _lock_holder_pids(target)
+        seen["free"] = _lock_is_free(target)
+
+    _apply(target, bundle, signer, merge=True, before_commit=inspect)
+
+    assert seen["holders"] == [seen["apply_pid"]], (
+        f"the migration lock is held by {seen['holders']}, "
+        f"not the apply transaction's backend {seen['apply_pid']}"
+    )
+    assert seen["free"] is False
+    assert _lock_holder_pids(target) == []
+    assert _lock_is_free(target) is True
+
+
+def test_a_rolled_back_apply_releases_the_migration_lock(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _blocks_only(source, target, tmp_path)
+
+    def refuse(connection: Connection, report: ImportReport) -> None:
+        raise RuntimeError("hook refused")
+
+    with pytest.raises(RuntimeError, match="hook refused"):
+        _apply(target, bundle, signer, merge=True, before_commit=refuse)
+
+    assert _lock_holder_pids(target) == []
+    assert _lock_is_free(target) is True
 
 
 def test_a_held_migration_lock_ends_in_a_lock_timeout(

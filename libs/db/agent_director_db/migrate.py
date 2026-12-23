@@ -1,11 +1,13 @@
 """The advisory-lock migration runner.
 
-``upgrade`` waits for the database and every runtime and probe role, takes the
-session-level migration lock on a dedicated autocommit connection, decides
-between a fresh install, an up-to-date schema and a pending upgrade, runs the
-backup hook before touching a managed schema, applies Alembic on a second
-connection, verifies the stored revision on the lock connection, and
-re-asserts the baseline grants.
+``upgrade`` waits for the database and every runtime and probe role, then opens
+one migration connection and takes the session-level migration lock on it. That
+same connection re-asserts the baseline grants, decides between a fresh
+install, an up-to-date schema and a pending upgrade, refuses a schema that is
+ahead of the image, runs the backup hook before touching a managed schema,
+applies Alembic, verifies the stored revision and re-asserts the grants again.
+Because the lock and the DDL share a session, losing the session rolls the DDL
+back together with the lock.
 """
 
 import contextlib
@@ -42,7 +44,10 @@ SCHEMA_HEAD_FILE = PACKAGE_DIR / "SCHEMA_HEAD"
 # Extra revision directories applied after the packaged one; tests append here.
 EXTRA_VERSION_LOCATIONS: list[str] = []
 
-MIGRATION_OPTIONS = "-c lock_timeout=10s -c statement_timeout=0"
+MIGRATION_OPTIONS = (
+    "-c lock_timeout=10s -c statement_timeout=0 "
+    "-c client_connection_check_interval=10s -c search_path=public"
+)
 _KEEPALIVES: dict[str, str | int] = {
     "keepalives": 1,
     "keepalives_idle": 30,
@@ -72,12 +77,20 @@ class UnmanagedSchemaError(Exception):
     """``public`` holds objects that no Alembic revision created."""
 
 
+class SchemaAheadError(Exception):
+    """The database holds a revision that this image does not know."""
+
+
 class ReadinessTimeout(LockTimeout):
     """The database or one of the required roles did not become available in time."""
 
 
 def create_migration_engine(environ: Mapping[str, str]) -> Engine:
-    """An engine whose connections fail fast on lock waits but never time out DDL."""
+    """An engine whose connections fail fast on lock waits but never time out DDL.
+
+    Its connections resolve unqualified names in ``public`` only and notice a
+    vanished client within ``client_connection_check_interval``.
+    """
     return create_engine(
         database_url(environ),
         hide_parameters=True,
@@ -217,25 +230,40 @@ def reassert_baseline_grants(conn: Connection) -> None:
         conn.execute(text(statement))
 
 
-def _upgrade_on_second_connection(
-    environ: Mapping[str, str],
+def _set_isolation(conn: Connection, level: str) -> None:
+    """Change the isolation of a connection that has no transaction open."""
+    if conn.in_transaction():
+        conn.commit()
+    conn.execution_options(isolation_level=level)
+
+
+def _apply_revisions(
+    conn: Connection,
     config: Config,
     before_migrate: Callable[[Connection], None] | None,
 ) -> None:
-    engine = create_migration_engine(environ)
+    """Run Alembic on ``conn``, which must be idle and at its default isolation."""
+    # Handed over untouched: any statement run here first would leave the
+    # connection in a transaction, and Alembic would then commit nothing.
+    if before_migrate is not None:
+        before_migrate(conn)
+    config.attributes["connection"] = conn
     try:
-        with engine.connect() as migration:
-            # Handed over untouched: any statement run here first would leave the
-            # connection in a transaction, and Alembic would then commit nothing.
-            if before_migrate is not None:
-                before_migrate(migration)
-            config.attributes["connection"] = migration
-            alembic.command.upgrade(config, "head")
-            if migration.in_transaction():
-                migration.commit()
+        alembic.command.upgrade(config, "head")
     finally:
         config.attributes.pop("connection", None)
-        engine.dispose()
+    if conn.in_transaction():
+        conn.commit()
+
+
+def _require_known_revision(script: ScriptDirectory, current: str, head: str) -> None:
+    known = {revision.revision for revision in script.walk_revisions()}
+    if current not in known:
+        raise SchemaAheadError(
+            f"the database is at {current}, which this image does not know "
+            f"(its head is {head}): the image is older than the schema; "
+            f"roll forward to the release that wrote {current}, or restore"
+        )
 
 
 def upgrade(
@@ -256,24 +284,26 @@ def upgrade(
     script = ScriptDirectory.from_config(config)
     head = schema_head(config)
 
-    engine = _wait_for_readiness(
+    _wait_for_readiness(
         environ, (*helpers.runtime_roles(), helpers.probe_role()), deadline
-    )
+    ).dispose()
+    engine = create_migration_engine(environ)
     try:
-        with engine.connect() as lock_conn:
-            lock_conn = lock_conn.execution_options(isolation_level="AUTOCOMMIT")
-            acquire_migration_lock(
-                lock_conn, timeout_s=lock_timeout_s, deadline=deadline
-            )
+        with engine.connect() as conn:
+            _set_isolation(conn, "AUTOCOMMIT")
+            acquire_migration_lock(conn, timeout_s=lock_timeout_s, deadline=deadline)
             try:
                 return _locked_upgrade(
-                    environ, config, script, head, lock_conn, backup, before_migrate
+                    config, script, head, conn, backup, before_migrate
                 )
             finally:
                 # Closing the session releases the lock too, so a dead
                 # connection must not mask the original error.
                 with contextlib.suppress(DBAPIError):
-                    lock_conn.execute(
+                    if conn.in_transaction():
+                        conn.rollback()
+                    conn.execution_options(isolation_level="AUTOCOMMIT")
+                    conn.execute(
                         text("SELECT pg_advisory_unlock(:key)"),
                         {"key": MIGRATION_LOCK_KEY},
                     )
@@ -282,18 +312,26 @@ def upgrade(
 
 
 def _locked_upgrade(
-    environ: Mapping[str, str],
     config: Config,
     script: ScriptDirectory,
     head: str,
-    lock_conn: Connection,
+    conn: Connection,
     backup: BackupHook,
     before_migrate: Callable[[Connection], None] | None,
 ) -> UpgradeResult:
+    """Everything that runs under the lock, on the session that holds it.
+
+    ``conn`` is autocommit while the lock is polled and the pre-DDL statements
+    run, and returns to the engine's isolation level for Alembic.
+    """
     # Re-read under the lock: another pod may have finished while this one waited.
-    current = current_revision(lock_conn)
+    current = current_revision(conn)
+    if current is not None:
+        _require_known_revision(script, current, head)
+    # Before the DDL: a restored database has lost its default privileges, and
+    # every function a revision creates would otherwise be born executable.
+    reassert_baseline_grants(conn)
     if current is not None and _pending_count(script, current, head) == 0:
-        reassert_baseline_grants(lock_conn)
         return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
     receipt: BackupReceipt | None = None
@@ -301,7 +339,7 @@ def _locked_upgrade(
         receipt = backup.before_upgrade(current, head)
         outcome = UpgradeOutcome.UPGRADED
     else:
-        leftovers = foreign_objects(lock_conn)
+        leftovers = foreign_objects(conn)
         if leftovers:
             kind, name = leftovers[0]
             raise UnmanagedSchemaError(
@@ -311,12 +349,15 @@ def _locked_upgrade(
             )
         outcome = UpgradeOutcome.FRESH_INSTALL
 
-    _upgrade_on_second_connection(environ, config, before_migrate)
+    # The backup hook above ran while this session sat idle holding the lock.
+    _set_isolation(conn, "READ COMMITTED")
+    _apply_revisions(conn, config, before_migrate)
+    _set_isolation(conn, "AUTOCOMMIT")
 
-    if not lock_held_by_session(lock_conn):
+    if not lock_held_by_session(conn):
         raise RuntimeError("the migration lock was lost while migrating")
-    stored = current_revision(lock_conn)
+    stored = current_revision(conn)
     if stored != head:
         raise RuntimeError(f"expected revision {head} after upgrade, found {stored}")
-    reassert_baseline_grants(lock_conn)
+    reassert_baseline_grants(conn)
     return UpgradeResult(outcome, current, head, receipt)

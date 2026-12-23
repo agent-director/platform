@@ -21,7 +21,8 @@ no row can arrive while the emptiness check and the inserts run.
 Lock order of an apply (every row lock is taken after ``SET LOCAL lock_timeout``
 with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 
-1. the migration advisory lock (``locks.acquire_migration_lock``);
+1. the migration advisory lock, held for the apply transaction
+   (``locks.acquire_migration_xact_lock``);
 2. ``users`` rows that receive an inserted identity, ``FOR UPDATE``, in id order;
 3. those users' ``project_members`` rows, ``FOR SHARE``, in ``(project_id, user_id)``
    order;
@@ -40,7 +41,6 @@ conflict.
 
 import copy
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,11 +53,7 @@ from sqlalchemy.exc import DBAPIError
 from agent_director_db import migrate
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
-from agent_director_db.locks import (
-    MIGRATION_LOCK_KEY,
-    LockConflict,
-    acquire_migration_lock,
-)
+from agent_director_db.locks import LockConflict, acquire_migration_xact_lock
 from agent_director_db.models.audit import AuditEvent
 from agent_director_db.models.config_schemas import RowValidationError, validate_row
 from agent_director_db.yamlio.errors import (
@@ -510,14 +506,11 @@ def _dry_run(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport
 
 def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
     connection = engine.connect().execution_options(isolation_level="READ COMMITTED")
-    lock_connection: Connection | None = None
     try:
         _require_principal(connection)
         connection.rollback()
-        lock_connection = engine.connect().execution_options(
-            isolation_level="AUTOCOMMIT"
-        )
-        acquire_migration_lock(lock_connection, timeout_s=LOCK_TIMEOUT_S)
+        # Held by the apply transaction itself: COMMIT and ROLLBACK release it.
+        acquire_migration_xact_lock(connection, timeout_s=LOCK_TIMEOUT_S)
         try:
             report = _apply_locked(connection, bundle, options)
             connection.commit()
@@ -532,12 +525,6 @@ def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
             raise
         return report
     finally:
-        if lock_connection is not None:
-            with suppress(Exception):
-                lock_connection.execute(
-                    text("SELECT pg_advisory_unlock(:key)"), {"key": MIGRATION_LOCK_KEY}
-                )
-            lock_connection.close()
         connection.close()
 
 

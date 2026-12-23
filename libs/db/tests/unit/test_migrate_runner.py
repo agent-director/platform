@@ -28,7 +28,11 @@ from sqlalchemy import Connection, text
 
 from agent_director_db import migrate
 from agent_director_db.backup_types import BackupHook
-from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
+from agent_director_db.locks import (
+    MIGRATION_LOCK_KEY,
+    LockTimeout,
+    lock_held_by_session,
+)
 from agent_director_db.migrate import (
     ReadinessTimeout,
     UnmanagedSchemaError,
@@ -437,6 +441,189 @@ def test_k_every_run_reasserts_the_baseline_grants(fresh_db: DbEnv) -> None:
         "SELECT EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a "
         "WHERE d.defaclobjtype = 'f' AND a.grantee = 0)",
     )
+
+
+def _wait_until(predicate: Callable[[], object], seconds: float = 20) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_the_migration_lock_lives_on_the_session_that_runs_the_ddl(
+    fresh_db: DbEnv,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def inspect(connection: Connection) -> None:
+        seen["idle"] = not connection.in_transaction()
+        seen["isolation"] = connection.get_isolation_level()
+        seen["pid"] = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        seen["held"] = lock_held_by_session(connection)
+        for setting in (
+            "client_connection_check_interval",
+            "search_path",
+            "lock_timeout",
+            "statement_timeout",
+        ):
+            seen[setting] = connection.execute(text(f"SHOW {setting}")).scalar_one()
+        connection.rollback()
+
+    _run(fresh_db, before_migrate=inspect)
+
+    assert seen["held"] is True, "the migration connection does not hold the lock"
+    assert seen["idle"] is True
+    assert seen["isolation"] == "READ COMMITTED"
+    assert seen["client_connection_check_interval"] == "10s"
+    assert seen["search_path"] == "public"
+    assert seen["lock_timeout"] == "10s"
+    assert seen["statement_timeout"] == "0"
+    assert _revision(fresh_db) == packaged_head()
+    assert (
+        scalar(
+            fresh_db.superuser,
+            "SELECT count(*) FROM pg_locks WHERE locktype = "
+            "'advisory' AND granted AND objsubid = 1 "
+            f"AND pid = {seen['pid']}",
+        )
+        == 0
+    )
+
+
+def test_losing_the_lock_session_rolls_the_ddl_back_before_a_second_runner_starts(
+    migrated_db: DbEnv, tmp_path: Path
+) -> None:
+    head = packaged_head()
+    write_test_revision(
+        tmp_path,
+        "9101_slow",
+        head,
+        ["CREATE TABLE public.slow_marker (id int)", "SELECT pg_sleep(6)"],
+    )
+    first: dict[str, BaseException] = {}
+
+    def run_first() -> None:
+        try:
+            _run(migrated_db, version_locations=[str(tmp_path)])
+        except BaseException as error:  # noqa: BLE001
+            first["error"] = error
+
+    sleeping = (
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+        "AND state = 'active' AND query LIKE 'SELECT pg_sleep(6)%'"
+    )
+    runner = threading.Thread(target=run_first)
+    runner.start()
+    try:
+        assert _wait_until(lambda: scalar(migrated_db.superuser, sleeping) is not None)
+        ddl_pid = scalar(migrated_db.superuser, sleeping)
+        holder = scalar(
+            migrated_db.superuser,
+            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
+            "AND objsubid = 1",
+        )
+        assert holder == ddl_pid, (
+            f"the migration lock is held by pid {holder}, not the DDL session {ddl_pid}"
+        )
+        assert scalar(migrated_db.superuser, f"SELECT pg_terminate_backend({holder})")
+
+        hook = RecordingHook(
+            observe=lambda: (
+                scalar(
+                    migrated_db.superuser,
+                    f"SELECT state FROM pg_stat_activity WHERE pid = {ddl_pid}",
+                ),
+                _revision(migrated_db),
+                _table_exists(migrated_db, "slow_marker"),
+            )
+        )
+        _run(migrated_db, backup=hook, version_locations=[str(tmp_path)])
+    finally:
+        runner.join(60)
+
+    assert hook.calls == [(head, "9101_slow")]
+    assert hook.observed == [(None, head, False)]
+    assert isinstance(first.get("error"), Exception)
+    assert _revision(migrated_db) == "9101_slow"
+    assert _table_exists(migrated_db, "slow_marker")
+
+
+def test_the_baseline_grants_are_reasserted_before_the_revisions_run(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _run(fresh_db)
+    admin = {**fresh_db.owner, "PGUSER": "postgres"}
+    with connect(admin) as connection:
+        connection.execute(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE platform "
+            "GRANT EXECUTE ON FUNCTIONS TO PUBLIC"
+        )
+    write_test_revision(
+        tmp_path,
+        "9201_function",
+        packaged_head(),
+        ["CREATE FUNCTION public.born_after() RETURNS int LANGUAGE sql AS 'SELECT 1'"],
+    )
+
+    _run(fresh_db, backup=NoopHook(), version_locations=[str(tmp_path)])
+
+    for grantee in ("public", "platform_probe"):
+        assert (
+            scalar(
+                fresh_db.owner,
+                f"SELECT has_function_privilege('{grantee}', "
+                "'public.born_after()', 'EXECUTE')",
+            )
+            is False
+        ), grantee
+
+
+def test_a_same_named_schema_does_not_receive_the_version_table(
+    fresh_db: DbEnv,
+) -> None:
+    with connect(fresh_db.owner) as connection:
+        connection.execute("CREATE SCHEMA platform AUTHORIZATION platform")
+
+    result = _run(fresh_db)
+
+    assert result.outcome is UpgradeOutcome.FRESH_INSTALL
+    assert scalar(fresh_db.owner, "SELECT to_regclass('public.alembic_version')")
+    assert (
+        scalar(fresh_db.owner, "SELECT to_regclass('platform.alembic_version')") is None
+    )
+    assert _revision(fresh_db) == packaged_head()
+    assert (
+        scalar(
+            fresh_db.owner,
+            "SELECT count(*) FROM pg_class WHERE relnamespace = 'platform'::regnamespace",
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize("stored", ["9100_newer_release", "0007_openappa"])
+def test_a_database_ahead_of_the_image_is_refused_before_any_backup(
+    fresh_db: DbEnv, stored: str
+) -> None:
+    _run(fresh_db)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            "UPDATE public.alembic_version SET version_num = %s", (stored,)
+        )
+    hook = RecordingHook()
+
+    with pytest.raises(migrate.SchemaAheadError) as excinfo:
+        _run(fresh_db, backup=hook)
+
+    assert str(excinfo.value) == (
+        f"the database is at {stored}, which this image does not know "
+        f"(its head is {packaged_head()}): the image is older than the schema; "
+        f"roll forward to the release that wrote {stored}, or restore"
+    )
+    assert hook.calls == []
+    assert _revision(fresh_db) == stored
 
 
 def test_lock_connection_halves_match_pg_locks(fresh_db: DbEnv) -> None:

@@ -14,6 +14,14 @@ config = context.config
 target_metadata = Base.metadata
 
 
+def _include_object(
+    obj: object, name: str | None, type_: str, reflected: bool, compare_to: object
+) -> bool:
+    # The version table is named in ``public`` explicitly, so autogenerate would
+    # otherwise see the reflected default-schema table as unknown and drop it.
+    return not (type_ == "table" and name == "alembic_version")
+
+
 def _run(connection: Connection) -> None:
     # Alembic treats a connection that is already in a transaction as external:
     # it ignores transaction_per_migration and commits nothing, silently.
@@ -28,6 +36,8 @@ def _run(connection: Connection) -> None:
         compare_type=True,
         compare_server_default=True,
         transaction_per_migration=True,
+        version_table_schema="public",
+        include_object=_include_object,
     )
     with context.begin_transaction():
         context.run_migrations()

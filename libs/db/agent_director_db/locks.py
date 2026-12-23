@@ -1,9 +1,10 @@
 """The schema-migration advisory lock shared by the runner and the importer.
 
-The lock is a session-level ``pg_try_advisory_lock`` polled on an autocommit
-connection, so it is held across every transaction the holder opens and is
-released when the session ends. This module imports neither Alembic nor any
-operational dependency.
+The runner holds a session-level ``pg_try_advisory_lock`` on the connection that
+runs its DDL, so the lock spans every transaction it opens and ends with the
+session. The importer holds a transaction-level ``pg_try_advisory_xact_lock``
+inside its apply transaction. Both use one key. This module imports neither
+Alembic nor any operational dependency.
 """
 
 import logging
@@ -115,12 +116,53 @@ def acquire_migration_lock(
     Raises :class:`LockTimeout` once ``timeout_s`` seconds (or the monotonic
     ``deadline``, when given) have passed.
     """
+    _poll_for_lock(
+        conn,
+        "SELECT pg_try_advisory_lock(:key)",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
+        deadline=deadline,
+    )
+
+
+def acquire_migration_xact_lock(
+    conn: Connection,
+    *,
+    timeout_s: float,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    deadline: float | None = None,
+) -> None:
+    """Take the migration lock for the current transaction, polling until it is free.
+
+    The lock shares its key with :func:`acquire_migration_lock`, so a session
+    holder and a transaction holder exclude each other. ``COMMIT`` and
+    ``ROLLBACK`` release it, so it never outlives or underlives the work done in
+    the same transaction. ``conn`` must not be in autocommit mode. Waiting,
+    logging and the timeout behave as for the session lock.
+    """
+    _poll_for_lock(
+        conn,
+        "SELECT pg_try_advisory_xact_lock(:key)",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
+        deadline=deadline,
+    )
+
+
+def _poll_for_lock(
+    conn: Connection,
+    statement: str,
+    *,
+    timeout_s: float,
+    poll_interval_s: float,
+    deadline: float | None,
+) -> None:
     if deadline is None:
         deadline = time.monotonic() + timeout_s
     last_logged: tuple[LockHolder, ...] | None = None
     while True:
         acquired = conn.execute(
-            text("SELECT pg_try_advisory_lock(:key)"), {"key": MIGRATION_LOCK_KEY}
+            text(statement), {"key": MIGRATION_LOCK_KEY}
         ).scalar_one()
         if acquired:
             return
