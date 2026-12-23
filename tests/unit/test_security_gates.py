@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -1973,6 +1974,13 @@ case "$cmd" in
       done
       if [[ "$sbom" == 1 ]]; then
         printf '{"spdxVersion":"SPDX-2.3","packages":[]}\n' > "$out"
+        if [[ -n "${FAKE_SBOM_HOLD:-}" ]]; then
+          : > "$FAKE_SBOM_HOLD.started"
+          for _ in {1..1200}; do
+            [[ ! -e "$FAKE_SBOM_HOLD.release" ]] || break
+            sleep 0.05
+          done
+        fi
         exit "${FAKE_SBOM_EXIT:-0}"
       fi
       cp "$FAKE_TRIVY_REPORT" "$out"
@@ -2157,11 +2165,14 @@ def _run_scan(
     flags: str = "",
     env: dict[str, str | None] | None = None,
     root_file: str | None = None,
+    terminate: bool = False,
 ) -> _ScanRun:
     """Run scan-images.sh in a sandbox with the fake mise.
 
     TRIVY_* and SCAN_EVIDENCE_* of the caller's shell are dropped. `scan-image` goes
     through make, `scan-local` runs the script itself so that its exit code is seen.
+    `terminate` sends SIGTERM to the script alone while it writes the SBOM, and again
+    while it removes files.
     """
     repo = tmp_path / "repo"
     (repo / "tools/scripts").mkdir(parents=True)
@@ -2200,7 +2211,7 @@ def _run_scan(
             child_env.pop(key, None)
         else:
             child_env[key] = value
-    if command == "scan-image":
+    if command == "scan-image" and not terminate:
         argv = [
             "make",
             "-C",
@@ -2211,9 +2222,42 @@ def _run_scan(
         ]
     else:
         argv = [str(repo / "tools/scripts/scan-images.sh"), command]
-    proc = subprocess.run(
-        argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
-    )
+    if terminate:
+        child_env["IMAGE_REF"] = ref
+        hold = tmp_path / "sbom"
+        child_env["FAKE_SBOM_HOLD"] = str(hold)
+        cleaning = tmp_path / "cleaning"
+        shim = tmp_path / "bin"
+        shim.mkdir()
+        (shim / "rm").write_text(
+            f'#!/bin/bash\n: > "{cleaning}"\nsleep 1\nexec /bin/rm "$@"\n',
+            encoding="utf-8",
+        )
+        (shim / "rm").chmod(0o755)
+        child_env["PATH"] = f"{shim}{os.pathsep}{child_env['PATH']}"
+        with subprocess.Popen(
+            argv,
+            cwd=repo,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as script:
+            while not hold.with_suffix(".started").exists():
+                assert script.poll() is None, "the script ended before the SBOM run"
+                time.sleep(0.05)
+            script.terminate()
+            hold.with_suffix(".release").touch()
+            while script.poll() is None and not cleaning.exists():
+                time.sleep(0.05)
+            script.terminate()
+            # Also waits for any process the script leaves behind, which holds the pipes.
+            out, err = script.communicate(timeout=120)
+        proc = subprocess.CompletedProcess(argv, script.returncode, out, err)
+    else:
+        proc = subprocess.run(
+            argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
+        )
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
         # a jq program spans several lines; only a command starts a new entry
@@ -2441,6 +2485,16 @@ def test_scan_image_evidence_is_not_left_behind_when_writing_fails(
     assert run.reports == []
 
 
+def test_scan_image_evidence_is_not_left_behind_when_the_script_is_terminated(
+    tmp_path: Path,
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    run = _run_scan(tmp_path, evidence=evidence, terminate=True)
+    assert os.listdir(evidence) == []
+    assert run.proc.returncode == 143, run.proc.stdout + run.proc.stderr
+    assert run.reports == []
+
+
 @pytest.mark.parametrize(
     ("layout", "change"),
     [
@@ -2576,6 +2630,24 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     for name in (".trivyignore", "trivy-secret.yaml"):
         assert not (ROOT / name).exists()
     assert config["vulnerability"] == {"ignore-unfixed": True}
+    # Trivy also skips these at the root of an image, so none may name a path that our
+    # images use, such as app/.venv.
+    assert config["scan"]["skip-dirs"] == [
+        ".cache",
+        ".claude",
+        ".mise",
+        ".nx",
+        ".venv",
+        "hack",
+        "node_modules",
+        "apps/ui/node_modules",
+        "apps/ui/.cache",
+        "apps/ui/.next",
+        ".git",
+    ]
+    # The script sees only its own environment, not what `mise exec` adds.
+    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    assert [k for k in mise["env"] if k.startswith("TRIVY_")] == ["TRIVY_CACHE_DIR"]
 
     def keys(node: Any) -> set[str]:
         if isinstance(node, dict):
@@ -2590,6 +2662,7 @@ def test_scan_image_policy_text_states_the_gates() -> None:
         "ignore-policy",
         "vex",
         "secret",
+        "skip-files",
     }
 
 

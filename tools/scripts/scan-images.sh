@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # Container vulnerability and secret scanning helper for scan-image and scan-local.
+#
+# scan-image can keep evidence of a passing scan. Set both variables:
+#   SCAN_EVIDENCE_DIR     missing or empty directory for sbom.spdx.json and scan.json;
+#                         a relative path starts at the repository root
+#   SCAN_EVIDENCE_COMMIT  full id of the commit the image was built from
+# IMAGE_REF must then name a digest. scan-local refuses to run while the directory is set.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -68,14 +74,25 @@ check_evidence_request() {
     [[ -z "$entries" ]] || evidence_error "SCAN_EVIDENCE_DIR is not empty: $evidence_dir"
 }
 
-# Writes sbom.spdx.json and scan.json, or neither. It runs in a subshell so that its EXIT
-# trap does not replace the one of scan_image. Call it as a plain command: errexit is off
-# inside a function that runs in an if, && or || list.
+# The evidence directory while write_evidence is at work, otherwise empty.
+unfinished_evidence=""
+discard_evidence() {
+    [[ -n "$unfinished_evidence" ]] || return 0
+    trap '' HUP INT TERM # a second signal must not stop the removal
+    rm -f -- "$unfinished_evidence"/{.sbom.partial,.scan.partial,sbom.spdx.json,scan.json}
+}
+
+# Writes sbom.spdx.json and scan.json, or neither: the EXIT trap of scan_image calls
+# discard_evidence. Do not run this in a subshell, which would go on writing after a signal
+# has ended the script, or in an if, && or || list, which turns errexit off.
 # Arguments: image reference, report, scan start, scan end, then the extra Trivy flags.
-write_evidence() (
-    image_ref="$1" report="$2" started="$3" finished="$4"
+write_evidence() {
+    local image_ref="$1" report="$2" started="$3" finished="$4" trivy_version
     shift 4
-    trap 'rm -f -- "$evidence_dir/.sbom.partial" "$evidence_dir/.scan.partial" "$evidence_dir/sbom.spdx.json" "$evidence_dir/scan.json"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    unfinished_evidence="$evidence_dir"
 
     # The SBOM run may update the database, so read the version first.
     trivy_version="$(run trivy version --format json ${cache_flags[@]+"${cache_flags[@]}"})"
@@ -116,8 +133,10 @@ write_evidence() (
 
     mv -f -- "$evidence_dir/.sbom.partial" "$evidence_dir/sbom.spdx.json"
     mv -f -- "$evidence_dir/.scan.partial" "$evidence_dir/scan.json"
-    trap - EXIT
-)
+    # From here the run succeeds, so a late signal must not make it report failure.
+    trap '' HUP INT TERM
+    unfinished_evidence=""
+}
 
 scan_image() {
     local image_ref="${IMAGE_REF:-${1:-}}"
@@ -143,7 +162,7 @@ scan_image() {
     full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
     lib_report="$(mktemp .cache/trivy/reports/lib.XXXXXXXX.json)"
     os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX.json)"
-    trap "rm -f '$full_report' '$lib_report' '$os_report'" EXIT
+    trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report'" EXIT
 
     run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --scanners vuln,secret \
         --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
