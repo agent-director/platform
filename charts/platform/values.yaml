@@ -94,6 +94,26 @@ dbMigrator:
     limits:
       cpu: "1"
       memory: 1Gi
+  # Restores a signed records bundle into an EMPTY database before the API starts. A second initContainer
+  # (db-first-run-restore) runs after db-migrate and holds only the application credential. A database that
+  # holds any row is skipped without opening the bundle, so every later deploy is a no-op and nothing is ever
+  # merged. The bundle holds personal data: create the claim, copy the archive in, and delete both after the
+  # restore. Raise the deploy wait (MIGRATION_WAIT_TIMEOUT) for the restore deploy.
+  firstRunRestore:
+    enabled: false
+    bundle:
+      # An operator-created PersistentVolumeClaim, mounted read-only at /restore.
+      existingClaim: ""
+      # A packed signed archive (`director-db pack`) or a signed bundle directory, relative to the claim's root.
+      path: bundle.tar.gz
+    # authorized_keys lines (ssh-ed25519 only) whose signatures are accepted. Rendered into a ConfigMap.
+    trustedKeys: []
+    # The manifest_sha256 that `director-db import --offline` printed for the bundle you reviewed. Required while
+    # enabled: any other bundle, even one signed by a trusted key, is refused.
+    bundleManifestSha256: ""
+    # The role_grants_sha256 that `director-db import --offline` printed. Needed only when the bundle holds role
+    # grants; a bundle whose grants do not match it is refused.
+    roleGrantsSha256: ""
 
 secrets:
   langfuseNextauthSecret: "secret"

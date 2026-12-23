@@ -47,11 +47,10 @@ from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel
-from sqlalchemy import Connection, Engine, Table, exists, insert, select, text
+from sqlalchemy import Connection, Engine, Table, insert, text
 from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import migrate
-from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from agent_director_db.locks import (
     DatabaseUnavailable,
@@ -75,6 +74,7 @@ from agent_director_db.yamlio.grants import (
 )
 from agent_director_db.yamlio.guards import (
     FUTURE_TIME_MESSAGE,
+    non_empty_tables,
     principal_problem,
     read_revision,
     translate_database_error,
@@ -123,9 +123,13 @@ __all__ = [
     "LOCK_TIMEOUT_S",
     "ROW_LOCK_TIMEOUT_MS",
     "ImportReport",
+    "OfflinePlan",
     "RoleGrantEntry",
     "SignatureState",
     "import_bundle",
+    "non_empty_tables",
+    "plan_records_offline",
+    "read_records_plan",
     "run_import",
 ]
 
@@ -174,6 +178,9 @@ class _Options:
     actor: str
     trusted_keys: Path | None
     expected_grants_sha256: str | None = None
+    first_run: bool = False
+    expected_manifest_sha256: str | None = None
+    on_verified: Callable[[str, str | None], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,9 +253,24 @@ def run_import(
     role_grants_sha256: str | None,
     actor: str,
     trusted_keys: Path | None,
+    first_run: bool = False,
+    expected_manifest_sha256: str | None = None,
+    on_verified: Callable[[str, str | None], None] | None = None,
 ) -> ImportReport:
     """``import_bundle`` for the command line: it also compares the grant list's
-    SHA-256 with the one the operator read in a dry run, before the first insert."""
+    SHA-256 with the one the operator read in a dry run, before the first insert.
+
+    With ``first_run`` the bundle must be a records bundle that holds users, and
+    anything else is refused before the database is touched; the emptiness check
+    of an apply is the same one every records import makes.
+
+    ``expected_manifest_sha256`` pins the bundle itself: once the signature has
+    verified, a manifest with another digest is refused (``hash_mismatch``,
+    naming neither digest) before the database is touched. Every later read of
+    a member is checked against the verified manifest, so the digest binds every
+    byte. ``on_verified(manifest_sha256, signer_fingerprint)`` is called with
+    the verified bundle's identity before any database work.
+    """
     return _import(
         engine,
         source,
@@ -260,12 +282,71 @@ def run_import(
             actor,
             trusted_keys,
             None if role_grants_sha256 is None else role_grants_sha256.lower(),
+            first_run,
+            expected_manifest_sha256,
+            on_verified,
         ),
     )
 
 
+@dataclass(frozen=True)
+class OfflinePlan:
+    """A records bundle's dry-run report and the digest of its manifest."""
+
+    report: ImportReport
+    manifest_sha256: str
+
+
+def read_records_plan(source: Path, *, trusted_keys: Path | None) -> OfflinePlan:
+    """What a records bundle would insert and grant, read without a database.
+
+    The grants of a records bundle depend only on the bundle, because it goes
+    into an empty database. The report is a dry run's: ``conflicts`` is empty
+    and ``applied`` is false, so its ``role_grants_sha256`` is the hash an apply
+    must be given, and ``manifest_sha256`` is the digest that pins the bundle.
+    Anything but a records bundle is refused.
+    """
+    bundle = _read_bundle(
+        source, _Options(False, False, False, None, "offline", trusted_keys)
+    )
+    if bundle.records is None:
+        raise ImportRejected("offline planning needs a records bundle")
+    _plan, grants, counts = _records_plan(bundle)
+    report = ImportReport(
+        counts, [], grants, role_grants_sha256(grants), bundle.signature, False
+    )
+    return OfflinePlan(report, bundle.manifest_sha256)
+
+
+def plan_records_offline(source: Path, *, trusted_keys: Path | None) -> ImportReport:
+    """The report of ``read_records_plan``."""
+    return read_records_plan(source, trusted_keys=trusted_keys).report
+
+
+def _require_first_run_bundle(bundle: _Bundle) -> None:
+    if bundle.records is None or not bundle.models.get("users"):
+        raise ImportRejected("a first-run restore needs a records bundle with users")
+
+
+def _require_pinned_manifest(bundle: _Bundle, options: _Options) -> None:
+    expected = options.expected_manifest_sha256
+    if expected is not None and expected != bundle.manifest_sha256:
+        raise ImportRejected(
+            "bundle: the manifest is not the one the operator pinned",
+            ImportRejectCode.HASH_MISMATCH,
+        )
+
+
 def _import(engine: Engine, source: Path, options: _Options) -> ImportReport:
     bundle = _read_bundle(source, options)
+    _require_pinned_manifest(bundle, options)
+    if options.first_run:
+        _require_first_run_bundle(bundle)
+    if options.on_verified is not None:
+        options.on_verified(
+            bundle.manifest_sha256,
+            bundle.signer.fingerprint if bundle.signer else None,
+        )
     try:
         if options.apply:
             return _apply(engine, bundle, options)
@@ -454,21 +535,8 @@ def _plan_and_grants(
     return plan, conflicts, grants, existing
 
 
-def _non_empty_tables(connection: Connection) -> list[str]:
-    """The name of every platform table that holds a row, sorted.
-
-    The set of tables is the ORM metadata's, so a table added by a later
-    revision is checked without anyone listing it.
-    """
-    return sorted(
-        table.name
-        for table in Base.metadata.tables.values()
-        if connection.execute(select(exists().select_from(table))).scalar_one()
-    )
-
-
 def _empty_target_conflicts(connection: Connection) -> list[str]:
-    return [f"{name}: target not empty" for name in _non_empty_tables(connection)]
+    return [f"{name}: target not empty" for name in non_empty_tables(connection)]
 
 
 def _future_time_conflicts(connection: Connection, bundle: _Bundle) -> list[str]:
@@ -750,6 +818,7 @@ def _write_audit(
     details: dict[str, Any] = {
         "batch_id": batch,
         "manifest_sha256": bundle.manifest_sha256,
+        "scope": bundle.manifest.scope,
         "signer": bundle.signer.fingerprint if bundle.signer else None,
         "role_grants": audit_view(grants),
         "session_user": session_user,

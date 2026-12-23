@@ -8,9 +8,11 @@ Nothing here echoes a row: a database error carries the offending values in its
 import re
 from typing import Final
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, exists, select, text
 from sqlalchemy.exc import DBAPIError
 
+from agent_director_db import models  # noqa: F401  # registers every table on Base.metadata
+from agent_director_db.base import Base
 from agent_director_db.locks import DatabaseUnavailable, LockConflict
 from agent_director_db.yamlio.errors import ImportRejectCode, ImportRejected
 
@@ -18,8 +20,10 @@ __all__ = [
     "DEADLOCK",
     "FUTURE_TIME_MESSAGE",
     "LOCK_NOT_AVAILABLE",
+    "non_empty_tables",
     "principal_problem",
     "read_revision",
+    "restored_from_records",
     "translate_database_error",
 ]
 
@@ -60,6 +64,38 @@ def principal_problem(connection: Connection) -> str | None:
     if row.owner_or_member:
         return "the connected role owns the database or is a member of the owner role"
     return None
+
+
+def non_empty_tables(connection: Connection) -> list[str]:
+    """The name of every platform table that holds a row, sorted.
+
+    The set of tables is the ORM metadata's, so a table added by a later
+    revision is checked without anyone listing it. It lives here, and not with
+    the import, so that deciding a database is not empty loads no operational
+    dependency.
+    """
+    return sorted(
+        table.name
+        for table in Base.metadata.tables.values()
+        if connection.execute(select(exists().select_from(table))).scalar_one()
+    )
+
+
+def restored_from_records(connection: Connection) -> bool:
+    """Whether a records import wrote its ``db.import`` audit row to this database.
+
+    The row is the marker that a database was filled from a bundle, as opposed
+    to filled by something else. Any role that may insert audit rows can write
+    one, so this tells an operator's mistake from a restore; it does not stop a
+    writer who forges the row.
+    """
+    row = connection.execute(
+        text(
+            "SELECT 1 FROM audit_events WHERE event_type = 'db.import' "
+            "AND details ->> 'scope' = 'definitions+records' LIMIT 1"
+        )
+    ).first()
+    return row is not None
 
 
 def read_revision(connection: Connection) -> str | None:

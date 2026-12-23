@@ -1,7 +1,17 @@
 """The base modules and the CLI import with every ``[ops]`` package unavailable."""
 
+import os
 import subprocess
 import sys
+from pathlib import Path
+
+from _import_support import Signer, app_engine, export_signed, owner_engine
+from _migration_support import DbEnv
+from fixtures.seed_records import seed_records
+
+from agent_director_db.first_run import restore_if_empty
+from agent_director_db.yamlio.export import pack_bundle
+from agent_director_db.yamlio.import_ import read_records_plan
 
 _BLOCKED = (
     "ruamel",
@@ -112,6 +122,55 @@ assert SignatureState is module.SignatureState
 """
     result = _run(program)
     assert result.returncode == 0, result.stderr
+
+
+def test_a_skipped_first_run_restore_loads_no_ops_module(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, target = pair
+    seed_records(owner_engine(source.owner), 0)
+    signer = Signer(tmp_path)
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "bundle", include_records=True
+    )
+    archive = tmp_path / "bundle.tar.gz"
+    pack_bundle(bundle, archive)
+    plan = read_records_plan(archive, trusted_keys=signer.trusted)
+    # Restore in this process, so that the subprocess meets a restored database.
+    restored = restore_if_empty(
+        target.app,
+        archive,
+        signer.trusted,
+        plan.manifest_sha256,
+        plan.report.role_grants_sha256,
+    )
+    assert restored.outcome.value == "APPLIED"
+    program = f"""
+import sys
+for name in {_BLOCKED!r}:
+    sys.modules[name] = None
+from agent_director_db import cli
+code = cli.main(
+    ["first-run-restore", "--source", "/nonexistent/bundle.tar.gz",
+     "--trusted-keys", "/nonexistent/trusted_keys",
+     "--bundle-manifest-sha256", "{"0" * 64}"]
+)
+assert code == 0, code
+loaded = sorted(m for m in sys.modules if m.startswith("agent_director_db.yamlio"))
+assert "agent_director_db.yamlio.import_" not in loaded, loaded
+for name in ("agent_director_db.backup", "agent_director_db.backup_crypto"):
+    assert name not in sys.modules, name
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", program],
+        env={"PATH": os.environ.get("PATH", ""), **target.app},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "outcome=SKIPPED" in result.stdout
 
 
 def test_the_backup_modules_are_not_imported_by_the_cli_or_the_hook_type() -> None:

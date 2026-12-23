@@ -334,3 +334,40 @@ Audit rows and other append-only rows are inserted as they are; the importer wri
 **YAML.** The loader refuses any `%YAML` directive other than 1.2 and every tag directive, so a document cannot opt into YAML 1.1 resolution (`on` stays text), and refuses an integer too long to convert (`yaml: a number is too large`). Archive header fields are plain octal digits.
 
 **CLI.** `export --out DIR [--tar FILE] [--references-only-users] [--kinds a,b]`, `pack --dir DIR --tar FILE`, `import (--dir DIR | --tar FILE) [--trusted-keys FILE] [--apply] [--merge] [--allow-role-grants --role-grants-sha256 HEX]`. Import prints the report as JSON; exit codes are 0, 1 (refused) and 75 (lock timeout or conflict). The in-process entry point is `agent_director_db.yamlio.import_.import_bundle`, whose `before_commit(connection, report)` hook runs in the open transaction with a copy of the report and rolls everything back if it raises.
+
+## First-run records restore
+
+`director-db first-run-restore --source PATH --trusted-keys FILE [--role-grants-sha256 HEX]` imports a signed records bundle into a database that holds nothing yet, and does nothing otherwise. The chart runs it as the `db-first-run-restore` initContainer (see the chart README), after `db-migrate` and before the API starts.
+
+**What it does.** It connects with the `PG*` variables as the application role and refuses the owner, a superuser and a database that is not at the schema head. Then it reads, in one read-only transaction, whether any platform table holds a row and whether a records import wrote a `db.import` audit row. If a table holds a row and that audit row exists, it prints `first-run-restore outcome=SKIPPED reason=already_restored non_empty_tables=<n>` and exits 0 without opening the bundle, the trusted-keys file or the source path, so a deploy that follows a restore is a no-op and nothing is ever merged. If a table holds a row and there is no such audit row, the database was filled by something else (for example an API that seeded a first user before the restore was switched on): the command exits 1 with `the database is not empty (<n> tables hold rows) and was not restored from a bundle; nothing was imported and the bundle is kept`, so the rollout cannot go green without the records. The audit row is a marker that separates an operator's mistake from a restore; any role that may append audit rows can write one, so it does not stop a malicious application-role writer. If every table is empty it checks that the source exists and, when `--source-root` is given, that its real path (links followed) stays under that directory, then hands it to the records import with `first_run=True`, which refuses anything but a signed records bundle that holds users, and refuses a bundle whose manifest digest is not the one pinned with `--bundle-manifest-sha256`, before it touches the database. The import then takes the migration lock and `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`, checks emptiness again, inserts in one transaction and writes one `db.import` audit row. A failure or a kill before the commit leaves the database empty, and the next attempt retries; after the commit the audit row keeps the database from ever looking empty again. On success the command prints, and also writes to the container's termination message, one line: `first-run-restore outcome=APPLIED rows=<n> role_grants=<n> role_grants_sha256=<hex> manifest_sha256=<hex> signer=<fingerprint>`; the signer is the verified bundle's, not read back after the commit. It never prints the import report, because the role grants name credential targets.
+
+**Source.** A packed archive (`director-db pack`) or a signed bundle directory. A symbolic link and anything that is not a regular file are refused: Secret and ConfigMap volumes expose every file through a `..data` link, and a Secret is capped at 1 MiB, so the chart reads the bundle from an operator-created PersistentVolumeClaim. The trusted keys are `ssh-ed25519` lines in a regular file that is not writable by group or others and is owned by the invoking user or root.
+
+**Role grants.** A bundle that confers privilege (a privileged user, a project admin, a credential with its target) is refused unless `--role-grants-sha256` carries the hash of its grant list. Read the hash, and review the grants, without a database:
+
+```
+director-db import --tar bundle.tar.gz --trusted-keys trusted_keys --offline
+```
+
+`--offline` prints the report a dry run would (counts, `role_grants`, `role_grants_sha256`, `signature`, no conflicts, `applied` false) plus `manifest_sha256`, the digest of the manifest that the signature covers, and needs no `PG*` variable. The role-grant hash alone does not identify a bundle: another bundle signed by the same key can hold the same grants. `manifest_sha256` does, and `--bundle-manifest-sha256` (required) makes the restore refuse any other bundle with `hash_mismatch` before it touches the database, without echoing either digest. It reads only a records bundle, because the grants of a records bundle depend on the bundle alone: it goes into an empty database. A definitions bundle is refused, and `--offline` with `--apply` or `--merge` is an argument error (exit 2).
+
+**Exit codes.**
+
+| Exit | Cause | What to do |
+|---|---|---|
+| 0 | `APPLIED` or `SKIPPED` | Nothing |
+| 1 | The signature is absent or not from a trusted key; a hash mismatch; the bundle is not a records bundle with users; the bundle's revision is not the database's; role grants without the matching hash; the manifest is not the pinned one; the database holds rows but was never restored from a bundle; the source is missing, a link, not a regular file or outside the claim mount; the trusted-keys file is unusable; the database is not at head; the connecting role is the owner or a superuser; another importer filled the database first (`conflict`) | Read the message (it names the rule, never a value), fix the cause and redeploy; the database is still empty |
+| 75 | The migration lock stayed held, a row lock timed out, or the database was unavailable | Retry; the kubelet restarts the initContainer |
+
+**Runbook.**
+
+1. Export the records with `director-db export --out DIR --include-records --i-understand-records-contain-sensitive-data`.
+2. Sign `manifest.yaml` with `ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml` and run `director-db pack --dir DIR --tar bundle.tar.gz`.
+3. Deploy the release whose `SCHEMA_HEAD` equals the bundle's `alembic_revision`. A records bundle imports only at its own schema; `git log -- libs/db/agent_director_db/SCHEMA_HEAD` finds that release.
+4. Run `import --offline`, review the grants and copy `role_grants_sha256` and `manifest_sha256`.
+5. Create the PersistentVolumeClaim and copy the archive into it through a short-lived pod.
+6. Set `dbMigrator.firstRunRestore.*` (see the chart README) and deploy with a long enough `MIGRATION_WAIT_TIMEOUT`: the restore adds to the wait. Budget over 25 minutes per million run events, and raise `dbMigrator.resources.limits.memory` for a database with many tasks or runs, whose lineage index is held in memory (about 165 MB per million rows).
+7. Confirm `outcome=APPLIED` with `kubectl logs <pod> -c db-first-run-restore`, or in the container's termination message.
+8. Only after `outcome=APPLIED` has been seen once, set `dbMigrator.firstRunRestore.enabled=false` and delete the claim. The bundle holds personal data, and a deleted claim blocks scheduling while the value stays on. Keep the claim if the log says `was not restored from a bundle`: the restore did not run.
+
+A stratum graduation and a module-review checkpoint keep their effect after a restore (the documented exception); every other restored approval, grade and override is excluded by the `effective_*` views.

@@ -365,7 +365,8 @@
         "backupRetentionDays",
         "backupEncryption",
         "scratchSizeLimit",
-        "resources"
+        "resources",
+        "firstRunRestore"
       ],
       "properties": {
         "enabled": { "type": "boolean" },
@@ -396,7 +397,73 @@
           "pattern": "^[1-9][0-9]*(Mi|Gi)$",
           "description": "Size limit of the backup scratch emptyDir, as <integer>Mi or <integer>Gi. The plain dump and its ciphertext coexist, so the backup refuses a database whose public relations exceed this limit or whose dump exceeds half of it."
         },
-        "resources": { "$ref": "#/definitions/resources" }
+        "resources": { "$ref": "#/definitions/resources" },
+        "firstRunRestore": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "bundle",
+            "trustedKeys",
+            "bundleManifestSha256",
+            "roleGrantsSha256"
+          ],
+          "description": "Restores a signed records bundle into an empty database in a second initContainer that holds only the application credential. Requires dbMigrator.enabled.",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "bundle": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["existingClaim", "path"],
+              "properties": {
+                "existingClaim": {
+                  "type": "string",
+                  "maxLength": 253,
+                  "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
+                  "description": "Name of an operator-created PersistentVolumeClaim that holds the bundle; it is mounted read-only. Required while firstRunRestore.enabled is true."
+                },
+                "path": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+                  "not": { "pattern": "(^|/)\\.{1,2}(/|$)" },
+                  "description": "Path inside the claim of a packed signed archive or a signed bundle directory. No segment may be . or .."
+                }
+              }
+            },
+            "trustedKeys": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "authorized_keys lines (ssh-ed25519 only) that may sign the bundle. Required while firstRunRestore.enabled is true.",
+              "items": {
+                "type": "string",
+                "pattern": "^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [ -~]*)?$"
+              }
+            },
+            "bundleManifestSha256": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$",
+              "description": "The manifest_sha256 that `director-db import --offline` printed for the reviewed bundle. Required while firstRunRestore.enabled is true; a bundle with another manifest is refused."
+            },
+            "roleGrantsSha256": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$",
+              "description": "The role_grants_sha256 that `director-db import --offline` printed. Needed when the bundle holds role grants."
+            }
+          },
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "bundle": {
+                "properties": { "existingClaim": { "minLength": 1 } }
+              },
+              "trustedKeys": { "minItems": 1 },
+              "bundleManifestSha256": { "minLength": 64 }
+            }
+          }
+        }
       },
       "if": {
         "properties": { "enabled": { "const": true } },

@@ -16,12 +16,14 @@ from fixtures.seed_records import seed_records
 from agent_director_db import cli, locks
 from agent_director_db.engine import create_sync
 from agent_director_db.yamlio import import_ as importer
+from agent_director_db.yamlio import load
 from agent_director_db.yamlio.errors import (
     ExportRefused,
     ImportRejectCode,
     ImportRejected,
     SignatureRejected,
 )
+from agent_director_db.yamlio.load import sha256_hex
 
 DIRECTOR_DB = Path(sys.executable).parent / "director-db"
 SENTINEL_VALUE = "s3cr3t" + "@:/%pw"
@@ -414,3 +416,71 @@ def test_a_records_bundle_warns_and_round_trips_through_the_binary(
     assert first == read_tree(again)
     for result in (exported, dry, applied, second):
         assert SENTINEL_VALUE not in result.stdout + result.stderr
+
+
+def _records_tar(source: DbEnv, tmp_path: Path) -> tuple[Path, Signer]:
+    seed_records(owner_engine(source.owner), 1)
+    signer = Signer(tmp_path)
+    bundle = tmp_path / "bundle"
+    ack = ["--include-records", "--i-understand-records-contain-sensitive-data"]
+    exported = _run(["export", "--out", str(bundle), *ack], source.app)
+    assert exported.returncode == 0, exported.stderr
+    signer.sign_directory(bundle)
+    tar = tmp_path / "bundle.tar.gz"
+    assert _run(["pack", "--dir", str(bundle), "--tar", str(tar)], {}).returncode == 0
+    return tar, signer
+
+
+def test_offline_prints_the_hash_a_dry_run_against_an_empty_database_prints(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, target = pair
+    tar, signer = _records_tar(source, tmp_path)
+    keys = ["--trusted-keys", str(signer.trusted)]
+    # No PG* variable at all: the report is read from the bundle alone.
+    offline = _run(["import", "--tar", str(tar), *keys, "--offline"], {})
+    assert offline.returncode == 0, offline.stderr
+    dry = _run(["import", "--tar", str(tar), *keys], target.app)
+    assert dry.returncode == 0, dry.stderr
+    planned, dry_run = json.loads(offline.stdout), json.loads(dry.stdout)
+    # The offline report adds the digest that pins the bundle: the manifest's SHA-256.
+    manifest = planned.pop("manifest_sha256")
+    reader = load.open_bundle(tar)
+    try:
+        assert manifest == sha256_hex(reader.head()[0])
+    finally:
+        reader.close()
+    assert planned == dry_run
+    assert planned["role_grants"]
+    assert planned["applied"] is False and planned["conflicts"] == []
+    assert planned["signature"] == "valid"
+
+
+def test_offline_refuses_a_definitions_bundle(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path
+) -> None:
+    source, _target = pair
+    bundle, signer = _exported(source, tmp_path)
+    result = _run(
+        [
+            "import",
+            "--dir",
+            str(bundle),
+            "--trusted-keys",
+            str(signer.trusted),
+            "--offline",
+        ],
+        {},
+    )
+    assert result.returncode == 1
+    assert "offline planning needs a records bundle" in result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize("flag", ["--apply", "--merge"])
+def test_offline_cannot_be_combined_with_apply_or_merge(
+    tmp_path: Path, flag: str
+) -> None:
+    result = _run(["import", "--dir", str(tmp_path), "--offline", flag], {})
+    assert result.returncode == 2
+    assert "--offline cannot be combined with --apply or --merge" in result.stderr

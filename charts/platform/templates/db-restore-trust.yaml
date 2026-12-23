@@ -1,0 +1,12 @@
+{{- if and .Values.dbMigrator.enabled .Values.unifiedApi.enabled .Values.dbMigrator.firstRunRestore.enabled }}
+{{- /* Public keys only: the signers whose records bundle the first-run restore accepts. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "db-restore-trust") }}
+data:
+  trusted_keys: |
+    {{- range .Values.dbMigrator.firstRunRestore.trustedKeys }}
+    {{ . }}
+    {{- end }}
+{{- end }}

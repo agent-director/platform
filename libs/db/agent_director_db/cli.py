@@ -1,7 +1,8 @@
 """``director-db``: migration and definitions export/import commands.
 
-Exit codes: 0 success, 1 error, 75 lock, row-lock, readiness or database
-availability failure that a retry can clear (``EX_TEMPFAIL``).
+Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
+readiness or database availability failure that a retry can clear
+(``EX_TEMPFAIL``).
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
@@ -279,6 +280,26 @@ def _cmd_import(args: argparse.Namespace) -> int:
         sys.stderr.write(
             "note: no trusted keys were given; the signature was not checked\n"
         )
+    if args.offline:
+        from agent_director_db.yamlio.import_ import read_records_plan
+
+        plan = read_records_plan(
+            Path(args.dir or args.tar),
+            trusted_keys=Path(keys_file) if keys_file else None,
+        )
+        # The report is a dry run's; the manifest digest is what pins the bundle.
+        sys.stdout.write(
+            json.dumps(
+                {
+                    **dataclasses.asdict(plan.report),
+                    "manifest_sha256": plan.manifest_sha256,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        sys.stdout.write("\n")
+        return EXIT_OK
     from agent_director_db.yamlio.import_ import run_import
 
     engine = create_sync(os.environ)
@@ -297,6 +318,32 @@ def _cmd_import(args: argparse.Namespace) -> int:
         engine.dispose()
     sys.stdout.write(json.dumps(dataclasses.asdict(report), indent=2, sort_keys=True))
     sys.stdout.write("\n")
+    return EXIT_OK
+
+
+def _cmd_first_run_restore(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the import machinery.
+    from agent_director_db import first_run
+    from agent_director_db.termination import write_termination_message
+
+    digest = args.role_grants_sha256
+    for name, value in (
+        ("--role-grants-sha256", digest),
+        ("--bundle-manifest-sha256", args.bundle_manifest_sha256),
+    ):
+        if value is not None and not _HEX_SHA256.match(value):
+            _logger.error("%s must be 64 hexadecimal characters", name)
+            return EXIT_ERROR
+    result = first_run.restore_if_empty(
+        os.environ,
+        Path(args.source),
+        Path(args.trusted_keys),
+        args.bundle_manifest_sha256,
+        digest,
+        Path(args.source_root) if args.source_root else None,
+    )
+    sys.stdout.write(f"{result.message}\n")
+    write_termination_message(result.message)
     return EXIT_OK
 
 
@@ -423,12 +470,57 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HEX",
         help="the grant list hash a dry run printed; the apply refuses a changed list",
     )
+    import_.add_argument(
+        "--offline",
+        action="store_true",
+        help="read a records bundle and print the report a dry run would, with "
+        "no database; the role_grants_sha256 is the one an apply needs. "
+        "Cannot be combined with --apply or --merge",
+    )
     import_.set_defaults(handler=_cmd_import)
+
+    restore = commands.add_parser(
+        "first-run-restore",
+        help="import a signed records bundle only when every table is empty",
+    )
+    restore.add_argument(
+        "--source",
+        required=True,
+        metavar="PATH",
+        help="a packed .tar.gz or a bundle directory; never opened when the "
+        "database already holds a row",
+    )
+    restore.add_argument(
+        "--trusted-keys", required=True, metavar="FILE", help="allowed signers file"
+    )
+    restore.add_argument(
+        "--bundle-manifest-sha256",
+        required=True,
+        metavar="HEX",
+        help="the manifest_sha256 `import --offline` printed for the reviewed "
+        "bundle; any other bundle is refused",
+    )
+    restore.add_argument(
+        "--source-root",
+        metavar="DIR",
+        help="the mount that holds the bundle; a source whose real path leaves it "
+        "is refused",
+    )
+    restore.add_argument(
+        "--role-grants-sha256",
+        metavar="HEX",
+        help="the role_grants_sha256 `import --offline` printed; needed when the "
+        "bundle holds role grants",
+    )
+    restore.set_defaults(handler=_cmd_first_run_restore)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "offline", False) and (args.apply or args.merge):
+        parser.error("--offline cannot be combined with --apply or --merge")
     _configure_logging()
     try:
         return int(args.handler(args))

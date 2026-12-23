@@ -122,6 +122,75 @@ spec:
               mountPath: /backup
             - name: migrator-tmp
               mountPath: /tmp
+        {{- if .Values.dbMigrator.firstRunRestore.enabled }}
+        {{- /* Runs after db-migrate succeeds and before unified-api starts. It holds the application credential only: the import refuses the owner role, and it needs no RustFS or backup identity. */}}
+        - name: db-first-run-restore
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.dbMigrator.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.dbMigrator.image.pullPolicy }}
+          args:
+            - first-run-restore
+            - --source
+            - {{ printf "/restore/%s" .Values.dbMigrator.firstRunRestore.bundle.path | quote }}
+            - --trusted-keys
+            - /etc/db-restore-trust/trusted_keys
+            - --bundle-manifest-sha256
+            - {{ .Values.dbMigrator.firstRunRestore.bundleManifestSha256 | quote }}
+            - --source-root
+            - /restore
+            {{- with .Values.dbMigrator.firstRunRestore.roleGrantsSha256 }}
+            - --role-grants-sha256
+            - {{ . | quote }}
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.dbMigrator.resources | nindent 12 }}
+          env:
+            - name: PGHOST
+              value: {{ include "platform.databaseDNS" . | quote }}
+            - name: PGPORT
+              value: {{ .Values.database.port | quote }}
+            - name: PGDATABASE
+              value: platform
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGCHANNELBINDING
+              value: require
+            - name: PGSSLROOTCERT
+              value: /etc/db-trust/ca.crt
+            # Application credential: the import runs under the same privileges as the API.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseAppCredential" . }}
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseAppCredential" . }}
+                  key: password
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: restore-bundle
+              mountPath: /restore
+              readOnly: true
+            - name: restore-trust
+              mountPath: /etc/db-restore-trust
+              readOnly: true
+            # Its own scratch: nothing db-migrate leaves behind is readable here, and nothing written here is read there.
+            - name: restore-tmp
+              mountPath: /tmp
+        {{- end }}
       {{- end }}
       containers:
         - name: unified-api
@@ -200,6 +269,19 @@ spec:
         - name: migrator-tmp
           emptyDir:
             sizeLimit: 64Mi
+        {{- if .Values.dbMigrator.firstRunRestore.enabled }}
+        - name: restore-bundle
+          persistentVolumeClaim:
+            claimName: {{ .Values.dbMigrator.firstRunRestore.bundle.existingClaim | quote }}
+            readOnly: true
+        - name: restore-trust
+          configMap:
+            name: {{ include "platform.resourceName" (dict "root" . "component" "db-restore-trust") }}
+            defaultMode: 0444
+        - name: restore-tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        {{- end }}
         {{- end }}
 ---
 apiVersion: v1

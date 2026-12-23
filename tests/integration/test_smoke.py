@@ -1,15 +1,19 @@
 import base64
+import contextlib
 import hashlib
 import importlib
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
+import sys
 import textwrap
 import time
 import warnings
+from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +27,7 @@ import yaml
 
 from tests.integration.conftest import (
     REPO_ROOT,
+    ClusterContract,
     DatabaseEndpoint,
     IntegrationEnvironment,
     Resource,
@@ -1551,3 +1556,474 @@ def test_rendered_waf_filters_requests(
         raise
     finally:
         run_tool("docker", "rm", "--force", container)
+
+
+# --- First-run records restore ---------------------------------------------------------------
+# Keep this the last test in the module: it needs a platform database that no earlier test filled
+# (the audit-trail check rolls back), and it leaves the restored records behind.
+
+POSTGRES_TOOL = "github:theseus-rs/postgresql-binaries"
+RESTORE_PVC = "first-run-bundle"
+RESTORE_SOURCE_MAP = "first-run-bundle-source"
+RESTORE_CONFIGMAP_LIMIT = 900 * 1024  # a ConfigMap holds at most 1 MiB
+RESTORE_VALUES = "dbMigrator.firstRunRestore"
+RESTORE_UNCOMPARED = {"alembic_version", "audit_events"}
+RESTORE_COPY_SCRIPT = """
+import os, shutil
+shutil.copyfile("/source/bundle.tar.gz", "/restore/bundle.tar.gz")
+print("COPIED", os.path.getsize("/restore/bundle.tar.gz"))
+"""
+
+
+@contextlib.contextmanager
+def _host_postgres(directory: Path) -> Generator[dict[str, str]]:
+    """A throwaway PostgreSQL server on a loopback port; yields the owner's ``PG*`` variables."""
+    from agent_director_db.migrations import helpers
+
+    located = subprocess.run(
+        ["mise", "where", POSTGRES_TOOL],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    bin_dir = Path(located.stdout.strip()) / "bin"
+    directory.mkdir(parents=True)
+    data = directory / "data"
+    subprocess.run(
+        [
+            str(bin_dir / "initdb"),
+            "--auth=trust",
+            "--username=postgres",
+            "--encoding=UTF8",
+            "--locale=C",
+            "--no-sync",
+            "-D",
+            str(data),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with (directory / "postgres.log").open("wb") as log:
+        server = subprocess.Popen(
+            [
+                str(bin_dir / "postgres"),
+                "-D",
+                str(data),
+                "-c",
+                "listen_addresses=127.0.0.1",
+                "-c",
+                f"port={port}",
+                "-c",
+                "unix_socket_directories=",
+                "-c",
+                "fsync=off",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    admin = psycopg.connect(
+                        host="127.0.0.1",
+                        port=port,
+                        user="postgres",
+                        dbname="postgres",
+                        sslmode="disable",
+                        autocommit=True,
+                        connect_timeout=5,
+                    )
+                    break
+                except psycopg.OperationalError:
+                    if server.poll() is not None or time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.2)
+            with admin:
+                for role in (
+                    "platform",
+                    *helpers.runtime_roles(),
+                    helpers.probe_role(),
+                ):
+                    admin.execute(
+                        psycopg.sql.SQL("CREATE ROLE {} LOGIN").format(
+                            psycopg.sql.Identifier(role)
+                        )
+                    )
+                admin.execute("CREATE DATABASE restore_source OWNER platform")
+            yield {
+                "PGHOST": "127.0.0.1",
+                "PGPORT": str(port),
+                "PGDATABASE": "restore_source",
+                "PGUSER": "platform",
+                "PGSSLMODE": "disable",
+            }
+        finally:
+            # SIGINT is PostgreSQL's fast shutdown.
+            server.send_signal(signal.SIGINT)
+            try:
+                server.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def _signed_records_bundle(
+    directory: Path,
+) -> tuple[Path, str, str, str, dict[str, int]]:
+    """Seed a host database with the unit-test records, export, sign with a throwaway key and pack.
+
+    Returns the archive, the signer's ``authorized_keys`` line, the role-grant hash and the
+    manifest digest of the bundle, and the row count of every platform table in the source database.
+    """
+    unit_tests = str(REPO_ROOT / "libs" / "db" / "tests" / "unit")
+    sys.path.insert(0, unit_tests)
+    try:
+        from fixtures.seed_records import seed_records
+        from sshsig_signer import authorized_key_line, generate_key, sign
+    finally:
+        sys.path.remove(unit_tests)
+    from sqlalchemy import func, select
+
+    from agent_director_db import migrate
+    from agent_director_db.backup_types import NoBackupConfigured
+    from agent_director_db.base import Base
+    from agent_director_db.engine import create_sync
+    from agent_director_db.migrations import helpers
+    from agent_director_db.yamlio.export import export_definitions, pack_bundle
+    from agent_director_db.yamlio.import_ import read_records_plan
+
+    bundle = directory / "bundle"
+    archive = directory / "bundle.tar.gz"
+    trusted = directory / "trusted-keys"
+    key = generate_key()
+    key_line = authorized_key_line(key)
+    with _host_postgres(directory / "server") as owner_env:
+        migrate.upgrade(owner_env, lock_timeout_s=60, backup=NoBackupConfigured())
+        owner = create_sync(owner_env)
+        application = create_sync({**owner_env, "PGUSER": helpers.app_role()})
+        try:
+            seed_records(owner, 1)
+            export_definitions(application, bundle, include_records=True)
+            with owner.connect() as connection:
+                counts = {
+                    table.name: connection.execute(
+                        select(func.count()).select_from(table)
+                    ).scalar_one()
+                    for table in Base.metadata.sorted_tables
+                }
+        finally:
+            application.dispose()
+            owner.dispose()
+    (bundle / "manifest.yaml.sig").write_bytes(
+        sign(key, (bundle / "manifest.yaml").read_bytes())
+    )
+    pack_bundle(bundle, archive)
+    trusted.write_text(key_line, encoding="utf-8")
+    trusted.chmod(0o600)
+    plan = read_records_plan(archive, trusted_keys=trusted)
+    return (
+        archive,
+        key_line,
+        plan.report.role_grants_sha256,
+        plan.manifest_sha256,
+        counts,
+    )
+
+
+def _long_tool(
+    *arguments: str, timeout: int, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """``run_tool`` for a command that may outlast its three-minute limit."""
+    return subprocess.run(
+        ["mise", "exec", "--", *arguments],
+        cwd=REPO_ROOT,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _helm_upgrade_restore(
+    contract: ClusterContract, chart_dir: str, *settings: str, timeout: int = 900
+) -> None:
+    _long_tool(
+        "helm",
+        "upgrade",
+        contract.release,
+        chart_dir,
+        "--namespace",
+        contract.namespace,
+        "--kube-context",
+        contract.context,
+        "--kubeconfig",
+        contract.kubeconfig,
+        "--reset-then-reuse-values",
+        *settings,
+        "--wait",
+        "--wait-for-jobs",
+        "--timeout",
+        f"{timeout}s",
+        timeout=timeout + 60,
+    )
+
+
+def _populated_tables(
+    connection: psycopg.Connection[tuple[Any, ...]], tables: list[str]
+) -> list[str]:
+    return [
+        table
+        for table in tables
+        if connection.execute(
+            psycopg.sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(
+                psycopg.sql.Identifier(table)
+            )
+        ).fetchone()
+        == (True,)
+    ]
+
+
+def _row_counts(
+    connection: psycopg.Connection[tuple[Any, ...]], tables: list[str]
+) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for table in tables:
+        row = connection.execute(
+            psycopg.sql.SQL("SELECT count(*) FROM {}").format(
+                psycopg.sql.Identifier(table)
+            )
+        ).fetchone()
+        assert row is not None
+        counts[table] = row[0]
+    return counts
+
+
+def _restore_status(
+    integration_env: IntegrationEnvironment,
+) -> tuple[Resource, dict[str, Any], str]:
+    """The Ready API pod, the restore initContainer's terminated state and its logged line."""
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    status = next(
+        entry
+        for entry in pod["status"]["initContainerStatuses"]
+        if entry["name"] == "db-first-run-restore"
+    )
+    terminated = status["state"]["terminated"]
+    logs = contract.kubectl(
+        "logs",
+        pod["metadata"]["name"],
+        "--container",
+        "db-first-run-restore",
+        "--namespace",
+        contract.namespace,
+    )
+    return pod, terminated, logs.stdout.strip()
+
+
+def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
+    integration_env: IntegrationEnvironment,
+    database_endpoint: DatabaseEndpoint,
+    chart_dir: str,
+    tmp_path: Path,
+) -> None:
+    contract = integration_env.contract
+    lifecycle = integration_env.lifecycle
+    archive, key_line, grants_hash, manifest_hash, expected = _signed_records_bundle(
+        tmp_path / "host"
+    )
+    assert archive.stat().st_size < RESTORE_CONFIGMAP_LIMIT, archive.stat().st_size
+    tables = sorted(expected)
+    assert sum(expected.values()) > 0
+
+    connection = connect_role(database_endpoint)
+    assert _populated_tables(connection, tables) == [], (
+        "the platform database must be empty before the first-run restore"
+    )
+
+    claim = tmp_path / "claim.json"
+    claim.write_text(
+        json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": RESTORE_PVC},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    namespace = contract.namespace
+    restore_settings = (
+        "--set",
+        f"{RESTORE_VALUES}.enabled=true",
+        "--set",
+        f"{RESTORE_VALUES}.bundle.existingClaim={RESTORE_PVC}",
+        "--set-json",
+        f"{RESTORE_VALUES}.trustedKeys={json.dumps([key_line])}",
+        "--set-string",
+        f"{RESTORE_VALUES}.bundleManifestSha256={manifest_hash}",
+        "--set-string",
+        f"{RESTORE_VALUES}.roleGrantsSha256={grants_hash}",
+    )
+    try:
+        contract.kubectl("create", "--namespace", namespace, "--filename", str(claim))
+        contract.kubectl(
+            "create",
+            "configmap",
+            RESTORE_SOURCE_MAP,
+            "--namespace",
+            namespace,
+            f"--from-file=bundle.tar.gz={archive}",
+        )
+        # The one-off pod gets the migrator image's security context; it copies the archive onto the claim.
+        spec: dict[str, Any] = _migrator_pod_spec(
+            integration_env,
+            command=["python", "-c", textwrap.dedent(RESTORE_COPY_SCRIPT)],
+            environment=False,
+        )
+        spec["containers"][0]["volumeMounts"] += [
+            {"name": "bundle-source", "mountPath": "/source", "readOnly": True},
+            {"name": "restore-bundle", "mountPath": "/restore"},
+        ]
+        spec["volumes"] += [
+            {"name": "bundle-source", "configMap": {"name": RESTORE_SOURCE_MAP}},
+            {
+                "name": "restore-bundle",
+                "persistentVolumeClaim": {"claimName": RESTORE_PVC},
+            },
+        ]
+        copied = run_one_off_pod(
+            integration_env, tmp_path, "restore-copy", spec, timeout=180
+        )
+        assert f"COPIED {archive.stat().st_size}" in copied
+
+        _helm_upgrade_restore(contract, chart_dir, *restore_settings)
+
+        pod, terminated, line = _restore_status(integration_env)
+        applied = re.compile(
+            r"first-run-restore outcome=APPLIED rows=(\d+) role_grants=\d+ "
+            rf"role_grants_sha256={grants_hash} manifest_sha256={manifest_hash} "
+            r"signer=SHA256:\S+"
+        )
+        # An exit code of 0 also proves the ConfigMap-mounted trusted keys passed the owner and mode
+        # check under fsGroup 65532.
+        assert terminated["exitCode"] == 0, terminated
+        assert applied.fullmatch(terminated["message"].strip()), terminated["message"]
+        assert applied.fullmatch(line), line
+        restore = next(
+            item
+            for item in pod["spec"]["initContainers"]
+            if item["name"] == "db-first-run-restore"
+        )
+        credentials = {
+            item["valueFrom"]["secretKeyRef"]["name"]
+            for item in restore["env"]
+            if "secretKeyRef" in item.get("valueFrom", {})
+        }
+        assert credentials == {required_value(lifecycle, "databaseAppCredentialSecret")}
+        assert {item["name"] for item in restore["volumeMounts"]} >= {
+            "restore-bundle",
+            "restore-trust",
+        }
+        assert all(
+            mount.get("readOnly")
+            for mount in restore["volumeMounts"]
+            if mount["name"] != "restore-tmp"
+        )
+        migrator = next(
+            item
+            for item in pod["spec"]["initContainers"]
+            if item["name"] == "db-migrate"
+        )
+        assert {mount["name"] for mount in restore["volumeMounts"]} & {
+            mount["name"] for mount in migrator["volumeMounts"]
+        } == {"db-trust"}
+
+        restored = _row_counts(connection, tables)
+        for table in tables:
+            if table not in RESTORE_UNCOMPARED:
+                assert restored[table] == expected[table], table
+        assert restored["audit_events"] >= expected["audit_events"]
+        imports = connection.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type = 'db.import'"
+        ).fetchone()
+        assert imports is not None and imports[0] >= 1
+
+        deployment = required_value(lifecycle, "unifiedApiDeployment")
+        contract.kubectl(
+            "rollout", "restart", f"deployment/{deployment}", "--namespace", namespace
+        )
+        _long_tool(
+            "kubectl",
+            "--context",
+            contract.context,
+            "--kubeconfig",
+            contract.kubeconfig,
+            "rollout",
+            "status",
+            f"deployment/{deployment}",
+            "--namespace",
+            namespace,
+            "--timeout=600s",
+            timeout=660,
+        )
+        second_pod, terminated, line = _restore_status(integration_env)
+        assert second_pod["metadata"]["name"] != pod["metadata"]["name"]
+        assert terminated["exitCode"] == 0, terminated
+        skipped = re.compile(
+            r"first-run-restore outcome=SKIPPED reason=already_restored "
+            r"non_empty_tables=\d+"
+        )
+        assert skipped.fullmatch(terminated["message"].strip()), terminated["message"]
+        assert skipped.fullmatch(line), line
+        assert _row_counts(connection, tables) == restored
+        again = connection.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type = 'db.import'"
+        ).fetchone()
+        assert again == imports
+    finally:
+        # The claim holds personal data, and a deleted claim would block scheduling while the value stays on.
+        _helm_upgrade_restore(
+            contract,
+            chart_dir,
+            "--set",
+            f"{RESTORE_VALUES}.enabled=false",
+            "--set",
+            f"{RESTORE_VALUES}.bundle.existingClaim=",
+            "--set-json",
+            f"{RESTORE_VALUES}.trustedKeys=[]",
+            "--set-string",
+            f"{RESTORE_VALUES}.bundleManifestSha256=",
+            "--set-string",
+            f"{RESTORE_VALUES}.roleGrantsSha256=",
+        )
+        contract.kubectl(
+            "delete",
+            "persistentvolumeclaim",
+            RESTORE_PVC,
+            "--namespace",
+            namespace,
+            "--ignore-not-found",
+            "--wait=false",
+            check=False,
+        )
+        contract.kubectl(
+            "delete",
+            "configmap",
+            RESTORE_SOURCE_MAP,
+            "--namespace",
+            namespace,
+            "--ignore-not-found",
+            check=False,
+        )

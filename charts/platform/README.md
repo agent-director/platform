@@ -60,6 +60,27 @@ Accepted residual: the Spilo image installs the `set_user` extension with `publi
 
 The database trust ConfigMaps (`<release>-db-trust`, `<release>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes both clients refuse to connect.
 
+## First-run records restore
+
+`dbMigrator.firstRunRestore.enabled=true` adds a second initContainer, `db-first-run-restore`, to `unified-api`. It runs after `db-migrate` succeeds and before the API starts, imports a signed records bundle only when every platform table is empty, and is a no-op on every later deploy, a pod restart included. The procedure, the exit codes and `director-db import --offline` are in `libs/db/README.md` ("First-run records restore").
+
+| Value | Meaning |
+|---|---|
+| `dbMigrator.firstRunRestore.enabled` | `false` by default. Needs `dbMigrator.enabled` |
+| `dbMigrator.firstRunRestore.bundle.existingClaim` | The name of an operator-created PersistentVolumeClaim that holds the bundle, mounted read-only at `/restore`. Required while enabled |
+| `dbMigrator.firstRunRestore.bundle.path` | Path of the packed signed archive or signed bundle directory inside the claim; `bundle.tar.gz` by default. No `.` or `..` segment |
+| `dbMigrator.firstRunRestore.trustedKeys` | `ssh-ed25519` `authorized_keys` lines whose signatures are accepted. Required while enabled. Rendered into the `<release>-platform-db-restore-trust` ConfigMap (key `trusted_keys`, mode `0444`) |
+| `dbMigrator.firstRunRestore.bundleManifestSha256` | The `manifest_sha256` that `director-db import --offline` printed for the bundle you reviewed: 64 lowercase hex characters, required while enabled. Any other bundle, even one signed by a trusted key, is refused |
+| `dbMigrator.firstRunRestore.roleGrantsSha256` | The hash `director-db import --offline` printed. Needed when the bundle holds role grants; a bundle whose grants differ is refused |
+
+**Credentials.** The restore container holds the application credential (`database.appUser`) in `PGUSER` and `PGPASSWORD` and nothing else: no owner credential, no RustFS or backup identity, no age identity. It is a separate container because the import refuses the owner role that `db-migrate` holds, and `db-migrate`'s credentials are unchanged. It uses the `dbMigrator` image, resources and `PG*` connection settings (`verify-full`, channel binding required), runs as non-root with a read-only root filesystem, no privilege escalation and every capability dropped, and writes only to its own `restore-tmp` emptyDir at `/tmp` (not shared with `db-migrate`) and its termination message. The bundle claim and the trusted keys are mounted read-only. With the value off, no workload references the application credential Secret.
+
+**Trust.** The keys come from chart values only. An unsigned bundle, a signature from another key, a changed file and a grant list that does not match the hash are refused before any row is written; the container then exits non-zero, `unified-api` stays down and the kubelet retries with backoff.
+
+**Network.** The restore reaches only the database, which the pod's egress policy already allows, so no `NetworkPolicy` changes. The claim is storage, not network.
+
+**Operation.** The restore adds to the deploy wait: raise `MIGRATION_WAIT_TIMEOUT` for the restore deploy. Delete the claim only after `outcome=APPLIED` has been seen once: set `enabled=false`, then delete it, because the bundle holds personal data and a deleted claim blocks scheduling while the value stays on. A database that holds rows but was never restored makes the container exit 1 (`was not restored from a bundle`), and the claim must stay. That check catches an operator's mistake, not a malicious writer with the application role, who could write the audit row that marks a database restored. Anything that seeds the first user at API start must skip when `users` holds any row, so that it runs only on installs that were not restored.
+
 ## RustFS buckets, backup identity and TLS
 
 When `rustfs.enabled` is `true`, a `post-install,post-upgrade` Helm hook Job

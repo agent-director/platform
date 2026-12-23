@@ -267,7 +267,7 @@ def test_temporal_config_uses_sql_datastores_with_password_command(
     assert "driver: sql" not in rendered_config
 
 
-POD_KINDS = ("Deployment", "Job")
+POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod")
 TEMPORAL_ROLES = ("frontend", "history", "matching", "worker")
 TEMPORAL_LABELS = {
     "app.kubernetes.io/name": "temporal",
@@ -295,9 +295,20 @@ def workload(component: str) -> str:
 
 
 def pod_templates(documents: list[Manifest]) -> dict[str, Manifest]:
-    """Pod templates of every Deployment and Job, keyed by workload name."""
+    """Pod templates of every workload kind the chart can render, keyed by workload name.
+
+    A bare ``Pod`` is its own template and a ``CronJob``'s lives under ``jobTemplate``.
+    """
+
+    def template(document: Manifest) -> Manifest:
+        if document["kind"] == "Pod":
+            return {"metadata": document["metadata"], "spec": document["spec"]}
+        if document["kind"] == "CronJob":
+            return document["spec"]["jobTemplate"]["spec"]["template"]
+        return document["spec"]["template"]
+
     return {
-        document["metadata"]["name"]: document["spec"]["template"]
+        document["metadata"]["name"]: template(document)
         for document in documents
         if document["kind"] in POD_KINDS
     }
@@ -2795,6 +2806,34 @@ def test_unified_api_main_container_holds_no_database_or_rustfs_credential(
     assert not any("$(PGPASSWORD)" in str(entry) for entry in main.get("env", ()))
 
 
+def containers_referencing(documents: list[Manifest], secret: str) -> set[str]:
+    """``<workload>/<container>`` of every container that reads ``secret``.
+
+    A container reads it through ``env``, ``envFrom`` or any other field that
+    names it, or through a mount of a volume (a ``secret`` or a ``projected``
+    source) that names it. A volume that names it and that no container mounts
+    is reported as ``<workload>/volume:<name>``.
+    """
+    found: set[str] = set()
+    for name, template in pod_templates(documents).items():
+        spec = template["spec"]
+        volumes = {
+            volume["name"]
+            for volume in spec.get("volumes", EMPTY_ITEMS)
+            if secret in json.dumps(volume)
+        }
+        mounted: set[str] = set()
+        for container in pod_containers(template):
+            mounts = {mount["name"] for mount in container.get("volumeMounts", ())}
+            if secret in json.dumps(
+                {key: value for key, value in container.items() if key != "name"}
+            ) or (mounts & volumes):
+                found.add(f"{name}/{container['name']}")
+            mounted |= mounts
+        found |= {f"{name}/volume:{volume}" for volume in volumes - mounted}
+    return found
+
+
 def test_no_rendered_workload_references_the_app_credential(chart_dir: str) -> None:
     profiles: tuple[dict[str, bool], ...] = (
         dict[str, bool](),
@@ -2802,11 +2841,394 @@ def test_no_rendered_workload_references_the_app_credential(chart_dir: str) -> N
     )
     for profile in profiles:
         documents = render(Path(chart_dir), profile)
-        for name, template in pod_templates(documents).items():
-            for container in pod_containers(template):
-                assert APP_CREDENTIAL not in secret_names_referenced(container), name
+        assert containers_referencing(documents, APP_CREDENTIAL) == set()
     # Operator-run export/import pods read the credential; the Secret itself is Zalando's.
     assert f"{RELEASE}-db" in APP_CREDENTIAL
+    # Only the first-run restore, and only when it is switched on, holds it.
+    for kind_profile in (False, True):
+        restoring = render_restore(chart_dir, kind=kind_profile)
+        assert containers_referencing(restoring, APP_CREDENTIAL) == {
+            f"{workload('unified-api')}/db-first-run-restore"
+        }, kind_profile
+
+
+def test_the_credential_check_sees_secret_and_projected_volumes(
+    chart_dir: str,
+) -> None:
+    documents = render_restore(chart_dir)
+    pod = unified_api_pod(documents)["template"]["spec"]
+    main = pod["containers"][0]
+    expected = f"{workload('unified-api')}/db-first-run-restore"
+    projected = {
+        "name": "planted-projected",
+        "projected": {"sources": [{"secret": {"name": APP_CREDENTIAL}}]},
+    }
+    planted = {"name": "planted", "secret": {"secretName": APP_CREDENTIAL}}
+    pod["volumes"] += [planted, projected]
+    assert containers_referencing(documents, APP_CREDENTIAL) == {
+        expected,
+        f"{workload('unified-api')}/volume:planted",
+        f"{workload('unified-api')}/volume:planted-projected",
+    }
+    main["volumeMounts"] += [{"name": "planted", "mountPath": "/planted"}]
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+    main["volumeMounts"].pop()
+    main["volumeMounts"].append({"name": "planted-projected", "mountPath": "/p"})
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+    main["volumeMounts"].pop()
+    main["env"] = [
+        {
+            "name": "X",
+            "valueFrom": {"secretKeyRef": {"name": APP_CREDENTIAL, "key": "k"}},
+        }
+    ]
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+
+
+def test_every_workload_kind_is_a_pod_template_source() -> None:
+    meta = {"name": "w"}
+    pod_spec = {"containers": [{"name": "c"}]}
+    documents: list[Manifest] = [
+        {
+            "kind": "StatefulSet",
+            "metadata": {"name": "s"},
+            "spec": {"template": {"spec": pod_spec}},
+        },
+        {
+            "kind": "DaemonSet",
+            "metadata": {"name": "d"},
+            "spec": {"template": {"spec": pod_spec}},
+        },
+        {
+            "kind": "CronJob",
+            "metadata": {"name": "c"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec": pod_spec}}}},
+        },
+        {"kind": "Pod", "metadata": meta, "spec": pod_spec},
+    ]
+    assert set(pod_templates(documents)) == {"s", "d", "c", "w"}
+
+
+# --- First-run records restore -------------------------------------------------------------------
+
+RESTORE_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl "
+    "signer@example"
+)
+OTHER_RESTORE_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGdxhPAbq2bKWxC5nqQ0xkwE9OZXhM6RiiYKvwZnLxhB"
+)
+RESTORE_TRUST = f"{FULLNAME}-db-restore-trust"
+RESTORE_CLAIM = "records-bundle"
+RESTORE_HASH = "0123456789abcdef" * 4
+RESTORE_MANIFEST_HASH = "fedcba9876543210" * 4
+RESTORE = "dbMigrator.firstRunRestore"
+
+
+def restore_settings(
+    extra: Mapping[str, Setting] | None = None,
+) -> dict[str, Setting]:
+    return {
+        f"{RESTORE}.enabled": True,
+        f"{RESTORE}.bundle.existingClaim": RESTORE_CLAIM,
+        **(extra or {}),
+    }
+
+
+def restore_strings(strings: Mapping[str, str] | None = None) -> dict[str, str]:
+    """String values of an enabled restore: the pinned manifest digest, then ``strings``."""
+    return {f"{RESTORE}.bundleManifestSha256": RESTORE_MANIFEST_HASH, **(strings or {})}
+
+
+def render_restore(
+    chart_dir: str,
+    extra: Mapping[str, Setting] | None = None,
+    keys: Sequence[str] | None = None,
+    strings: Mapping[str, str] | None = None,
+    kind: bool = False,
+) -> list[Manifest]:
+    chosen = [RESTORE_KEY] if keys is None else list(keys)
+    chart = Path(chart_dir)
+    return render(
+        chart,
+        restore_settings(extra),
+        string_settings_pos=restore_strings(strings),
+        json_settings={f"{RESTORE}.trustedKeys": chosen},
+        values_files=[chart / "values-kind.yaml"] if kind else [],
+    )
+
+
+def restore_container(documents: list[Manifest]) -> Manifest:
+    pod = unified_api_pod(documents)["template"]["spec"]
+    return next(
+        item for item in pod["initContainers"] if item["name"] == "db-first-run-restore"
+    )
+
+
+def test_the_default_render_has_no_first_run_restore(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == ["db-migrate"]
+    assert {volume["name"] for volume in pod["volumes"]}.isdisjoint(
+        {"restore-bundle", "restore-trust", "restore-tmp"}
+    )
+    assert RESTORE_TRUST not in names_of(documents, "ConfigMap")
+    assert "first-run-restore" not in yaml.safe_dump(documents)
+
+
+def test_an_enabled_first_run_restore_runs_after_the_migrator_with_the_app_credential(
+    chart_dir: str,
+) -> None:
+    documents = render_restore(chart_dir)
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == [
+        "db-migrate",
+        "db-first-run-restore",
+    ]
+    migrator, restore = pod["initContainers"]
+    main = pod["containers"][0]
+    assert restore["image"] == migrator["image"]
+    assert restore["imagePullPolicy"] == migrator["imagePullPolicy"]
+    assert restore["resources"] == migrator["resources"]
+    assert restore["args"] == [
+        "first-run-restore",
+        "--source",
+        "/restore/bundle.tar.gz",
+        "--trusted-keys",
+        "/etc/db-restore-trust/trusted_keys",
+        "--bundle-manifest-sha256",
+        RESTORE_MANIFEST_HASH,
+        "--source-root",
+        "/restore",
+    ]
+    assert restore["securityContext"] == {
+        "runAsNonRoot": True,
+        "readOnlyRootFilesystem": True,
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert not pod.get("shareProcessNamespace")
+
+    env = environment(restore)
+    assert set(env) == {
+        "PGHOST",
+        "PGPORT",
+        "PGDATABASE",
+        "PGSSLMODE",
+        "PGCHANNELBINDING",
+        "PGSSLROOTCERT",
+        "PGUSER",
+        "PGPASSWORD",
+        "HOME",
+        "TMPDIR",
+    }
+    for name in ("PGHOST", "PGPORT", "PGDATABASE", "PGSSLMODE", "PGCHANNELBINDING"):
+        assert env[name] == environment(migrator)[name]
+    assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
+    assert env["PGUSER"]["secretKeyRef"] == {"name": APP_CREDENTIAL, "key": "username"}
+    assert env["PGPASSWORD"]["secretKeyRef"] == {
+        "name": APP_CREDENTIAL,
+        "key": "password",
+    }
+    assert secret_names_referenced(restore) == {APP_CREDENTIAL}
+    assert "envFrom" not in restore
+    assert secret_names_referenced(migrator) == {OWNER_CREDENTIAL, WRITER_SECRET}
+    assert "firstRunRestore" not in str(environment(migrator))
+
+    mounts = {mount["name"]: mount for mount in restore["volumeMounts"]}
+    assert set(mounts) == {
+        "db-trust",
+        "restore-bundle",
+        "restore-trust",
+        "restore-tmp",
+    }
+    assert mounts["restore-bundle"]["mountPath"] == "/restore"
+    assert mounts["restore-trust"]["mountPath"] == "/etc/db-restore-trust"
+    for name in ("db-trust", "restore-bundle", "restore-trust"):
+        assert mounts[name]["readOnly"] is True, name
+    assert "readOnly" not in mounts["restore-tmp"]
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["restore-tmp"] == {
+        "name": "restore-tmp",
+        "emptyDir": {"sizeLimit": "16Mi"},
+    }
+    # No writable volume is shared with db-migrate: only the public CA is common to both.
+    shared = {mount["name"] for mount in restore["volumeMounts"]} & {
+        mount["name"] for mount in migrator["volumeMounts"]
+    }
+    assert shared == {"db-trust"}
+    assert volumes["restore-bundle"]["persistentVolumeClaim"] == {
+        "claimName": RESTORE_CLAIM,
+        "readOnly": True,
+    }
+    assert volumes["restore-trust"]["configMap"] == {
+        "name": RESTORE_TRUST,
+        "defaultMode": 0o444,
+    }
+
+    trust = resource(documents, "ConfigMap", RESTORE_TRUST)
+    assert trust["data"] == {"trusted_keys": f"{RESTORE_KEY}\n"}
+    # Nothing else in the pod changes: the main container still has no database or storage credential.
+    assert not [
+        name
+        for name in environment(main)
+        if name.startswith(("PG", "AWS_", "DB_BACKUP_"))
+    ]
+    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL, WRITER_SECRET} & (
+        secret_names_referenced(main)
+    )
+    assert {mount["name"] for mount in main["volumeMounts"]} == {
+        "tmp",
+        "admin-allowlist",
+        "litellm-config",
+    }
+    # The restore reaches only the database, which the pod's egress already allows.
+    defaults = render(Path(chart_dir))
+    assert [d for d in documents if d["kind"] == "NetworkPolicy"] == [
+        d for d in defaults if d["kind"] == "NetworkPolicy"
+    ]
+
+
+def test_the_trusted_keys_configmap_lists_every_key_in_order(chart_dir: str) -> None:
+    documents = render_restore(chart_dir, keys=[RESTORE_KEY, OTHER_RESTORE_KEY])
+    trust = resource(documents, "ConfigMap", RESTORE_TRUST)
+    assert trust["data"]["trusted_keys"] == f"{RESTORE_KEY}\n{OTHER_RESTORE_KEY}\n"
+
+
+def test_the_role_grants_hash_and_path_reach_the_args_only_when_set(
+    chart_dir: str,
+) -> None:
+    plain = restore_container(render_restore(chart_dir))
+    assert "--role-grants-sha256" not in plain["args"]
+    hashed = restore_container(
+        render_restore(
+            chart_dir,
+            {f"{RESTORE}.bundle.path": "signed/dir"},
+            strings={f"{RESTORE}.roleGrantsSha256": RESTORE_HASH},
+        )
+    )
+    assert hashed["args"] == [
+        "first-run-restore",
+        "--source",
+        "/restore/signed/dir",
+        "--trusted-keys",
+        "/etc/db-restore-trust/trusted_keys",
+        "--bundle-manifest-sha256",
+        RESTORE_MANIFEST_HASH,
+        "--source-root",
+        "/restore",
+        "--role-grants-sha256",
+        RESTORE_HASH,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "keys", "fragment"),
+    [
+        ({f"{RESTORE}.bundle.existingClaim": ""}, None, "existingClaim"),
+        ({}, [], "trustedKeys"),
+        ({}, ["ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB"], "trustedKeys"),
+        ({}, [RESTORE_KEY, RESTORE_KEY], "trustedKeys"),
+        ({}, [RESTORE_KEY + "\nssh-ed25519 AAAA"], "trustedKeys"),
+        ({f"{RESTORE}.bundle.path": "../bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "a/../b"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "./bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "/bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": ""}, None, "path"),
+        ({f"{RESTORE}.bundle.existingClaim": "Records_Bundle"}, None, "existingClaim"),
+    ],
+    ids=[
+        "no-claim",
+        "no-keys",
+        "rsa-key",
+        "duplicate-key",
+        "multiline-key",
+        "parent-first",
+        "parent-middle",
+        "dot-segment",
+        "absolute-path",
+        "empty-path",
+        "bad-claim-name",
+    ],
+)
+def test_first_run_restore_values_are_schema_validated(
+    chart_dir: str,
+    extra: Mapping[str, Setting],
+    keys: Sequence[str] | None,
+    fragment: str,
+) -> None:
+    chosen = [RESTORE_KEY] if keys is None else list(keys)
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(extra),
+        json_settings={f"{RESTORE}.trustedKeys": chosen},
+        string_settings=restore_strings(),
+    )
+    assert SCHEMA_ERROR in error
+    assert fragment in error
+
+
+@pytest.mark.parametrize(
+    "digest", ["ABCDEF" * 10 + "abcd", "ab" * 31, "ab" * 33, "x" * 64]
+)
+def test_the_role_grants_hash_must_be_lowercase_hex_of_full_length(
+    chart_dir: str, digest: str
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(),
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings=restore_strings({f"{RESTORE}.roleGrantsSha256": digest}),
+    )
+    assert SCHEMA_ERROR in error
+    assert "roleGrantsSha256" in error
+
+
+@pytest.mark.parametrize(
+    "digest", ["", "ABCDEF" * 10 + "abcd", "ab" * 31, "ab" * 33, "x" * 64]
+)
+def test_an_enabled_restore_needs_a_full_lowercase_manifest_digest(
+    chart_dir: str, digest: str
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(),
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings={f"{RESTORE}.bundleManifestSha256": digest},
+    )
+    assert SCHEMA_ERROR in error
+    assert "bundleManifestSha256" in error
+
+
+def test_first_run_restore_needs_the_migrator(chart_dir: str) -> None:
+    error = render_error(
+        Path(chart_dir),
+        {**restore_settings(), "dbMigrator.enabled": False},
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings=restore_strings(),
+        without_recipients=True,
+    )
+    assert (
+        "dbMigrator.firstRunRestore.enabled requires dbMigrator.enabled=true" in error
+    )
+
+
+def test_a_disabled_first_run_restore_accepts_empty_claim_and_keys(
+    chart_dir: str,
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        {f"{RESTORE}.enabled": False, f"{RESTORE}.bundle.existingClaim": ""},
+        json_settings={f"{RESTORE}.trustedKeys": []},
+    )
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == ["db-migrate"]
 
 
 @pytest.mark.parametrize(
