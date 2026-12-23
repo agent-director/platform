@@ -7,14 +7,15 @@ ARG CORAZA_CADDY_VERSION=v2.7.0
 # renovate: datasource=go depName=github.com/mholt/caddy-ratelimit
 ARG CADDY_RATELIMIT_VERSION=v0.1.0
 
+# The builder image asks xcaddy for a file capability, which makes the binary unexecutable once a pod drops all capabilities.
 # hadolint ignore=DL3018
 RUN apk add --no-cache mailcap && \
-    xcaddy build --output /usr/bin/caddy \
+    XCADDY_SETCAP=0 xcaddy build --output /usr/bin/caddy \
     --with "github.com/tailscale/caddy-tailscale@${CADDY_TAILSCALE_VERSION}" \
     --with "github.com/corazawaf/coraza-caddy/v2@${CORAZA_CADDY_VERSION}" \
     --with "github.com/mholt/caddy-ratelimit@${CADDY_RATELIMIT_VERSION}"
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
-RUN /usr/bin/caddy version && /usr/bin/caddy list-modules | grep tailscale && /usr/bin/caddy list-modules | grep "\.waf" && /usr/bin/caddy list-modules | grep rate_limit
+RUN command -v getcap && caps="$(getcap /usr/bin/caddy)" && test -z "$caps" && /usr/bin/caddy version && /usr/bin/caddy list-modules | grep tailscale && /usr/bin/caddy list-modules | grep "\.waf" && /usr/bin/caddy list-modules | grep rate_limit
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

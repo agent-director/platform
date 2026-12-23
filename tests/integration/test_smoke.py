@@ -27,6 +27,7 @@ from tests.integration.conftest import (
     secret_data,
     substrate_service,
 )
+from tests.integration.container_security import run_hardened
 
 
 def test_api_health_via_owned_forward(api_url: str) -> None:
@@ -670,6 +671,9 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
 
 
+INGRESS_CONTAINER = "caddy"
+
+
 def caddy_image() -> str:
     image = os.environ.get("CADDY_IMAGE")
     if not image:
@@ -677,7 +681,10 @@ def caddy_image() -> str:
     return image
 
 
-def render_caddyfile(integration_env: IntegrationEnvironment, chart_dir: str) -> str:
+def render_ingress(
+    integration_env: IntegrationEnvironment, chart_dir: str
+) -> tuple[str, Resource]:
+    """The ingress Caddyfile and the Deployment whose security settings apply to it."""
     contract = integration_env.contract
     rendered = run_tool(
         "helm",
@@ -700,7 +707,17 @@ def render_caddyfile(integration_env: IntegrationEnvironment, chart_dir: str) ->
         if resource["kind"] == "ConfigMap" and "Caddyfile" in resource.get("data", {})
     ]
     assert len(configs) == 1, "Caddy ConfigMap discovery failed"
-    return configs[0]
+    deployments = [
+        resource
+        for resource in resources
+        if resource["kind"] == "Deployment"
+        and any(
+            container["name"] == INGRESS_CONTAINER
+            for container in resource["spec"]["template"]["spec"]["containers"]
+        )
+    ]
+    assert len(deployments) == 1, "Caddy Deployment discovery failed"
+    return configs[0], deployments[0]
 
 
 def test_rendered_caddy_config_with_built_plugin_image(
@@ -708,32 +725,32 @@ def test_rendered_caddy_config_with_built_plugin_image(
 ) -> None:
     """Validate with the repository's built plugin image; no stock-image fallback or silent skip."""
     image = caddy_image()
+    rendered, ingress = render_ingress(integration_env, chart_dir)
     caddyfile = tmp_path / "Caddyfile"
-    caddyfile.write_text(render_caddyfile(integration_env, chart_dir), encoding="utf-8")
+    caddyfile.write_text(rendered, encoding="utf-8")
     caddyfile.chmod(0o644)
-    run_tool(
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "--env",
-        "XDG_CONFIG_HOME=/tmp/config",
-        "--env",
-        "XDG_DATA_HOME=/tmp/data",
-        "--volume",
-        f"{caddyfile}:/etc/caddy/Caddyfile:ro",
-        "--entrypoint",
-        "/usr/bin/caddy",
+    run_hardened(
+        ingress,
+        INGRESS_CONTAINER,
         image,
         "validate",
         "--config",
         "/etc/caddy/Caddyfile",
         "--adapter",
         "caddyfile",
+        options=(
+            "--rm",
+            "--network",
+            "none",
+            "--env",
+            "XDG_CONFIG_HOME=/tmp/config",
+            "--env",
+            "XDG_DATA_HOME=/tmp/data",
+            "--volume",
+            f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+            "--entrypoint",
+            "/usr/bin/caddy",
+        ),
     )
 
 
@@ -797,7 +814,7 @@ def test_rendered_waf_filters_requests(
     integration_env: IntegrationEnvironment, chart_dir: str, tmp_path: Path
 ) -> None:
     """Serve the rendered WAF and body limits without the tailnet and send them requests."""
-    rendered = render_caddyfile(integration_env, chart_dir)
+    rendered, ingress = render_ingress(integration_env, chart_dir)
     orders = re.findall(r"^\s*order .+$", rendered, re.MULTILINE)
     waf = re.search(r"coraza_waf \{.*?`.*?`\s*\}", rendered, re.DOTALL)
     body_limits = re.search(r"request_body \{.*?(?=@api )", rendered, re.DOTALL)
@@ -821,18 +838,17 @@ def test_rendered_waf_filters_requests(
         encoding="utf-8",
     )
     caddyfile.chmod(0o644)
-    container = run_tool(
-        "docker",
-        "run",
-        "--detach",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "--publish",
-        "127.0.0.1::8081",
-        "--volume",
-        f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+    container = run_hardened(
+        ingress,
+        INGRESS_CONTAINER,
         caddy_image(),
+        options=(
+            "--detach",
+            "--publish",
+            "127.0.0.1::8081",
+            "--volume",
+            f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+        ),
     ).stdout.strip()
     try:
         address = run_tool("docker", "port", container, "8081/tcp").stdout.strip()
