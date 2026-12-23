@@ -287,6 +287,7 @@ def test_vikunja_can_start_in_an_empty_image() -> None:
     assert instructions(final, "ENTRYPOINT") == [
         'ENTRYPOINT ["/usr/local/bin/vikunja"]'
     ]
+    # The binary embeds time zones but no CA certificates.
     assert (
         "COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/"
         in instructions(final, "COPY")
@@ -295,7 +296,8 @@ def test_vikunja_can_start_in_an_empty_image() -> None:
 
 def test_vikunja_opens_no_mptcp_listener() -> None:
     _, final = vikunja_stages()
-    assert instructions(final, "ENV") == ["ENV GODEBUG=multipathtcp=0"]
+    settings = [line for line in instructions(final, "ENV") if "GODEBUG" in line]
+    assert settings == ["ENV GODEBUG=multipathtcp=0"]
 
 
 def test_vikunja_labels_the_upstream_version_source_and_licence() -> None:
