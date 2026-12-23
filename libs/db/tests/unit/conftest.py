@@ -473,6 +473,26 @@ def migrated_db(pg_server: PgServer, _migrated_template: _Template) -> Iterator[
         drop_database(pg_server, database)
 
 
+@pytest.fixture
+def pair(
+    pg_server: PgServer, _migrated_template: _Template, migrated_db: DbEnv
+) -> Iterator[tuple[DbEnv, DbEnv]]:
+    """Two head-migrated databases: the source (``migrated_db``) and a second one."""
+    database = f"clone_{uuid.uuid4().hex[:16]}"
+    with _admin_connection(pg_server.port) as connection:
+        connection.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
+                sql.Identifier(database),
+                sql.Identifier(_migrated_template.name),
+                sql.Identifier("platform"),
+            )
+        )
+    try:
+        yield migrated_db, _db_env(pg_server, database)
+    finally:
+        drop_database(pg_server, database)
+
+
 @pytest.fixture(scope="session")
 def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "master")

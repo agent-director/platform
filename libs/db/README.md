@@ -32,6 +32,7 @@
 | `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
+| `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
 | `agent_director_db/cli.py` | The `director-db` console script |
 | `agent_director_db/SCHEMA_HEAD` | One line: the head revision id, rewritten by `director-db revision` |
 | `tests/unit/conftest.py` | PostgreSQL 18 session server, per-worker databases, and the function-scoped `fresh_db`, `migrated_db` and `scratch_db` fixtures |
@@ -268,3 +269,39 @@ Revision `0007_openappa` stores the inputs of the effective-policy compiler: hie
 **Current revision.** `openappa_policy_current_revisions` and `openappa_battery_current_revisions` (`security_invoker`, `SELECT` only for the app role) list the highest published revision of each definition, so there is no mutable pointer.
 
 **Purge.** Revision `0007_openappa` re-creates `agent_director_purge_project` with the two new binding tables. The policies, batteries and their revisions are owned by a user and carry no `project_id`, so a project purge leaves them alone. No new table references `runs`, so the run purge's list is unchanged.
+
+## Definitions export and import
+
+`director-db export`, `pack` and `import` move the catalogue between two databases at the same schema head. Every module is in `agent_director_db/yamlio/`; none is imported by `director-db --help` or by the base modules, and the engine needs the `ops` extra (`ruamel.yaml==0.19.1`, `cryptography`). The pin matters: the emitter's output is the file format, so a ruamel upgrade must keep the byte-identity tests green.
+
+**Bundle.** A directory (or a deterministic `.tar.gz`) with `manifest.yaml`, `manifest.yaml.sig` and one `<kind>.yaml` per registered kind (users, identities, projects, members, repo bindings, integrations, credentials, the catalogue definitions with their nested rows, OpenAPPA, risk profiles and the nine binding kinds). The manifest names the format version, the schema revision, the scope, the narrowing options and the SHA-256 of every file; the signature covers the manifest bytes only. Ids are written for credentials only (their rows are referenced by id in grants); every other row is identified by its natural key, and references are written as logins and slugs.
+
+**Registry.** `yamlio/registry.py` declares each kind's columns, how each is rendered and why every other column is left out (provenance, generated, list order, same as the parent). Tests derive the table set from `Base.metadata` and the column set from the ORM, so a new table or column fails until it is registered or excluded with a reason. Tables of run records are listed in `RECORD_PENDING`; they are not exported.
+
+**Byte identity.** Exporting, importing and exporting again writes the same bytes (the manifest and every file). Strings are double-quoted, mapping keys are sorted by their UTF-8 bytes (null first), floats are written with an explicit mantissa dot, and rows are ordered by natural key; imported rows get `origin = 'import'` and the importer never writes a native attestation, so `effective_project_risk_tier` and the approval views ignore an imported override.
+
+**Options.** `--references-only-users` writes no users or identities, so the bundle's login references must resolve in the target. Without `--merge` only user logins resolve against the target; every other reference must be defined by the bundle. `--kinds a,b` writes only those kinds and empties the rest; the manifest records both. A project-scoped export and the records scope are refused. The output directory must not exist or must be empty, files are created exclusively with mode `0600` in a `0700` directory, and the connecting role must be an application role.
+
+**Signing.** Sign `manifest.yaml` with `ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml`, which writes `manifest.yaml.sig`; then `director-db pack --dir DIR --tar FILE`. Verification is pure Python on ed25519 keys; the hash is `sha256` or `sha512`. The trusted-keys file is an `authorized_keys`-style list (`--trusted-keys FILE` or `DB_IMPORT_TRUSTED_KEYS_FILE`) that must be a regular file owned by the invoking user or root with no group or other write bit. In Kubernetes mount the Secret with `defaultMode: 0440` and set `fsGroup`.
+
+**Import.** The signature is checked first, before any connection: under `--apply` a missing or invalid signature, or no trusted keys, is refused. Then every file is hashed against the manifest, parsed once from those bytes (anchors, aliases, tags, merge keys, NUL and lone surrogates, depth and size bombs are refused) and validated by strict models that never echo a submitted value. The tar reader is a strict ustar parser (regular files only, no PAX or GNU headers, no links or directories, fixed names and order, size caps), so use `pack` to build the archive; a tar made by GNU tar defaults is refused.
+
+| Mode | Behaviour |
+|---|---|
+| Dry run (default) | One `REPEATABLE READ READ ONLY` snapshot, no lock, no write. Reports counts, conflicts, the role grants and their hash. It cannot see rules only the write path enforces (the single-override trigger, CHECKs) |
+| `--apply` | The principal must be an application role (not a superuser, not `BYPASSRLS`, not the owner, not a member of the owner role). It takes the migration advisory lock, then row locks, checks everything again and inserts in one transaction with one `import_batch_id`; one `db.import` audit row per owner records the batch, signer, actor, session user and grants |
+| `--merge` | Adds rows to non-empty tables. Natural keys (a null part matches a null part), credential ids and repository positions must still be new |
+
+**Role grants.** An import can create a platform role, a project admin, an identity another login could use, or a credential reference with the place it is used. A dry run lists each as a 14-key entry and prints `role_grants_sha256`. `--apply` refuses any grant unless `--allow-role-grants` is given, and the CLI requires `--role-grants-sha256` with it, so the apply refuses a grant list that changed since the operator read it. The entry for a credential used by a deployment or binding carries the target (provider, model, base URL, query parameters, `extra_body`, transport, config), so changing where a credential is sent changes the hash.
+
+**Lock order.** Migration advisory lock, then `users` rows that receive an inserted identity (`FOR UPDATE`, id order), their `project_members` (`FOR SHARE`), the target credentials and then the target integrations that an inserted deployment or binding uses (`FOR SHARE`, id order), each after `SET LOCAL lock_timeout`. A wait that exceeds it or a deadlock raises `LockConflict` (exit 75, nothing written, retry). Owner-only users are not locked, so audited API writes continue. The emptiness and natural-key checks do not stop a concurrent API write; a same-key insert is caught by the unique constraint and reported as a conflict.
+
+**Supported invocation.** Run the commands from an operator workstation with the `PG*` variables supplied by a password manager, or as a one-off `kubectl run` whose environment comes from the application Secret. Credentials are never passed in argv: the connection is described only by the `PG*` variables (see "Engine contract"), and the commands read no other secret. The apply transaction runs at `READ COMMITTED` whatever the role's default isolation is.
+
+**Known limitation: replay.** A bundle carries no timestamp or nonce, so a signed bundle can be applied again to another database that is at the same schema revision. Replay is bounded by the revision pin, the insert-only rules (an existing natural key is a conflict, and a merge adds only rows whose keys are new) and the role-grant hash a dry run prints; it is not prevented.
+
+**In-process API.** `import_bundle` does not compare the grant list with a hash the caller saw earlier. A caller that needs that check must compare `report.role_grants_sha256` inside `before_commit` and raise to roll the transaction back. An exception from the hook, a database error included, is re-raised unchanged.
+
+**YAML.** The loader refuses any `%YAML` directive other than 1.2 and every tag directive, so a document cannot opt into YAML 1.1 resolution (`on` stays text), and refuses an integer too long to convert (`yaml: a number is too large`). Archive header fields are plain octal digits.
+
+**CLI.** `export --out DIR [--tar FILE] [--references-only-users] [--kinds a,b]`, `pack --dir DIR --tar FILE`, `import (--dir DIR | --tar FILE) [--trusted-keys FILE] [--apply] [--merge] [--allow-role-grants --role-grants-sha256 HEX]`. Import prints the report as JSON; exit codes are 0, 1 (refused) and 75 (lock timeout or conflict). The in-process entry point is `agent_director_db.yamlio.import_.import_bundle`, whose `before_commit(connection, report)` hook runs in the open transaction with a copy of the report and rolls everything back if it raises.

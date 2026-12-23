@@ -1,15 +1,20 @@
-"""``director-db``: migration commands.
+"""``director-db``: migration and definitions export/import commands.
 
-Exit codes: 0 success, 1 error, 75 lock or readiness timeout (``EX_TEMPFAIL``).
+Exit codes: 0 success, 1 error, 75 lock, row-lock or readiness timeout
+(``EX_TEMPFAIL``).
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
 """
 
 import argparse
+import dataclasses
+import getpass
+import json
 import logging
 import os
 import re
+import socket
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -181,6 +186,95 @@ def _cmd_revision(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+TRUSTED_KEYS_ENV = "DB_IMPORT_TRUSTED_KEYS_FILE"
+_HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _actor() -> str:
+    """``<OS user>@<host>``: who ran the command, recorded in the import's audit row."""
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        user = "unknown"
+    return f"{user}@{os.environ.get('HOSTNAME') or socket.gethostname()}"
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db.yamlio.errors import ExportRefused
+    from agent_director_db.yamlio.export import export_definitions, pack_bundle
+
+    kinds = (
+        None if args.kinds is None else [name for name in args.kinds.split(",") if name]
+    )
+    if args.tar is not None and os.path.lexists(args.tar):
+        raise ExportRefused("the output file already exists")
+    engine = create_sync(os.environ)
+    try:
+        digest = export_definitions(
+            engine,
+            Path(args.out),
+            references_only_users=args.references_only_users,
+            kinds=kinds,
+        )
+    finally:
+        engine.dispose()
+    if args.tar is not None:
+        pack_bundle(Path(args.out), Path(args.tar))
+    sys.stdout.write(f"manifest sha256 {digest}\n")
+    return EXIT_OK
+
+
+def _cmd_pack(args: argparse.Namespace) -> int:
+    from agent_director_db.yamlio.export import pack_bundle
+
+    sys.stdout.write(f"manifest sha256 {pack_bundle(Path(args.dir), Path(args.tar))}\n")
+    return EXIT_OK
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    if args.allow_role_grants and args.role_grants_sha256 is None:
+        _logger.error(
+            "--allow-role-grants needs --role-grants-sha256, the hash a dry run printed"
+        )
+        return EXIT_ERROR
+    if args.role_grants_sha256 is not None and not _HEX_SHA256.match(
+        args.role_grants_sha256
+    ):
+        _logger.error("--role-grants-sha256 must be 64 hexadecimal characters")
+        return EXIT_ERROR
+    keys_file = args.trusted_keys or os.environ.get(TRUSTED_KEYS_ENV)
+    if args.apply and not keys_file:
+        _logger.error(
+            "--apply needs trusted keys: pass --trusted-keys or set %s",
+            TRUSTED_KEYS_ENV,
+        )
+        return EXIT_ERROR
+    if not keys_file:
+        sys.stderr.write(
+            "note: no trusted keys were given; the signature was not checked\n"
+        )
+    from agent_director_db.yamlio.import_ import run_import
+
+    engine = create_sync(os.environ)
+    try:
+        report = run_import(
+            engine,
+            Path(args.dir or args.tar),
+            apply=args.apply,
+            merge=args.merge,
+            allow_role_grants=args.allow_role_grants,
+            role_grants_sha256=args.role_grants_sha256,
+            actor=_actor(),
+            trusted_keys=Path(keys_file) if keys_file else None,
+        )
+    finally:
+        engine.dispose()
+    sys.stdout.write(json.dumps(dataclasses.asdict(report), indent=2, sort_keys=True))
+    sys.stdout.write("\n")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="director-db", description="Agent Director database migrations."
@@ -221,6 +315,62 @@ def build_parser() -> argparse.ArgumentParser:
     revision.add_argument("-m", "--message", required=True)
     revision.add_argument("--autogenerate", action="store_true")
     revision.set_defaults(handler=_cmd_revision)
+
+    export = commands.add_parser(
+        "export", help="write the definitions bundle to a new directory"
+    )
+    export.add_argument("--out", required=True, metavar="DIR")
+    export.add_argument(
+        "--tar",
+        metavar="FILE",
+        help="also pack the directory as a .tar.gz (unsigned: sign the directory "
+        "and use 'pack' for a bundle that can be applied)",
+    )
+    export.add_argument(
+        "--references-only-users",
+        action="store_true",
+        help="write no users or identities; login references must resolve in the target",
+    )
+    export.add_argument(
+        "--kinds", metavar="A,B", help="export only these kinds; the rest are empty"
+    )
+    export.set_defaults(handler=_cmd_export)
+
+    pack = commands.add_parser(
+        "pack", help="pack a signed bundle directory as a deterministic .tar.gz"
+    )
+    pack.add_argument("--dir", required=True, metavar="DIR")
+    pack.add_argument("--tar", required=True, metavar="FILE")
+    pack.set_defaults(handler=_cmd_pack)
+
+    import_ = commands.add_parser(
+        "import", help="dry-run (default) or apply a definitions bundle"
+    )
+    source = import_.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dir", metavar="DIR")
+    source.add_argument("--tar", metavar="FILE")
+    import_.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help=f"allowed signers file (default: ${TRUSTED_KEYS_ENV}); required to apply",
+    )
+    import_.add_argument("--apply", action="store_true", help="write the rows")
+    import_.add_argument(
+        "--merge",
+        action="store_true",
+        help="add to non-empty tables; keys still unique",
+    )
+    import_.add_argument(
+        "--allow-role-grants",
+        action="store_true",
+        help="accept the grants a dry run listed; needs --role-grants-sha256",
+    )
+    import_.add_argument(
+        "--role-grants-sha256",
+        metavar="HEX",
+        help="the grant list hash a dry run printed; the apply refuses a changed list",
+    )
+    import_.set_defaults(handler=_cmd_import)
     return parser
 
 

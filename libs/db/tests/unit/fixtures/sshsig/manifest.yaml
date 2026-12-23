@@ -1,0 +1,7 @@
+format_version: 1
+alembic_revision: "0007_openappa"
+scope: "definitions"
+project: null
+references_only_users: false
+kinds: null
+files: {}

@@ -1,0 +1,1002 @@
+"""Import cases that need a bundle rewritten or a hook: claims, grants, rules, hooks."""
+
+import copy
+import dataclasses
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
+
+import psycopg.errors
+import pytest
+import yaml
+from _import_support import (
+    Signer,
+    app_engine,
+    export_signed,
+    owner_engine,
+    read_tree,
+    rewrite_bytes,
+    rewrite_rows,
+)
+from _migration_support import DbEnv, connect, run_sql, scalar
+from fixtures.seed_definitions import seed_definitions
+from sqlalchemy import Connection, text
+from sqlalchemy.exc import DBAPIError
+from test_models_catalogue import GOOD_CONTRACT, _contracts_accepts, _text_cases
+
+from agent_director_db.engine import create_sync
+from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio import import_ as importer
+from agent_director_db.yamlio.export import export_definitions
+from agent_director_db.yamlio.grants import ENTRY_KEYS, role_grants_sha256
+from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
+from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
+from agent_director_db.yamlio.registry import DEFINITION_KINDS, kind_by_name
+from agent_director_db.yamlio.schemas import validate_rows
+from contracts.definitions import (
+    BlockDefinition,
+    InstructionProfileDefinition,
+    VariantDefinition,
+)
+from contracts.definitions import ModelDeployment as ContractDeployment
+from contracts.definitions import WorkflowEdge as ContractEdge
+
+ACTOR = "tests@host"
+LEAK_SENTINEL = "SENTINEL-" + "leak-" + "7c41"
+
+
+def _dry(target: DbEnv, bundle: Path, signer: Signer, **options: Any) -> ImportReport:
+    return import_bundle(
+        app_engine(target), bundle, actor=ACTOR, trusted_keys=signer.trusted, **options
+    )
+
+
+def _rejection(
+    target: DbEnv, bundle: Path, signer: Signer, **options: Any
+) -> ImportRejected:
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer, **options)
+    return error.value
+
+
+def _count(env: Any, query: str) -> Any:
+    return scalar(env, query)
+
+
+# --- Manifest claims ------------------------------------------------------------------
+
+
+@pytest.fixture
+def exported(pair: Any, tmp_path: Path) -> tuple[Path, Signer, DbEnv, DbEnv]:
+    source, target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    signer = Signer(tmp_path)
+    full = export_signed(app_engine(source), signer, tmp_path / "full")
+    return full, signer, source, target
+
+
+def _claim(error: ImportRejected, message: str) -> None:
+    assert error.code is ImportRejectCode.INVALID
+    assert str(error) == message
+
+
+def test_rows_in_a_file_outside_the_declared_kinds_are_refused(
+    exported: Any, tmp_path: Path
+) -> None:
+    full, signer, source, target = exported
+    narrow = export_signed(app_engine(source), signer, tmp_path / "n", kinds=["blocks"])
+    rewrite_bytes(narrow, signer, "agents.yaml", (full / "agents.yaml").read_bytes())
+    _claim(
+        _rejection(target, narrow, signer),
+        "manifest: agents.yaml must be empty for the declared options",
+    )
+
+
+def test_user_rows_under_references_only_users_are_refused(
+    exported: Any, tmp_path: Path
+) -> None:
+    full, signer, source, target = exported
+    ref = export_signed(
+        app_engine(source), signer, tmp_path / "r", references_only_users=True
+    )
+    rewrite_bytes(ref, signer, "users.yaml", (full / "users.yaml").read_bytes())
+    _claim(
+        _rejection(target, ref, signer),
+        "manifest: users.yaml must be empty for the declared options",
+    )
+
+
+def test_an_extra_record_file_is_refused(exported: Any) -> None:
+    full, signer, _source, target = exported
+    rewrite_bytes(full, signer, "audit_events.yaml", b"[]\n")
+    _claim(
+        _rejection(target, full, signer),
+        "manifest: the listed files are not the file set of the declared scope",
+    )
+
+
+def test_a_named_project_with_rows_of_another_project_is_refused(exported: Any) -> None:
+    full, signer, _source, target = exported
+    manifest = parse_manifest((full / "manifest.yaml").read_bytes())
+    (full / "manifest.yaml").write_bytes(
+        emit_manifest(dataclasses.replace(manifest, project="alice/alpha"))
+    )
+    signer.sign_directory(full)
+    _claim(
+        _rejection(target, full, signer),
+        "manifest: a projects row is outside the named project",
+    )
+
+
+def test_the_records_scope_is_refused(exported: Any) -> None:
+    full, signer, _source, target = exported
+    manifest = parse_manifest((full / "manifest.yaml").read_bytes())
+    (full / "manifest.yaml").write_bytes(
+        emit_manifest(dataclasses.replace(manifest, scope="definitions+records"))
+    )
+    signer.sign_directory(full)
+    _claim(
+        _rejection(target, full, signer),
+        "manifest: this version imports only the definitions scope",
+    )
+
+
+def test_a_revision_that_is_not_a_revision_id_is_refused_without_echo(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    manifest = parse_manifest((full / "manifest.yaml").read_bytes())
+    hostile = "Bad Rev " + LEAK_SENTINEL + "\x1b[31m"
+    (full / "manifest.yaml").write_bytes(
+        emit_manifest(dataclasses.replace(manifest, alembic_revision=hostile))
+    )
+    signer.sign_directory(full)
+    error = _rejection(target, full, signer)
+    _claim(error, "manifest: alembic_revision is not a revision id")
+    assert LEAK_SENTINEL not in str(error)
+
+
+# --- References, mixin columns and numbers --------------------------------------------
+
+
+def test_a_login_the_target_does_not_have_is_an_unresolved_reference(
+    exported: Any, tmp_path: Path
+) -> None:
+    full, signer, source, target = exported
+    ref = export_signed(
+        app_engine(source), signer, tmp_path / "r", references_only_users=True
+    )
+    _claim(_rejection(target, ref, signer), "projects[0]: unresolved reference owner")
+    rewrite_rows(
+        full, signer, "agents.yaml", lambda rows: rows[0].update(owner="ghost")
+    )
+    _claim(_rejection(target, full, signer), "agents[0]: unresolved reference owner")
+
+
+def test_references_only_users_resolves_only_logins_from_the_target(
+    exported: Any, tmp_path: Path
+) -> None:
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    ref = export_signed(
+        app_engine(source),
+        signer,
+        tmp_path / "r",
+        references_only_users=True,
+        kinds=["agents"],
+    )
+
+    def rename(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+            # The logical model exists only in the target, not in the bundle.
+            row["logical_model"] = "code-writer"
+
+    rewrite_rows(ref, signer, "agents.yaml", rename)
+    error = _rejection(target, ref, signer)
+    _claim(error, "agents[0]: unresolved reference logical_model")
+    # With --merge every reference resolves against the target.
+    assert _dry(target, ref, signer, merge=True).counts["agents"] == 3
+
+
+@pytest.mark.parametrize(
+    ("kind", "path"),
+    [("agents", None), ("logical_models", "deployments")],
+    ids=["row", "nested-row"],
+)
+def test_a_row_missing_a_mixin_column_is_refused(
+    kind: str, path: str | None, exported: Any
+) -> None:
+    full, signer, _source, target = exported
+
+    def edit(rows: list[Any]) -> None:
+        holder = rows[0] if path is None else rows[0][path][0]
+        holder.pop("created_at")
+
+    rewrite_rows(full, signer, f"{kind}.yaml", edit)
+    expected = (
+        "agents[0]: created_at: a required field is missing (missing)"
+        if path is None
+        else "logical_models[0]: deployments[0].created_at: a required field is "
+        "missing (missing)"
+    )
+    error = _rejection(target, full, signer)
+    assert error.code is ImportRejectCode.INVALID
+    assert str(error) == expected
+
+
+def test_an_integer_too_large_to_convert_is_refused_by_the_import(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    digits = "9" * 5000
+    rewrite_bytes(full, signer, "agents.yaml", ("- " + digits + "\n").encode())
+    error = _rejection(target, full, signer)
+    _claim(error, "yaml: a number is too large")
+    assert digits[:30] not in str(error)
+
+
+def test_a_huge_hex_number_in_a_binding_config_is_refused_in_both_modes(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    marker = "hugevalue"
+
+    def edit(rows: list[Any]) -> None:
+        rows[0]["config"] = {"settings": {marker: 1}}
+
+    rewrite_rows(full, signer, "project_integration_bindings.yaml", edit)
+    path = full / "project_integration_bindings.yaml"
+    data = path.read_bytes().decode("utf-8")
+    assert f"{marker}: 1" in data or f'"{marker}": 1' in data
+    patched = data.replace(f'{marker}": 1', f'{marker}": 0x' + "f" * 5000).replace(
+        f"{marker}: 1", f"{marker}: 0x" + "f" * 5000
+    )
+    rewrite_bytes(
+        full, signer, "project_integration_bindings.yaml", patched.encode("utf-8")
+    )
+    modes: list[dict[str, Any]] = [{}, {"apply": True, "allow_role_grants": True}]
+    for options in modes:
+        error = _rejection(target, full, signer, **options)
+        _claim(error, "yaml: a number is too large")
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+# --- Value rules at the bundle boundary ----------------------------------------
+
+
+def _rows(directory: Path) -> dict[str, list[Any]]:
+    return {
+        kind.name: yaml.safe_load((directory / kind.file).read_bytes())
+        for kind in DEFINITION_KINDS
+    }
+
+
+def _verdict(kind: str, rows: list[Any]) -> str:
+    try:
+        list(validate_rows(kind, kind_by_name(kind).schema, rows))
+    except ImportRejected as error:
+        assert error.code is ImportRejectCode.INVALID
+        return str(error)
+    return "accepted"
+
+
+def test_credential_shaped_text_is_refused_only_where_the_write_path_scans(
+    exported: Any,
+) -> None:
+    full, _signer, _source, _target = exported
+    rows = _rows(full)
+    token = "ghp_" + "a" * 36
+
+    def with_(kind: str, index: int, edit: Callable[[Any], None]) -> str:
+        changed = copy.deepcopy(rows[kind])
+        edit(changed[index])
+        return _verdict(kind, changed)
+
+    refused = "the value was rejected by a validation rule (value_error)"
+    assert with_("agents", 0, lambda r: r.update(description=token)) == "accepted"
+    assert (
+        with_(
+            "workflows",
+            0,
+            lambda r: r["nodes"][0].update(parameter_overrides={"a": token}),
+        )
+        == "accepted"
+    )
+    assert (
+        with_(
+            "integrations", 1, lambda r: r["transport"].update(command=["run", token])
+        )
+        == f"integrations[1]: {refused}"
+    )
+    assert (
+        with_("agents", 0, lambda r: r.update(default_tool_scope={"tools": [token]}))
+        == f"agents[0]: {refused}"
+    )
+    assert (
+        with_(
+            "blocks",
+            0,
+            lambda r: r.update(contract={"inputs": {"a": token}, "outputs": {}}),
+        )
+        == f"blocks[0]: {refused}"
+    )
+    assert (
+        with_(
+            "logical_models",
+            1,
+            lambda r: r["deployments"][1].update(query_params={"k": token}),
+        )
+        == f"logical_models[1]: deployments[1]: {refused}"
+    )
+    assert (
+        with_(
+            "logical_models",
+            1,
+            lambda r: r["deployments"][1].update(extra_body={"k": token}),
+        )
+        == "accepted"
+    )
+
+
+def test_empty_lists_and_blank_names_are_refused(exported: Any) -> None:
+    full, _signer, _source, _target = exported
+    rows = _rows(full)
+
+    def with_(kind: str, edit: Callable[[Any], None]) -> str:
+        changed = copy.deepcopy(rows[kind])
+        edit(changed[0])
+        return _verdict(kind, changed)
+
+    pattern = "a string does not match the required pattern (string_pattern_mismatch)"
+    short = "a list is too short (too_short)"
+    assert with_("logical_models", lambda r: r.update(deployments=[])) == (
+        f"logical_models[0]: deployments: {short}"
+    )
+    assert with_("workflows", lambda r: r.update(nodes=[])) == (
+        f"workflows[0]: nodes: {short}"
+    )
+    assert with_("blocks", lambda r: r.update(command=[])) == (
+        f"blocks[0]: command: {short}"
+    )
+    assert (
+        with_("blocks", lambda r: r.update(name=" ")) == f"blocks[0]: name: {pattern}"
+    )
+    assert with_("variants", lambda r: r.update(slug="Bad Slug")) == (
+        f"variants[0]: slug: {pattern}"
+    )
+
+
+def test_an_unknown_enum_value_is_refused_for_every_enum_field(exported: Any) -> None:
+    full, _signer, _source, _target = exported
+    rows = _rows(full)
+    enum = "the value is not allowed (enum)"
+    rule = "the value was rejected by a validation rule (value_error)"
+    cases: list[tuple[str, Callable[[Any], None], str]] = [
+        (
+            "blocks",
+            lambda r: r.update(block_kind="x"),
+            f"blocks[0]: block_kind: {enum}",
+        ),
+        (
+            "integrations",
+            lambda r: r.update(kind="x"),
+            f"integrations[0]: kind: {enum}",
+        ),
+        (
+            "instruction_profiles",
+            lambda r: r.update(category="x"),
+            f"instruction_profiles[0]: category: {enum}",
+        ),
+        (
+            "workflows",
+            lambda r: r["nodes"][0].update(kind="x"),
+            f"workflows[0]: nodes[0].kind: {enum}",
+        ),
+        (
+            "users",
+            lambda r: r.update(platform_role="x"),
+            f"users[0]: platform_role: {rule}",
+        ),
+        (
+            "credentials",
+            lambda r: r.update(credential_type="x"),
+            f"credentials[0]: credential_type: {rule}",
+        ),
+        (
+            "credentials",
+            lambda r: r.update(scope="x"),
+            f"credentials[0]: scope: {rule}",
+        ),
+        (
+            "user_identities",
+            lambda r: r.update(surface="x"),
+            f"user_identities[0]: surface: {rule}",
+        ),
+    ]
+    for kind, edit, expected in cases:
+        changed = copy.deepcopy(rows[kind])
+        edit(changed[0])
+        assert _verdict(kind, changed) == expected, kind
+
+
+def test_a_sentinel_in_a_rejected_field_is_never_echoed(exported: Any) -> None:
+    full, _signer, _source, _target = exported
+    rows = _rows(full)
+    attempts: list[tuple[str, Callable[[Any], None]]] = [
+        ("blocks", lambda r: r.update(block_kind=LEAK_SENTINEL)),
+        ("integrations", lambda r: r.update(kind=LEAK_SENTINEL)),
+        ("variants", lambda r: r.update(slug=LEAK_SENTINEL)),
+        ("agents", lambda r: r.update(version=LEAK_SENTINEL)),
+        ("agents", lambda r: r.update({LEAK_SENTINEL: 1})),
+        ("users", lambda r: r.update(platform_role=LEAK_SENTINEL)),
+        ("credentials", lambda r: r.update(id=LEAK_SENTINEL)),
+        ("workflows", lambda r: r["nodes"][0].update(kind=LEAK_SENTINEL)),
+        ("integrations", lambda r: r["transport"].update(command=[LEAK_SENTINEL])),
+        (
+            "agents",
+            lambda r: r.update(
+                default_tool_scope={"tools": [], "api_key": LEAK_SENTINEL}
+            ),
+        ),
+    ]
+    for kind, edit in attempts:
+        changed = copy.deepcopy(rows[kind])
+        edit(changed[1] if kind == "integrations" else changed[0])
+        verdict = _verdict(kind, changed)
+        assert LEAK_SENTINEL not in verdict, (kind, verdict)
+
+
+# --- Symmetry with the write path's boundary table ------------------------------------
+
+
+def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
+    exported: Any,
+) -> None:
+    """The cases of the catalogue boundary table, run through the bundle models."""
+    full, _signer, _source, _target = exported
+    rows = _rows(full)
+
+    def variant(**fields: object) -> object:
+        return VariantDefinition.model_validate(
+            {"slug": "s", "name": "n", "prompt_prefix": "p", **fields}
+        )
+
+    def profile(**fields: object) -> object:
+        return InstructionProfileDefinition.model_validate(
+            {"slug": "s", "name": "n", "category": "identity", "body": "b", **fields}
+        )
+
+    def block(**fields: object) -> object:
+        return BlockDefinition.model_validate(
+            {
+                "slug": "s",
+                "name": "n",
+                "block_kind": "deterministic",
+                "contract": GOOD_CONTRACT,
+                "command": ["make"],
+                **fields,
+            }
+        )
+
+    def deployment(**fields: object) -> object:
+        return ContractDeployment.model_validate(
+            {"provider": "p", "upstream_model": "m", **fields}
+        )
+
+    deterministic = next(
+        index
+        for index, row in enumerate(rows["blocks"])
+        if row["block_kind"] == "deterministic"
+    )
+
+    def bundle_rows(
+        kind: str, index: int, edit: Callable[[Any, str], None], value: str
+    ) -> list[Any]:
+        changed = copy.deepcopy(rows[kind])
+        edit(changed[index], value)
+        return changed
+
+    specs: list[
+        tuple[
+            str,
+            int,
+            str,
+            int,
+            bool,
+            Callable[[Any, str], None],
+            Callable[[str], object],
+        ]
+    ] = [
+        (
+            "variants",
+            0,
+            "name",
+            256,
+            True,
+            lambda r, v: r.update(name=v),
+            lambda v: variant(name=v),
+        ),
+        (
+            "variants",
+            0,
+            "description",
+            2048,
+            False,
+            lambda r, v: r.update(description=v),
+            lambda v: variant(description=v),
+        ),
+        (
+            "variants",
+            0,
+            "prompt_prefix",
+            65536,
+            True,
+            lambda r, v: r.update(prompt_prefix=v),
+            lambda v: variant(prompt_prefix=v),
+        ),
+        (
+            "instruction_profiles",
+            0,
+            "body",
+            65536,
+            True,
+            lambda r, v: r.update(body=v),
+            lambda v: profile(body=v),
+        ),
+        (
+            "blocks",
+            deterministic,
+            "inline_script",
+            65536,
+            False,
+            lambda r, v: r.update(inline_script=v),
+            lambda v: block(inline_script=v),
+        ),
+        (
+            "blocks",
+            deterministic,
+            "override_instructions",
+            65536,
+            False,
+            lambda r, v: r.update(override_instructions=v),
+            lambda v: block(override_instructions=v),
+        ),
+        (
+            "blocks",
+            deterministic,
+            "workspace_mode",
+            256,
+            False,
+            lambda r, v: r.update(workspace_mode=v),
+            lambda v: block(workspace_mode=v),
+        ),
+        (
+            "logical_models",
+            0,
+            "provider",
+            256,
+            True,
+            lambda r, v: r["deployments"][0].update(provider=v),
+            lambda v: deployment(provider=v),
+        ),
+        (
+            "logical_models",
+            0,
+            "upstream_model",
+            256,
+            True,
+            lambda r, v: r["deployments"][0].update(upstream_model=v),
+            lambda v: deployment(upstream_model=v),
+        ),
+        (
+            "workflows",
+            0,
+            "condition",
+            4096,
+            False,
+            lambda r, v: r["edges"][1].update(condition=v),
+            lambda v: ContractEdge.model_validate(
+                {"from": "a", "to": "b", "condition": v}
+            ),
+        ),
+    ]
+    checked = 0
+    for kind, index, column, limit, non_blank, edit, contract in specs:
+        for label, value, expected in _text_cases(limit, non_blank=non_blank):
+            accepted = (
+                _verdict(kind, bundle_rows(kind, index, edit, value)) == "accepted"
+            )
+            assert accepted is _contracts_accepts(
+                lambda contract=contract, value=value: contract(value)
+            ), (
+                kind,
+                column,
+                label,
+            )
+            assert accepted is expected, (kind, column, label)
+            checked += 1
+    assert checked == 65
+
+
+# --- before_commit --------------------------------------------------------------------
+
+
+def test_a_database_error_in_before_commit_is_reraised_unchanged(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    seen: list[BaseException] = []
+
+    def hook(connection: Connection, report: ImportReport) -> None:
+        try:
+            connection.execute(text("SELECT 1/0"))
+        except BaseException as error:
+            seen.append(error)
+            raise
+
+    with pytest.raises(DBAPIError) as error:
+        _dry(
+            target, full, signer, apply=True, allow_role_grants=True, before_commit=hook
+        )
+    assert error.value is seen[0]
+    assert isinstance(error.value.orig, psycopg.errors.DivisionByZero)
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+    assert _count(target.owner, "SELECT count(*) FROM audit_events") == 0
+
+
+def test_any_exception_in_before_commit_keeps_its_type(exported: Any) -> None:
+    full, signer, _source, target = exported
+
+    class HookStop(Exception):
+        pass
+
+    def hook(connection: Connection, report: ImportReport) -> None:
+        raise HookStop("stop")
+
+    with pytest.raises(HookStop, match="^stop$"):
+        _dry(
+            target, full, signer, apply=True, allow_role_grants=True, before_commit=hook
+        )
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+def test_a_deferred_constraint_fails_before_the_hook_runs(
+    exported: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    full, signer, _source, target = exported
+    real = importer._insert_plan
+
+    def insert_then_orphan(connection: Connection, plan: Any, provenance: Any) -> None:
+        real(connection, plan, provenance)
+        # A workflow with no node: the deferred minimum-children check refuses it.
+        connection.execute(text("DELETE FROM workflow_edges"))
+        connection.execute(text("DELETE FROM workflow_nodes"))
+
+    monkeypatch.setattr(importer, "_insert_plan", insert_then_orphan)
+    calls: list[int] = []
+
+    def hook(connection: Connection, report: ImportReport) -> None:
+        calls.append(1)
+
+    error = _rejection(
+        target, full, signer, apply=True, allow_role_grants=True, before_commit=hook
+    )
+    assert calls == []
+    assert error.code is ImportRejectCode.INVALID
+    assert str(error) == "the database refused the data with SQLSTATE P0001"
+    assert _count(target.owner, "SELECT count(*) FROM users") == 0
+
+
+# --- Role grants: each type alone is refused without the flag -------------------------
+
+
+def _grant_scopes(report: ImportReport) -> list[str]:
+    return sorted(str(entry["scope"]) for entry in report.role_grants)
+
+
+def _refused_then_nothing_written(
+    target: DbEnv, bundle: Path, signer: Signer, table: str, **options: Any
+) -> None:
+    error = _rejection(target, bundle, signer, apply=True, **options)
+    assert error.code is ImportRejectCode.ROLE_GRANTS_REFUSED
+    assert str(error).endswith("--allow-role-grants was not given")
+    assert (
+        _count(target.owner, f"SELECT count(*) FROM {table} WHERE origin = 'import'")
+        == 0
+    )
+
+
+def test_a_break_glass_viewer_alone_is_a_platform_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    _full, signer, source, target = exported
+    bundle = export_signed(app_engine(source), signer, tmp_path / "u", kinds=["users"])
+    rewrite_rows(
+        bundle,
+        signer,
+        "users.yaml",
+        lambda rows: rows.__setitem__(
+            slice(None), [row for row in rows if row["login"] == "glass"]
+        ),
+    )
+    report = _dry(target, bundle, signer)
+    assert [
+        (e["scope"], e["login"], e["role"], e["break_glass"])
+        for e in report.role_grants
+    ] == [("platform", "glass", "viewer", True)]
+    _refused_then_nothing_written(target, bundle, signer, "users")
+
+
+def _identity_bundle(
+    exported: Any, tmp_path: Path, keep: Callable[[dict[str, Any]], bool]
+) -> tuple[Path, Signer, DbEnv]:
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "i", kinds=["user_identities"]
+    )
+
+    def edit(rows: list[Any]) -> None:
+        kept = [row for row in rows if keep(row)]
+        for row in kept:
+            row["external_id"] += "-new"
+        rows[:] = kept
+
+    rewrite_rows(bundle, signer, "user_identities.yaml", edit)
+    return bundle, signer, target
+
+
+def test_an_unverified_identity_on_an_existing_member_is_an_identity_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _identity_bundle(
+        exported, tmp_path, lambda row: row["user"] == "bob"
+    )
+    report = _dry(target, bundle, signer, merge=True)
+    assert _grant_scopes(report) == ["identity"]
+    assert report.role_grants[0]["login"] == "bob"
+    _refused_then_nothing_written(target, bundle, signer, "user_identities", merge=True)
+
+
+def test_a_break_glass_identity_is_an_identity_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _identity_bundle(
+        exported, tmp_path, lambda row: row["surface"] == "break_glass"
+    )
+    report = _dry(target, bundle, signer, merge=True)
+    assert _grant_scopes(report) == ["identity"]
+    assert report.role_grants[0]["break_glass"] is True
+    _refused_then_nothing_written(target, bundle, signer, "user_identities", merge=True)
+
+
+def _renamed(
+    exported: Any, tmp_path: Path, kind: str, edit: Callable[[list[Any]], None]
+) -> tuple[Path, Signer, DbEnv]:
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    bundle = export_signed(app_engine(source), signer, tmp_path / kind, kinds=[kind])
+    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
+    return bundle, signer, target
+
+
+def test_a_credentials_row_is_a_credential_grant(exported: Any, tmp_path: Path) -> None:
+    def rename(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+
+    bundle, signer, target = _renamed(exported, tmp_path, "credentials", rename)
+    report = _dry(target, bundle, signer, merge=True)
+    assert _grant_scopes(report) == ["credential"] * 3
+    assert {entry["used_by"] for entry in report.role_grants} == {None}
+    _refused_then_nothing_written(target, bundle, signer, "credentials", merge=True)
+
+
+def test_a_stdio_binding_that_uses_an_existing_credential_is_a_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, "DELETE FROM project_integration_bindings")
+    bundle = export_signed(
+        app_engine(source),
+        signer,
+        tmp_path / "b",
+        kinds=["project_integration_bindings"],
+    )
+    report = _dry(target, bundle, signer, merge=True)
+    uses = sorted(str(entry["used_by"]) for entry in report.role_grants)
+    assert uses == [
+        "project_integration_bindings:alice/alpha/gh-http",
+        "project_integration_bindings:alice/alpha/local-stdio",
+    ]
+    stdio = next(
+        e for e in report.role_grants if str(e["used_by"]).endswith("local-stdio")
+    )
+    assert cast("dict[str, Any]", stdio["target"])["transport"]["kind"] == "stdio"
+    _refused_then_nothing_written(
+        target, bundle, signer, "project_integration_bindings", merge=True
+    )
+
+
+def test_a_deployment_that_uses_an_existing_credential_is_a_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    def edit(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+
+    bundle, signer, target = _renamed(exported, tmp_path, "logical_models", edit)
+    report = _dry(target, bundle, signer, merge=True)
+    assert len(report.role_grants) == 1
+    entry = report.role_grants[0]
+    assert entry["scope"] == "credential"
+    assert str(entry["used_by"]).startswith("model_deployments:alice/code-writer-n/")
+    assert (
+        cast("dict[str, Any]", entry["target"])["api_base"]
+        == "https://llm.example.com/v1"
+    )
+    _refused_then_nothing_written(target, bundle, signer, "logical_models", merge=True)
+
+
+def test_a_credential_without_an_api_base_is_refused_as_a_deployment(
+    exported: Any,
+) -> None:
+    full, _signer, _source, _target = exported
+    rows = _rows(full)["logical_models"]
+    for deployment in rows[1]["deployments"]:
+        if deployment["credential_ref"] is not None:
+            deployment["api_base"] = None
+    assert _verdict("logical_models", rows) == (
+        "logical_models[1]: deployments[1]: the value was rejected by a validation "
+        "rule (value_error)"
+    )
+
+
+# --- Grant hash -----------------------------------------------------------------------
+
+
+def _entry(**values: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = dict.fromkeys(ENTRY_KEYS)
+    entry["break_glass"] = False
+    entry.update(values)
+    return entry
+
+
+def test_a_fixed_non_empty_grant_list_has_a_committed_hash() -> None:
+    grants = [
+        _entry(scope="platform", login="alice", role="admin"),
+        _entry(
+            scope="credential",
+            credential_ref="alice/alpha/gh-token",
+            credential_id="cred-" + "a" * 24,
+            used_by="project_integration_bindings:alice/alpha/gh",
+            target={"transport": {"kind": "stdio", "command": ["x"]}, "config": {}},
+        ),
+    ]
+    assert role_grants_sha256(grants) == role_grants_sha256(list(reversed(grants)))
+    assert role_grants_sha256(grants) == COMMITTED_GRANTS_SHA256
+
+
+COMMITTED_GRANTS_SHA256 = (
+    "b5f4e6409e21721c0582e82af84edfac4037015213743c596c4506e01bb6be20"
+)
+
+
+def test_promoting_a_user_between_the_dry_run_and_the_apply_changes_the_hash(
+    exported: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _identity_bundle(
+        exported, tmp_path, lambda row: row["user"] == "bob"
+    )
+    report = _dry(target, bundle, signer, merge=True)
+    with connect(target.owner) as connection:
+        run_sql(
+            connection, "UPDATE users SET platform_role = 'admin' WHERE login = 'bob'"
+        )
+    changed = _dry(target, bundle, signer, merge=True)
+    assert changed.role_grants_sha256 != report.role_grants_sha256
+    with pytest.raises(ImportRejected) as error:
+        run_import(
+            app_engine(target),
+            bundle,
+            apply=True,
+            merge=True,
+            allow_role_grants=True,
+            role_grants_sha256=report.role_grants_sha256,
+            actor=ACTOR,
+            trusted_keys=signer.trusted,
+        )
+    assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
+    assert (
+        str(error.value)
+        == "role grants: the grant list changed since the hash was taken"
+    )
+    assert (
+        _count(
+            target.owner,
+            "SELECT count(*) FROM user_identities WHERE external_id LIKE '%-new'",
+        )
+        == 0
+    )
+
+
+def test_a_credentials_only_bundle_merges_into_a_populated_target(
+    exported: Any, tmp_path: Path
+) -> None:
+    def rename(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+
+    bundle, signer, target = _renamed(exported, tmp_path, "credentials", rename)
+    before = _count(target.owner, "SELECT count(*) FROM credentials")
+    report = import_bundle(
+        app_engine(target),
+        bundle,
+        apply=True,
+        merge=True,
+        allow_role_grants=True,
+        actor=ACTOR,
+        trusted_keys=signer.trusted,
+    )
+    assert report.applied is True
+    assert {kind: n for kind, n in report.counts.items() if n} == {"credentials": 3}
+    assert _count(target.owner, "SELECT count(*) FROM credentials") == before + 3
+
+
+def test_a_merge_bundle_for_an_existing_user_needs_the_flag_only_when_it_grants(
+    exported: Any, tmp_path: Path
+) -> None:
+    # An owner-only reference to an existing user is not a grant.
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    bundle = export_signed(
+        app_engine(source),
+        signer,
+        tmp_path / "v",
+        kinds=["variants"],
+        references_only_users=True,
+    )
+
+    def rename(rows: list[Any]) -> None:
+        for row in rows:
+            row["slug"] += "-n"
+
+    rewrite_rows(bundle, signer, "variants.yaml", rename)
+    report = import_bundle(
+        app_engine(target),
+        bundle,
+        apply=True,
+        merge=True,
+        actor=ACTOR,
+        trusted_keys=signer.trusted,
+    )
+    assert report.applied is True
+    assert report.role_grants == []
+
+
+# --- Output never carries the environment ---------------------------------------------
+
+
+def test_environment_secrets_never_reach_an_export(
+    exported: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _full, _signer, source, _target = exported
+    values = {
+        "AWS_SECRET_ACCESS_KEY": "SENTINEL-" + "aws-" + "5e2a",
+        "AWS_ACCESS_KEY_ID": "SENTINEL-" + "akid-" + "5e2a",
+        "SENTINEL_API_TOKEN": "SENTINEL-" + "api-" + "5e2a",
+        "DB_IMPORT_TRUSTED_KEYS_FILE": "/sentinel/" + "keys-5e2a",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    planted = "SENTINEL-" + "pgpw-" + "5e2a"
+    engine = create_sync({**source.app, "PGPASSWORD": planted})
+    export_definitions(engine, tmp_path / "out")
+    blob = b"".join(read_tree(tmp_path / "out").values()).decode("utf-8")
+    for value in (*values.values(), planted):
+        assert value not in blob
+    for needle in ("postgresql://", "pgpassword", "secret_access_key"):
+        assert needle not in blob.lower()

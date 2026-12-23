@@ -41,7 +41,13 @@ def test_wheel_contains_the_migration_files(tmp_path_factory: object) -> None:
         assert len(wheels) == 1
         with zipfile.ZipFile(wheels[0]) as archive:
             names = set(archive.namelist())
-        missing = [name for name in REQUIRED if name not in names]
+        package = Path(__file__).resolve().parents[2] / "agent_director_db"
+        shipped = [
+            f"agent_director_db/yamlio/{path.name}"
+            for path in sorted((package / "yamlio").glob("*.py"))
+        ]
+        assert "agent_director_db/yamlio/export.py" in shipped
+        missing = [name for name in (*REQUIRED, *shipped) if name not in names]
         assert missing == []
     finally:
         shutil.rmtree(out, ignore_errors=True)

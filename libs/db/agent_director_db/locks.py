@@ -24,6 +24,13 @@ class LockTimeout(Exception):
     """The migration lock stayed held by another session for the whole wait."""
 
 
+class LockConflict(LockTimeout):
+    """A row lock timed out or a deadlock was detected; the work was rolled back.
+
+    It is retryable and maps to the same exit code as the lock timeout.
+    """
+
+
 def lock_halves(key: int = MIGRATION_LOCK_KEY) -> tuple[int, int]:
     """Return the ``(classid, objid)`` that ``pg_locks`` shows for a 64-bit key.
 

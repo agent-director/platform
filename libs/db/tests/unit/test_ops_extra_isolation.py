@@ -18,6 +18,7 @@ _BASE_MODULES = (
     "agent_director_db.migrate",
     "agent_director_db.locks",
     "agent_director_db.backup_types",
+    "agent_director_db.yamlio",
     "agent_director_db.cli",
 )
 
@@ -61,6 +62,20 @@ def test_the_blocking_really_blocks_the_ops_modules() -> None:
     result = _run(program)
     assert result.returncode != 0
     assert "ImportError" in result.stderr or "ModuleNotFoundError" in result.stderr
+
+
+def test_the_yaml_engine_is_not_imported_by_the_cli_or_the_package() -> None:
+    program = """
+import sys
+from agent_director_db import cli
+import agent_director_db.yamlio
+loaded = sorted(m for m in sys.modules if m.startswith("agent_director_db.yamlio"))
+assert loaded == ["agent_director_db.yamlio", "agent_director_db.yamlio.errors"], loaded
+for name in ("ruamel", "cryptography", "yaml"):
+    assert name not in sys.modules, name
+"""
+    result = _run(program)
+    assert result.returncode == 0, result.stderr
 
 
 def test_the_backup_modules_are_not_imported_by_the_cli_or_the_hook_type() -> None:

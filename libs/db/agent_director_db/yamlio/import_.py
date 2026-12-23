@@ -1,0 +1,564 @@
+"""Hardened, insert-only import of a definitions bundle.
+
+The entry point is ``import_bundle``, which the API stream calls in process. The
+order of checks is fixed:
+
+1. the manifest and its signature are read first; under ``--apply`` a missing or
+   invalid signature is refused before any database connection is opened;
+2. every file is read once, hashed against the signed manifest, parsed from those
+   same bytes and validated;
+3. the connecting role must be an application role;
+4. a dry run reads one ``REPEATABLE READ READ ONLY`` snapshot, takes no lock and
+   writes nothing; an apply takes the migration advisory lock, then row locks,
+   in a documented order, then re-checks everything under them and inserts in one
+   transaction.
+
+Lock order of an apply (every row lock is taken after ``SET LOCAL lock_timeout``
+with a finite value, so a wait ends in ``LockConflict`` and never hangs):
+
+1. the migration advisory lock (``locks.acquire_migration_lock``);
+2. ``users`` rows that receive an inserted identity, ``FOR UPDATE``, in id order;
+3. those users' ``project_members`` rows, ``FOR SHARE``, in ``(project_id, user_id)``
+   order;
+4. target ``credentials`` rows that an inserted deployment or binding uses,
+   ``FOR SHARE``, in id order;
+5. target ``integrations`` rows that an inserted binding with a credential uses,
+   ``FOR SHARE``, in id order.
+
+Users that the bundle names only as an owner or a member are not locked: a
+``FOR UPDATE`` on the installation's owner would block every audited API write
+until the import ended. Table emptiness and natural-key absence are checked under
+the advisory lock, which does not stop a running API from writing; a concurrent
+insert of the same key is caught by the unique constraint and reported as a
+conflict.
+"""
+
+import copy
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, Literal, cast
+
+from pydantic import BaseModel
+from sqlalchemy import Connection, Engine, Table, insert, text
+from sqlalchemy.exc import DBAPIError
+
+from agent_director_db import migrate
+from agent_director_db.ids import make_id
+from agent_director_db.locks import (
+    MIGRATION_LOCK_KEY,
+    LockConflict,
+    acquire_migration_lock,
+)
+from agent_director_db.models.audit import AuditEvent
+from agent_director_db.models.config_schemas import RowValidationError, validate_row
+from agent_director_db.yamlio.errors import (
+    ImportRejectCode,
+    ImportRejected,
+    SignatureRejected,
+)
+from agent_director_db.yamlio.grants import (
+    LockTargets,
+    compute_role_grants,
+    lock_targets,
+    role_grants_sha256,
+)
+from agent_director_db.yamlio.guards import (
+    principal_problem,
+    read_revision,
+    translate_database_error,
+)
+from agent_director_db.yamlio.load import (
+    DEFINITIONS_CAPS,
+    load_document,
+    open_bundle,
+    sha256_hex,
+)
+from agent_director_db.yamlio.manifest import (
+    Manifest,
+    check_claims,
+    check_project_claim,
+    parse_manifest,
+)
+from agent_director_db.yamlio.plan import (
+    Plan,
+    build_plan,
+    conflict_error,
+    find_conflicts,
+    target_index,
+)
+from agent_director_db.yamlio.registry import DEFINITION_KINDS
+from agent_director_db.yamlio.schemas import validate_rows
+from agent_director_db.yamlio.signing import (
+    SignerInfo,
+    load_trusted_keys,
+    verify_manifest_signature,
+)
+from agent_director_db.yamlio.snapshot import Snapshot, read_snapshot
+
+__all__ = [
+    "LOCK_TIMEOUT_S",
+    "ROW_LOCK_TIMEOUT_MS",
+    "ImportReport",
+    "import_bundle",
+    "run_import",
+]
+
+LOCK_TIMEOUT_S: float = 120.0
+"""How long an apply waits for the migration advisory lock before ``LockTimeout``."""
+
+ROW_LOCK_TIMEOUT_MS: int = 5000
+"""``lock_timeout`` of an apply: a row-lock wait longer than this is a ``LockConflict``."""
+
+_LOCK_PASSES: Final = 5
+SignatureState = Literal["valid", "absent", "invalid"]
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    """What an import inserted or, in a dry run, would insert."""
+
+    counts: dict[str, int]
+    conflicts: list[str]
+    role_grants: list[dict[str, object]]
+    role_grants_sha256: str
+    signature: SignatureState
+    applied: bool
+
+
+class _HookFailure(Exception):
+    """Carries an exception raised by ``before_commit`` past the error translation."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__()
+        self.original = original
+
+
+@dataclass(frozen=True)
+class _Options:
+    apply: bool
+    merge: bool
+    allow_role_grants: bool
+    before_commit: Callable[[Connection, ImportReport], None] | None
+    actor: str
+    trusted_keys: Path | None
+    expected_grants_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class _Bundle:
+    manifest: Manifest
+    manifest_sha256: str
+    signature: SignatureState
+    signer: SignerInfo | None
+    models: dict[str, list[BaseModel]]
+
+
+def import_bundle(
+    engine: Engine,
+    source: Path,
+    *,
+    apply: bool = False,
+    merge: bool = False,
+    allow_role_grants: bool = False,
+    before_commit: Callable[[Connection, ImportReport], None] | None = None,
+    actor: str,
+    trusted_keys: Path | None,
+) -> ImportReport:
+    """Import a definitions bundle (a directory or a ``.tar.gz``).
+
+    Without ``apply`` this is a dry run: it writes and locks nothing and reports
+    what would happen. With ``apply`` the bundle must carry a valid signature
+    from a trusted key, and everything is inserted in one transaction or nothing
+    is. ``before_commit(connection, report)`` runs after the last insert and
+    after deferred constraints are checked, with the open transaction, and a
+    report whose ``applied`` is already true; an exception from it rolls
+    everything back. It must do no network I/O. A grant needs
+    ``allow_role_grants``. This function does not compare the grant list with a
+    hash the caller saw earlier: a caller that needs that must compare
+    ``report.role_grants_sha256`` inside ``before_commit`` and raise to roll back.
+    An exception from the hook is re-raised unchanged. ``ImportRejected`` carries a typed code; a lock timeout
+    raises ``locks.LockTimeout`` and a row-lock timeout or deadlock raises
+    ``locks.LockConflict``.
+    """
+    return _import(
+        engine,
+        source,
+        _Options(apply, merge, allow_role_grants, before_commit, actor, trusted_keys),
+    )
+
+
+def run_import(
+    engine: Engine,
+    source: Path,
+    *,
+    apply: bool,
+    merge: bool,
+    allow_role_grants: bool,
+    role_grants_sha256: str | None,
+    actor: str,
+    trusted_keys: Path | None,
+) -> ImportReport:
+    """``import_bundle`` for the command line: it also compares the grant list's
+    SHA-256 with the one the operator read in a dry run, before the first insert."""
+    return _import(
+        engine,
+        source,
+        _Options(
+            apply,
+            merge,
+            allow_role_grants,
+            None,
+            actor,
+            trusted_keys,
+            None if role_grants_sha256 is None else role_grants_sha256.lower(),
+        ),
+    )
+
+
+def _import(engine: Engine, source: Path, options: _Options) -> ImportReport:
+    bundle = _read_bundle(source, options)
+    if options.apply:
+        return _apply(engine, bundle, options)
+    return _dry_run(engine, bundle, options)
+
+
+# --- Reading and checking the bundle (no database) -----------------------------------
+
+
+def _check_signature(
+    manifest: bytes, signature: bytes | None, options: _Options
+) -> tuple[SignatureState, SignerInfo | None]:
+    if signature is None:
+        if options.apply:
+            raise SignatureRejected(
+                "signature: manifest.yaml.sig is absent",
+                ImportRejectCode.SIGNATURE_ABSENT,
+            )
+        return "absent", None
+    if options.trusted_keys is None:
+        if options.apply:
+            raise SignatureRejected("signature: no trusted keys were given")
+        return "invalid", None
+    try:
+        trusted = load_trusted_keys(options.trusted_keys)
+        signer = verify_manifest_signature(manifest, signature, trusted)
+    except SignatureRejected:
+        if options.apply:
+            raise
+        return "invalid", None
+    return "valid", signer
+
+
+def _rows_of(document: Any, name: str) -> list[Any]:
+    if not isinstance(document, list):
+        raise ImportRejected(f"{name}: a file must be a list of rows")
+    return document
+
+
+def _read_bundle(source: Path, options: _Options) -> _Bundle:
+    reader = open_bundle(source, DEFINITIONS_CAPS)
+    try:
+        manifest_bytes, signature_bytes = reader.head()
+        state, signer = _check_signature(manifest_bytes, signature_bytes, options)
+        manifest = parse_manifest(manifest_bytes)
+        documents: dict[str, list[Any]] = {}
+        for name, data in reader.members():
+            expected = manifest.files.get(name)
+            if expected is None:
+                raise ImportRejected("bundle: a file is not listed in the manifest")
+            if sha256_hex(data) != expected:
+                raise ImportRejected(
+                    f"sha256 mismatch: {name}", ImportRejectCode.HASH_MISMATCH
+                )
+            documents[name] = _rows_of(load_document(data, DEFINITIONS_CAPS), name)
+    finally:
+        reader.close()
+    absent = sorted(set(manifest.files) - set(documents))
+    if absent:
+        raise ImportRejected(f"bundle: {absent[0]} is listed but absent")
+    check_claims(manifest, documents)
+    models: dict[str, list[BaseModel]] = {}
+    for kind in DEFINITION_KINDS:
+        models[kind.name] = list(
+            validate_rows(kind.name, kind.schema, documents[kind.file])
+        )
+    check_project_claim(manifest, models)
+    return _Bundle(manifest, sha256_hex(manifest_bytes), state, signer, models)
+
+
+# --- Database checks shared by both modes ---------------------------------------------
+
+
+def _require_principal(connection: Connection) -> None:
+    problem = principal_problem(connection)
+    if problem is not None:
+        raise ImportRejected(f"principal: {problem}")
+
+
+def _require_head(connection: Connection, manifest: Manifest) -> None:
+    stored = read_revision(connection)
+    if stored != manifest.alembic_revision:
+        raise ImportRejected(
+            f"revision mismatch: the bundle is at {manifest.alembic_revision}, "
+            f"the database at {stored or 'none'}; migrate the source or the target "
+            "first",
+            ImportRejectCode.REVISION_MISMATCH,
+        )
+    if stored != migrate.schema_head():
+        raise ImportRejected(
+            "revision mismatch: the database is not at the schema head",
+            ImportRejectCode.REVISION_MISMATCH,
+        )
+
+
+def _plan_and_grants(
+    bundle: _Bundle, options: _Options, snapshot: Snapshot
+) -> tuple[Plan, list[str], list[dict[str, Any]], frozenset[Any]]:
+    index = target_index(snapshot)
+    resolvable: dict[Any, str] | None = None
+    if options.merge:
+        resolvable = dict(index)
+    elif bundle.manifest.references_only_users:
+        # Only the users the bundle leaves out may come from the target.
+        resolvable = {key: value for key, value in index.items() if key[0] == "users"}
+    plan = build_plan(bundle.models, resolvable)
+    conflicts = find_conflicts(plan, snapshot, options.merge)
+    existing = frozenset(index)
+    grants = compute_role_grants(plan, snapshot, existing)
+    return plan, conflicts, grants, existing
+
+
+def _dry_run(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
+    with engine.connect() as raw:
+        connection = raw.execution_options(
+            isolation_level="REPEATABLE READ", postgresql_readonly=True
+        )
+        _require_principal(connection)
+        _require_head(connection, bundle.manifest)
+        snapshot = read_snapshot(connection)
+        connection.rollback()
+    plan, conflicts, grants, _ = _plan_and_grants(bundle, options, snapshot)
+    return ImportReport(
+        plan.counts(),
+        conflicts,
+        grants,
+        role_grants_sha256(grants),
+        bundle.signature,
+        False,
+    )
+
+
+# --- Apply ---------------------------------------------------------------------------
+
+
+def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
+    connection = engine.connect().execution_options(isolation_level="READ COMMITTED")
+    lock_connection: Connection | None = None
+    try:
+        _require_principal(connection)
+        connection.rollback()
+        lock_connection = engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        )
+        acquire_migration_lock(lock_connection, timeout_s=LOCK_TIMEOUT_S)
+        try:
+            report = _apply_locked(connection, bundle, options)
+            connection.commit()
+        except _HookFailure as failure:
+            connection.rollback()
+            raise failure.original from None
+        except DBAPIError as error:
+            connection.rollback()
+            raise translate_database_error(error) from None
+        except BaseException:
+            connection.rollback()
+            raise
+        return report
+    finally:
+        if lock_connection is not None:
+            with suppress(Exception):
+                lock_connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"), {"key": MIGRATION_LOCK_KEY}
+                )
+            lock_connection.close()
+        connection.close()
+
+
+def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> bool:
+    """Lock what ``targets`` names and has not been locked yet; report whether anything was."""
+    users = [item for item in targets.users if item not in held]
+    credentials = [item for item in targets.credentials if item not in held]
+    integrations = [item for item in targets.integrations if item not in held]
+    if users:
+        connection.execute(
+            text(
+                'SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
+                "FOR UPDATE"
+            ),
+            {"ids": users},
+        )
+        connection.execute(
+            text(
+                "SELECT 1 FROM project_members WHERE user_id = ANY(:ids) "
+                'ORDER BY project_id COLLATE "C", user_id COLLATE "C" FOR SHARE'
+            ),
+            {"ids": users},
+        )
+    if credentials:
+        connection.execute(
+            text(
+                'SELECT id FROM credentials WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
+                "FOR SHARE"
+            ),
+            {"ids": credentials},
+        )
+    if integrations:
+        connection.execute(
+            text(
+                'SELECT id FROM integrations WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
+                "FOR SHARE"
+            ),
+            {"ids": integrations},
+        )
+    held.update(users, credentials, integrations)
+    return bool(users or credentials or integrations)
+
+
+def _apply_locked(
+    connection: Connection, bundle: _Bundle, options: _Options
+) -> ImportReport:
+    connection.execute(
+        text("SELECT set_config('lock_timeout', :value, true)"),
+        {"value": f"{ROW_LOCK_TIMEOUT_MS}ms"},
+    )
+    _require_head(connection, bundle.manifest)
+
+    held: set[str] = set()
+    for _ in range(_LOCK_PASSES):
+        snapshot = read_snapshot(connection)
+        plan, conflicts, grants, existing = _plan_and_grants(bundle, options, snapshot)
+        if not _lock_rows(connection, lock_targets(plan, snapshot, existing), held):
+            break
+    else:
+        raise LockConflict("the rows to lock kept changing; nothing was written, retry")
+
+    if conflicts:
+        raise conflict_error(conflicts)
+    digest = role_grants_sha256(grants)
+    if grants and not options.allow_role_grants:
+        raise ImportRejected(
+            f"role grants: the bundle holds {len(grants)} grant(s) and "
+            "--allow-role-grants was not given",
+            ImportRejectCode.ROLE_GRANTS_REFUSED,
+        )
+    if (
+        options.expected_grants_sha256 is not None
+        and options.expected_grants_sha256 != digest
+    ):
+        raise ImportRejected(
+            "role grants: the grant list changed since the hash was taken",
+            ImportRejectCode.ROLE_GRANTS_REFUSED,
+        )
+
+    batch = make_id("import")
+    now = datetime.now(UTC)
+    _insert_plan(
+        connection,
+        plan,
+        {"origin": "import", "import_batch_id": batch, "imported_at": now},
+    )
+    _write_audit(connection, plan, bundle, options, batch, grants)
+    connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    report = ImportReport(plan.counts(), [], grants, digest, bundle.signature, True)
+    if options.before_commit is not None:
+        try:
+            options.before_commit(connection, copy.deepcopy(report))
+        except BaseException as error:  # noqa: BLE001 - re-raised by the caller
+            # The caller's own failure, a database error included, is not a
+            # statement about the bundle: it is re-raised unchanged.
+            raise _HookFailure(error) from None
+    return report
+
+
+def _insert_plan(
+    connection: Connection, plan: Plan, provenance: Mapping[str, Any]
+) -> None:
+    for kind in DEFINITION_KINDS:
+        planned = plan.ordered(kind)
+        if not planned:
+            continue
+        table = cast("Table", kind.model.__table__)
+        stamp = provenance if "origin" in table.c else {}
+        if kind.override_column is not None:
+            first = [row for row in planned if row.values[kind.override_column] is None]
+            later = [
+                row for row in planned if row.values[kind.override_column] is not None
+            ]
+            batches = [batch for batch in (first, later) if batch]
+        else:
+            batches = [planned]
+        for batch in batches:
+            connection.execute(
+                insert(table), [{**row.values, **stamp} for row in batch]
+            )
+        for child in kind.children:
+            rows = [
+                {**item, **(provenance if "origin" in child.model.__table__.c else {})}
+                for row in planned
+                for candidate, items in row.children
+                if candidate is child
+                for item in items
+            ]
+            if rows:
+                connection.execute(insert(cast("Table", child.model.__table__)), rows)
+
+
+def _write_audit(
+    connection: Connection,
+    plan: Plan,
+    bundle: _Bundle,
+    options: _Options,
+    batch: str,
+    grants: Sequence[Mapping[str, Any]],
+) -> None:
+    """One ``db.import`` row per owner that received rows (the first inserted user,
+    when only users were inserted, which have no owner)."""
+    owners: dict[str, str] = {}
+    for kind in DEFINITION_KINDS:
+        for row in plan.rows.get(kind.name, []):
+            if row.owner is not None and "owner_id" in row.values:
+                owners[row.owner] = row.values["owner_id"]
+    if not owners:
+        users = sorted(plan.rows.get("users", []), key=lambda row: str(row.key[0]))
+        if not users:
+            return
+        owners = {str(users[0].key[0]): users[0].id}
+    session_user = connection.execute(text("SELECT session_user")).scalar_one()
+    details: dict[str, Any] = {
+        "batch_id": batch,
+        "manifest_sha256": bundle.manifest_sha256,
+        "signer": bundle.signer.fingerprint if bundle.signer else None,
+        "role_grants": [dict(entry) for entry in grants],
+        "session_user": session_user,
+        "actor": options.actor,
+    }
+    for login in sorted(owners):
+        values: dict[str, Any] = {
+            "id": make_id("audit"),
+            "owner_id": owners[login],
+            "event_type": "db.import",
+            "actor_kind": "system",
+            "surface": "cli",
+            "details": details,
+        }
+        try:
+            checked = validate_row(AuditEvent, values)
+        except RowValidationError as error:
+            failure = f"audit: {error}"
+        else:
+            connection.execute(insert(cast("Table", AuditEvent.__table__)), [checked])
+            continue
+        raise ImportRejected(failure)
