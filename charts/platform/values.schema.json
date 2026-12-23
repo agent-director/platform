@@ -263,7 +263,7 @@
             "image": { "$ref": "#/definitions/imageWithPullPolicy" },
             "adminImage": {
               "type": "string",
-              "pattern": "^cgr\\.dev/chainguard/minio-client@sha256:[0-9a-f]{64}$"
+              "pattern": "^cgr\\.dev/chainguard/minio-client:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$"
             },
             "region": { "type": "string" }
           }

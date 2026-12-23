@@ -2942,6 +2942,10 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ("rustfs.accessKey", "root:key"),
         ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client:latest"),
         ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client@sha256:abc"),
+        (
+            "rustfs.bucketInit.adminImage",
+            "cgr.dev/chainguard/minio-client@sha256:" + "a" * 64,
+        ),
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
         ("database.probeUser", "Bad-Role"),
@@ -3014,7 +3018,7 @@ def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
 
     aws = pod["containers"][0]
     assert aws["name"] == "create-bucket"
-    assert aws["image"].startswith("amazon/aws-cli:")
+    assert aws["image"].startswith("docker.io/amazon/aws-cli:")
     env = environment(aws)
     assert env["BUCKET"] == "substrate-snapshots"
     assert env["DB_BACKUP_BUCKET"] == "platform-db-backups"
@@ -3034,7 +3038,9 @@ def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
     steps = {step["name"]: step for step in pod["initContainers"]}
     assert list(steps) == ["mc-user-add", "mc-policy-create", "mc-policy-attach"]
     for step in steps.values():
-        assert step["image"].startswith("cgr.dev/chainguard/minio-client@sha256:")
+        assert step["image"].startswith(
+            "cgr.dev/chainguard/minio-client:latest@sha256:"
+        )
         assert step["image"].endswith(
             "42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
         )

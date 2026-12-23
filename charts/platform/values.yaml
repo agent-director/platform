@@ -60,7 +60,7 @@ rustfs:
     # Distroless mc that provisions the backup writer user and policy, one initContainer per step. It receives the
     # root key, so the digest is the multi-arch index digest (Chainguard publishes only :latest): re-resolve it
     # and re-scan it with Trivy on every bump. AGPL-licensed.
-    adminImage: cgr.dev/chainguard/minio-client@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86
+    adminImage: cgr.dev/chainguard/minio-client:latest@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86
     region: us-east-1
     # Ordering: this hook runs after install/upgrade, while the migrator runs at pod start. On a fresh install the
     # writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade the
