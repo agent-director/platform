@@ -18,7 +18,7 @@
 {{- fail "dbMigrator.enabled requires rustfs.enabled=true: pre-migration dumps are uploaded to RustFS" }}
 {{- end }}
 {{- if gt (add (int .Values.dbMigrator.lockTimeoutSeconds) (int .Values.dbMigrator.dumpBudgetSeconds)) 420 }}
-{{- fail "dbMigrator.lockTimeoutSeconds + dbMigrator.dumpBudgetSeconds must not exceed 420 so DDL keeps headroom under the deploy wait" }}
+{{- fail "dbMigrator.lockTimeoutSeconds + dbMigrator.dumpBudgetSeconds must not exceed 420 so DDL keeps headroom under the deploy wait; the dump budget is one deadline for the whole backup, upload included" }}
 {{- end }}
 {{- end }}
 {{- if and .Values.rustfs.enabled (eq .Values.rustfs.dbBackupBucket .Values.rustfs.snapshotBucket) }}

@@ -2754,6 +2754,8 @@ def test_unified_api_runs_the_migrator_as_a_recreate_initcontainer(
     assert env["DB_BACKUP_AGE_RECIPIENTS"] == VALID_RECIPIENT
     assert env["DB_BACKUP_BUCKET"] == "platform-db-backups"
     assert env["DB_BACKUP_SCRATCH_DIR"] == "/backup"
+    assert env["DB_BACKUP_SCRATCH_LIMIT_BYTES"] == str(2 * 1024**3)
+    assert env["DB_BACKUP_REUSE_POD_RECEIPT"] == "1"
     assert env["AWS_REGION"] == "us-east-1"
     # The migrator holds only the PutObject-only writer key, never the RustFS root key.
     assert secret_names_referenced(migrator) == {OWNER_CREDENTIAL, WRITER_SECRET}
@@ -2823,6 +2825,63 @@ def test_migrator_validation_rules_fail_the_render(
 ) -> None:
     result = helm_template(Path(chart_dir), settings)
     assert result.returncode != 0, result.stdout[:200]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [("2Gi", 2 * 1024**3), ("512Mi", 512 * 1024**2), ("10Gi", 10 * 1024**3)],
+)
+def test_the_scratch_limit_reaches_the_backup_in_bytes(
+    chart_dir: str, limit: str, expected: int
+) -> None:
+    documents = render(Path(chart_dir), {"dbMigrator.scratchSizeLimit": limit})
+    pod = unified_api_pod(documents)["template"]["spec"]
+    migrator = pod["initContainers"][0]
+    assert environment(migrator)["DB_BACKUP_SCRATCH_LIMIT_BYTES"] == str(expected)
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["backup-scratch"]["emptyDir"]["sizeLimit"] == limit
+
+
+def test_the_scratch_and_reuse_variables_stay_on_the_migrator_only(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    for name, template in pod_templates(documents).items():
+        for container in pod_containers(template):
+            names = set(environment(container))
+            if container["name"] == "db-migrate":
+                assert {
+                    "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+                    "DB_BACKUP_REUSE_POD_RECEIPT",
+                } <= names
+            else:
+                assert (
+                    not {
+                        "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+                        "DB_BACKUP_REUSE_POD_RECEIPT",
+                    }
+                    & names
+                ), name
+
+
+@pytest.mark.parametrize("limit", ["2G", "2.5Gi", "0Gi", "0Mi", "2Ti", "Gi", "", "2gi"])
+def test_the_scratch_limit_pattern_rejects_other_quantity_forms(
+    chart_dir: str, limit: str
+) -> None:
+    assert SCHEMA_ERROR in render_error(
+        Path(chart_dir), {"dbMigrator.scratchSizeLimit": limit}
+    )
+
+
+def test_the_budget_error_says_the_dump_budget_covers_the_whole_backup(
+    chart_dir: str,
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        {"dbMigrator.lockTimeoutSeconds": 300, "dbMigrator.dumpBudgetSeconds": 121},
+    )
+    assert "must not exceed 420" in error
+    assert "whole backup" in error
 
 
 def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(

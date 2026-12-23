@@ -32,6 +32,9 @@ WAIT_TIMEOUT=${WAIT_TIMEOUT:-600s}
 # the pre-migration dump and the DDL. Helm's atomic mode must never be used here: a rollback after a migration runs
 # old code on the new schema, so recovery is a restore from the pre-migration dump.
 MIGRATION_WAIT_TIMEOUT=${MIGRATION_WAIT_TIMEOUT:-900s}
+# The chart caps lockTimeoutSeconds + dumpBudgetSeconds at 420 s (the dump budget covers the dump, verification,
+# encryption and upload), and the pod needs about a minute to start before the migrator runs.
+MIGRATION_WAIT_FLOOR_SECONDS=480
 READINESS_ATTEMPTS=${READINESS_ATTEMPTS:-120}
 READINESS_INTERVAL=${READINESS_INTERVAL:-2}
 KUBE_REQUEST_TIMEOUT=${KUBE_REQUEST_TIMEOUT:-15s}
@@ -163,6 +166,13 @@ validate_contract() {
     [[ "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || fail 'READINESS_ATTEMPTS must be positive.'
     [[ "$SQL_PROBE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fail 'SQL_PROBE_TIMEOUT must be positive.'
     [[ "$MIGRATION_WAIT_TIMEOUT" =~ ^[1-9][0-9]*[smh]$ ]] || fail 'MIGRATION_WAIT_TIMEOUT must be a duration such as 900s.'
+    local wait_seconds=${MIGRATION_WAIT_TIMEOUT%[smh]}
+    case "${MIGRATION_WAIT_TIMEOUT: -1}" in
+        m) wait_seconds=$((wait_seconds * 60)) ;;
+        h) wait_seconds=$((wait_seconds * 3600)) ;;
+    esac
+    (( wait_seconds >= MIGRATION_WAIT_FLOOR_SECONDS )) ||
+        fail "MIGRATION_WAIT_TIMEOUT must be at least ${MIGRATION_WAIT_FLOOR_SECONDS}s: the chart allows 420s of lock wait and backup, plus 60s for the pod to start."
 }
 
 kube() { run kubectl --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" "$@"; }

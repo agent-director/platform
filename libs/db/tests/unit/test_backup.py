@@ -2,6 +2,8 @@
 
 import base64
 import hashlib
+import json
+import logging
 import os
 import re
 import shutil
@@ -37,7 +39,14 @@ from _migration_support import (
 from botocore.exceptions import EndpointConnectionError
 from botocore.stub import ANY, Stubber
 
-from agent_director_db import backup, backup_crypto, backup_types, cli, migrate
+from agent_director_db import (
+    backup,
+    backup_crypto,
+    backup_types,
+    cli,
+    migrate,
+    termination,
+)
 from agent_director_db.backup_types import (
     BackupConfigError,
     BackupNotConfigured,
@@ -565,7 +574,7 @@ def test_the_dump_is_verified_encrypted_and_uploaded(
     assert "TABLE public seed_rows" in listing.stdout
 
     assert spy.dump_modes == [0o600]
-    assert list(_scratch(environ).iterdir()) == []
+    assert [p.name for p in _scratch(environ).iterdir()] == ["receipt.json"]
 
 
 def test_subprocess_calls_use_an_absolute_tool_a_list_argv_and_a_clean_environment(
@@ -648,7 +657,7 @@ def test_stale_run_directories_are_removed_before_dumping(
 
     assert not stale.exists()
     assert bystander.read_text(encoding="utf-8") == "not ours"
-    assert [p.name for p in scratch.iterdir()] == ["keep.txt"]
+    assert sorted(p.name for p in scratch.iterdir()) == ["keep.txt", "receipt.json"]
 
 
 def test_a_failed_listing_encrypts_and_uploads_nothing(
@@ -743,7 +752,7 @@ def test_an_expired_dump_budget_is_a_timeout_error_before_any_upload(
     with pytest.raises(BackupTimeoutError, match="7 second"):
         hook.before_upgrade(packaged_head(), _NEXT_REVISION)
     assert writer.puts == []
-    assert all(kwargs["timeout"] == 7 for _, kwargs in spy.calls)
+    assert all(0 < kwargs["timeout"] <= 7 for _, kwargs in spy.calls)
     assert list(_scratch(environ).iterdir()) == []
 
 
@@ -859,8 +868,13 @@ def test_upgrade_through_the_cli_backs_up_before_applying_the_revision(
     plain = _decrypt(put.data, identity)
     assert b"after_dump" not in plain
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == f"outcome=UPGRADED from={head} to={_NEXT_REVISION}"
-    assert lines[1] == (
+    assert lines[0] == (
+        f"backup s3://platform-db-backups/{put.key} "
+        f"sha256(cipher)={put.sha256_hex} "
+        f"sha256(plain)={hashlib.sha256(plain).hexdigest()}"
+    )
+    assert lines[1] == f"outcome=UPGRADED from={head} to={_NEXT_REVISION}"
+    assert lines[2] == (
         f"migrated {head} -> {_NEXT_REVISION}; "
         f"backup s3://platform-db-backups/{put.key} "
         f"sha256(cipher)={put.sha256_hex} "
@@ -900,10 +914,14 @@ def test_a_real_s3_writer_with_a_mismatched_echo_aborts_the_migration(
     _apply_environment(monkeypatch, environ)
     client = backup.build_s3_client(backup_config(environ))
     stubber = Stubber(client)
-    stubber.add_response("put_object", {"ChecksumSHA256": "AAAA", "ETag": '"abc"'})
+    for _ in range(backup.UPLOAD_ATTEMPTS):
+        stubber.add_response("put_object", {"ChecksumSHA256": "AAAA", "ETag": '"abc"'})
     stubber.activate()
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
 
-    def stubbed_client(_config: backup.BackupConfig) -> Any:
+    def stubbed_client(
+        _config: backup.BackupConfig, *, timeout_s: float | None = None
+    ) -> Any:
         return client
 
     monkeypatch.setattr(backup, "build_s3_client", stubbed_client)
@@ -954,7 +972,7 @@ def test_the_dump_timeout_flag_reaches_pg_dump_and_aborts_before_ddl(
     assert code == 1
     assert _stored_revision(migrated_db.owner) == before
     assert "BackupTimeoutError" in capsys.readouterr().err
-    assert {kwargs["timeout"] for _, kwargs in spy.calls} == {3.0}
+    assert all(0 < kwargs["timeout"] <= 3.0 for _, kwargs in spy.calls)
 
 
 def test_run_backup_selftest_uploads_one_dump_labelled_current_to_current(
@@ -1112,3 +1130,364 @@ def test_the_summary_line_for_each_upgrade_outcome() -> None:
     )
     assert cli._summary(unreceipted, None) == "migrated a -> b; no backup receipt"
     assert cli._summary(upgraded, None) == "migrated a -> b; no backup receipt"
+
+
+# --- one budget, scratch preflight, pod receipt ------------------------------
+
+
+def _no_sleep(seconds: float) -> None:
+    return None
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _timeouts(spy: RunSpy) -> list[float]:
+    return [kwargs["timeout"] for _, kwargs in spy.calls]
+
+
+def _budget_hook(
+    environ: Mapping[str, str], writer: Any, budget: float
+) -> backup.PgDumpBackup:
+    return backup.PgDumpBackup(
+        backup_config(environ), writer=writer, environ=environ, dump_timeout_s=budget
+    )
+
+
+def test_one_deadline_covers_every_step_and_each_process_gets_the_remainder(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+
+    def slow(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if any(a.startswith("--file=") for a in argv) or "--list" in argv:
+            clock.advance(100)
+        return None
+
+    spy = _spy(monkeypatch, override=slow)
+    writer = MemoryWriter()
+    with pytest.raises(BackupTimeoutError, match="budget exhausted"):
+        _budget_hook(environ, writer, 150).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert _timeouts(spy) == [150, 150, 50]
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+class _TimedWriter:
+    """Each attempt spends ``cost`` seconds of the shared clock and then fails."""
+
+    def __init__(self, clock: _Clock, cost: float) -> None:
+        self.clock = clock
+        self.cost = cost
+        self.timeouts: list[float] = []
+
+    def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        raise AssertionError("a budgeted writer must be called through put_within")
+
+    def put_within(
+        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
+    ) -> None:
+        self.timeouts.append(timeout_s)
+        self.clock.advance(self.cost)
+        raise BackupUploadError("refused")
+
+
+def test_upload_attempts_share_the_remaining_budget_and_stop_when_it_is_spent(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    writer = _TimedWriter(clock, cost=6)
+    with pytest.raises(BackupTimeoutError, match="budget exhausted"):
+        _budget_hook(environ, writer, 10).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert writer.timeouts == [10, 4]
+    assert list(_scratch(environ).iterdir()) == []
+
+
+class _FlakyWriter:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+        self.inner = MemoryWriter()
+
+    def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise BackupUploadError("refused")
+        self.inner.put(path, key, sha256_hex, md5_b64)
+
+
+def test_the_upload_is_retried_at_most_three_times(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(backup, "_sleep", sleeps.append)
+    recovering = _FlakyWriter(failures=2)
+    receipt = _budget_hook(environ, recovering, 60).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert recovering.calls == 3
+    assert [put.key for put in recovering.inner.puts] == [receipt.key]
+    assert sleeps == [1.0, 2.0]
+
+    failing = _FlakyWriter(failures=99)
+    with pytest.raises(BackupUploadError, match="refused"):
+        _budget_hook(environ, failing, 60).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert failing.calls == backup.UPLOAD_ATTEMPTS == 3
+
+
+def test_the_s3_writer_bounds_one_attempt_by_the_time_left(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
+    requested: list[float | None] = []
+
+    class Accepting:
+        def put_object(self, **_: Any) -> dict[str, Any]:
+            return {"ChecksumSHA256": expected}
+
+    def build(_config: backup.BackupConfig, *, timeout_s: float | None = None) -> Any:
+        requested.append(timeout_s)
+        return Accepting()
+
+    monkeypatch.setattr(backup, "build_s3_client", build)
+    backup.S3ObjectWriter(backup_config(environ)).put_within(
+        path, "k.dump.age", sha_hex, md5_b64, timeout_s=12.5
+    )
+    assert requested == [12.5]
+
+    monkeypatch.undo()
+    bounded = backup.build_s3_client(backup_config(environ), timeout_s=5).meta.config
+    assert bounded.read_timeout == 5
+    assert bounded.connect_timeout == 5
+    assert bounded.retries["total_max_attempts"] == 1
+    generous = backup.build_s3_client(backup_config(environ)).meta.config
+    assert generous.read_timeout == 600
+
+
+def test_relations_over_the_scratch_limit_are_refused_before_pg_dump(
+    environ: dict[str, str], migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(migrated_db.owner)
+    spy = _spy(monkeypatch)
+    writer = MemoryWriter()
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": "1"}
+    with pytest.raises(BackupPreflightError, match="dbMigrator.scratchSizeLimit"):
+        _hook(limited, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert [argv[1:] for argv in spy.tool_calls("pg_dump")] == [["--version"]]
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def _fake_large_dump(size: int) -> Callable[[list[str]], Any]:
+    def respond(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        for arg in argv:
+            if arg.startswith("--file="):
+                Path(arg[7:]).write_bytes(b"\0" * size)
+                return _completed(argv)
+        if "--list" in argv:
+            return _completed(argv, stdout="1; 1 1 TABLE public alembic_version x\n")
+        return None
+
+    return respond
+
+
+def test_a_dump_whose_ciphertext_cannot_fit_is_refused_before_encryption(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _spy(monkeypatch, override=_fake_large_dump(1024 * 1024))
+
+    def never(*_: object, **__: object) -> str:
+        raise AssertionError("nothing may be encrypted when it cannot fit")
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", never)
+    writer = MemoryWriter()
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": str(1536 * 1024)}
+    with pytest.raises(BackupPreflightError, match="dbMigrator.scratchSizeLimit"):
+        _hook(limited, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+class _Usage:
+    def __init__(self, free: int) -> None:
+        self.free = free
+
+
+def test_without_a_limit_variable_the_free_scratch_space_is_the_limit(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: list[Path] = []
+
+    def tiny(path: Path) -> _Usage:
+        probed.append(Path(path))
+        return _Usage(1)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", tiny)
+    with pytest.raises(BackupPreflightError, match="scratch limit"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert probed == [_scratch(environ)]
+
+    free = iter([10**9, 100])
+
+    def shrinking(path: Path) -> _Usage:
+        return _Usage(next(free))
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", shrinking)
+    _spy(monkeypatch, override=_fake_large_dump(4096))
+    with pytest.raises(BackupPreflightError, match="needs 4096 bytes"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5"])
+def test_an_invalid_scratch_limit_is_a_configuration_error(
+    environ: dict[str, str], value: str
+) -> None:
+    broken = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": value}
+    with pytest.raises(BackupConfigError, match="DB_BACKUP_SCRATCH_LIMIT_BYTES"):
+        _hook(broken).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+
+def _reusing(environ: Mapping[str, str]) -> dict[str, str]:
+    return {**environ, "DB_BACKUP_REUSE_POD_RECEIPT": "1"}
+
+
+def test_a_receipt_is_kept_in_scratch_with_private_permissions(
+    environ: dict[str, str],
+) -> None:
+    moment = datetime(2026, 12, 22, 15, 4, 5, tzinfo=UTC)
+    hook = backup.PgDumpBackup(
+        backup_config(environ),
+        writer=MemoryWriter(),
+        environ=environ,
+        clock=lambda: moment,
+    )
+    receipt = hook.before_upgrade("a", _NEXT_REVISION)
+    stored_path = _scratch(environ) / "receipt.json"
+    assert stat.S_IMODE(stored_path.stat().st_mode) == 0o600
+    stored = json.loads(stored_path.read_text(encoding="utf-8"))
+    assert stored == {
+        "from_rev": "a",
+        "to_rev": _NEXT_REVISION,
+        "key": receipt.key,
+        "cipher_sha256": receipt.cipher_sha256,
+        "plain_sha256": receipt.plain_sha256,
+        "recipient_fingerprints": list(receipt.recipient_fingerprints),
+        "taken_at": moment.isoformat(),
+    }
+
+
+def test_the_flag_reuses_the_pods_first_backup_for_the_same_target(
+    environ: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    spy = _spy(monkeypatch)
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    first = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    dumps = len(spy.tool_calls("pg_dump"))
+    capsys.readouterr()
+
+    with caplog.at_level(logging.INFO, logger="agent_director_db.backup"):
+        again = hook.before_upgrade("0099_partly_applied", _NEXT_REVISION)
+
+    assert again == first
+    assert len(writer.puts) == 1
+    assert len(spy.tool_calls("pg_dump")) == dumps
+    assert "reusing backup taken at" in caplog.text
+    assert first.key in caplog.text
+    assert first.key in capsys.readouterr().out
+
+
+def test_without_the_flag_or_for_another_target_the_backup_runs_again(
+    environ: dict[str, str],
+) -> None:
+    plain_writer = MemoryWriter()
+    plain = _hook(environ, plain_writer)
+    plain.before_upgrade(packaged_head(), _NEXT_REVISION)
+    plain.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(plain_writer.puts) == 2
+
+    reusing_writer = MemoryWriter()
+    reusing = _hook(_reusing(environ), reusing_writer)
+    reusing.before_upgrade(packaged_head(), "9003_first_target")
+    reusing.before_upgrade(packaged_head(), "9002_other_target")
+    assert len(reusing_writer.puts) == 2
+
+
+def test_an_unreadable_receipt_is_ignored(environ: dict[str, str]) -> None:
+    (_scratch(environ) / "receipt.json").write_text("{not json", encoding="utf-8")
+    writer = MemoryWriter()
+    _hook(_reusing(environ), writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(writer.puts) == 1
+
+
+def test_stale_run_cleanup_keeps_the_receipt(environ: dict[str, str]) -> None:
+    scratch = _scratch(environ)
+    (scratch / "receipt.json").write_text("{}", encoding="utf-8")
+    stale = scratch / ("backup-" + "b" * 32)
+    stale.mkdir(mode=0o700)
+    _hook(environ)._clear_stale_runs()
+    assert [p.name for p in scratch.iterdir()] == ["receipt.json"]
+
+
+def test_the_summary_line_is_printed_and_recorded_right_after_the_upload(
+    environ: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recorded: list[str] = []
+    monkeypatch.setattr(backup, "write_termination_message", recorded.append)
+
+    def fail(*_: object, **__: object) -> None:
+        raise RuntimeError("later step failed")
+
+    monkeypatch.setattr(backup.PgDumpBackup, "_remember", fail)
+    writer = MemoryWriter()
+    with pytest.raises(RuntimeError, match="later step failed"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    (put,) = writer.puts
+    expected = (
+        f"backup s3://platform-db-backups/{put.key} "
+        f"sha256(cipher)={put.sha256_hex} sha256(plain)="
+    )
+    assert capsys.readouterr().out.startswith(expected)
+    assert len(recorded) == 1
+    assert recorded[0].startswith(expected)
+
+
+def test_a_failed_upload_prints_no_summary_line(
+    environ: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    writer = MemoryWriter(raises=BackupUploadError("refused"))
+    with pytest.raises(BackupUploadError):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert "backup s3://" not in capsys.readouterr().out
+
+
+def test_the_termination_message_is_appended_and_an_unwritable_path_is_ignored(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "termination-log"
+    termination.write_termination_message("first", log)
+    termination.write_termination_message("second\n", log)
+    assert log.read_text(encoding="utf-8") == "first\nsecond\n"
+    termination.write_termination_message("lost", tmp_path / "missing" / "log")

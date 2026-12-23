@@ -371,7 +371,12 @@
         "enabled": { "type": "boolean" },
         "image": { "$ref": "#/definitions/firstPartyImage" },
         "lockTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 420 },
-        "dumpBudgetSeconds": { "type": "integer", "minimum": 1, "maximum": 420 },
+        "dumpBudgetSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 420,
+          "description": "One deadline for the whole pre-migration backup: pg_dump, verification, encryption and upload. lockTimeoutSeconds + dumpBudgetSeconds must not exceed 420."
+        },
         "backupRetentionDays": { "type": "integer", "minimum": 1 },
         "backupEncryption": {
           "type": "object",
@@ -386,7 +391,11 @@
             }
           }
         },
-        "scratchSizeLimit": { "type": "string", "minLength": 1 },
+        "scratchSizeLimit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Mi|Gi)$",
+          "description": "Size limit of the backup scratch emptyDir, as <integer>Mi or <integer>Gi. The plain dump and its ciphertext coexist, so the backup refuses a database whose public relations exceed this limit or whose dump exceeds half of it."
+        },
         "resources": { "$ref": "#/definitions/resources" }
       },
       "if": {

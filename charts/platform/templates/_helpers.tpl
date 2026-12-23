@@ -246,6 +246,21 @@ Generate a stable, collision-free Tailscale hostname.
 {{- end -}}
 
 {{/*
+Byte count of a binary quantity written as <integer>Mi or <integer>Gi (the only forms the schema accepts for
+dbMigrator.scratchSizeLimit). Call with the quantity string.
+*/}}
+{{- define "platform.quantityBytes" -}}
+{{- $quantity := toString . -}}
+{{- if hasSuffix "Gi" $quantity -}}
+{{- printf "%d" (mul (int64 (trimSuffix "Gi" $quantity)) 1073741824) -}}
+{{- else if hasSuffix "Mi" $quantity -}}
+{{- printf "%d" (mul (int64 (trimSuffix "Mi" $quantity)) 1048576) -}}
+{{- else -}}
+{{- fail (printf "quantity %q must be written as <integer>Mi or <integer>Gi" $quantity) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 First-party image reference; an empty tag resolves to the chart appVersion.
 Call with (dict "image" .Values.<component>.image "root" $).
 */}}

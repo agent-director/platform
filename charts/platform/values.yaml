@@ -74,14 +74,18 @@ dbMigrator:
     tag: ""
     pullPolicy: Always
   # The migrator is unified-api's initContainer, so these budgets plus expected DDL time must stay below the
-  # deploy wait (MIGRATION_WAIT_TIMEOUT, default 900s). The sum is capped at 420s at render time.
+  # deploy wait (MIGRATION_WAIT_TIMEOUT, default 900s, never below 480s). The sum is capped at 420s at render time.
   lockTimeoutSeconds: 120
+  # One deadline for the whole backup: pg_dump, verification, encryption and upload.
   dumpBudgetSeconds: 180
   backupRetentionDays: 30
   backupEncryption:
     # age X25519 public keys (never private identities). Required while the migrator is enabled. Generate one
     # with `age-keygen -pq=false` and keep the identity off the cluster. deploy.sh supplies a throwaway key on kind.
     recipients: []
+  # Scratch emptyDir for the backup (<integer>Mi or <integer>Gi). The plain dump and its ciphertext coexist, so the
+  # default 2Gi supports a database whose dump is at most 1Gi; the backup refuses anything larger before the
+  # kubelet would evict the pod.
   scratchSizeLimit: 2Gi
   resources:
     requests:

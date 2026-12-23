@@ -737,6 +737,26 @@ def test_platform_release_alone_uses_the_migration_wait_budget(
     )
 
 
+@pytest.mark.parametrize("value", ["300s", "479s", "7m", "1m"])
+def test_a_migration_wait_below_the_chart_budget_is_refused(
+    harness: ScriptHarness, value: str
+) -> None:
+    harness.env["MIGRATION_WAIT_TIMEOUT"] = value
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "MIGRATION_WAIT_TIMEOUT must be at least 480s" in result.stderr
+    assert not any(command.startswith("helm ") for command in harness.commands)
+
+
+@pytest.mark.parametrize("value", ["480s", "8m", "1h"])
+def test_a_migration_wait_at_or_above_the_chart_budget_is_accepted(
+    harness: ScriptHarness, value: str
+) -> None:
+    harness.env["MIGRATION_WAIT_TIMEOUT"] = value
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+
+
 def test_migration_logs_are_printed_when_the_platform_wait_fails(
     harness: ScriptHarness,
 ) -> None:

@@ -1,0 +1,3 @@
+#!/bin/sh
+# The image installs no console scripts, so this wrapper gives operators the documented command name.
+exec python -m agent_director_db.cli "$@"

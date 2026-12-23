@@ -88,6 +88,12 @@ spec:
               value: {{ .Values.rustfs.dbBackupBucket | quote }}
             - name: DB_BACKUP_SCRATCH_DIR
               value: /backup
+            # The emptyDir's size limit in bytes: the backup refuses a database whose dump and ciphertext cannot fit.
+            - name: DB_BACKUP_SCRATCH_LIMIT_BYTES
+              value: {{ include "platform.quantityBytes" .Values.dbMigrator.scratchSizeLimit | quote }}
+            # The scratch volume outlives container restarts, so a failing migration backs up once per pod.
+            - name: DB_BACKUP_REUSE_POD_RECEIPT
+              value: "1"
             # PutObject-only identity; the RustFS root key is never referenced here.
             - name: AWS_ACCESS_KEY_ID
               valueFrom:

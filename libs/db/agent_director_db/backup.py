@@ -3,16 +3,21 @@
 Imported lazily by the CLI. The order is fixed: dump, ``pg_restore --list``
 verification, encryption, plaintext removal, upload. Nothing that failed
 verification is ever encrypted or uploaded, and the per-run scratch
-directory is removed whatever happens.
+directory is removed whatever happens. One deadline covers the whole backup,
+upload included, and the scratch space is checked before the dump and again
+before encryption so a dump that cannot fit fails with a clear error instead
+of a pod eviction.
 """
 
 import base64
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -33,6 +38,7 @@ from agent_director_db.backup_types import (
     BackupVerificationError,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
+from agent_director_db.termination import write_termination_message
 
 ENDPOINT_VARIABLE = "DB_BACKUP_S3_ENDPOINT"
 CA_BUNDLE_VARIABLE = "AWS_CA_BUNDLE"
@@ -42,7 +48,12 @@ SCRATCH_VARIABLE = "DB_BACKUP_SCRATCH_DIR"
 ACCESS_KEY_VARIABLE = "AWS_ACCESS_KEY_ID"
 SECRET_KEY_VARIABLE = "AWS_SECRET_ACCESS_KEY"
 REGION_VARIABLE = "AWS_REGION"
+SCRATCH_LIMIT_VARIABLE = "DB_BACKUP_SCRATCH_LIMIT_BYTES"
+REUSE_RECEIPT_VARIABLE = "DB_BACKUP_REUSE_POD_RECEIPT"
 DEFAULT_REGION = "us-east-1"
+RECEIPT_FILE = "receipt.json"
+UPLOAD_ATTEMPTS = 3
+UPLOAD_BACKOFF_S = 1.0
 
 MAX_SINGLE_PUT_BYTES = 5 * 1024**3
 DUMP_ARGS = ("--format=custom", "--schema=public")
@@ -55,6 +66,11 @@ _VERSION_PATTERN = re.compile(r"\(PostgreSQL\)\s+(\d+)")
 _VERSION_TABLE_ENTRY = re.compile(r"\bTABLE public alembic_version\b")
 _RUN_DIR_PATTERN = re.compile(r"^backup-[0-9a-f]{32}$")
 _STDERR_LIMIT = 300
+_RELATION_BYTES = (
+    "SELECT coalesce(sum(pg_table_size(c.oid)), 0)::bigint FROM pg_class c "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'm')"
+)
 
 _logger = logging.getLogger("agent_director_db.backup")
 
@@ -165,11 +181,34 @@ class ObjectWriter(Protocol):
         ...
 
 
-def build_s3_client(config: BackupConfig) -> Any:
-    """A path-style S3 client with explicit credentials and verified TLS."""
+class BudgetedObjectWriter(ObjectWriter, Protocol):
+    """A writer that can bound one upload attempt by the time left in the budget."""
+
+    def put_within(
+        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
+    ) -> None:
+        """One upload attempt that gives up after ``timeout_s`` seconds."""
+        ...
+
+
+def build_s3_client(config: BackupConfig, *, timeout_s: float | None = None) -> Any:
+    """A path-style S3 client with explicit credentials and verified TLS.
+
+    Without ``timeout_s`` the client retries up to three times with generous
+    timeouts. With it the client makes exactly one attempt and both its connect
+    and read timeouts stay within ``timeout_s``, so the caller owns the retries
+    and the deadline.
+    """
     import boto3
     from botocore.config import Config
 
+    retries: Any = {"mode": "standard"}
+    if timeout_s is None:
+        retries["max_attempts"] = 3
+        connect, read = 10.0, 600.0
+    else:
+        retries["total_max_attempts"] = 1
+        connect, read = min(10.0, timeout_s), timeout_s
     session = boto3.session.Session(
         aws_access_key_id=config.access_key_id,
         aws_secret_access_key=config.secret_access_key,
@@ -183,9 +222,9 @@ def build_s3_client(config: BackupConfig) -> Any:
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
             s3={"addressing_style": "path"},
-            retries={"max_attempts": 3, "mode": "standard"},
-            connect_timeout=10,
-            read_timeout=600,
+            retries=retries,
+            connect_timeout=connect,
+            read_timeout=read,
         ),
     )
 
@@ -199,10 +238,30 @@ class S3ObjectWriter:
     """
 
     def __init__(self, config: BackupConfig, client: Any | None = None) -> None:
+        self._config = config
         self._bucket = config.bucket
-        self._client = client if client is not None else build_s3_client(config)
+        self._injected = client
+        self._default_client: Any | None = client
+
+    def _client(self) -> Any:
+        if self._default_client is None:
+            self._default_client = build_s3_client(self._config)
+        return self._default_client
 
     def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        self._put(self._client(), path, key, sha256_hex, md5_b64)
+
+    def put_within(
+        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
+    ) -> None:
+        client = self._injected
+        if client is None:
+            client = build_s3_client(self._config, timeout_s=timeout_s)
+        self._put(client, path, key, sha256_hex, md5_b64)
+
+    def _put(
+        self, client: Any, path: Path, key: str, sha256_hex: str, md5_b64: str
+    ) -> None:
         from botocore.exceptions import BotoCoreError, ClientError
 
         size = path.stat().st_size
@@ -214,7 +273,7 @@ class S3ObjectWriter:
         expected = base64.b64encode(bytes.fromhex(sha256_hex)).decode("ascii")
         try:
             with path.open("rb") as body:
-                response = self._client.put_object(
+                response = client.put_object(
                     Bucket=self._bucket,
                     Key=key,
                     Body=body,
@@ -276,8 +335,29 @@ def _major(version_output: str, tool: str) -> int:
     return int(match.group(1))
 
 
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def format_receipt_line(bucket: str, receipt: BackupReceipt) -> str:
+    """The one-line summary of a stored backup."""
+    return (
+        f"backup s3://{bucket}/{receipt.key} "
+        f"sha256(cipher)={receipt.cipher_sha256} sha256(plain)={receipt.plain_sha256}"
+    )
+
+
 class PgDumpBackup:
-    """The ``BackupHook`` that dumps, verifies, encrypts and uploads."""
+    """The ``BackupHook`` that dumps, verifies, encrypts and uploads.
+
+    ``dump_timeout_s`` is one budget for the whole backup: the version check,
+    the dump, the listing, encryption and the upload share a single deadline,
+    and every step gets only the time that is left.
+    """
 
     def __init__(
         self,
@@ -293,6 +373,16 @@ class PgDumpBackup:
         self._environ = os.environ if environ is None else environ
         self._timeout = dump_timeout_s
         self._clock = clock
+        self._deadline = 0.0
+
+    def _remaining(self, step: str) -> float:
+        left = self._deadline - _monotonic()
+        if left <= 0:
+            raise BackupTimeoutError(
+                f"backup budget exhausted before {step}; the whole backup is "
+                f"limited to {self._timeout:g} seconds"
+            )
+        return left
 
     def _run(self, argv: list[str], label: str) -> "subprocess.CompletedProcess[str]":
         try:
@@ -301,15 +391,51 @@ class PgDumpBackup:
                 env=child_environment(self._environ),
                 capture_output=True,
                 text=True,
-                timeout=self._timeout,
+                timeout=self._remaining(label),
                 check=False,
                 shell=False,
                 umask=0o077,
             )
         except subprocess.TimeoutExpired:
             raise BackupTimeoutError(
-                f"{label} exceeded the {self._timeout:g} second dump budget"
+                f"{label} exceeded the {self._timeout:g} second backup budget"
             ) from None
+
+    def _scratch_limit(self) -> int:
+        raw = self._environ.get(SCRATCH_LIMIT_VARIABLE, "")
+        if not raw:
+            return shutil.disk_usage(self._config.scratch_dir).free
+        try:
+            limit = int(raw)
+        except ValueError:
+            limit = 0
+        if limit <= 0:
+            raise BackupConfigError(
+                f"{SCRATCH_LIMIT_VARIABLE} must be a positive integer byte count"
+            )
+        return limit
+
+    def _check_database_fits(self, relation_bytes: int) -> None:
+        limit = self._scratch_limit()
+        if relation_bytes > limit:
+            raise BackupPreflightError(
+                f"the public relations total {relation_bytes} bytes, above the "
+                f"{limit} byte scratch limit; raise dbMigrator.scratchSizeLimit"
+            )
+
+    def _check_cipher_fits(self, dump_bytes: int) -> None:
+        """The plain dump and its ciphertext are on disk together."""
+        if self._environ.get(SCRATCH_LIMIT_VARIABLE):
+            needed, limit = 2 * dump_bytes, self._scratch_limit()
+        else:
+            # Free space already excludes the dump, so only the ciphertext is added.
+            needed, limit = dump_bytes, self._scratch_limit()
+        if needed > limit:
+            raise BackupPreflightError(
+                f"the dump is {dump_bytes} bytes and needs {needed} bytes of scratch "
+                f"space with its ciphertext, above the {limit} byte limit; "
+                "raise dbMigrator.scratchSizeLimit"
+            )
 
     def _preflight(self, pg_dump: str) -> None:
         version = self._run([pg_dump, "--version"], "pg_dump --version")
@@ -322,6 +448,9 @@ class PgDumpBackup:
                 server_num = connection.exec_driver_sql(
                     "SHOW server_version_num"
                 ).scalar_one()
+                relation_bytes = connection.exec_driver_sql(
+                    _RELATION_BYTES
+                ).scalar_one()
         finally:
             engine.dispose()
         server_major = int(server_num) // 10000
@@ -330,6 +459,7 @@ class PgDumpBackup:
                 f"pg_dump {client_major} is older than server {server_major}; "
                 "it would produce an unusable dump"
             )
+        self._check_database_fits(int(relation_bytes))
 
     def _clear_stale_runs(self) -> None:
         for entry in self._config.scratch_dir.iterdir():
@@ -368,6 +498,10 @@ class PgDumpBackup:
         database = self._environ.get("PGDATABASE", "")
         if not _DATABASE_PATTERN.fullmatch(database) or ".." in database:
             raise BackupNotConfigured("PGDATABASE")
+        self._deadline = _monotonic() + self._timeout
+        earlier = self._earlier_receipt(database, to_rev)
+        if earlier is not None:
+            return earlier
         pg_dump = _resolve_tool("pg_dump", self._environ.get("PATH"))
         pg_restore = _resolve_tool("pg_restore", self._environ.get("PATH"))
         self._preflight(pg_dump)
@@ -380,6 +514,94 @@ class PgDumpBackup:
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
 
+    def _earlier_receipt(self, database: str, to_rev: str) -> BackupReceipt | None:
+        """This pod's earlier backup for ``to_rev``, when reuse is enabled.
+
+        The scratch volume survives restarts of the migrator container and ends
+        with the pod, so a migration that keeps failing uploads one dump per pod
+        and the dump it kept is also the restore point after a partial apply.
+        """
+        if self._environ.get(REUSE_RECEIPT_VARIABLE) != "1":
+            return None
+        try:
+            stored = json.loads(
+                (self._config.scratch_dir / RECEIPT_FILE).read_text(encoding="utf-8")
+            )
+            receipt = BackupReceipt(
+                key=str(stored["key"]),
+                cipher_sha256=str(stored["cipher_sha256"]),
+                plain_sha256=str(stored["plain_sha256"]),
+                recipient_fingerprints=tuple(
+                    str(item) for item in stored["recipient_fingerprints"]
+                ),
+            )
+            taken_at = str(stored["taken_at"])
+            matches = stored["to_rev"] == to_rev and receipt.key.startswith(
+                f"{database}/"
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not matches:
+            return None
+        _logger.info("reusing backup taken at %s key=%s", taken_at, receipt.key)
+        self._announce(receipt)
+        return receipt
+
+    def _announce(self, receipt: BackupReceipt) -> None:
+        line = format_receipt_line(self._config.bucket, receipt)
+        sys.stdout.write(f"{line}\n")
+        sys.stdout.flush()
+        write_termination_message(line)
+
+    def _remember(self, receipt: BackupReceipt, from_rev: str, to_rev: str) -> None:
+        """Keep the receipt next to, not inside, the per-run directories."""
+        record = {
+            "from_rev": from_rev,
+            "to_rev": to_rev,
+            "key": receipt.key,
+            "cipher_sha256": receipt.cipher_sha256,
+            "plain_sha256": receipt.plain_sha256,
+            "recipient_fingerprints": list(receipt.recipient_fingerprints),
+            "taken_at": self._clock().isoformat(),
+        }
+        target = self._config.scratch_dir / RECEIPT_FILE
+        pending = target.with_name(f".{RECEIPT_FILE}.{uuid.uuid4().hex}")
+        try:
+            descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, sort_keys=True)
+            os.replace(pending, target)
+        except OSError as exc:
+            pending.unlink(missing_ok=True)
+            _logger.warning(
+                "could not record the backup receipt: %s", type(exc).__name__
+            )
+
+    def _upload(self, cipher: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        """At most ``UPLOAD_ATTEMPTS`` single attempts, all inside the budget."""
+        put_within = getattr(self._writer, "put_within", None)
+        failure: BackupUploadError | None = None
+        for attempt in range(UPLOAD_ATTEMPTS):
+            if attempt:
+                _sleep(min(UPLOAD_BACKOFF_S * attempt, self._remaining("a retry")))
+            left = self._remaining("the upload")
+            try:
+                if put_within is not None:
+                    put_within(cipher, key, sha256_hex, md5_b64, timeout_s=left)
+                else:
+                    self._writer.put(cipher, key, sha256_hex, md5_b64)
+                return
+            except BackupUploadError as exc:
+                failure = exc
+                _logger.warning(
+                    "upload attempt %d of %d failed: %s",
+                    attempt + 1,
+                    UPLOAD_ATTEMPTS,
+                    exc,
+                )
+        assert failure is not None
+        raise failure
+
     def _backup(
         self, pg_dump: str, pg_restore: str, run_dir: Path, from_rev: str, to_rev: str
     ) -> BackupReceipt:
@@ -387,11 +609,13 @@ class PgDumpBackup:
         cipher = run_dir / "platform.dump.age"
         self._dump(pg_dump, plain)
         self._verify(pg_restore, plain)
+        self._check_cipher_fits(plain.stat().st_size)
 
         plain_sha256 = backup_crypto.encrypt_file(
             plain, cipher, self._config.recipients
         )
         plain.unlink()
+        self._remaining("the upload")
         digests = backup_crypto.digest_file(cipher)
 
         stamp = self._clock().strftime("%Y%m%dT%H%M%SZ")
@@ -400,7 +624,7 @@ class PgDumpBackup:
             f"{database}/{from_rev}_to_{to_rev}/"
             f"{stamp}-{digests.sha256_hex[:12]}.dump.age"
         )
-        self._writer.put(cipher, key, digests.sha256_hex, digests.md5_b64)
+        self._upload(cipher, key, digests.sha256_hex, digests.md5_b64)
         receipt = BackupReceipt(
             key=key,
             cipher_sha256=digests.sha256_hex,
@@ -409,6 +633,7 @@ class PgDumpBackup:
                 backup_crypto.recipient_fingerprint(r) for r in self._config.recipients
             ),
         )
+        self._announce(receipt)
         _logger.info(
             "backup stored key=%s cipher_sha256=%s plain_sha256=%s recipients=%s",
             receipt.key,
@@ -416,6 +641,7 @@ class PgDumpBackup:
             receipt.plain_sha256,
             ",".join(receipt.recipient_fingerprints),
         )
+        self._remember(receipt, from_rev, to_rev)
         return receipt
 
 
@@ -447,7 +673,7 @@ def run_backup_selftest(
     Used by the chart's integration test to prove the whole path end to end.
     """
     source = os.environ if environ is None else environ
-    hook, config = build_hook(source, writer=writer, dump_timeout_s=dump_timeout_s)
+    hook, _ = build_hook(source, writer=writer, dump_timeout_s=dump_timeout_s)
     engine = create_sync(source)
     try:
         with engine.connect() as connection:
@@ -456,9 +682,4 @@ def run_backup_selftest(
         engine.dispose()
     if current is None:
         raise BackupPreflightError("the database has no alembic_version to back up")
-    receipt = hook.before_upgrade(current, current)
-    sys.stdout.write(
-        f"backup s3://{config.bucket}/{receipt.key} "
-        f"sha256(cipher)={receipt.cipher_sha256} sha256(plain)={receipt.plain_sha256}\n"
-    )
-    return receipt
+    return hook.before_upgrade(current, current)

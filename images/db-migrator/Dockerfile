@@ -27,11 +27,15 @@ RUN apt-get update && \
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # PGDG also carries libpq5 19, and its revision string differs from the client's, so each is pinned on its own.
+# renovate: datasource=deb depName=postgresql-client-18 versioning=deb
 ARG PG_CLIENT_VERSION=18.7-1.pgdg13+5
+# renovate: datasource=deb depName=libpq5 versioning=deb
 ARG LIBPQ_VERSION=18.7-1.pgdg13+2
+# renovate: datasource=deb depName=ca-certificates versioning=deb
+ARG CA_CERTIFICATES_VERSION=20250419+deb13u1
 COPY --from=keyring /pgdg.gpg /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates=20250419+deb13u1 && \
+    apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" && \
     printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main\n' > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends "postgresql-client-18=${PG_CLIENT_VERSION}" "libpq5=${LIBPQ_VERSION}" && \
@@ -41,6 +45,7 @@ COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/agent_director_db /app/agent_director_db
 COPY --from=builder /app/contracts /app/contracts
+COPY --chmod=0755 images/db-migrator/director-db /usr/local/bin/director-db
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 HOME=/tmp TMPDIR=/tmp
 USER 65532:65532
 # Keys, credentials, signers and recipients arrive through env and mounts at run time.
