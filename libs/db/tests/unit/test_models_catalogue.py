@@ -1240,6 +1240,120 @@ def test_deleting_the_last_node_fails_and_replacing_every_node_works(
     assert _commit_error(world.env, replace, world.owner) is None
 
 
+def test_removing_the_last_node_does_not_wait_for_a_run_that_starts_on_the_workflow(
+    world: World,
+) -> None:
+    """The commit-time minimum check takes the parent ``FOR NO KEY UPDATE``, which
+    does not conflict with the ``FOR KEY SHARE`` a run insert holds on the workflow."""
+    run = make_id("run")
+    with connect(world.env, autocommit=False) as starter:
+        run_sql(
+            starter,
+            "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id, "
+            "temporal_run_id, workflow_id, workflow_version, workflow_profile) "
+            "VALUES (%s, %s, %s, %s, %s, %s, 1, 'outline')",
+            (
+                run,
+                world.owner,
+                world.project,
+                f"wf-{run}",
+                f"tr-{run}",
+                world.workflow,
+            ),
+        )
+        with connect(world.env, autocommit=False) as remover:
+            run_sql(remover, "SET lock_timeout = '2s'")
+            run_sql(
+                remover,
+                "DELETE FROM workflow_nodes WHERE workflow_id = %s",
+                (world.workflow,),
+            )
+            with pytest.raises(psycopg.errors.RaiseException) as caught:
+                remover.commit()
+        assert caught.value.sqlstate == "P0001"
+        assert "workflows needs at least one row in workflow_nodes" in str(caught.value)
+        starter.commit()
+    assert scalar(world.env, f"SELECT count(*) FROM runs WHERE id = '{run}'") == 1
+    assert (
+        scalar(
+            world.env,
+            f"SELECT count(*) FROM workflow_nodes WHERE workflow_id = '{world.workflow}'",
+        )
+        == 1
+    )
+
+
+def test_two_removers_of_the_last_two_nodes_serialize_at_commit(world: World) -> None:
+    with _transaction(world.env) as connection:
+        Builder(connection, world.owner).node(world.workflow, world.block, key="second")
+    with connect(world.env) as connection:
+        nodes = [
+            row[0]
+            for row in run_sql(
+                connection,
+                "SELECT id FROM workflow_nodes WHERE workflow_id = %s ORDER BY id",
+                (world.workflow,),
+            ).fetchall()
+        ]
+    assert len(nodes) == 2
+    outcomes: dict[str, psycopg.Error | None] = {}
+
+    def remove(node: str, ready: threading.Event) -> None:
+        with connect(world.env, autocommit=False) as connection:
+            run_sql(connection, "DELETE FROM workflow_nodes WHERE id = %s", (node,))
+            ready.set()
+            try:
+                connection.commit()
+                outcomes[node] = None
+            except psycopg.Error as error:
+                outcomes[node] = error
+
+    with connect(world.env, autocommit=False) as gate:
+        # The gate holds the workflow row, so both commits queue behind it.
+        run_sql(
+            gate,
+            "SELECT 1 FROM workflows WHERE id = %s FOR NO KEY UPDATE",
+            (world.workflow,),
+        )
+        events = [threading.Event(), threading.Event()]
+        threads = [
+            threading.Thread(target=remove, args=(node, event))
+            for node, event in zip(nodes, events, strict=True)
+        ]
+        for thread in threads:
+            thread.start()
+        for event in events:
+            assert event.wait(20)
+        deadline = time.monotonic() + 20
+        waiting = 0
+        while time.monotonic() < deadline:
+            waiting = scalar(
+                world.env,
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                "current_database() AND wait_event_type = 'Lock'",
+            )
+            if waiting == 2:
+                break
+            time.sleep(0.05)
+        assert waiting == 2
+        gate.commit()
+    for thread in threads:
+        thread.join(30)
+    failed = [error for error in outcomes.values() if error is not None]
+    assert len(outcomes) == 2
+    assert len(failed) == 1
+    assert isinstance(failed[0], psycopg.errors.RaiseException)
+    assert failed[0].sqlstate == "P0001"
+    assert "workflows needs at least one row in workflow_nodes" in str(failed[0])
+    assert (
+        scalar(
+            world.env,
+            f"SELECT count(*) FROM workflow_nodes WHERE workflow_id = '{world.workflow}'",
+        )
+        == 1
+    )
+
+
 def test_a_node_targets_exactly_one_of_a_block_or_a_workflow(world: World) -> None:
     other_flow = world.workflow
     for columns in (

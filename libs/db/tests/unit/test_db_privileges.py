@@ -1,7 +1,8 @@
 """Privilege hygiene at head: views, SECURITY DEFINER functions, grants, triggers."""
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, LiteralString, cast
 
 import psycopg
@@ -553,6 +554,161 @@ def test_a_second_runtime_role_gets_what_the_app_role_gets(
             connection,
             f"SELECT has_table_privilege('{extra}', 'public.alembic_version', 'SELECT')",
         )
+
+
+# --- Database-level privileges ---------------------------------------------
+
+_DATABASE_ACL = """
+    SELECT coalesce(r.rolname, 'PUBLIC'), a.privilege_type
+    FROM pg_database d
+    CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+    LEFT JOIN pg_roles r ON r.oid = a.grantee
+    WHERE d.datname = current_database()
+"""
+
+
+def _database_acl(env: Mapping[str, str]) -> set[tuple[str, str]]:
+    with connect(env, user="postgres") as connection:
+        return {
+            (str(row[0]), str(row[1]))
+            for row in run_sql(connection, _DATABASE_ACL).fetchall()
+        }
+
+
+EXPECTED_DATABASE_ACL = {
+    ("platform", "CONNECT"),
+    ("platform", "CREATE"),
+    ("platform", "TEMPORARY"),
+    (APP, "CONNECT"),
+    (PROBE, "CONNECT"),
+}
+
+
+@contextmanager
+def _flagless_role(env: Mapping[str, str]) -> Generator[str]:
+    name = f"flagless_{uuid.uuid4().hex[:8]}"
+    with connect(env, user="postgres") as connection:
+        run_sql(connection, f'CREATE ROLE "{name}" LOGIN')
+    try:
+        yield name
+    finally:
+        with connect(env, user="postgres") as connection:
+            run_sql(connection, f'DROP ROLE "{name}"')
+
+
+def _connect_error(env: Mapping[str, str], role: str) -> psycopg.Error:
+    with pytest.raises(psycopg.Error) as caught, connect(env, user=role):
+        pass
+    return caught.value
+
+
+def _denied(error: psycopg.Error, database: str) -> bool:
+    return (
+        f'FATAL:  permission denied for database "{database}"\n'
+        "DETAIL:  User does not have CONNECT privilege." in str(error)
+    )
+
+
+def test_a_cloned_head_database_holds_exactly_the_expected_database_privileges(
+    migrated_db: DbEnv,
+) -> None:
+    assert _database_acl(migrated_db.owner) == EXPECTED_DATABASE_ACL
+
+
+def test_a_role_the_baseline_does_not_name_cannot_connect(migrated_db: DbEnv) -> None:
+    with _flagless_role(migrated_db.owner) as role:
+        # A refused login has no SQLSTATE in the driver's error; the server's
+        # FATAL text is the contract.
+        assert _denied(_connect_error(migrated_db.owner, role), migrated_db.database)
+
+
+def test_the_database_privileges_of_every_named_role(migrated_db: DbEnv) -> None:
+    with _flagless_role(migrated_db.owner) as role:
+        for name, connect_ok, temp_ok in (
+            ("platform", True, True),
+            (APP, True, False),
+            (PROBE, True, False),
+            (role, False, False),
+        ):
+            query = (
+                f"SELECT has_database_privilege('{name}', current_database(), 'CONNECT'),"
+                f" has_database_privilege('{name}', current_database(), 'TEMPORARY')"
+            )
+            with connect(migrated_db.owner) as connection:
+                assert run_sql(connection, query).fetchone() == (connect_ok, temp_ok)
+    for env in (migrated_db.owner, migrated_db.app, migrated_db.probe):
+        with connect(env) as connection:
+            assert scalar_in(connection, "SELECT 1") == 1
+    for env in (migrated_db.app, migrated_db.probe):
+        with connect(env) as connection:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege) as caught:
+                connection.execute("CREATE TEMP TABLE scratch (id int)")
+            assert caught.value.sqlstate == "42501"
+            assert "permission denied to create temporary tables in database" in str(
+                caught.value
+            )
+
+
+def test_the_baseline_reasserts_the_database_privileges_a_restore_loses(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner, user="postgres") as connection:
+        run_sql(
+            connection,
+            f'GRANT CONNECT, TEMPORARY ON DATABASE "{migrated_db.database}" TO PUBLIC',
+        )
+        run_sql(
+            connection,
+            f'REVOKE CONNECT ON DATABASE "{migrated_db.database}" FROM "{APP}"',
+        )
+    assert ("PUBLIC", "CONNECT") in _database_acl(migrated_db.owner)
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        migrate.reassert_baseline_grants(connection)
+    engine.dispose()
+    assert _database_acl(migrated_db.owner) == EXPECTED_DATABASE_ACL
+
+
+def test_the_grants_do_not_depend_on_the_database_name(fresh_db: DbEnv) -> None:
+    name = f"hyphen-{uuid.uuid4().hex[:8]}"
+    env = {**fresh_db.owner, "PGDATABASE": name}
+    with connect(fresh_db.superuser) as connection:
+        run_sql(connection, f'CREATE DATABASE "{name}" OWNER platform')
+    try:
+        migrate.upgrade(env, lock_timeout_s=60, backup=NoBackupConfigured())
+        assert _database_acl(env) == EXPECTED_DATABASE_ACL
+        with _flagless_role(env) as role:
+            assert _denied(_connect_error(env, role), name)
+    finally:
+        with connect(fresh_db.superuser) as connection:
+            run_sql(connection, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_a_second_runtime_role_can_connect_but_not_create_temporary_objects(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = f"platform_extra_{uuid.uuid4().hex[:8]}"
+    with connect(fresh_db.superuser) as admin:
+        run_sql(admin, f'CREATE ROLE "{extra}" LOGIN')
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", extra)
+    monkeypatch.setattr(
+        helpers,
+        "RUNTIME_ROLES",
+        (
+            *helpers.RUNTIME_ROLES,
+            helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
+        ),
+    )
+    migrate.upgrade(fresh_db.owner, lock_timeout_s=60, backup=NoBackupConfigured())
+    assert _database_acl(fresh_db.owner) == {
+        *EXPECTED_DATABASE_ACL,
+        (extra, "CONNECT"),
+    }
+    with (
+        connect(fresh_db.owner, user=extra) as connection,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        connection.execute("CREATE TEMP TABLE scratch (id int)")
 
 
 def test_helper_made_objects_pass_the_checker(migrated_db: DbEnv) -> None:

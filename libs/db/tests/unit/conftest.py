@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import psycopg
 import pytest
@@ -455,18 +455,47 @@ def frozen_registries(_migrated_template: _Template) -> FrozenRegistries:
     return _migrated_template.registries
 
 
+def _clone_migrated(server: PgServer, template: str, database: str) -> None:
+    """Clone ``template`` and give the clone the database privileges of a migrated one.
+
+    ``CREATE DATABASE ... TEMPLATE`` does not copy database-level privileges, so
+    the clone starts with ``CONNECT`` and ``TEMPORARY`` for ``PUBLIC``. The
+    owner re-issues the baseline grants, as the runner does on every run.
+    """
+    from agent_director_db.migrations import helpers
+
+    with _admin_connection(server.port) as connection:
+        connection.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
+                sql.Identifier(database),
+                sql.Identifier(template),
+                sql.Identifier("platform"),
+            )
+        )
+    statements = helpers.baseline_grant_statements(
+        "platform",
+        helpers.runtime_roles(),
+        helpers.probe_role(),
+        alembic_version_exists=True,
+    )
+    with psycopg.connect(
+        host=server.host,
+        port=server.port,
+        user="platform",
+        dbname=database,
+        sslmode="disable",
+        autocommit=True,
+        connect_timeout=10,
+    ) as owner:
+        for statement in statements:
+            owner.execute(cast("LiteralString", statement))
+
+
 @pytest.fixture
 def migrated_db(pg_server: PgServer, _migrated_template: _Template) -> Iterator[DbEnv]:
     """A function-scoped clone of a database migrated to head."""
     database = f"clone_{uuid.uuid4().hex[:16]}"
-    with _admin_connection(pg_server.port) as connection:
-        connection.execute(
-            sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
-                sql.Identifier(database),
-                sql.Identifier(_migrated_template.name),
-                sql.Identifier("platform"),
-            )
-        )
+    _clone_migrated(pg_server, _migrated_template.name, database)
     try:
         yield _db_env(pg_server, database)
     finally:
@@ -479,14 +508,7 @@ def pair(
 ) -> Iterator[tuple[DbEnv, DbEnv]]:
     """Two head-migrated databases: the source (``migrated_db``) and a second one."""
     database = f"clone_{uuid.uuid4().hex[:16]}"
-    with _admin_connection(pg_server.port) as connection:
-        connection.execute(
-            sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
-                sql.Identifier(database),
-                sql.Identifier(_migrated_template.name),
-                sql.Identifier("platform"),
-            )
-        )
+    _clone_migrated(pg_server, _migrated_template.name, database)
     try:
         yield migrated_db, _db_env(pg_server, database)
     finally:

@@ -4,6 +4,8 @@ import base64
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -12,7 +14,9 @@ import pytest
 from _catalogue_support import GOOD_CONTRACT
 from _concurrency_support import race
 from _error_support import check_name, error_of_action
+from _import_support import Signer, app_engine, export_signed, owner_engine
 from _migration_support import DbEnv, connect, run_sql, scalar
+from fixtures.seed_records import seed_records
 from psycopg.types.json import Jsonb
 from schema_asserts import (
     assert_append_only,
@@ -45,6 +49,8 @@ from agent_director_db.models.config_schemas import (
     validate_row,
 )
 from agent_director_db.models.runs import PAYLOAD_MAX_BYTES, Run, RunEvent
+from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio.import_ import import_bundle
 from contracts import uids
 
 RUN_TABLES = ("runs", "run_events")
@@ -967,6 +973,81 @@ def test_decisions_are_append_only_and_the_app_role_can_record_one(
     with connect(world.app) as connection:
         Rows(connection, world.owner).decision(world.project)
     assert_append_only(world.env, world.app, "decisions", "reason")
+
+
+def test_a_decision_dated_ahead_of_the_clock_is_refused_whatever_its_origin(
+    world: World,
+) -> None:
+    ahead = datetime.now(UTC) + timedelta(days=30)
+    imported: dict[str, object] = {
+        "origin": "import",
+        "import_batch_id": make_id("import"),
+    }
+    native: dict[str, object] = {}
+    for env in (world.env, world.app):
+        for origin in (native, imported):
+            error = error_of_action(
+                env,
+                lambda c, o=origin: Rows(c, world.owner).decision(
+                    world.project, occurred_at=ahead, **o
+                ),
+            )
+            assert error.sqlstate == "P0001"
+            assert "a time recorded in decisions cannot be in the future" in str(error)
+    assert scalar(world.env, "SELECT count(*) FROM decisions") == 0
+
+
+def test_a_decision_stamped_during_its_transaction_is_accepted(world: World) -> None:
+    with connect(world.app, autocommit=False) as connection:
+        run_sql(connection, "SELECT pg_sleep(0.3)")
+        row = run_sql(connection, "SELECT clock_timestamp()").fetchone()
+        assert row is not None
+        decision = Rows(connection, world.owner).decision(
+            world.project, occurred_at=row[0]
+        )
+        connection.commit()
+    assert (
+        scalar(world.env, f"SELECT count(*) FROM decisions WHERE id = '{decision}'")
+        == 1
+    )
+
+
+def test_a_bundle_with_a_decision_ahead_of_the_target_clock_is_reported_and_refused(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    seed_records(owner_engine(source.owner), 0)
+    with connect(source.superuser) as connection:
+        run_sql(connection, "SET session_replication_role = replica")
+        run_sql(
+            connection,
+            "UPDATE decisions SET occurred_at = now() + interval '2 days' "
+            "WHERE decision_kind = 'task_arbitration'",
+        )
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "skewed", include_records=True
+    )
+    message = "a record time is later than this database's clock"
+    report = import_bundle(
+        app_engine(target),
+        bundle,
+        actor="tests@host",
+        trusted_keys=signer.trusted,
+    )
+    assert report.conflicts == [f"decisions: {message}"]
+    with pytest.raises(ImportRejected) as error:
+        import_bundle(
+            app_engine(target),
+            bundle,
+            apply=True,
+            actor="tests@host",
+            trusted_keys=signer.trusted,
+            allow_role_grants=True,
+        )
+    assert error.value.code is ImportRejectCode.INVALID
+    assert str(error.value) == f"{message} (table decisions)"
+    assert scalar(target.owner, "SELECT count(*) FROM users") == 0
 
 
 # --- audit_events --------------------------------------------------------------------

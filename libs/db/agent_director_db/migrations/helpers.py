@@ -22,6 +22,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.sqltypes import String
 
+from agent_director_db.locks import MIGRATION_LOCK_KEY
+
 IDENTIFIER_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,62}$")
 DEFAULT_APP_ROLE = "platform_app"
 DEFAULT_PROBE_ROLE = "platform_probe"
@@ -189,10 +191,32 @@ def baseline_grant_statements(
     Callers execute them in order; the revision that first establishes the
     baseline and the runner that re-asserts it on every run share this list.
     Every runtime role and the probe role are granted in one statement.
+
+    The database itself loses ``CONNECT`` and ``TEMPORARY`` for ``PUBLIC``, so a
+    role of the cluster that this list does not name cannot connect, read the
+    catalogue or create temporary objects. ``CONNECT`` goes to the owner, every
+    runtime role and the probe role; ``TEMPORARY`` goes to nobody but the owner,
+    who holds it through ownership. The statement reads the database name from
+    ``current_database()``, so its text does not depend on that name. A database
+    created from a template starts without these privileges, which is why the
+    runner re-issues them on every run.
     """
     owner_q = quote_identifier(owner, "owner role name")
     grantees = _grantees([*runtime_roles, probe], "runtime or probe role name")
+    connect_grantees = _grantees(
+        [owner, *runtime_roles, probe], "owner, runtime or probe role name"
+    )
     statements = [
+        f"""
+DO $database_privileges$
+BEGIN
+  EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC',
+                 current_database());
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO {connect_grantees}',
+                 current_database());
+END
+$database_privileges$
+""",
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
         f"GRANT USAGE ON SCHEMA public TO {grantees}",
         (
@@ -719,12 +743,15 @@ _TRIGGER_EVENTS = ("INSERT", "INSERT OR UPDATE")
 def create_not_in_future_trigger(
     op: Any, table: str, column: str, *, events: str = "INSERT"
 ) -> None:
-    """Reject a write whose ``column`` (a timestamp) is later than ``now()``.
+    """Reject a write whose ``column`` (a timestamp) is later than ``statement_timestamp()``.
 
-    ``events`` is ``INSERT`` or ``INSERT OR UPDATE``. A CHECK cannot call
-    ``now()``: it would be re-evaluated against a stored row it never sees
-    again. The comparison uses the transaction time, so a value taken in the
-    same transaction passes. It reads no other row and takes no lock.
+    ``events`` is ``INSERT`` or ``INSERT OR UPDATE``. A CHECK cannot call a
+    clock function: it would be re-evaluated against a stored row it never sees
+    again. One clock rule holds for every time trigger: an upper bound uses
+    ``statement_timestamp()``, so a value stamped earlier in the same
+    transaction (``clock_timestamp()`` or a client clock) passes, and a recency
+    lower bound uses ``now()``, so a value that defaults to ``now()`` passes
+    however long the transaction runs. It reads no other row and takes no lock.
     """
     if events not in _TRIGGER_EVENTS:
         raise ValueError(f"events must be one of {_TRIGGER_EVENTS}")
@@ -734,7 +761,7 @@ def create_not_in_future_trigger(
         _derived_name(table, "agent_director_", "_not_in_future"),
         "",
         f"""
-  IF NEW.{column_q} IS NOT NULL AND NEW.{column_q} > now() THEN
+  IF NEW.{column_q} IS NOT NULL AND NEW.{column_q} > statement_timestamp() THEN
     RAISE EXCEPTION 'a time recorded in % cannot be in the future', TG_TABLE_NAME
       USING ERRCODE = 'P0001';
   END IF;
@@ -762,8 +789,10 @@ def create_native_recency_trigger(
 
     On a write of a row with ``origin = 'native'``, ``column`` may not be later
     than ``statement_timestamp()`` nor more than ``tolerance_seconds`` before
-    ``now()``. The lower bound uses the transaction time, so a value that
-    defaults to ``now()`` passes however long the transaction runs. ``events`` is
+    ``now()``. The upper bound follows the clock rule of
+    ``create_not_in_future_trigger``; the lower bound uses the transaction time,
+    so a value that defaults to ``now()`` passes however long the transaction
+    runs. ``events`` is
     ``INSERT`` or ``INSERT OR UPDATE``; an update that leaves ``column`` unchanged
     is not checked. A row with another origin keeps the time it carries on
     ``INSERT``. With ``check_updates_for_all_origins`` the bound also applies to
@@ -860,7 +889,9 @@ def create_human_decision_trigger(
     made after the previous ``at_column``, so a decision backs one period only.
 
     The cited ``decisions`` row must belong to the row's own project, have
-    ``decision_kind`` and ``actor_kind = 'human'``, and, when given, be made by
+    ``decision_kind`` and ``actor_kind = 'human'``, be native when the citing row
+    is native (an imported attestation never counts for a native row, while an
+    imported row may cite an imported decision), and, when given, be made by
     the user in ``user_column``, name the row itself as its subject
     (``subject_type = subject_table`` and ``subject_id`` equal to the row's
     ``id``) and carry ``outcome``. A violation raises ``P0001``. A missing
@@ -890,6 +921,7 @@ def create_human_decision_trigger(
         f"d_kind IS DISTINCT FROM {kind_literal}",
         "d_actor IS DISTINCT FROM 'human'",
         "d_project IS DISTINCT FROM NEW.project_id",
+        "(NEW.origin = 'native' AND d_origin IS DISTINCT FROM 'native')",
     ]
     unchanged = [
         f"NEW.{decision_q} IS NOT DISTINCT FROM OLD.{decision_q}",
@@ -944,7 +976,7 @@ def create_human_decision_trigger(
         _derived_name(table, "agent_director_", "_decision_check"),
         "  d_kind text;\n  d_actor text;\n  d_project text;\n  d_user text;\n"
         "  d_subject_type text;\n  d_subject_id text;\n  d_outcome text;\n"
-        "  d_occurred timestamptz;",
+        "  d_occurred timestamptz;\n  d_origin text;",
         f"""{clearing_sql}
   IF {guard_sql} THEN
     RETURN NEW;
@@ -953,9 +985,10 @@ def create_human_decision_trigger(
     RETURN NEW;
   END IF;
   SELECT d.decision_kind, d.actor_kind, d.project_id, d.actor_user_id,
-         d.subject_type, d.subject_id, d.outcome, d.occurred_at
+         d.subject_type, d.subject_id, d.outcome, d.occurred_at,
+         d.origin
     INTO d_kind, d_actor, d_project, d_user, d_subject_type, d_subject_id,
-         d_outcome, d_occurred
+         d_outcome, d_occurred, d_origin
     FROM public.decisions AS d WHERE d.id = NEW.{decision_q};
   IF NOT FOUND THEN
     RAISE EXCEPTION 'the decision cited by % must exist first', TG_TABLE_NAME
@@ -982,10 +1015,13 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
     A CHECK cannot count rows, so two ``DEFERRABLE INITIALLY DEFERRED``
     constraint triggers do: one after ``INSERT`` on the parent, one after
     ``DELETE`` or ``UPDATE OF <parent_fk>`` on the child. The child trigger
-    locks the parent row ``FOR UPDATE`` (so two transactions removing the last
-    two children serialize), returns if the parent is gone, and raises ``P0001``
-    if no child remains. Inserting a parent with its children, replacing every
-    child, and deleting both together all pass.
+    locks the parent row ``FOR NO KEY UPDATE`` (so two transactions removing the
+    last two children serialize, and a delete of the parent still conflicts),
+    returns if the parent is gone, and raises ``P0001`` if no child remains. The
+    lock does not conflict with the ``FOR KEY SHARE`` that a foreign key to the
+    parent takes, so a removal never waits for an uncommitted insert of a row
+    that references the parent. Inserting a parent with its children, replacing
+    every child, and deleting both together all pass.
     """
     parent_q = qualified_table(parent)
     child_q = qualified_table(child)
@@ -995,7 +1031,7 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
         _derived_name(parent, "agent_director_", "_min_children"),
         "",
         f"""
-  PERFORM 1 FROM {parent_q} AS p WHERE p.id = NEW.id FOR UPDATE;
+  PERFORM 1 FROM {parent_q} AS p WHERE p.id = NEW.id FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
@@ -1016,7 +1052,7 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
     END IF;
   END IF;
   parent_id := OLD.{fk_q};
-  PERFORM 1 FROM {parent_q} AS p WHERE p.id = parent_id FOR UPDATE;
+  PERFORM 1 FROM {parent_q} AS p WHERE p.id = parent_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
@@ -1070,8 +1106,11 @@ def _render_purge_function(
 ) -> None:
     """Emit one owner-only ``SECURITY DEFINER`` purge function.
 
-    Every function this renders pins ``search_path``, brackets its work with the
-    transaction-local purge setting, schema-qualifies what it touches, and has
+    Every function this renders first takes the migration lock shared, so it
+    waits for a running migration or import (bounded by the caller's
+    ``lock_timeout``) and a migrator waits for it. It pins ``search_path``,
+    brackets its work with the transaction-local purge setting,
+    schema-qualifies what it touches, and has
     ``EXECUTE`` revoked from ``PUBLIC``, every runtime role and the probe role. Restating
     all of it on every ``CREATE OR REPLACE`` matters: a replacement without
     its ``SET`` clause silently drops the pinned ``search_path``.
@@ -1088,6 +1127,7 @@ AS $body$
 DECLARE
 {declarations}
 BEGIN
+{_MIGRATION_LOCK_SHARED}
   PERFORM set_config('{PURGE_GUC}', 'on', true);
 {statements}
   PERFORM set_config('{PURGE_GUC}', 'off', true);
@@ -1114,11 +1154,25 @@ _AUDIT_INSERT = """
                              'client_addr', host(inet_client_addr())));
 """
 
+# The runner's exclusive try-lock and the importer's hold of the migration key
+# conflict with this shared transaction lock, so a purge never runs across a
+# schema change and the runner polls for a running purge before it dumps.
+_MIGRATION_LOCK_SHARED = (
+    f"  PERFORM pg_advisory_xact_lock_shared({MIGRATION_LOCK_KEY});"
+)
+
 # The project row is read with a lock before anything else is read or deleted,
-# so every purge takes its locks project first, then the project's rows. The
-# project purge needs ``FOR UPDATE`` (a concurrent un-archive or insert of a
-# child waits for it); the run purge needs only ``FOR KEY SHARE``, which still
-# conflicts with that and with a delete of the project.
+# so every purge takes its locks project first, then the project's rows. Writers
+# of a project's rows take the opposite order: they lock a child row (an update
+# of a run, a task or a binding) and then insert a row that references the
+# project, which takes ``FOR KEY SHARE`` on it. A purge and such a writer can
+# therefore deadlock, and the detector may pick the purge. The purge then fails
+# with ``40P01`` and everything it did is rolled back, so the failure is
+# retryable and nothing is left half purged; the caller stops the writers of a
+# project before purging it. The project purge needs ``FOR UPDATE`` (a
+# concurrent un-archive or insert of a child waits for it); the run purge needs
+# only ``FOR KEY SHARE``, which still conflicts with that and with a delete of
+# the project.
 _PROJECT_LOCK_ARCHIVED = """
   SELECT owner_id, state INTO v_owner, v_state
     FROM public.projects WHERE id = p_project_id FOR UPDATE;
@@ -1234,7 +1288,8 @@ def create_purge_runs_function(
 
     Deletes the project's runs that ended before ``p_before`` together with
     their events. A run is kept when a row of one of ``referencing_tables`` (each
-    has a ``run_id`` column; a revision freezes the list) names it, or when it is
+    has ``project_id`` and ``run_id`` columns, the pair a composite foreign key
+    to the run; a revision freezes the list) names it, or when it is
     the parent of a run that is kept. ``kept_runs`` counts every run of the
     project that ended before ``p_before`` and still exists afterwards. The
     candidates are selected ``FOR UPDATE``, so a run reopened concurrently is
@@ -1251,7 +1306,7 @@ def create_purge_runs_function(
         raise ValueError("referencing_tables must not repeat a table")
     references = "".join(
         f"\n      AND NOT EXISTS (SELECT 1 FROM {qualified_table(table)} AS x"
-        " WHERE x.run_id = r.id)"
+        " WHERE x.project_id = p_project_id AND x.run_id = r.id)"
         for table in tables
     )
     statements = (
@@ -1272,7 +1327,8 @@ def create_purge_runs_function(
       FROM unnest(v_ids) AS x(id)
       WHERE NOT EXISTS (
         SELECT 1 FROM public.runs AS c
-        WHERE c.parent_run_id = x.id AND c.id <> ALL (v_ids)
+        WHERE c.project_id = p_project_id
+          AND c.parent_run_id = x.id AND c.id <> ALL (v_ids)
       );
     EXIT WHEN cardinality(v_next) = cardinality(v_ids);
     v_ids := v_next;

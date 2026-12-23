@@ -6,9 +6,12 @@ adds a project-owned table adds its seeder here, and the introspection test belo
 fails with ``unseeded project table: <name>`` until it does.
 """
 
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -17,13 +20,23 @@ import pytest
 from _catalogue_support import GOOD_CONTRACT
 from _concurrency_support import race
 from _error_support import error_of_sql
-from _migration_support import DbEnv, connect, last_revision_with, run_sql, scalar
+from _migration_support import (
+    DbEnv,
+    RecordingHook,
+    connect,
+    last_revision_with,
+    packaged_head,
+    run_sql,
+    scalar,
+    write_test_revision,
+)
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
 import agent_director_db.models  # noqa: F401
-from agent_director_db import ids
+from agent_director_db import ids, migrate
 from agent_director_db.ids import make_id
+from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
 from agent_director_db.models.audit import AuditEvent
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.config_schemas import validate_row
@@ -1415,3 +1428,218 @@ def test_the_frozen_revision_literals_match_the_registry() -> None:
         "id", "audit"
     ).split(" ~ ")[1].strip("'")
     assert tuple(_RUN_PURGE_REVISION._RUN_REFERENCES) == RUN_REFERENCES
+
+
+# --- Coordination with the migrator --------------------------------------------------
+
+
+def _hold_migration_lock_exclusively(holder: "psycopg.Connection[Any]") -> None:
+    run_sql(holder, "SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_KEY,))
+
+
+def _purge_project_in(connection: "psycopg.Connection[Any]", project: str) -> object:
+    return run_sql(
+        connection,
+        f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
+        (project, make_id("audit")),
+    ).fetchone()
+
+
+def test_both_purge_functions_take_the_migration_lock_shared_first(
+    migrated_db: DbEnv,
+) -> None:
+    for name in (PURGE_PROJECT, PURGE_RUNS):
+        body = scalar(
+            migrated_db.owner,
+            f"SELECT prosrc FROM pg_proc WHERE proname = '{name}'",
+        )
+        lock = f"PERFORM pg_advisory_xact_lock_shared({MIGRATION_LOCK_KEY});"
+        assert lock in body
+        assert body.index(lock) < body.index("a purge reason is required")
+        assert body.index(lock) < body.index("FROM public.projects")
+
+
+def test_a_project_purge_waits_for_a_running_migration_and_then_runs(
+    purge_world: PurgeWorld,
+) -> None:
+    world = purge_world
+    project = world.seeded.project
+    error = race(
+        world.env,
+        _hold_migration_lock_exclusively,
+        lambda other: _purge_project_in(other, project),
+    )
+    assert error is None
+    assert (
+        scalar(world.env, f"SELECT count(*) FROM projects WHERE id = '{project}'") == 0
+    )
+
+
+def test_a_run_purge_waits_for_a_running_migration_and_then_runs(
+    purge_world: PurgeWorld, run_set: RunSet
+) -> None:
+    world = purge_world
+    error = race(
+        world.env,
+        _hold_migration_lock_exclusively,
+        lambda other: run_sql(
+            other,
+            f"SELECT public.{PURGE_RUNS}(%s, %s, 'retention', %s)",
+            (run_set.project, run_set.cutoff, make_id("audit")),
+        ),
+    )
+    assert error is None
+    assert not set(run_set.deletable) & _run_ids(world.env, run_set.project)
+
+
+@pytest.mark.parametrize("function", [PURGE_PROJECT, PURGE_RUNS])
+def test_a_purge_gives_up_at_its_lock_timeout_while_a_migration_runs(
+    function: str, purge_world: PurgeWorld, run_set: RunSet
+) -> None:
+    world = purge_world
+    project = world.seeded.project
+    audit_before = _audit_count(world.env)
+    with connect(world.env) as migrator, connect(world.env) as purger:
+        run_sql(migrator, "SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        run_sql(purger, "SET lock_timeout = '300ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable) as caught:
+            if function == PURGE_PROJECT:
+                _purge_project_in(purger, project)
+            else:
+                run_sql(
+                    purger,
+                    f"SELECT public.{PURGE_RUNS}(%s, %s, 'retention', %s)",
+                    (run_set.project, run_set.cutoff, make_id("audit")),
+                )
+    assert caught.value.sqlstate == "55P03"
+    assert "canceling statement due to lock timeout" in str(caught.value)
+    assert row_counts(world.env, project, world.tables) == world.before
+    assert set(run_set.deletable) <= _run_ids(world.env, run_set.project)
+    assert _audit_count(world.env) == audit_before
+
+
+def test_purges_share_the_migration_lock_with_each_other(
+    purge_world: PurgeWorld,
+) -> None:
+    world = purge_world
+    project = world.seeded.project
+    with connect(world.env, autocommit=False) as other_purge:
+        run_sql(
+            other_purge,
+            "SELECT pg_advisory_xact_lock_shared(%s)",
+            (MIGRATION_LOCK_KEY,),
+        )
+        with connect(world.env) as connection:
+            run_sql(connection, "SET lock_timeout = '2s'")
+            _purge_project_in(connection, project)
+    assert (
+        scalar(world.env, f"SELECT count(*) FROM projects WHERE id = '{project}'") == 0
+    )
+
+
+def test_the_migrator_stops_before_its_backup_while_a_purge_is_open(
+    purge_world: PurgeWorld, tmp_path: Path
+) -> None:
+    world = purge_world
+    head = packaged_head()
+    write_test_revision(
+        tmp_path,
+        "9102_marker",
+        head,
+        ["CREATE TABLE public.purge_marker (id int)"],
+    )
+    hook = RecordingHook()
+    with connect(world.env, autocommit=False) as purger:
+        _purge_project_in(purger, world.seeded.project)
+        with pytest.raises(LockTimeout) as caught:
+            migrate.upgrade(
+                world.env,
+                lock_timeout_s=3,
+                backup=hook,
+                version_locations=[str(tmp_path)],
+            )
+        purger.rollback()
+    assert str(caught.value) == "timed out waiting for the migration lock"
+    assert hook.calls == []
+    assert scalar(world.env, "SELECT to_regclass('public.purge_marker')") is None
+    result = migrate.upgrade(
+        world.env,
+        lock_timeout_s=60,
+        backup=hook,
+        version_locations=[str(tmp_path)],
+    )
+    assert result.outcome is migrate.UpgradeOutcome.UPGRADED
+    assert hook.calls == [(head, "9102_marker")]
+    assert scalar(world.env, "SELECT to_regclass('public.purge_marker')") is not None
+
+
+def test_a_purge_that_loses_a_deadlock_with_a_writer_rolls_back_whole(
+    purge_world: PurgeWorld,
+) -> None:
+    """A writer locks a run row and then references the project, the opposite order
+    to the purge. The detector ends one of them with ``40P01``; whichever it is,
+    nothing it did remains, so the failure is retryable."""
+    world = purge_world
+    project = world.seeded.project
+    run = world.seeded.run
+    audit_before = _audit_count(world.env)
+    outcome: dict[str, psycopg.Error] = {}
+    purge_pid: list[int] = []
+
+    def purge() -> None:
+        with connect(world.env) as other:
+            purge_pid.append(other.info.backend_pid)
+            try:
+                _purge_project_in(other, project)
+            except psycopg.Error as error:
+                outcome["purge"] = error
+
+    with connect(world.env, autocommit=False) as writer:
+        run_sql(writer, "UPDATE runs SET status = status WHERE id = %s", (run,))
+        writer_pid = writer.info.backend_pid
+        thread = threading.Thread(target=purge)
+        thread.start()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if purge_pid and scalar(
+                world.env,
+                f"SELECT {writer_pid} = ANY (pg_blocking_pids({purge_pid[0]}))",
+            ):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("the purge never waited for the writer's run row")
+        try:
+            _put(
+                writer,
+                "decisions",
+                {
+                    "id": make_id("decision"),
+                    "owner_id": world.shared.owner,
+                    "project_id": project,
+                    "decision_kind": "task_arbitration",
+                    "subject_type": "tasks",
+                    "subject_id": make_id("task"),
+                    "outcome": "accept",
+                    "reason": "r",
+                    "actor_kind": "system",
+                    "surface": "api",
+                },
+            )
+            writer.commit()
+        except psycopg.Error as error:
+            outcome["writer"] = error
+            writer.rollback()
+        thread.join(60)
+    assert not thread.is_alive()
+    assert set(outcome) in ({"purge"}, {"writer"})
+    (loser,) = outcome.values()
+    assert loser.sqlstate == "40P01"
+    assert "deadlock detected" in str(loser)
+    if "purge" in outcome:
+        # Only the writer's own committed decision differs from the seed.
+        assert row_counts(world.env, project, world.tables) == {
+            **world.before,
+            "decisions": world.before["decisions"] + 1,
+        }
+        assert _audit_count(world.env) == audit_before

@@ -3295,6 +3295,9 @@ def _runs_audit() -> None:
     )
     helpers.make_append_only(op, "run_events")
     helpers.make_append_only(op, "decisions")
+    # A decision can never be corrected, so one dated ahead of the clock could
+    # back a graduation or a renewal made later. It is refused whatever its origin.
+    helpers.create_not_in_future_trigger(op, "decisions", "occurred_at")
     helpers.make_append_only(op, "audit_events")
 
     # The two sanctioned deletion paths for append-only rows. They are owned by

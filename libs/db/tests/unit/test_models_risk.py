@@ -2428,6 +2428,126 @@ def test_a_graduation_cites_only_a_human_acceptance_of_this_stratum(
         assert "attribution rule" in str(error), label
 
 
+def _imported() -> dict[str, object]:
+    return {"origin": "import", "import_batch_id": make_id("import")}
+
+
+def test_a_native_graduation_cannot_cite_an_imported_decision(world: World) -> None:
+    stratum = make_id("stratum")
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        decision, columns = rows.graduation(world.project, stratum, **_imported())
+    for env in (world.env, world.app):
+        error = error_of_action(
+            env,
+            lambda c: Rows(c, world).stratum(
+                world.project, world.repo, id=stratum, **columns
+            ),
+        )
+        assert error.sqlstate == "P0001"
+        assert (
+            "the decision cited by stratum_calibration_state does not satisfy "
+            "its attribution rule" in str(error)
+        )
+    assert scalar(world.env, "SELECT count(*) FROM stratum_calibration_state") == 0
+    assert (
+        scalar(world.env, f"SELECT origin FROM decisions WHERE id = '{decision}'")
+        == "import"
+    )
+
+
+def test_a_native_checkpoint_cannot_cite_an_imported_decision(world: World) -> None:
+    with connect(world.env) as connection:
+        imported = Rows(connection, world).decision(world.project, **_imported())
+    for env in (world.env, world.app):
+        error = error_of_action(
+            env,
+            lambda c: Rows(c, world).checkpoint(world.project, world.repo, imported),
+        )
+        assert error.sqlstate == "P0001"
+        assert (
+            "the decision cited by module_review_checkpoints does not satisfy "
+            "its attribution rule" in str(error)
+        )
+    assert scalar(world.env, "SELECT count(*) FROM module_review_checkpoints") == 0
+
+
+def test_an_imported_row_may_cite_an_imported_or_a_native_decision(
+    world: World,
+) -> None:
+    stratum = make_id("stratum")
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        _, columns = rows.graduation(world.project, stratum, **_imported())
+        rows.stratum(world.project, world.repo, id=stratum, **columns, **_imported())
+        native = rows.decision(world.project)
+        imported = rows.decision(world.project, **_imported())
+        rows.checkpoint(world.project, world.repo, imported, **_imported())
+        rows.checkpoint(
+            world.project, world.repo, native, module_path="src/b", **_imported()
+        )
+    assert scalar(world.env, "SELECT count(*) FROM stratum_calibration_state") == 1
+    assert scalar(world.env, "SELECT count(*) FROM module_review_checkpoints") == 2
+
+
+def test_a_graduation_stamped_mid_transaction_is_accepted(world: World) -> None:
+    """A time taken from ``clock_timestamp()`` after the transaction began is later
+    than ``now()`` but not later than the statement, and so is not in the future."""
+    with connect(world.env, autocommit=False) as connection:
+        rows = Rows(connection, world)
+        stratum = rows.stratum(world.project, world.repo)
+        connection.commit()
+        run_sql(connection, "SELECT pg_sleep(0.5)")
+        clock = run_sql(connection, "SELECT clock_timestamp()").fetchone()
+        times = run_sql(connection, "SELECT now(), statement_timestamp()").fetchone()
+        assert clock is not None and times is not None
+        stamped = clock[0]
+        assert times[0] < stamped <= times[1]
+        _decision, columns = rows.graduation(world.project, stratum, graduated=stamped)
+        run_sql(
+            connection,
+            "UPDATE stratum_calibration_state SET mode = %s, graduated_at = %s, "
+            "graduation_expires_at = %s, graduation_decision_id = %s WHERE id = %s",
+            (
+                columns["mode"],
+                columns["graduated_at"],
+                columns["graduation_expires_at"],
+                columns["graduation_decision_id"],
+                stratum,
+            ),
+        )
+        connection.commit()
+    assert (
+        scalar(
+            world.env,
+            f"SELECT graduated_at FROM stratum_calibration_state WHERE id = '{stratum}'",
+        )
+        == stamped
+    )
+
+
+def test_a_graduation_stamped_after_the_statement_is_still_refused(
+    world: World,
+) -> None:
+    with connect(world.env, autocommit=False) as connection:
+        rows = Rows(connection, world)
+        stratum = rows.stratum(world.project, world.repo)
+        connection.commit()
+        ahead = datetime.now(UTC) + timedelta(seconds=30)
+        _decision, columns = rows.graduation(world.project, stratum, graduated=ahead)
+        with pytest.raises(psycopg.errors.RaiseException) as caught:
+            run_sql(
+                connection,
+                "UPDATE stratum_calibration_state SET graduated_at = %s WHERE id = %s",
+                (columns["graduated_at"], stratum),
+            )
+    assert caught.value.sqlstate == "P0001"
+    assert (
+        "a time recorded in stratum_calibration_state cannot be in the future"
+        in str(caught.value)
+    )
+
+
 def test_a_graduation_of_a_stratum_is_accepted_for_the_app_role(world: World) -> None:
     stratum, _, columns = _stratum_with(world, {})
     with connect(world.app) as connection:

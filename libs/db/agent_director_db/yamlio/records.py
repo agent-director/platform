@@ -43,8 +43,8 @@ this order and with these results:
   holds because both times are kept;
 * the recency triggers (``graded_at``, ``graduated_at``) bound a native row
   only, and an imported row carries the time it had;
-* the not-in-future triggers (``reviewed_at``, ``graduated_at``,
-  ``override_attested_at``) apply to every origin: a bundle made on a machine
+* the not-in-future triggers (``occurred_at`` of a decision, ``reviewed_at``,
+  ``graduated_at``, ``override_attested_at``) apply to every origin: a bundle made on a machine
   whose clock ran ahead of this database's is refused with the trigger's error.
 
 Imported approvals and grades are never fresh attestations (the effective and
@@ -123,6 +123,7 @@ over. Export applies the same check and refuses what import would."""
 _TOO_MUCH_REREADING = "the lineage needs too much re-reading of the files"
 
 FUTURE_COLUMNS: Final = {
+    "decisions": "occurred_at",
     "module_review_checkpoints": "reviewed_at",
     "stratum_calibration_state": "graduated_at",
 }

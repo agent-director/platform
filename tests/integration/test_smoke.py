@@ -959,6 +959,28 @@ def test_platform_app_role_is_least_privilege(
         _assert_executable_functions_are_exactly_expected(
             probe_connection, PROBE_GRANTED_FUNCTIONS
         )
+        _assert_no_database_privileges_beyond_connect(probe_connection)
+    _assert_no_database_privileges_beyond_connect(connection)
+
+
+def _assert_no_database_privileges_beyond_connect(
+    connection: "psycopg.Connection[Any]",
+) -> None:
+    """The database grants PUBLIC nothing, and the connected role no temporary objects."""
+    assert connection.execute(
+        "SELECT count(*) FROM pg_database AS d, "
+        "aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) AS a "
+        "WHERE d.datname = current_database() AND a.grantee = 0"
+    ).fetchone() == (0,)
+    assert connection.execute(
+        "SELECT has_database_privilege(current_user, current_database(), 'CONNECT'), "
+        "has_database_privilege(current_user, current_database(), 'TEMPORARY')"
+    ).fetchone() == (True, False)
+    with pytest.raises(
+        psycopg.errors.InsufficientPrivilege,
+        match=r"permission denied to create temporary tables in database",
+    ):
+        connection.execute("CREATE TEMP TABLE temp_must_not_create (id integer)")
 
 
 # A well-formed id body that no row carries: a letter then 23 characters of [a-z0-9].
