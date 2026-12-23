@@ -1,0 +1,37 @@
+{
+  "name": "caddy-plugin",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "application",
+  "sourceRoot": "images/caddy-tailscale/identitytest",
+  "implicitDependencies": ["charts"],
+  "tags": ["scope:infra", "type:tests"],
+  "targets": {
+    "lint": {
+      "command": "mise exec -- go -C images/caddy-tailscale/identitytest vet ./...",
+      "inputs": [
+        "default",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock"
+      ]
+    },
+    "format-check": {
+      "command": "mise exec -- gofmt -d images/caddy-tailscale/identitytest",
+      "inputs": [
+        "default",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock"
+      ]
+    },
+    "test": {
+      "command": "TS_DISABLE_PORTMAPPER=1 TS_NO_LOGS_NO_SUPPORT=1 mise exec -- go -C images/caddy-tailscale/identitytest test -vet=off -count=1 ./...",
+      "dependsOn": ["lint"],
+      "inputs": [
+        "default",
+        "{workspaceRoot}/images/caddy-tailscale/Dockerfile",
+        "{workspaceRoot}/charts/platform/**/*",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock"
+      ]
+    }
+  }
+}

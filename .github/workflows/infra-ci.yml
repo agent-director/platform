@@ -47,6 +47,16 @@ jobs:
           restore-keys: |
             nx-cache-${{ runner.os }}-
 
+      # Compiled packages only: the Go modules download in seconds, and a cache of them would be larger than this one.
+      # A step of its own, because the kind job restores the shared cache by its exact path list.
+      - name: Cache Go build results
+        uses: actions/cache@v6.1.0
+        with:
+          path: .cache/go/build
+          key: go-build-${{ runner.os }}-${{ hashFiles('images/caddy-tailscale/identitytest/go.sum', 'mise.lock') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
+
       - name: Set up project dependencies
         run: make setup
 

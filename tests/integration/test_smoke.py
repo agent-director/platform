@@ -754,6 +754,35 @@ def test_rendered_caddy_config_with_built_plugin_image(
     )
 
 
+def test_built_plugin_image_and_go_suite_use_the_same_versions(
+    integration_env: IntegrationEnvironment, chart_dir: str
+) -> None:
+    """The Go suite tests the ingress only if it compiles the modules the image runs."""
+    module = REPO_ROOT / "images/caddy-tailscale/identitytest/go.mod"
+    # Go refuses to build when a selected version differs from go.mod, so its text is enough.
+    suite = dict(
+        re.findall(r"^\t(\S+) (v\S+)", module.read_text(encoding="utf-8"), re.MULTILINE)
+    )
+    _, ingress = render_ingress(integration_env, chart_dir)
+    build_info = run_hardened(
+        ingress,
+        INGRESS_CONTAINER,
+        caddy_image(),
+        "build-info",
+        options=("--rm", "--network", "none", "--entrypoint", "/usr/bin/caddy"),
+    ).stdout
+    assert "\n=>\t" not in build_info, "the image replaces a module"
+    image = dict(re.findall(r"^dep\t(\S+)\t(v\S+)", build_info, re.MULTILINE))
+    names = (
+        "github.com/caddyserver/caddy/v2",
+        "github.com/tailscale/caddy-tailscale",
+        "tailscale.com",
+    )
+    assert {name: image[name] for name in names} == {
+        name: suite[name] for name in names
+    }
+
+
 CHAT_PATH = "/v1/chat/completions"
 LITELLM_CONFIG = (REPO_ROOT / "charts/platform/files/litellm_config.yaml").read_text(
     encoding="utf-8"

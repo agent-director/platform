@@ -951,13 +951,15 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "charts": "charts/project.json",
         "scripts": "tools/scripts/project.json",
         "repo-tests": "tests/project.json",
+        "caddy-plugin": "images/caddy-tailscale/identitytest/project.json",
     }
+    without_pytest = {"ui", "caddy-plugin"}
     basetemps: set[str] = set()
     for expected_name, rel_path in project_paths.items():
         proj = json.loads((ROOT / rel_path).read_text())
         assert proj["name"] == expected_name
         assert "apps/ui/node_modules" not in proj["$schema"]
-        if expected_name != "ui" and "test" in proj.get("targets", {}):
+        if expected_name not in without_pytest and "test" in proj.get("targets", {}):
             cmd = proj["targets"]["test"]["command"]
             assert "--no-sync" in cmd
             match = re.search(r"--basetemp=(\S+)", cmd)
@@ -1030,6 +1032,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "charts": "charts",
         "scripts": "tools/scripts",
         "repo-tests": "tests",
+        "caddy-plugin": "images/caddy-tailscale/identitytest",
     }
     targets = {
         name: json.loads((ROOT / path / "project.json").read_text())["targets"]
@@ -3424,3 +3427,128 @@ def test_checkov_kubernetes_passes_the_mock_manifests_and_fails_a_privileged_pod
         for check in report.get("results", {}).get("failed_checks", ())
     }
     assert "CKV_K8S_16" in failed_check_ids
+
+
+GO_SUITE = "images/caddy-tailscale/identitytest"
+CADDY_MODULE = "github.com/caddyserver/caddy/v2"
+CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
+
+
+def _go_suite_versions() -> dict[str, str]:
+    """The module versions that go.mod of the ingress plugin's Go suite requires."""
+    text = (ROOT / GO_SUITE / "go.mod").read_text()
+    return dict(re.findall(r"^\t(\S+) (v\S+)", text, re.MULTILINE))
+
+
+def test_go_is_locked_for_every_platform_and_keeps_its_caches_in_the_workspace() -> (
+    None
+):
+    entry = _assert_mise_tool_locked("go")
+    mise = tomllib.loads((ROOT / "mise.toml").read_text())
+    platforms = {f"platforms.{name}" for name in mise["settings"]["lockfile_platforms"]}
+    assert {key for key in entry if key.startswith("platforms.")} == platforms
+    for platform in platforms:
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", entry[platform]["checksum"])
+    env = mise["env"]
+    assert env["GOTOOLCHAIN"] == "local"
+    assert "-mod=readonly" in env["GOFLAGS"].split()
+    assert env["GOMODCACHE"] == "{{ config_root }}/.cache/go/mod"
+    assert env["GOCACHE"] == "{{ config_root }}/.cache/go/build"
+
+
+def test_the_go_suite_runs_in_nx_without_network_side_effects_or_stale_results() -> (
+    None
+):
+    project = json.loads((ROOT / GO_SUITE / "project.json").read_text())
+    assert project["tags"] == ["scope:infra", "type:tests"]
+    targets = project["targets"]
+    assert targets["lint"]["command"] == f"mise exec -- go -C {GO_SUITE} vet ./..."
+    assert targets["format-check"]["command"] == f"mise exec -- gofmt -d {GO_SUITE}"
+    # The lint target vets the suite; go test would vet every dependency a second time.
+    assert targets["test"]["command"] == (
+        "TS_DISABLE_PORTMAPPER=1 TS_NO_LOGS_NO_SUPPORT=1 "
+        f"mise exec -- go -C {GO_SUITE} test -vet=off -count=1 ./..."
+    )
+    # Run side by side, both would compile the same dependencies.
+    assert targets["test"]["dependsOn"] == ["lint"]
+    toolchain = {
+        "default",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock",
+    }
+    for target in ("lint", "format-check"):
+        assert set(targets[target]["inputs"]) == toolchain, target
+    assert set(targets["test"]["inputs"]) == toolchain | {
+        "{workspaceRoot}/images/caddy-tailscale/Dockerfile",
+        "{workspaceRoot}/charts/platform/**/*",
+    }
+
+
+def test_infra_ci_caches_go_build_results_apart_from_the_shared_cache() -> None:
+    workflow = _workflow("infra-ci.yml")
+    caches = [
+        step["with"]
+        for step in _uses(_steps(workflow, "scan-and-lint"), "actions/cache")
+    ]
+    go_caches = [cache for cache in caches if ".cache/go" in cache["path"]]
+    assert len(go_caches) == 1
+    assert go_caches[0]["path"] == ".cache/go/build"
+    key = go_caches[0]["key"]
+    assert f"hashFiles('{GO_SUITE}/go.sum', 'mise.lock')" in key
+
+    # actions/cache restores an entry only for the path list it was saved with.
+    shared = {
+        job: step["with"]["path"]
+        for job, _, step in _cache_steps("infra-ci.yml")
+        if step["with"]["key"].startswith("project-cache-")
+    }
+    assert set(shared) == {"scan-and-lint", "kind-integration"}
+    assert shared["scan-and-lint"] == shared["kind-integration"]
+
+
+def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
+    dockerfile = (ROOT / "images/caddy-tailscale/Dockerfile").read_text()
+    builder = re.search(r"^FROM caddy:(\S+)-builder@sha256:", dockerfile, re.MULTILINE)
+    plugin = re.search(r"^ARG CADDY_TAILSCALE_VERSION=(\S+)$", dockerfile, re.MULTILINE)
+    assert builder is not None and plugin is not None
+    versions = _go_suite_versions()
+    assert versions[CADDY_MODULE] == f"v{builder.group(1)}"
+    assert versions[CADDY_PLUGIN_MODULE] == plugin.group(1)
+
+
+def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
+    config = json.loads((ROOT / "renovate.json").read_text())
+    rules = config["packageRules"]
+    # A security update for one half of a pair is alone in its branch and must still be proposed.
+    assert config["vulnerabilityAlerts"]["minimumGroupSize"] == 1
+
+    def rules_for(name: str) -> list[dict[str, Any]]:
+        return [rule for rule in rules if name in rule.get("matchPackageNames", [])]
+
+    # The image takes tailscale.com from the plugin, so go mod tidy moves it here too.
+    assert "tailscale.com" in _go_suite_versions()
+    (tailscale,) = rules_for("tailscale.com")
+    assert tailscale["matchManagers"] == ["gomod"]
+    assert tailscale["enabled"] is False
+
+    def group_of(name: str) -> dict[str, Any]:
+        (rule,) = [rule for rule in rules_for(name) if "groupName" in rule]
+        assert rule["minimumGroupSize"] == 2, name
+        # A manager or file matcher would leave one half of the pair outside the group.
+        assert not {"matchManagers", "matchFileNames", "matchDatasources"} & set(rule)
+        return rule
+
+    plugin = group_of(CADDY_PLUGIN_MODULE)
+    # In go.mod a pseudo-version update has the type digest.
+    assert "matchUpdateTypes" not in plugin
+    # With 'pin', which the shared configuration sets, Renovate skips an outdated pseudo-version.
+    assert plugin["rangeStrategy"] == "replace"
+    cap = _renovate_pattern(plugin["allowedVersions"])
+    assert cap.search(_go_suite_versions()[CADDY_PLUGIN_MODULE])
+    assert cap.search("v1.0.0") and not cap.search("v2.0.0")
+
+    caddy = group_of("caddy")
+    assert caddy == group_of(CADDY_MODULE)
+    # A rebuilt builder image changes only its digest and has no counterpart in go.mod.
+    assert set(caddy["matchUpdateTypes"]) == {"major", "minor", "patch"}
+    assert caddy["groupName"] != plugin["groupName"]
