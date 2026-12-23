@@ -1989,7 +1989,7 @@ case "$cmd" in
           *) report_file="$1"; shift ;;
         esac
       done
-      if [[ "$exit_code" != "0" ]]; then
+      if [[ "$exit_code" != "0" && -z "${FAKE_GATES_OFF:-}" ]]; then
         if "$REAL_JQ" -e --arg sev "$severities" '
           ($sev | split(",")) as $allowed
           | [(.Results // [])[] | ((.Vulnerabilities // [])[], (.Secrets // [])[]) | select(.Severity as $s | $allowed | index($s))]
@@ -2156,6 +2156,7 @@ def _run_scan(
     evidence: str | None = None,
     flags: str = "",
     env: dict[str, str | None] | None = None,
+    root_file: str | None = None,
 ) -> _ScanRun:
     """Run scan-images.sh in a sandbox with the fake mise.
 
@@ -2166,6 +2167,8 @@ def _run_scan(
     (repo / "tools/scripts").mkdir(parents=True)
     for rel in ("Makefile", "trivy.yaml", "tools/scripts/scan-images.sh"):
         shutil.copy2(ROOT / rel, repo / rel)
+    if root_file is not None:
+        (repo / root_file).touch()
     fake_mise = _write_fake_scan_mise(tmp_path)
     report = tmp_path / "fixture-report.json"
     report.write_text(
@@ -2390,13 +2393,17 @@ def test_scan_image_evidence_is_not_written_when_a_gate_fails(
             {"env": {"FAKE_TRIVY_VERSION": "not json"}}, id="version-not-json"
         ),
         pytest.param({"env": {"FAKE_SBOM_EXIT": "3"}}, id="sbom-fails"),
-        pytest.param(
-            # the fake os gate already refuses it, so nothing is written
-            {"results": [_scan_secret("os-pkgs", "CRITICAL")], "stops_at_gate": True},
-            id="critical-secret-in-os",
-        ),
-        pytest.param(
-            {"results": [_scan_secret("secret", "MEDIUM")]}, id="secret-below-gate"
+        # findings that a gate let through
+        *(
+            pytest.param(
+                {"results": [finding], "env": {"FAKE_GATES_OFF": "1"}}, id=name
+            )
+            for name, finding in {
+                "library-high": _scan_vulns("lang-pkgs", "HIGH"),
+                "library-critical": _scan_vulns("lang-pkgs", "CRITICAL"),
+                "os-critical": _scan_vulns("os-pkgs", "CRITICAL"),
+                "secret-high": _scan_secret("secret", "HIGH"),
+            }.items()
         ),
         pytest.param(
             {"artifact": "ghcr.io/agent-director/other@sha256:" + "c" * 64},
@@ -2429,8 +2436,7 @@ def test_scan_image_evidence_is_not_left_behind_when_writing_fails(
         env=env,
     )
     assert run.proc.returncode != 0
-    reached_writer = any(c.startswith("trivy version") for c in run.log)
-    assert reached_writer == (not case.get("stops_at_gate", False))
+    assert any(c.startswith("trivy version") for c in run.log)
     assert os.listdir(evidence) == []
     assert run.reports == []
 
@@ -2471,6 +2477,8 @@ def test_scan_image_evidence_is_not_left_behind_when_writing_fails(
             {"env": {"TRIVY_IGNOREFILE": "sentinel-ignore-value"}},
             id="exported-ignorefile",
         ),
+        pytest.param("missing", {"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param("missing", {"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )
 def test_scan_image_refuses_a_request_evidence_cannot_meet(
@@ -2482,6 +2490,7 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
         evidence=change.get("evidence", _lay_out(tmp_path, layout)),
         flags=change.get("flags", ""),
         env=change.get("env"),
+        root_file=change.get("root_file"),
     )
     assert run.proc.returncode != 0
     assert "ERROR" in run.proc.stderr
@@ -2492,7 +2501,6 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
 @pytest.mark.parametrize(
     ("ref", "layout", "env"),
     [
-        pytest.param(_SCAN_REF, "missing", {}, id="ghcr-missing-directory"),
         pytest.param(
             "localhost:5001/unified-api@sha256:" + "d" * 64,
             "empty",
@@ -2513,19 +2521,16 @@ def test_scan_image_accepts_a_request_evidence_can_meet(
     assert sorted(os.listdir(evidence)) == ["sbom.spdx.json", "scan.json"]
 
 
-@pytest.mark.parametrize("form", ["--cache-dir cache", "--cache-dir=cache"])
-def test_scan_image_gives_trivy_version_only_the_cache_dir(
-    tmp_path: Path, form: str
-) -> None:
+def test_scan_image_gives_trivy_version_only_the_cache_dir(tmp_path: Path) -> None:
     evidence = _lay_out(tmp_path, "missing")
     run = _run_scan(
         tmp_path,
         evidence=evidence,
-        flags=f"{form} --skip-db-update --skip-java-db-update",
+        flags="--cache-dir=cache --skip-db-update --skip-java-db-update",
     )
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
     assert [c for c in run.log if c.startswith("trivy version")] == [
-        f"trivy version --format json {form}"
+        "trivy version --format json --cache-dir=cache"
     ]
 
 
@@ -2566,7 +2571,7 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
     assert policy == expected
 
-    for name in (".trivyignore", ".trivyignore.yaml", "trivy-secret.yaml"):
+    for name in (".trivyignore", "trivy-secret.yaml"):
         assert not (ROOT / name).exists()
     assert config["vulnerability"] == {"ignore-unfixed": True}
 

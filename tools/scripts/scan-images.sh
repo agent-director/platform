@@ -41,6 +41,10 @@ check_evidence_request() {
             *) evidence_error "scan evidence does not support the exported variable $name" ;;
         esac
     done
+    # Trivy loads these from the working directory without a flag.
+    for name in .trivyignore trivy-secret.yaml; do
+        [[ ! -e "$name" && ! -L "$name" ]] || evidence_error "scan evidence does not support the file $name"
+    done
     cache_flags=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
