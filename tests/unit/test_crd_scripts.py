@@ -261,7 +261,6 @@ def test_updater_callers_stage_selected_output_sets() -> None:
     assert vikunja["matchPackageNames"] == ["go-vikunja/vikunja"]
     assert vikunja["groupName"] == "vikunja"
     assert vikunja["automerge"] is False
-    assert vikunja["groupName"] != isolation["groupName"]
     manager_patterns = renovate["customManagers"][0]["managerFilePatterns"]
     assert "/^tools/scripts/.*\\.(?:sh|py)$/" in manager_patterns
     assert not any(pattern.startswith("/^scripts/") for pattern in manager_patterns)

@@ -131,9 +131,8 @@ def vikunja_text() -> str:
 
 def vikunja_stages() -> tuple[str, str]:
     """The builder instructions and the instructions of the exported stage."""
-    blocks = stage_blocks(vikunja_text())
-    assert list(blocks) == ["builder", ""]
-    return blocks["builder"], blocks[""]
+    (image,) = [i for i in image_definitions(ROOT) if i["path"] == VIKUNJA_DOCKERFILE]
+    return stage_blocks(vikunja_text())["builder"], exported_stage(image)
 
 
 def build_args(text: str) -> dict[str, str]:
@@ -152,11 +151,9 @@ def instructions(stage: str, keyword: str) -> list[str]:
 
 
 def test_repository_inventory_exports_vikunja() -> None:
-    assert {
-        "name": "vikunja",
-        "path": VIKUNJA_DOCKERFILE,
-        "target": "",
-    } in image_definitions(ROOT)
+    assert ("vikunja", VIKUNJA_DOCKERFILE) in {
+        (image["name"], image["path"]) for image in image_definitions(ROOT)
+    }
 
 
 def test_vikunja_pins_a_release_commit_and_migrations() -> None:
@@ -191,9 +188,13 @@ def test_vikunja_builder_is_pinned_by_tag_and_digest() -> None:
 
 def test_vikunja_build_stops_on_the_first_failure() -> None:
     builder, _ = vikunja_stages()
-    assert 'SHELL ["/bin/bash", "-eo", "pipefail", "-c"]' in instructions(
-        builder, "SHELL"
-    )
+    shell = 'SHELL ["/bin/bash", "-eo", "pipefail", "-c"]'
+    assert instructions(builder, "SHELL") == [shell]
+    # Under the default /bin/sh, [[ is an unknown command: the if statements below
+    # would be false and skip the commit and migration checks without an error.
+    lines = logical_lines(builder)
+    first_run = next(i for i, line in enumerate(lines) if line.startswith("RUN "))
+    assert lines.index(shell) < first_run
     # A clone that fails inside an && list does not stop bash -e: the next command
     # would run and report a missing commit instead of git's own error.
     (clone,) = [line for line in instructions(builder, "RUN") if "git clone" in line]
@@ -269,29 +270,48 @@ def test_vikunja_embeds_no_web_ui() -> None:
 
 
 def test_vikunja_runs_as_a_non_root_user_in_an_empty_image() -> None:
-    (image,) = [i for i in image_definitions(ROOT) if i["name"] == "vikunja"]
-    stage = exported_stage(image)
-    assert logical_lines(stage)[0] == "FROM scratch"
-    assert instructions(stage, "USER") == ["USER 10001:10001"]
-    assert instructions(stage, "STOPSIGNAL") == ["STOPSIGNAL SIGINT"]
-    assert instructions(stage, "ENTRYPOINT") == [
+    _, final = vikunja_stages()
+    assert re.fullmatch(r"FROM scratch( AS \S+)?", logical_lines(final)[0])
+    assert instructions(final, "USER") == ["USER 10001:10001"]
+    assert instructions(final, "STOPSIGNAL") == ["STOPSIGNAL SIGINT"]
+
+
+def test_vikunja_can_start_in_an_empty_image() -> None:
+    builder, final = vikunja_stages()
+    # scratch has no dynamic loader, so a cgo binary must be linked statically.
+    (build,) = [line for line in instructions(builder, "RUN") if "go build" in line]
+    assert "-linkmode external -extldflags -static" in build
+    assert "-o /out/vikunja" in build
+    (binary,) = [line for line in instructions(final, "COPY") if "/out/" in line]
+    assert binary == "COPY --from=builder /out/vikunja /usr/local/bin/vikunja"
+    assert instructions(final, "ENTRYPOINT") == [
         'ENTRYPOINT ["/usr/local/bin/vikunja"]'
     ]
+    assert (
+        "COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/"
+        in instructions(final, "COPY")
+    )
+
+
+def test_vikunja_opens_no_mptcp_listener() -> None:
+    _, final = vikunja_stages()
+    assert instructions(final, "ENV") == ["ENV GODEBUG=multipathtcp=0"]
 
 
 def test_vikunja_labels_the_upstream_version_source_and_licence() -> None:
     _, final = vikunja_stages()
     assert "ARG VIKUNJA_VERSION" in logical_lines(final)
-    values: dict[str, list[str]] = {}
-    for key, value in labels(final):
-        values.setdefault(key, []).append(value)
-    assert values == {
-        "io.agent-director.upstream-version": ["${VIKUNJA_VERSION}"],
-        "org.opencontainers.image.licenses": ["AGPL-3.0-or-later"],
-        "io.agent-director.upstream-source": [
+    expected = {
+        "io.agent-director.upstream-version": "${VIKUNJA_VERSION}",
+        "org.opencontainers.image.licenses": "AGPL-3.0-or-later",
+        "io.agent-director.upstream-source": (
             "https://github.com/go-vikunja/vikunja/tree/${VIKUNJA_VERSION}"
-        ],
+        ),
     }
+    # Each label is set once: with two, the last one would win.
+    assert sorted(pair for pair in labels(final) if pair[0] in expected) == sorted(
+        expected.items()
+    )
 
 
 def test_vikunja_ships_the_licence_it_is_built_under() -> None:

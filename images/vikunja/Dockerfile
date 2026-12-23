@@ -29,7 +29,9 @@ RUN ids="$(find pkg/migration -maxdepth 1 -name '*.go' -printf '%f\n' | grep -E 
     fi
 # go:embed needs at least one file; without index.html no web UI can be served.
 # No -trimpath and no VCS stamping: both hide the release version from vulnerability scanners.
-RUN mkdir -p frontend/dist && touch frontend/dist/.api-only && \
+# The cache mounts keep about 1 GB of Go caches out of the layer that CI exports to its build cache.
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p frontend/dist && touch frontend/dist/.api-only && \
     CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -tags osusergo,netgo,sqlite_omit_load_extension \
       -ldflags "-s -w -linkmode external -extldflags -static -X code.vikunja.io/api/pkg/version.Version=${VIKUNJA_VERSION}" \
       -o /out/vikunja .
@@ -43,6 +45,9 @@ COPY --from=builder /build/LICENSE /licenses/vikunja/LICENSE
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=builder /out/vikunja /usr/local/bin/vikunja
+# Upstream's image sets this to mitigate CVE-2026-98432, a use-after-free in the kernel's IPv4 TCP
+# code, by not opening MPTCP listeners. Remove it when upstream does.
+ENV GODEBUG=multipathtcp=0
 USER 10001:10001
 STOPSIGNAL SIGINT
 EXPOSE 3456
