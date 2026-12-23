@@ -115,8 +115,18 @@ before Kubernetes restarts it, so give `--timeout` at least that long.
   inside its `:8080` listener, and must not mention `/ready` anywhere else, or rendering
   fails. Copy the block from `values.yaml`; only white space and whole comment lines may
   differ. Many other forms would make the pod Ready without a tailnet.
+- An overridden `caddyConfig` must also contain the line `bind tailscale/<node>` for this
+  pod's node name (`caddyTailscale.hostname`, or the generated name), or rendering fails:
+  a site that binds another node is never served where `/ready` calls it.
 - An override with `auto_https disable_redirects` closes port 80, which `/ready` calls, so
   the pod never becomes Ready.
+
+Upgrade note: an installation that sets its own `caddyConfig` fails to upgrade with one of
+the errors above until the override has the `/ready` block and the `bind` line; add them,
+then upgrade again. `helm upgrade --reuse-values` from an earlier chart version fails for
+every installation, because it carries over that release's `caddyConfig`, which has no
+`/ready` block. Use `--reset-then-reuse-values` (Helm 3.14 or later) or pass a values file
+instead.
 
 A change to `adminAllowlist` restarts the `unified-api` pods through the
 `checksum/admin-allowlist` annotation, because a running API otherwise picks up the new

@@ -12,17 +12,17 @@ The API currently proxies model requests and manages its existing configuration 
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
-| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), the release CLI (`release.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`). |
+| `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), the release CLI (`release.py`), container vulnerability scanning (`scan-images.sh`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`) with a disposable tailnet for the ingress (`mock_tailnet.py`). |
 | `tools/toolkit-template/` | Copier template for toolkit repositories (see [Toolkit template](#toolkit-template)), its Nx `e2e` target and its negative definition samples. Not a workspace member. |
 | `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles) and `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts). |
-| `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member or upstream project. |
+| `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member or upstream project, and the Go suite for the ingress plugin (`images/caddy-tailscale/identitytest/`). |
 | `tests/` | Cross-cutting repository contract unit tests (`tests/unit/`) and live kind integration suite (`tests/integration/`). |
 
 See [architecture.md](architecture.md) for workspace boundaries, import enforcement, and current runtime limitations.
 
 ## Toolchain and dependencies
 
-`mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire` via `github:redhat-et/ripwire`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 8 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
+`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 9 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
 
 From the checkout root:
 
@@ -68,7 +68,9 @@ make test-integration
 make teardown
 ```
 
-You can also pass an explicit `CLUSTER_NAME=<unique-name>` when running multiple clusters concurrently. Creation uses a worktree-local kubeconfig under `.cache/clusters/<name>/kubeconfig`. Integration builds and loads the exported images, deploys the selected profile, and uses fixture-owned loopback forwards with dynamically selected ports. The Temporal CLI dev server runs **inside kind** behind a Service.
+You can also pass an explicit `CLUSTER_NAME=<unique-name>` when running multiple clusters concurrently. Creation uses a worktree-local kubeconfig under `.cache/clusters/<name>/kubeconfig`. Integration builds and loads the exported images, deploys the selected profile, and uses fixture-owned loopback forwards with dynamically selected ports. The default `PROFILE=kind` runs the Temporal CLI dev server **inside kind** behind a Service. CI runs `PROFILE=full`, with the full Temporal server.
+
+The suite also deploys the Tailscale ingress and connects it to a disposable tailnet in the same cluster, so it needs no Tailscale account. `make deploy MOCK_TAILNET=true` does the same without the tests. See [CONTRIBUTING.md](CONTRIBUTING.md#using-the-ingress-locally).
 
 `make test-integration` builds the images from the working tree by default. `IMAGE_SOURCE=local` reuses images that are already in the local Docker store. `IMAGE_SOURCE=registry` runs the images of a release instead: it pulls `ghcr.io/agent-director/<name>@<digest>` for every `name<TAB>digest` line of `IMAGE_DIGESTS_FILE`, and it needs `IMAGE_TAG=X.Y.Z`. It pulls for `IMAGE_PLATFORM` (`linux/amd64` by default, or `linux/arm64`), loads the images into kind, and never reads `GH_PAT` or `GITHUB_TOKEN`. The release workflow uses this mode. See [tests/README.md](tests/README.md).
 
@@ -103,4 +105,4 @@ Use `gh:agent-director/platform` instead of the SSH URL for anonymous access, an
 
 Project-local tool caches, Nx task cache (`.cache/nx`), Ripwire cache (`.cache/ripwire/`), and cluster state live under `.cache/`; `.venv` and `apps/ui/.next` remain separate. Tracked `.schemas/` and CRDs are versioned validation inputs.
 
-Security gates include Betterleaks secret detection (`make scan-secrets`), Trivy misconfiguration and vulnerability scanning (`make scan-iac` and `make scan-local`), KubeLinter (`make lint-kubernetes`), Kubeconform schema validation (`make check-schema`), and Checkov (`make lint-checkov`). Both charts enforce strict `values.schema.json` input contracts, and Checkov evaluates `charts/platform` (default and `values-kind.yaml` profiles) and `charts/agent-substrate` with zero `skip-path` exclusions.
+Security gates include Betterleaks secret detection (`make scan-secrets`), Trivy misconfiguration and vulnerability scanning (`make scan-iac`, `make scan-local`, and `make scan-mock-images` for the mock tailnet's images), KubeLinter (`make lint-kubernetes`), Kubeconform schema validation (`make check-schema`), and Checkov (`make lint-checkov`). Both charts enforce strict `values.schema.json` input contracts, and Checkov evaluates `charts/platform` (default and `values-kind.yaml` profiles) and `charts/agent-substrate` with zero `skip-path` exclusions.

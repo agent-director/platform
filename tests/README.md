@@ -14,8 +14,16 @@ Unit tests are organized across four workspace test roots configured in root `py
 - `apps/core/tests/unit/`: Unified API (`test_unified_api.py`), Temporal worker/workflows (`test_orchestrator.py`) and `temporalio.worker.Replayer` determinism history fixtures (`apps/core/tests/unit/fixtures/`), and `director` CLI (`test_cli.py`).
 - `apps/sandbox-exec/tests/unit/`: Robyn in-sandbox execution daemon and constant-time Bearer token auth boundary (`test_daemon.py`).
 - `libs/contracts/tests/unit/`: Shared Pydantic v2 contract schemas and round-trip JSON schema serialization (`test_contracts.py`), toolkit definition models, secret guard and endpoint URL rules (`test_definitions.py`), the definition validator CLI over good and bad fixture trees (`test_validate.py`), JSON Schema export and the committed schemas (`test_schema_export.py`), the route manifest's invariants, the error conventions and the validation detail text (`test_manifest.py`), the assembled OpenAPI document, its committed snapshot and the self-contained schema files (`test_openapi_export.py`), and a pinned table of every exported field and of the refused credential names, which fails when a field's type, limits, enum values or required status, or one of those names, changes (`test_schema_stability.py`).
-- `tests/unit/`: Cross-cutting repository contracts including static AST import boundaries, per-package `pyproject.toml` dependency hermeticity, Nx project-graph layering, and route manifest ↔ MSW handler alignment and the served OpenAPI paths (`test_module_boundaries.py`), lifecycle script safety/failure cleanup (`test_scripts.py`, `test_crd_scripts.py`), Helm chart rendering/profiles, `values.schema.json` contract tests (`test_chart_contracts.py`), ingress, and OLM/substrate schemas (`test_images.py`, `test_ingress.py`, `test_olm_schemas.py`, `test_database_fixtures.py`, `test_substrate_log_safety.py`), Checkov/Betterleaks/scanner/hook/Nx positive controls (`test_security_gates.py`), the third-party image inventory's format and its parity with the charts (`test_image_inventory.py`), and the Renovate rules that update it (`test_crd_scripts.py`), the toolkit template's pins against `uv.lock` and `mise.lock`, the Renovate managers that read them, its reserved project names and its publish guard (`test_toolkit_template.py`), and the schema publishing workflow's concurrency group and main-only deploy (`test_publish_definition_schemas_workflow.py`).
+- `tests/unit/`: Cross-cutting repository contracts including static AST import boundaries, per-package `pyproject.toml` dependency hermeticity, Nx project-graph layering, and route manifest ↔ MSW handler alignment and the served OpenAPI paths (`test_module_boundaries.py`), lifecycle script safety/failure cleanup (`test_scripts.py`, `test_crd_scripts.py`), Helm chart rendering/profiles, `values.schema.json` contract tests (`test_chart_contracts.py`), ingress, and OLM/substrate schemas (`test_images.py`, `test_ingress.py`, `test_olm_schemas.py`, `test_database_fixtures.py`, `test_substrate_log_safety.py`), Checkov/Betterleaks/scanner/hook/Nx positive controls (`test_security_gates.py`), the third-party image inventory's format and its parity with the charts (`test_image_inventory.py`), and the Renovate rules that update it (`test_crd_scripts.py`), the toolkit template's pins against `uv.lock` and `mise.lock`, the Renovate managers that read them, its reserved project names and its publish guard (`test_toolkit_template.py`), the schema publishing workflow's concurrency group and main-only deploy (`test_publish_definition_schemas_workflow.py`), the mock tailnet's script and manifests (`test_mock_tailnet.py`), the Docker flags that integration tests derive from a chart workload (`test_container_security.py`), and the [coverage guard](#coverage-guard) (`test_integration_coverage.py`).
 - Release tests in `tests/unit/`: `release.py` over fixture trees and throwaway git repositories (`test_release.py`), the lockstep version of every discovered version file (`test_version_parity.py`), and contracts for first-party image tags and labels, the integration registry mode, the release, build and scan workflows, and the commands in CONTRIBUTING.md (`test_release_contracts.py`). The workflow tests run the steps that hold an App token under stubs and assert that the token reaches no output, log, file or argument. They use stubs and fake runners in place of GitHub and the registry.
+
+### Ingress plugin suite
+
+`images/caddy-tailscale/identitytest/` is a Go module that tests the Tailscale plugin of the ingress image without a cluster. One process runs a fake control server (Tailscale's `testcontrol`), Caddy with the plugin, and the client nodes. The identity directives come from the rendered chart, so a change in `charts/platform` is tested too.
+
+It checks the exact headers that reach the upstream: a person's login and tailnet arrive, forged `Tailscale-*` headers are replaced, and a tagged node gets 401. The suite does not test network access rules or the WAF. The [mock tailnet](#mock-tailnet) does.
+
+`make test` and `make nx-ci` run it as the Nx project `caddy-plugin`. `make pytest-unit` does not. The plugin and Caddy versions in its `go.mod` must equal those in `images/caddy-tailscale/Dockerfile`: a unit test compares the files, and an integration test compares them with the built image. See [CONTRIBUTING.md](../CONTRIBUTING.md#ingress-plugin-suite) for the commands and the Go toolchain.
 
 ### Regenerating Replayer history fixtures
 
@@ -41,7 +49,7 @@ make test-integration
 make teardown
 ```
 
-Integration consumes an existing selected cluster; it does not create or destroy one itself. Creation/deletion use a dedicated `.cache/clusters/<name>/kubeconfig`, bind the API server strictly to `127.0.0.1`, and verify worktree ownership.
+Integration consumes an existing selected cluster; it does not create or destroy one itself. It always deploys the platform with `MOCK_TAILNET=true` (see [Mock tailnet](#mock-tailnet)). Creation/deletion use a dedicated `.cache/clusters/<name>/kubeconfig`, bind the API server strictly to `127.0.0.1`, and verify worktree ownership.
 
 `IMAGE_SOURCE` chooses where the images come from:
 
@@ -49,20 +57,104 @@ Integration consumes an existing selected cluster; it does not create or destroy
 - `local` reuses images that are already in the local Docker store. `BUILD_IMAGES=false` means the same.
 - `registry` runs released images. It needs `IMAGE_DIGESTS_FILE`, a file of `name<TAB>sha256:<digest>` lines that names every discovered image exactly once, and `IMAGE_TAG=X.Y.Z`. It pulls `$IMAGE_REGISTRY/<name>@<digest>` for `IMAGE_PLATFORM` (`IMAGE_REGISTRY` defaults to `ghcr.io/agent-director`, and `IMAGE_PLATFORM` to `linux/amd64`; `linux/arm64` is the other value). It reads the expected config digest from the registry with `crane manifest`, tags the pulled image locally, and loads it into kind. It never reads `GH_PAT` or `GITHUB_TOKEN`, so no in-cluster pull secret is created. Every input is checked before any cluster work starts.
 
-After the suite passes, the script writes `.cache/integration/exercised-images.tsv`, one `name<TAB>exercised|not-exercised` line per discovered image. `release.py exercised` builds it from the pods that ran, the node image lists and the `CADDY_IMAGE` used by the tests. In registry mode it also requires every running image's config digest to match the expected one. An image whose pods are gone when the snapshot is taken reads as not exercised. The release notes list those images.
+After the suite passes, the script writes `.cache/integration/exercised-images.tsv`, one `name<TAB>exercised|not-exercised` line per discovered image. `release.py exercised` builds it from the pods in the cluster and the node image lists. An image counts only when one of its containers is running or ended with exit code 0. Pods in the namespace `mock-tailnet` do not count, because they use the ingress image as a test tool. In registry mode it also requires every running image's config digest to match the expected one. An image whose pods are gone when the snapshot is taken reads as not exercised. The release notes list the images that were not exercised. The run fails when such an image has no [exemption](#exemptions), and when an exempt image did run.
 
-The default `kind` profile runs the pinned Temporal CLI dev server **inside Kubernetes**. Session fixtures own random loopback forwards, wait for functional readiness and clean only their own children on success, failure and interruption.
+`PROFILE` chooses the Temporal deployment. Local runs default to `kind`, which runs the pinned Temporal CLI dev server **inside Kubernetes**. CI runs `PROFILE=full`, the chart's default with the full Temporal server, in `infra-ci.yml` and in the `verify` job of `release-promote.yml`. To run what CI runs, use a new cluster, because no test covers a change of profile on an existing one:
+
+```sh
+make cluster-up CLUSTER_NAME=platform-full
+make test-integration CLUSTER_NAME=platform-full PROFILE=full
+make teardown CLUSTER_NAME=platform-full
+```
+
+Session fixtures own random loopback forwards, wait for functional readiness and clean only their own children on success, failure and interruption.
 
 The successful read-only database readiness connection is retained until session teardown. Each SQL test gets its own scoped forward within the shared signal-aware session registry: libpq TLS connection closure can terminate a shared kubectl tunnel ([upstream issue](https://github.com/kubernetes/kubectl/issues/1746)).
 
-Coverage includes authenticated database queries, real Temporal SDK execution against the deployed worker, API health, standalone frontend rendering/static assets, deployment discovery, validated substrate TLS identity, `objectstore-plugin` native sidecar status, `ateapi` `:9091` `/healthz`+`/readyz` probes, `ate.dev/v1` CRD serving and `ValidatingAdmissionPolicy` enforcement (invalid/valid `gvisor` and `microvm`), live `helm template --dry-run=server` lookup contracts (positive `v1` CRD check, retained chart-managed TLS Secret reuse, and `tls.existingBundleSecret` checksum/missing-key/obsolete-`actorIdentityJWTProvider` guards), `rustfs-bucket-init` snapshot bucket creation, `ateapi` PostgreSQL pool-cap compliance (`poolMaxConns + 6`), and `atecontroller` readiness without panics or restarts (accepting `ListWorkers` retry warnings under chart-managed TLS).
+Coverage includes authenticated database queries, real Temporal SDK execution against the deployed worker, API health, standalone frontend rendering/static assets, deployment discovery, validated substrate TLS identity, `objectstore-plugin` native sidecar status, `ateapi` `:9091` `/healthz`+`/readyz` probes, `ate.dev/v1` CRD serving and `ValidatingAdmissionPolicy` enforcement (invalid/valid `gvisor` and `microvm`), live `helm template --dry-run=server` lookup contracts (positive `v1` CRD check, retained chart-managed TLS Secret reuse, and `tls.existingBundleSecret` checksum/missing-key/obsolete-`actorIdentityJWTProvider` guards), `rustfs-bucket-init` snapshot bucket creation, `ateapi` PostgreSQL pool-cap compliance (`poolMaxConns + 6`), `atecontroller` readiness without panics or restarts (accepting `ListWorkers` retry warnings under chart-managed TLS), and identity, access, the WAF and readiness through the deployed ingress (`test_ingress_identity.py`).
+
+A test that starts a first-party image with Docker calls `run_hardened` (`tests/integration/container_security.py`). It applies the security settings and writable mounts of the image's workload in the chart, so an image that cannot start in the pod also fails here. A unit test rejects any other way to start a container in `tests/integration/`.
 
 Unit contract coverage in `tests/unit/test_chart_contracts.py` also verifies the `objectstore-plugin` sidecar, `:9091` probes, `v1`-only CRDs, `ValidatingAdmissionPolicy` toggle, snapshot-bucket parity, `poolMaxConns` cap/validation, opt-in `otel.egress` NetworkPolicy guards, and OpenShift SNO portability.
+
+## Mock tailnet
+
+`charts/platform/values-kind.yaml` leaves the Tailscale ingress off. `MOCK_TAILNET=true` turns it on and connects it to a disposable tailnet in the same cluster. No Tailscale account or key is needed. `make test-integration` always sets it. [CONTRIBUTING.md](../CONTRIBUTING.md#using-the-ingress-locally) shows how to use it with `make deploy`.
+
+`tools/scripts/mock_tailnet.py` installs the mock from the files in `tests/integration/tailnet/`:
+
+- The namespace `mock-tailnet` holds [Headscale](https://headscale.net), an open source control server, and one client pod. The client pod runs the platform's own Caddy image and holds one tailnet node per test identity.
+- The ingress is the chart's own Deployment, with its shipped NetworkPolicies. `values.yaml` in that directory sets its control server, key and certificate. One extra NetworkPolicy lets it reach Headscale and the client pod.
+- The auth keys are valid only for this Headscale. The certificate for `ingress.kind.test.ts.net` comes from a test CA whose private key is never stored.
+
+Each port of the client pod sends requests as one identity:
+
+| Port | Requests arrive as |
+|---|---|
+| 9001 | `admin@kind.test`, who is in the admin allowlist |
+| 9002 | `member@kind.test`, a user without admin rights |
+| 9003 | `outsider@kind.test`, whom the tailnet policy gives no access to the ingress |
+| 9004 | a device tagged `tag:ci-client`, which has no user |
+| 9005 | nobody: straight to the API, around the ingress. The API's NetworkPolicy must block it |
+| 9006 | nobody: straight to Headscale. It shows that the pod can reach other pods at all |
+
+When a deploy or a test cannot reach the ingress, it prints the pod states, the tailnet nodes and the logs of Headscale, the client pod and the ingress.
+
+### What the mock does not prove
+
+- **Relay traffic.** The nodes always connect to each other directly over UDP. The fallback through relay servers, which real tailnets use when a firewall blocks direct connections, is never used here.
+- **Certificates issued by Tailscale.** Headscale cannot issue them, so the ingress serves the test certificate from `caddyTailscale.tls.secretName`.
+- **A real tailnet.** Headscale is a separate implementation of the control server, and its behavior can differ from Tailscale's.
+- **Different Tailscale versions.** The client and the ingress run the same image, so they always have the same version.
+
+### Adding a test identity
+
+An access case that needs other rights gets its own identity. Do not change the policy during a test run. These steps add the identity `viewer`:
+
+1. Add an `Identity` with a free port to `IDENTITIES` in `tools/scripts/mock_tailnet.py`. Give it a `tag` if it is a device and not a user. Nodes are found by the start of their name, so the name must not begin with the name of another identity or with `ingress`, and none of those may begin with it.
+2. In `tests/integration/tailnet/client.Caddyfile`, add the node `viewer` with `auth_key {env.KEY_VIEWER}` to the `tailscale` block, and a listener on the port with `import ingress_as viewer`. Keep the order of `IDENTITIES`.
+3. In `tests/integration/tailnet/client.yaml`, add the variable `KEY_VIEWER` from the key of the same name in the Secret `tailnet-client-keys`.
+4. In `tests/integration/tailnet/policy.hujson`, add the login `viewer@kind.test` to `group:agent-director-users`, or the tag to `tagOwners` and to the `src` of the grant with `ip`. An identity that must not reach the ingress goes into `WITHOUT_ACCESS` in `tests/integration/tailnet_client.py` instead. An application capability is a separate grant with `app` and without `ip`.
+5. Add the port to the table above, and to `print_mock_usage` in `tools/scripts/deploy.sh` if it is useful by hand.
+
+`test_mock_tailnet.py` fails when these files disagree. A test then sends requests with `ingress_client("viewer")`. The next deploy with `MOCK_TAILNET=true` creates the user and the key and restarts what reads them, so an existing cluster needs only this:
+
+```sh
+make deploy MOCK_TAILNET=true
+make pytest-integration PYTEST_ARGS="-k ingress_identity"
+```
+
+## Coverage guard
+
+The integration cluster must run what the charts deploy by default. Two checks enforce this. Both read `tests/integration/coverage-exemptions.toml`.
+
+- **Objects.** `tests/unit/test_integration_coverage.py` needs no cluster and runs with the unit tests. It renders each chart in `charts/` twice: with its defaults, and with the options that `test-integration.sh` and `deploy.sh` pass to Helm for the profile in `infra-ci.yml`.
+- **Images.** The integration run fails when a first-party image did not run. See `exercised-images.tsv` under [Kind integration](#kind-integration).
+
+The object check compares the kind and name of every object. For objects in both renders it also compares these parts: replicas, container names, images (without the tag for first-party images), commands, probes, security contexts, service accounts, host settings, NetworkPolicies, Service types and RBAC rules. Other parts, such as environment variables and resource requests, may differ.
+
+| Failure | What to do |
+|---|---|
+| A chart is never installed | Install it in `deploy.sh`. |
+| An object is deployed by default but not in the integration run | Turn it on for integration, in `values-kind.yaml` or in the options of `deploy.sh`. Exempt it only if kind cannot run it. |
+| An object exists only in the integration run | Deploy it by default, or create it outside the chart, as the mock tailnet does. It cannot be exempted. |
+| An object differs between the two renders | Change the chart's default, or remove the integration override. A difference cannot be exempted. |
+| An exemption no longer applies | Remove the entry. |
+
+The guard has two limits:
+
+- It sees only what the charts deploy **by default**. It does not notice a workload behind a value that is off by default, or one that only a private values file turns on. Such a workload needs its own integration test.
+- It proves that something runs, not that a test checks its behavior.
+
+### Exemptions
+
+An entry in `tests/integration/coverage-exemptions.toml` is a known gap. `[[image]]` entries have a `name`, and `[[object]]` entries have a `kind` and a `name`. Every entry also needs a `reason` and an `owner`, the number of the open item in the maintainers' roadmap that removes the entry, such as `2.1`. The roadmap is not in this repository, so ask a maintainer for the number. Entries with a missing or unknown field are errors.
 
 ## Enforcement and positive controls
 
 - `make typecheck`: locked Pyrefly over Python code and TypeScript typechecking for the frontend.
 - `make format`: pinned Prek formatting only.
 - `make lint`: all pre-commit hooks running in two parallel priority tiers (`0` autofixers/materializers, `1` formatters, linters, and parallel unit tests).
-- `make lint-kubernetes`, `make check-schema`, `make lint-checkov`: rendered profile validation against KubeLinter, Kubeconform (`.schemas/`), and Checkov.
+- `make lint-kubernetes`, `make check-schema`, `make lint-checkov`: rendered profile validation against KubeLinter, Kubeconform (`.schemas/`), and Checkov. They also check the mock tailnet's manifests.
 - `make scan-secrets`, `make scan-iac`, `make scan-local`: Betterleaks (`git` mode) and Trivy IaC/image enforcement.
+- `make scan-mock-images`: Trivy scan of the mock tailnet's third-party images, with the thresholds of the repository's own images.

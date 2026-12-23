@@ -72,11 +72,11 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
-- `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s, cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
+- `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
-Root `mise.toml` and `mise.lock` select the toolchain (including `biome` and `ripwire`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
+Root `mise.toml` and `mise.lock` select the toolchain (including `biome`, `go` and `ripwire`). Static import and dependency boundaries between Python workspace packages are enforced by Ruff `TID251` (`banned-api`) and `tests/unit/test_module_boundaries.py`.
 
 ## Tooling & Execution
 
@@ -96,6 +96,23 @@ Use `pnpm` from the repository root (`package.json`, `pnpm-workspace.yaml`, and 
 ### Running Tests
 
 We strictly separate our tests across co-located package unit suites (`apps/core/tests/unit/`, `apps/sandbox-exec/tests/unit/`, `libs/contracts/tests/unit/`), cross-cutting repository contract tests (`tests/unit/`), and live cluster integration tests (`tests/integration/`). See [`tests/README.md`](tests/README.md) for the full testing contract and instructions on how to run them locally and in CI.
+
+### Ingress plugin suite
+
+The Go suite in `images/caddy-tailscale/identitytest/` tests the Tailscale plugin of the ingress image without a cluster. [`tests/README.md`](tests/README.md#ingress-plugin-suite) says what it checks. Run it with its lint and format checks:
+
+```sh
+mise exec -- pnpm exec nx run-many -t lint,format-check,test --projects=caddy-plugin
+```
+
+To run one case, call Go directly. The suite refuses to start without the two variables, which keep it from asking your router for a port mapping and from uploading logs:
+
+```sh
+TS_DISABLE_PORTMAPPER=1 TS_NO_LOGS_NO_SUPPORT=1 mise exec -- \
+    go -C images/caddy-tailscale/identitytest test -count=1 -v -run 'TestIdentity/tagged' ./...
+```
+
+`make setup` installs the Go version from `mise.toml`. Go never downloads another toolchain (`GOTOOLCHAIN=local`). The first run of the suite, also through `make test`, `make nx-ci` or `make nx-affected`, downloads the Go modules from `proxy.golang.org` and compiles them. On an Apple silicon Mac limited to four CPUs that took about two minutes, and it uses about 3 GB under `.cache/go`. Later runs take seconds. An outbound firewall such as LuLu may ask about the new `go` binary. Allow it, or the download fails.
 
 ## Cutting a release
 
@@ -182,7 +199,7 @@ mise exec -- uv run --no-project tools/scripts/release.py suggest
 
    It has three jobs.
    - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies an attestation for that digest and image name. The attestation must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, and its source commit must be the release commit or a later first-parent commit of `main`.
-   - `verify` checks the image plan against the registry again. It then rescans every digest with a freshly downloaded vulnerability database at the full thresholds, using the policy of the workflow ref, and records the scan time. Only after the last scan does it check out the release commit. It starts a kind cluster, pulls the images by digest, loads them with `kind load`, and runs the integration suite. It rebuilds nothing. The release commit's own scripts and charts run here, because they are part of what is released.
+   - `verify` checks the image plan against the registry again. It then rescans every digest with a freshly downloaded vulnerability database at the full thresholds, using the policy of the workflow ref, and records the scan time. Only after the last scan does it check out the release commit. It starts a kind cluster, pulls the images by digest, loads them with `kind load`, and runs the integration suite with `PROFILE=full`. It rebuilds nothing. The release commit's own scripts and charts run here, because they are part of what is released.
    - `promote` waits for approval of the `release` environment. Approve it within 24 hours of the scan, or the run refuses. It then reads the digests and attestations again, tags each digest `X.Y.Z` (the substrate images also get `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`), writes the release notes, and creates the tag `vX.Y.Z` and the GitHub Release on the release commit with the release App's token. It checks that the tag points at the release commit. A Release is marked Latest only when its version is the highest `v*` tag.
 
    If an image or attestation is missing, `resolve` adds a one-line hint from `release.py build-status` to the run summary. The hint is not a gate.
@@ -310,8 +327,30 @@ Due to the inherent non-determinism of LLMs, all LLM invocations **must** be iso
 ### Local Bring-Up & Helm Deployment
 Local integration uses a kind cluster bound to `127.0.0.1`, the upstream PostgreSQL operator release, the platform chart and the substrate chart. See the chart and testing READMEs for profiles.
 - `make cluster-up` creates a worktree-owned cluster (default `CLUSTER_NAME=platform-dev`) with isolated kubeconfig.
-- `make test-integration` builds images, deploys, and runs the integration suite against that cluster.
+- `make test-integration` builds images, deploys with the [mock tailnet](tests/README.md#mock-tailnet), and runs the integration suite against that cluster. It uses `PROFILE=kind` unless you set `PROFILE=full`, which CI does.
+- `make deploy` only deploys. It does not build images or load them into the cluster.
 - `make teardown` destroys only a cluster with verified local creation ownership.
+
+### Using the ingress locally
+The kind values leave the Tailscale ingress off. The mock tailnet lets you use the shipped ingress as different users, without a Tailscale account. `make test-integration` leaves it installed, so after a run you can start at step 2.
+1. Deploy with the mock. The images must be in the cluster, for example from an earlier `make test-integration`:
+   ```sh
+   make deploy MOCK_TAILNET=true
+   ```
+2. Forward the port of the user you want to be. The deploy prints this command with the values of your cluster. For the default cluster and the admin, run it from the checkout root:
+   ```sh
+   mise exec -- kubectl --kubeconfig .cache/clusters/platform-dev/kubeconfig --context kind-platform-dev \
+       --namespace mock-tailnet port-forward --address 127.0.0.1 deployment/tailnet-client 9001
+   ```
+3. Open `http://127.0.0.1:9001`. [`tests/README.md`](tests/README.md#mock-tailnet) lists the user of each port. The first request of a user can take about 15 seconds, while its node joins the tailnet.
+4. Remove the mock and its ingress when you are done:
+   ```sh
+   make mock-tailnet-down
+   ```
+
+In this mode `deploy.sh` ignores `TAILSCALE_AUTH_KEY` and `TAILSCALE_DOMAIN`, also from `.env`, and says so. A real key never reaches the mock. Set `MOCK_TAILNET` on the command line. In `.env` it is an error.
+
+A cluster has either the mock or a real tailnet. While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when the cluster holds the state of an ingress that joined another tailnet.
 
 ### Agent Substrate Sandbox Capabilities
 Temporal workers are control-plane workloads, not the sandbox itself. Agent Substrate manages sandbox execution. When implementing sandbox-bound work:
@@ -366,3 +405,10 @@ images:
         source_ref_pattern: ^refs/tags/v[0-9]+[.][0-9]+[.][0-9]+$
         trigger: push
 ```
+
+### Adding a workload or image
+Everything that a chart deploys by default, and every image under `images/`, must run in the integration cluster. The [coverage guard](tests/README.md#coverage-guard) fails otherwise.
+1. Turn the workload on in the integration run as well. `charts/platform/values-kind.yaml` must not switch it off, and it must have the same security settings, probes and third-party images there as by default.
+2. Add an integration test that checks its behavior. The guard proves only that the workload runs.
+3. If the workload is off by default, the guard cannot see it. Give it its own integration coverage.
+4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
