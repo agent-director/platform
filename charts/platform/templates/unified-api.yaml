@@ -14,6 +14,8 @@ spec:
     metadata:
       labels:
         {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 8 }}
+      annotations:
+        checksum/admin-allowlist: {{ include (print $.Template.BasePath "/admin-allowlist.yaml") . | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}

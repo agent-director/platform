@@ -18,3 +18,27 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if .Values.caddyTailscale.enabled }}
+{{- /* caddyConfig is itself a value, so an override would otherwise ignore these settings without an error. Comment lines are dropped first, so a commented-out directive does not count. Each directive is judged by counting: every mention must be the one exact line (an inline comment, trailing blanks and a CR are tolerated), so a quoted name, a one-line block or a continued line cannot carry another value. */}}
+{{- $caddyfile := regexReplaceAll `(?m)^[ \t]*#.*$` (tpl .Values.caddyTailscale.caddyConfig .) "" }}
+{{- with .Values.caddyTailscale.controlUrl }}
+{{- $mentions := len (regexFindAll `control_url` $caddyfile -1) }}
+{{- $exact := len (regexFindAll (printf `(?m)^[ \t]*control_url[ \t]+%s(?:[ \t]+#.*)?[ \t\r]*$` (regexQuoteMeta .)) $caddyfile -1) }}
+{{- if eq $mentions 0 }}
+{{- fail (printf "caddyTailscale.controlUrl is set but caddyConfig has no control_url line; add `control_url %s` to the tailscale block" .) }}
+{{- end }}
+{{- if ne $mentions $exact }}
+{{- fail (printf "every control_url line must equal caddyTailscale.controlUrl (%s); caddyConfig mentions control_url %d times and %d of them are the line `control_url %s` (a quoted name, a one-line block or a continued line does not count as that line)" . $mentions $exact .) }}
+{{- end }}
+{{- end }}
+{{- if .Values.caddyTailscale.tls.secretName }}
+{{- $tlsExact := len (regexFindAll `(?m)^[ \t]*tls /etc/caddy/tls/tls\.crt /etc/caddy/tls/tls\.key(?:[ \t]+#.*)?[ \t\r]*$` $caddyfile -1) }}
+{{- $tlsWithArgument := len (regexFindAll "(?m)(?:^|[^A-Za-z0-9_./-])tls[\"`]?[ \t]+[^ \t\r\n}]" $caddyfile -1) }}
+{{- if eq $tlsExact 0 }}
+{{- fail "caddyTailscale.tls.secretName is set but caddyConfig has no `tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key` line; add it as the first directive of the site block" }}
+{{- end }}
+{{- if ne $tlsWithArgument $tlsExact }}
+{{- fail (printf "caddyConfig has another `tls` directive next to the required `tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key` line (%d tls tokens with an argument, %d of them that line); remove it. A bare `tls`, as in `transport http { tls }`, is allowed, but a `tls` token followed by an argument counts wherever it stands, also quoted or inside a one-line block" $tlsWithArgument $tlsExact) }}
+{{- end }}
+{{- end }}
+{{- end }}

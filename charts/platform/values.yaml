@@ -61,6 +61,11 @@ caddyTailscale:
   storage:
     size: 100Mi
   secretName: tailscale-auth
+  # Control server for the tailnet; empty uses Tailscale's own. The tailscale-egress policy allows TCP only to public addresses on port 443, so a private address or another port needs its own egress NetworkPolicy.
+  controlUrl: ""
+  tls:
+    # Secret with tls.crt and tls.key to serve instead of an automatic certificate; empty keeps the automatic one.
+    secretName: ""
   caddyConfig: |
     {
         order coraza_waf first
@@ -69,6 +74,9 @@ caddyTailscale:
         order request_body before coraza_waf
         tailscale {
             ephemeral {{ .Values.caddyTailscale.ephemeral }}
+            {{- with .Values.caddyTailscale.controlUrl }}
+            control_url {{ . }}
+            {{- end }}
         }
         servers {
             timeouts {
@@ -80,6 +88,9 @@ caddyTailscale:
     }
 
     {{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }} {
+        {{- if .Values.caddyTailscale.tls.secretName }}
+        tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key
+        {{- end }}
         coraza_waf {
             load_owasp_crs
             directives `

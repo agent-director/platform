@@ -1,16 +1,29 @@
 """Pure Helm ingress contracts; plugin/container validation belongs to integration."""
 
+import re
 import subprocess
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from tests.unit.test_chart_contracts import (
+    SCHEMA_ERROR,
+    render,
+    render_error,
+)
+
 Manifest = dict[str, Any]
 EMPTY_ITEMS: tuple[object, ...] = ()
 EMPTY_MAP: Mapping[str, object] = {}
 RELEASE_NAME = "test-release-platform"
+RELEASE = "test-release"
+NAMESPACE = "ingress-tests"
+COMMENT_LINE = re.compile(r"(?m)^[ \t]*#.*$")
+TLS_LINE = "tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key"
+MOCK_CONTROL_URL = "http://headscale.mock-tailnet.svc.cluster.local:8080"
 
 
 def render_chart(
@@ -259,3 +272,404 @@ def test_disabled_backend_has_no_caddy_egress(
     config = find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
     assert config is not None
     assert f":{port}" not in config["data"]["Caddyfile"]
+
+
+# The listener every override Caddyfile ends with: /health plus a /ready handler that
+# calls the site through the tailnet, so the override has the shape of a full config.
+READY_LISTENER = """\
+:8080 {
+    respond /health 200
+    handle /ready {
+        reverse_proxy http://{{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }}:80 {
+            header_up Host {{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }}
+            transport tailscale {{ include "platform.tailscaleHostname" . }}
+            handle_response {
+                respond 200
+            }
+        }
+    }
+    respond 404
+}
+"""
+SITE_ADDRESS = (
+    '{{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }}'
+)
+CONTROL_URL = "caddyTailscale.controlUrl"
+CADDY_CONFIG = "caddyTailscale.caddyConfig"
+TLS_SECRET = "caddyTailscale.tls.secretName"
+NO_CONTROL_URL = "has no control_url line"
+OTHER_CONTROL_URL = "every control_url line must equal"
+NO_TLS = f"has no `{TLS_LINE}` line"
+OTHER_TLS = "another `tls` directive"
+OTHER_CONTROL = "https://controlplane.tailscale.com"
+
+
+def override_config(
+    global_lines: tuple[str, ...] = (), site_lines: tuple[str, ...] = ()
+) -> str:
+    """A minimal Caddyfile; lines go in the tailscale block or at the top of the site block."""
+    lines = [
+        "{",
+        "    tailscale {",
+        "        ephemeral false",
+        *(f"        {line}" for line in global_lines),
+        "    }",
+        "}",
+        "",
+        f"{SITE_ADDRESS} {{",
+        *(f"    {line}" for line in site_lines),
+        "    respond 200",
+        "}",
+        "",
+    ]
+    return "\n".join(lines) + READY_LISTENER
+
+
+def caddyfile_of(rendered: list[Manifest]) -> str:
+    config = find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
+    assert config is not None
+    return str(config["data"]["Caddyfile"])
+
+
+def ingress_pod(rendered: list[Manifest]) -> Manifest:
+    deployment = find_manifest(
+        rendered, "Deployment", f"{RELEASE_NAME}-caddy-tailscale"
+    )
+    assert deployment is not None
+    return deployment["spec"]["template"]["spec"]
+
+
+def render_ingress(
+    chart_dir: str,
+    settings: Mapping[str, str] | None = None,
+    json_settings: Mapping[str, object] | None = None,
+) -> list[Manifest]:
+    return render(
+        Path(chart_dir),
+        {"caddyTailscale.tailnet": "test.ts.net", **(settings or {})},
+        json_settings=json_settings or {},
+        release=RELEASE,
+        namespace=NAMESPACE,
+    )
+
+
+def ingress_error(
+    chart_dir: str,
+    settings: Mapping[str, str] | None = None,
+    json_settings: Mapping[str, object] | None = None,
+) -> str:
+    return render_error(
+        Path(chart_dir),
+        {"caddyTailscale.tailnet": "test.ts.net", **(settings or {})},
+        json_settings=json_settings or {},
+        release=RELEASE,
+        namespace=NAMESPACE,
+    )
+
+
+def test_default_render_has_no_control_url_or_tls(manifests: list[Manifest]) -> None:
+    caddyfile = COMMENT_LINE.sub("", caddyfile_of(manifests))
+    assert not re.search(r"(?m)^[ \t]*control_url\b", caddyfile)
+    assert not re.search(r"(?m)^[ \t]*tls\b", caddyfile)
+    pod = ingress_pod(manifests)
+    assert "tls" not in {volume["name"] for volume in pod["volumes"]}
+    mounts = pod["containers"][0]["volumeMounts"]
+    assert "/etc/caddy/tls" not in {mount["mountPath"] for mount in mounts}
+
+
+def test_control_url_and_tls_secret(chart_dir: str) -> None:
+    rendered = render_ingress(
+        chart_dir,
+        {TLS_SECRET: "ingress-cert"},
+        {CONTROL_URL: MOCK_CONTROL_URL},
+    )
+    caddyfile = caddyfile_of(rendered)
+    block = re.search(
+        r"(?m)^[ \t]*tailscale \{\n(?P<body>(?:[ \t]+[^}\n]*\n)*)[ \t]*\}", caddyfile
+    )
+    assert block is not None
+    assert f"control_url {MOCK_CONTROL_URL}" in block["body"]
+    site = re.search(
+        r"(?m)^ingress-tests-platform-[0-9a-f]{4}\.test\.ts\.net \{\n(?P<first>.*)$",
+        caddyfile,
+    )
+    assert site is not None
+    assert site["first"].strip() == TLS_LINE
+    pod = ingress_pod(rendered)
+    assert {"name": "tls", "secret": {"secretName": "ingress-cert"}} in pod["volumes"]
+    assert {
+        "name": "tls",
+        "mountPath": "/etc/caddy/tls",
+        "readOnly": True,
+    } in pod["containers"][0]["volumeMounts"]
+
+
+def test_tls_secret_name_is_quoted(chart_dir: str) -> None:
+    rendered = render_ingress(chart_dir, {TLS_SECRET: "yes"})
+    assert {"name": "tls", "secret": {"secretName": "yes"}} in ingress_pod(rendered)[
+        "volumes"
+    ]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://x",
+        "http://a b",
+        'http://x"}',
+        "http://x{y}",
+        "http://u:p@x",
+        "https://headscale.example.com\n",
+        "https://x.example.com\ntls internal",
+    ],
+)
+def test_control_url_is_restricted(chart_dir: str, url: str) -> None:
+    assert SCHEMA_ERROR in ingress_error(chart_dir, json_settings={CONTROL_URL: url})
+
+
+@pytest.mark.parametrize("url", ["https://headscale.example.com", MOCK_CONTROL_URL])
+def test_control_url_accepts_http_and_https(chart_dir: str, url: str) -> None:
+    rendered = render_ingress(chart_dir, json_settings={CONTROL_URL: url})
+    assert f"control_url {url}\n" in caddyfile_of(rendered)
+
+
+@pytest.mark.parametrize(
+    ("setting", "config", "message"),
+    [
+        pytest.param(CONTROL_URL, override_config(), NO_CONTROL_URL, id="no-control"),
+        pytest.param(
+            CONTROL_URL,
+            override_config(global_lines=(f"# control_url {MOCK_CONTROL_URL}",)),
+            NO_CONTROL_URL,
+            id="commented-control",
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(
+                global_lines=("control_url https://controlplane.tailscale.com",)
+            ),
+            OTHER_CONTROL_URL,
+            id="other-control",
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(
+                global_lines=(
+                    f"control_url {MOCK_CONTROL_URL}",
+                    "control_url https://controlplane.tailscale.com",
+                )
+            ),
+            OTHER_CONTROL_URL,
+            id="second-control",
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(
+                global_lines=(
+                    "control_url http://headscaleXmock-tailnet.svc.cluster.local:8080",
+                )
+            ),
+            OTHER_CONTROL_URL,
+            id="lookalike-control",
+        ),
+        pytest.param(TLS_SECRET, override_config(), NO_TLS, id="no-tls"),
+        pytest.param(
+            TLS_SECRET,
+            override_config(site_lines=("tls internal",)),
+            NO_TLS,
+            id="tls-internal",
+        ),
+        pytest.param(
+            TLS_SECRET,
+            override_config(site_lines=("tls admin@example.com",)),
+            NO_TLS,
+            id="tls-email",
+        ),
+        pytest.param(
+            TLS_SECRET,
+            override_config(site_lines=(f"# {TLS_LINE}",)),
+            NO_TLS,
+            id="commented-tls",
+        ),
+        pytest.param(
+            TLS_SECRET,
+            override_config(
+                site_lines=(
+                    "reverse_proxy https://upstream.example.com {",
+                    "    transport http {",
+                    "        tls",
+                    "    }",
+                    "}",
+                )
+            ),
+            NO_TLS,
+            id="tls-in-transport",
+        ),
+        *(
+            pytest.param(
+                CONTROL_URL,
+                override_config(
+                    global_lines=(f"control_url {MOCK_CONTROL_URL}", *extra)
+                ),
+                OTHER_CONTROL_URL,
+                id=f"control-{name}",
+            )
+            for name, extra in {
+                "double-quoted": (f'"control_url" {OTHER_CONTROL}',),
+                "backtick": (f"`control_url` {OTHER_CONTROL}",),
+                "one-line-block": (f"n1 {{ control_url {OTHER_CONTROL} }}",),
+                "continuation": ("control_url \\", f"    {OTHER_CONTROL}"),
+                "inline-comment-word": (f"control_url {OTHER_CONTROL} # control_url",),
+            }.items()
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(global_lines=(f'"control_url" {MOCK_CONTROL_URL}',)),
+            OTHER_CONTROL_URL,
+            id="control-only-quoted",
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(global_lines=(f"control_url {OTHER_CONTROL} # x",)),
+            OTHER_CONTROL_URL,
+            id="control-other-with-comment",
+        ),
+        pytest.param(
+            CONTROL_URL,
+            override_config(global_lines=(f"control_url {OTHER_CONTROL}",)).replace(
+                "\n", "\r\n"
+            ),
+            OTHER_CONTROL_URL,
+            id="control-other-crlf",
+        ),
+        *(
+            pytest.param(
+                TLS_SECRET,
+                override_config(site_lines=(TLS_LINE, *extra)),
+                OTHER_TLS,
+                id=f"tls-{name}",
+            )
+            for name, extra in {
+                "second-internal": ("tls internal",),
+                "second-email": ("tls admin@example.com",),
+                "double-quoted": ('"tls" internal',),
+                "backtick": ("`tls` internal",),
+                "one-line-block": ("n1 { tls internal }",),
+                "continuation": ("tls \\", "    internal"),
+                "block": ("tls {", "    protocols tls1.3", "}"),
+                "second-ours-with-other-key": (f"{TLS_LINE} /etc/other.key",),
+            }.items()
+        ),
+        pytest.param(
+            TLS_SECRET,
+            override_config(site_lines=("tls internal",)).replace("\n", "\r\n"),
+            NO_TLS,
+            id="tls-internal-crlf",
+        ),
+    ],
+)
+def test_override_must_use_the_setting(
+    chart_dir: str, setting: str, config: str, message: str
+) -> None:
+    settings = {TLS_SECRET: "ingress-cert"} if setting == TLS_SECRET else {}
+    json_settings: dict[str, object] = {CADDY_CONFIG: config}
+    if setting == CONTROL_URL:
+        json_settings[CONTROL_URL] = MOCK_CONTROL_URL
+    assert message in ingress_error(chart_dir, settings, json_settings)
+
+
+def test_override_with_both_directives_renders(chart_dir: str) -> None:
+    config = override_config(
+        global_lines=(f"control_url {MOCK_CONTROL_URL}",), site_lines=(TLS_LINE,)
+    )
+    rendered = render_ingress(
+        chart_dir,
+        {TLS_SECRET: "ingress-cert"},
+        {CONTROL_URL: MOCK_CONTROL_URL, CADDY_CONFIG: config},
+    )
+    caddyfile = caddyfile_of(rendered)
+    assert f"control_url {MOCK_CONTROL_URL}" in caddyfile
+    assert TLS_LINE in caddyfile
+
+
+TRANSPORT_TLS = (
+    "reverse_proxy https://upstream.example.com {",
+    "    transport http {",
+    "        tls",
+    "    }",
+    "}",
+    "reverse_proxy https://other.example.com { transport http { tls } }",
+)
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    ("global_lines", "site_lines"),
+    [
+        pytest.param(
+            (f"control_url {MOCK_CONTROL_URL} # the mock control server",),
+            (f"{TLS_LINE} # served from the Secret",),
+            id="inline-comments",
+        ),
+        pytest.param(
+            (f"control_url {MOCK_CONTROL_URL}",),
+            (TLS_LINE, *TRANSPORT_TLS),
+            id="bare-tls-in-transport",
+        ),
+        pytest.param(
+            (f"control_url {MOCK_CONTROL_URL}   ", f"# control_url {OTHER_CONTROL}"),
+            (f"{TLS_LINE}  ", "# tls internal"),
+            id="trailing-space-and-comments",
+        ),
+    ],
+)
+def test_override_with_harmless_variations_renders(
+    chart_dir: str,
+    line_break: str,
+    global_lines: tuple[str, ...],
+    site_lines: tuple[str, ...],
+) -> None:
+    config = override_config(global_lines, site_lines).replace("\n", line_break)
+    rendered = render_ingress(
+        chart_dir,
+        {TLS_SECRET: "ingress-cert"},
+        {CONTROL_URL: MOCK_CONTROL_URL, CADDY_CONFIG: config},
+    )
+    assert find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
+
+
+def test_unknown_key_under_tls_is_rejected_by_the_schema(chart_dir: str) -> None:
+    assert SCHEMA_ERROR in ingress_error(
+        chart_dir, json_settings={"caddyTailscale.tls.unknownKey": "x"}
+    )
+
+
+def test_disabled_ingress_skips_the_directive_checks(chart_dir: str) -> None:
+    rendered = render_ingress(
+        chart_dir,
+        {"caddyTailscale.enabled": "false"},
+        {CONTROL_URL: MOCK_CONTROL_URL, CADDY_CONFIG: override_config()},
+    )
+    assert find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config") is None
+
+
+def test_admin_allowlist_change_restarts_the_api(chart_dir: str) -> None:
+    def api_template(allowlist: list[str]) -> Manifest:
+        rendered = render_ingress(
+            chart_dir, json_settings={"adminAllowlist": allowlist}
+        )
+        deployment = find_manifest(
+            rendered, "Deployment", f"{RELEASE_NAME}-unified-api"
+        )
+        assert deployment is not None
+        return deployment["spec"]["template"]
+
+    first = api_template(["admin@example.com"])
+    second = api_template(["admin@example.com", "mock-admin@example.com"])
+    checksums = [
+        template["metadata"]["annotations"]["checksum/admin-allowlist"]
+        for template in (first, second)
+    ]
+    assert all(checksums)
+    assert checksums[0] != checksums[1]
+    assert first != second

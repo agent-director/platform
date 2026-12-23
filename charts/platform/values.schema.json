@@ -284,6 +284,8 @@
         "ephemeral",
         "storage",
         "secretName",
+        "controlUrl",
+        "tls",
         "caddyConfig"
       ],
       "properties": {
@@ -301,6 +303,18 @@
           }
         },
         "secretName": { "type": "string", "minLength": 1 },
+        "controlUrl": {
+          "type": "string",
+          "pattern": "^$|^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$"
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["secretName"],
+          "properties": {
+            "secretName": { "type": "string" }
+          }
+        },
         "caddyConfig": { "type": "string", "minLength": 1 }
       }
     },

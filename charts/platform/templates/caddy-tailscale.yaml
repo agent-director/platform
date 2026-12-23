@@ -64,6 +64,11 @@ spec:
               mountPath: /tmp
             - name: data
               mountPath: /data
+            {{- if .Values.caddyTailscale.tls.secretName }}
+            - name: tls
+              mountPath: /etc/caddy/tls
+              readOnly: true
+            {{- end }}
           ports:
             - name: https
               containerPort: 443
@@ -99,4 +104,9 @@ spec:
         - name: scratch
           emptyDir:
             sizeLimit: 512Mi
+        {{- if .Values.caddyTailscale.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.caddyTailscale.tls.secretName | quote }}
+        {{- end }}
 {{- end }}
