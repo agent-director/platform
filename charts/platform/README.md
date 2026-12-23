@@ -98,6 +98,26 @@ other `tls` token followed by an argument may appear; a bare `tls` (as in
 `transport http { tls }`) is allowed. Comment lines do not count and a trailing comment
 after the directive is accepted.
 
+The ingress pod is Ready only once its tailnet listener serves. The startup and readiness
+probes request `/ready` on port 8080, which calls the site through the pod's own tailnet
+node; the liveness probe requests `/health`, so losing the tailnet does not restart a
+running pod. `helm upgrade --wait` therefore fails when the ingress cannot join its
+tailnet, for example because its auth key has expired. A pod gets five minutes to join
+before Kubernetes restarts it, so give `--timeout` at least that long.
+
+- `/ready` proves that the ingress node joined its tailnet, not that other devices can
+  still reach it. A pod stays Ready when the control server goes away later.
+- `/ready` does not cover certificates: the ingress is Ready even when it cannot get one
+  or serves one that has expired.
+- `caddyTailscale.tailnet` is required. With an empty value Caddy rejects the site address
+  (`subject does not qualify for certificate`) and exits, so the pod never becomes Ready.
+- An overridden `caddyConfig` must contain the shipped `handle /ready` block, unchanged,
+  inside its `:8080` listener, and must not mention `/ready` anywhere else, or rendering
+  fails. Copy the block from `values.yaml`; only white space and whole comment lines may
+  differ. Many other forms would make the pod Ready without a tailnet.
+- An override with `auto_https disable_redirects` closes port 80, which `/ready` calls, so
+  the pod never becomes Ready.
+
 A change to `adminAllowlist` restarts the `unified-api` pods through the
 `checksum/admin-allowlist` annotation, because a running API otherwise picks up the new
 list only after the volume sync and its 300 s cache.

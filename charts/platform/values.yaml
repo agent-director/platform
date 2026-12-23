@@ -148,6 +148,20 @@ caddyTailscale:
     # Dedicated kubelet-only readiness listener; not exposed by a Service.
     :8080 {
         respond /health 200
+        # Calls the site through this pod's own tailnet node, so it answers only once that
+        # listener serves. Any response counts; the redirect that port 80 gives needs no
+        # certificate trust and reaches no upstream.
+        handle /ready {
+            reverse_proxy http://{{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }}:80 {
+                header_up Host {{ include "platform.tailscaleHostname" . }}.{{ .Values.caddyTailscale.tailnet }}
+                transport tailscale {{ include "platform.tailscaleHostname" . }}
+                handle_response {
+                    respond 200
+                }
+            }
+        }
+        # Without this line Caddy answers any other path with an empty 200.
+        respond 404
     }
 
 unifiedApi:

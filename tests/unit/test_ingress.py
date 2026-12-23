@@ -87,7 +87,54 @@ def test_tailscale_deployment(manifests: list[Manifest]) -> None:
     assert "ALL" in caddy["securityContext"]["capabilities"]["drop"]
     assert deployment["spec"]["strategy"]["type"] == "Recreate"
     assert deployment["spec"]["replicas"] == 1
-    assert caddy["readinessProbe"]["httpGet"] == {"path": "/health", "port": "health"}
+    ready = {"path": "/ready", "port": "health"}
+    assert caddy["startupProbe"] == {
+        "httpGet": ready,
+        "periodSeconds": 5,
+        "timeoutSeconds": 5,
+        "failureThreshold": 60,
+    }
+    assert caddy["readinessProbe"] == {"httpGet": ready, "timeoutSeconds": 5}
+    # Losing the tailnet must not restart a running pod.
+    assert caddy["livenessProbe"] == {"httpGet": {"path": "/health", "port": "health"}}
+
+
+@pytest.mark.parametrize("hostname", ["", "edge"], ids=["generated", "configured"])
+def test_ready_calls_the_site_through_its_own_node(
+    chart_dir: str, hostname: str
+) -> None:
+    rendered = render_ingress(chart_dir, {"caddyTailscale.hostname": hostname})
+    caddyfile = COMMENT_LINE.sub("", caddyfile_of(rendered))
+    site = re.search(r"(?m)^(\S+)\.test\.ts\.net \{$", caddyfile)
+    assert site is not None
+    node = site[1]
+    assert re.findall(r"bind tailscale/(\S+)", caddyfile) == [node]
+    # The last block, so its end is the end of the file.
+    listener = caddyfile[caddyfile.index("\n:8080 {") :]
+    assert [line.strip() for line in listener.splitlines() if line.strip()] == [
+        ":8080 {",
+        "respond /health 200",
+        "handle /ready {",
+        f"reverse_proxy http://{node}.test.ts.net:80 {{",
+        f"header_up Host {node}.test.ts.net",
+        f"transport tailscale {node}",
+        "handle_response {",
+        "respond 200",
+        "}",
+        "}",
+        "}",
+        "respond 404",
+        "}",
+    ]
+
+
+def test_no_service_exposes_the_ingress_pod(manifests: list[Manifest]) -> None:
+    services = [item["spec"] for item in manifests if item["kind"] == "Service"]
+    assert services
+    for service in services:
+        assert service["selector"].get("app") != "caddy-tailscale"
+        for port in service["ports"]:
+            assert 8080 not in (port["port"], port.get("targetPort"))
 
 
 def test_caddyfile_structural_contract(manifests: list[Manifest]) -> None:
@@ -638,6 +685,116 @@ def test_override_with_harmless_variations_renders(
     assert find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config")
 
 
+NO_READY = "caddyConfig must contain the shipped `handle /ready` block"
+NODE = '{{ include "platform.tailscaleHostname" . }}'
+TRANSPORT = f"transport tailscale {NODE}"
+READY_OPEN = "    handle /ready {\n"
+READY_PROXY = f"reverse_proxy http://{SITE_ADDRESS}:80 {{"
+LISTENER_END = "    respond 404\n"
+TAILSCALE_PROXY = f"""\
+    handle /other {{
+        reverse_proxy http://other.test.ts.net:80 {{
+            {TRANSPORT}
+        }}
+    }}
+"""
+
+
+def ready_block(body: str) -> str:
+    return f"    handle /ready {{\n{body}\n    }}\n"
+
+
+def replace_ready_handler(replacement: str) -> str:
+    """The override with another handler in place of the one for /ready."""
+    config = override_config()
+    start = config.index(READY_OPEN)
+    end = config.index(LISTENER_END)
+    return config[:start] + replacement + config[end:]
+
+
+def edit_override(old: str, new: str) -> str:
+    """The override with one change, which must apply."""
+    config = override_config()
+    assert config.count(old) == 1
+    return config.replace(old, new)
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(replace_ready_handler(""), id="no-handler"),
+        pytest.param(
+            replace_ready_handler("    respond /ready 200\n" + TAILSCALE_PROXY),
+            id="respond-and-unrelated-proxy",
+        ),
+        pytest.param(
+            replace_ready_handler(ready_block("        respond 200") + TAILSCALE_PROXY),
+            id="handler-without-proxy",
+        ),
+        *(
+            pytest.param(edit_override(old, new), id=name)
+            for name, old, new in (
+                ("other-path", "handle /ready {", "handle /readyz {"),
+                ("commented-handler", "handle /ready {", "# handle /ready {\n{"),
+                ("commented-transport", TRANSPORT, f"# {TRANSPORT}"),
+                ("other-transport", TRANSPORT, "transport http"),
+                ("other-node", TRANSPORT, "transport tailscale other"),
+                ("longer-node-name", TRANSPORT, f"{TRANSPORT}-2"),
+                ("continuation", TRANSPORT, f"header_up X \\\n{TRANSPORT}"),
+                ("quoted", TRANSPORT, f'"transport" tailscale {NODE}'),
+                ("inline-comment", TRANSPORT, f"{TRANSPORT} # own node"),
+                # Caddy answers these without the proxy, or asks something else than the site.
+                (
+                    "respond-before-proxy",
+                    READY_OPEN,
+                    f"{READY_OPEN}        respond 200\n",
+                ),
+                (
+                    "respond-after-proxy",
+                    f"        }}\n    }}\n{LISTENER_END}",
+                    f"        }}\n        respond 200\n    }}\n{LISTENER_END}",
+                ),
+                (
+                    "proxy-for-another-path",
+                    READY_PROXY,
+                    READY_PROXY.replace("reverse_proxy", "reverse_proxy /never"),
+                ),
+                ("redir", READY_OPEN, f"    redir /ready /health\n{READY_OPEN}"),
+                ("rewrite", READY_OPEN, f"    rewrite /ready /health\n{READY_OPEN}"),
+                ("other-listener", ":8080 {", ":8081 {"),
+                (
+                    "other-target-port",
+                    READY_PROXY,
+                    READY_PROXY.replace(":80 {", ":81 {"),
+                ),
+            )
+        ),
+    ],
+)
+def test_override_needs_the_shipped_ready_block(
+    chart_dir: str, config: str, line_break: str
+) -> None:
+    config = config.replace("\n", line_break)
+    assert NO_READY in ingress_error(chart_dir, json_settings={CADDY_CONFIG: config})
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "transport",
+    [TRANSPORT, f"{TRANSPORT}  ", f"\t{TRANSPORT}", f"\n# /ready }}\n{TRANSPORT}"],
+    ids=["exact", "trailing-space", "tab", "after-blank-and-comment-line"],
+)
+def test_override_with_the_shipped_ready_block_renders(
+    chart_dir: str, transport: str, line_break: str
+) -> None:
+    config = edit_override(TRANSPORT, transport)
+    rendered = render_ingress(
+        chart_dir, json_settings={CADDY_CONFIG: config.replace("\n", line_break)}
+    )
+    assert "handle /ready {" in caddyfile_of(rendered)
+
+
 def test_unknown_key_under_tls_is_rejected_by_the_schema(chart_dir: str) -> None:
     assert SCHEMA_ERROR in ingress_error(
         chart_dir, json_settings={"caddyTailscale.tls.unknownKey": "x"}
@@ -648,7 +805,7 @@ def test_disabled_ingress_skips_the_directive_checks(chart_dir: str) -> None:
     rendered = render_ingress(
         chart_dir,
         {"caddyTailscale.enabled": "false"},
-        {CONTROL_URL: MOCK_CONTROL_URL, CADDY_CONFIG: override_config()},
+        {CONTROL_URL: MOCK_CONTROL_URL, CADDY_CONFIG: replace_ready_handler("")},
     )
     assert find_manifest(rendered, "ConfigMap", f"{RELEASE_NAME}-caddy-config") is None
 

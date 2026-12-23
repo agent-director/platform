@@ -74,10 +74,20 @@ spec:
               containerPort: 443
             - name: health
               containerPort: 8080
+          # Holds back the liveness probe for up to five minutes: Caddy may wait for the tailnet before it opens the health port.
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: health
+            timeoutSeconds: 5
+          # Not /ready: losing the tailnet must not restart a running pod.
           livenessProbe:
             httpGet:
               path: /health
