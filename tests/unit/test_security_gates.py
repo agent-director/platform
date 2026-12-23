@@ -3227,12 +3227,16 @@ CRITICAL_OS_FINDING = [
         pytest.param([], None, None, False, id="listing-fails"),
     ],
 )
+@pytest.mark.parametrize(
+    "caller_asks_for_evidence", [False, True], ids=["plain", "evidence-in-env"]
+)
 def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_image(
     tmp_path: Path,
     findings: list[dict[str, Any]],
     bad_index: int | None,
     listing: tuple[str, ...] | None,
     expected_ok: bool,
+    caller_asks_for_evidence: bool,
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
     shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
@@ -3260,6 +3264,14 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
         "REAL_PYTHON": sys.executable,
     }
     env.pop("FAKE_MOCK_IMAGES", None)
+    # The gates of the mock's images need no evidence, and a directory that scan-image
+    # fills for the first image would be refused for the second.
+    for name in [name for name in env if name.startswith(("TRIVY_", "SCAN_EVIDENCE_"))]:
+        del env[name]
+    evidence = tmp_path / "evidence"
+    if caller_asks_for_evidence:
+        env["SCAN_EVIDENCE_DIR"] = str(evidence)
+        env["SCAN_EVIDENCE_COMMIT"] = _SCAN_COMMIT
     if listing is not None:
         env["FAKE_MOCK_IMAGES"] = "\n".join(listing)
         if bad_index is not None:
@@ -3273,6 +3285,7 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
     )
     log = log_path.read_text().splitlines()
     assert any("mock_tailnet.py images" in line for line in log)
+    assert not evidence.exists()
     scanned = [line.split()[-1] for line in log if line.startswith("trivy image ")]
     if expected_ok:
         assert result.returncode == 0, result.stdout + result.stderr
@@ -3317,18 +3330,48 @@ def test_renovate_moves_the_headscale_tag_and_digest_together_and_skips_the_plac
     assert pin is not None, pinned
     assert pin["name"] == MOCK_HEADSCALE
 
+    # The image is written in the mock's manifest and in the inventory; one rule without a
+    # manager moves both in one branch, which a person merges.
+    headscale = [
+        rule
+        for rule in config["packageRules"]
+        if MOCK_HEADSCALE in rule.get("matchPackageNames", [])
+    ]
+    assert len(headscale) == 1
+    (rule,) = headscale
+    assert rule["matchPackageNames"] == [MOCK_HEADSCALE]
+    assert not {"matchManagers", "matchFileNames", "matchDatasources"} & set(rule)
+    assert rule["groupName"] not in {"third-party-images", "", None}
+    assert rule["automerge"] is False
+    assert rule["pinDigests"] is True
+    assert rule.get("enabled", True) is True
+    assert any("trust block" in note for note in rule["prBodyNotes"])
+    inventory = "charts/image-policy/files/third-party-images.yaml"
+    (regex_manager,) = [
+        manager
+        for manager in config["customManagers"]
+        if any(
+            _renovate_pattern(pattern).search(inventory)
+            for pattern in manager["managerFilePatterns"]
+        )
+    ]
+    assert regex_manager["datasourceTemplate"] == "docker"
+    entry = re.search(
+        rf"- repository: {re.escape(MOCK_HEADSCALE)}\n.*",
+        (ROOT / inventory).read_text(),
+        re.DOTALL,
+    )
+    assert entry is not None
+    extract = re.compile(regex_manager["matchStrings"][0].replace("(?<", "(?P<"))
+    found = extract.match(entry.group(0))
+    assert found is not None
+    assert found["depName"] == MOCK_HEADSCALE
+
     rules = [
         rule
         for rule in config["packageRules"]
         if rule.get("matchManagers") == ["kubernetes"]
     ]
-    headscale = [
-        rule for rule in rules if rule.get("matchPackageNames") == [MOCK_HEADSCALE]
-    ]
-    assert len(headscale) == 1
-    assert headscale[0]["pinDigests"] is True
-    assert headscale[0].get("enabled", True) is True
-
     disabled = [rule for rule in rules if rule.get("enabled") is False]
     assert len(disabled) == 1
     assert disabled[0]["matchPackageNames"] == ["ghcr.io/agent-director/**"]

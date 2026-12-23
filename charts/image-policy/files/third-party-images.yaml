@@ -12,6 +12,16 @@ images:
         upstream: null
         probe_tag: latest
         review_by: 2027-06-23
+  - repository: docker.io/headscale/headscale
+    version: "v0.29.9"
+    digest: sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
+    scope: test
+    trust:
+      exception:
+        reason: The publisher does not sign this image. Its release workflow signs and attests nothing, and Docker Hub holds no cosign signature or attestation tag, only ko SBOM tags.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
   - repository: docker.io/langfuse/langfuse
     version: "2.95.11"
     digest: sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015

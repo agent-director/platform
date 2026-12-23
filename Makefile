@@ -200,8 +200,10 @@ scan-image:
 scan-local:
 	MISE="$(MISE)" ./tools/scripts/scan-images.sh scan-local "$(IMAGE)"
 
-# The mock tailnet's third-party images get the same thresholds as the repository's own.
+# The mock tailnet's third-party images get the same thresholds as the repository's own, and
+# no scan evidence: a directory that is set for the first image is not empty for the second.
 scan-mock-images:
+	unset SCAN_EVIDENCE_DIR SCAN_EVIDENCE_COMMIT; \
 	images="$$($(RUN) uv run --locked --no-sync python tools/scripts/mock_tailnet.py images)" || exit 1; \
 	[[ -n "$$images" ]] || { printf '%s\n' 'ERROR: no image listed for the mock tailnet' >&2; exit 1; }; \
 	for image in $$images; do \

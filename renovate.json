@@ -320,15 +320,17 @@
     },
     {
       "description": [
-        "The mock tailnet's Headscale image in tests/integration/tailnet/headscale.yaml. The tag and the digest move in one update, and make scan-mock-images scans the new image in CI."
-      ],
-      "matchManagers": [
-        "kubernetes"
+        "The mock tailnet's Headscale image is written in tests/integration/tailnet/headscale.yaml and in charts/image-policy/files/third-party-images.yaml, and both must move in one pull request, which a person merges. The group has a name of its own because the third-party-images group is not the place for a test image. make scan-mock-images scans the new image in CI."
       ],
       "matchPackageNames": [
         "docker.io/headscale/headscale"
       ],
-      "pinDigests": true
+      "groupName": "headscale",
+      "automerge": false,
+      "pinDigests": true,
+      "prBodyNotes": [
+        "Renovate changes the version and digest in tests/integration/tailnet/headscale.yaml and in charts/image-policy/files/third-party-images.yaml. Read the trust block of the inventory entry: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true. A new digest for an unchanged version means that the tag was pushed again; find out why before merging."
+      ]
     },
     {
       "description": [
