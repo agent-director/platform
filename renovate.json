@@ -256,6 +256,53 @@
       ],
       "groupName": "vikunja",
       "automerge": false
+    },
+    {
+      "description": [
+        "The version and digest of each of these images are written in the chart values and in charts/image-policy/files/third-party-images.yaml. A unit test fails unless both match, so they must move in one pull request, which a person merges."
+      ],
+      "matchPackageNames": [
+        "docker.io/rustfs/rustfs",
+        "docker.io/amazon/aws-cli",
+        "docker.io/langfuse/langfuse",
+        "docker.io/temporalio/*",
+        "ghcr.io/berriai/litellm"
+      ],
+      "groupName": "third-party-images",
+      "automerge": false,
+      "prBodyNotes": [
+        "Renovate changes only the version and digest in charts/image-policy/files/third-party-images.yaml. Read the trust block of each changed image: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true. A new digest for an unchanged version means that the tag was pushed again; find out why before merging."
+      ]
+    },
+    {
+      "description": [
+        "RustFS started signing its images after release 1.1.0, so only newer releases are offered. The pinned release stays until a signed one is out; then replace its exception in the inventory with a verified entry."
+      ],
+      "matchPackageNames": [
+        "docker.io/rustfs/rustfs"
+      ],
+      "allowedVersions": ">1.1.0"
+    },
+    {
+      "description": [
+        "GHCR reports no release dates, so a new digest of LiteLLM would stay pending forever."
+      ],
+      "matchPackageNames": [
+        "ghcr.io/berriai/litellm"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "Adds the inventory to the notes of the postgres-operator pull request."
+      ],
+      "matchPackageNames": [
+        "ghcr.io/zalando/postgres-operator",
+        "ghcr.io/zalando/spilo-*"
+      ],
+      "prBodyNotes": [
+        "Read the trust block of each changed image in charts/image-policy/files/third-party-images.yaml: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true."
+      ]
     }
   ],
   "customManagers": [
@@ -325,6 +372,20 @@
       ],
       "depNameTemplate": "{{{registry}}}/{{{repository}}}",
       "datasourceTemplate": "docker"
+    },
+    {
+      "description": [
+        "The version and digest of every image in the third-party image inventory. Keep repository, version and digest next to each other in the file, in this order, with only the version in quotes."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/image-policy/files/third-party-images\\.yaml$/"
+      ],
+      "matchStrings": [
+        "- repository: (?<depName>\\S+)\\n +version: \"(?<currentValue>[^\"\\s]+)\"\\n +digest: (?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "- repository: {{{depName}}}\n    version: \"{{{newValue}}}\"\n    digest: {{{newDigest}}}"
     }
   ]
 }

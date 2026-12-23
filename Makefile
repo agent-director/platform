@@ -192,3 +192,8 @@ actions-lock:
 
 verify-actions-lock:
 	gh actions-lock --verify --ignore-local-actions
+
+.PHONY: image-inventory-check
+# Checks the format only: no registry, chart or signature is read.
+image-inventory-check:
+	$(RUN) uv run --locked tools/scripts/image_inventory.py check
