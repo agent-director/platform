@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # Container vulnerability and secret scanning helper for scan-image and scan-local.
+#
+# scan-image can keep evidence of a passing scan. Set both variables:
+#   SCAN_EVIDENCE_DIR     missing or empty directory for sbom.spdx.json and scan.json;
+#                         a relative path starts at the repository root
+#   SCAN_EVIDENCE_COMMIT  full id of the commit the image was built from
+# IMAGE_REF must then name a digest. scan-local refuses to run while the directory is set.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -8,6 +14,130 @@ cd "$ROOT"
 MISE="${MISE:-mise}"
 run() { "$MISE" exec -- "$@"; }
 
+# The gates in scan_image, as the scan evidence states them.
+SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret"
+# The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
+TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
+
+evidence_error() {
+    printf 'ERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+# Refuses, before anything is scanned, a request for evidence that cannot be met.
+# Arguments: the image reference, then the extra Trivy flags.
+# Sets evidence_dir, and cache_flags (the only flags `trivy version` takes).
+check_evidence_request() {
+    local LC_ALL=C image_ref="$1" name entries
+    local digest_ref='^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
+    local commit='^[0-9a-f]{40}$'
+    shift
+    evidence_dir="$SCAN_EVIDENCE_DIR"
+    while [[ "$evidence_dir" == */ ]]; do
+        evidence_dir="${evidence_dir%/}"
+    done
+    [[ -n "$evidence_dir" ]] || evidence_error "SCAN_EVIDENCE_DIR must name a directory"
+    [[ "$image_ref" =~ $digest_ref ]] || evidence_error "scan evidence needs IMAGE_REF=<registry>/<name>@sha256:<digest>"
+    [[ "${SCAN_EVIDENCE_COMMIT:-}" =~ $commit ]] || evidence_error "SCAN_EVIDENCE_COMMIT must be a full commit id"
+
+    # Other settings could change the findings without the evidence saying so.
+    for name in $(compgen -e TRIVY_ || true); do
+        case "$name" in
+            TRIVY_IMAGE_FLAGS | TRIVY_CACHE_DIR) ;;
+            *) evidence_error "scan evidence does not support the exported variable $name" ;;
+        esac
+    done
+    # Trivy loads these from the working directory without a flag.
+    for name in .trivyignore trivy-secret.yaml; do
+        [[ ! -e "$name" && ! -L "$name" ]] || evidence_error "scan evidence does not support the file $name"
+    done
+    cache_flags=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-db-update | --skip-java-db-update) ;;
+            --cache-dir=?*) cache_flags=("$1") ;;
+            --cache-dir)
+                [[ $# -gt 1 ]] || evidence_error "--cache-dir needs a value"
+                cache_flags=("$1" "$2")
+                shift
+                ;;
+            *) evidence_error "scan evidence does not support the Trivy flag ${1%%=*}" ;;
+        esac
+        shift
+    done
+
+    if [[ -L "$evidence_dir" || ( -e "$evidence_dir" && ! -d "$evidence_dir" ) ]]; then
+        evidence_error "SCAN_EVIDENCE_DIR is not a directory: $evidence_dir"
+    fi
+    mkdir -p -- "$evidence_dir"
+    entries="$(ls -A -- "$evidence_dir")"
+    [[ -z "$entries" ]] || evidence_error "SCAN_EVIDENCE_DIR is not empty: $evidence_dir"
+}
+
+# The evidence directory while write_evidence is at work, otherwise empty.
+unfinished_evidence=""
+discard_evidence() {
+    [[ -n "$unfinished_evidence" ]] || return 0
+    trap '' HUP INT TERM # a second signal must not stop the removal
+    rm -f -- "$unfinished_evidence"/{.sbom.partial,.scan.partial,sbom.spdx.json,scan.json}
+}
+
+# Writes sbom.spdx.json and scan.json, or neither: the EXIT trap of scan_image calls
+# discard_evidence. Do not run this in a subshell, which would go on writing after a signal
+# has ended the script, or in an if, && or || list, which turns errexit off.
+# Arguments: image reference, report, scan start, scan end, then the extra Trivy flags.
+write_evidence() {
+    local image_ref="$1" report="$2" started="$3" finished="$4" trivy_version
+    shift 4
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    unfinished_evidence="$evidence_dir"
+
+    # The SBOM run may update the database, so read the version first.
+    trivy_version="$(run trivy version --format json ${cache_flags[@]+"${cache_flags[@]}"})"
+    run jq -n --arg image "$image_ref" --arg commit "$SCAN_EVIDENCE_COMMIT" \
+        --arg started "$started" --arg finished "$finished" \
+        --arg policy "$SCAN_POLICY" --arg db_uri "$TRIVY_DB_URI" \
+        --argjson trivy "$trivy_version" --slurpfile report "$report" '
+        def count($severity): map(select(.Severity == $severity)) | length;
+        def counts: [.[] | (.Vulnerabilities // [])[]] | {high: count("HIGH"), critical: count("CRITICAL")};
+        ($report[0] // {}) as $r
+        | ($r.Results // []) as $results
+        | ($results | map(select(.Class != "os-pkgs")) | counts) as $library
+        | ($results | map(select(.Class == "os-pkgs")) | counts) as $os
+        | ([$results[] | (.Secrets // [])[]] | length) as $secrets
+        | ($trivy.VulnerabilityDB // {}) as $db
+        | ($db.UpdatedAt // "") as $updated
+        | ($db.Version // "" | tostring) as $db_version
+        | ($trivy.Version // "") as $version
+        | if $r.ArtifactName != $image then error("the report is not for the scanned image")
+          elif $library.high + $library.critical + $os.critical + $secrets > 0
+          then error("the report holds a finding that the gates refuse")
+          elif [$updated, $db_version, $version] | any(type != "string" or . == "")
+          then error("trivy version reports no scanner or database version")
+          else {
+            invocation: {image: $image, commit: $commit},
+            scanner: {
+              uri: "https://github.com/aquasecurity/trivy",
+              version: $version,
+              db: {uri: $db_uri, version: $db_version, lastUpdate: $updated},
+              result: {policy: $policy, passed: true, counts: {library: $library, os: $os, secrets: $secrets}}
+            },
+            metadata: {scanStartedOn: $started, scanFinishedOn: $finished}
+          } end' > "$evidence_dir/.scan.partial"
+
+    # --scanners replaces the list in trivy.yaml, which includes misconfiguration checks.
+    run trivy image --config trivy.yaml "$@" --scanners vuln \
+        --format spdx-json --exit-code 0 --output "$evidence_dir/.sbom.partial" "$image_ref"
+
+    mv -f -- "$evidence_dir/.sbom.partial" "$evidence_dir/sbom.spdx.json"
+    mv -f -- "$evidence_dir/.scan.partial" "$evidence_dir/scan.json"
+    # From here the run succeeds, so a late signal must not make it report failure.
+    trap '' HUP INT TERM
+    unfinished_evidence=""
+}
+
 scan_image() {
     local image_ref="${IMAGE_REF:-${1:-}}"
     [[ -n "$image_ref" ]] || {
@@ -15,17 +145,24 @@ scan_image() {
         exit 1
     }
 
+    local extra_flags=()
+    if [[ -n "${TRIVY_IMAGE_FLAGS:-}" ]]; then
+        read -r -a extra_flags <<< "$TRIVY_IMAGE_FLAGS"
+    fi
+
+    local evidence=0 started="" finished=""
+    if [[ -n "${SCAN_EVIDENCE_DIR+set}" ]]; then
+        evidence=1
+        check_evidence_request "$image_ref" ${extra_flags[@]+"${extra_flags[@]}"}
+        started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    fi
+
     mkdir -p .cache/trivy/reports
     local full_report lib_report os_report
     full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
     lib_report="$(mktemp .cache/trivy/reports/lib.XXXXXXXX.json)"
     os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX.json)"
-    trap "rm -f '$full_report' '$lib_report' '$os_report'" EXIT
-
-    local extra_flags=()
-    if [[ -n "${TRIVY_IMAGE_FLAGS:-}" ]]; then
-        read -r -a extra_flags <<< "$TRIVY_IMAGE_FLAGS"
-    fi
+    trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report'" EXIT
 
     run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --scanners vuln,secret \
         --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
@@ -40,6 +177,11 @@ scan_image() {
         --format table --severity HIGH --exit-code 0 "$os_report"
     run trivy convert --config trivy.yaml --scanners vuln \
         --format table --severity CRITICAL --exit-code 1 "$os_report"
+
+    if [[ "$evidence" -eq 1 ]]; then
+        finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        write_evidence "$image_ref" "$full_report" "$started" "$finished" ${extra_flags[@]+"${extra_flags[@]}"}
+    fi
 }
 
 image_affected() {
@@ -72,6 +214,10 @@ image_affected() {
 }
 
 scan_local() {
+    if [[ -n "${SCAN_EVIDENCE_DIR+set}" ]]; then
+        printf 'ERROR: scan-local writes no scan evidence; unset SCAN_EVIDENCE_DIR\n' >&2
+        exit 2
+    fi
     local selection="${IMAGE:-${1:-affected}}"
     local diff_files=""
     if [[ "$selection" == "affected" ]]; then
