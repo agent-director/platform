@@ -203,6 +203,49 @@
         "j178/prek"
       ],
       "groupName": "betterleaks-prek"
+    },
+    {
+      "description": [
+        "The operator's chart version in deploy.sh and its image in charts/postgres-operator-values.yaml must match, so they move in one pull request. Spilo is the database image the operator runs. Updates restart the database, so a person merges them."
+      ],
+      "matchPackageNames": [
+        "zalando/postgres-operator",
+        "ghcr.io/zalando/postgres-operator",
+        "ghcr.io/zalando/spilo-*"
+      ],
+      "groupName": "postgres-operator",
+      "automerge": false,
+      "prBodyNotes": [
+        "Renovate cannot check the age of the operator and Spilo images: look up their publish dates on GHCR before merging. A new digest for an unchanged tag means that the tag was pushed again; find out why. The operator image is always the newest release, while the chart version is the newest release that has reached the minimum age, so the two can differ for a while. The unit tests fail until they match. Compare the Spilo image with the default `configGeneral.docker_image` of the new chart version; a new PostgreSQL major is a different image name, which Renovate does not propose."
+      ]
+    },
+    {
+      "description": [
+        "GHCR reports no release dates. With the default 'timestamp-required', these updates would stay pending and the chart version would move without its image."
+      ],
+      "matchPackageNames": [
+        "ghcr.io/zalando/postgres-operator",
+        "ghcr.io/zalando/spilo-*"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "Spilo tags look like 4.1-p2, where p2 is the patch level. Docker versioning reads '-p2' as a variant and would never offer 4.1-p3."
+      ],
+      "matchPackageNames": [
+        "ghcr.io/zalando/spilo-*"
+      ],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)-p(?<patch>\\d+)$"
+    },
+    {
+      "description": [
+        "The shared configuration offers only the newest version of a package, which for Langfuse is a later major. Separate updates keep the pinned major current."
+      ],
+      "matchPackageNames": [
+        "docker.io/langfuse/langfuse"
+      ],
+      "separateMajorMinor": true
     }
   ],
   "customManagers": [
@@ -257,6 +300,21 @@
         "=\"(?<currentValue>v[^\"\\s]+) (?<currentDigest>[0-9a-f]{64})\" # (?<depName>\\S+)"
       ],
       "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "description": [
+        "The operator and Spilo images in the values of the upstream postgres-operator chart. The helm-values manager only reads files named values.yaml."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^charts/postgres-operator-values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "registry: (?<registry>\\S+)\\n +repository: (?<repository>\\S+)\\n +tag: (?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})",
+        "docker_image: (?<registry>[^/\\s]+)/(?<repository>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "depNameTemplate": "{{{registry}}}/{{{repository}}}",
+      "datasourceTemplate": "docker"
     }
   ]
 }

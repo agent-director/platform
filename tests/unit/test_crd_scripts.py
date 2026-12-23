@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, cast
 
@@ -401,6 +402,133 @@ def test_renovate_isolates_update_crds_pep723_deps() -> None:
     assert pep723_rule["automerge"] is False
     assert pep723_rule["groupName"] == "update-crds-deps"
     assert "postUpgradeTasks" not in pep723_rule
+
+
+OPERATOR_VALUES = "charts/postgres-operator-values.yaml"
+OPERATOR_CHART = "zalando/postgres-operator"
+OPERATOR_IMAGE = "ghcr.io/zalando/postgres-operator"
+
+
+def _operator_images(text: str) -> dict[str, str]:
+    """`name -> version@digest` of the images in the operator values, read as YAML."""
+    values = yaml.safe_load(text)
+    image = values["image"]
+    name, tag = values["configGeneral"]["docker_image"].split(":", 1)
+    return {f"{image['registry']}/{image['repository']}": image["tag"], name: tag}
+
+
+def _renovate_operator_images(text: str) -> dict[str, re.Match[str]]:
+    """What Renovate's custom manager for the operator values extracts, by name."""
+    renovate = json.loads((ROOT / "renovate.json").read_text())
+    (manager,) = [
+        m
+        for m in renovate["customManagers"]
+        if any(re.search(p[1:-1], OPERATOR_VALUES) for p in m["managerFilePatterns"])
+    ]
+    assert manager["datasourceTemplate"] == "docker"
+    assert manager["depNameTemplate"] == "{{{registry}}}/{{{repository}}}"
+    assert "autoReplaceStringTemplate" not in manager
+    matches = [
+        match
+        for pattern in manager["matchStrings"]
+        for match in re.finditer(pattern.replace("(?<", "(?P<"), text)
+    ]
+    found = {f"{m['registry']}/{m['repository']}": m for m in matches}
+    assert len(found) == len(matches)
+    return found
+
+
+def _renovate_settings(package: str) -> dict[str, Any]:
+    """The merged settings of the rules that name a package."""
+    settings: dict[str, Any] = {}
+    for rule in json.loads((ROOT / "renovate.json").read_text())["packageRules"]:
+        # As in Renovate, `*` does not match a slash.
+        if any(
+            package.count("/") == pattern.count("/") and fnmatchcase(package, pattern)
+            for pattern in rule.get("matchPackageNames", [])
+        ):
+            matchers = {key for key in rule if key.startswith("match")}
+            assert matchers == {"matchPackageNames"}, (
+                f"this helper cannot tell whether {matchers} select {package}"
+            )
+            settings |= rule
+    return settings
+
+
+def test_operator_image_version_equals_the_chart_version() -> None:
+    chart = CRDS.POSTGRES_OPERATOR_VERSION.search(
+        (ROOT / "tools/scripts/deploy.sh").read_text()
+    )
+    assert chart is not None
+    tag = _operator_images((ROOT / OPERATOR_VALUES).read_text())[OPERATOR_IMAGE]
+    assert tag.split("@")[0] == f"v{chart.group(1).removeprefix('v')}", (
+        f"set image.tag in {OPERATOR_VALUES} and POSTGRES_OPERATOR_VERSION in "
+        "tools/scripts/deploy.sh to the same release"
+    )
+
+
+def test_renovate_reads_and_replaces_the_operator_images() -> None:
+    text = (ROOT / OPERATOR_VALUES).read_text()
+    images = _operator_images(text)
+    found = _renovate_operator_images(text)
+    assert {
+        name: f"{m['currentValue']}@{m['currentDigest']}" for name, m in found.items()
+    } == images
+
+    new_value, new_digest = "99.9-p9", f"sha256:{'0' * 64}"
+    for name, match in found.items():
+        assert text.count(match[0]) == 1
+        # Renovate replaces the first occurrence of each inside the matched text.
+        replacement = (
+            match[0]
+            .replace(match["currentValue"], new_value, 1)
+            .replace(match["currentDigest"], new_digest, 1)
+        )
+        updated = text.replace(match[0], replacement)
+        expected = f"{new_value}@{new_digest}"
+        assert _operator_images(updated) == {**images, name: expected}
+        again = _renovate_operator_images(updated)
+        assert set(again) == set(found)
+        assert again[name]["currentValue"] == new_value
+        assert again[name]["currentDigest"] == new_digest
+
+
+def test_renovate_moves_the_operator_chart_and_images_together() -> None:
+    images = _operator_images((ROOT / OPERATOR_VALUES).read_text())
+    settings = {name: _renovate_settings(name) for name in [OPERATOR_CHART, *images]}
+    groups = {rule.get("groupName") for rule in settings.values()}
+    assert len(groups) == 1 and None not in groups
+    assert _renovate_settings("agent-substrate/substrate")["groupName"] not in groups
+    assert all(rule["automerge"] is False for rule in settings.values())
+    assert "postUpgradeTasks" in settings[OPERATOR_CHART]
+    # The chart keeps the release-age check; GHCR gives no dates for the images.
+    assert "minimumReleaseAgeBehaviour" not in settings[OPERATOR_CHART]
+    for name in images:
+        assert "postUpgradeTasks" not in settings[name]
+        assert settings[name]["minimumReleaseAgeBehaviour"] == "timestamp-optional"
+
+
+def test_renovate_orders_spilo_patch_levels() -> None:
+    images = _operator_images((ROOT / OPERATOR_VALUES).read_text())
+    (spilo,) = set(images) - {OPERATOR_IMAGE}
+    versioning = _renovate_settings(spilo)["versioning"]
+    assert versioning.startswith("regex:")
+    pattern = re.compile(versioning.removeprefix("regex:").replace("(?<", "(?P<"))
+    assert pattern.search(images[spilo].split("@")[0]) is not None
+
+    def parse(tag: str) -> tuple[int, ...]:
+        match = pattern.search(tag)
+        assert match is not None, tag
+        return tuple(int(match[part]) for part in ("major", "minor", "patch"))
+
+    assert parse("4.1-p2") < parse("4.1-p10") < parse("4.2-p1") < parse("5.0-p1")
+    assert pattern.search("latest") is None
+
+
+def test_renovate_offers_langfuse_updates_within_the_pinned_major() -> None:
+    values = yaml.safe_load((ROOT / "charts/platform/values.yaml").read_text())
+    settings = _renovate_settings(values["langfuse"]["image"]["repository"])
+    assert settings["separateMajorMinor"] is True
 
 
 def test_update_crds_pep723_metadata_and_lockfile_stay_in_sync() -> None:

@@ -25,7 +25,7 @@ database:
 rustfs:
   enabled: true
   image:
-    repository: rustfs/rustfs
+    repository: docker.io/rustfs/rustfs
     tag: "1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
   service:
     port: 9000
@@ -39,7 +39,7 @@ rustfs:
   snapshotBucket: substrate-snapshots
   bucketInit:
     image:
-      repository: amazon/aws-cli
+      repository: docker.io/amazon/aws-cli
       tag: "2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1"
       pullPolicy: IfNotPresent
     region: us-east-1
@@ -181,8 +181,8 @@ litellm:
 langfuse:
   enabled: true
   image:
-    repository: langfuse/langfuse
-    tag: "2@sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015"
+    repository: docker.io/langfuse/langfuse
+    tag: "2.95.11@sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015"
   service:
     port: 3000
 
@@ -190,7 +190,7 @@ langfuse:
 temporalDev:
   enabled: false
   image:
-    repository: temporalio/admin-tools
+    repository: docker.io/temporalio/admin-tools
     tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
   service:
     port: 7233
@@ -210,7 +210,7 @@ temporal:
   server:
     replicaCount: 1
     image:
-      repository: temporalio/server
+      repository: docker.io/temporalio/server
       tag: "1.32.3@sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3"
       pullPolicy: IfNotPresent
     resources:
@@ -235,7 +235,7 @@ temporal:
         numHistoryShards: 512
   admintools:
     image:
-      repository: temporalio/admin-tools
+      repository: docker.io/temporalio/admin-tools
       tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
       pullPolicy: IfNotPresent
   schema:
