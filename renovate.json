@@ -276,6 +276,7 @@
         "The version and digest of each of these images are written in the chart values and in charts/image-policy/files/third-party-images.yaml. A unit test fails unless both match, so they must move in one pull request, which a person merges."
       ],
       "matchPackageNames": [
+        "cgr.dev/chainguard/minio-client",
         "docker.io/rustfs/rustfs",
         "docker.io/amazon/aws-cli",
         "docker.io/langfuse/langfuse",
@@ -303,6 +304,15 @@
       ],
       "matchPackageNames": [
         "ghcr.io/berriai/litellm"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "Chainguard reports no release dates for its registry tags, so a new digest of the minio-client image would stay pending forever."
+      ],
+      "matchPackageNames": [
+        "cgr.dev/chainguard/minio-client"
       ],
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
