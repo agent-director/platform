@@ -39,6 +39,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -79,7 +80,7 @@ _NOT_BLANK = "btrim({column}) <> ''"
 # 90 days. The tier compares as text: every value is ``T`` and one digit.
 _OVERRIDE_TOGETHER = (
     "((override_tier IS NULL) = (override_justification IS NULL)"
-    " AND (override_tier IS NULL) = (override_by_user_id IS NULL)"
+    " AND (override_tier IS NULL) = (overridden_by_user_id IS NULL)"
     " AND (override_tier IS NULL) = (override_attested_at IS NULL)"
     " AND (override_tier IS NULL) = (override_expires_at IS NULL))"
 )
@@ -143,7 +144,7 @@ class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Ba
 
     __tablename__ = "project_risk_profiles"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     profile_version: Mapped[int] = mapped_column(Integer, nullable=False)
     prescan_facts: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False
@@ -156,15 +157,15 @@ class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Ba
     verification_oracle: Mapped[str] = mapped_column(Text, nullable=False)
     landing_posture: Mapped[str] = mapped_column(Text, nullable=False)
     answered_by_user_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     computed_tier: Mapped[str] = mapped_column(
         Text, Computed(_COMPUTED_TIER, persisted=True), nullable=False
     )
     override_tier: Mapped[str | None] = mapped_column(Text, nullable=True)
     override_justification: Mapped[str | None] = mapped_column(Text, nullable=True)
-    override_by_user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    overridden_by_user_id: Mapped[str | None] = mapped_column(
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     override_attested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -229,9 +230,9 @@ class PathZoneOverride(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
 
     __tablename__ = "path_zone_overrides"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    risk_profile_id: Mapped[str] = mapped_column(Text, nullable=False)
-    repo_binding_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    risk_profile_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    repo_binding_id: Mapped[str] = mapped_column(IdText, nullable=False)
     path_glob: Mapped[str] = mapped_column(Text, nullable=False)
     tier: Mapped[str] = mapped_column(Text, nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -269,8 +270,8 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
 
     __tablename__ = "pr_risk_evaluations"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    repo_binding_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    repo_binding_id: Mapped[str] = mapped_column(IdText, nullable=False)
     pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
     base_sha: Mapped[str] = mapped_column(Text, nullable=False)
     head_sha: Mapped[str] = mapped_column(Text, nullable=False)
@@ -281,7 +282,7 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
     )
     verdict: Mapped[str] = mapped_column(Text, nullable=False)
     verdict_rule_version: Mapped[str] = mapped_column(Text, nullable=False)
-    lineage_root_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lineage_root_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     evaluated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -297,6 +298,11 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
             _child_fk("repo_binding_id", "repo_bindings"),
             _child_fk("lineage_root_id", "tasks"),
             UniqueConstraint("owner_id", "id"),
+            Index(
+                "ix_pr_risk_evaluations_project_id_lineage_root_id",
+                "project_id",
+                "lineage_root_id",
+            ),
             UniqueConstraint("project_id", "id"),
             Index(
                 "ix_pr_risk_evaluations_repo_binding_id_pr_number_evaluated_at",
@@ -328,14 +334,14 @@ class ModuleReviewCheckpoint(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance
 
     __tablename__ = "module_review_checkpoints"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    repo_binding_id: Mapped[str] = mapped_column(Text, nullable=False)
-    module_path: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    repo_binding_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    module_path: Mapped[str] = mapped_column(IdText, nullable=False)
     last_human_reviewed_sha: Mapped[str] = mapped_column(Text, nullable=False)
     reviewed_by_user_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
-    review_decision_id: Mapped[str] = mapped_column(Text, nullable=False)
+    review_decision_id: Mapped[str] = mapped_column(IdText, nullable=False)
     reviewed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -376,14 +382,14 @@ class DormantSymbolRegistry(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
 
     __tablename__ = "dormant_symbol_registry"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    repo_binding_id: Mapped[str] = mapped_column(Text, nullable=False)
-    module_path: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    repo_binding_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    module_path: Mapped[str] = mapped_column(IdText, nullable=False)
     symbol: Mapped[str] = mapped_column(Text, nullable=False)
     symbol_kind: Mapped[str] = mapped_column(Text, nullable=False)
     introduced_sha: Mapped[str] = mapped_column(Text, nullable=False)
-    introduced_evaluation_id: Mapped[str] = mapped_column(Text, nullable=False)
-    cleared_by_checkpoint_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    introduced_evaluation_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    cleared_by_checkpoint_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     cleared_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -409,6 +415,17 @@ class DormantSymbolRegistry(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index(
+                "ix_dormant_symbol_registry_project_id_introduced_evaluation_id",
+                "project_id",
+                "introduced_evaluation_id",
+            ),
+            Index(
+                "ix_dormant_symbol_registry_cleared_by_checkpoint_id",
+                "repo_binding_id",
+                "module_path",
+                "cleared_by_checkpoint_id",
+            ),
             UniqueConstraint("project_id", "id"),
             Index(
                 "uq_dormant_symbol_registry_active_symbol",
@@ -442,13 +459,13 @@ class PrOperatorGrade(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
 
     __tablename__ = "pr_operator_grades"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    evaluation_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    evaluation_id: Mapped[str] = mapped_column(IdText, nullable=False)
     verdict: Mapped[str] = mapped_column(Text, nullable=False)
     severity: Mapped[str | None] = mapped_column(Text, nullable=True)
     miss_tag: Mapped[str | None] = mapped_column(Text, nullable=True)
     grader_user_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     graded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -464,6 +481,11 @@ class PrOperatorGrade(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
             _project_fk(),
             _child_fk("evaluation_id", "pr_risk_evaluations"),
             UniqueConstraint("owner_id", "id"),
+            Index(
+                "ix_pr_operator_grades_project_id_evaluation_id",
+                "project_id",
+                "evaluation_id",
+            ),
             UniqueConstraint("project_id", "id"),
             GRADE_VERDICT.check("verdict", name="verdict_values"),
             GRADE_SEVERITY.check("severity", name="severity_values"),
@@ -488,8 +510,8 @@ class PrGradeOutcome(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "pr_grade_outcomes"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    grade_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    grade_id: Mapped[str] = mapped_column(IdText, nullable=False)
     outcome: Mapped[str] = mapped_column(Text, nullable=False)
     observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -506,6 +528,7 @@ class PrGradeOutcome(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             _project_fk(),
             _child_fk("grade_id", "pr_operator_grades"),
             UniqueConstraint("owner_id", "id"),
+            Index("ix_pr_grade_outcomes_project_id_grade_id", "project_id", "grade_id"),
             UniqueConstraint("project_id", "id"),
             GRADE_OUTCOME.check("outcome", name="outcome_values"),
             _not_blank("evidence_ref", name="evidence_ref_not_blank"),
@@ -527,8 +550,8 @@ class StratumCalibrationState(
 
     __tablename__ = "stratum_calibration_state"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    repo_binding_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    repo_binding_id: Mapped[str] = mapped_column(IdText, nullable=False)
     zone: Mapped[str] = mapped_column(Text, nullable=False)
     change_stratum: Mapped[str] = mapped_column(Text, nullable=False)
     author_family: Mapped[str] = mapped_column(Text, nullable=False)
@@ -546,7 +569,7 @@ class StratumCalibrationState(
     graduation_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    graduation_decision_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    graduation_decision_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     breaker_tripped_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

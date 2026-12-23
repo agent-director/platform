@@ -37,6 +37,13 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
+# The column type of every first-party id and of every column that holds one.
+# Ids are ASCII, so the ``C`` collation orders them bytewise on every server
+# locale, and the primary-key and foreign-key indexes serve ``ORDER BY id`` as
+# written, without an ``id COLLATE "C"`` sort.
+IdText = Text(collation="C")
+
+
 def mixin_table_args(cls: type) -> tuple[SchemaItem, ...]:
     """Collect the table constraints declared by every mixin in ``cls``'s MRO.
 
@@ -103,7 +110,7 @@ class PrefixedIdPrimaryKey(_ConstraintMixin):
     @classmethod
     def id(cls) -> Mapped[str]:
         prefix = _declared_prefix(cls)
-        return mapped_column(Text, primary_key=True, default=lambda: make_id(prefix))
+        return mapped_column(IdText, primary_key=True, default=lambda: make_id(prefix))
 
     @classmethod
     def _mixin_constraints(cls) -> tuple[SchemaItem, ...]:
@@ -115,23 +122,40 @@ class PrefixedIdPrimaryKey(_ConstraintMixin):
 
 
 class OwnerScoped:
+    """The owning principal of a row.
+
+    The column carries no index of its own: a table declares
+    ``UniqueConstraint("owner_id", "id")`` for the composite references that keep
+    owners consistent, and that index serves every lookup by owner. A table with
+    no such constraint declares an explicit ``ix_<table>_owner_id``.
+    """
+
     @declared_attr
     @classmethod
     def owner_id(cls) -> Mapped[str]:
         return mapped_column(
-            Text,
+            IdText,
             ForeignKey("users.id", ondelete="RESTRICT"),
             nullable=False,
-            index=True,
         )
 
 
 class Timestamps:
+    """``created_at`` and ``updated_at``, both set by the database on insert.
+
+    ``updated_at`` advances on every ORM ``UPDATE`` that does not set it, and an
+    explicit value (an import) wins. The column has no trigger, so a writer that
+    uses raw SQL must set ``updated_at`` itself.
+    """
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )
 
 
@@ -168,7 +192,7 @@ class ImportProvenance(_ConstraintMixin):
     origin: Mapped[str] = mapped_column(
         Text, nullable=False, default="native", server_default=text("'native'")
     )
-    import_batch_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    import_batch_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     imported_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

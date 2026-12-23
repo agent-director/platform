@@ -27,6 +27,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -53,18 +54,18 @@ class Decision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "decisions"
 
-    project_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     decision_kind: Mapped[str] = mapped_column(Text, nullable=False)
     subject_type: Mapped[str] = mapped_column(Text, nullable=False)
-    subject_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject_id: Mapped[str] = mapped_column(IdText, nullable=False)
     outcome: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     actor_user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     surface: Mapped[str] = mapped_column(Text, nullable=False)
-    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     prompt_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     research_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -91,6 +92,7 @@ class Decision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index("ix_decisions_project_id_run_id", "project_id", "run_id"),
             UniqueConstraint("project_id", "id"),
             DECISION_KIND.check("decision_kind", name="decision_kind_values"),
             ACTOR_KIND.check("actor_kind", name="actor_kind_values"),
@@ -119,26 +121,26 @@ class AuditEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "audit_events"
 
-    project_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     actor_user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     # A plain foreign key, not owner-consistent: the owner of an audit row is the
     # tenant of its subject, and the acting identity (a platform admin, a
     # break-glass session) can belong to another owner. An audit write must never
     # fail on an owner mismatch.
     actor_identity_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("user_identities.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("user_identities.id", ondelete="RESTRICT"), nullable=True
     )
     surface: Mapped[str] = mapped_column(Text, nullable=False)
     subject_type: Mapped[str | None] = mapped_column(Text, nullable=True)
-    subject_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    subject_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     details: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
     )
-    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

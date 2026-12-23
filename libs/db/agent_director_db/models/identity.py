@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
@@ -25,6 +26,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -91,12 +93,17 @@ class User(PrefixedIdPrimaryKey, Timestamps, Versioned, ImportProvenance, Base):
 class UserIdentity(
     PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base
 ):
-    """An external identity on a client surface that maps to one platform user."""
+    """An external identity on a client surface that maps to one platform user.
+
+    ``owner_id`` is the principal that owns the row; ``user_id`` is the user the
+    identity maps to. The two are independent: one owner holds identities for
+    several users, so no constraint ties them together.
+    """
 
     __tablename__ = "user_identities"
 
     user_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     surface: Mapped[str] = mapped_column(Text, nullable=False)
     external_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -196,9 +203,9 @@ class ProjectMember(OwnerScoped, Timestamps, ImportProvenance, Base):
 
     __tablename__ = "project_members"
 
-    project_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    project_id: Mapped[str] = mapped_column(IdText, primary_key=True)
     user_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
     )
     role: Mapped[str] = mapped_column(Text, nullable=False)
 
@@ -215,6 +222,7 @@ class ProjectMember(OwnerScoped, Timestamps, ImportProvenance, Base):
                 ondelete="RESTRICT",
             ),
             PROJECT_ROLE.check("role", name="role_values"),
+            Index("ix_project_members_owner_id", "owner_id"),
         )
 
 
@@ -225,7 +233,7 @@ class RepoBinding(
 
     __tablename__ = "repo_bindings"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     slug: Mapped[str] = mapped_column(Text, nullable=False)
     clone_url: Mapped[str] = mapped_column(Text, nullable=False)
     default_branch: Mapped[str] = mapped_column(Text, nullable=False)

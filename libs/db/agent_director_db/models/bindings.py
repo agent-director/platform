@@ -14,7 +14,6 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKeyConstraint,
-    Text,
     UniqueConstraint,
     text,
 )
@@ -24,6 +23,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -69,7 +69,7 @@ class BindingMixin(
     __tablename__: str
     __binding_entity__: ClassVar[str]
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     auto_created: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
@@ -81,7 +81,7 @@ class BindingMixin(
         # The entity column is named after the table, so it is added before the
         # declarative scan that ``Base.__init_subclass__`` runs next.
         setattr(
-            cls, entity_column(cls.__tablename__), mapped_column(Text, nullable=False)
+            cls, entity_column(cls.__tablename__), mapped_column(IdText, nullable=False)
         )
         super().__init_subclass__(**kwargs)
 
@@ -121,7 +121,7 @@ class ProjectIntegrationBinding(BindingMixin, Base):
     __tablename__ = "project_integration_bindings"
     __binding_entity__ = "integrations"
 
-    credential_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     # The default is the canonical form of an empty ``IntegrationBindingConfig``,
     # so a row written without a config round-trips byte for byte.
     config: Mapped[dict[str, Any]] = mapped_column(

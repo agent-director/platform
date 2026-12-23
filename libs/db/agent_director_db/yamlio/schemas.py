@@ -501,7 +501,7 @@ class BundleRiskProfile(BundleModel):
     answered_by: str
     override_tier: RiskTierValue | None
     override_justification: str | None
-    override_by: str | None
+    overridden_by: str | None
     override_attested_at: Timestamp | None
     override_expires_at: Timestamp | None
     error_budget_policy: JsonObject | None

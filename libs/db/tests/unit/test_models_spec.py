@@ -590,18 +590,19 @@ def test_an_auto_advance_override_needs_its_attribution(world: World) -> None:
     )
     assert check_name(error) == "ck_tasks_override_has_attribution"
     error = _fails(
-        world, lambda r: r.task(world.project, auto_advance_overridden_by=world.human)
+        world,
+        lambda r: r.task(world.project, auto_advance_overridden_by_user_id=world.human),
     )
     assert check_name(error) == "ck_tasks_override_has_attribution"
     with connect(world.env) as connection:
         Rows(connection, world.owner).task(
             world.project,
             auto_advance_design_to_outline_override=False,
-            auto_advance_overridden_by=world.human,
+            auto_advance_overridden_by_user_id=world.human,
         )
         Rows(connection, world.owner).task(
             world.project,
-            workflow_profile_overridden_by=world.human,
+            workflow_profile_overridden_by_user_id=world.human,
             change_class="structural",
         )
 

@@ -28,6 +28,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -81,7 +82,7 @@ class OpenappaBattery(CatalogueDefinition, Base):
 
     __tablename__ = "openappa_batteries"
 
-    integration_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    integration_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
 
     @declared_attr.directive
     @classmethod
@@ -101,7 +102,7 @@ class OpenappaPolicy(CatalogueDefinition, Base):
     __tablename__ = "openappa_policies"
 
     layer: Mapped[str] = mapped_column(Text, nullable=False)
-    agent_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
 
     @declared_attr.directive
     @classmethod
@@ -133,7 +134,7 @@ class _RevisionColumns(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance):
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
     toml_source: Mapped[str] = mapped_column(Text, nullable=False)
     toml_sha256: Mapped[str] = mapped_column(Text, nullable=False)
-    published_by_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_by_user_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -147,7 +148,7 @@ class OpenappaPolicyRevision(_RevisionColumns, Base):
 
     __tablename__ = POLICY_REVISIONS_TABLE
 
-    policy_id: Mapped[str] = mapped_column(Text, nullable=False)
+    policy_id: Mapped[str] = mapped_column(IdText, nullable=False)
 
     @declared_attr.directive
     @classmethod
@@ -166,7 +167,7 @@ class OpenappaBatteryRevision(_RevisionColumns, Base):
 
     __tablename__ = BATTERY_REVISIONS_TABLE
 
-    battery_id: Mapped[str] = mapped_column(Text, nullable=False)
+    battery_id: Mapped[str] = mapped_column(IdText, nullable=False)
 
     @declared_attr.directive
     @classmethod

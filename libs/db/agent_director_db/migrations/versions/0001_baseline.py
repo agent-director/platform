@@ -99,7 +99,7 @@ def _identity() -> None:
             server_default=sa.text("'viewer'"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -116,7 +116,7 @@ def _identity() -> None:
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -191,8 +191,8 @@ def _identity() -> None:
             server_default=sa.text("false"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -209,7 +209,7 @@ def _identity() -> None:
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "((state = 'archived') = (archived_at IS NOT NULL))",
@@ -257,18 +257,15 @@ def _identity() -> None:
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_projects_owner_id_id")),
         sa.UniqueConstraint("owner_id", "slug", name=op.f("uq_projects_owner_id_slug")),
     )
-    op.create_index(
-        op.f("ix_projects_owner_id"), "projects", ["owner_id"], unique=False
-    )
     op.create_table(
         "user_identities",
-        sa.Column("user_id", sa.Text(), nullable=False),
+        sa.Column("user_id", _id_text(), nullable=False),
         sa.Column("surface", sa.Text(), nullable=False),
         sa.Column("external_id", sa.Text(), nullable=False),
         sa.Column("tailnet", sa.Text(), nullable=True),
         sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -284,7 +281,7 @@ def _identity() -> None:
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "((surface = 'tailscale') = (tailnet IS NOT NULL))",
@@ -346,18 +343,12 @@ def _identity() -> None:
             postgresql_nulls_not_distinct=True,
         ),
     )
-    op.create_index(
-        op.f("ix_user_identities_owner_id"),
-        "user_identities",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_members",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("user_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("user_id", _id_text(), nullable=False),
         sa.Column("role", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -373,7 +364,7 @@ def _identity() -> None:
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -421,14 +412,14 @@ def _identity() -> None:
     )
     op.create_table(
         "repo_bindings",
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("slug", sa.Text(), nullable=False),
         sa.Column("clone_url", sa.Text(), nullable=False),
         sa.Column("default_branch", sa.Text(), nullable=False),
         sa.Column("role_label", sa.Text(), nullable=True),
         sa.Column("position", sa.Integer(), nullable=False),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -445,7 +436,7 @@ def _identity() -> None:
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -512,9 +503,6 @@ def _identity() -> None:
             "project_id", "slug", name=op.f("uq_repo_bindings_project_id_slug")
         ),
     )
-    op.create_index(
-        op.f("ix_repo_bindings_owner_id"), "repo_bindings", ["owner_id"], unique=False
-    )
 
 
 def _catalogue() -> None:
@@ -551,9 +539,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -573,7 +561,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -652,12 +640,6 @@ END
             "owner_id", "slug", name=op.f("uq_instruction_profiles_owner_id_slug")
         ),
     )
-    op.create_index(
-        op.f("ix_instruction_profiles_owner_id"),
-        "instruction_profiles",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "integrations",
         sa.Column("kind", sa.Text(), nullable=False),
@@ -672,9 +654,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -694,7 +676,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -766,9 +748,6 @@ END
             "owner_id", "slug", name=op.f("uq_integrations_owner_id_slug")
         ),
     )
-    op.create_index(
-        op.f("ix_integrations_owner_id"), "integrations", ["owner_id"], unique=False
-    )
     op.create_table(
         "logical_models",
         sa.Column(
@@ -783,9 +762,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -805,7 +784,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -868,9 +847,6 @@ END
             "owner_id", "slug", name=op.f("uq_logical_models_owner_id_slug")
         ),
     )
-    op.create_index(
-        op.f("ix_logical_models_owner_id"), "logical_models", ["owner_id"], unique=False
-    )
     op.create_table(
         "variants",
         sa.Column("prompt_prefix", sa.Text(), nullable=False),
@@ -880,9 +856,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -902,7 +878,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -967,9 +943,6 @@ END
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_variants_owner_id_id")),
         sa.UniqueConstraint("owner_id", "slug", name=op.f("uq_variants_owner_id_slug")),
     )
-    op.create_index(
-        op.f("ix_variants_owner_id"), "variants", ["owner_id"], unique=False
-    )
     op.create_table(
         "workflows",
         sa.Column("slug", sa.Text(), nullable=False),
@@ -978,9 +951,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1000,7 +973,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1059,12 +1032,9 @@ END
             "owner_id", "slug", name=op.f("uq_workflows_owner_id_slug")
         ),
     )
-    op.create_index(
-        op.f("ix_workflows_owner_id"), "workflows", ["owner_id"], unique=False
-    )
     op.create_table(
         "agents",
-        sa.Column("logical_model_id", sa.Text(), nullable=False),
+        sa.Column("logical_model_id", _id_text(), nullable=False),
         sa.Column(
             "default_tool_scope",
             postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
@@ -1076,9 +1046,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1098,7 +1068,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1164,21 +1134,20 @@ END
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_agents_owner_id_id")),
         sa.UniqueConstraint("owner_id", "slug", name=op.f("uq_agents_owner_id_slug")),
     )
-    op.create_index(op.f("ix_agents_owner_id"), "agents", ["owner_id"], unique=False)
     op.create_table(
         "credentials",
         sa.Column("slug", sa.Text(), nullable=False),
         sa.Column("scope", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=True),
+        sa.Column("project_id", _id_text(), nullable=True),
         sa.Column("credential_type", sa.Text(), nullable=False),
-        sa.Column("integration_id", sa.Text(), nullable=True),
+        sa.Column("integration_id", _id_text(), nullable=True),
         sa.Column(
-            "secret_name", sa.Text(), sa.Computed("id", persisted=True), nullable=False
+            "secret_name", _id_text(), sa.Computed("id", persisted=True), nullable=False
         ),
         sa.Column("rotated_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1195,7 +1164,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "((scope = 'project') = (project_id IS NOT NULL))",
@@ -1259,13 +1228,10 @@ END
         ),
         sa.UniqueConstraint("secret_name", name=op.f("uq_credentials_secret_name")),
     )
-    op.create_index(
-        op.f("ix_credentials_owner_id"), "credentials", ["owner_id"], unique=False
-    )
     op.create_table(
         "project_instruction_profile_bindings",
-        sa.Column("instruction_profile_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("instruction_profile_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -1278,8 +1244,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1296,7 +1262,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1363,16 +1329,10 @@ END
             ),
         ),
     )
-    op.create_index(
-        op.f("ix_project_instruction_profile_bindings_owner_id"),
-        "project_instruction_profile_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_logical_model_bindings",
-        sa.Column("logical_model_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("logical_model_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -1385,8 +1345,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1403,7 +1363,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1460,16 +1420,10 @@ END
             name=op.f("uq_project_logical_model_bindings_project_id_logical_model_id"),
         ),
     )
-    op.create_index(
-        op.f("ix_project_logical_model_bindings_owner_id"),
-        "project_logical_model_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_variant_bindings",
-        sa.Column("variant_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("variant_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -1482,8 +1436,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1500,7 +1454,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1553,16 +1507,10 @@ END
             name=op.f("uq_project_variant_bindings_project_id_variant_id"),
         ),
     )
-    op.create_index(
-        op.f("ix_project_variant_bindings_owner_id"),
-        "project_variant_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_workflow_bindings",
-        sa.Column("workflow_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("workflow_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -1575,8 +1523,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1593,7 +1541,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1646,19 +1594,13 @@ END
             name=op.f("uq_project_workflow_bindings_project_id_workflow_id"),
         ),
     )
-    op.create_index(
-        op.f("ix_project_workflow_bindings_owner_id"),
-        "project_workflow_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "agent_instruction_profiles",
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("instruction_profile_id", sa.Text(), nullable=False),
+        sa.Column("agent_id", _id_text(), nullable=False),
+        sa.Column("instruction_profile_id", _id_text(), nullable=False),
         sa.Column("priority", sa.Integer(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.ForeignKeyConstraint(
             ["owner_id", "agent_id"],
             ["agents.owner_id", "agents.id"],
@@ -1700,9 +1642,9 @@ END
     )
     op.create_table(
         "agent_variants",
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("variant_id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("agent_id", _id_text(), nullable=False),
+        sa.Column("variant_id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.ForeignKeyConstraint(
             ["owner_id", "agent_id"],
             ["agents.owner_id", "agents.id"],
@@ -1731,7 +1673,7 @@ END
     op.create_table(
         "blocks",
         sa.Column("block_kind", sa.Text(), nullable=False),
-        sa.Column("agent_id", sa.Text(), nullable=True),
+        sa.Column("agent_id", _id_text(), nullable=True),
         sa.Column(
             "contract",
             postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
@@ -1744,7 +1686,7 @@ END
             nullable=True,
         ),
         sa.Column("inline_script", sa.Text(), nullable=True),
-        sa.Column("override_logical_model_id", sa.Text(), nullable=True),
+        sa.Column("override_logical_model_id", _id_text(), nullable=True),
         sa.Column("override_instructions", sa.Text(), nullable=True),
         sa.Column("slug", sa.Text(), nullable=False),
         sa.Column("name", sa.Text(), nullable=False),
@@ -1752,9 +1694,9 @@ END
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1774,7 +1716,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "((block_kind = 'deterministic') = (command IS NOT NULL))",
@@ -1877,10 +1819,9 @@ END
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_blocks_owner_id_id")),
         sa.UniqueConstraint("owner_id", "slug", name=op.f("uq_blocks_owner_id_slug")),
     )
-    op.create_index(op.f("ix_blocks_owner_id"), "blocks", ["owner_id"], unique=False)
     op.create_table(
         "model_deployments",
-        sa.Column("logical_model_id", sa.Text(), nullable=False),
+        sa.Column("logical_model_id", _id_text(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
         sa.Column("provider", sa.Text(), nullable=False),
         sa.Column("upstream_model", sa.Text(), nullable=False),
@@ -1898,9 +1839,9 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("credential_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("credential_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -1917,7 +1858,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -1997,16 +1938,10 @@ END
             "owner_id", "id", name=op.f("uq_model_deployments_owner_id_id")
         ),
     )
-    op.create_index(
-        op.f("ix_model_deployments_owner_id"),
-        "model_deployments",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_agent_bindings",
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("agent_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -2019,8 +1954,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -2037,7 +1972,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -2090,17 +2025,11 @@ END
             "project_id", "id", name=op.f("uq_project_agent_bindings_project_id_id")
         ),
     )
-    op.create_index(
-        op.f("ix_project_agent_bindings_owner_id"),
-        "project_agent_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "project_integration_bindings",
-        sa.Column("credential_id", sa.Text(), nullable=True),
-        sa.Column("integration_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("credential_id", _id_text(), nullable=True),
+        sa.Column("integration_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -2113,8 +2042,8 @@ END
             server_default=sa.text("""'{"settings": {}}'::jsonb"""),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -2131,7 +2060,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -2196,17 +2125,11 @@ END
             name=op.f("uq_project_integration_bindings_project_id_integration_id"),
         ),
     )
-    op.create_index(
-        op.f("ix_project_integration_bindings_owner_id"),
-        "project_integration_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "block_integration_requirements",
-        sa.Column("block_id", sa.Text(), nullable=False),
-        sa.Column("integration_id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("block_id", _id_text(), nullable=False),
+        sa.Column("integration_id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.ForeignKeyConstraint(
             ["owner_id", "block_id"],
             ["blocks.owner_id", "blocks.id"],
@@ -2239,8 +2162,8 @@ END
     )
     op.create_table(
         "project_block_bindings",
-        sa.Column("block_id", sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("block_id", _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -2253,8 +2176,8 @@ END
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -2271,7 +2194,7 @@ END
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
@@ -2324,27 +2247,21 @@ END
             "project_id", "id", name=op.f("uq_project_block_bindings_project_id_id")
         ),
     )
-    op.create_index(
-        op.f("ix_project_block_bindings_owner_id"),
-        "project_block_bindings",
-        ["owner_id"],
-        unique=False,
-    )
     op.create_table(
         "workflow_nodes",
-        sa.Column("workflow_id", sa.Text(), nullable=False),
+        sa.Column("workflow_id", _id_text(), nullable=False),
         sa.Column("node_key", sa.Text(), nullable=False),
         sa.Column("node_kind", sa.Text(), nullable=False),
-        sa.Column("block_id", sa.Text(), nullable=True),
-        sa.Column("child_workflow_id", sa.Text(), nullable=True),
+        sa.Column("block_id", _id_text(), nullable=True),
+        sa.Column("child_workflow_id", _id_text(), nullable=True),
         sa.Column(
             "parameter_overrides",
             postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.CheckConstraint(
             "((node_kind = 'block') = (block_id IS NOT NULL)) AND ((node_kind = 'workflow') = (child_workflow_id IS NOT NULL))",
             name=op.f("ck_workflow_nodes_exactly_one_target"),
@@ -2409,18 +2326,15 @@ END
             name=op.f("uq_workflow_nodes_workflow_id_node_key"),
         ),
     )
-    op.create_index(
-        op.f("ix_workflow_nodes_owner_id"), "workflow_nodes", ["owner_id"], unique=False
-    )
     op.create_table(
         "workflow_edges",
-        sa.Column("workflow_id", sa.Text(), nullable=False),
-        sa.Column("from_node_id", sa.Text(), nullable=False),
-        sa.Column("to_node_id", sa.Text(), nullable=False),
+        sa.Column("workflow_id", _id_text(), nullable=False),
+        sa.Column("from_node_id", _id_text(), nullable=False),
+        sa.Column("to_node_id", _id_text(), nullable=False),
         sa.Column("condition", sa.Text(), nullable=True),
         sa.Column("position", sa.Integer(), nullable=False),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         sa.CheckConstraint(
             "id ~ '^wedge-[a-z][a-z0-9]{23}$'", name=op.f("ck_workflow_edges_id_format")
         ),
@@ -2463,9 +2377,6 @@ END
         sa.UniqueConstraint(
             "owner_id", "id", name=op.f("uq_workflow_edges_owner_id_id")
         ),
-    )
-    op.create_index(
-        op.f("ix_workflow_edges_owner_id"), "workflow_edges", ["owner_id"], unique=False
     )
 
     for table in (
@@ -2535,12 +2446,17 @@ _OVERRIDES = (
 )
 
 
+def _id_text() -> sa.Text:
+    """The type of every first-party id and of every column that holds one."""
+    return sa.Text(collation="C")
+
+
 def _provenance_columns() -> list[sa.Column[object]]:
     return [
         sa.Column(
             "origin", sa.Text(), server_default=sa.text("'native'"), nullable=False
         ),
-        sa.Column("import_batch_id", sa.Text(), nullable=True),
+        sa.Column("import_batch_id", _id_text(), nullable=True),
         sa.Column("imported_at", sa.DateTime(timezone=True), nullable=True),
     ]
 
@@ -2606,18 +2522,18 @@ def _timestamp(name: str) -> sa.Column[object]:
 def _spec() -> None:
     op.create_table(
         "tasks",
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("title", sa.Text(), nullable=False),
         sa.Column("task_origin", sa.Text(), nullable=False),
         sa.Column("workflow_profile", sa.Text(), nullable=False),
-        sa.Column("workflow_profile_overridden_by", sa.Text(), nullable=True),
-        sa.Column("parent_task_id", sa.Text(), nullable=True),
-        sa.Column("lineage_root_id", sa.Text(), nullable=False),
+        sa.Column("workflow_profile_overridden_by_user_id", _id_text(), nullable=True),
+        sa.Column("parent_task_id", _id_text(), nullable=True),
+        sa.Column("lineage_root_id", _id_text(), nullable=False),
         sa.Column("change_class", sa.Text(), nullable=True),
         *[sa.Column(column, sa.Boolean(), nullable=True) for column in _OVERRIDES],
-        sa.Column("auto_advance_overridden_by", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("auto_advance_overridden_by_user_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
@@ -2653,13 +2569,13 @@ def _spec() -> None:
             " OR auto_advance_research_to_design_override IS NOT NULL"
             " OR auto_advance_design_to_outline_override IS NOT NULL"
             " OR auto_advance_outline_to_implement_override IS NOT NULL)"
-            " = (auto_advance_overridden_by IS NOT NULL))",
+            " = (auto_advance_overridden_by_user_id IS NOT NULL))",
             name=op.f("ck_tasks_override_has_attribution"),
         ),
         _owner_fk("tasks"),
         _project_fk("tasks"),
-        _user_fk("tasks", "workflow_profile_overridden_by"),
-        _user_fk("tasks", "auto_advance_overridden_by"),
+        _user_fk("tasks", "workflow_profile_overridden_by_user_id"),
+        _user_fk("tasks", "auto_advance_overridden_by_user_id"),
         sa.ForeignKeyConstraint(
             ["project_id", "parent_task_id"],
             ["tasks.project_id", "tasks.id"],
@@ -2678,12 +2594,23 @@ def _spec() -> None:
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_tasks_owner_id_id")),
         sa.UniqueConstraint("project_id", "id", name=op.f("uq_tasks_project_id_id")),
     )
-    op.create_index(op.f("ix_tasks_owner_id"), "tasks", ["owner_id"], unique=False)
+    op.create_index(
+        op.f("ix_tasks_project_id_parent_task_id"),
+        "tasks",
+        ["project_id", "parent_task_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_tasks_project_id_lineage_root_id"),
+        "tasks",
+        ["project_id", "lineage_root_id"],
+        unique=False,
+    )
 
     op.create_table(
         "spec_artifacts",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("task_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("task_id", _id_text(), nullable=False),
         sa.Column("seq", sa.Integer(), nullable=False),
         sa.Column("kind", sa.Text(), nullable=False),
         sa.Column("artifact_class", sa.Text(), nullable=False),
@@ -2692,7 +2619,7 @@ def _spec() -> None:
         sa.Column("content_sha256", sa.Text(), nullable=False),
         sa.Column("blob_object_key", sa.Text(), nullable=True),
         sa.Column("created_by_actor_kind", sa.Text(), nullable=False),
-        sa.Column("created_by_user_id", sa.Text(), nullable=True),
+        sa.Column("created_by_user_id", _id_text(), nullable=True),
         sa.Column(
             "auto_advanced",
             sa.Boolean(),
@@ -2701,8 +2628,8 @@ def _spec() -> None:
         ),
         sa.Column("auto_advanced_actor_kind", sa.Text(), nullable=True),
         _timestamp("created_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("spec_artifacts"),
         _id_check("spec_artifacts", "artifact"),
@@ -2771,18 +2698,15 @@ def _spec() -> None:
             "task_id", "seq", name=op.f("uq_spec_artifacts_task_id_seq")
         ),
     )
-    op.create_index(
-        op.f("ix_spec_artifacts_owner_id"), "spec_artifacts", ["owner_id"], unique=False
-    )
 
     op.create_table(
         "spec_artifact_phases",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("artifact_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("artifact_id", _id_text(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
         sa.Column("change_class", sa.Text(), nullable=False),
         sa.Column("door_class", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("spec_artifact_phases"),
         sa.CheckConstraint(
@@ -2814,14 +2738,14 @@ def _spec() -> None:
 
     op.create_table(
         "spec_artifact_approvals",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("artifact_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("artifact_id", _id_text(), nullable=False),
         sa.Column("actor_kind", sa.Text(), nullable=False),
-        sa.Column("user_id", sa.Text(), nullable=True),
+        sa.Column("user_id", _id_text(), nullable=True),
         sa.Column("surface", sa.Text(), nullable=False),
         _timestamp("decided_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("spec_artifact_approvals"),
         _id_check("spec_artifact_approvals", "approval"),
@@ -2854,20 +2778,20 @@ def _spec() -> None:
         ),
     )
     op.create_index(
-        op.f("ix_spec_artifact_approvals_owner_id"),
+        op.f("ix_spec_artifact_approvals_project_id_artifact_id"),
         "spec_artifact_approvals",
-        ["owner_id"],
+        ["project_id", "artifact_id"],
         unique=False,
     )
 
     op.create_table(
         "phase_transitions",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("task_id", sa.Text(), nullable=False),
-        sa.Column("run_id", sa.Text(), nullable=True),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("task_id", _id_text(), nullable=False),
+        sa.Column("run_id", _id_text(), nullable=True),
         sa.Column("from_phase", sa.Text(), nullable=False),
         sa.Column("to_phase", sa.Text(), nullable=False),
-        sa.Column("gated_artifact_id", sa.Text(), nullable=True),
+        sa.Column("gated_artifact_id", _id_text(), nullable=True),
         sa.Column(
             "auto_advanced",
             sa.Boolean(),
@@ -2876,10 +2800,10 @@ def _spec() -> None:
         ),
         sa.Column("auto_advance_basis", sa.Text(), nullable=True),
         sa.Column("actor_kind", sa.Text(), nullable=False),
-        sa.Column("actor_user_id", sa.Text(), nullable=True),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
         _timestamp("occurred_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("phase_transitions"),
         _id_check("phase_transitions", "transition"),
@@ -2935,9 +2859,21 @@ def _spec() -> None:
         ),
     )
     op.create_index(
-        op.f("ix_phase_transitions_owner_id"),
+        op.f("ix_phase_transitions_project_id_run_id"),
         "phase_transitions",
-        ["owner_id"],
+        ["project_id", "run_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_phase_transitions_project_id_task_id"),
+        "phase_transitions",
+        ["project_id", "task_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_phase_transitions_project_id_gated_artifact_id"),
+        "phase_transitions",
+        ["project_id", "gated_artifact_id"],
         unique=False,
     )
 
@@ -3015,12 +2951,12 @@ def _jsonb() -> postgresql.JSONB:
 def _runs_audit() -> None:
     op.create_table(
         "runs",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("task_id", sa.Text(), nullable=True),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("task_id", _id_text(), nullable=True),
         sa.Column("temporal_workflow_id", sa.Text(), nullable=False),
         sa.Column("temporal_run_id", sa.Text(), nullable=False),
-        sa.Column("parent_run_id", sa.Text(), nullable=True),
-        sa.Column("workflow_id", sa.Text(), nullable=True),
+        sa.Column("parent_run_id", _id_text(), nullable=True),
+        sa.Column("workflow_id", _id_text(), nullable=True),
         sa.Column("workflow_version", sa.Integer(), nullable=True),
         sa.Column("workflow_profile", sa.Text(), nullable=True),
         sa.Column(
@@ -3030,8 +2966,8 @@ def _runs_audit() -> None:
         sa.Column("state_object_key", sa.Text(), nullable=True),
         _timestamp("started_at"),
         sa.Column("ended_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         *_provenance_columns(),
@@ -3091,12 +3027,23 @@ def _runs_audit() -> None:
             name=op.f("uq_runs_temporal_workflow_id_temporal_run_id"),
         ),
     )
-    op.create_index(op.f("ix_runs_owner_id"), "runs", ["owner_id"], unique=False)
+    op.create_index(
+        op.f("ix_runs_project_id_parent_run_id"),
+        "runs",
+        ["project_id", "parent_run_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_runs_project_id_task_id"),
+        "runs",
+        ["project_id", "task_id"],
+        unique=False,
+    )
 
     op.create_table(
         "run_events",
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("run_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("run_id", _id_text(), nullable=False),
         sa.Column("seq", sa.BigInteger(), nullable=False),
         sa.Column("event_type", sa.Text(), nullable=False),
         sa.Column("node_key", sa.Text(), nullable=True),
@@ -3105,8 +3052,8 @@ def _runs_audit() -> None:
         ),
         sa.Column("payload_object_key", sa.Text(), nullable=True),
         _timestamp("occurred_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("run_events"),
         _id_check("run_events", "event"),
@@ -3125,28 +3072,25 @@ def _runs_audit() -> None:
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_run_events_owner_id_id")),
         sa.UniqueConstraint("run_id", "seq", name=op.f("uq_run_events_run_id_seq")),
     )
-    op.create_index(
-        op.f("ix_run_events_owner_id"), "run_events", ["owner_id"], unique=False
-    )
 
     op.create_table(
         "decisions",
-        sa.Column("project_id", sa.Text(), nullable=True),
+        sa.Column("project_id", _id_text(), nullable=True),
         sa.Column("decision_kind", sa.Text(), nullable=False),
         sa.Column("subject_type", sa.Text(), nullable=False),
-        sa.Column("subject_id", sa.Text(), nullable=False),
+        sa.Column("subject_id", _id_text(), nullable=False),
         sa.Column("outcome", sa.Text(), nullable=False),
         sa.Column("reason", sa.Text(), nullable=False),
         sa.Column("actor_kind", sa.Text(), nullable=False),
-        sa.Column("actor_user_id", sa.Text(), nullable=True),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
         sa.Column("surface", sa.Text(), nullable=False),
-        sa.Column("run_id", sa.Text(), nullable=True),
+        sa.Column("run_id", _id_text(), nullable=True),
         sa.Column("prompt_object_key", sa.Text(), nullable=True),
         sa.Column("reasoning", sa.Text(), nullable=True),
         sa.Column("research_object_key", sa.Text(), nullable=True),
         _timestamp("occurred_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("decisions"),
         _id_check("decisions", "decision"),
@@ -3188,26 +3132,29 @@ def _runs_audit() -> None:
         ),
     )
     op.create_index(
-        op.f("ix_decisions_owner_id"), "decisions", ["owner_id"], unique=False
+        op.f("ix_decisions_project_id_run_id"),
+        "decisions",
+        ["project_id", "run_id"],
+        unique=False,
     )
 
     op.create_table(
         "audit_events",
-        sa.Column("project_id", sa.Text(), nullable=True),
+        sa.Column("project_id", _id_text(), nullable=True),
         sa.Column("event_type", sa.Text(), nullable=False),
         sa.Column("actor_kind", sa.Text(), nullable=False),
-        sa.Column("actor_user_id", sa.Text(), nullable=True),
-        sa.Column("actor_identity_id", sa.Text(), nullable=True),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
+        sa.Column("actor_identity_id", _id_text(), nullable=True),
         sa.Column("surface", sa.Text(), nullable=False),
         sa.Column("subject_type", sa.Text(), nullable=True),
-        sa.Column("subject_id", sa.Text(), nullable=True),
+        sa.Column("subject_id", _id_text(), nullable=True),
         sa.Column(
             "details", _jsonb(), server_default=sa.text("'{}'::jsonb"), nullable=False
         ),
-        sa.Column("run_id", sa.Text(), nullable=True),
+        sa.Column("run_id", _id_text(), nullable=True),
         _timestamp("occurred_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks("audit_events"),
         _id_check("audit_events", "audit"),
@@ -3250,9 +3197,6 @@ def _runs_audit() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_audit_events")),
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_audit_events_owner_id_id")),
-    )
-    op.create_index(
-        op.f("ix_audit_events_owner_id"), "audit_events", ["owner_id"], unique=False
     )
     op.create_index(
         "ix_audit_events_project_id_occurred_at",
@@ -3407,7 +3351,7 @@ _COMPUTED_TIER = (
 
 _OVERRIDE_TOGETHER = (
     "((override_tier IS NULL) = (override_justification IS NULL)"
-    " AND (override_tier IS NULL) = (override_by_user_id IS NULL)"
+    " AND (override_tier IS NULL) = (overridden_by_user_id IS NULL)"
     " AND (override_tier IS NULL) = (override_attested_at IS NULL)"
     " AND (override_tier IS NULL) = (override_expires_at IS NULL))"
 )
@@ -3478,15 +3422,11 @@ def _project_unique(table: str) -> sa.UniqueConstraint:
     )
 
 
-def _owner_index(table: str) -> None:
-    op.create_index(op.f(f"ix_{table}_owner_id"), table, ["owner_id"], unique=False)
-
-
 def _create_profiles() -> None:
     table = "project_risk_profiles"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("profile_version", sa.Integer(), nullable=False),
         sa.Column("prescan_facts", _jsonb(), nullable=False),
         sa.Column("inferred_floor_tier", sa.Text(), nullable=False),
@@ -3496,7 +3436,7 @@ def _create_profiles() -> None:
         sa.Column("safety_nets", sa.Text(), nullable=False),
         sa.Column("verification_oracle", sa.Text(), nullable=False),
         sa.Column("landing_posture", sa.Text(), nullable=False),
-        sa.Column("answered_by_user_id", sa.Text(), nullable=False),
+        sa.Column("answered_by_user_id", _id_text(), nullable=False),
         sa.Column(
             "computed_tier",
             sa.Text(),
@@ -3505,13 +3445,13 @@ def _create_profiles() -> None:
         ),
         sa.Column("override_tier", sa.Text(), nullable=True),
         sa.Column("override_justification", sa.Text(), nullable=True),
-        sa.Column("override_by_user_id", sa.Text(), nullable=True),
+        sa.Column("overridden_by_user_id", _id_text(), nullable=True),
         sa.Column("override_attested_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("override_expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("error_budget_policy", _jsonb(), nullable=True),
         _timestamp("created_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "riskprof"),
@@ -3553,7 +3493,7 @@ def _create_profiles() -> None:
         _owner_fk(table),
         _project_fk(table),
         _user_fk(table, "answered_by_user_id"),
-        _user_fk(table, "override_by_user_id"),
+        _user_fk(table, "overridden_by_user_id"),
         sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
         _owner_unique(table),
         _project_unique(table),
@@ -3563,22 +3503,21 @@ def _create_profiles() -> None:
             name=op.f(f"uq_{table}_project_id_profile_version"),
         ),
     )
-    _owner_index(table)
 
 
 def _create_zone_overrides() -> None:
     table = "path_zone_overrides"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("risk_profile_id", sa.Text(), nullable=False),
-        sa.Column("repo_binding_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("risk_profile_id", _id_text(), nullable=False),
+        sa.Column("repo_binding_id", _id_text(), nullable=False),
         sa.Column("path_glob", sa.Text(), nullable=False),
         sa.Column("tier", sa.Text(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
         _timestamp("created_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "zone"),
@@ -3602,15 +3541,14 @@ def _create_zone_overrides() -> None:
             initially="DEFERRED",
         ),
     )
-    _owner_index(table)
 
 
 def _create_evaluations() -> None:
     table = "pr_risk_evaluations"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("repo_binding_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("repo_binding_id", _id_text(), nullable=False),
         sa.Column("pr_number", sa.Integer(), nullable=False),
         sa.Column("base_sha", sa.Text(), nullable=False),
         sa.Column("head_sha", sa.Text(), nullable=False),
@@ -3619,10 +3557,10 @@ def _create_evaluations() -> None:
         sa.Column("stage_facts", _jsonb(), nullable=False),
         sa.Column("verdict", sa.Text(), nullable=False),
         sa.Column("verdict_rule_version", sa.Text(), nullable=False),
-        sa.Column("lineage_root_id", sa.Text(), nullable=True),
+        sa.Column("lineage_root_id", _id_text(), nullable=True),
         _timestamp("evaluated_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "riskeval"),
@@ -3647,7 +3585,12 @@ def _create_evaluations() -> None:
         _owner_unique(table),
         _project_unique(table),
     )
-    _owner_index(table)
+    op.create_index(
+        op.f("ix_pr_risk_evaluations_project_id_lineage_root_id"),
+        table,
+        ["project_id", "lineage_root_id"],
+        unique=False,
+    )
     op.create_index(
         "ix_pr_risk_evaluations_repo_binding_id_pr_number_evaluated_at",
         table,
@@ -3660,15 +3603,15 @@ def _create_checkpoints() -> None:
     table = "module_review_checkpoints"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("repo_binding_id", sa.Text(), nullable=False),
-        sa.Column("module_path", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("repo_binding_id", _id_text(), nullable=False),
+        sa.Column("module_path", _id_text(), nullable=False),
         sa.Column("last_human_reviewed_sha", sa.Text(), nullable=False),
-        sa.Column("reviewed_by_user_id", sa.Text(), nullable=False),
-        sa.Column("review_decision_id", sa.Text(), nullable=False),
+        sa.Column("reviewed_by_user_id", _id_text(), nullable=False),
+        sa.Column("review_decision_id", _id_text(), nullable=False),
         _timestamp("reviewed_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "chkpt"),
@@ -3692,25 +3635,24 @@ def _create_checkpoints() -> None:
             "review_decision_id", name=op.f(f"uq_{table}_review_decision_id")
         ),
     )
-    _owner_index(table)
 
 
 def _create_symbols() -> None:
     table = "dormant_symbol_registry"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("repo_binding_id", sa.Text(), nullable=False),
-        sa.Column("module_path", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("repo_binding_id", _id_text(), nullable=False),
+        sa.Column("module_path", _id_text(), nullable=False),
         sa.Column("symbol", sa.Text(), nullable=False),
         sa.Column("symbol_kind", sa.Text(), nullable=False),
         sa.Column("introduced_sha", sa.Text(), nullable=False),
-        sa.Column("introduced_evaluation_id", sa.Text(), nullable=False),
-        sa.Column("cleared_by_checkpoint_id", sa.Text(), nullable=True),
+        sa.Column("introduced_evaluation_id", _id_text(), nullable=False),
+        sa.Column("cleared_by_checkpoint_id", _id_text(), nullable=True),
         sa.Column("cleared_at", sa.DateTime(timezone=True), nullable=True),
         _timestamp("created_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "symbol"),
@@ -3743,7 +3685,18 @@ def _create_symbols() -> None:
         _owner_unique(table),
         _project_unique(table),
     )
-    _owner_index(table)
+    op.create_index(
+        op.f("ix_dormant_symbol_registry_project_id_introduced_evaluation_id"),
+        table,
+        ["project_id", "introduced_evaluation_id"],
+        unique=False,
+    )
+    op.create_index(
+        op.f("ix_dormant_symbol_registry_cleared_by_checkpoint_id"),
+        table,
+        ["repo_binding_id", "module_path", "cleared_by_checkpoint_id"],
+        unique=False,
+    )
     op.create_index(
         "uq_dormant_symbol_registry_active_symbol",
         table,
@@ -3757,15 +3710,15 @@ def _create_grades() -> None:
     table = "pr_operator_grades"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("evaluation_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("evaluation_id", _id_text(), nullable=False),
         sa.Column("verdict", sa.Text(), nullable=False),
         sa.Column("severity", sa.Text(), nullable=True),
         sa.Column("miss_tag", sa.Text(), nullable=True),
-        sa.Column("grader_user_id", sa.Text(), nullable=False),
+        sa.Column("grader_user_id", _id_text(), nullable=False),
         _timestamp("graded_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "grade"),
@@ -3788,20 +3741,25 @@ def _create_grades() -> None:
         _owner_unique(table),
         _project_unique(table),
     )
-    _owner_index(table)
+    op.create_index(
+        op.f("ix_pr_operator_grades_project_id_evaluation_id"),
+        table,
+        ["project_id", "evaluation_id"],
+        unique=False,
+    )
 
 
 def _create_outcomes() -> None:
     table = "pr_grade_outcomes"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("grade_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("grade_id", _id_text(), nullable=False),
         sa.Column("outcome", sa.Text(), nullable=False),
         _timestamp("observed_at"),
         sa.Column("evidence_ref", sa.Text(), nullable=False),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, "outcome"),
@@ -3814,15 +3772,20 @@ def _create_outcomes() -> None:
         _owner_unique(table),
         _project_unique(table),
     )
-    _owner_index(table)
+    op.create_index(
+        op.f("ix_pr_grade_outcomes_project_id_grade_id"),
+        table,
+        ["project_id", "grade_id"],
+        unique=False,
+    )
 
 
 def _create_strata() -> None:
     table = "stratum_calibration_state"
     op.create_table(
         table,
-        sa.Column("project_id", sa.Text(), nullable=False),
-        sa.Column("repo_binding_id", sa.Text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("repo_binding_id", _id_text(), nullable=False),
         sa.Column("zone", sa.Text(), nullable=False),
         sa.Column("change_stratum", sa.Text(), nullable=False),
         sa.Column("author_family", sa.Text(), nullable=False),
@@ -3836,7 +3799,7 @@ def _create_strata() -> None:
         ),
         sa.Column("graduated_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("graduation_expires_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("graduation_decision_id", sa.Text(), nullable=True),
+        sa.Column("graduation_decision_id", _id_text(), nullable=True),
         sa.Column("breaker_tripped_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("honeypot_frozen_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
@@ -3851,8 +3814,8 @@ def _create_strata() -> None:
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
@@ -3913,7 +3876,6 @@ def _create_strata() -> None:
             name=op.f(f"uq_{table}_graduation_decision_id"),
         ),
     )
-    _owner_index(table)
 
 
 def _risk() -> None:
@@ -4058,7 +4020,7 @@ def _risk() -> None:
         "SELECT g.id AS grade_id, g.owner_id, g.project_id, g.evaluation_id,"
         " g.graded_at,"
         " CASE WHEN EXISTS (SELECT 1 FROM public.pr_grade_outcomes AS o"
-        " WHERE o.grade_id = g.id) THEN 1.0"
+        " WHERE o.project_id = g.project_id AND o.grade_id = g.id) THEN 1.0"
         " WHEN g.verdict = 'ALLOW_IN_FUTURE' THEN 0.0"
         " WHEN g.verdict = 'ASK_AGAIN' THEN 1.0"
         " WHEN g.severity = 'tweak' THEN 0.1"
@@ -4133,9 +4095,9 @@ def _definition_columns() -> list[sa.Column[object]]:
         sa.Column(
             "is_global", sa.Boolean(), server_default=sa.text("false"), nullable=False
         ),
-        sa.Column("overrides_id", sa.Text(), nullable=True),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("overrides_id", _id_text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
@@ -4190,12 +4152,11 @@ def _create_batteries() -> None:
     table = "openappa_batteries"
     op.create_table(
         table,
-        sa.Column("integration_id", sa.Text(), nullable=True),
+        sa.Column("integration_id", _id_text(), nullable=True),
         *_definition_columns(),
         *_definition_constraints(table, "battery"),
         _owner_ref_fk(table, "integration_id", "integrations"),
     )
-    _owner_index(table)
 
 
 def _create_policies() -> None:
@@ -4203,7 +4164,7 @@ def _create_policies() -> None:
     op.create_table(
         table,
         sa.Column("layer", sa.Text(), nullable=False),
-        sa.Column("agent_id", sa.Text(), nullable=True),
+        sa.Column("agent_id", _id_text(), nullable=True),
         *_definition_columns(),
         *_definition_constraints(table, "policy"),
         _in_check(table, "layer", _LAYERS),
@@ -4217,21 +4178,20 @@ def _create_policies() -> None:
         ),
         _owner_ref_fk(table, "agent_id", "agents"),
     )
-    _owner_index(table)
 
 
 def _create_revisions(table: str, prefix: str, parent_column: str, parent: str) -> None:
     op.create_table(
         table,
-        sa.Column(parent_column, sa.Text(), nullable=False),
+        sa.Column(parent_column, _id_text(), nullable=False),
         sa.Column("revision", sa.Integer(), nullable=False),
         sa.Column("toml_source", sa.Text(), nullable=False),
         sa.Column("toml_sha256", sa.Text(), nullable=False),
-        sa.Column("published_by_user_id", sa.Text(), nullable=True),
+        sa.Column("published_by_user_id", _id_text(), nullable=True),
         sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
         _timestamp("created_at"),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
         *_provenance_checks(table),
         _id_check(table, prefix),
@@ -4262,14 +4222,13 @@ def _create_revisions(table: str, prefix: str, parent_column: str, parent: str) 
             name=op.f(f"uq_{table}_{parent_column}_revision"),
         ),
     )
-    _owner_index(table)
 
 
 def _create_binding(table: str, entity: str, column: str) -> None:
     op.create_table(
         table,
-        sa.Column(column, sa.Text(), nullable=False),
-        sa.Column("project_id", sa.Text(), nullable=False),
+        sa.Column(column, _id_text(), nullable=False),
+        sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(
             "auto_created",
             sa.Boolean(),
@@ -4282,8 +4241,8 @@ def _create_binding(table: str, entity: str, column: str) -> None:
             server_default=sa.text("'{}'::jsonb"),
             nullable=False,
         ),
-        sa.Column("id", sa.Text(), nullable=False),
-        sa.Column("owner_id", sa.Text(), nullable=False),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         sa.Column("version", sa.Integer(), server_default=sa.text("1"), nullable=False),
@@ -4308,7 +4267,6 @@ def _create_binding(table: str, entity: str, column: str) -> None:
             "project_id", column, name=op.f(f"uq_{table}_project_id_{column}")
         ),
     )
-    _owner_index(table)
 
 
 def _openappa() -> None:

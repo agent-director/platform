@@ -156,7 +156,7 @@ def override_columns(
         "inferred_floor_tier": floor,
         "override_tier": tier,
         "override_justification": "accepted risk",
-        "override_by_user_id": world.human,
+        "overridden_by_user_id": world.human,
         "override_attested_at": attested,
         "override_expires_at": attested + timedelta(days=30),
     }
@@ -915,7 +915,7 @@ def test_the_override_columns_are_all_set_or_all_empty(world: World) -> None:
     columns = [
         "override_tier",
         "override_justification",
-        "override_by_user_id",
+        "overridden_by_user_id",
         "override_attested_at",
         "override_expires_at",
     ]

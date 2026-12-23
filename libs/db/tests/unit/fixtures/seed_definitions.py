@@ -660,7 +660,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             answered_by_user_id=users["alice"].id,
             override_tier="T0",
             override_justification="Prototype only.\n",
-            override_by_user_id=users["alice"].id,
+            overridden_by_user_id=users["alice"].id,
             override_attested_at=now - timedelta(minutes=1),
             override_expires_at=now + timedelta(days=30),
             error_budget_policy={"window": "30d", "budget": 0.001},

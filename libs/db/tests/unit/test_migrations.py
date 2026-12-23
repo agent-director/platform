@@ -17,6 +17,7 @@ from _migration_support import (
     DbEnv,
     RecordingOp,
     connect,
+    outside_public,
     packaged_head,
     run_sql,
     scalar,
@@ -891,6 +892,7 @@ class CatalogReading:
     checks: dict[str, str] = field(default_factory=dict)
     predicates: dict[str, str | None] = field(default_factory=dict)
     generated: dict[str, tuple[str, str]] = field(default_factory=dict)
+    collations: dict[str, str] = field(default_factory=dict)
 
 
 _INDEX_PREDICATE = re.compile(r" WHERE (.*)$")
@@ -933,6 +935,16 @@ def read_catalog(env: Mapping[str, str], tables: set[str]) -> CatalogReading:
             (names,),
         ):
             reading.generated[f"{table}.{column}"] = (kind, expression)
+        for table, column, collation in connection.execute(
+            "SELECT c.relname, a.attname, co.collname "
+            "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_collation co ON co.oid = a.attcollation "
+            "WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY(%s) "
+            "AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> 0 "
+            "AND co.collname <> 'default'",
+            (names,),
+        ):
+            reading.collations[f"{table}.{column}"] = collation
     return reading
 
 
@@ -987,6 +999,7 @@ def compare_catalog(
             "index predicate", migrated_reading.predicates, model_reading.predicates
         ),
         *_diff("generated column", migrated_reading.generated, model_reading.generated),
+        *_diff("collation", migrated_reading.collations, model_reading.collations),
     ]
     for table in metadata.tables.values():
         for index in table.indexes:
@@ -1105,21 +1118,19 @@ def test_registered_triggers_and_views_exist_at_head(
 
 
 def test_nothing_is_created_outside_public(migrated_db: DbEnv) -> None:
-    assert (
-        scalar(
-            migrated_db.owner,
-            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast') "
-            "AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = 'platform')",
-        )
-        == 0
-    )
-    assert (
-        scalar(
-            migrated_db.owner,
-            "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema') "
-            "AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = 'platform')",
-        )
-        == 0
-    )
+    assert outside_public(migrated_db.owner) == []
+
+
+def test_the_outside_public_guard_sees_schemas_types_and_sequences(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        run_sql(connection, "CREATE SCHEMA stray")
+        run_sql(connection, "CREATE TYPE stray.shape AS ENUM ('a')")
+        run_sql(connection, "CREATE SEQUENCE stray.counter")
+    assert outside_public(migrated_db.owner) == [
+        ("relation", "stray.counter"),
+        ("schema", "stray"),
+        ("type", "stray._shape"),
+        ("type", "stray.shape"),
+    ]

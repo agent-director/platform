@@ -22,6 +22,7 @@ from sqlalchemy import (
     Computed,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
@@ -33,6 +34,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -148,7 +150,7 @@ class CatalogueDefinition(
     is_global: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
-    overrides_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    overrides_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
 
     @classmethod
     def _mixin_constraints(  # pyrefly: ignore[missing-override-decorator]
@@ -215,11 +217,11 @@ class Credential(
 
     slug: Mapped[str] = mapped_column(Text, nullable=False)
     scope: Mapped[str] = mapped_column(Text, nullable=False)
-    project_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     credential_type: Mapped[str] = mapped_column(Text, nullable=False)
-    integration_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    integration_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     secret_name: Mapped[str] = mapped_column(
-        Text, Computed("id", persisted=True), nullable=False
+        IdText, Computed("id", persisted=True), nullable=False
     )
     rotated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -276,7 +278,7 @@ class ModelDeployment(
 
     __tablename__ = "model_deployments"
 
-    logical_model_id: Mapped[str] = mapped_column(Text, nullable=False)
+    logical_model_id: Mapped[str] = mapped_column(IdText, nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     provider: Mapped[str] = mapped_column(Text, nullable=False)
     upstream_model: Mapped[str] = mapped_column(Text, nullable=False)
@@ -288,7 +290,7 @@ class ModelDeployment(
     query_params: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
     )
-    credential_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
 
     @declared_attr.directive
     @classmethod
@@ -362,7 +364,7 @@ class Agent(CatalogueDefinition, Base):
 
     __tablename__ = "agents"
 
-    logical_model_id: Mapped[str] = mapped_column(Text, nullable=False)
+    logical_model_id: Mapped[str] = mapped_column(IdText, nullable=False)
     default_tool_scope: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False
     )
@@ -384,8 +386,8 @@ class AgentInstructionProfile(OwnerScoped, Base):
 
     __tablename__ = "agent_instruction_profiles"
 
-    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    instruction_profile_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    instruction_profile_id: Mapped[str] = mapped_column(IdText, primary_key=True)
     priority: Mapped[int] = mapped_column(Integer, nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -400,6 +402,7 @@ class AgentInstructionProfile(OwnerScoped, Base):
             ),
             _owner_fk("agent_id", "agents"),
             _owner_fk("instruction_profile_id", "instruction_profiles"),
+            Index("ix_agent_instruction_profiles_owner_id", "owner_id"),
         )
 
 
@@ -408,8 +411,8 @@ class AgentVariant(OwnerScoped, Base):
 
     __tablename__ = "agent_variants"
 
-    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    variant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    variant_id: Mapped[str] = mapped_column(IdText, primary_key=True)
 
     @declared_attr.directive
     @classmethod
@@ -419,6 +422,7 @@ class AgentVariant(OwnerScoped, Base):
         return (
             _owner_fk("agent_id", "agents"),
             _owner_fk("variant_id", "variants"),
+            Index("ix_agent_variants_owner_id", "owner_id"),
         )
 
 
@@ -428,7 +432,7 @@ class Block(CatalogueDefinition, Base):
     __tablename__ = "blocks"
 
     block_kind: Mapped[str] = mapped_column(Text, nullable=False)
-    agent_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     contract: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False
     )
@@ -437,7 +441,7 @@ class Block(CatalogueDefinition, Base):
         JSONB(none_as_null=True), nullable=True
     )
     inline_script: Mapped[str | None] = mapped_column(Text, nullable=True)
-    override_logical_model_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    override_logical_model_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     override_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     @declared_attr.directive
@@ -475,8 +479,8 @@ class BlockIntegrationRequirement(OwnerScoped, Base):
 
     __tablename__ = "block_integration_requirements"
 
-    block_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    integration_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    block_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    integration_id: Mapped[str] = mapped_column(IdText, primary_key=True)
 
     @declared_attr.directive
     @classmethod
@@ -486,6 +490,7 @@ class BlockIntegrationRequirement(OwnerScoped, Base):
         return (
             _owner_fk("block_id", "blocks"),
             _owner_fk("integration_id", "integrations"),
+            Index("ix_block_integration_requirements_owner_id", "owner_id"),
         )
 
 
@@ -507,11 +512,11 @@ class WorkflowNode(PrefixedIdPrimaryKey, OwnerScoped, Base):
 
     __tablename__ = "workflow_nodes"
 
-    workflow_id: Mapped[str] = mapped_column(Text, nullable=False)
+    workflow_id: Mapped[str] = mapped_column(IdText, nullable=False)
     node_key: Mapped[str] = mapped_column(Text, nullable=False)
     node_kind: Mapped[str] = mapped_column(Text, nullable=False)
-    block_id: Mapped[str | None] = mapped_column(Text, nullable=True)
-    child_workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    block_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    child_workflow_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     parameter_overrides: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
     )
@@ -546,9 +551,9 @@ class WorkflowEdge(PrefixedIdPrimaryKey, OwnerScoped, Base):
 
     __tablename__ = "workflow_edges"
 
-    workflow_id: Mapped[str] = mapped_column(Text, nullable=False)
-    from_node_id: Mapped[str] = mapped_column(Text, nullable=False)
-    to_node_id: Mapped[str] = mapped_column(Text, nullable=False)
+    workflow_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    from_node_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    to_node_id: Mapped[str] = mapped_column(IdText, nullable=False)
     condition: Mapped[str | None] = mapped_column(Text, nullable=True)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
 

@@ -16,6 +16,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
@@ -27,6 +28,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -85,15 +87,15 @@ class Task(
 
     __tablename__ = "tasks"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     task_origin: Mapped[str] = mapped_column(Text, nullable=False)
     workflow_profile: Mapped[str] = mapped_column(Text, nullable=False)
-    workflow_profile_overridden_by: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    workflow_profile_overridden_by_user_id: Mapped[str | None] = mapped_column(
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
-    parent_task_id: Mapped[str | None] = mapped_column(Text, nullable=True)
-    lineage_root_id: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_task_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    lineage_root_id: Mapped[str] = mapped_column(IdText, nullable=False)
     change_class: Mapped[str | None] = mapped_column(Text, nullable=True)
     auto_advance_questions_to_research_override: Mapped[bool | None] = mapped_column(
         Boolean, nullable=True
@@ -107,8 +109,8 @@ class Task(
     auto_advance_outline_to_implement_override: Mapped[bool | None] = mapped_column(
         Boolean, nullable=True
     )
-    auto_advance_overridden_by: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    auto_advance_overridden_by_user_id: Mapped[str | None] = mapped_column(
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
 
     @declared_attr.directive
@@ -132,6 +134,10 @@ class Task(
                 initially="DEFERRED",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index("ix_tasks_project_id_parent_task_id", "project_id", "parent_task_id"),
+            Index(
+                "ix_tasks_project_id_lineage_root_id", "project_id", "lineage_root_id"
+            ),
             UniqueConstraint("project_id", "id"),
             TASK_ORIGIN.check("task_origin", name="task_origin_values"),
             WORKFLOW_PROFILE.check("workflow_profile", name="workflow_profile_values"),
@@ -148,7 +154,7 @@ class Task(
                 "parent_task_id IS DISTINCT FROM id", name="parent_is_not_self"
             ),
             CheckConstraint(
-                f"(({_ANY_OVERRIDE}) = (auto_advance_overridden_by IS NOT NULL))",
+                f"(({_ANY_OVERRIDE}) = (auto_advance_overridden_by_user_id IS NOT NULL))",
                 name="override_has_attribution",
             ),
         )
@@ -163,8 +169,8 @@ class SpecArtifact(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "spec_artifacts"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    task_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    task_id: Mapped[str] = mapped_column(IdText, nullable=False)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     artifact_class: Mapped[str] = mapped_column(Text, nullable=False)
@@ -174,7 +180,7 @@ class SpecArtifact(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     blob_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by_actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     created_by_user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     auto_advanced: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
@@ -238,8 +244,8 @@ class SpecArtifactPhase(OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "spec_artifact_phases"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    artifact_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    artifact_id: Mapped[str] = mapped_column(IdText, primary_key=True)
     position: Mapped[int] = mapped_column(Integer, primary_key=True)
     change_class: Mapped[str] = mapped_column(Text, nullable=False)
     door_class: Mapped[str] = mapped_column(Text, nullable=False)
@@ -259,6 +265,7 @@ class SpecArtifactPhase(OwnerScoped, ImportProvenance, Base):
             ),
             CHANGE_CLASS.check("change_class", name="change_class_values"),
             DOOR_CLASS.check("door_class", name="door_class_values"),
+            Index("ix_spec_artifact_phases_owner_id", "owner_id"),
         )
 
 
@@ -271,11 +278,11 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
 
     __tablename__ = "spec_artifact_approvals"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    artifact_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    artifact_id: Mapped[str] = mapped_column(IdText, nullable=False)
     actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     surface: Mapped[str] = mapped_column(Text, nullable=False)
     decided_at: Mapped[datetime] = mapped_column(
@@ -296,6 +303,11 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index(
+                "ix_spec_artifact_approvals_project_id_artifact_id",
+                "project_id",
+                "artifact_id",
+            ),
             CLIENT_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(
                 "actor_kind IN ('human', 'virtual_developer')",
@@ -317,19 +329,19 @@ class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
 
     __tablename__ = "phase_transitions"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    task_id: Mapped[str] = mapped_column(Text, nullable=False)
-    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    task_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     from_phase: Mapped[str] = mapped_column(Text, nullable=False)
     to_phase: Mapped[str] = mapped_column(Text, nullable=False)
-    gated_artifact_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gated_artifact_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     auto_advanced: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
     auto_advance_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
     actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     actor_user_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -359,6 +371,13 @@ class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index("ix_phase_transitions_project_id_run_id", "project_id", "run_id"),
+            Index("ix_phase_transitions_project_id_task_id", "project_id", "task_id"),
+            Index(
+                "ix_phase_transitions_project_id_gated_artifact_id",
+                "project_id",
+                "gated_artifact_id",
+            ),
             LADDER_PHASE.check("from_phase", name="from_phase_values"),
             LADDER_PHASE.check("to_phase", name="to_phase_values"),
             AUTO_ADVANCE_BASIS.check(

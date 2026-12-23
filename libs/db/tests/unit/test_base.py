@@ -1,6 +1,8 @@
 """Base metadata, naming convention, and mixins."""
 
 import re
+import time
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
@@ -188,15 +190,22 @@ def test_a_mapped_table_with_a_mismatched_prefix_is_refused() -> None:
     assert "^binding-" in str(check.sqltext)
 
 
-def test_owner_scoped_adds_indexed_non_null_fk_to_users() -> None:
+def test_owner_scoped_adds_a_non_null_fk_to_users_and_no_index_of_its_own() -> None:
     column = _table(_Widget).c.owner_id
     assert column.nullable is False
     foreign_key = next(iter(column.foreign_keys))
     assert foreign_key.target_fullname == "users.id"
-    assert any(index.name == "ix_tasks_owner_id" for index in _table(_Widget).indexes)
+    assert not _table(_Widget).indexes
     assert "CONSTRAINT fk_tasks_owner_id_users FOREIGN KEY(owner_id)" in _ddl(
         _table(_Widget)
     )
+
+
+def test_id_columns_are_c_collated() -> None:
+    table = _table(_Widget)
+    for name in ("id", "owner_id", "import_batch_id"):
+        assert cast(Any, table.c[name].type).collation == "C", name
+    assert 'id TEXT COLLATE "C" NOT NULL' in _ddl(table)
 
 
 def test_timestamps_are_timestamptz_with_now_defaults() -> None:
@@ -316,6 +325,34 @@ def test_mixins_enforce_constraints_in_postgresql(db_env: Any) -> None:
                 ),
                 {"i": make_id("task"), "o": owner, "b": make_id("import")},
             )
+    finally:
+        metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_an_orm_update_advances_updated_at_unless_it_is_set(db_env: Any) -> None:
+    engine = create_sync(db_env.owner)
+    metadata = _TestBase.metadata
+    try:
+        metadata.create_all(engine)
+        owner = make_id("user")
+        with Session(engine) as session:
+            session.add(_Users(id=owner))
+            widget = _Widget(owner_id=owner)
+            session.add(widget)
+            session.commit()
+            created = widget.updated_at
+            time.sleep(0.05)
+            widget.seed_key, widget.seed_version = "k", "1"
+            widget.seed_content_hash = "h"
+            session.commit()
+            advanced = widget.updated_at
+            assert advanced > created
+            imported = datetime(2020, 1, 1, tzinfo=UTC)
+            widget.seed_content_hash = "other"
+            widget.updated_at = imported
+            session.commit()
+            assert widget.updated_at == imported
     finally:
         metadata.drop_all(engine)
         engine.dispose()

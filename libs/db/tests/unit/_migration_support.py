@@ -164,6 +164,48 @@ def write_test_revision(
     return path
 
 
+# Everything the ``platform`` role owns outside ``public``: relations (tables,
+# sequences, views), functions, types and schemas, apart from extension members.
+# ``pg_dump --schema=public`` skips all of it, so a head that leaves anything
+# here produces a dump that cannot restore it.
+OUTSIDE_PUBLIC_SQL = """
+SELECT kind, name FROM (
+  SELECT 'relation' AS kind, n.nspname || '.' || c.relname AS name, c.oid AS oid,
+         'pg_class' AS cat
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relowner = 'platform'::regrole
+  UNION ALL
+  SELECT 'function', n.nspname || '.' || p.proname, p.oid, 'pg_proc'
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE p.proowner = 'platform'::regrole
+  UNION ALL
+  SELECT 'type', n.nspname || '.' || t.typname, t.oid, 'pg_type'
+  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+  WHERE t.typowner = 'platform'::regrole
+) AS owned
+WHERE split_part(name, '.', 1) <> 'public'
+  AND left(split_part(name, '.', 1), 3) <> 'pg_'
+  AND split_part(name, '.', 1) <> 'information_schema'
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_depend d
+    WHERE d.classid = owned.cat::regclass AND d.objid = owned.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'schema', nspname FROM pg_namespace
+WHERE nspowner = 'platform'::regrole AND nspname <> 'public'
+  AND left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
+ORDER BY 1, 2
+"""
+
+
+def outside_public(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    """The ``(kind, name)`` of every platform-owned object outside ``public``."""
+    with connect(env) as connection:
+        return [
+            (row[0], row[1])
+            for row in run_sql(connection, OUTSIDE_PUBLIC_SQL).fetchall()
+        ]
+
+
 def packaged_head() -> str:
     return migrate.schema_head(migrate.alembic_config([]))
 
@@ -202,7 +244,7 @@ def connect(
 def run_sql(
     connection: "psycopg.Connection[Any]",
     query: str,
-    params: Sequence[object] | None = None,
+    params: Sequence[object] | Mapping[str, object] | None = None,
 ) -> "psycopg.Cursor[Any]":
     """Execute a test-authored statement; the tests never build SQL from input."""
     return connection.execute(cast("LiteralString", query), params)

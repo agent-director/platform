@@ -15,6 +15,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     Integer,
     Text,
     UniqueConstraint,
@@ -27,6 +28,7 @@ from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
     Base,
+    IdText,
     ImportProvenance,
     OwnerScoped,
     PrefixedIdPrimaryKey,
@@ -67,12 +69,12 @@ class Run(PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base)
 
     __tablename__ = "runs"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    task_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    task_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     temporal_workflow_id: Mapped[str] = mapped_column(Text, nullable=False)
     temporal_run_id: Mapped[str] = mapped_column(Text, nullable=False)
-    parent_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
-    workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_run_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    workflow_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     workflow_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     workflow_profile: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(
@@ -111,6 +113,8 @@ class Run(PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base)
                 ondelete="RESTRICT",
             ),
             UniqueConstraint("owner_id", "id"),
+            Index("ix_runs_project_id_parent_run_id", "project_id", "parent_run_id"),
+            Index("ix_runs_project_id_task_id", "project_id", "task_id"),
             UniqueConstraint("project_id", "id"),
             UniqueConstraint("temporal_workflow_id", "temporal_run_id"),
             RUN_STATUS.check("status", name="status_values"),
@@ -146,8 +150,8 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
 
     __tablename__ = "run_events"
 
-    project_id: Mapped[str] = mapped_column(Text, nullable=False)
-    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    run_id: Mapped[str] = mapped_column(IdText, nullable=False)
     seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     node_key: Mapped[str | None] = mapped_column(Text, nullable=True)

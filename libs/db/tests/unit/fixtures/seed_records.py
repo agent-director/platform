@@ -220,7 +220,7 @@ def _seed_project(
                 "lineage_root_id": root,
                 "change_class": "structural",
                 "auto_advance_questions_to_research_override": True,
-                "auto_advance_overridden_by": alice,
+                "auto_advance_overridden_by_user_id": alice,
                 **common,
             }
         ],
