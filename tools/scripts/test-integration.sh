@@ -208,7 +208,7 @@ run_owned "$ROOT/tools/scripts/deploy.sh" deploy
 run_owned mise exec -- uv run --locked pytest tests/integration/ -n 0 --basetemp=.cache/pytest/tmp-integration "$@"
 
 # Record what ran. The pod snapshot comes after the suite, so an image whose pods are
-# gone by then reads as not-exercised, which the release notes flag.
+# gone by then reads as not-exercised, which fails the run unless the image is exempt.
 run_owned mise exec -- kubectl --context "$KUBE_CONTEXT" get pods -A -o json > "$INTEGRATION_DIR/pods.json"
 run_owned mise exec -- kind get nodes --name "$CLUSTER_NAME" > "$KIND_LISTING"
 NODE_IMAGE_ARGS=()
@@ -222,6 +222,7 @@ EXPECTED_ARGS=()
 if [[ "$IMAGE_SOURCE" == registry ]]; then EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi
 run_owned mise exec -- uv run --no-project tools/scripts/release.py exercised \
     --pods "$INTEGRATION_DIR/pods.json" "${NODE_IMAGE_ARGS[@]}" \
-    ${EXPECTED_ARGS[@]+"${EXPECTED_ARGS[@]}"} --extra-image "$CADDY_IMAGE" \
+    ${EXPECTED_ARGS[@]+"${EXPECTED_ARGS[@]}"} \
+    --exemptions tests/integration/coverage-exemptions.toml --ignore-namespace mock-tailnet \
     > "$INTEGRATION_DIR/exercised-images.tsv"
 printf 'Integration suite passed; selected cluster %s is retained.\n' "$CLUSTER_NAME"

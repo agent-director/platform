@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up mise
         uses: jdx/mise-action@v5.6.0
@@ -80,6 +82,8 @@ jobs:
       GH_PAT: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up mise
         uses: jdx/mise-action@v5.6.0
@@ -115,4 +119,6 @@ jobs:
         run: make cluster-up
 
       - name: Run kind integration
+        env:
+          PROFILE: full
         run: make test-integration

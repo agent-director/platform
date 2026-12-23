@@ -284,7 +284,7 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `validate`: check that a version is a valid next release.
 - `suggest`: print the bump implied by the commits since the latest tag, and the next version that `validate` accepts. `--format markdown` is for the pull request body.
 - `build-matrix`: print the commit and image build matrix as JSON.
-- `exercised`: list the images that ran in the integration cluster.
+- `exercised`: list the images that ran in the integration cluster. `--exemptions FILE` lists the images allowed not to run and makes any other image that did not run, or an exempt image that did, exit 1; `--ignore-namespace NS` (repeatable) leaves the pods of a namespace out.
 - `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
 - `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
 - `verify-attestations`: require an attestation for every image of a plan.
