@@ -9,6 +9,7 @@ from typing import Any, cast
 import psycopg.errors
 import pytest
 import yaml
+from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
 from _import_support import (
     Signer,
     app_engine,
@@ -22,7 +23,6 @@ from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_definitions import seed_definitions
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
-from test_models_catalogue import GOOD_CONTRACT, _contracts_accepts, _text_cases
 
 from agent_director_db.engine import create_sync
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
@@ -605,11 +605,11 @@ def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
     ]
     checked = 0
     for kind, index, column, limit, non_blank, edit, contract in specs:
-        for label, value, expected in _text_cases(limit, non_blank=non_blank):
+        for label, value, expected in text_cases(limit, non_blank=non_blank):
             accepted = (
                 _verdict(kind, bundle_rows(kind, index, edit, value)) == "accepted"
             )
-            assert accepted is _contracts_accepts(
+            assert accepted is contracts_accepts(
                 lambda contract=contract, value=value: contract(value)
             ), (
                 kind,

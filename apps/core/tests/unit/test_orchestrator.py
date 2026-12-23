@@ -511,13 +511,15 @@ async def test_gate_blocks_worker_run_until_schema_is_at_head() -> None:
     worker = FakeWorker()
     stop = asyncio.Event()
     release = asyncio.Event()
+    entered = asyncio.Event()
 
     async def gate() -> bool:
+        entered.set()
         await release.wait()
         return True
 
     task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(entered.wait(), 1)
     assert not worker.validation_started.is_set()
     release.set()
     await asyncio.wait_for(worker.started.wait(), 1)
@@ -530,13 +532,15 @@ async def test_gate_blocks_worker_run_until_schema_is_at_head() -> None:
 async def test_stop_during_gate_exits_cleanly_without_starting_worker() -> None:
     worker = FakeWorker()
     stop = asyncio.Event()
+    entered = asyncio.Event()
 
     async def gate() -> bool:
+        entered.set()
         await asyncio.Event().wait()
         return True
 
     task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(entered.wait(), 1)
     stop.set()
     await asyncio.wait_for(task, 1)
     assert worker.shutdown_calls == 0
@@ -547,9 +551,11 @@ async def test_stop_during_gate_exits_cleanly_without_starting_worker() -> None:
 async def test_cancellation_during_gate_cancels_gate_and_never_starts_worker() -> None:
     worker = FakeWorker()
     gate_cancelled = asyncio.Event()
+    entered = asyncio.Event()
 
     async def gate() -> bool:
         try:
+            entered.set()
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             gate_cancelled.set()
@@ -559,7 +565,7 @@ async def test_cancellation_during_gate_cancels_gate_and_never_starts_worker() -
     task = asyncio.create_task(
         run_worker(worker, asyncio.Event(), open_health_server(), gate)
     )
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(entered.wait(), 1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 1)
@@ -607,7 +613,7 @@ async def test_wait_for_schema_backs_off_with_jitter_until_check_passes(
 
 
 @pytest.mark.asyncio
-async def test_wait_for_schema_jitter_stays_within_half_to_full_delay() -> None:
+async def test_wait_for_schema_retries_on_real_timers_until_the_check_passes() -> None:
     stop = asyncio.Event()
     calls = 0
 

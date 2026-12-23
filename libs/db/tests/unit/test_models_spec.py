@@ -1,7 +1,5 @@
 """Specification ladder: tasks, artifacts, phases, approvals, phase transitions."""
 
-import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -9,6 +7,8 @@ from typing import Any, cast
 import psycopg
 import psycopg.errors
 import pytest
+from _concurrency_support import race
+from _error_support import check_name, error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
 from schema_asserts import (
     assert_append_only,
@@ -216,14 +216,6 @@ def world(migrated_db: DbEnv) -> World:
     )
 
 
-def _error(
-    env: Mapping[str, str], statement: str, params: Sequence[object] = ()
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        run_sql(connection, statement, params)
-    return caught.value
-
-
 def _fails(world: World, action: Callable[[Rows], object]) -> psycopg.Error:
     with (
         connect(world.env, autocommit=False) as connection,
@@ -232,11 +224,6 @@ def _fails(world: World, action: Callable[[Rows], object]) -> psycopg.Error:
         action(Rows(connection, world.owner))
         connection.commit()
     return caught.value
-
-
-def _check_name(error: psycopg.Error) -> str | None:
-    assert isinstance(error, psycopg.errors.CheckViolation)
-    return error.diag.constraint_name
 
 
 # --- Enums ---------------------------------------------------------------------------
@@ -434,7 +421,7 @@ def test_only_an_operator_task_may_take_a_lighter_profile(world: World) -> None:
                 world.project, task_origin=origin, workflow_profile="oneshot"
             ),
         )
-        assert _check_name(error) == "ck_tasks_light_profile_needs_operator"
+        assert check_name(error) == "ck_tasks_light_profile_needs_operator"
     with connect(world.env) as connection:
         Rows(connection, world.owner).task(world.project, workflow_profile="oneshot")
         Rows(connection, world.owner).task(world.project, task_origin="agent")
@@ -478,7 +465,7 @@ def test_a_root_must_be_its_own_lineage_root(world: World) -> None:
         world,
         lambda r: r.task(world.project, lineage_root_id=other_root, id=make_id("task")),
     )
-    assert _check_name(error) == "ck_tasks_root_is_own_lineage_root"
+    assert check_name(error) == "ck_tasks_root_is_own_lineage_root"
 
 
 def test_a_task_cannot_be_its_own_parent(world: World) -> None:
@@ -584,7 +571,7 @@ def test_the_lineage_columns_and_origin_are_immutable(world: World) -> None:
         ("parent_task_id", child, None),
     ):
         assert_immutable(world.env, "tasks", column, "id", key, value)
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE tasks SET lineage_root_id = %s WHERE id = %s",
         (child, world.task),
@@ -601,11 +588,11 @@ def test_an_auto_advance_override_needs_its_attribution(world: World) -> None:
         world,
         lambda r: r.task(world.project, auto_advance_design_to_outline_override=True),
     )
-    assert _check_name(error) == "ck_tasks_override_has_attribution"
+    assert check_name(error) == "ck_tasks_override_has_attribution"
     error = _fails(
         world, lambda r: r.task(world.project, auto_advance_overridden_by=world.human)
     )
-    assert _check_name(error) == "ck_tasks_override_has_attribution"
+    assert check_name(error) == "ck_tasks_override_has_attribution"
     with connect(world.env) as connection:
         Rows(connection, world.owner).task(
             world.project,
@@ -628,7 +615,7 @@ def test_a_task_rejects_bad_enum_values(world: World) -> None:
         error = _fails(
             world, lambda r, c=column, v=value: r.task(world.project, **{c: v})
         )
-        assert _check_name(error) == constraint
+        assert check_name(error) == constraint
 
 
 def test_a_concurrent_parent_delete_makes_a_child_insert_wait_then_fail(
@@ -636,7 +623,7 @@ def test_a_concurrent_parent_delete_makes_a_child_insert_wait_then_fail(
 ) -> None:
     with connect(world.env) as connection:
         parent = Rows(connection, world.owner).task(world.project)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(holder, "DELETE FROM tasks WHERE id = %s", (parent,)),
         lambda other: Rows(other, world.owner).task(
@@ -793,52 +780,6 @@ def test_a_concurrent_unrelated_parent_update_does_not_block_a_child_insert(
         holder.rollback()
 
 
-def _race(
-    env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
-
-
 # --- spec_artifacts and spec_artifact_phases -----------------------------------------
 
 
@@ -857,7 +798,7 @@ def test_the_sequence_is_one_to_ninety_nine(world: World) -> None:
         error = _fails(
             world, lambda r, seq=seq: r.artifact(world.project, world.task, seq=seq)
         )
-        assert _check_name(error) == "ck_spec_artifacts_seq_range"
+        assert check_name(error) == "ck_spec_artifacts_seq_range"
 
 
 def test_every_spec_rung_is_a_result(world: World) -> None:
@@ -867,7 +808,7 @@ def test_every_spec_rung_is_a_result(world: World) -> None:
             world.project, world.task, seq=2, artifact_class="evidence"
         ),
     )
-    assert _check_name(error) == "ck_spec_artifacts_artifact_class_is_result"
+    assert check_name(error) == "ck_spec_artifacts_artifact_class_is_result"
 
 
 def test_the_shadow_path_follows_the_formula(world: World) -> None:
@@ -885,7 +826,7 @@ def test_the_shadow_path_follows_the_formula(world: World) -> None:
                 world.project, world.task, seq=2, shadow_repo_path=path
             ),
         )
-        assert _check_name(error) == "ck_spec_artifacts_shadow_repo_path_format"
+        assert check_name(error) == "ck_spec_artifacts_shadow_repo_path_format"
     with connect(world.env) as connection:
         Rows(connection, world.owner).artifact(world.project, world.task, seq=10)
 
@@ -907,7 +848,7 @@ def test_the_hash_slug_and_kind_are_checked(world: World) -> None:
                 world.project, world.task, seq=2, **{c: v}
             ),
         )
-        assert _check_name(error) == constraint
+        assert check_name(error) == constraint
     for slug in ("Bad", "-x", "artifact-" + "a" * 24):
         error = _fails(
             world,
@@ -919,7 +860,7 @@ def test_the_hash_slug_and_kind_are_checked(world: World) -> None:
                 shadow_repo_path=f"{world.task}/02-questions-{slug}.md",
             ),
         )
-        assert _check_name(error) in {
+        assert check_name(error) in {
             "ck_spec_artifacts_slug_format",
             "ck_spec_artifacts_slug_not_an_id",
         }
@@ -927,7 +868,7 @@ def test_the_hash_slug_and_kind_are_checked(world: World) -> None:
         world,
         lambda r: r.artifact(world.project, world.task, seq=2, kind="notes"),
     )
-    assert _check_name(error) == "ck_spec_artifacts_kind_values"
+    assert check_name(error) == "ck_spec_artifacts_kind_values"
 
 
 def test_a_human_artifact_needs_a_user_and_other_actors_forbid_one(
@@ -939,14 +880,14 @@ def test_a_human_artifact_needs_a_user_and_other_actors_forbid_one(
             world.project, world.task, seq=2, created_by_actor_kind="human"
         ),
     )
-    assert _check_name(error) == "ck_spec_artifacts_human_creator_has_user"
+    assert check_name(error) == "ck_spec_artifacts_human_creator_has_user"
     error = _fails(
         world,
         lambda r: r.artifact(
             world.project, world.task, seq=2, created_by_user_id=world.human
         ),
     )
-    assert _check_name(error) == "ck_spec_artifacts_human_creator_has_user"
+    assert check_name(error) == "ck_spec_artifacts_human_creator_has_user"
     with connect(world.env) as connection:
         Rows(connection, world.owner).artifact(
             world.project,
@@ -962,14 +903,14 @@ def test_the_auto_advanced_flag_and_actor_agree(world: World) -> None:
         world,
         lambda r: r.artifact(world.project, world.task, seq=2, auto_advanced=True),
     )
-    assert _check_name(error) == "ck_spec_artifacts_auto_advanced_has_actor"
+    assert check_name(error) == "ck_spec_artifacts_auto_advanced_has_actor"
     error = _fails(
         world,
         lambda r: r.artifact(
             world.project, world.task, seq=2, auto_advanced_actor_kind="system"
         ),
     )
-    assert _check_name(error) == "ck_spec_artifacts_auto_advanced_has_actor"
+    assert check_name(error) == "ck_spec_artifacts_auto_advanced_has_actor"
     with connect(world.env) as connection:
         Rows(connection, world.owner).artifact(
             world.project,
@@ -998,17 +939,17 @@ def test_artifacts_are_append_only_for_both_roles(world: World) -> None:
             assert caught.value.sqlstate == "P0001"
         else:
             assert isinstance(caught.value, psycopg.errors.InsufficientPrivilege)
-    error = _error(
+    error = error_of_sql(
         world.env, "UPDATE spec_artifacts SET content_sha256 = %s", ("b" * 64,)
     )
     assert error.sqlstate == "P0001"
-    assert _error(world.app, "DELETE FROM spec_artifacts").sqlstate == "42501"
-    assert _error(world.env, "DELETE FROM spec_artifacts").sqlstate == "P0001"
+    assert error_of_sql(world.app, "DELETE FROM spec_artifacts").sqlstate == "42501"
+    assert error_of_sql(world.env, "DELETE FROM spec_artifacts").sqlstate == "P0001"
     # TRUNCATE of a table that other tables reference is refused (0A000) before
     # the append-only trigger runs, so the owner never reaches P0001 here; the app
     # role has no privilege. The leaf tables cover the trigger in assert_append_only.
     for role in (world.app, world.env):
-        error = _error(role, "TRUNCATE spec_artifacts")
+        error = error_of_sql(role, "TRUNCATE spec_artifacts")
         assert error.sqlstate in {"42501", "0A000"}
     assert scalar(world.env, "SELECT count(*) FROM spec_artifacts") == 1
 
@@ -1036,7 +977,7 @@ def test_the_single_permitted_update_is_recorded_auto_advance(world: World) -> N
         update,
     ):
         for role in (world.app, world.env):
-            error = _error(role, statement, (world.artifact,))
+            error = error_of_sql(role, statement, (world.artifact,))
             assert error.sqlstate == "P0001"
 
 
@@ -1047,21 +988,21 @@ def test_the_permitted_update_cannot_carry_another_change(world: World) -> None:
         )
     # The app role has no column grant on slug, so it is refused by privilege; the
     # owner reaches the trigger, which refuses the combined change.
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE spec_artifacts SET auto_advanced = true,"
         " auto_advanced_actor_kind = 'system', slug = 'other' WHERE id = %s",
         (artifact,),
     )
     assert error.sqlstate == "P0001"
-    error = _error(
+    error = error_of_sql(
         world.app,
         "UPDATE spec_artifacts SET auto_advanced = true,"
         " auto_advanced_actor_kind = 'system', slug = 'other' WHERE id = %s",
         (artifact,),
     )
     assert isinstance(error, psycopg.errors.InsufficientPrivilege)
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE spec_artifacts SET auto_advanced = true WHERE id = %s",
         (artifact,),
@@ -1151,12 +1092,12 @@ def test_a_human_approval_needs_a_user(world: World) -> None:
     error = _fails(
         world, lambda r: r.approval(world.project, world.artifact, actor_kind="human")
     )
-    assert _check_name(error) == "ck_spec_artifact_approvals_human_has_user"
+    assert check_name(error) == "ck_spec_artifact_approvals_human_has_user"
     error = _fails(
         world,
         lambda r: r.approval(world.project, world.artifact, user_id=world.human),
     )
-    assert _check_name(error) == "ck_spec_artifact_approvals_human_has_user"
+    assert check_name(error) == "ck_spec_artifact_approvals_human_has_user"
     with connect(world.env) as connection:
         Rows(connection, world.owner).approval(
             world.project,
@@ -1175,7 +1116,7 @@ def test_an_agent_cannot_approve(world: World) -> None:
                 world.project, world.artifact, actor_kind=kind
             ),
         )
-        assert _check_name(error) == "ck_spec_artifact_approvals_actor_kind_values"
+        assert check_name(error) == "ck_spec_artifact_approvals_actor_kind_values"
 
 
 def test_every_client_surface_is_accepted_and_others_are_not(world: World) -> None:
@@ -1188,7 +1129,7 @@ def test_every_client_surface_is_accepted_and_others_are_not(world: World) -> No
         world,
         lambda r: r.approval(world.project, world.artifact, surface="tailscale"),
     )
-    assert _check_name(error) == "ck_spec_artifact_approvals_surface_values"
+    assert check_name(error) == "ck_spec_artifact_approvals_surface_values"
 
 
 def test_an_approval_cannot_cross_projects(world: World) -> None:
@@ -1238,7 +1179,7 @@ def test_the_view_is_read_only_for_the_app_role(world: World) -> None:
         f"DELETE FROM {VIEW}",
         f"INSERT INTO {VIEW} (id) VALUES ('x')",
     ):
-        error = _error(world.app, statement)
+        error = error_of_sql(world.app, statement)
         assert isinstance(error, psycopg.errors.InsufficientPrivilege)
 
 
@@ -1258,7 +1199,7 @@ def test_publish_is_never_auto_advanced_by_a_flag(world: World) -> None:
                 auto_advance_basis=basis,
             ),
         )
-        assert _check_name(error) == "ck_phase_transitions_publish_not_auto_advanced"
+        assert check_name(error) == "ck_phase_transitions_publish_not_auto_advanced"
     with connect(world.env) as connection:
         Rows(connection, world.owner).transition(
             world.project,
@@ -1281,26 +1222,26 @@ def test_auto_advance_and_its_basis_agree(world: World) -> None:
     error = _fails(
         world, lambda r: r.transition(world.project, world.task, auto_advanced=True)
     )
-    assert _check_name(error) == "ck_phase_transitions_auto_advanced_has_basis"
+    assert check_name(error) == "ck_phase_transitions_auto_advanced_has_basis"
     error = _fails(
         world,
         lambda r: r.transition(
             world.project, world.task, auto_advance_basis="project_flag"
         ),
     )
-    assert _check_name(error) == "ck_phase_transitions_auto_advanced_has_basis"
+    assert check_name(error) == "ck_phase_transitions_auto_advanced_has_basis"
 
 
 def test_a_human_transition_needs_a_user(world: World) -> None:
     error = _fails(
         world, lambda r: r.transition(world.project, world.task, actor_kind="human")
     )
-    assert _check_name(error) == "ck_phase_transitions_human_actor_has_user"
+    assert check_name(error) == "ck_phase_transitions_human_actor_has_user"
     error = _fails(
         world,
         lambda r: r.transition(world.project, world.task, actor_user_id=world.human),
     )
-    assert _check_name(error) == "ck_phase_transitions_human_actor_has_user"
+    assert check_name(error) == "ck_phase_transitions_human_actor_has_user"
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
         Rows(connection, world.owner).transition(

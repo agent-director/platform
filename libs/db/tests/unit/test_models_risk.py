@@ -1,7 +1,6 @@
 """Risk profiles, evaluations, review checkpoints, grades and calibration state."""
 
 import hashlib
-import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -12,6 +11,8 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
+from _concurrency_support import race
+from _error_support import check_name, error_of_action
 from _migration_support import DbEnv, connect, last_revision_with, run_sql, scalar
 from psycopg.types.json import Jsonb
 from schema_asserts import (
@@ -418,75 +419,15 @@ def world(migrated_db: DbEnv) -> World:
     )
 
 
-def _error(
-    env: Mapping[str, str], action: Callable[["psycopg.Connection[Any]"], object]
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        action(connection)
-    return caught.value
-
-
-def _check_name(error: psycopg.Error) -> str | None:
-    assert isinstance(error, psycopg.errors.CheckViolation), error
-    return error.diag.constraint_name
-
-
 def _rejected_by(
     world: World, action: Callable[[Rows], object], constraint: str
 ) -> None:
-    error = _error(world.env, lambda c: action(Rows(c, world)))
-    assert _check_name(error) == constraint
+    error = error_of_action(world.env, lambda c: action(Rows(c, world)))
+    assert check_name(error) == constraint
 
 
 def _raises(world: World, action: Callable[[Rows], object]) -> psycopg.Error:
-    return _error(world.env, lambda c: action(Rows(c, world)))
-
-
-def _race(
-    holder_env: Mapping[str, str],
-    blocked_env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(blocked_env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(holder_env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        holder_env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
+    return error_of_action(world.env, lambda c: action(Rows(c, world)))
 
 
 # --- Enums ---------------------------------------------------------------------------
@@ -1079,7 +1020,7 @@ def test_an_override_expires_within_90_days(world: World) -> None:
 def test_an_attestation_cannot_lie_in_the_future(world: World) -> None:
     future = datetime.now(UTC) + timedelta(hours=1)
     for env in (world.env, world.app):
-        error = _error(
+        error = error_of_action(
             env,
             lambda c: Rows(c, world).profile(
                 world.project,
@@ -1335,10 +1276,10 @@ def test_every_git_sha_column_takes_lowercase_sha1_and_sha256_names(
             assert scalar(world.env, f"SELECT count(*) FROM {table}") >= len(GOOD_SHAS)
     for (table, column), insert_row in inserters.items():
         for value in BAD_SHAS:
-            error = _error(
+            error = error_of_action(
                 world.env, lambda c, f=insert_row, v=value: f(Rows(c, world), v)
             )
-            assert _check_name(error) == f"ck_{table}_{column}_format", (column, value)
+            assert check_name(error) == f"ck_{table}_{column}_format", (column, value)
 
 
 def test_a_sha_check_is_the_pattern_of_the_models() -> None:
@@ -1526,7 +1467,7 @@ def test_a_decision_written_by_the_same_statement_is_held_to_the_same_rule(
 
         return run
 
-    error = _error(
+    error = error_of_action(
         world.env,
         checkpoint_with_new_decision("task_arbitration", "virtual_developer", None),
     )
@@ -1577,11 +1518,11 @@ def test_every_row_of_a_multi_row_checkpoint_insert_is_checked(world: World) -> 
 
         return run
 
-    error = _error(world.env, insert_two(bad))
+    error = error_of_action(world.env, insert_two(bad))
     assert error.sqlstate == "P0001"
     assert scalar(world.env, "SELECT count(*) FROM module_review_checkpoints") == 0
     # One approval backs one checkpoint, also within a single statement.
-    error = _error(world.env, insert_two(good))
+    error = error_of_action(world.env, insert_two(good))
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert (
         error.diag.constraint_name == "uq_module_review_checkpoints_review_decision_id"
@@ -1599,7 +1540,7 @@ def test_one_approval_backs_one_checkpoint(world: World) -> None:
         rows.checkpoint(world.project, world.repo, decision)
     for module in ("src/a", "src/other"):
         for env in (world.env, world.app):
-            error = _error(
+            error = error_of_action(
                 env,
                 lambda c, m=module: Rows(c, world).checkpoint(
                     world.project, world.repo, decision, module_path=m
@@ -1616,7 +1557,7 @@ def test_one_approval_backs_one_checkpoint(world: World) -> None:
 def test_a_checkpoint_cannot_be_dated_ahead_of_its_insert(world: World) -> None:
     future = datetime.now(UTC) + timedelta(hours=1)
     for env in (world.env, world.app):
-        error = _error(
+        error = error_of_action(
             env,
             lambda c: Rows(c, world).checkpoint(
                 world.project, world.repo, reviewed_at=future
@@ -1642,13 +1583,13 @@ def test_a_purge_of_the_cited_decision_during_an_insert_fails_the_insert(
         run_sql(holder, "SELECT set_config('agent_director.purge', 'on', true)")
         run_sql(holder, "DELETE FROM decisions WHERE id = %s", (decision,))
 
-    error = _race(
+    error = race(
         world.env,
-        world.app,
         hold,
         lambda other: Rows(other, world).checkpoint(
             world.project, world.repo, decision
         ),
+        blocked_env=world.app,
     )
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
     assert error.diag.constraint_name == _pg_name(
@@ -1818,11 +1759,11 @@ def test_a_symbol_is_cleared_once_by_a_checkpoint_of_its_module(
         == symbols.checkpoint
     )
     for env in (world.app, world.env):
-        error = _error(env, _clear(symbol, symbols.checkpoint))
+        error = error_of_action(env, _clear(symbol, symbols.checkpoint))
         assert error.sqlstate == "P0001"
-        error = _error(env, _clear(symbol, symbols.other_module))
+        error = error_of_action(env, _clear(symbol, symbols.other_module))
         assert error.sqlstate == "P0001"
-        error = _error(env, _clear(symbol, None, "NULL"))
+        error = error_of_action(env, _clear(symbol, None, "NULL"))
         assert error.sqlstate == "P0001"
 
 
@@ -1834,7 +1775,7 @@ def test_a_symbol_cannot_be_cleared_by_a_review_of_another_module(
             world.project, world.repo, symbols.evaluation
         )
     for checkpoint in (symbols.other_module, symbols.other_repo):
-        error = _error(world.app, _clear(symbol, checkpoint))
+        error = error_of_action(world.app, _clear(symbol, checkpoint))
         assert isinstance(error, psycopg.errors.ForeignKeyViolation), checkpoint
         assert error.diag.constraint_name == _pg_name(
             "fk_dormant_symbol_registry_repo_binding_id_module_path"
@@ -1898,7 +1839,7 @@ def test_nothing_but_the_clearing_of_a_symbol_can_change(
                 f"UPDATE dormant_symbol_registry SET {column} = %s WHERE id = %s",
                 (value, symbol),
             )
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, k=column, v=value: run_sql(
                 c,
@@ -1908,7 +1849,7 @@ def test_nothing_but_the_clearing_of_a_symbol_can_change(
         )
         assert error.sqlstate == "P0001", column
     # Clearing together with an edit is refused too.
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: run_sql(
             c,
@@ -1923,7 +1864,7 @@ def test_nothing_but_the_clearing_of_a_symbol_can_change(
             "DELETE FROM dormant_symbol_registry",
             "TRUNCATE dormant_symbol_registry",
         ):
-            error = _error(env, lambda c, s=statement: run_sql(c, s))
+            error = error_of_action(env, lambda c, s=statement: run_sql(c, s))
             if env is world.app:
                 assert isinstance(error, psycopg.errors.InsufficientPrivilege)
             else:
@@ -1941,8 +1882,7 @@ def test_two_concurrent_clearings_of_one_symbol_clear_it_once(
         second = Rows(connection, world).checkpoint(
             world.project, world.repo, Rows(connection, world).decision(world.project)
         )
-    error = _race(
-        world.app,
+    error = race(
         world.app,
         _clear(symbol, symbols.checkpoint),
         _clear(symbol, second),
@@ -1961,8 +1901,7 @@ def test_two_concurrent_clearings_of_one_symbol_clear_it_once(
 def test_two_concurrent_introductions_of_one_symbol_keep_one_active_row(
     world: World, symbols: SymbolWorld
 ) -> None:
-    error = _race(
-        world.app,
+    error = race(
         world.app,
         lambda holder: Rows(holder, world).symbol(
             world.project, world.repo, symbols.evaluation
@@ -2571,7 +2510,7 @@ def test_a_graduation_by_update_is_checked_and_a_later_update_is_not_blocked(
 
         return run
 
-    error = _error(world.app, graduate(bad))
+    error = error_of_action(world.app, graduate(bad))
     assert error.sqlstate == "P0001"
     with connect(world.app) as connection:
         graduate(good)(connection)
@@ -2637,7 +2576,7 @@ def test_every_row_of_a_multi_row_stratum_insert_is_checked(world: World) -> Non
         **second_columns,
         "graduation_decision_id": first_columns["graduation_decision_id"],
     }
-    error = _error(world.env, insert_pair(wrong))
+    error = error_of_action(world.env, insert_pair(wrong))
     assert error.sqlstate == "P0001"
     assert scalar(world.env, "SELECT count(*) FROM stratum_calibration_state") == 0
     with connect(world.env) as connection:
@@ -2654,13 +2593,13 @@ def test_a_purge_of_the_graduation_decision_during_an_insert_fails_the_insert(
         run_sql(holder, "SELECT set_config('agent_director.purge', 'on', true)")
         run_sql(holder, "DELETE FROM decisions WHERE id = %s", (decision,))
 
-    error = _race(
+    error = race(
         world.env,
-        world.app,
         hold,
         lambda other: Rows(other, world).stratum(
             world.project, world.repo, id=stratum, **columns
         ),
+        blocked_env=world.app,
     )
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
     assert error.diag.constraint_name == _pg_name(
@@ -2686,7 +2625,7 @@ def test_the_autonomy_unit_and_identity_of_a_stratum_are_immutable(
         assert_immutable(
             world.env, "stratum_calibration_state", column, "id", stratum, value
         )
-        error = _error(
+        error = error_of_action(
             world.app,
             lambda c, k=column, v=value: run_sql(
                 c,
@@ -2707,7 +2646,7 @@ def test_a_stratum_cannot_change_its_origin_to_skip_the_recency_rule(
         ("import_batch_id", make_id("import")),
         ("imported_at", datetime.now(UTC)),
     ):
-        error = _error(
+        error = error_of_action(
             world.app,
             lambda c, k=column, v=value: run_sql(
                 c,
@@ -2889,16 +2828,16 @@ def test_a_renewed_graduation_needs_a_decision_made_after_the_previous_one(
         newer = later(occurred_at=at(100))
     # The same decision, or one made before the previous graduation began.
     for decision in (old, before_previous):
-        error = _error(world.app, _renew(stratum, decision, renewed))
+        error = error_of_action(world.app, _renew(stratum, decision, renewed))
         assert error.sqlstate == "P0001", decision
         assert "renewed stratum_calibration_state" in str(error)
     # A decision made after the new graduation time does not back it.
-    error = _error(world.app, _renew(stratum, after_new_time, at(120)))
+    error = error_of_action(world.app, _renew(stratum, after_new_time, at(120)))
     assert error.sqlstate == "P0001"
     with connect(world.app) as connection:
         _renew(stratum, fresh, renewed)(connection)
     # The first decision cannot back a later period either.
-    error = _error(world.app, _renew(stratum, old, at(60)))
+    error = error_of_action(world.app, _renew(stratum, old, at(60)))
     assert error.sqlstate == "P0001"
     with connect(world.app) as connection:
         _renew(stratum, newer, at(60))(connection)
@@ -2921,7 +2860,7 @@ def test_a_first_graduation_by_update_cannot_reuse_the_decision_of_the_row(
         rows.stratum(
             world.project, world.repo, id=stratum, graduation_decision_id=decision
         )
-    error = _error(world.app, _renew(stratum, decision, _fresh(30)))
+    error = error_of_action(world.app, _renew(stratum, decision, _fresh(30)))
     assert error.sqlstate == "P0001"
 
 
@@ -2934,7 +2873,7 @@ def test_a_graduation_cannot_start_in_the_future(world: World) -> None:
         other = rows.stratum(world.project, world.repo, zone="existing")
         later, _ = rows.graduation(world.project, other, graduated=future)
     for env in (world.env, world.app):
-        error = _error(
+        error = error_of_action(
             env,
             lambda c: Rows(c, world).stratum(
                 world.project, world.repo, id=stratum, **columns
@@ -2945,7 +2884,7 @@ def test_a_graduation_cannot_start_in_the_future(world: World) -> None:
             "a time recorded in stratum_calibration_state cannot be in the future"
             in str(error)
         )
-        error = _error(env, _renew(other, later, future))
+        error = error_of_action(env, _renew(other, later, future))
         assert error.sqlstate == "P0001"
         assert "cannot be in the future" in str(error)
     assert scalar(world.env, "SELECT count(*) FROM stratum_calibration_state") == 1
@@ -3013,7 +2952,7 @@ def test_a_native_grade_cannot_be_backdated_or_postdated(world: World) -> None:
                     world.project, evaluation, graded_at=at(seconds)
                 )
         for seconds in rejected:
-            error = _error(
+            error = error_of_action(
                 env,
                 lambda c, s=seconds: Rows(c, world).grade(
                     world.project, evaluation, graded_at=at(s)
@@ -3141,7 +3080,7 @@ def test_an_old_decision_cannot_back_a_fresh_graduation(world: World) -> None:
                 action(Rows(connection, world))
             continue
         for env in (world.env, world.app):
-            error = _error(env, lambda c, a=action: a(Rows(c, world)))
+            error = error_of_action(env, lambda c, a=action: a(Rows(c, world)))
             assert error.sqlstate == "P0001", number
             assert "attribution rule" in str(error), number
 
@@ -3165,7 +3104,7 @@ def test_a_native_graduation_cannot_be_backdated(world: World) -> None:
                 action(Rows(connection, world))
             continue
         for env in (world.env, world.app):
-            error = _error(env, lambda c, a=action: a(Rows(c, world)))
+            error = error_of_action(env, lambda c, a=action: a(Rows(c, world)))
             assert error.sqlstate == "P0001", seconds
             assert (
                 "a native time recorded in stratum_calibration_state must be current"
@@ -3179,7 +3118,7 @@ def test_a_native_graduation_cannot_be_backdated(world: World) -> None:
         decision = _graduation_decision(
             rows, world, stratum, graduated - timedelta(hours=1)
         )
-    error = _error(world.app, _renew(stratum, decision, graduated))
+    error = error_of_action(world.app, _renew(stratum, decision, graduated))
     assert error.sqlstate == "P0001"
     assert "must be current" in str(error)
 
@@ -3191,7 +3130,7 @@ def test_a_graduation_cannot_be_cleared_and_made_again(world: World) -> None:
         _, columns = rows.graduation(world.project, stratum)
         rows.stratum(world.project, world.repo, id=stratum, **columns)
     for env in (world.env, world.app):
-        error = _error(
+        error = error_of_action(
             env,
             lambda c: run_sql(
                 c,
@@ -3220,17 +3159,17 @@ def test_a_stratum_row_cannot_be_deleted_outside_a_purge(world: World) -> None:
         rows.stratum(world.project, world.repo, id=stratum, **columns)
     delete = "DELETE FROM stratum_calibration_state WHERE id = %s"
 
-    error = _error(world.app, lambda c: run_sql(c, delete, (stratum,)))
+    error = error_of_action(world.app, lambda c: run_sql(c, delete, (stratum,)))
     assert isinstance(error, psycopg.errors.InsufficientPrivilege)
-    error = _error(
+    error = error_of_action(
         world.app, lambda c: run_sql(c, "TRUNCATE stratum_calibration_state")
     )
     assert isinstance(error, psycopg.errors.InsufficientPrivilege)
 
-    error = _error(world.env, lambda c: run_sql(c, delete, (stratum,)))
+    error = error_of_action(world.env, lambda c: run_sql(c, delete, (stratum,)))
     assert error.sqlstate == "P0001"
     assert "table stratum_calibration_state is append-only" in str(error)
-    error = _error(
+    error = error_of_action(
         world.env, lambda c: run_sql(c, "TRUNCATE stratum_calibration_state")
     )
     assert error.sqlstate == "P0001"
@@ -3243,7 +3182,7 @@ def test_a_stratum_row_cannot_be_deleted_outside_a_purge(world: World) -> None:
             world.project, world.repo, id=stratum, **columns
         )
 
-    error = _error(world.env, delete_and_reinsert)
+    error = error_of_action(world.env, delete_and_reinsert)
     assert error.sqlstate == "P0001"
     assert (
         scalar(

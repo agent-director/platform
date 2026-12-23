@@ -6,13 +6,13 @@ import io
 import re
 import tarfile
 import threading
-import time
 import tracemalloc
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from _concurrency_support import Waiter, blocked_by, pause
 from _import_support import (
     Signer,
     app_engine,
@@ -26,7 +26,6 @@ from _import_support import (
 from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_records import PURGE_REASON, seed_records
 from sqlalchemy import insert
-from test_import_hardening import _pause, _Waiter
 
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
@@ -514,7 +513,7 @@ def test_a_concurrent_user_insert_waits_for_the_records_import(
     source, target = pair
     signer = Signer(tmp_path)
     bundle = _bundle(source, tmp_path, signer)
-    waiter = _Waiter(
+    waiter = Waiter(
         target.owner,
         lambda other: run_sql(
             other,
@@ -522,27 +521,12 @@ def test_a_concurrent_user_insert_waits_for_the_records_import(
             (make_id("user"),),
         ),
     )
-    report = _apply(target, bundle, signer, before_commit=_pause(waiter))
+    report = _apply(target, bundle, signer, before_commit=pause(waiter))
     waiter.join()
     assert waiter.blocked is True
     assert waiter.error is None
     assert report.applied is True
     assert scalar(target.owner, "SELECT count(*) FROM users WHERE login = 'late'") == 1
-
-
-def _blocked_by(env: DbEnv, holder_pid: int, timeout: float = 20) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        waiting = scalar(
-            env.superuser,
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-            f"'{env.database}' AND wait_event_type = 'Lock' "
-            f"AND {holder_pid} = ANY (pg_blocking_pids(pid))",
-        )
-        if waiting:
-            return True
-        time.sleep(0.05)
-    return False
 
 
 def test_an_uncommitted_user_makes_the_import_wait_and_then_refuse(
@@ -568,7 +552,7 @@ def test_an_uncommitted_user_makes_the_import_wait_and_then_refuse(
         )
         thread = threading.Thread(target=run)
         thread.start()
-        assert _blocked_by(target, holder.info.backend_pid)
+        assert blocked_by(target, holder.info.backend_pid)
         holder.commit()
     thread.join(60)
     assert not thread.is_alive()

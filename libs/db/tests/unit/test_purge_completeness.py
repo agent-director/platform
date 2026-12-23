@@ -6,8 +6,6 @@ adds a project-owned table adds its seeder here, and the introspection test belo
 fails with ``unseeded project table: <name>`` until it does.
 """
 
-import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +14,9 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
+from _catalogue_support import GOOD_CONTRACT
+from _concurrency_support import race
+from _error_support import error_of_sql
 from _migration_support import DbEnv, connect, last_revision_with, run_sql, scalar
 from psycopg import sql
 from psycopg.types.json import Jsonb
@@ -30,7 +31,6 @@ from contracts import uids
 
 PURGE_PROJECT = "agent_director_purge_project"
 PURGE_RUNS = "agent_director_purge_runs_before"
-GOOD_CONTRACT: dict[str, object] = {"inputs": {}, "outputs": {}}
 # Tables that carry a ``project_id`` but are never purged.
 KEPT_TABLES = frozenset({"audit_events"})
 # The revisions that last froze the run-purge references and the project-purge list.
@@ -636,14 +636,6 @@ def _purge(env: Mapping[str, str], project: str, reason: str, audit_id: str) -> 
     return row[0]
 
 
-def _error(
-    env: Mapping[str, str], query: str, params: Sequence[object] = ()
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        run_sql(connection, query, params)
-    return caught.value
-
-
 @dataclass
 class PurgeWorld:
     env: Mapping[str, str]
@@ -831,7 +823,7 @@ def test_only_the_owner_can_call_the_purge_functions(purge_world: PurgeWorld) ->
     )
     for env in (world.app, world.probe):
         for call in calls:
-            error = _error(env, call, (world.seeded.project, make_id("audit")))
+            error = error_of_sql(env, call, (world.seeded.project, make_id("audit")))
             assert isinstance(error, psycopg.errors.InsufficientPrivilege)
     assert row_counts(world.env, world.seeded.project, world.tables) == world.before
 
@@ -895,7 +887,7 @@ def test_the_owner_can_delete_outside_the_function_with_the_setting_on(
 def test_a_blank_reason_is_refused(purge_world: PurgeWorld) -> None:
     world = purge_world
     for reason in ("", "   ", None):
-        error = _error(
+        error = error_of_sql(
             world.env,
             f"SELECT public.{PURGE_PROJECT}(%s, %s, %s)",
             (world.seeded.project, reason, make_id("audit")),
@@ -907,7 +899,7 @@ def test_a_blank_reason_is_refused(purge_world: PurgeWorld) -> None:
 def test_an_active_project_is_refused(purge_world: PurgeWorld) -> None:
     world = purge_world
     audit_before = _audit_count(world.env)
-    error = _error(
+    error = error_of_sql(
         world.env,
         f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
         (world.other.project, make_id("audit")),
@@ -920,7 +912,7 @@ def test_an_active_project_is_refused(purge_world: PurgeWorld) -> None:
 
 
 def test_an_unknown_project_is_refused(purge_world: PurgeWorld) -> None:
-    error = _error(
+    error = error_of_sql(
         purge_world.env,
         f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
         (make_id("project"), make_id("audit")),
@@ -947,14 +939,14 @@ def test_a_bad_audit_id_deletes_nothing(purge_world: PurgeWorld) -> None:
     )
     audit_before = _audit_count(world.env)
     for bad in _bad_audit_ids(reused):
-        error = _error(
+        error = error_of_sql(
             world.env,
             f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
             (world.seeded.project, bad),
         )
         assert isinstance(error, psycopg.errors.CheckViolation), bad
         assert error.diag.constraint_name == "ck_audit_events_id_format"
-    error = _error(
+    error = error_of_sql(
         world.env,
         f"SELECT public.{PURGE_PROJECT}(%s, 'cleanup', %s)",
         (world.seeded.project, reused),
@@ -1197,13 +1189,13 @@ def test_purge_runs_checks_its_arguments_before_deleting(
     before = _run_ids(world.env, run_set.project)
     events_before = scalar(world.env, "SELECT count(*) FROM run_events")
     for reason in ("", "  ", None):
-        error = _error(
+        error = error_of_sql(
             world.env,
             f"SELECT public.{PURGE_RUNS}(%s, %s, %s, %s)",
             (run_set.project, run_set.cutoff, reason, make_id("audit")),
         )
         assert "a purge reason is required" in str(error)
-    error = _error(
+    error = error_of_sql(
         world.env,
         f"SELECT public.{PURGE_RUNS}(%s, %s, 'r', %s)",
         (make_id("project"), run_set.cutoff, make_id("audit")),
@@ -1211,14 +1203,14 @@ def test_purge_runs_checks_its_arguments_before_deleting(
     assert "project not found" in str(error)
     reused = scalar(world.env, "SELECT id FROM audit_events LIMIT 1")
     for bad in _bad_audit_ids(reused):
-        error = _error(
+        error = error_of_sql(
             world.env,
             f"SELECT public.{PURGE_RUNS}(%s, %s, 'r', %s)",
             (run_set.project, run_set.cutoff, bad),
         )
         assert isinstance(error, psycopg.errors.CheckViolation), bad
         assert error.diag.constraint_name == "ck_audit_events_id_format"
-    error = _error(
+    error = error_of_sql(
         world.env,
         f"SELECT public.{PURGE_RUNS}(%s, %s, 'r', %s)",
         (run_set.project, run_set.cutoff, reused),
@@ -1247,7 +1239,7 @@ def test_a_decision_written_during_a_run_purge_is_never_orphaned(
             (make_id("decision"), run_set.owner, run_set.project, victim, victim),
         )
 
-    error = _race(
+    error = race(
         world.env,
         hold,
         lambda other: run_sql(
@@ -1260,52 +1252,6 @@ def test_a_decision_written_during_a_run_purge_is_never_orphaned(
     assert victim in _run_ids(world.env, run_set.project)
     assert scalar(world.env, "SELECT count(*) FROM run_events") == events_before
     assert _audit_count(world.env) == audit_before
-
-
-def _race(
-    env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
 
 
 def test_a_concurrent_unarchive_stops_the_project_purge(
@@ -1322,7 +1268,7 @@ def test_a_concurrent_unarchive_stops_the_project_purge(
             (project,),
         )
 
-    error = _race(
+    error = race(
         world.env,
         hold,
         lambda other: run_sql(
@@ -1353,7 +1299,7 @@ def test_a_run_reopened_during_a_run_purge_is_kept(
             (victim,),
         )
 
-    error = _race(
+    error = race(
         world.env,
         hold,
         lambda other: run_sql(
@@ -1451,7 +1397,7 @@ def test_a_risk_row_written_while_its_project_is_purged_is_refused(
             ),
         )
 
-    error = _race(world.env, hold, insert_evaluation)
+    error = race(world.env, hold, insert_evaluation)
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
     assert (
         scalar(

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from test_yaml_emit_load import MANIFEST, tar_header, tar_member, write_archive
+from _bundle_support import MANIFEST, tar_header, tar_member, write_archive
 
 from agent_director_db.yamlio import ImportRejected
 from agent_director_db.yamlio.load import load_document, open_bundle

@@ -777,7 +777,7 @@ def test_the_stock_age_cli_decrypts_the_upload(
     assert hashlib.sha256(out.read_bytes()).hexdigest() == receipt.plain_sha256
 
 
-# --- dump scope guard (SC-012) ------------------------------------------------
+# --- dump scope guard ---------------------------------------------------------
 
 _OUTSIDE_PUBLIC_SQL = """
 SELECT kind, name FROM (

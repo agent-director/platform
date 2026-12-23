@@ -2,8 +2,6 @@
 
 import base64
 import os
-import threading
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -11,6 +9,9 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
+from _catalogue_support import GOOD_CONTRACT
+from _concurrency_support import race
+from _error_support import check_name, error_of_action
 from _migration_support import DbEnv, connect, run_sql, scalar
 from psycopg.types.json import Jsonb
 from schema_asserts import (
@@ -48,7 +49,6 @@ from contracts import uids
 
 RUN_TABLES = ("runs", "run_events")
 RECORD_TABLES = ("run_events", "decisions", "audit_events")
-GOOD_CONTRACT: dict[str, object] = {"inputs": {}, "outputs": {}}
 NO_ITEMS: list[object] = []
 TERMINAL = ("succeeded", "failed", "cancelled")
 OPEN = ("pending", "running", "paused")
@@ -257,70 +257,11 @@ def world(migrated_db: DbEnv) -> World:
     )
 
 
-def _error(
-    env: Mapping[str, str], action: Callable[["psycopg.Connection[Any]"], object]
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        action(connection)
-    return caught.value
-
-
-def _check_name(error: psycopg.Error) -> str | None:
-    assert isinstance(error, psycopg.errors.CheckViolation), error
-    return error.diag.constraint_name
-
-
 def _rejected_by(
     world: World, action: Callable[[Rows], object], constraint: str
 ) -> None:
-    error = _error(world.env, lambda c: action(Rows(c, world.owner)))
-    assert _check_name(error) == constraint
-
-
-def _race(
-    env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
+    error = error_of_action(world.env, lambda c: action(Rows(c, world.owner)))
+    assert check_name(error) == constraint
 
 
 # --- Enums ---------------------------------------------------------------------------
@@ -548,7 +489,7 @@ def test_the_workflow_and_its_version_go_together(world: World) -> None:
 
 
 def test_a_run_cannot_name_another_owners_workflow(world: World) -> None:
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).run(
             world.project, workflow_id=world.foreign_workflow, workflow_version=1
@@ -564,7 +505,7 @@ def test_an_interactive_run_needs_no_task_and_a_task_must_be_in_the_project(
     with connect(world.env) as connection:
         Rows(connection, world.owner).run(world.project)
         Rows(connection, world.owner).run(world.project, task_id=world.task)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).run(world.other_project, task_id=world.task),
     )
@@ -577,7 +518,7 @@ def test_a_fork_parent_must_be_a_run_of_the_same_project(world: World) -> None:
         parent = Rows(connection, world.owner).run(world.project)
         elsewhere = Rows(connection, world.owner).run(world.other_project)
         Rows(connection, world.owner).run(world.project, parent_run_id=parent)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).run(world.project, parent_run_id=elsewhere),
     )
@@ -630,7 +571,7 @@ def test_a_temporal_run_is_recorded_once(world: World) -> None:
         Rows(connection, world.owner).run(
             world.project, temporal_workflow_id="wf", temporal_run_id="tr2"
         )
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).run(
             world.other_project, temporal_workflow_id="wf", temporal_run_id="tr"
@@ -705,12 +646,12 @@ def test_the_event_sequence_of_a_run_is_unique(world: World) -> None:
         Rows(connection, world.owner).event(world.project, first, 1)
         Rows(connection, world.owner).event(world.project, second, 1)
         Rows(connection, world.owner).event(world.project, first, 2**40)
-    error = _error(
+    error = error_of_action(
         world.env, lambda c: Rows(c, world.owner).event(world.project, first, 1)
     )
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert error.diag.constraint_name == "uq_run_events_run_id_seq"
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: run_sql(
             c,
@@ -736,7 +677,7 @@ def test_an_event_cannot_name_a_run_of_another_project(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
     for project in (world.other_project, world.foreign_project):
-        error = _error(
+        error = error_of_action(
             world.env, lambda c, p=project: Rows(c, world.owner).event(p, run, 1)
         )
         assert isinstance(error, psycopg.errors.ForeignKeyViolation)
@@ -774,13 +715,13 @@ def test_the_payload_is_capped_at_the_inline_size(world: World) -> None:
             payload=_payload_with_size(world.env, PAYLOAD_MAX_BYTES),
         )
     for seq, size in ((2, PAYLOAD_MAX_BYTES + 1), (3, PAYLOAD_MAX_BYTES + 500)):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, s=seq, z=size: Rows(c, world.owner).event(
                 world.project, run, s, payload=_payload_with_size(world.env, z)
             ),
         )
-        assert _check_name(error) == "ck_run_events_payload_size"
+        assert check_name(error) == "ck_run_events_payload_size"
     assert PAYLOAD_MAX_BYTES == 65536
     assert scalar(world.env, "SELECT count(*) FROM run_events") == 1
 
@@ -788,13 +729,13 @@ def test_the_payload_is_capped_at_the_inline_size(world: World) -> None:
 def test_a_compressible_payload_over_the_cap_is_also_rejected(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).event(
             world.project, run, 1, payload={"d": "a" * (PAYLOAD_MAX_BYTES + 10)}
         ),
     )
-    assert _check_name(error) == "ck_run_events_payload_size"
+    assert check_name(error) == "ck_run_events_payload_size"
 
 
 def test_the_payload_is_an_object_and_defaults_to_empty(world: World) -> None:
@@ -806,7 +747,7 @@ def test_the_payload_is_an_object_and_defaults_to_empty(world: World) -> None:
         == "{}"
     )
     for seq, value in ((2, NO_ITEMS), (3, "text"), (4, 7), (5, None)):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, s=seq, v=value: run_sql(
                 c,
@@ -822,7 +763,7 @@ def test_the_payload_is_an_object_and_defaults_to_empty(world: World) -> None:
                 ],
             ),
         )
-        assert _check_name(error) == "ck_run_events_payload_is_object"
+        assert check_name(error) == "ck_run_events_payload_is_object"
 
 
 def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
@@ -918,7 +859,7 @@ def test_the_extra_allow_schemas_still_reject_what_they_guard() -> None:
 
 def test_a_decision_needs_a_reason_and_its_subject(world: World) -> None:
     for column in ("reason", "subject_id", "subject_type", "outcome"):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, column=column: Rows(c, world.owner).decision(
                 world.project, **{column: None}
@@ -972,7 +913,7 @@ def test_a_global_decision_names_no_run(world: World) -> None:
 def test_a_decision_run_must_belong_to_its_project(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).decision(world.other_project, run_id=run),
     )
@@ -981,7 +922,7 @@ def test_a_decision_run_must_belong_to_its_project(world: World) -> None:
 
 
 def test_a_decision_project_must_belong_to_its_owner(world: World) -> None:
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).decision(world.foreign_project),
     )
@@ -1053,7 +994,9 @@ def test_audit_events_are_append_only(world: World) -> None:
 
 
 def test_an_audit_event_needs_its_surface_and_valid_enums(world: World) -> None:
-    error = _error(world.env, lambda c: Rows(c, world.owner).audit(surface=None))
+    error = error_of_action(
+        world.env, lambda c: Rows(c, world.owner).audit(surface=None)
+    )
     assert isinstance(error, psycopg.errors.NotNullViolation)
     for column, value, constraint in (
         ("surface", "fax", "ck_audit_events_surface_values"),
@@ -1073,12 +1016,12 @@ def test_an_audit_event_needs_its_surface_and_valid_enums(world: World) -> None:
 
 
 def test_an_audit_event_names_an_existing_identity(world: World) -> None:
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).audit(actor_identity_id=make_id("ident")),
     )
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: Rows(c, world.owner).audit(
             actor_kind="human", actor_user_id=make_id("user")
@@ -1145,11 +1088,11 @@ def test_audit_details_must_be_an_object_and_default_to_empty(world: World) -> N
         == "{}"
     )
     for value in (NO_ITEMS, "x", 1, None):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, v=value: Rows(c, world.owner).audit(details=Jsonb(v)),
         )
-        assert _check_name(error) == "ck_audit_events_details_is_object"
+        assert check_name(error) == "ck_audit_events_details_is_object"
 
 
 def test_audit_details_are_guarded_at_every_depth() -> None:
@@ -1212,7 +1155,7 @@ def test_a_run_cannot_be_deleted_while_an_event_names_it(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
         Rows(connection, world.owner).event(world.project, run, 1)
-    error = _error(
+    error = error_of_action(
         world.env, lambda c: run_sql(c, "DELETE FROM runs WHERE id = %s", (run,))
     )
     assert isinstance(error, psycopg.errors.RestrictViolation)
@@ -1222,7 +1165,7 @@ def test_a_run_cannot_be_deleted_while_an_event_names_it(world: World) -> None:
 def test_a_concurrent_event_insert_blocks_the_delete_of_its_run(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: Rows(holder, world.owner).event(world.project, run, 1),
         lambda other: run_sql(other, "DELETE FROM runs WHERE id = %s", (run,)),

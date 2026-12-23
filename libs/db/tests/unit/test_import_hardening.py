@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import psycopg
 import pytest
+from _concurrency_support import Waiter, pause
 from _import_support import (
     Signer,
     app_engine,
@@ -164,6 +165,9 @@ def _role(
     admin = dict(env)
     with connect(admin, user="postgres") as connection:
         run_sql(connection, f'CREATE ROLE "{name}" LOGIN')
+        run_sql(
+            connection, f'GRANT CONNECT ON DATABASE "{env["PGDATABASE"]}" TO "{name}"'
+        )
         if grant is not None:
             run_sql(connection, f'GRANT platform TO "{name}" {grant}')
     try:
@@ -714,66 +718,12 @@ def _identity_bundle(
     return bundle, signer
 
 
-class _Waiter:
-    """Runs one statement in a thread while the import holds its locks."""
-
-    def __init__(
-        self, env: Mapping[str, str], statement: Callable[[Any], object]
-    ) -> None:
-        self.env = env
-        self.statement = statement
-        self.blocked = False
-        self.error: psycopg.Error | None = None
-        self.finished_at: float | None = None
-        self._pid: list[int] = []
-        self._thread = threading.Thread(target=self._run)
-
-    def _run(self) -> None:
-        with connect(self.env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            self._pid.append(other.info.backend_pid)
-            try:
-                self.statement(other)
-            except psycopg.Error as error:
-                self.error = error
-            self.finished_at = time.monotonic()
-
-    def start_and_wait_for(self, holder_pid: int, *, expect_block: bool = True) -> None:
-        self._thread.start()
-        deadline = time.monotonic() + (20 if expect_block else 8)
-        while time.monotonic() < deadline:
-            if self._pid:
-                self.blocked = bool(
-                    scalar(
-                        self.env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({self._pid[0]}))",
-                    )
-                )
-                if self.blocked or (not expect_block and self.finished_at is not None):
-                    break
-            time.sleep(0.05)
-
-    def join(self) -> None:
-        self._thread.join(30)
-        assert not self._thread.is_alive()
-
-
-def _pause(
-    waiter: _Waiter, *, expect_block: bool = True
-) -> Callable[[Connection, ImportReport], None]:
-    def hook(connection: Connection, report: ImportReport) -> None:
-        pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
-        waiter.start_and_wait_for(pid, expect_block=expect_block)
-
-    return hook
-
-
 def test_a_concurrent_role_change_waits_for_the_import(
     pair: Any, tmp_path: Path
 ) -> None:
     source, target = pair
     bundle, signer = _identity_bundle(source, target, tmp_path)
-    waiter = _Waiter(
+    waiter = Waiter(
         target.owner,
         lambda other: run_sql(
             other, "UPDATE users SET platform_role = 'operator' WHERE login = 'bob'"
@@ -785,7 +735,7 @@ def test_a_concurrent_role_change_waits_for_the_import(
         signer,
         merge=True,
         allow_role_grants=True,
-        before_commit=_pause(waiter),
+        before_commit=pause(waiter),
     )
     waiter.join()
     assert waiter.blocked is True
@@ -801,7 +751,7 @@ def test_a_concurrent_new_membership_waits_for_the_import(
 ) -> None:
     source, target = pair
     bundle, signer = _identity_bundle(source, target, tmp_path)
-    waiter = _Waiter(
+    waiter = Waiter(
         target.owner,
         lambda other: run_sql(
             other,
@@ -816,7 +766,7 @@ def test_a_concurrent_new_membership_waits_for_the_import(
         signer,
         merge=True,
         allow_role_grants=True,
-        before_commit=_pause(waiter),
+        before_commit=pause(waiter),
     )
     waiter.join()
     assert waiter.blocked is True
@@ -829,7 +779,7 @@ def test_an_audit_insert_for_an_owner_only_user_does_not_wait(
     source, target = pair
     bundle, signer = _blocks_only(source, target, tmp_path)
     identifier = make_id("audit")
-    waiter = _Waiter(
+    waiter = Waiter(
         target.owner,
         lambda other: run_sql(
             other,
@@ -844,7 +794,7 @@ def test_an_audit_insert_for_an_owner_only_user_does_not_wait(
         bundle,
         signer,
         merge=True,
-        before_commit=_pause(waiter, expect_block=False),
+        before_commit=pause(waiter, expect_block=False),
     )
     waiter.join()
     assert waiter.blocked is False

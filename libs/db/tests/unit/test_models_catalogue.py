@@ -7,7 +7,7 @@ the database accepts importable.
 
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -15,9 +15,12 @@ from typing import Any, cast
 import psycopg
 import psycopg.errors
 import pytest
+from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
+from _concurrency_support import race
+from _error_support import error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
 from psycopg.types.json import Jsonb
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from schema_asserts import (
     assert_check_rejects,
     assert_composite_fk,
@@ -102,7 +105,6 @@ CATALOGUE_TABLES = (
 )
 BINDING_TABLES = tuple(binding.__tablename__ for binding in BINDING_ENTITIES.values())
 GOOD_TRANSPORT: dict[str, object] = {"kind": "http", "url": "https://h/"}
-GOOD_CONTRACT: dict[str, object] = {"inputs": {}, "outputs": {}}
 EMPTY_OBJECT: dict[str, object] = {}
 NO_ITEMS: list[object] = []
 
@@ -356,14 +358,6 @@ def world(migrated_db: DbEnv) -> World:
         policy,
         battery,
     )
-
-
-def _error(
-    env: Mapping[str, str], statement: str, params: Sequence[object] = ()
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        run_sql(connection, statement, params)
-    return caught.value
 
 
 def _commit_error(
@@ -669,7 +663,7 @@ def test_an_override_needs_a_global_target_of_the_same_name(world: World) -> Non
         local_one = builder.variant(slug="l", name="shared")
         other_name = builder.variant(slug="n", name="other", is_global=True)
     # A non-global target is rejected.
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO variants (id, owner_id, slug, name, prompt_prefix, overrides_id)"
         " VALUES (%s, %s, 'o1', 'shared', 'p', %s)",
@@ -677,7 +671,7 @@ def test_an_override_needs_a_global_target_of_the_same_name(world: World) -> Non
     )
     assert error.sqlstate == "P0001"
     # A global target with a different name is rejected.
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO variants (id, owner_id, slug, name, prompt_prefix, overrides_id)"
         " VALUES (%s, %s, 'o2', 'shared', 'p', %s)",
@@ -685,7 +679,7 @@ def test_an_override_needs_a_global_target_of_the_same_name(world: World) -> Non
     )
     assert error.sqlstate == "P0001"
     # A missing target is rejected (here by the trigger, before the foreign key).
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO variants (id, owner_id, slug, name, prompt_prefix, overrides_id)"
         " VALUES (%s, %s, 'o3', 'shared', 'p', %s)",
@@ -728,7 +722,7 @@ def test_an_overridden_definition_cannot_change_name_or_global_flag(
         "UPDATE variants SET name = 'renamed' WHERE id = %s",
         "UPDATE variants SET is_global = false WHERE id = %s",
     ):
-        assert _error(world.env, statement, (target,)).sqlstate == "P0001"
+        assert error_of_sql(world.env, statement, (target,)).sqlstate == "P0001"
     # An unrelated global can be renamed, and the overridden one can change
     # anything else.
     with connect(world.env) as connection:
@@ -740,7 +734,7 @@ def test_an_overridden_definition_cannot_change_name_or_global_flag(
         )
     # The override cannot be moved to a different name either.
     assert (
-        _error(
+        error_of_sql(
             world.env,
             "UPDATE variants SET name = 'moved' WHERE slug = 'o'",
         ).sqlstate
@@ -753,7 +747,7 @@ def test_an_override_cannot_target_another_owners_definition(world: World) -> No
         foreign = Builder(connection, world.other_owner).variant(
             slug="g", name="same", is_global=True
         )
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO variants (id, owner_id, slug, name, prompt_prefix, overrides_id)"
         " VALUES (%s, %s, 'o', 'same', 'p', %s)",
@@ -889,7 +883,7 @@ def test_credential_slugs_are_unique_per_owner_and_project(world: World) -> None
         builder.credential(slug="shared", scope="project", project=world.project)
         builder.credential(slug="shared", scope="project", project=world.other_project)
     for scope, project in (("global", None), ("project", world.project)):
-        error = _error(
+        error = error_of_sql(
             world.env,
             "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
             " credential_type) VALUES (%s, %s, 'shared', %s, %s, 'generic')",
@@ -931,7 +925,7 @@ def test_secret_name_equals_the_id_and_cannot_be_written(world: World) -> None:
         (update, ()),
         (insert_named, (make_id("cred"), world.owner)),
     ):
-        error = _error(world.env, statement, params)
+        error = error_of_sql(world.env, statement, params)
         assert error.sqlstate == "428C9", error.sqlstate
         assert "secret_name" in str(error)
         assert not isinstance(error, psycopg.errors.RaiseException)
@@ -956,7 +950,7 @@ def test_credential_scope_and_project_are_immutable(world: World) -> None:
             (world.project, free),
         ),
     ):
-        assert _error(world.env, statement, params).sqlstate == "P0001"
+        assert error_of_sql(world.env, statement, params).sqlstate == "P0001"
     with connect(world.env) as connection:
         run_sql(
             connection,
@@ -975,7 +969,7 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
             slug="p", scope="project", project=world.project
         )
         global_credential = builder.credential(slug="g")
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE model_deployments SET credential_id = %s WHERE id = %s",
         (project_credential, world.deployment),
@@ -1117,7 +1111,7 @@ def test_deleting_a_model_with_its_deployments_in_one_transaction_works(
 
 
 def test_a_model_cannot_be_deleted_while_a_deployment_remains(world: World) -> None:
-    error = _error(
+    error = error_of_sql(
         world.env, "DELETE FROM logical_models WHERE id = %s", (world.model,)
     )
     assert isinstance(
@@ -1193,7 +1187,7 @@ def test_a_block_can_override_the_model_and_require_integrations(
             " owner_id) VALUES (%s, %s, %s)",
             (block, world.integration, world.owner),
         )
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO block_integration_requirements (block_id, integration_id,"
         " owner_id) VALUES (%s, %s, %s)",
@@ -1328,7 +1322,7 @@ def test_an_edge_cannot_cross_workflows(world: World) -> None:
         (world.node, other_node),
         (other_node, world.node),
     ):
-        error = _error(
+        error = error_of_sql(
             world.env,
             edge,
             (make_id("wedge"), world.owner, world.workflow, from_node, to_node, 0),
@@ -1695,7 +1689,7 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
             "integrations", world.other_project, world.integration, credential_id=shared
         )
     # Moving a binding to another project keeps the rule.
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE project_integration_bindings SET credential_id = %s"
         " WHERE project_id = %s",
@@ -1732,7 +1726,7 @@ def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> Non
     with _transaction(world.env) as connection:
         plain = Builder(connection, world.owner).variant(slug="plain", name="plain")
         Builder(connection, world.owner).binding("variants", world.project, plain)
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE project_variant_bindings SET variant_id = %s"
         " WHERE project_id = %s AND variant_id = %s",
@@ -1765,7 +1759,7 @@ def test_every_binding_table_has_the_single_override_trigger(
 def test_a_secret_name_update_fails_with_the_generated_column_error(
     world: World,
 ) -> None:
-    error = _error(world.env, "UPDATE credentials SET secret_name = 'x'")
+    error = error_of_sql(world.env, "UPDATE credentials SET secret_name = 'x'")
     assert isinstance(error, psycopg.errors.GeneratedAlways)
 
 
@@ -2191,14 +2185,6 @@ def _agrees(
         assert database is expected, f"{label}: expected {expected}"
 
 
-def _contracts_accepts(check: Callable[[], object]) -> bool:
-    try:
-        check()
-    except (ValidationError, ValueError):
-        return False
-    return True
-
-
 class Boundary:
     """A rolled-back transaction in which each candidate row is tried in a savepoint."""
 
@@ -2235,23 +2221,6 @@ def _boundary(env: Mapping[str, str], owner: str) -> Generator[Boundary]:
         connection.transaction(force_rollback=True),
     ):
         yield Boundary(connection, owner)
-
-
-def _text_cases(limit: int | None, *, non_blank: bool) -> list[tuple[str, str, bool]]:
-    cases: list[tuple[str, str, bool]] = []
-    if limit is not None:
-        cases += [
-            (f"{limit}", "a" * limit, True),
-            (f"{limit}+1", "a" * (limit + 1), False),
-        ]
-        cases += [
-            (f"{limit} multibyte", "é" * limit, True),
-            (f"{limit}+1 multibyte", "é" * (limit + 1), False),
-        ]
-    if non_blank:
-        cases += [("empty", "", False), ("space tab", " \t", False), ("one", "a", True)]
-        cases += [("newlines", "\r\n", False), ("blank then text", "  a", True)]
-    return cases
 
 
 def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> None:
@@ -2383,13 +2352,13 @@ def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> N
 
     with _boundary(world.env, world.owner) as b:
         for table, column, limit, non_blank, database, contract in specs:
-            for label, value, expected in _text_cases(limit, non_blank=non_blank):
+            for label, value, expected in text_cases(limit, non_blank=non_blank):
                 _agrees(
                     f"{table}.{column} {label}",
                     b.accepts(
                         lambda database=database, value=value: database(b, value)
                     ),
-                    _contracts_accepts(
+                    contracts_accepts(
                         lambda contract=contract, value=value: contract(value)
                     ),
                     expected,
@@ -2486,7 +2455,7 @@ def test_command_limits_agree_with_contracts(world: World) -> None:
             _agrees(
                 f"command {label}",
                 b.accepts(lambda row=row: _insert_row(b.connection, "blocks", row)),
-                _contracts_accepts(lambda command=command: contract(command)),
+                contracts_accepts(lambda command=command: contract(command)),
                 expected,
             )
 
@@ -2510,7 +2479,7 @@ def test_repeats_agree_with_contracts(world: World) -> None:
         _agrees(
             "repeated variant",
             twice("agent_variants", "agent_id", "variant_id", b.agent, b.variant, b),
-            _contracts_accepts(
+            contracts_accepts(
                 lambda: AgentDefinition.model_validate(
                     {
                         "slug": "s",
@@ -2533,7 +2502,7 @@ def test_repeats_agree_with_contracts(world: World) -> None:
                 b.profile,
                 b,
             ),
-            _contracts_accepts(
+            contracts_accepts(
                 lambda: AgentDefinition.model_validate(
                     {
                         "slug": "s",
@@ -2559,7 +2528,7 @@ def test_repeats_agree_with_contracts(world: World) -> None:
                 b.integration,
                 b,
             ),
-            _contracts_accepts(
+            contracts_accepts(
                 lambda: BlockDefinition.model_validate(
                     {
                         "slug": "s",
@@ -2579,7 +2548,7 @@ def test_repeats_agree_with_contracts(world: World) -> None:
             "agent_variants",
             {"owner_id": b.owner, "agent_id": b.agent, "variant_id": other_variant},
         )
-        assert _contracts_accepts(
+        assert contracts_accepts(
             lambda: AgentDefinition.model_validate(
                 {
                     "slug": "s",
@@ -2621,7 +2590,7 @@ def test_priority_bounds_agree_with_contracts(world: World) -> None:
                         },
                     )
                 ),
-                _contracts_accepts(
+                contracts_accepts(
                     lambda value=value: AgentInstructionProfile.model_validate(
                         {"profile": "p", "priority": value}
                     )
@@ -2672,18 +2641,18 @@ def test_endpoint_urls_agree_with_contracts(world: World) -> None:
         for url, expected in URL_CASES:
             if "\x00" in url:
                 # PostgreSQL text cannot hold NUL; contracts rejects it, so both refuse.
-                assert not _contracts_accepts(
+                assert not contracts_accepts(
                     lambda url=url: ContractDeployment.model_validate(
                         {"provider": "p", "upstream_model": "m", "api_base": url}
                     )
                 )
                 continue
-            contracts_deployment = _contracts_accepts(
+            contracts_deployment = contracts_accepts(
                 lambda url=url: ContractDeployment.model_validate(
                     {"provider": "p", "upstream_model": "m", "api_base": url}
                 )
             )
-            contracts_transport = _contracts_accepts(
+            contracts_transport = contracts_accepts(
                 lambda url=url: IntegrationTransport.model_validate(
                     {"kind": "http", "url": url}
                 )
@@ -2765,8 +2734,8 @@ def test_slugs_and_node_keys_agree_with_contracts_and_the_id_rule(
     slug = TypeAdapter(Slug)
     with _boundary(world.env, world.owner) as b:
         for value, expected in SLUG_CASES:
-            contracts_slug = _contracts_accepts(lambda v=value: slug.validate_python(v))
-            contracts_node = _contracts_accepts(
+            contracts_slug = contracts_accepts(lambda v=value: slug.validate_python(v))
+            contracts_node = contracts_accepts(
                 lambda v=value: ContractNode.model_validate(
                     {"key": v, "kind": "block", "block": "b"}
                 )
@@ -2861,7 +2830,7 @@ def test_query_params_agree_with_contracts(world: World) -> None:
             _agrees(
                 f"query_params {label}",
                 _database_verdict_for_deployment_json(b, fields),
-                _contracts_accepts(lambda fields=fields: contract(**fields)),
+                contracts_accepts(lambda fields=fields: contract(**fields)),
                 expected,
             )
 
@@ -2906,12 +2875,12 @@ def test_nul_and_lone_surrogates_need_no_check_because_postgres_rejects_them(
     assert _rejected(Variant, {"description": "a\x00b"}) is None, (
         "the text rule leaves NUL to the contracts model and the database"
     )
-    assert not _contracts_accepts(
+    assert not contracts_accepts(
         lambda: VariantDefinition.model_validate(
             {"slug": "s", "name": "n", "prompt_prefix": "p", "description": "a\x00b"}
         )
     )
-    assert not _contracts_accepts(
+    assert not contracts_accepts(
         lambda: VariantDefinition.model_validate(
             {"slug": "s", "name": "n", "prompt_prefix": "p\ud800"}
         )
@@ -3081,7 +3050,7 @@ def test_a_definition_cannot_override_itself(world: World) -> None:
         local = builder.variant(slug="local", name="same")
         shared = builder.variant(slug="shared", name="same", is_global=True)
     for identifier in (local, shared):
-        error = _error(
+        error = error_of_sql(
             world.env,
             "UPDATE variants SET overrides_id = id WHERE id = %s",
             (identifier,),
@@ -3089,7 +3058,7 @@ def test_a_definition_cannot_override_itself(world: World) -> None:
         assert error.sqlstate in {"P0001", "23514"}
     # Clearing the global flag and pointing at itself in one statement: the target
     # row still reads as global, so only the CHECK refuses it.
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE variants SET is_global = false, overrides_id = id WHERE id = %s",
         (shared,),
@@ -3097,7 +3066,7 @@ def test_a_definition_cannot_override_itself(world: World) -> None:
     assert isinstance(error, psycopg.errors.CheckViolation)
     assert error.diag.constraint_name == "ck_variants_override_not_self"
     own_id = make_id("variant")
-    error = _error(
+    error = error_of_sql(
         world.env,
         "INSERT INTO variants (id, owner_id, slug, name, prompt_prefix, overrides_id)"
         " VALUES (%s, %s, 'selfish', 'n', 'p', %s)",
@@ -3136,7 +3105,7 @@ def test_an_existing_definition_cannot_become_a_second_override_in_a_project(
         builder.binding("variants", world.project, first)
         builder.binding("variants", world.project, plain)
         builder.binding("variants", world.other_project, plain)
-    error = _error(
+    error = error_of_sql(
         world.env,
         "UPDATE variants SET overrides_id = %s WHERE id = %s",
         (target, plain),
@@ -3158,52 +3127,6 @@ def test_an_existing_definition_cannot_become_a_second_override_in_a_project(
         )
 
 
-def _race(
-    env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
-
-
 def test_binding_a_definition_that_is_being_retargeted_waits_and_is_refused(
     world: World,
 ) -> None:
@@ -3213,7 +3136,7 @@ def test_binding_a_definition_that_is_being_retargeted_waits_and_is_refused(
         first = builder.variant(slug="d1", name="same", overrides_id=target)
         second = builder.variant(slug="d2", name="same")
         builder.binding("variants", world.project, first)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(
             holder,
@@ -3248,7 +3171,7 @@ def test_retargeting_a_definition_that_is_being_bound_waits_and_is_refused(
         first = builder.variant(slug="d1", name="same", overrides_id=target)
         second = builder.variant(slug="d2", name="same")
         builder.binding("variants", world.project, first)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: Builder(holder, world.owner).binding(
             "variants", world.project, second
@@ -3279,7 +3202,7 @@ def test_two_overrides_of_one_global_bound_at_once_into_one_project_cannot_both_
         target = builder.variant(slug="g", name="same", is_global=True)
         first = builder.variant(slug="d1", name="same", overrides_id=target)
         second = builder.variant(slug="d2", name="same", overrides_id=target)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: Builder(holder, world.owner).binding(
             "variants", world.project, first
@@ -3310,7 +3233,7 @@ def test_two_definitions_retargeted_at_once_in_one_project_cannot_both_win(
         second = builder.variant(slug="d2", name="same")
         builder.binding("variants", world.project, first)
         builder.binding("variants", world.project, second)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(
             holder,
@@ -3341,7 +3264,7 @@ def test_an_override_arriving_during_an_uncommitted_rename_is_refused(
         target = Builder(connection, world.owner).variant(
             slug="g", name="same", is_global=True
         )
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(
             holder, "UPDATE variants SET name = 'renamed' WHERE id = %s", (target,)

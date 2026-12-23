@@ -90,7 +90,7 @@ def assert_unique(table: Table, columns: Sequence[str]) -> None:
 def assert_owner_project_fk(child: Table) -> None:
     """``(owner_id, project_id)`` references ``projects (owner_id, id)``.
 
-    The plan's ``(project_id, <parent>_id) -> parent(project_id, id)`` shape is
+    The composite ``(project_id, <parent>_id) -> parent(project_id, id)`` shape is
     ``assert_composite_fk(child, ('project_id', '<parent>_id'), '<parent>',
     ('project_id', 'id'))``.
     """

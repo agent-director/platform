@@ -9,8 +9,6 @@ that name the current revision.
 
 import hashlib
 import re
-import threading
-import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -20,6 +18,8 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
+from _concurrency_support import race
+from _error_support import error_of_action
 from _migration_support import (
     DbEnv,
     RecordingOp,
@@ -348,60 +348,6 @@ def world(migrated_db: DbEnv) -> World:
     )
 
 
-def _error(
-    env: Mapping[str, str], action: Callable[["psycopg.Connection[Any]"], object]
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        action(connection)
-    return caught.value
-
-
-def _race(
-    env: Mapping[str, str],
-    hold: Callable[["psycopg.Connection[Any]"], object],
-    blocked: Callable[["psycopg.Connection[Any]"], object],
-) -> psycopg.Error | None:
-    """Run ``blocked`` while ``hold``'s transaction is open, then commit ``hold``.
-
-    ``blocked`` must wait for a lock held by the holder's backend: the test polls
-    ``pg_blocking_pids`` until it names the holder, and fails if it never does.
-    Returns the error ``blocked`` ended with, if any.
-    """
-    outcome: dict[str, psycopg.Error] = {}
-    blocked_pid: list[int] = []
-
-    def run() -> None:
-        with connect(env) as other:
-            run_sql(other, "SET lock_timeout = '30s'")
-            blocked_pid.append(other.info.backend_pid)
-            try:
-                blocked(other)
-            except psycopg.Error as error:
-                outcome["error"] = error
-
-    with connect(env, autocommit=False) as holder:
-        hold(holder)
-        holder_pid = holder.info.backend_pid
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
-        assert waiting, "the second statement was not blocked by the first"
-        holder.commit()
-        thread.join(30)
-        assert not thread.is_alive()
-    return outcome.get("error")
-
-
 def _constraint(error: psycopg.Error) -> str | None:
     return error.diag.constraint_name
 
@@ -620,7 +566,7 @@ def test_the_layer_rules_of_a_policy(world: World) -> None:
         ({"layer": "other"}, "ck_openappa_policies_layer_values"),
     ]
     for columns, constraint in cases:
-        error = _error(world.env, insert(**columns))
+        error = error_of_action(world.env, insert(**columns))
         assert isinstance(error, psycopg.errors.CheckViolation), columns
         assert _constraint(error) == constraint, columns
     with _transaction(world.env) as connection:
@@ -635,7 +581,7 @@ def test_the_layer_rules_of_a_policy(world: World) -> None:
 def test_a_policy_agent_and_a_battery_integration_must_belong_to_the_owner(
     world: World,
 ) -> None:
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _definition(
             c,
@@ -647,7 +593,7 @@ def test_a_policy_agent_and_a_battery_integration_must_belong_to_the_owner(
         ),
     )
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _definition(
             c,
@@ -683,7 +629,7 @@ def test_an_override_needs_a_global_target_of_the_same_name(
         ("o2", "same", other),
         ("o3", "same", make_id(ids.prefix_for(entity))),
     ):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, s=slug, n=name, t=target: _definition(
                 c, world.owner, entity, s, name=n, overrides_id=t
@@ -697,7 +643,9 @@ def test_an_override_needs_a_global_target_of_the_same_name(
         f"UPDATE {entity} SET name = 'renamed' WHERE id = %s",
         f"UPDATE {entity} SET is_global = false WHERE id = %s",
     ):
-        error = _error(world.env, lambda c, s=statement: run_sql(c, s, (shared,)))
+        error = error_of_action(
+            world.env, lambda c, s=statement: run_sql(c, s, (shared,))
+        )
         assert error.sqlstate == "P0001", statement
 
 
@@ -706,7 +654,7 @@ def test_a_global_policy_cannot_override(world: World) -> None:
         target = _definition(
             connection, world.owner, "openappa_policies", "g", is_global=True
         )
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _definition(
             c,
@@ -726,7 +674,7 @@ def test_a_policy_override_cannot_target_another_owners_policy(world: World) -> 
         foreign = _definition(
             connection, world.other_owner, "openappa_policies", "g", is_global=True
         )
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _definition(
             c, world.owner, "openappa_policies", "o", overrides_id=foreign
@@ -742,13 +690,15 @@ def test_a_slug_is_unique_per_owner_and_never_id_shaped(
     with _transaction(world.env) as connection:
         _definition(connection, world.owner, entity, "taken")
         _definition(connection, world.other_owner, entity, "taken")
-    error = _error(
+    error = error_of_action(
         world.env, lambda c: _definition(c, world.owner, entity, "taken", name="again")
     )
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert _constraint(error) == f"uq_{entity}_owner_id_slug"
     id_shaped = f"{ids.prefix_for(entity)}-{'a' * 24}"
-    error = _error(world.env, lambda c: _definition(c, world.owner, entity, id_shaped))
+    error = error_of_action(
+        world.env, lambda c: _definition(c, world.owner, entity, id_shaped)
+    )
     assert isinstance(error, psycopg.errors.CheckViolation)
     assert _constraint(error) == f"ck_{entity}_slug_not_an_id"
 
@@ -764,17 +714,21 @@ def test_a_revision_number_is_the_previous_number_plus_one(
     other_parent = _new_parent(world, kind, "chain-two")
     # The first revision is 1, and a number that skips ahead is refused.
     for number in (2, 0, -1):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, n=number: _revise(c, kind, world.owner, parent, n),
         )
         assert error.sqlstate == "P0001", number
     with connect(world.env) as connection:
         _revise(connection, kind, world.owner, parent, 1)
-    error = _error(world.env, lambda c: _revise(c, kind, world.owner, parent, 3))
+    error = error_of_action(
+        world.env, lambda c: _revise(c, kind, world.owner, parent, 3)
+    )
     assert error.sqlstate == "P0001"
     # A number that is already taken is refused too, and chains are independent.
-    error = _error(world.env, lambda c: _revise(c, kind, world.owner, parent, 1))
+    error = error_of_action(
+        world.env, lambda c: _revise(c, kind, world.owner, parent, 1)
+    )
     assert error.sqlstate == "P0001"
     with connect(world.env) as connection:
         _revise(connection, kind, world.owner, other_parent, 1)
@@ -796,7 +750,7 @@ def test_a_multi_row_insert_must_list_the_numbers_in_order(
     assert _revision_numbers(world.env, kind, ordered) == [1, 2, 3]
     for slug, numbers in (("reversed", (2, 1)), ("skipping", (1, 3)), ("late", (2, 3))):
         parent = _new_parent(world, kind, slug)
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, p=parent, n=numbers: _put_many(c, kind.revisions, rows(p, n)),
         )
@@ -824,7 +778,7 @@ def test_two_writers_of_the_same_next_revision_cannot_both_win(
     world: World, kind: Kind
 ) -> None:
     parent = _new_parent(world, kind, "contended")
-    error = _race(
+    error = race(
         world.env,
         lambda holder: _revise(holder, kind, world.owner, parent, 1),
         lambda other: _revise(other, kind, world.owner, parent, 1),
@@ -862,7 +816,7 @@ def test_a_revision_needs_an_existing_parent_of_the_same_owner(
     parent = _new_parent(world, kind, "owned")
     missing = make_id(ids.prefix_for(kind.definition))
     for owner, target in ((world.owner, missing), (world.other_owner, parent)):
-        error = _error(
+        error = error_of_action(
             world.env, lambda c, o=owner, t=target: _revise(c, kind, o, t, 1)
         )
         assert isinstance(error, psycopg.errors.ForeignKeyViolation)
@@ -879,7 +833,7 @@ def test_the_hash_must_match_the_source(world: World, kind: Kind) -> None:
         "blank": "",
     }
     for label, digest in wrong.items():
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, d=digest: _revise(c, kind, world.owner, parent, 1, toml_sha256=d),
         )
@@ -888,7 +842,7 @@ def test_the_hash_must_match_the_source(world: World, kind: Kind) -> None:
     # The hash is over the UTF-8 bytes of the source.
     with connect(world.env) as connection:
         _revise(connection, kind, world.owner, parent, 1, 'title = "café"\n')
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _revise(c, kind, world.owner, parent, 2, "", toml_sha256=_sha("")),
     )
@@ -911,7 +865,7 @@ def test_a_revision_is_append_only_apart_from_the_publish_stamp(
         ("origin", "import"),
         ("owner_id", world.other_owner),
     ):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, col=column, v=value: run_sql(
                 c,
@@ -921,7 +875,7 @@ def test_a_revision_is_append_only_apart_from_the_publish_stamp(
         )
         assert error.sqlstate == "P0001", column
         # The app role has no privilege on those columns at all.
-        error = _error(
+        error = error_of_action(
             world.app,
             lambda c, col=column, v=value: run_sql(
                 c,
@@ -931,7 +885,7 @@ def test_a_revision_is_append_only_apart_from_the_publish_stamp(
         )
         assert isinstance(error, psycopg.errors.InsufficientPrivilege), column
     # The source cannot change together with a publish.
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: run_sql(
             c,
@@ -988,7 +942,7 @@ def test_a_revision_is_published_once_by_the_app_role(world: World, kind: Kind) 
         _publish(kind, revision, world.owner),
         unpublish,
     ):
-        error = _error(world.app, action)
+        error = error_of_action(world.app, action)
         assert error.sqlstate == "P0001"
     assert (
         scalar(
@@ -1009,7 +963,7 @@ def test_the_publish_stamp_is_set_as_a_pair_by_a_real_user(
         revision = _revise(connection, kind, world.owner, parent, 1)
     # A time without a user violates the pair CHECK; a user without a time is not
     # a publish the guard accepts.
-    error = _error(
+    error = error_of_action(
         world.app,
         lambda c: run_sql(
             c,
@@ -1019,7 +973,7 @@ def test_the_publish_stamp_is_set_as_a_pair_by_a_real_user(
     )
     assert isinstance(error, psycopg.errors.CheckViolation)
     assert _constraint(error) == f"ck_{kind.revisions}_published_together"
-    error = _error(
+    error = error_of_action(
         world.app,
         lambda c: run_sql(
             c,
@@ -1028,7 +982,7 @@ def test_the_publish_stamp_is_set_as_a_pair_by_a_real_user(
         ),
     )
     assert error.sqlstate == "P0001"
-    error = _error(world.app, _publish(kind, revision, make_id("user")))
+    error = error_of_action(world.app, _publish(kind, revision, make_id("user")))
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
     with connect(world.env) as connection:
         run_sql(
@@ -1051,7 +1005,7 @@ def test_a_native_publish_time_cannot_be_backdated_or_post_dated(
         ("old", now - timedelta(days=30)),
         ("future", now + timedelta(days=1)),
     ):
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, s=stamp: run_sql(
                 c,
@@ -1062,7 +1016,7 @@ def test_a_native_publish_time_cannot_be_backdated_or_post_dated(
         )
         assert error.sqlstate == "P0001", label
         # An insert that is already published is held to the same bound.
-        error = _error(
+        error = error_of_action(
             world.env,
             lambda c, s=stamp: _revise(
                 c,
@@ -1110,7 +1064,7 @@ def test_an_imported_revision_cannot_be_published_with_an_old_or_future_time(
         ("old", now - timedelta(days=30)),
         ("future", now + timedelta(days=1)),
     ):
-        error = _error(
+        error = error_of_action(
             world.app,
             lambda c, s=stamp: run_sql(
                 c,
@@ -1212,7 +1166,7 @@ def test_two_concurrent_multi_row_inserts_of_the_same_numbers_cannot_both_win(
             [_revision_row(kind, world.owner, parent, n) for n in (1, 2)],
         )
 
-    error = _race(world.env, both, both)
+    error = race(world.env, both, both)
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert _constraint(error) == f"uq_{kind.revisions}_{kind.parent_column}_revision"
     assert _revision_numbers(world.env, kind, parent) == [1, 2]
@@ -1245,7 +1199,7 @@ def test_an_imported_revision_keeps_the_publish_time_it_carries(
         == stamp
     )
     # The origin cannot be relabelled to turn the carried time into a native one.
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: run_sql(
             c,
@@ -1300,7 +1254,7 @@ def test_a_definition_with_revisions_cannot_be_deleted(
     parent = _new_parent(world, kind, "kept")
     with connect(world.env) as connection:
         _revise(connection, kind, world.owner, parent, 1)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: run_sql(c, f"DELETE FROM {kind.definition} WHERE id = %s", (parent,)),
     )
@@ -1336,17 +1290,17 @@ def test_a_binding_is_unique_and_stays_inside_one_owner(
         definition = _definition(connection, world.owner, entity, "bound")
         _bind(connection, world.owner, entity, world.project, definition)
         _bind(connection, world.owner, entity, world.other_project, definition)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _bind(c, world.owner, entity, world.project, definition),
     )
     assert isinstance(error, psycopg.errors.UniqueViolation)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _bind(c, world.owner, entity, world.foreign_project, definition),
     )
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _bind(
             c, world.owner, entity, world.project, make_id(ids.prefix_for(entity))
@@ -1368,7 +1322,7 @@ def test_two_overrides_of_one_global_cannot_share_a_project(
         _bind(connection, world.owner, entity, world.project, target)
         _bind(connection, world.owner, entity, world.project, first)
         _bind(connection, world.owner, entity, world.other_project, second)
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _bind(c, world.owner, entity, world.project, second),
     )
@@ -1391,7 +1345,7 @@ def test_two_overrides_of_one_global_cannot_share_a_project(
                 "name": "fresh",
             },
         )
-    error = _error(
+    error = error_of_action(
         world.env,
         lambda c: _put_many(
             c,
@@ -1422,7 +1376,7 @@ def test_two_overrides_bound_at_once_into_one_project_cannot_both_win(
         target = _definition(connection, world.owner, entity, "g", is_global=True)
         first = _definition(connection, world.owner, entity, "o1", overrides_id=target)
         second = _definition(connection, world.owner, entity, "o2", overrides_id=target)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: _bind(holder, world.owner, entity, world.project, first),
         lambda other: _bind(other, world.owner, entity, world.project, second),
@@ -1448,7 +1402,7 @@ def test_binding_a_definition_that_is_being_retargeted_waits_and_is_refused(
         first = _definition(connection, world.owner, entity, "o1", overrides_id=target)
         second = _definition(connection, world.owner, entity, "o2")
         _bind(connection, world.owner, entity, world.project, first)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(
             holder,
@@ -1471,7 +1425,7 @@ def test_retargeting_a_definition_that_is_being_bound_waits_and_is_refused(
         first = _definition(connection, world.owner, entity, "o1", overrides_id=target)
         second = _definition(connection, world.owner, entity, "o2")
         _bind(connection, world.owner, entity, world.project, first)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: _bind(holder, world.owner, entity, world.project, second),
         lambda other: run_sql(
@@ -1494,7 +1448,7 @@ def test_an_override_arriving_during_an_uncommitted_rename_is_refused(
 ) -> None:
     with _transaction(world.env) as connection:
         target = _definition(connection, world.owner, entity, "g", is_global=True)
-    error = _race(
+    error = race(
         world.env,
         lambda holder: run_sql(
             holder, f"UPDATE {entity} SET name = 'renamed' WHERE id = %s", (target,)

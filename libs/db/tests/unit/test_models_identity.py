@@ -7,6 +7,7 @@ from typing import Any, cast
 import psycopg
 import psycopg.errors
 import pytest
+from _error_support import error_of_sql
 from _migration_support import (
     ConnectionOp,
     DbEnv,
@@ -78,14 +79,6 @@ def _run(
 ) -> None:
     with connect(env) as connection:
         run_sql(connection, statement, params)
-
-
-def _error(
-    env: Mapping[str, str], statement: str, params: tuple[object, ...] = ()
-) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
-        run_sql(connection, statement, params)
-    return caught.value
 
 
 def _user(env: Mapping[str, str], login: str = "alice") -> str:
@@ -308,7 +301,7 @@ def test_platform_role_is_constrained(migrated_db: DbEnv) -> None:
 
 def test_login_is_unique(migrated_db: DbEnv) -> None:
     _user(migrated_db.owner, "dup")
-    error = _error(
+    error = error_of_sql(
         migrated_db.owner,
         "INSERT INTO users (id, login, display_name) VALUES (%s, 'dup', 'x')",
         (make_id("user"),),
@@ -340,7 +333,7 @@ def test_one_external_identity_per_surface_and_tailnet(migrated_db: DbEnv) -> No
         migrated_db.owner,
         *_identity_sql(owner, owner, "tailscale", "a@x", "two.ts.net"),
     )
-    duplicate = _error(
+    duplicate = error_of_sql(
         migrated_db.owner,
         *_identity_sql(owner, owner, "tailscale", "a@x", "one.ts.net"),
     )
@@ -352,7 +345,7 @@ def test_two_slack_identities_with_one_external_id_are_rejected(
 ) -> None:
     owner = _user(migrated_db.owner)
     _run(migrated_db.owner, *_identity_sql(owner, owner, "slack", "U1", None))
-    duplicate = _error(
+    duplicate = error_of_sql(
         migrated_db.owner, *_identity_sql(owner, owner, "slack", "U1", None)
     )
     assert isinstance(duplicate, psycopg.errors.UniqueViolation)
@@ -464,7 +457,7 @@ def test_project_slugs_are_unique_per_owner_and_never_id_shaped(
     one, two = _user(migrated_db.owner, "one"), _user(migrated_db.owner, "two")
     _project(migrated_db.owner, one, "shared")
     _project(migrated_db.owner, two, "shared")
-    duplicate = _error(
+    duplicate = error_of_sql(
         migrated_db.owner,
         "INSERT INTO projects (id, owner_id, slug, name) VALUES (%s, %s, 'shared', 'x')",
         (make_id("project"), one),
@@ -489,7 +482,7 @@ def test_project_slugs_are_unique_per_owner_and_never_id_shaped(
 def test_a_row_owned_by_another_tenant_is_rejected(migrated_db: DbEnv) -> None:
     one, two = _user(migrated_db.owner, "one"), _user(migrated_db.owner, "two")
     project = _project(migrated_db.owner, one)
-    member = _error(
+    member = error_of_sql(
         migrated_db.owner,
         "INSERT INTO project_members (project_id, user_id, owner_id, role)"
         " VALUES (%s, %s, %s, 'member')",
@@ -499,7 +492,7 @@ def test_a_row_owned_by_another_tenant_is_rejected(migrated_db: DbEnv) -> None:
     assert (
         member.diag.constraint_name == "fk_project_members_owner_id_project_id_projects"
     )
-    repo = _error(
+    repo = error_of_sql(
         migrated_db.owner,
         _REPO,
         (make_id("repo"), two, project, "r", "https://h/o/r", 0),
@@ -531,7 +524,7 @@ def test_project_members_roles_and_uniqueness(migrated_db: DbEnv) -> None:
         " VALUES (%s, %s, %s, 'admin')"
     )
     _run(migrated_db.owner, insert_member, (project, owner, owner))
-    duplicate = _error(migrated_db.owner, insert_member, (project, owner, owner))
+    duplicate = error_of_sql(migrated_db.owner, insert_member, (project, owner, owner))
     assert isinstance(duplicate, psycopg.errors.UniqueViolation)
 
 
@@ -543,7 +536,7 @@ def test_deletes_are_restricted(migrated_db: DbEnv) -> None:
         ("DELETE FROM projects WHERE id = %s", (project,)),
         ("DELETE FROM users WHERE id = %s", (owner,)),
     ):
-        error = _error(migrated_db.owner, statement, params)
+        error = error_of_sql(migrated_db.owner, statement, params)
         assert isinstance(error, psycopg.errors.RestrictViolation)
 
 
@@ -684,7 +677,7 @@ def test_repo_slugs_are_unique_per_project_and_never_id_shaped(
     owner = _user(migrated_db.owner)
     project = _project(migrated_db.owner, owner)
     _repo(migrated_db.owner, owner, project, "a", "https://h/o/a", 0)
-    duplicate = _error(
+    duplicate = error_of_sql(
         migrated_db.owner,
         _REPO,
         (make_id("repo"), owner, project, "a", "https://h/o/a", 1),
