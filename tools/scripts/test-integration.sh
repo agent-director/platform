@@ -9,6 +9,7 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' 'Usage: tools/scripts/test-integration.sh [existing-kind-cluster-name] [pytest-args...]' \
         'Environment: NAMESPACE, RELEASE_NAME, SUBSTRATE_NAMESPACE, SUBSTRATE_RELEASE_NAME, PROFILE=kind|full.' \
+        'The platform is always deployed with MOCK_TAILNET=true, so the tests reach its ingress over a disposable tailnet.' \
         'IMAGE_SOURCE=build|local|registry chooses where the images come from (default build).' \
         'BUILD_IMAGES=false explicitly reuses already-built local artifacts, like IMAGE_SOURCE=local; no cluster is created or destroyed.' \
         'IMAGE_SOURCE=registry pulls IMAGE_REGISTRY/<name>@<digest> (default ghcr.io/agent-director) for each name<TAB>digest line of IMAGE_DIGESTS_FILE,' \
@@ -36,6 +37,7 @@ export NAMESPACE=${NAMESPACE:-platform} RELEASE_NAME=${RELEASE_NAME:-platform}
 export SUBSTRATE_NAMESPACE=${SUBSTRATE_NAMESPACE:-agent-substrate} SUBSTRATE_RELEASE_NAME=${SUBSTRATE_RELEASE_NAME:-agent-substrate}
 export PROVIDER_NAMESPACE=${PROVIDER_NAMESPACE:-$NAMESPACE} PROVIDER_RELEASE_NAME=${PROVIDER_RELEASE_NAME:-postgres-operator}
 export PROFILE=${PROFILE:-kind} IMAGE_TAG=${IMAGE_TAG:-local}
+export MOCK_TAILNET=true
 export CADDY_IMAGE=${CADDY_IMAGE:-ghcr.io/agent-director/caddy-tailscale:$IMAGE_TAG}
 
 set -m
@@ -202,10 +204,11 @@ done <<< "$IMAGE_DEFINITIONS"
 run_owned mise exec -- kind load docker-image "${IMAGES_TO_LOAD[@]}" --name "$CLUSTER_NAME"
 run_owned "$ROOT/tools/scripts/deploy.sh" deploy
 
-run_owned mise exec -- uv run --locked pytest tests/integration/ -n 0 "$@"
+# Every pytest run empties its base directory, and other runs in this checkout use the default one.
+run_owned mise exec -- uv run --locked pytest tests/integration/ -n 0 --basetemp=.cache/pytest/tmp-integration "$@"
 
 # Record what ran. The pod snapshot comes after the suite, so an image whose pods are
-# gone by then reads as not-exercised, which the release notes flag.
+# gone by then reads as not-exercised, which fails the run unless the image is exempt.
 run_owned mise exec -- kubectl --context "$KUBE_CONTEXT" get pods -A -o json > "$INTEGRATION_DIR/pods.json"
 run_owned mise exec -- kind get nodes --name "$CLUSTER_NAME" > "$KIND_LISTING"
 NODE_IMAGE_ARGS=()
@@ -219,6 +222,7 @@ EXPECTED_ARGS=()
 if [[ "$IMAGE_SOURCE" == registry ]]; then EXPECTED_ARGS=(--expected "$INTEGRATION_DIR/expected-ids.tsv"); fi
 run_owned mise exec -- uv run --no-project tools/scripts/release.py exercised \
     --pods "$INTEGRATION_DIR/pods.json" "${NODE_IMAGE_ARGS[@]}" \
-    ${EXPECTED_ARGS[@]+"${EXPECTED_ARGS[@]}"} --extra-image "$CADDY_IMAGE" \
+    ${EXPECTED_ARGS[@]+"${EXPECTED_ARGS[@]}"} \
+    --exemptions tests/integration/coverage-exemptions.toml --ignore-namespace mock-tailnet \
     > "$INTEGRATION_DIR/exercised-images.tsv"
 printf 'Integration suite passed; selected cluster %s is retained.\n' "$CLUSTER_NAME"

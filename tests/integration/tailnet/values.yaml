@@ -1,0 +1,10 @@
+# Overlay for charts/platform that connects the shipped ingress to the mock tailnet.
+adminAllowlist: ["admin@kind.test"]
+caddyTailscale:
+  enabled: true
+  hostname: ingress
+  tailnet: kind.test.ts.net
+  controlUrl: http://10.96.0.80:8080
+  secretName: mock-tailnet-ingress-auth
+  tls:
+    secretName: mock-tailnet-ingress-tls

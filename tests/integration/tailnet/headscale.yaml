@@ -1,0 +1,135 @@
+# Control server of the mock tailnet. tools/scripts/mock_tailnet.py applies it and adds the
+# ConfigMap headscale-config, the pod checksum and the namespace annotations.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mock-tailnet
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: headscale-data
+  namespace: mock-tailnet
+  labels:
+    app: headscale
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: headscale
+  namespace: mock-tailnet
+  labels:
+    app: headscale
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: headscale
+  template:
+    metadata:
+      labels:
+        app: headscale
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: headscale
+          image: docker.io/headscale/headscale:v0.29.9@sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8
+          imagePullPolicy: IfNotPresent
+          args: [serve]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/headscale
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/headscale
+      volumes:
+        - name: config
+          configMap:
+            name: headscale-config
+        # A restarted control server must still know its users, keys and nodes.
+        - name: data
+          persistentVolumeClaim:
+            claimName: headscale-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: headscale
+  namespace: mock-tailnet
+  labels:
+    app: headscale
+spec:
+  type: ClusterIP
+  # The control URL uses this address, not the Service name. After a lost connection Tailscale
+  # retries an http:// host name only on port 443, which Headscale does not serve; it makes no
+  # such retry for a private address. The address must be in the cluster's service range.
+  clusterIP: 10.96.0.80
+  selector:
+    app: headscale
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: headscale
+  namespace: mock-tailnet
+spec:
+  podSelector:
+    matchLabels:
+      app: headscale
+  # No egress rule: every outgoing connection is blocked. An empty list would mean the same, but
+  # the API server drops it, and every apply would write the object again.
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: tailnet-client
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app: caddy-tailscale
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -8,6 +8,20 @@
       "/^tools/scripts/.*\\.py$/"
     ]
   },
+  "kubernetes": {
+    "ignorePaths": [
+      "**/node_modules/**"
+    ],
+    "managerFilePatterns": [
+      "/^tests/integration/tailnet/.+\\.yaml$/"
+    ]
+  },
+  "vulnerabilityAlerts": {
+    "description": [
+      "A security update leaves its package's group and is often alone, so a minimumGroupSize from a package rule must not hold it back."
+    ],
+    "minimumGroupSize": 1
+  },
   "packageRules": [
     {
       "matchDatasources": [
@@ -303,6 +317,72 @@
       "prBodyNotes": [
         "Read the trust block of each changed image in charts/image-policy/files/third-party-images.yaml: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true."
       ]
+    },
+    {
+      "description": [
+        "The mock tailnet's Headscale image is written in tests/integration/tailnet/headscale.yaml and in charts/image-policy/files/third-party-images.yaml, and both must move in one pull request, which a person merges. The group has a name of its own because the third-party-images group is not the place for a test image. make scan-mock-images scans the new image in CI."
+      ],
+      "matchPackageNames": [
+        "docker.io/headscale/headscale"
+      ],
+      "groupName": "headscale",
+      "automerge": false,
+      "pinDigests": true,
+      "prBodyNotes": [
+        "Renovate changes the version and digest in tests/integration/tailnet/headscale.yaml and in charts/image-policy/files/third-party-images.yaml. Read the trust block of the inventory entry: if `gh attestation verify` accepts the new version, replace the exception with verified; otherwise check that the reason is still true. A new digest for an unchanged version means that the tag was pushed again; find out why before merging."
+      ]
+    },
+    {
+      "description": [
+        "The platform's own images carry a placeholder tag in the mock's manifests that mock_tailnet.py replaces when it applies them. They must stay as written."
+      ],
+      "matchManagers": [
+        "kubernetes"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/agent-director/**"
+      ],
+      "enabled": false
+    },
+    {
+      "description": [
+        "The ingress image gets tailscale.com through the plugin. go mod tidy raises it in the Go suite when the plugin moves, so a separate update would test another version than the image runs."
+      ],
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchPackageNames": [
+        "tailscale.com"
+      ],
+      "enabled": false
+    },
+    {
+      "description": [
+        "The ingress image (Dockerfile ARG) and its Go suite (go.mod) must use the same plugin version, and a unit test compares them. With minimumGroupSize no pull request contains only one of the two. Renovate treats the pseudo-version as a digest in go.mod, so do not limit this rule by update type. With the shared rangeStrategy 'pin', Renovate skips an outdated pseudo-version in go.mod as an invalid value, and the pair would never form. The version cap is the plugin's current module path."
+      ],
+      "matchPackageNames": [
+        "github.com/tailscale/caddy-tailscale"
+      ],
+      "groupName": "caddy-tailscale",
+      "minimumGroupSize": 2,
+      "rangeStrategy": "replace",
+      "allowedVersions": "/^v?[01]\\./"
+    },
+    {
+      "description": [
+        "The Caddy builder image and the Go suite's go.mod must use the same Caddy version. A rebuilt builder image changes only its digest and has no counterpart in go.mod, so digest updates stay outside this group. Docker Hub dates a tag by its last push, so after a rebuild the minimum release age can hold back the image and the two offer different versions for a while; the unit test fails until they match."
+      ],
+      "matchPackageNames": [
+        "caddy",
+        "github.com/caddyserver/caddy/v2"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "groupName": "caddy",
+      "minimumGroupSize": 2
     }
   ],
   "customManagers": [

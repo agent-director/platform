@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,11 +15,15 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 import pytest
 import yaml
+
+from scripts.mock_tailnet import PLACEHOLDER_IMAGE
+from scripts.mock_tailnet import images as mock_tailnet_images
+from tests.integration.test_smoke import go_suite_versions, replaced_modules
 
 ROOT = Path(__file__).absolute().parents[2]
 
@@ -711,8 +716,8 @@ def _makefile_var(name: str) -> str:
     return match.group(1)
 
 
-def _run_checkov_helm(
-    directory: Path, *extra_args: str
+def _run_checkov(
+    directory: Path, framework: str, *extra_args: str
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     proxy_vars = {
         "http_proxy",
@@ -731,7 +736,7 @@ def _run_checkov_helm(
             "uvx",
             f"checkov@{_makefile_var('CHECKOV_VERSION')}",
             "--framework",
-            "helm",
+            framework,
             "--config-file",
             ".checkov.yaml",
             "--quiet",
@@ -775,7 +780,7 @@ def test_checkov_helm_charts_pass_cleanly(
     tmp_path: Path, charts: tuple[str, ...], args: tuple[str, ...]
 ) -> None:
     _prepare_checkov_workspace(tmp_path, charts)
-    result, reports = _run_checkov_helm(tmp_path, *args)
+    result, reports = _run_checkov(tmp_path, "helm", *args)
     assert result.returncode == 0, result.stdout + result.stderr
     passed = sum(report["summary"]["passed"] for report in reports)
     failed = sum(report["summary"]["failed"] for report in reports)
@@ -791,8 +796,8 @@ def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
     original = frontend_tpl.read_text()
     assert "runAsUser: 65532" in original
     frontend_tpl.write_text(original.replace("runAsUser: 65532", "runAsUser: 1000", 1))
-    violating_result, violating_reports = _run_checkov_helm(
-        tmp_path, "-d", "charts/platform"
+    violating_result, violating_reports = _run_checkov(
+        tmp_path, "helm", "-d", "charts/platform"
     )
     assert violating_result.returncode != 0, (
         violating_result.stdout + violating_result.stderr
@@ -950,13 +955,15 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "charts": "charts/project.json",
         "scripts": "tools/scripts/project.json",
         "repo-tests": "tests/project.json",
+        "caddy-plugin": "images/caddy-tailscale/identitytest/project.json",
     }
+    without_pytest = {"ui", "caddy-plugin"}
     basetemps: set[str] = set()
     for expected_name, rel_path in project_paths.items():
         proj = json.loads((ROOT / rel_path).read_text())
         assert proj["name"] == expected_name
         assert "apps/ui/node_modules" not in proj["$schema"]
-        if expected_name != "ui" and "test" in proj.get("targets", {}):
+        if expected_name not in without_pytest and "test" in proj.get("targets", {}):
             cmd = proj["targets"]["test"]["command"]
             assert "--no-sync" in cmd
             match = re.search(r"--basetemp=(\S+)", cmd)
@@ -1029,6 +1036,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "charts": "charts",
         "scripts": "tools/scripts",
         "repo-tests": "tests",
+        "caddy-plugin": "images/caddy-tailscale/identitytest",
     }
     targets = {
         name: json.loads((ROOT / path / "project.json").read_text())["targets"]
@@ -3010,3 +3018,580 @@ def test_ripwire_makefile_targets_execute_and_propagate_exit_codes(
     assert "<test-gate" in dirty_gate.stdout
     assert "test_math_ops.py" in dirty_gate.stdout
     assert "Error 4" in dirty_gate.stderr
+
+
+MOCK_TAILNET_DIRECTORY = ROOT / "tests/integration/tailnet"
+MOCK_HEADSCALE = "docker.io/headscale/headscale"
+
+
+def _mock_manifests() -> list[str]:
+    """The files of the mock tailnet that hold Kubernetes objects, relative to ROOT."""
+    manifests = []
+    for path in sorted(MOCK_TAILNET_DIRECTORY.glob("*.yaml")):
+        documents = [
+            document for document in yaml.safe_load_all(path.read_text()) if document
+        ]
+        if documents and all(
+            isinstance(document, dict) and {"apiVersion", "kind"} <= set(document)
+            for document in documents
+        ):
+            manifests.append(path.relative_to(ROOT).as_posix())
+    return manifests
+
+
+def _make_commands(target: str) -> list[list[str]]:
+    result = subprocess.run(
+        ["make", "--dry-run", "--no-print-directory", "-C", str(ROOT), target],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    text = result.stdout.replace("\\\n", " ")
+    return [shlex.split(line) for line in text.splitlines() if line.strip()]
+
+
+def _manifest_runs(target: str) -> list[list[str]]:
+    return [
+        command
+        for command in _make_commands(target)
+        if any(token.startswith("tests/integration/tailnet/") for token in command)
+    ]
+
+
+MOCK_TAILNET_OTHER_FILES = {
+    "client.Caddyfile",
+    "config.yaml",
+    "policy.hujson",
+    "values.yaml",
+}
+
+
+def test_every_file_of_the_mock_tailnet_directory_is_a_manifest_or_a_known_other() -> (
+    None
+):
+    assert _mock_manifests() == [
+        "tests/integration/tailnet/client.yaml",
+        "tests/integration/tailnet/headscale.yaml",
+        "tests/integration/tailnet/peer-policy.yaml",
+    ]
+    entries = sorted(MOCK_TAILNET_DIRECTORY.iterdir())
+    assert all(entry.is_file() for entry in entries), entries
+    assert {entry.name for entry in entries} == {
+        Path(manifest).name for manifest in _mock_manifests()
+    } | MOCK_TAILNET_OTHER_FILES
+
+
+SOFT_FAIL_TOKENS = {
+    "|",
+    "||",
+    "&&",
+    ";",
+    "true",
+    "false",
+    "-ignore-missing-schemas",
+    "--ignore-missing-schemas",
+}
+
+
+@pytest.mark.parametrize(
+    ("target", "tool"),
+    [
+        ("lint-kubernetes", "kube-linter"),
+        ("check-schema", "kubeconform"),
+        ("lint-checkov", "checkov"),
+    ],
+)
+def test_each_lint_recipe_reads_every_mock_tailnet_manifest_in_one_run(
+    target: str, tool: str
+) -> None:
+    manifests = set(_mock_manifests())
+    runs = _manifest_runs(target)
+    assert len(runs) == 1, runs
+    command = runs[0]
+    assert {
+        token for token in command if token.startswith("tests/integration/tailnet/")
+    } == manifests
+    assert any(token.split("@")[0] == tool for token in command), command
+    assert not SOFT_FAIL_TOKENS & set(command), command
+    assert not [token for token in command if token.startswith("--soft-fail")]
+    if tool == "kube-linter":
+        assert command[command.index("--config") + 1] == ".kube-linter.yaml"
+    elif tool == "kubeconform":
+        assert "-strict" in command
+        assert [token for token in command if token.startswith("-skip")] == ["-skip"]
+        assert command[command.index("-skip") + 1] == "KataConfig"
+    else:
+        assert command[command.index("--framework") + 1] == "kubernetes"
+        assert command[command.index("--config-file") + 1] == ".checkov.yaml"
+        assert not [token for token in command if token.startswith("--skip")]
+        assert all(
+            command[index - 1] == "-f"
+            for index, token in enumerate(command)
+            if token in manifests
+        )
+
+
+def test_the_mock_tailnet_manifests_are_named_once_in_the_makefile() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    definition = re.search(r"^MOCK_TAILNET_MANIFESTS := (.+)$", makefile, re.MULTILINE)
+    assert definition is not None
+    assert sorted(definition.group(1).split()) == _mock_manifests()
+    assert makefile.count("tests/integration/tailnet/") == len(_mock_manifests())
+    for target in ("lint-kubernetes", "check-schema", "lint-checkov"):
+        recipe = re.search(rf"^{target}:.*\n((?:\t.*\n)+)", makefile, re.MULTILINE)
+        assert recipe is not None, target
+        assert recipe.group(1).count("$(MOCK_TAILNET_MANIFESTS)") == 1, target
+    assert makefile.count("$(MOCK_TAILNET_MANIFESTS)") == 3
+
+
+def test_lint_hooks_and_the_charts_nx_target_watch_the_mock_tailnet() -> None:
+    hooks = {
+        hook["id"]: hook
+        for repo in tomllib.loads((ROOT / "prek.toml").read_text())["repos"]
+        for hook in repo["hooks"]
+    }
+    for hook_id in ("checkov", "kube-linter", "kubeconform"):
+        pattern = re.compile(hooks[hook_id]["files"])
+        for manifest in _mock_manifests():
+            assert pattern.search(manifest), (hook_id, manifest)
+        assert not pattern.search("tests/integration/unrelated.yaml"), hook_id
+    inputs = json.loads((ROOT / "charts/project.json").read_text())["targets"]["lint"][
+        "inputs"
+    ]
+    assert "{workspaceRoot}/tests/integration/tailnet/**/*" in inputs
+
+
+def test_infra_ci_scans_the_mock_tailnet_images_after_the_iac_scan() -> None:
+    steps = yaml.safe_load((ROOT / ".github/workflows/infra-ci.yml").read_text())[
+        "jobs"
+    ]["scan-and-lint"]["steps"]
+    commands = [step.get("run") for step in steps]
+    assert commands.count("make scan-mock-images") == 1
+    assert commands.index("make scan-mock-images") > commands.index("make scan-iac")
+    step = steps[commands.index("make scan-mock-images")]
+    assert not step.get("continue-on-error")
+    assert "if" not in step
+
+
+FAKE_MOCK_SCAN_MISE = r"""#!/bin/bash
+set -euo pipefail
+if [[ "$1" == exec && "$2" == -- && "$3" == uv ]]; then
+  printf '%s\n' "$*" >> "$FAKE_SCAN_LOG"
+  [[ -n "${FAKE_MOCK_IMAGES+x}" ]] || exit 3
+  [[ -z "$FAKE_MOCK_IMAGES" ]] || printf '%s\n' "$FAKE_MOCK_IMAGES"
+  exit 0
+fi
+if [[ "$1" == exec && "$2" == -- && "$3" == trivy && "$4" == image ]]; then
+  report="$FAKE_TRIVY_REPORT"
+  [[ "${@: -1}" != "${FAKE_BAD_IMAGE:-}" ]] || report="$FAKE_BAD_REPORT"
+  FAKE_TRIVY_REPORT="$report" exec "$FAKE_SCAN_MISE" "$@"
+fi
+exec "$FAKE_SCAN_MISE" "$@"
+"""
+
+MOCK_SCAN_IMAGES = (
+    "docker.io/example/control:v1.2.3@sha256:" + "ab" * 32,
+    "docker.io/example/other:v4.5.6@sha256:" + "cd" * 32,
+)
+HIGH_LIBRARY_FINDING = [
+    {
+        "Target": "Go",
+        "Class": "lang-pkgs",
+        "Vulnerabilities": [{"VulnerabilityID": "CVE-1", "Severity": "HIGH"}],
+    }
+]
+CRITICAL_OS_FINDING = [
+    {
+        "Target": "debian",
+        "Class": "os-pkgs",
+        "Vulnerabilities": [{"VulnerabilityID": "CVE-2", "Severity": "CRITICAL"}],
+    }
+]
+
+
+@pytest.mark.parametrize(
+    ("findings", "bad_index", "listing", "expected_ok"),
+    [
+        pytest.param([], None, MOCK_SCAN_IMAGES, True, id="clean"),
+        pytest.param(
+            HIGH_LIBRARY_FINDING, 0, MOCK_SCAN_IMAGES, False, id="bad-then-good"
+        ),
+        pytest.param(
+            HIGH_LIBRARY_FINDING, 1, MOCK_SCAN_IMAGES, False, id="good-then-bad"
+        ),
+        pytest.param(
+            CRITICAL_OS_FINDING, 0, MOCK_SCAN_IMAGES, False, id="critical-os-first"
+        ),
+        pytest.param([], None, (), False, id="empty-listing"),
+        pytest.param([], None, None, False, id="listing-fails"),
+    ],
+)
+@pytest.mark.parametrize(
+    "caller_asks_for_evidence", [False, True], ids=["plain", "evidence-in-env"]
+)
+def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_image(
+    tmp_path: Path,
+    findings: list[dict[str, Any]],
+    bad_index: int | None,
+    listing: tuple[str, ...] | None,
+    expected_ok: bool,
+    caller_asks_for_evidence: bool,
+) -> None:
+    shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
+    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    (tmp_path / "tools/scripts").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "tools/scripts/scan-images.sh",
+        tmp_path / "tools/scripts/scan-images.sh",
+    )
+    fake_mise = tmp_path / "fake-mock-mise"
+    fake_mise.write_text(FAKE_MOCK_SCAN_MISE, encoding="utf-8")
+    fake_mise.chmod(0o755)
+    clean_report = tmp_path / "clean-report.json"
+    clean_report.write_text(json.dumps({"Results": []}), encoding="utf-8")
+    bad_report = tmp_path / "bad-report.json"
+    bad_report.write_text(json.dumps({"Results": findings}), encoding="utf-8")
+    log_path = tmp_path / "scan.log"
+    env = {
+        **os.environ,
+        "FAKE_SCAN_LOG": str(log_path),
+        "FAKE_SCAN_MISE": str(_write_fake_scan_mise(tmp_path)),
+        "FAKE_TRIVY_REPORT": str(clean_report),
+        "FAKE_BAD_REPORT": str(bad_report),
+        "FAKE_REPO_ROOT": str(tmp_path),
+        "REAL_JQ": _tool_binary("jq"),
+        "REAL_PYTHON": sys.executable,
+    }
+    env.pop("FAKE_MOCK_IMAGES", None)
+    # The gates of the mock's images need no evidence, and a directory that scan-image
+    # fills for the first image would be refused for the second.
+    for name in [name for name in env if name.startswith(("TRIVY_", "SCAN_EVIDENCE_"))]:
+        del env[name]
+    evidence = tmp_path / "evidence"
+    if caller_asks_for_evidence:
+        env["SCAN_EVIDENCE_DIR"] = str(evidence)
+        env["SCAN_EVIDENCE_COMMIT"] = _SCAN_COMMIT
+    if listing is not None:
+        env["FAKE_MOCK_IMAGES"] = "\n".join(listing)
+        if bad_index is not None:
+            env["FAKE_BAD_IMAGE"] = listing[bad_index]
+    result = subprocess.run(
+        ["make", "-C", str(tmp_path), f"MISE={fake_mise}", "scan-mock-images"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log = log_path.read_text().splitlines()
+    assert any("mock_tailnet.py images" in line for line in log)
+    assert not evidence.exists()
+    scanned = [line.split()[-1] for line in log if line.startswith("trivy image ")]
+    if expected_ok:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert scanned == list(listing or ())
+        assert scanned
+    else:
+        assert result.returncode != 0, result.stdout + result.stderr
+        if bad_index is None:
+            assert scanned == []
+        else:
+            assert scanned[-1] == (listing or ())[bad_index]
+
+
+def _renovate_pattern(pattern: str) -> re.Pattern[str]:
+    assert pattern.startswith("/") and pattern.endswith("/"), pattern
+    return re.compile(pattern[1:-1])
+
+
+def test_renovate_moves_the_headscale_tag_and_digest_together_and_skips_the_placeholder() -> (
+    None
+):
+    config = json.loads((ROOT / "renovate.json").read_text())
+    patterns = config["kubernetes"]["managerFilePatterns"]
+    for manifest in _mock_manifests():
+        assert any(
+            _renovate_pattern(pattern).search(manifest) for pattern in patterns
+        ), manifest
+        # The shared configuration ignores every tests directory unless the manager
+        # sets its own list.
+        assert not any(
+            PurePosixPath(manifest).full_match(pattern)
+            for pattern in config["kubernetes"]["ignorePaths"]
+        ), manifest
+
+    # The images the scan lists: every one but the platform's own placeholder.
+    pinned = mock_tailnet_images()
+    assert len(pinned) == 1
+    pin = re.fullmatch(
+        r"(?P<name>[^:@\s]+):(?P<tag>[^@\s]+)@(?P<digest>sha256:[0-9a-f]{64})",
+        pinned[0],
+    )
+    assert pin is not None, pinned
+    assert pin["name"] == MOCK_HEADSCALE
+
+    # The image is written in the mock's manifest and in the inventory; one rule without a
+    # manager moves both in one branch, which a person merges.
+    headscale = [
+        rule
+        for rule in config["packageRules"]
+        if MOCK_HEADSCALE in rule.get("matchPackageNames", [])
+    ]
+    assert len(headscale) == 1
+    (rule,) = headscale
+    assert rule["matchPackageNames"] == [MOCK_HEADSCALE]
+    assert not {"matchManagers", "matchFileNames", "matchDatasources"} & set(rule)
+    assert rule["groupName"] not in {"third-party-images", "", None}
+    assert rule["automerge"] is False
+    assert rule["pinDigests"] is True
+    assert rule.get("enabled", True) is True
+    assert any("trust block" in note for note in rule["prBodyNotes"])
+    inventory = "charts/image-policy/files/third-party-images.yaml"
+    (regex_manager,) = [
+        manager
+        for manager in config["customManagers"]
+        if any(
+            _renovate_pattern(pattern).search(inventory)
+            for pattern in manager["managerFilePatterns"]
+        )
+    ]
+    assert regex_manager["datasourceTemplate"] == "docker"
+    entry = re.search(
+        rf"- repository: {re.escape(MOCK_HEADSCALE)}\n.*",
+        (ROOT / inventory).read_text(),
+        re.DOTALL,
+    )
+    assert entry is not None
+    extract = re.compile(regex_manager["matchStrings"][0].replace("(?<", "(?P<"))
+    found = extract.match(entry.group(0))
+    assert found is not None
+    assert found["depName"] == MOCK_HEADSCALE
+
+    rules = [
+        rule
+        for rule in config["packageRules"]
+        if rule.get("matchManagers") == ["kubernetes"]
+    ]
+    disabled = [rule for rule in rules if rule.get("enabled") is False]
+    assert len(disabled) == 1
+    assert disabled[0]["matchPackageNames"] == ["ghcr.io/agent-director/**"]
+    assert any(
+        PLACEHOLDER_IMAGE in (ROOT / manifest).read_text()
+        for manifest in _mock_manifests()
+    )
+    name = PLACEHOLDER_IMAGE.split(":", 1)[0]
+    assert fnmatch.fnmatchcase(name, disabled[0]["matchPackageNames"][0]), name
+
+
+def _copy_mock_manifests(directory: Path) -> list[str]:
+    manifests = _mock_manifests()
+    for manifest in manifests:
+        destination = directory / manifest
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / manifest, destination)
+    return manifests
+
+
+def test_kube_linter_needs_the_dangling_policy_annotation_of_the_peer_policy(
+    tmp_path: Path, kube_linter_binary: str
+) -> None:
+    manifests = _copy_mock_manifests(tmp_path)
+    command = [
+        kube_linter_binary,
+        "lint",
+        "--config",
+        str(ROOT / ".kube-linter.yaml"),
+        *manifests,
+    ]
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    peer_path = tmp_path / "tests/integration/tailnet/peer-policy.yaml"
+    peer = yaml.safe_load(peer_path.read_text())
+    assert list(peer["metadata"]["annotations"]) == [
+        "ignore-check.kube-linter.io/dangling-networkpolicy"
+    ]
+    del peer["metadata"]["annotations"]
+    peer_path.write_text(yaml.safe_dump(peer))
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "dangling-networkpolicy" in result.stdout + result.stderr
+
+
+def test_checkov_kubernetes_passes_the_mock_manifests_and_fails_a_privileged_pod(
+    tmp_path: Path,
+) -> None:
+    _prepare_checkov_workspace(tmp_path, ())
+    manifests = _copy_mock_manifests(tmp_path)
+    files = [argument for manifest in manifests for argument in ("-f", manifest)]
+    result, reports = _run_checkov(tmp_path, "kubernetes", *files)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sum(report["summary"]["passed"] for report in reports) > 0
+    assert sum(report["summary"]["failed"] for report in reports) == 0
+    assert sum(report["summary"]["parsing_errors"] for report in reports) == 0
+
+    headscale_path = tmp_path / "tests/integration/tailnet/headscale.yaml"
+    documents = list(yaml.safe_load_all(headscale_path.read_text()))
+    deployment = next(
+        document for document in documents if document["kind"] == "Deployment"
+    )
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    container.setdefault("securityContext", {})["privileged"] = True
+    headscale_path.write_text(yaml.safe_dump_all(documents))
+    violating, violating_reports = _run_checkov(tmp_path, "kubernetes", *files)
+    assert violating.returncode != 0, violating.stdout + violating.stderr
+    failed_check_ids = {
+        check["check_id"]
+        for report in violating_reports
+        for check in report.get("results", {}).get("failed_checks", ())
+    }
+    assert "CKV_K8S_16" in failed_check_ids
+
+
+GO_SUITE = "images/caddy-tailscale/identitytest"
+CADDY_MODULE = "github.com/caddyserver/caddy/v2"
+CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
+
+
+def test_go_is_locked_for_every_platform_and_keeps_its_caches_in_the_workspace() -> (
+    None
+):
+    entry = _assert_mise_tool_locked("go")
+    mise = tomllib.loads((ROOT / "mise.toml").read_text())
+    platforms = {f"platforms.{name}" for name in mise["settings"]["lockfile_platforms"]}
+    assert {key for key in entry if key.startswith("platforms.")} == platforms
+    for platform in platforms:
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", entry[platform]["checksum"])
+    env = mise["env"]
+    assert env["GOTOOLCHAIN"] == "local"
+    assert "-mod=readonly" in env["GOFLAGS"].split()
+    assert env["GOMODCACHE"] == "{{ config_root }}/.cache/go/mod"
+    assert env["GOCACHE"] == "{{ config_root }}/.cache/go/build"
+
+
+def test_the_go_suite_runs_in_nx_without_network_side_effects_or_stale_results() -> (
+    None
+):
+    project = json.loads((ROOT / GO_SUITE / "project.json").read_text())
+    assert project["tags"] == ["scope:infra", "type:tests"]
+    targets = project["targets"]
+    assert targets["lint"]["command"] == f"mise exec -- go -C {GO_SUITE} vet ./..."
+    assert targets["format-check"]["command"] == f"mise exec -- gofmt -d {GO_SUITE}"
+    # The lint target vets the suite; go test would vet every dependency a second time.
+    assert targets["test"]["command"] == (
+        "TS_DISABLE_PORTMAPPER=1 TS_NO_LOGS_NO_SUPPORT=1 "
+        f"mise exec -- go -C {GO_SUITE} test -vet=off -count=1 ./..."
+    )
+    # Run side by side, both would compile the same dependencies.
+    assert targets["test"]["dependsOn"] == ["lint"]
+    toolchain = {
+        "default",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock",
+    }
+    for target in ("lint", "format-check"):
+        assert set(targets[target]["inputs"]) == toolchain, target
+    assert set(targets["test"]["inputs"]) == toolchain | {
+        "{workspaceRoot}/images/caddy-tailscale/Dockerfile",
+        "{workspaceRoot}/charts/platform/**/*",
+    }
+
+
+def test_infra_ci_caches_go_build_results_apart_from_the_shared_cache() -> None:
+    workflow = _workflow("infra-ci.yml")
+    steps = _steps(workflow, "scan-and-lint")
+    go_caches = [
+        step
+        for step in _uses(steps, "actions/cache")
+        if ".cache/go" in step["with"]["path"]
+    ]
+    assert len(go_caches) == 1
+    assert go_caches[0]["with"]["path"] == ".cache/go/build"
+    key = go_caches[0]["with"]["key"]
+    assert f"hashFiles('{GO_SUITE}/go.sum')" in key
+    # The output of a step that is missing or runs later is empty, without an error.
+    assert "steps.go.outputs.version" in key
+    before = steps[: steps.index(go_caches[0])]
+    (version,) = [step for step in before if step.get("id") == "go"]
+    assert "go env GOVERSION" in version["run"]
+
+    # actions/cache restores an entry only for the path list it was saved with.
+    shared = {
+        job: step["with"]["path"]
+        for job, _, step in _cache_steps("infra-ci.yml")
+        if step["with"]["key"].startswith("project-cache-")
+    }
+    assert set(shared) == {"scan-and-lint", "kind-integration"}
+    assert shared["scan-and-lint"] == shared["kind-integration"]
+
+
+def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
+    dockerfile = (ROOT / "images/caddy-tailscale/Dockerfile").read_text()
+    builder = re.search(r"^FROM caddy:(\S+)-builder@sha256:", dockerfile, re.MULTILINE)
+    plugin = re.search(r"^ARG CADDY_TAILSCALE_VERSION=(\S+)$", dockerfile, re.MULTILINE)
+    assert builder is not None and plugin is not None
+    versions = go_suite_versions()
+    assert versions[CADDY_MODULE] == f"v{builder.group(1)}"
+    assert versions[CADDY_PLUGIN_MODULE] == plugin.group(1)
+
+
+BUILD_INFO = (
+    "path\tgithub.com/caddyserver/caddy/v2/cmd/caddy\n"
+    "mod\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:a\n"
+    "dep\tgithub.com/example/other\tv1.0.0\th1:b\n"
+    "=>\tgithub.com/fork/other\tv1.0.1\th1:c\n"
+    "dep\ttailscale.com\tv1.90.0\th1:d\n"
+    "dep\tgithub.com/example/last\tv0.1.0\th1:e\n"
+)
+
+
+def test_replaced_modules_lists_the_dep_lines_that_a_replacement_follows() -> None:
+    assert replaced_modules(BUILD_INFO) == {"github.com/example/other"}
+
+
+@pytest.mark.parametrize("module", [CADDY_MODULE, CADDY_PLUGIN_MODULE, "tailscale.com"])
+def test_replaced_modules_finds_a_replacement_of_a_compared_module(module: str) -> None:
+    build_info = BUILD_INFO + f"dep\t{module}\tv1.2.3\th1:f\n=>\t./local\n"
+    assert module in replaced_modules(build_info)
+
+
+def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
+    config = json.loads((ROOT / "renovate.json").read_text())
+    rules = config["packageRules"]
+    # A security update for one half of a pair is alone in its branch and must still be proposed.
+    assert config["vulnerabilityAlerts"]["minimumGroupSize"] == 1
+
+    def rules_for(name: str) -> list[dict[str, Any]]:
+        return [rule for rule in rules if name in rule.get("matchPackageNames", [])]
+
+    # The image takes tailscale.com from the plugin, so go mod tidy moves it here too.
+    assert "tailscale.com" in go_suite_versions()
+    (tailscale,) = rules_for("tailscale.com")
+    assert tailscale["matchManagers"] == ["gomod"]
+    assert tailscale["enabled"] is False
+
+    def group_of(name: str) -> dict[str, Any]:
+        (rule,) = [rule for rule in rules_for(name) if "groupName" in rule]
+        assert rule["minimumGroupSize"] == 2, name
+        # A manager or file matcher would leave one half of the pair outside the group.
+        assert not {"matchManagers", "matchFileNames", "matchDatasources"} & set(rule)
+        return rule
+
+    plugin = group_of(CADDY_PLUGIN_MODULE)
+    # In go.mod a pseudo-version update has the type digest.
+    assert "matchUpdateTypes" not in plugin
+    # With 'pin', which the shared configuration sets, Renovate skips an outdated pseudo-version.
+    assert plugin["rangeStrategy"] == "replace"
+    cap = _renovate_pattern(plugin["allowedVersions"])
+    assert cap.search(go_suite_versions()[CADDY_PLUGIN_MODULE])
+    assert cap.search("v1.0.0") and not cap.search("v2.0.0")
+
+    caddy = group_of("caddy")
+    assert caddy == group_of(CADDY_MODULE)
+    # A rebuilt builder image changes only its digest and has no counterpart in go.mod.
+    assert set(caddy["matchUpdateTypes"]) == {"major", "minor", "patch"}
+    assert caddy["groupName"] != plugin["groupName"]

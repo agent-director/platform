@@ -74,6 +74,77 @@ matching the API's identity header and RFC 6648 naming conventions. `/api`, `/ap
 `/v1` and `/v1/*` are routed to the API without stripping their paths; remaining
 requests go to the frontend.
 
+Two optional values change how the ingress joins its tailnet and serves it:
+
+- `caddyTailscale.controlUrl` (default empty, which uses Tailscale's own control server)
+  adds `control_url <url>` to the `tailscale` block. Use it to point the ingress at another
+  control server such as Headscale. The value must be an `http://` or `https://` URL with a
+  host, an optional port and an optional path; `http://` is for tests only. The shipped
+  `tailscale-egress` policy allows TCP only to public addresses on port 443, so a control
+  server on a private address or on another port needs its own egress NetworkPolicy. With an
+  `http://` URL that contains a host name, the ingress does not reconnect after the control
+  server restarts; use `https://`, or a private IP address for tests.
+- `caddyTailscale.tls.secretName` (default empty, which keeps the automatic certificate)
+  mounts that Secret read-only at `/etc/caddy/tls` and adds
+  `tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key` as the first directive of the site
+  block. The Secret needs the keys `tls.crt` and `tls.key`. Caddy reads the files at
+  start-up, so a renewed certificate needs a pod restart.
+
+`caddyConfig` is itself a value. Rendering fails when either setting is used and the
+rendered `caddyConfig` lacks its directive or carries a different one. Every mention of
+`control_url` must be the line `control_url <controlUrl>`, so a quoted name or a one-line
+block fails. A line that ends in `\` is joined with the next one first. The exact `tls`
+line above must be present and no other `tls` token followed by an argument may appear; a
+bare `tls` (as in `transport http { tls }`) is allowed. Comment lines do not count and a
+trailing comment after the directive is accepted.
+
+The ingress pod is Ready only once its tailnet listener serves. The startup and readiness
+probes request `/ready` on port 8080, which calls the site through the pod's own tailnet
+node; the liveness probe requests `/health`, so losing the tailnet does not restart a
+running pod. `helm upgrade --wait` therefore fails when the ingress cannot join its
+tailnet, for example because its auth key has expired. A pod gets five minutes to join
+before Kubernetes restarts it, so give `--timeout` at least that long.
+
+Know these limits and requirements when you rely on `/ready` or override `caddyConfig`:
+
+- `/ready` proves that the ingress node joined its tailnet, not that other devices can
+  still reach it. A pod stays Ready when the control server goes away later.
+- `/ready` calls the ingress by its DNS name, so the node must get exactly the name it asks
+  for. While another node of the tailnet has that name, Tailscale gives the new node another
+  one, such as `<name>-1`. The pod then never becomes Ready, or is Ready although the other
+  node answered. `helm uninstall` deletes the volume with the node's state, but by default the
+  node stays in the tailnet: delete it there before you install again. Give each cluster its
+  own `caddyTailscale.hostname`, because the generated name depends only on the namespace and
+  the release.
+- `/ready` does not cover certificates: the ingress is Ready even when it cannot get one
+  or serves one that has expired.
+- `caddyTailscale.tailnet` is required. With an empty value Caddy rejects the site address
+  (`subject does not qualify for certificate`) and exits, so the pod never becomes Ready.
+- An overridden `caddyConfig` must contain the shipped `handle /ready` block, unchanged,
+  inside its `:8080` listener, and must not mention the path `/ready` anywhere else, or
+  rendering fails. Copy the block from `values.yaml`; only white space and whole comment
+  lines may differ. In that listener, put every other `{…}`, a block or a placeholder,
+  after it. The check is this strict because, for example, `respond /ready 200` would make
+  the pod Ready without a tailnet. It finds mistakes, not every bypass: do not let a
+  wildcard, such as `redir https://…` or `rewrite * /health`, answer for `/ready` in that
+  listener.
+- An overridden `caddyConfig` must also contain the line `bind tailscale/<node>` for this
+  pod's node name (`caddyTailscale.hostname`, or the generated name), or rendering fails:
+  a site that binds another node is never served where `/ready` calls it.
+- An override with `auto_https disable_redirects` closes port 80, which `/ready` calls, so
+  the pod never becomes Ready.
+
+Upgrade note: an installation that sets its own `caddyConfig` fails to upgrade with one of
+the errors above until the override has the `/ready` block and the `bind` line; add them,
+then upgrade again. `helm upgrade --reuse-values` from an earlier chart version fails the
+schema check for every installation, because it uses that version's default values, which
+lack the required `caddyTailscale.controlUrl` and `caddyTailscale.tls`. Use
+`--reset-then-reuse-values` (Helm 3.14 or later) or pass a values file instead.
+
+A change to `adminAllowlist` restarts the `unified-api` pods through the
+`checksum/admin-allowlist` annotation, because a running API otherwise picks up the new
+list only after the volume sync and its 300 s cache.
+
 The Coraza WAF enforces the OWASP Core Rule Set using the upstream recommended
 configuration, with these differences:
 

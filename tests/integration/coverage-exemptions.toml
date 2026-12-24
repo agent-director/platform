@@ -1,0 +1,50 @@
+# Images and chart objects the integration profile is allowed not to cover.
+# `owner` is the open ROADMAP item that removes the entry. `release.py exercised`
+# fails on an image that did not run and is not listed here, and on a listed image
+# that did run. `tests/unit/test_integration_coverage.py` fails on an object that a chart
+# deploys by default and the integration profile does not, unless it is listed here, and
+# on a listed object that the profile does deploy or that no chart deploys any more.
+
+[[image]]
+name = "mcp-server"
+reason = "the chart has no workload that runs this image"
+owner = "3.4"
+
+[[image]]
+name = "relay"
+reason = "the chart has no workload that runs this image"
+owner = "3.4"
+
+[[image]]
+name = "sandbox"
+reason = "the chart has no workload that runs this image"
+owner = "2.1"
+
+[[image]]
+name = "vikunja"
+reason = "no workload until the task tracker chart lands"
+owner = "0.12"
+
+[[object]]
+kind = "Namespace"
+name = "openshift-sandboxed-containers-operator"
+reason = "kind nodes cannot run Kata, which this operator installs on OpenShift"
+owner = "2.1"
+
+[[object]]
+kind = "OperatorGroup"
+name = "openshift-sandboxed-containers-operator"
+reason = "kind nodes cannot run Kata, which this operator installs on OpenShift"
+owner = "2.1"
+
+[[object]]
+kind = "Subscription"
+name = "sandboxed-containers-operator"
+reason = "kind nodes cannot run Kata, which this operator installs on OpenShift"
+owner = "2.1"
+
+[[object]]
+kind = "KataConfig"
+name = "cluster-kataconfig"
+reason = "kind nodes cannot run Kata, which this operator installs on OpenShift"
+owner = "2.1"

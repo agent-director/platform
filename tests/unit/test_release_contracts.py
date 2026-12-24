@@ -343,7 +343,15 @@ def test_workflow_discovery_finds_the_image_pipeline() -> None:
     assert REQUIRED_WORKFLOWS <= names
 
 
-@pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
+# This workflow pushes a branch with the token that its checkout stores.
+STORES_CREDENTIALS = "update-schemas.yml"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [path for path in discover(("*.yml", "*.yaml")) if path.name != STORES_CREDENTIALS],
+    ids=lambda p: p.name,
+)
 def test_checkouts_do_not_persist_credentials(path: Path) -> None:
     checkouts = [s for s in workflow_steps(path) if uses_action(s, "actions/checkout@")]
     assert [
@@ -351,6 +359,39 @@ def test_checkouts_do_not_persist_credentials(path: Path) -> None:
         for s in checkouts
         if s.get("with", {}).get("persist-credentials") is not False
     ] == []
+
+
+def integration_steps() -> dict[tuple[str, str], dict[str, Any]]:
+    """Every workflow step that runs the integration suite, by workflow and step name."""
+    return {
+        (path.name, step["name"]): step
+        for path in discover(("*.yml", "*.yaml"))
+        for step in workflow_steps(path)
+        if "test-integration" in step.get("run", "")
+    }
+
+
+def test_every_workflow_runs_the_integration_suite_on_the_production_profile() -> None:
+    """The coverage guard renders what these steps deploy, so they must not differ from it."""
+    steps = integration_steps()
+    assert {workflow for workflow, _ in steps} == {
+        "infra-ci.yml",
+        "release-promote.yml",
+    }
+    for where, step in steps.items():
+        # A variable on make's command line would win over the environment.
+        assert step["run"] == "make test-integration", where
+        # Set in the step, because $GITHUB_ENV of an earlier step would win over the job.
+        assert step.get("env", {}).get("PROFILE") == "full", where
+    for workflow in {workflow for workflow, _ in steps}:
+        # Extra values would change the deployment without the guard's knowledge.
+        text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+        assert re.findall(r"\b(?:DEPLOY|SUBSTRATE)_VALUES\b", text) == [], workflow
+    # The Makefile may only mention the option in its help: any assignment or export would
+    # reach deploy.sh.
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    makefile = makefile.replace("[DEPLOY_VALUES=<yaml>]", "")
+    assert re.findall(r"\b(?:DEPLOY|SUBSTRATE)_VALUES\b", makefile) == []
 
 
 @pytest.mark.parametrize("path", discover(MISE_WORKFLOWS), ids=lambda p: p.name)
@@ -1793,7 +1834,8 @@ def test_integration_records_what_ran_in_every_mode(harness: ScriptHarness) -> N
     assert (
         f"--node-images {records}/node-images-owned-unit-control-plane.json" in command
     )
-    assert "--extra-image ghcr.io/agent-director/caddy-tailscale:local" in command
+    assert "--exemptions tests/integration/coverage-exemptions.toml" in command
+    assert "--ignore-namespace mock-tailnet" in command
     assert "--expected" not in command
 
 
@@ -2035,7 +2077,7 @@ def test_release_verify_logs_in_to_the_registry_with_a_variable_deploy_does_not_
         assert "secrets." not in dump, step["name"]
     # Release-tree scripts see only what the suite needs.
     after = steps[VERIFY_STEPS.index("Checkout the release commit") :]
-    allowed = {"IMAGE_SOURCE", "IMAGE_DIGESTS_FILE", "IMAGE_TAG"}
+    allowed = {"IMAGE_SOURCE", "IMAGE_DIGESTS_FILE", "IMAGE_TAG", "PROFILE"}
     assert [s["name"] for s in after if not set(s.get("env", {})) <= allowed] == []
 
 
@@ -2185,6 +2227,7 @@ def test_release_verify_runs_the_suite_on_the_registry_digests() -> None:
         "IMAGE_SOURCE": "registry",
         "IMAGE_DIGESTS_FILE": "${{ github.workspace }}/digests.tsv",
         "IMAGE_TAG": RESOLVED_VERSION,
+        "PROFILE": "full",
     }
     assert (suite["run"], suite["working-directory"]) == (
         "make test-integration",

@@ -1,0 +1,69 @@
+# Every client of the mock tailnet: one listener per identity in tools/scripts/mock_tailnet.py.
+{
+	admin off
+	auto_https off
+	tailscale {
+		# Without it the nodes would try to join Tailscale's own control server.
+		control_url http://10.96.0.80:8080
+		admin {
+			auth_key {env.KEY_ADMIN}
+		}
+		member {
+			auth_key {env.KEY_MEMBER}
+		}
+		outsider {
+			auth_key {env.KEY_OUTSIDER}
+		}
+		tagged {
+			auth_key {env.KEY_TAGGED}
+		}
+	}
+}
+
+# Request headers pass through unchanged, so a test can send forged Tailscale-* headers.
+(ingress_as) {
+	reverse_proxy https://ingress.kind.test.ts.net:443 {
+		header_up Host ingress.kind.test.ts.net
+		transport tailscale {args[0]}
+	}
+}
+
+http://:9001 {
+	import ingress_as admin
+}
+
+http://:9002 {
+	import ingress_as member
+}
+
+http://:9003 {
+	import ingress_as outsider
+}
+
+http://:9004 {
+	import ingress_as tagged
+}
+
+# Straight to the API, around the ingress. The API's NetworkPolicy must block it. Every request dials
+# anew, because a connection that is already open can outlive a change of the policy.
+http://:9005 {
+	reverse_proxy {$API_ADDRESS} {
+		transport http {
+			dial_timeout 5s
+			keepalive off
+		}
+	}
+}
+
+# Straight to the control server: shows that this pod can reach other pods at all.
+http://:9006 {
+	reverse_proxy headscale.mock-tailnet.svc.cluster.local:8080 {
+		transport http {
+			dial_timeout 5s
+		}
+	}
+}
+
+http://:8080 {
+	respond /health 200
+}

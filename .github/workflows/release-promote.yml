@@ -337,6 +337,7 @@ jobs:
           IMAGE_SOURCE: registry
           IMAGE_DIGESTS_FILE: ${{ github.workspace }}/digests.tsv
           IMAGE_TAG: ${{ needs.resolve.outputs.version }}
+          PROFILE: full
         run: make test-integration
 
       # The record is written by release-tree code. upload-artifact skips hidden

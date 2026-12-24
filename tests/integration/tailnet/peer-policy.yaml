@@ -1,0 +1,45 @@
+# Adds the mock's private addresses to what the chart's own ingress policy allows.
+# tools/scripts/mock_tailnet.py sets the namespace and the instance label of the release.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock-tailnet-peer
+  namespace: platform
+  annotations:
+    ignore-check.kube-linter.io/dangling-networkpolicy: "Selects the ingress pod, which the platform chart deploys."
+spec:
+  podSelector:
+    matchLabels:
+      app: caddy-tailscale
+      app.kubernetes.io/instance: platform
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mock-tailnet
+          podSelector:
+            matchLabels:
+              app: tailnet-client
+      ports:
+        - protocol: UDP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mock-tailnet
+          podSelector:
+            matchLabels:
+              app: headscale
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mock-tailnet
+          podSelector:
+            matchLabels:
+              app: tailnet-client
+      ports:
+        - protocol: UDP

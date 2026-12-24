@@ -214,6 +214,7 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
         "charts": REPO_ROOT / "charts/project.json",
         "scripts": REPO_ROOT / "tools/scripts/project.json",
         "repo-tests": REPO_ROOT / "tests/project.json",
+        "caddy-plugin": REPO_ROOT / "images/caddy-tailscale/identitytest/project.json",
     }
     projects = {
         name: json.loads(path.read_text(encoding="utf-8"))
@@ -228,6 +229,9 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     assert set(projects["contracts"]["targets"]) >= {"lint", "typecheck", "test"}
     assert set(projects["scripts"]["targets"]) >= {"lint", "typecheck"}
     assert set(projects["repo-tests"]["targets"]) >= {"lint", "typecheck", "test"}
+    # The Go suite renders the platform chart, so a chart change affects it.
+    assert projects["caddy-plugin"].get("implicitDependencies") == ["charts"]
+    assert set(projects["caddy-plugin"]["targets"]) == {"lint", "format-check", "test"}
 
 
 def _msw_routes() -> list[tuple[str, str]]:

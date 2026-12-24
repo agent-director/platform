@@ -139,6 +139,12 @@ def version_argument(text: str) -> str:
     return text
 
 
+def nonempty_argument(text: str) -> str:
+    if not text:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return text
+
+
 # --- Sources and versions ---------------------------------------------------
 
 
@@ -655,14 +661,22 @@ def declared_images(pod: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def started_images(pods: dict[str, Any]) -> list[tuple[str, str]]:
-    """``(image, imageID)`` of every container and init container that has started.
+def is_working(container: dict[str, Any]) -> bool:
+    """Whether a container status shows a container that runs or that succeeded."""
+    state = as_object(container.get("state"))
+    return "running" in state or as_object(state.get("terminated")).get("exitCode") == 0
+
+
+def started_images(pods: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    """``(image, imageID, working)`` of every container and init container that started.
+
+    A container that started but failed, for example in a crash loop, is not working.
 
     containerd reports an image that has lost its tag by its image ID, so a status
     ``image`` that is an ID is replaced by the image the spec declares for that
     container. Any other status image is taken as reported.
     """
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, str, bool]] = []
     for pod in as_objects(pods.get("items")):
         status = as_object(pod.get("status"))
         declared = declared_images(pod)
@@ -674,7 +688,7 @@ def started_images(pods: dict[str, Any]) -> list[tuple[str, str]]:
                 image = as_text(container.get("image"))
                 if DIGEST.fullmatch(image):
                     image = declared.get(as_text(container.get("name")), image)
-                found.append((image, image_id))
+                found.append((image, image_id, is_working(container)))
     return found
 
 
@@ -714,6 +728,95 @@ def read_expected_digests(path: Path) -> dict[str, str]:
             raise ReleaseError(f"{path}: invalid or duplicate line {line!r}")
         expected[name] = digest
     return expected
+
+
+OWNER = re.compile(r"[0-9]+\.[0-9]+[a-z]?")
+
+
+@dataclass(frozen=True)
+class ImageExemption:
+    name: str
+    reason: str
+    owner: str
+
+
+@dataclass(frozen=True)
+class ObjectExemption:
+    kind: str
+    name: str
+    reason: str
+    owner: str
+
+
+@dataclass(frozen=True)
+class Exemptions:
+    images: tuple[ImageExemption, ...]
+    objects: tuple[ObjectExemption, ...]
+
+
+def exemption_entries(
+    path: Path, data: dict[str, Any], table: str, fields: tuple[str, ...]
+) -> list[dict[str, str]]:
+    """The ``[[table]]`` entries of an exemption file, each with exactly ``fields``.
+
+    Every field is a non-empty single-line string; ``owner`` is a roadmap item id.
+    """
+    value = data.get(table, [])
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ReleaseError(f"{path}: {table} must be an array of tables ([[{table}]])")
+    entries: list[dict[str, str]] = []
+    for index, item in enumerate(as_objects(value), start=1):
+        where = f"{path}: [[{table}]] #{index}"
+        for field in fields:
+            if field not in item:
+                raise ReleaseError(f"{where}: missing {field}")
+        for key in item:
+            if key not in fields:
+                raise ReleaseError(f"{where}: unknown field {one_line(key)}")
+        for field in fields:
+            text = item[field]
+            if not isinstance(text, str) or not text.strip() or one_line(text) != text:
+                raise ReleaseError(f"{where}: {field} must be one line of text")
+        if OWNER.fullmatch(item["owner"]) is None:
+            raise ReleaseError(
+                f"{where}: owner {one_line(item['owner'])!r} is not a roadmap item id"
+            )
+        entries.append({field: item[field] for field in fields})
+    return entries
+
+
+def read_exemptions(path: Path) -> Exemptions:
+    """Read and validate the integration coverage exemptions.
+
+    ``[[image]]`` entries (``name``, ``reason``, ``owner``) name images that no
+    integration pod runs; ``[[object]]`` entries (``kind``, ``name``, ``reason``,
+    ``owner``) name chart objects that the integration profile does not render.
+    """
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ReleaseError(f"{path}: {one_line(str(error))}") from error
+    for key in data:
+        if key not in ("image", "object"):
+            raise ReleaseError(f"{path}: unknown table {one_line(key)}")
+    images = [
+        ImageExemption(**entry)
+        for entry in exemption_entries(path, data, "image", ("name", "reason", "owner"))
+    ]
+    objects = [
+        ObjectExemption(**entry)
+        for entry in exemption_entries(
+            path, data, "object", ("kind", "name", "reason", "owner")
+        )
+    ]
+    for image in images:
+        if images_module().IMAGE_NAME.fullmatch(image.name) is None:
+            raise ReleaseError(f"{path}: {one_line(image.name)!r} is not an image name")
+    if len({image.name for image in images}) != len(images):
+        raise ReleaseError(f"{path}: an image is exempt twice")
+    if len({(item.kind, item.name) for item in objects}) != len(objects):
+        raise ReleaseError(f"{path}: an object is exempt twice")
+    return Exemptions(tuple(images), tuple(objects))
 
 
 # --- Images and attestations ---------------------------------------------------
@@ -2013,12 +2116,32 @@ def command_build_matrix(args: argparse.Namespace, root: Path, runner: Runner) -
     return 0
 
 
+def without_ignored_namespaces(
+    pods: dict[str, Any], ignored: Sequence[str]
+) -> dict[str, Any]:
+    """``pods`` without the pods of an ignored namespace; a pod without one is kept."""
+    kept = [
+        pod
+        for pod in as_objects(pods.get("items"))
+        if as_text(as_object(pod.get("metadata")).get("namespace")) not in ignored
+    ]
+    return {**pods, "items": kept}
+
+
 def command_exercised(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    exemptions = read_exemptions(args.exemptions) if args.exemptions else None
     names = [image["name"] for image in images_at(WorkingTree(root))]
+    if exemptions is not None:
+        for exempt in exemptions.images:
+            if exempt.name not in names:
+                raise ReleaseError(f"{args.exemptions}: {exempt.name} is not an image")
     expected = read_expected_digests(args.expected) if args.expected else None
     config_digests = node_config_digests(args.node_images)
+    pods = without_ignored_namespaces(
+        read_json_object(args.pods), args.ignore_namespace
+    )
     exercised: set[str] = set()
-    for image, image_id in started_images(read_json_object(args.pods)):
+    for image, image_id, working in started_images(pods):
         name = image_name(image)
         if name is None or name not in names:
             continue
@@ -2032,17 +2155,26 @@ def command_exercised(args: argparse.Namespace, root: Path, runner: Runner) -> i
                 raise ReleaseError(
                     f"{name}: running image {config} is not the expected {expected[name]}"
                 )
-        exercised.add(name)
-    # Checked before the extra images, which would hide a broken pod mapping: the
-    # caller always passes one, and no pod would then reach the digest comparison.
+        # A failed container's image is compared above, but it did not do its work.
+        if working:
+            exercised.add(name)
     if not exercised:
         raise ReleaseError("no first-party image ran")
-    for reference in args.extra_image:
-        name = image_name(reference)
-        if name is not None and name in names:
-            exercised.add(name)
     for name in names:
         print(f"{name}\t{'exercised' if name in exercised else 'not-exercised'}")
+    if exemptions is not None:
+        exempt_names = {exempt.name for exempt in exemptions.images}
+        problems = [
+            f"{name} did not run successfully and is not exempt"
+            for name in names
+            if name not in exercised and name not in exempt_names
+        ] + [
+            f"{name} ran, so remove the exemption"
+            for name in names
+            if name in exercised and name in exempt_names
+        ]
+        if problems:
+            raise ReleaseError("; ".join(problems))
     return 0
 
 
@@ -2280,10 +2412,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="name<TAB>config digest lines; a running image must match",
     )
     exercised.add_argument(
-        "--extra-image",
+        "--exemptions",
+        type=Path,
+        help="TOML of images allowed not to run; fail on any other image that did not "
+        "run, and on an exempt image that did",
+    )
+    exercised.add_argument(
+        "--ignore-namespace",
         action="append",
         default=[],
-        help="an image the tests use outside the cluster; repeatable",
+        type=nonempty_argument,
+        help="do not count the pods of this namespace; repeatable",
     )
     exercised.set_defaults(run=command_exercised)
 

@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -1703,8 +1703,16 @@ def exercised_root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def container(image: str, image_id: str) -> dict[str, str]:
-    return {"name": "c", "image": image, "imageID": image_id}
+RUNNING = {"running": {"startedAt": "2026-12-21T00:00:00Z"}}
+SUCCEEDED = {"terminated": {"exitCode": 0, "reason": "Completed"}}
+FAILED = {"terminated": {"exitCode": 1, "reason": "Error"}}
+CRASH_LOOP = {"waiting": {"reason": "CrashLoopBackOff"}}
+
+
+def container(
+    image: str, image_id: str, state: dict[str, Any] = RUNNING
+) -> dict[str, Any]:
+    return {"name": "c", "image": image, "imageID": image_id, "state": state}
 
 
 def write_json(root: Path, name: str, data: object) -> Path:
@@ -1712,16 +1720,29 @@ def write_json(root: Path, name: str, data: object) -> Path:
     return root / name
 
 
+def pod_in(
+    namespace: str | None,
+    containers: Sequence[dict[str, Any]],
+    init_containers: Sequence[dict[str, Any]] = (),
+) -> dict[str, object]:
+    pod: dict[str, object] = {
+        "status": {
+            "containerStatuses": list(containers),
+            "initContainerStatuses": list(init_containers),
+        }
+    }
+    if namespace is not None:
+        pod["metadata"] = {"namespace": namespace}
+    return pod
+
+
 def write_pods(
     root: Path,
-    containers: Sequence[dict[str, str]],
-    init_containers: Sequence[dict[str, str]] = (),
+    containers: Sequence[dict[str, Any]],
+    init_containers: Sequence[dict[str, Any]] = (),
 ) -> Path:
-    status = {
-        "containerStatuses": list(containers),
-        "initContainerStatuses": list(init_containers),
-    }
-    return write_json(root, "pods.json", {"items": [{"status": status}]})
+    pod = pod_in(None, containers, init_containers)
+    return write_json(root, "pods.json", {"items": [pod]})
 
 
 def write_node(
@@ -1746,15 +1767,18 @@ def run_exercised(
     pods: Path,
     *nodes: Path,
     expected: Path | None = None,
-    extra: Sequence[str] = (),
+    exemptions: Path | None = None,
+    ignore: Sequence[str] = (),
 ) -> tuple[int, dict[str, str], str]:
     argv = ["exercised", "--pods", str(pods)]
     for node in nodes:
         argv += ["--node-images", str(node)]
     if expected is not None:
         argv += ["--expected", str(expected)]
-    for image in extra:
-        argv += ["--extra-image", image]
+    if exemptions is not None:
+        argv += ["--exemptions", str(exemptions)]
+    for namespace in ignore:
+        argv += ["--ignore-namespace", namespace]
     capsys.readouterr()
     code = release.main(argv, root=root)
     captured = capsys.readouterr()
@@ -1875,15 +1899,57 @@ def test_exercised_skips_a_container_that_has_not_started(
     assert (rows["ateapi"], rows["relay"]) == ("not-exercised", "exercised")
 
 
-def test_exercised_counts_a_started_init_container(
+@pytest.mark.parametrize("init", [False, True])
+@pytest.mark.parametrize(
+    ("state", "record"),
+    [
+        (RUNNING, "exercised"),
+        (SUCCEEDED, "exercised"),
+        (FAILED, "not-exercised"),
+        (CRASH_LOOP, "not-exercised"),
+        ({}, "not-exercised"),
+    ],
+)
+def test_exercised_counts_a_container_that_runs_or_succeeded(
+    exercised_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    state: dict[str, Any],
+    record: str,
+    init: bool,
+) -> None:
+    """Jobs and init containers have ended by the time the pods are recorded."""
+    api = container(f"{REGISTRY}/unified-api:0.0.1", IMPORT_ID, state)
+    ateapi = container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)
+    if init:
+        pods = write_pods(exercised_root, [ateapi], [api])
+    else:
+        pods = write_pods(exercised_root, [ateapi, api])
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert (code, rows["unified-api"]) == (0, record)
+
+
+def test_exercised_compares_the_image_of_a_container_in_a_crash_loop(
     exercised_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pods = write_pods(
-        exercised_root, [], [container(f"{REGISTRY}/unified-api:0.0.1", IMPORT_ID)]
+        exercised_root,
+        [
+            container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID),
+            container(f"{REGISTRY}/relay:0.0.1", digest_of("7"), CRASH_LOOP),
+        ],
     )
-    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
-    code, rows, _ = run_exercised(exercised_root, capsys, pods, node)
-    assert (code, rows["unified-api"]) == (0, "exercised")
+    node = write_node(
+        exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID]), (digest_of("7"), [])]
+    )
+    expected = write_expected(
+        exercised_root, ateapi=ATEAPI_CONFIG, relay=digest_of("c")
+    )
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected
+    )
+    assert (code, rows) == (1, {})
+    assert err.startswith("release: relay: running image ")
 
 
 @pytest.mark.parametrize(
@@ -1930,40 +1996,338 @@ def test_exercised_ignores_images_that_are_not_first_party_definitions(
     assert [name for name, state in rows.items() if state == "exercised"] == ["relay"]
 
 
-def test_exercised_marks_extra_images_without_looking_at_pods(
+@pytest.mark.parametrize("with_pods", [True, False])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_exercised_fails_when_no_pod_ran_a_first_party_image(
+    exercised_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    with_pods: bool,
+    ignored: bool,
+) -> None:
+    containers = [container("docker.io/library/postgres:18", IMPORT_ID)]
+    if ignored:
+        # Pods of an ignored namespace do not count, so a broken mapping stays visible.
+        pod = pod_in("mock-tailnet", [container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)])
+        pods = write_json(exercised_root, "pods.json", {"items": [pod]})
+    else:
+        pods = write_pods(exercised_root, containers if with_pods else [])
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, ignore=["mock-tailnet"] if ignored else ()
+    )
+    assert (code, rows) == (1, {})
+    assert err.startswith("release: no first-party image ran")
+
+
+# --- exercised: exemptions and ignored namespaces ---------------------------------
+
+ALL_BUT_ATEAPI = """\
+[[image]]
+name = "caddy-tailscale"
+reason = "no pod ran it"
+owner = "1.2"
+
+[[image]]
+name = "relay"
+reason = "no pod ran it"
+owner = "3.4"
+
+[[image]]
+name = "unified-api"
+reason = "no pod ran it"
+owner = "1.2a"
+"""
+
+
+def write_exemptions(root: Path, text: str = ALL_BUT_ATEAPI) -> Path:
+    write(root, "exemptions.toml", text)
+    return root / "exemptions.toml"
+
+
+def test_exercised_with_exemptions_prints_the_same_tsv_and_exits_0(
     exercised_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pods, node, expected = ateapi_run(exercised_root)
+    exemptions = write_exemptions(exercised_root)
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected, exemptions=exemptions
+    )
+    assert (code, err) == (0, "")
+    assert list(rows.items()) == [
+        ("ateapi", "exercised"),
+        ("caddy-tailscale", "not-exercised"),
+        ("relay", "not-exercised"),
+        ("unified-api", "not-exercised"),
+    ]
+
+
+def test_exercised_fails_for_an_image_that_neither_ran_nor_is_exempt(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    only_two = ALL_BUT_ATEAPI.split('[[image]]\nname = "unified-api"')[0]
+    exemptions = write_exemptions(exercised_root, only_two)
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected, exemptions=exemptions
+    )
+    assert code == 1
+    # The release notes read the record, so it is printed in full before the failure.
+    assert rows["unified-api"] == "not-exercised"
+    assert len(rows) == 4
+    assert err == ("release: unified-api did not run successfully and is not exempt\n")
+
+
+def test_exercised_fails_for_an_exempt_image_that_ran(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    exemptions = write_exemptions(
+        exercised_root,
+        ALL_BUT_ATEAPI
+        + '\n[[image]]\nname = "ateapi"\nreason = "ran"\nowner = "1.1"\n',
+    )
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected, exemptions=exemptions
+    )
+    assert code == 1
+    assert rows["ateapi"] == "exercised"
+    assert "ateapi" in err
+    assert "remove the exemption" in err
+    assert err.count("\n") == 1
+
+
+def test_exercised_reports_every_gap_and_every_stale_exemption(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    exemptions = write_exemptions(
+        exercised_root,
+        '[[image]]\nname = "ateapi"\nreason = "ran"\nowner = "1.1"\n',
+    )
+    code, _, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected, exemptions=exemptions
+    )
+    assert code == 1
+    for name in ("ateapi", "caddy-tailscale", "relay", "unified-api"):
+        assert name in err
+
+
+def test_exercised_rejects_an_exemption_for_an_unknown_image(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pods, node, expected = ateapi_run(exercised_root)
+    exemptions = write_exemptions(
+        exercised_root,
+        ALL_BUT_ATEAPI
+        + '\n[[image]]\nname = "vikunja"\nreason = "x"\nowner = "0.12"\n',
+    )
+    code, rows, err = run_exercised(
+        exercised_root, capsys, pods, node, expected=expected, exemptions=exemptions
+    )
+    assert (code, rows) == (1, {})
+    assert "vikunja" in err
+    assert err.count("\n") == 1
+
+
+def test_exercised_ignores_pods_of_an_ignored_namespace_only(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caddy = container(f"{REGISTRY}/caddy-tailscale:0.0.1", IMPORT_ID)
+    ateapi = container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)
+    relay = container(f"{REGISTRY}/relay:0.0.1", IMPORT_ID)
+    unified = container(f"{REGISTRY}/unified-api:0.0.1", IMPORT_ID)
+    pods = write_json(
+        exercised_root,
+        "pods.json",
+        {
+            "items": [
+                pod_in("mock-tailnet", [caddy], [relay]),
+                pod_in("platform", [ateapi]),
+                pod_in(None, [unified]),
+                {"metadata": None, "status": pod_in(None, [])["status"]},
+            ]
+        },
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
     code, rows, _ = run_exercised(
+        exercised_root, capsys, pods, node, ignore=["mock-tailnet"]
+    )
+    assert code == 0
+    assert rows == {
+        "ateapi": "exercised",
+        "caddy-tailscale": "not-exercised",
+        "relay": "not-exercised",
+        "unified-api": "exercised",
+    }
+
+
+def test_exercised_counts_every_namespace_when_none_is_ignored(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caddy = container(f"{REGISTRY}/caddy-tailscale:0.0.1", IMPORT_ID)
+    ateapi = container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)
+    pods = write_json(
+        exercised_root,
+        "pods.json",
+        {"items": [pod_in("mock-tailnet", [caddy]), pod_in("platform", [ateapi])]},
+    )
+    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
+    _, rows, _ = run_exercised(exercised_root, capsys, pods, node)
+    assert rows["caddy-tailscale"] == "exercised"
+
+
+def test_exercised_ignores_namespaces_before_the_expected_digest_check(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An ignored pod's image has no expected digest and is on no node: it is skipped,
+    # not compared.
+    ignored = pod_in(
+        "mock-tailnet", [container(f"{REGISTRY}/relay:0.0.1", "x@sha256:1")]
+    )
+    real = pod_in("platform", [container(f"{REGISTRY}/ateapi:0.0.1", IMPORT_ID)])
+    pods = write_json(exercised_root, "pods.json", {"items": [ignored, real]})
+    node = write_node(exercised_root, [(ATEAPI_CONFIG, [IMPORT_ID])])
+    expected = write_expected(exercised_root, ateapi=ATEAPI_CONFIG)
+    code, rows, err = run_exercised(
         exercised_root,
         capsys,
         pods,
         node,
         expected=expected,
-        extra=[f"{REGISTRY}/caddy-tailscale:0.0.1", "docker.io/library/postgres:18"],
+        ignore=["mock-tailnet"],
     )
-    assert code == 0
-    assert rows["caddy-tailscale"] == "exercised"
+    assert (code, err) == (0, "")
     assert rows["relay"] == "not-exercised"
 
 
-@pytest.mark.parametrize("with_pods", [True, False])
-@pytest.mark.parametrize(
-    "extra", ["docker.io/library/postgres:18", f"{REGISTRY}/caddy-tailscale:0.0.1"]
-)
-def test_exercised_fails_when_no_pod_ran_a_first_party_image(
-    exercised_root: Path,
-    capsys: pytest.CaptureFixture[str],
-    with_pods: bool,
-    extra: str,
+def test_exercised_rejects_an_empty_ignored_namespace(
+    exercised_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The caller always passes the caddy image, so it must not hide a broken mapping.
-    containers = [container("docker.io/library/postgres:18", IMPORT_ID)]
-    pods = write_pods(exercised_root, containers if with_pods else [])
-    node = write_node(exercised_root, [(digest_of("f"), [IMPORT_ID])])
-    code, rows, err = run_exercised(exercised_root, capsys, pods, node, extra=[extra])
-    assert (code, rows) == (1, {})
-    assert err.startswith("release: no first-party image ran")
+    pods, node, _ = ateapi_run(exercised_root)
+    with pytest.raises(SystemExit) as raised:
+        run_exercised(exercised_root, capsys, pods, node, ignore=[""])
+    assert raised.value.code == 2
+
+
+# --- exemption file ---------------------------------------------------------------
+
+VALID_IMAGE = 'name = "relay"\nreason = "never ran"\nowner = "3.4"\n'
+VALID_OBJECT = (
+    'kind = "KataConfig"\nname = "default"\nreason = "kind cannot run Kata"\n'
+    'owner = "2.1"\n'
+)
+
+
+def test_read_exemptions_reads_both_tables(tmp_path: Path) -> None:
+    path = write_exemptions(
+        tmp_path, f"[[image]]\n{VALID_IMAGE}\n[[object]]\n{VALID_OBJECT}"
+    )
+    exemptions = release.read_exemptions(path)
+    assert exemptions.images == (release.ImageExemption("relay", "never ran", "3.4"),)
+    assert exemptions.objects == (
+        release.ObjectExemption("KataConfig", "default", "kind cannot run Kata", "2.1"),
+    )
+
+
+def test_read_exemptions_accepts_an_empty_file(tmp_path: Path) -> None:
+    exemptions = release.read_exemptions(write_exemptions(tmp_path, ""))
+    assert (exemptions.images, exemptions.objects) == ((), ())
+
+
+@pytest.mark.parametrize("owner", ["0.1", "3.4", "10.12", "1.2a", "0.12b"])
+def test_read_exemptions_accepts_a_roadmap_owner(tmp_path: Path, owner: str) -> None:
+    text = f'[[image]]\nname = "relay"\nreason = "r"\nowner = "{owner}"\n'
+    path = write_exemptions(tmp_path, text)
+    assert release.read_exemptions(path).images[0].owner == owner
+
+
+@pytest.mark.parametrize(
+    "owner", ["", "3", "3.", ".4", "3.4.1", "3.4ab", "3.4A", "v3.4", "3.4\\n", " 3.4"]
+)
+@pytest.mark.parametrize("table", ["image", "object"])
+def test_read_exemptions_rejects_a_bad_owner(
+    tmp_path: Path, table: str, owner: str
+) -> None:
+    body = VALID_IMAGE if table == "image" else VALID_OBJECT
+    text = f"[[{table}]]\n" + re.sub(
+        r'owner = ".*"', lambda _: f'owner = "{owner}"', body
+    )
+    with pytest.raises(release.ReleaseError, match="owner"):
+        release.read_exemptions(write_exemptions(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    ("table", "field"),
+    [
+        ("image", "name"),
+        ("image", "reason"),
+        ("image", "owner"),
+        ("object", "kind"),
+        ("object", "name"),
+        ("object", "reason"),
+        ("object", "owner"),
+    ],
+)
+def test_read_exemptions_rejects_a_missing_field(
+    tmp_path: Path, table: str, field: str
+) -> None:
+    body = VALID_IMAGE if table == "image" else VALID_OBJECT
+    text = f"[[{table}]]\n" + "".join(
+        line + "\n" for line in body.splitlines() if not line.startswith(f"{field} =")
+    )
+    with pytest.raises(release.ReleaseError, match=f"{table}.*{field}"):
+        release.read_exemptions(write_exemptions(tmp_path, text))
+
+
+@pytest.mark.parametrize("table", ["image", "object"])
+@pytest.mark.parametrize("value", ['""', '"  "', "1", "true", '"two\\nlines"'])
+def test_read_exemptions_rejects_a_reason_that_is_not_one_line_of_text(
+    tmp_path: Path, table: str, value: str
+) -> None:
+    body = VALID_IMAGE if table == "image" else VALID_OBJECT
+    text = f"[[{table}]]\n" + re.sub(
+        r"reason = .*", lambda _: f"reason = {value}", body
+    )
+    with pytest.raises(release.ReleaseError, match="reason"):
+        release.read_exemptions(write_exemptions(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "image = 1\n",
+        "[image]\nname = 'relay'\n",
+        f"[[image]]\n{VALID_IMAGE}extra = 'x'\n",
+        f"[[object]]\n{VALID_OBJECT}extra = 'x'\n",
+        f"[[image]]\n{VALID_IMAGE}\n[[image]]\n{VALID_IMAGE}",
+        f"[[object]]\n{VALID_OBJECT}\n[[object]]\n{VALID_OBJECT}",
+        f"[[image]]\n{VALID_IMAGE}\n[other]\nx = 1\n",
+        "[[image]]\nname = 'Bad_Name'\nreason = 'r'\nowner = '1.1'\n",
+        "[[image]]\nname = 'relay'\nreason = 'r'\nowner = '1.1'\nname = 'x'\n",
+        "not toml {",
+    ],
+)
+def test_read_exemptions_rejects_a_malformed_file(tmp_path: Path, text: str) -> None:
+    with pytest.raises(release.ReleaseError):
+        release.read_exemptions(write_exemptions(tmp_path, text))
+
+
+def test_read_exemptions_rejects_a_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(release.ReleaseError, match="none.toml"):
+        release.read_exemptions(tmp_path / "none.toml")
+
+
+def test_the_same_object_in_two_kinds_is_not_a_duplicate(tmp_path: Path) -> None:
+    other = VALID_OBJECT.replace("KataConfig", "Namespace")
+    text = f"[[object]]\n{VALID_OBJECT}\n[[object]]\n{other}"
+    assert len(release.read_exemptions(write_exemptions(tmp_path, text)).objects) == 2
+
+
+def test_the_exemption_file_names_only_existing_images() -> None:
+    path = ROOT / "tests/integration/coverage-exemptions.toml"
+    exemptions = release.read_exemptions(path)
+    names = {image["name"] for image in release.images_at(WorkingTree(ROOT))}
+    assert {item.name for item in exemptions.images} <= names
 
 
 def test_exercised_requires_the_same_config_on_every_node(
@@ -2133,9 +2497,9 @@ def write_declared_pods(
     def specs(entries: Sequence[tuple[str, str, str, str]]) -> list[dict[str, str]]:
         return [{"name": name, "image": declared} for name, declared, _, _ in entries]
 
-    def statuses(entries: Sequence[tuple[str, str, str, str]]) -> list[dict[str, str]]:
+    def statuses(entries: Sequence[tuple[str, str, str, str]]) -> list[dict[str, Any]]:
         return [
-            {"name": name, "image": image, "imageID": image_id}
+            {**container(image, image_id), "name": name}
             for name, _, image, image_id in entries
         ]
 
@@ -2269,7 +2633,8 @@ def test_exercised_flags_are_required_and_node_images_repeat() -> None:
     )
     assert args.node_images == [Path("a"), Path("b")]
     assert args.expected is None
-    assert args.extra_image == []
+    assert args.exemptions is None
+    assert args.ignore_namespace == []
     for argv in (["exercised"], ["exercised", "--pods", "p"]):
         with pytest.raises(SystemExit) as raised:
             parser.parse_args(argv)
