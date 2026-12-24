@@ -405,7 +405,7 @@
     },
     {
       "description": [
-        "The db-migrator image pins the PostgreSQL client and libpq5 to exact PGDG revisions. PGDG also carries libpq5 19, so stay on major 18, and move both packages in one pull request so the client and its library stay together."
+        "The db-migrator image pins the PostgreSQL client and libpq5 to exact PGDG revisions. PGDG also carries libpq5 19, so stay on major 18, and move both packages in one pull request so the client and its library stay together. The deb datasource reports no release dates, so with the default 'timestamp-required' these updates would stay pending."
       ],
       "matchDatasources": [
         "deb"
@@ -421,11 +421,12 @@
         "https://apt.postgresql.org/pub/repos/apt?suite=trixie-pgdg&components=main&binaryArch=amd64"
       ],
       "allowedVersions": "/^18\\./",
-      "groupName": "db-migrator-postgresql-client"
+      "groupName": "db-migrator-postgresql-client",
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
       "description": [
-        "The db-migrator image pins ca-certificates to an exact Debian revision."
+        "The db-migrator image pins ca-certificates to an exact Debian revision. The deb datasource reports no release dates, so with the default 'timestamp-required' its updates would stay pending."
       ],
       "matchDatasources": [
         "deb"
@@ -439,7 +440,8 @@
       "registryUrls": [
         "https://deb.debian.org/debian?suite=trixie&components=main&binaryArch=amd64",
         "https://deb.debian.org/debian-security?suite=trixie-security&components=main&binaryArch=amd64"
-      ]
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
     }
   ],
   "customManagers": [
