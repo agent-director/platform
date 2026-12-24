@@ -267,14 +267,17 @@ class S3ObjectWriter:
         timeout_s: float,
         stall_s: float,
     ) -> None:
-        """One attempt that is abandoned after ``timeout_s`` seconds in total.
+        """One attempt that the caller stops waiting for after ``timeout_s`` seconds.
 
         ``stall_s`` bounds each socket operation, so an attempt that makes no
         progress fails after ``stall_s`` and leaves time for another one. The
         attempt itself runs on a worker thread: when ``timeout_s`` passes the
-        caller stops waiting, the worker's next read of the file raises, and the
-        attempt ends with ``BackupTimeoutError`` however slowly the server was
-        accepting bytes.
+        caller raises ``BackupTimeoutError`` however slowly the server was
+        accepting bytes, and a worker that is still sending the body stops at
+        its next read of the file. A worker that has already sent the whole
+        body cannot be stopped, so the server may still store the object after
+        ``BackupTimeoutError``. The backup fails and no receipt is written, but
+        an encrypted object that nothing refers to can remain in the bucket.
         """
         client = self._client or build_s3_client(self._config, timeout_s=stall_s)
         abandoned = threading.Event()
@@ -400,8 +403,10 @@ class PgDumpBackup:
     """The ``BackupHook`` that dumps, verifies, encrypts and uploads.
 
     ``dump_timeout_s`` is one budget for the whole backup: the version check,
-    the dump, the listing, encryption and the upload share a single deadline,
-    and every step gets only the time that is left.
+    the dump, the listing, encryption and the upload share a single deadline.
+    The subprocesses and the upload get only the time that is left. Encryption
+    cannot be interrupted, so the deadline is checked when it finishes and an
+    overrun there is reported before the upload starts.
     """
 
     def __init__(
@@ -629,7 +634,8 @@ class PgDumpBackup:
         of the budget as a hard limit and an equal share of it (``left`` over the
         attempts still to make) as the limit on a stall. An attempt that stalls
         therefore fails with time left for the next one, and an attempt that is
-        still sending when the budget ends is abandoned.
+        still sending when the budget ends is abandoned. An attempt that has
+        sent its whole body by then can still be stored (see ``put_within``).
         """
         put_within = getattr(self._writer, "put_within", None)
         failure: BackupUploadError | None = None
