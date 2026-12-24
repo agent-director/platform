@@ -14,6 +14,7 @@ import textwrap
 import time
 import warnings
 from collections.abc import Generator
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -959,9 +960,22 @@ def test_platform_app_role_is_least_privilege(
                 ),
             )
         _assert_no_database_privileges_beyond_connect(connection)
-    probe = role_endpoint(
-        integration_env, database_endpoint, "databaseProbeCredentialSecret"
-    )
+    # Closing a TLS session ends its port-forward, so the probe role gets its own tunnel.
+    with integration_env.forward_manager.scoped_forward(
+        integration_env.contract.namespace,
+        required_value(integration_env.lifecycle, "databaseService"),
+        required_value(integration_env.lifecycle, "databasePort"),
+    ) as probe_port:
+        probe = replace(
+            role_endpoint(
+                integration_env, database_endpoint, "databaseProbeCredentialSecret"
+            ),
+            port=probe_port,
+        )
+        _assert_probe_role_is_least_privilege(probe)
+
+
+def _assert_probe_role_is_least_privilege(probe: DatabaseEndpoint) -> None:
     with connect_role(probe) as probe_connection:
         with pytest.raises(
             psycopg.errors.InsufficientPrivilege,
