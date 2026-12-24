@@ -46,8 +46,10 @@ COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/agent_director_db /app/agent_director_db
 COPY --from=builder /app/contracts /app/contracts
 COPY --chmod=0755 images/db-migrator/director-db /usr/local/bin/director-db
-ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 HOME=/tmp TMPDIR=/tmp
+# The packages sit in /app and are not installed, so PYTHONPATH names them. Python runs with -P, which keeps the
+# current directory off sys.path: a command run from a bundle directory must not import modules from it.
+ENV PATH="/app/.venv/bin:$PATH" PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 HOME=/tmp TMPDIR=/tmp
 USER 65532:65532
 # Keys, credentials, signers and recipients arrive through env and mounts at run time.
-ENTRYPOINT ["python", "-m", "agent_director_db.cli"]
+ENTRYPOINT ["python", "-P", "-m", "agent_director_db.cli"]
 CMD ["upgrade"]

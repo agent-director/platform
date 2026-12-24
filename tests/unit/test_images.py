@@ -435,7 +435,7 @@ def test_db_migrator_image_ships_db_and_contracts_sources_only() -> None:
     assert any("rm -rf /var/lib/apt/lists/*" in line for line in final)
 
     assert "USER 65532:65532" in final
-    assert 'ENTRYPOINT ["python", "-m", "agent_director_db.cli"]' in final
+    assert 'ENTRYPOINT ["python", "-P", "-m", "agent_director_db.cli"]' in final
     assert 'CMD ["upgrade"]' in final
 
     unified_builder = dockerfile_stages(root / "images/unified-api/Dockerfile")[0][0]
@@ -532,7 +532,7 @@ def test_db_migrator_ships_a_director_db_wrapper() -> None:
     wrapper = root / "images/db-migrator/director-db"
     lines = wrapper.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "#!/bin/sh"
-    assert lines[-1] == 'exec python -m agent_director_db.cli "$@"'
+    assert lines[-1] == 'exec /app/.venv/bin/python -P -m agent_director_db.cli "$@"'
     assert wrapper.stat().st_mode & 0o111 == 0o111
 
     final = dockerfile_stages(root / DB_MIGRATOR_DOCKERFILE)[-1]
@@ -540,17 +540,35 @@ def test_db_migrator_ships_a_director_db_wrapper() -> None:
         "COPY --chmod=0755 images/db-migrator/director-db /usr/local/bin/director-db"
         in final
     )
-    assert 'ENTRYPOINT ["python", "-m", "agent_director_db.cli"]' in final
+    assert 'ENTRYPOINT ["python", "-P", "-m", "agent_director_db.cli"]' in final
+    # -P drops the current directory from sys.path, so the packages in /app need PYTHONPATH.
+    assert any(re.search(r"^ENV .*\bPYTHONPATH=/app\b", line) for line in final)
 
 
-def test_the_director_db_wrapper_runs_the_cli() -> None:
+def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+    tmp_path: Path,
+) -> None:
     root = Path(__file__).resolve().parents[2]
+    text = (root / "images/db-migrator/director-db").read_text(encoding="utf-8")
+    # The image's interpreter lives at a fixed path; run the same line with this one.
+    wrapper = tmp_path / "director-db"
+    wrapper.write_text(
+        text.replace("/app/.venv/bin/python", sys.executable), encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+    shadow = tmp_path / "bundle"
+    shadow.mkdir()
+    (shadow / "argparse.py").write_text(
+        "raise SystemExit('imported from the current directory')\n", encoding="utf-8"
+    )
     result = subprocess.run(
-        [str(root / "images/db-migrator/director-db"), "--help"],
-        env={"PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.defpath}"},
+        [str(wrapper), "--help"],
+        cwd=shadow,
+        env={"PATH": os.defpath},
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
     assert "upgrade" in result.stdout
+    assert "current directory" not in result.stderr
