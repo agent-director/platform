@@ -290,14 +290,16 @@ def test_a_helper_edit_changes_the_line_of_the_revision_that_calls_it(
 
     monkeypatch.setattr(helpers, "make_immutable_columns", widened)
     computed = compute_fingerprints(fresh_db.owner)
+    # The first revision creates ``tasks``, so it is the one the helper edit changes.
+    first = next(iter(computed))
     changed = sorted(r for r in computed if computed[r] != recorded.get(r))
-    assert changed == ["0001_baseline"]
+    assert changed == [first]
     _, problems = reconcile(computed, recorded, frozenset(), update=False)
     assert len(problems) == 1
-    assert problems[0].startswith("unreleased revision 0001_baseline changed")
+    assert problems[0].startswith(f"unreleased revision {first} changed")
     _, problems = reconcile(computed, recorded, frozenset(changed), update=True)
     assert len(problems) == 1
-    assert "helper output for revision 0001_baseline changed" in problems[0]
+    assert f"helper output for revision {first} changed" in problems[0]
     assert "ship the change as a new revision" in problems[0]
 
 

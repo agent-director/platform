@@ -7,7 +7,6 @@ fails with ``unseeded project table: <name>`` until it does.
 """
 
 import threading
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,7 +17,7 @@ import psycopg
 import psycopg.errors
 import pytest
 from _catalogue_support import GOOD_CONTRACT
-from _concurrency_support import race
+from _concurrency_support import is_blocked_by, race, wait_until
 from _error_support import error_of_sql
 from _migration_support import (
     DbEnv,
@@ -1599,16 +1598,11 @@ def test_a_purge_that_loses_a_deadlock_with_a_writer_rolls_back_whole(
         writer_pid = writer.info.backend_pid
         thread = threading.Thread(target=purge)
         thread.start()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if purge_pid and scalar(
-                world.env,
-                f"SELECT {writer_pid} = ANY (pg_blocking_pids({purge_pid[0]}))",
-            ):
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError("the purge never waited for the writer's run row")
+        assert wait_until(
+            lambda: (
+                bool(purge_pid) and is_blocked_by(world.env, writer_pid, purge_pid[0])
+            )
+        ), "the purge never waited for the writer's run row"
         try:
             _put(
                 writer,

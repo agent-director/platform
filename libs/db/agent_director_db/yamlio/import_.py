@@ -1,6 +1,6 @@
 """Hardened, insert-only import of a definitions bundle.
 
-The entry point is ``import_bundle``, which the API stream calls in process. The
+The entry point is ``import_bundle``, which the API calls in process. The
 order of checks is fixed:
 
 1. the manifest and its signature are read first; under ``--apply`` a missing or

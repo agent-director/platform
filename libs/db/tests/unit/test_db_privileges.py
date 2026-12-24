@@ -498,16 +498,18 @@ def _matrix(connection: "psycopg.Connection[Any]", role: str) -> set[tuple[Any, 
     )
 
 
-def test_a_second_runtime_role_gets_what_the_app_role_gets(
+@pytest.fixture
+def extra_runtime_role(
     fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> Generator[str]:
+    """A login role that ``RUNTIME_ROLES`` names as a second runtime role.
+
+    The role is created before the test and dropped, with every privilege the
+    migration granted it, afterwards.
+    """
     extra = f"platform_extra_{uuid.uuid4().hex[:8]}"
     with connect(fresh_db.superuser) as admin:
-        admin.execute(
-            psycopg.sql.SQL("CREATE ROLE {} LOGIN").format(
-                psycopg.sql.Identifier(extra)
-            )
-        )
+        run_sql(admin, f'CREATE ROLE "{extra}" LOGIN')
     monkeypatch.setenv("PLATFORM_EXTRA_ROLE", extra)
     monkeypatch.setattr(
         helpers,
@@ -517,6 +519,18 @@ def test_a_second_runtime_role_gets_what_the_app_role_gets(
             helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
         ),
     )
+    try:
+        yield extra
+    finally:
+        with connect(fresh_db.superuser) as admin:
+            run_sql(admin, f'DROP OWNED BY "{extra}"')
+            run_sql(admin, f'DROP ROLE "{extra}"')
+
+
+def test_a_second_runtime_role_gets_what_the_app_role_gets(
+    fresh_db: DbEnv, extra_runtime_role: str
+) -> None:
+    extra = extra_runtime_role
     migrate.upgrade(fresh_db.owner, lock_timeout_s=60, backup=NoBackupConfigured())
 
     with connect(fresh_db.owner) as connection:
@@ -685,20 +699,9 @@ def test_the_grants_do_not_depend_on_the_database_name(fresh_db: DbEnv) -> None:
 
 
 def test_a_second_runtime_role_can_connect_but_not_create_temporary_objects(
-    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+    fresh_db: DbEnv, extra_runtime_role: str
 ) -> None:
-    extra = f"platform_extra_{uuid.uuid4().hex[:8]}"
-    with connect(fresh_db.superuser) as admin:
-        run_sql(admin, f'CREATE ROLE "{extra}" LOGIN')
-    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", extra)
-    monkeypatch.setattr(
-        helpers,
-        "RUNTIME_ROLES",
-        (
-            *helpers.RUNTIME_ROLES,
-            helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
-        ),
-    )
+    extra = extra_runtime_role
     migrate.upgrade(fresh_db.owner, lock_timeout_s=60, backup=NoBackupConfigured())
     assert _database_acl(fresh_db.owner) == {
         *EXPECTED_DATABASE_ACL,

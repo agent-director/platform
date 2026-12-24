@@ -120,11 +120,8 @@ def _cmd_check(_: argparse.Namespace) -> int:
     head = migrate.schema_head()
     if revision != head:
         if revision is not None:
-            from alembic.script import ScriptDirectory
-
-            script = ScriptDirectory.from_config(migrate.alembic_config())
             try:
-                migrate._require_known_revision(script, revision, head)
+                migrate.require_known_revision(revision)
             except migrate.SchemaAheadError as ahead:
                 sys.stderr.write(f"{_describe(ahead)}\n")
                 return EXIT_ERROR

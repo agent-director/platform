@@ -12,6 +12,24 @@ from sqlalchemy import Connection, text
 from agent_director_db.yamlio.import_ import ImportReport
 
 
+def wait_until(condition: Callable[[], bool], timeout: float = 20) -> bool:
+    """Poll ``condition`` until it holds or ``timeout`` seconds have passed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if condition():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def is_blocked_by(env: Mapping[str, str], holder_pid: int, blocked_pid: int) -> bool:
+    """Whether backend ``blocked_pid`` waits on a lock backend ``holder_pid`` holds."""
+    return bool(
+        scalar(env, f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid}))")
+    )
+
+
 def race(
     holder_env: Mapping[str, str],
     hold: Callable[["psycopg.Connection[Any]"], object],
@@ -43,17 +61,12 @@ def race(
         holder_pid = holder.info.backend_pid
         thread = threading.Thread(target=run)
         thread.start()
-        deadline = time.monotonic() + 20
-        waiting = False
-        while time.monotonic() < deadline and not waiting:
-            if blocked_pid:
-                waiting = bool(
-                    scalar(
-                        holder_env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({blocked_pid[0]}))",
-                    )
-                )
-            time.sleep(0.05)
+        waiting = wait_until(
+            lambda: (
+                bool(blocked_pid)
+                and is_blocked_by(holder_env, holder_pid, blocked_pid[0])
+            )
+        )
         assert waiting, "the second statement was not blocked by the first"
         holder.commit()
         thread.join(30)
@@ -92,18 +105,14 @@ class Waiter:
         instead, and a statement that has not finished by the deadline fails here.
         """
         self._thread.start()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            if self._pid:
-                self.blocked = bool(
-                    scalar(
-                        self.env,
-                        f"SELECT {holder_pid} = ANY (pg_blocking_pids({self._pid[0]}))",
-                    )
-                )
-                if self.blocked or (not expect_block and self.finished_at is not None):
-                    break
-            time.sleep(0.05)
+
+        def settled() -> bool:
+            if not self._pid:
+                return False
+            self.blocked = is_blocked_by(self.env, holder_pid, self._pid[0])
+            return self.blocked or (not expect_block and self.finished_at is not None)
+
+        wait_until(settled)
         if not expect_block:
             assert self.finished_at is not None, (
                 "the statement did not finish while the import held its locks"
@@ -128,15 +137,14 @@ def pause(
 
 def blocked_by(env: DbEnv, holder_pid: int, timeout: float = 20) -> bool:
     """Whether a session on ``env``'s database waits on a lock ``holder_pid`` holds."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        waiting = scalar(
-            env.superuser,
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-            f"'{env.database}' AND wait_event_type = 'Lock' "
-            f"AND {holder_pid} = ANY (pg_blocking_pids(pid))",
-        )
-        if waiting:
-            return True
-        time.sleep(0.05)
-    return False
+    return wait_until(
+        lambda: bool(
+            scalar(
+                env.superuser,
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                f"'{env.database}' AND wait_event_type = 'Lock' "
+                f"AND {holder_pid} = ANY (pg_blocking_pids(pid))",
+            )
+        ),
+        timeout,
+    )

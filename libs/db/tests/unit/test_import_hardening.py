@@ -4,7 +4,6 @@ import dataclasses
 import hashlib
 import json
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -13,7 +12,7 @@ from typing import Any, cast
 
 import psycopg
 import pytest
-from _concurrency_support import Waiter, pause
+from _concurrency_support import Waiter, blocked_by, pause, wait_until
 from _import_support import (
     Signer,
     app_engine,
@@ -21,7 +20,7 @@ from _import_support import (
     owner_engine,
     rewrite_rows,
 )
-from _migration_support import DbEnv, connect, run_sql, scalar
+from _migration_support import DbEnv, connect, run_sql
 from fixtures.seed_definitions import seed_definitions
 from sqlalchemy import Connection, text
 from sqlalchemy.engine import Engine
@@ -415,8 +414,7 @@ def test_a_dry_run_lists_every_grant_with_every_key(pair: Any, tmp_path: Path) -
     report = _run(target, bundle, signer)
     assert report.role_grants
     for entry in report.role_grants:
-        assert tuple(entry) == tuple(ENTRY_KEYS) or set(entry) == set(ENTRY_KEYS)
-    assert len(ENTRY_KEYS) == 14
+        assert set(entry) == set(ENTRY_KEYS)
     scopes = {entry["scope"] for entry in report.role_grants}
     assert scopes == {"platform", "project", "identity", "credential"}
     uses = {
@@ -842,19 +840,7 @@ def test_a_deadlock_with_another_session_ends_in_a_lock_conflict(
             run_sql(other, "SET deadlock_timeout = '60s'")
             run_sql(other, "SELECT id FROM users WHERE id = %s FOR UPDATE", (high,))
             outcome["holding"] = True
-            deadline = time.monotonic() + 20
-            waiting = 0
-            while time.monotonic() < deadline:
-                waiting = scalar(
-                    target.superuser,
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                    f"'{target.database}' AND wait_event_type = 'Lock' "
-                    f"AND {other.info.backend_pid} = ANY (pg_blocking_pids(pid))",
-                )
-                if waiting:
-                    break
-                time.sleep(0.05)
-            outcome["import_waiting"] = bool(waiting)
+            outcome["import_waiting"] = blocked_by(target, other.info.backend_pid)
             try:
                 run_sql(other, "SELECT id FROM users WHERE id = %s FOR UPDATE", (low,))
                 outcome["second_lock"] = True
@@ -864,9 +850,7 @@ def test_a_deadlock_with_another_session_ends_in_a_lock_conflict(
 
     thread = threading.Thread(target=other_session)
     thread.start()
-    deadline = time.monotonic() + 20
-    while "holding" not in outcome and time.monotonic() < deadline:
-        time.sleep(0.02)
+    wait_until(lambda: "holding" in outcome)
     with pytest.raises(LockConflict):
         _apply(target, bundle, signer, merge=True, allow_role_grants=True)
     thread.join(60)

@@ -256,7 +256,19 @@ def _apply_revisions(
         conn.commit()
 
 
-def _require_known_revision(script: ScriptDirectory, current: str, head: str) -> None:
+def require_known_revision(
+    current: str,
+    script: ScriptDirectory | None = None,
+    head: str | None = None,
+) -> None:
+    """Raise ``SchemaAheadError`` when ``current`` is not a revision of this image.
+
+    ``script`` and ``head`` default to the packaged revision chain.
+    """
+    if script is None:
+        script = ScriptDirectory.from_config(alembic_config())
+    if head is None:
+        head = schema_head()
     known = {revision.revision for revision in script.walk_revisions()}
     if current not in known:
         raise SchemaAheadError(
@@ -327,7 +339,7 @@ def _locked_upgrade(
     # Re-read under the lock: another pod may have finished while this one waited.
     current = current_revision(conn)
     if current is not None:
-        _require_known_revision(script, current, head)
+        require_known_revision(current, script, head)
     # Before the DDL: a restored database has lost its default privileges, and
     # every function a revision creates would otherwise be born executable.
     reassert_baseline_grants(conn)

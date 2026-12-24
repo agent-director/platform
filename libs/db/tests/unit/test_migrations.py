@@ -12,6 +12,7 @@ import psycopg
 import psycopg.errors
 import psycopg.sql
 import pytest
+from _error_support import error_of_sql
 from _migration_support import (
     ConnectionOp,
     DbEnv,
@@ -43,13 +44,6 @@ from agent_director_db.engine import create_sync, require_head
 from agent_director_db.ids import make_id
 from agent_director_db.migrations import helpers
 from contracts import uids
-
-
-def _error_of(env: Mapping[str, str], statement: str) -> psycopg.Error:
-    with connect(env) as connection, pytest.raises(psycopg.Error) as excinfo:
-        run_sql(connection, statement)
-    return excinfo.value
-
 
 # --- Alembic environment -------------------------------------------------
 
@@ -131,15 +125,15 @@ def test_append_only_helper_blocks_the_app_role_and_the_owner(
         "DELETE FROM public.ledger",
         "TRUNCATE public.ledger",
     ):
-        error = _error_of(migrated_db.app, statement)
+        error = error_of_sql(migrated_db.app, statement)
         assert isinstance(error, psycopg.errors.InsufficientPrivilege), statement
 
-    update = _error_of(migrated_db.owner, "UPDATE public.ledger SET note = 'x'")
+    update = error_of_sql(migrated_db.owner, "UPDATE public.ledger SET note = 'x'")
     assert update.sqlstate == "P0001"
     assert "append-only" in str(update)
-    truncate = _error_of(migrated_db.owner, "TRUNCATE public.ledger")
+    truncate = error_of_sql(migrated_db.owner, "TRUNCATE public.ledger")
     assert truncate.sqlstate == "P0001"
-    delete = _error_of(migrated_db.owner, "DELETE FROM public.ledger")
+    delete = error_of_sql(migrated_db.owner, "DELETE FROM public.ledger")
     assert delete.sqlstate == "P0001"
 
 
@@ -177,21 +171,23 @@ def test_allowed_update_permits_only_the_listed_column_under_the_condition(
             "SELECT state, body_len FROM public.docs WHERE id = 1"
         ).fetchone() == ("closed", 3)
 
-    changed_body = _error_of(
+    changed_body = error_of_sql(
         migrated_db.app, "UPDATE public.docs SET body = 'z' WHERE id = 2"
     )
     assert isinstance(changed_body, psycopg.errors.InsufficientPrivilege)
-    reopened = _error_of(
+    reopened = error_of_sql(
         migrated_db.app, "UPDATE public.docs SET state = 'open' WHERE id = 2"
     )
     assert reopened.sqlstate == "P0001"
-    deleted = _error_of(migrated_db.app, "DELETE FROM public.docs WHERE id = 1")
+    deleted = error_of_sql(migrated_db.app, "DELETE FROM public.docs WHERE id = 1")
     assert isinstance(deleted, psycopg.errors.InsufficientPrivilege)
-    owner_body = _error_of(
+    owner_body = error_of_sql(
         migrated_db.owner, "UPDATE public.docs SET body = 'z' WHERE id = 1"
     )
     assert owner_body.sqlstate == "P0001"
-    owner_delete = _error_of(migrated_db.owner, "DELETE FROM public.docs WHERE id = 1")
+    owner_delete = error_of_sql(
+        migrated_db.owner, "DELETE FROM public.docs WHERE id = 1"
+    )
     assert owner_delete.sqlstate == "P0001"
 
 
@@ -214,7 +210,7 @@ def test_immutable_columns_reject_changes_and_allow_the_rest(
     with connect(migrated_db.app) as connection:
         connection.execute("UPDATE public.stamped SET note = 'b'")
         connection.execute("UPDATE public.stamped SET owner_ref = NULL")
-    error = _error_of(migrated_db.app, "UPDATE public.stamped SET owner_ref = 'x'")
+    error = error_of_sql(migrated_db.app, "UPDATE public.stamped SET owner_ref = 'x'")
     assert error.sqlstate == "P0001"
 
 
@@ -245,12 +241,14 @@ def test_a_function_helper_called_again_replaces_the_body_in_place(
         connection.execute(text("CREATE TABLE public.versioned (a int, b int)"))
         op = ConnectionOp(connection)
         helpers.make_immutable_columns(op, "versioned", ["a"])
-        helpers.drop_derived_trigger(op, "versioned", "_immutable_columns")
+        connection.execute(
+            text("DROP TRIGGER versioned_immutable_columns ON public.versioned")
+        )
         helpers.make_immutable_columns(op, "versioned", ["a", "b"])
         connection.execute(text("INSERT INTO public.versioned VALUES (1, 1)"))
     engine.dispose()
 
-    error = _error_of(migrated_db.owner, "UPDATE public.versioned SET b = 2")
+    error = error_of_sql(migrated_db.owner, "UPDATE public.versioned SET b = 2")
     assert error.sqlstate == "P0001"
     assert (
         scalar(
@@ -260,64 +258,6 @@ def test_a_function_helper_called_again_replaces_the_body_in_place(
         )
         == 1
     )
-
-
-def test_drop_derived_trigger_unregisters_and_fails_for_an_absent_trigger(
-    migrated_db: DbEnv,
-) -> None:
-    engine = create_sync(migrated_db.owner)
-    with engine.begin() as connection:
-        connection.execute(text("CREATE TABLE public.dropped (a int)"))
-        op = ConnectionOp(connection)
-        helpers.make_immutable_columns(op, "dropped", ["a"])
-        assert ("dropped", "dropped_immutable_columns") in helpers.REGISTERED_TRIGGERS
-        helpers.drop_derived_trigger(op, "dropped", "_immutable_columns")
-    assert ("dropped", "dropped_immutable_columns") not in helpers.REGISTERED_TRIGGERS
-    assert (
-        scalar(
-            migrated_db.owner,
-            "SELECT count(*) FROM pg_trigger WHERE tgname = 'dropped_immutable_columns'",
-        )
-        == 0
-    )
-    with (
-        pytest.raises(Exception, match="dropped_immutable_columns"),
-        engine.begin() as connection,
-    ):
-        helpers.drop_derived_trigger(
-            ConnectionOp(connection), "dropped", "_immutable_columns"
-        )
-    engine.dispose()
-
-
-def test_replace_trigger_recreates_the_trigger_with_the_new_event(
-    migrated_db: DbEnv,
-) -> None:
-    engine = create_sync(migrated_db.owner)
-    with engine.begin() as connection:
-        connection.execute(text("CREATE TABLE public.retimed (a int, b int)"))
-        op = ConnectionOp(connection)
-        helpers.make_immutable_columns(op, "retimed", ["a"])
-        helpers.replace_trigger(
-            op,
-            "retimed",
-            "_immutable_columns",
-            "BEFORE UPDATE OF a",
-            "agent_director_retimed_immutable",
-        )
-    engine.dispose()
-
-    definition = scalar(
-        migrated_db.owner,
-        "SELECT pg_get_triggerdef(oid) FROM pg_trigger "
-        "WHERE tgname = 'retimed_immutable_columns'",
-    )
-    assert "BEFORE UPDATE OF a ON public.retimed" in definition
-    assert ("retimed", "retimed_immutable_columns") in helpers.REGISTERED_TRIGGERS
-    with pytest.raises(ValueError):
-        helpers.replace_trigger(
-            RecordingOp(), "retimed", "_x", "BEFORE UPDATE", "f; DROP"
-        )
 
 
 def test_postgresql_refuses_to_replace_a_constraint_trigger(migrated_db: DbEnv) -> None:
@@ -342,102 +282,6 @@ def test_postgresql_refuses_to_replace_a_constraint_trigger(migrated_db: DbEnv) 
             )
         )
     engine.dispose()
-
-
-def test_replace_check_renders_drop_add_not_valid_then_validate() -> None:
-    op = RecordingOp()
-    helpers.replace_check(op, "things", "ck_things_size", "size > 0")
-    assert op.statements == [
-        "ALTER TABLE public.things DROP CONSTRAINT ck_things_size",
-        (
-            "ALTER TABLE public.things ADD CONSTRAINT ck_things_size "
-            "CHECK (size > 0) NOT VALID"
-        ),
-        "ALTER TABLE public.things VALIDATE CONSTRAINT ck_things_size",
-    ]
-    with pytest.raises(ValueError):
-        helpers.replace_check(op, "things", "bad; name", "true")
-
-
-def test_replace_check_validates_existing_rows_and_rolls_back_on_failure(
-    migrated_db: DbEnv,
-) -> None:
-    engine = create_sync(migrated_db.owner)
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                "CREATE TABLE public.sized (size int, "
-                "CONSTRAINT ck_sized_size CHECK (size >= 0))"
-            )
-        )
-        connection.execute(text("INSERT INTO public.sized VALUES (0), (5)"))
-    with pytest.raises(Exception, match="ck_sized_size"), engine.begin() as connection:
-        helpers.replace_check(
-            ConnectionOp(connection), "sized", "ck_sized_size", "size > 0"
-        )
-    definition = scalar(
-        migrated_db.owner,
-        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
-        "WHERE conname = 'ck_sized_size'",
-    )
-    assert definition == "CHECK ((size >= 0))"
-
-    with engine.begin() as connection:
-        connection.execute(text("DELETE FROM public.sized WHERE size = 0"))
-        helpers.replace_check(
-            ConnectionOp(connection), "sized", "ck_sized_size", "size > 0"
-        )
-    engine.dispose()
-    assert (
-        scalar(
-            migrated_db.owner,
-            "SELECT pg_get_constraintdef(oid) || ' ' || convalidated "
-            "FROM pg_constraint WHERE conname = 'ck_sized_size'",
-        )
-        == "CHECK ((size > 0)) true"
-    )
-
-
-def test_prefix_addition_precheck_passes_on_a_clean_database(
-    migrated_db: DbEnv,
-) -> None:
-    engine = create_sync(migrated_db.owner)
-    with engine.begin() as connection:
-        helpers.prefix_addition_precheck(ConnectionOp(connection), "zebra")
-    engine.dispose()
-
-
-def test_prefix_addition_precheck_names_every_offending_column(
-    migrated_db: DbEnv,
-) -> None:
-    clash = "zebra-" + "a" * 24
-    engine = create_sync(migrated_db.owner)
-    with engine.begin() as connection:
-        for table in ("clash_a", "clash_b"):
-            connection.execute(
-                text(
-                    f"CREATE TABLE public.{table} (slug text, CONSTRAINT "
-                    f"ck_{table}_slug_not_an_id CHECK (slug !~ '^user-[a-z]'))"
-                )
-            )
-        connection.execute(text(f"INSERT INTO public.clash_a VALUES ('{clash}')"))
-        connection.execute(text("INSERT INTO public.clash_b VALUES ('zebra-short')"))
-    with (
-        pytest.raises(ValueError, match="clash_a.slug: 1 row") as excinfo,
-        engine.begin() as connection,
-    ):
-        helpers.prefix_addition_precheck(ConnectionOp(connection), "zebra")
-    engine.dispose()
-    assert "clash_b" not in str(excinfo.value)
-    assert "zebra" in str(excinfo.value)
-
-
-@pytest.mark.parametrize("prefix", ["", "Zebra", "ze-bra", "zebra'", "1zebra"])
-def test_prefix_addition_precheck_rejects_a_malformed_prefix(prefix: str) -> None:
-    op = RecordingOp()
-    with pytest.raises(ValueError, match="unsafe id prefix"):
-        helpers.prefix_addition_precheck(op, prefix)
-    assert op.statements == []
 
 
 def test_create_view_is_security_invoker_and_select_only(migrated_db: DbEnv) -> None:
@@ -490,7 +334,7 @@ def test_check_function_is_executable_by_the_app_role_only(migrated_db: DbEnv) -
     engine.dispose()
     with connect(migrated_db.app) as connection:
         connection.execute("INSERT INTO public.evens VALUES (2)")
-    error = _error_of(migrated_db.app, "INSERT INTO public.evens VALUES (3)")
+    error = error_of_sql(migrated_db.app, "INSERT INTO public.evens VALUES (3)")
     assert isinstance(error, psycopg.errors.CheckViolation)
     assert not scalar(
         migrated_db.owner,
@@ -997,23 +841,23 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
             (archived, active),
         )
 
-    denied = _error_of(
+    denied = error_of_sql(
         migrated_db.app,
         f"SELECT public.agent_director_purge_project('{archived}', 'cleanup', '{audit_id}')",
     )
     assert isinstance(denied, psycopg.errors.InsufficientPrivilege)
-    probe_denied = _error_of(
+    probe_denied = error_of_sql(
         migrated_db.probe,
         f"SELECT public.agent_director_purge_project('{archived}', 'cleanup', '{audit_id}')",
     )
     assert isinstance(probe_denied, psycopg.errors.InsufficientPrivilege)
 
-    on_active = _error_of(
+    on_active = error_of_sql(
         migrated_db.owner,
         f"SELECT public.agent_director_purge_project('{active}', 'cleanup', '{audit_id}')",
     )
     assert "project must be archived" in str(on_active)
-    no_reason = _error_of(
+    no_reason = error_of_sql(
         migrated_db.owner,
         f"SELECT public.agent_director_purge_project('{archived}', ' ', '{audit_id}')",
     )
@@ -1021,7 +865,7 @@ def test_purge_project_deletes_append_only_rows_only_through_the_owner_function(
 
     wrong_prefix = "user-" + audit_id.split("-", 1)[1]
     for bad_audit_id in (wrong_prefix, "audit-short", ""):
-        rejected = _error_of(
+        rejected = error_of_sql(
             migrated_db.owner,
             "SELECT public.agent_director_purge_project("
             f"'{archived}', 'cleanup', '{bad_audit_id}')",

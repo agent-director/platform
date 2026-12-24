@@ -19,9 +19,7 @@ either adds a keyword whose default renders what every existing call rendered,
 or ships as a new revision. Functions are created with ``CREATE OR REPLACE`` so
 a later revision can re-render a body in place; triggers use plain
 ``CREATE TRIGGER`` (a constraint trigger cannot be replaced, and a plain create
-keeps an accidental name collision an error), so ``replace_trigger`` and
-``drop_derived_trigger`` change them. ``replace_check`` rewrites a CHECK, and
-``prefix_addition_precheck`` guards the revision that registers a new id prefix.
+keeps an accidental name collision an error).
 """
 
 import os
@@ -35,7 +33,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.sqltypes import String
 
 from agent_director_db.locks import MIGRATION_LOCK_KEY
-from contracts import uids
 
 IDENTIFIER_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,62}$")
 DEFAULT_APP_ROLE = "platform_app"
@@ -82,7 +79,7 @@ class RuntimeRole:
 # privileges, schema ``USAGE``, ``SELECT`` on ``alembic_version``,
 # ``EXECUTE`` on every CHECK function, ``SELECT`` on every view and the column
 # ``UPDATE`` of every append-only table. Every ``REVOKE`` names every one of
-# them. A stream that needs another runtime role appends an entry here, and one
+# them. A change that needs another runtime role appends an entry here, and one
 # whose role needs less than the app adds the narrowing field in the same edit.
 RUNTIME_ROLES: tuple[RuntimeRole, ...] = (
     RuntimeRole("app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE),
@@ -462,112 +459,6 @@ def _create_trigger(
         f"FOR EACH ROW EXECUTE FUNCTION public.{function_q}()",
     )
     REGISTERED_TRIGGERS.add((table, trigger))
-
-
-def drop_derived_trigger(op: Any, table: str, suffix: str) -> None:
-    """Drop the trigger a helper named ``<table><suffix>`` and unregister it.
-
-    ``suffix`` is the helper's own suffix, for example ``"_recent"`` or
-    ``"_immutable_columns"``. The statement fails when the trigger is absent, so
-    a revision cannot drop one that never existed. The trigger function stays:
-    drop it with a separate statement once nothing else calls it.
-    """
-    trigger = _derived_name(table, "", suffix)
-    _execute(
-        op,
-        f"DROP TRIGGER {quote_identifier(trigger, 'trigger name')} "
-        f"ON {qualified_table(table)}",
-    )
-    REGISTERED_TRIGGERS.discard((table, trigger))
-
-
-def replace_trigger(
-    op: Any, table: str, suffix: str, timing_and_event: str, function: str
-) -> None:
-    """Drop the trigger named ``<table><suffix>`` and create it again.
-
-    The new trigger is a row-level trigger that runs ``function`` (an existing
-    ``public`` function) on ``timing_and_event``, rendered exactly as the
-    helpers render theirs. To change only a function body, call the helper that
-    created the function again: ``CREATE OR REPLACE`` re-renders it in place and
-    the trigger needs no change. A constraint trigger cannot be replaced; drop it
-    with ``drop_derived_trigger`` and create the new one in the revision.
-    """
-    drop_derived_trigger(op, table, suffix)
-    _create_trigger(
-        op,
-        table,
-        _derived_name(table, "", suffix),
-        timing_and_event,
-        quote_identifier(function, "function name"),
-    )
-
-
-def replace_check(op: Any, table: str, name: str, condition_sql: str) -> None:
-    """Replace the CHECK ``name`` on ``table`` with ``condition_sql``.
-
-    The old constraint is dropped, the new one is added ``NOT VALID`` and then
-    validated, so the existing rows are checked by a separate statement that
-    names the constraint when it fails. The revision's transaction still holds
-    the table lock from the drop until it commits, so schedule the revision for
-    a quiet window and run ``prefix_addition_precheck`` or an equivalent count
-    first. ``condition_sql`` is a developer-authored constant in the revision.
-    """
-    table_q = qualified_table(table)
-    name_q = quote_identifier(name, "constraint name")
-    _execute(op, f"ALTER TABLE {table_q} DROP CONSTRAINT {name_q}")
-    _execute(
-        op,
-        f"ALTER TABLE {table_q} ADD CONSTRAINT {name_q} "
-        f"CHECK ({condition_sql}) NOT VALID",
-    )
-    _execute(op, f"ALTER TABLE {table_q} VALIDATE CONSTRAINT {name_q}")
-
-
-_NOT_AN_ID_COLUMNS = """
-SELECT c.conrelid::regclass::text, a.attname::text
-FROM pg_constraint c
-JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
-WHERE c.contype = 'c'
-  AND c.connamespace = 'public'::regnamespace
-  AND c.conname LIKE '%\\_not\\_an\\_id'
-ORDER BY 1, 2
-"""
-_PREFIX = re.compile(r"^[a-z][a-z0-9]*$")
-
-
-def prefix_addition_precheck(op: Any, prefix: str) -> None:
-    """Fail before any ``ALTER`` when a stored value already looks like a new id.
-
-    A revision that registers ``prefix`` rewrites every not-an-id CHECK (a
-    constraint named ``*_not_an_id``) so the column rejects ``<prefix>-<body>``.
-    A row that already holds such a value would fail that rewrite midway. This
-    counts the matching rows in each of those columns and raises ``ValueError``
-    naming every table, column and count, so the operator can correct the data
-    before the migration starts.
-    """
-    if not _PREFIX.fullmatch(prefix):
-        raise ValueError(f"unsafe id prefix {prefix!r}: lowercase letters and digits")
-    assert _STRING_LITERAL is not None
-    pattern = _STRING_LITERAL(f"^{prefix}-{uids.CUID2_BODY_PATTERN}$")
-    bind = _bind(op)
-    columns = bind.execute(sa.text(_NOT_AN_ID_COLUMNS)).fetchall()
-    offenders: list[str] = []
-    for table, column in columns:
-        count = bind.execute(
-            sa.text(
-                f"SELECT count(*) FROM {table} "
-                f"WHERE {quote_identifier(column, 'column name')} ~ {pattern}"
-            )
-        ).scalar_one()
-        if count:
-            offenders.append(f"{table}.{column}: {count} row(s)")
-    if offenders:
-        raise ValueError(
-            f"cannot add the id prefix {prefix!r}: stored values already match "
-            f"'{prefix}-<id body>' in {'; '.join(offenders)}. Rename or remove "
-            "them before the migration."
-        )
 
 
 def create_override_triggers(
