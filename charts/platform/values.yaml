@@ -96,9 +96,12 @@ dbMigrator:
       memory: 1Gi
   # Restores a signed records bundle into an EMPTY database before the API starts. A second initContainer
   # (db-first-run-restore) runs after db-migrate and holds only the application credential. A database that
-  # holds any row is skipped without opening the bundle, so every later deploy is a no-op and nothing is ever
-  # merged. The bundle holds personal data: create the claim, copy the archive in, and delete both after the
-  # restore. Raise the deploy wait (MIGRATION_WAIT_TIMEOUT) for the restore deploy.
+  # was already restored from the pinned bundle is skipped without opening it, so every later deploy is a no-op
+  # and nothing is ever merged; one restored from another bundle is refused. The bundle holds personal data:
+  # create the claim, copy the archive in, and after the restore reports outcome=APPLIED set
+  # dbMigrator.firstRunRestore.enabled=false first, then delete the claim and the archive (the pod cannot
+  # schedule while enabled=true and the claim is gone). Raise the deploy wait (MIGRATION_WAIT_TIMEOUT) for the
+  # restore deploy.
   firstRunRestore:
     enabled: false
     bundle:
