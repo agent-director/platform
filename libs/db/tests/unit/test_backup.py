@@ -9,6 +9,8 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1185,21 +1187,46 @@ def test_one_deadline_covers_every_step_and_each_process_gets_the_remainder(
 
 
 class _TimedWriter:
-    """Each attempt spends ``cost`` seconds of the shared clock and then fails."""
+    """Each attempt spends ``cost`` seconds of the shared clock and then fails.
 
-    def __init__(self, clock: _Clock, cost: float) -> None:
+    With ``stall_bounded`` an attempt never spends more than its stall bound, as
+    a client whose socket timeout is that bound. The first ``succeed_after``
+    attempts fail; later ones store the object.
+    """
+
+    def __init__(
+        self,
+        clock: _Clock,
+        cost: float,
+        *,
+        stall_bounded: bool = False,
+        succeed_after: int | None = None,
+    ) -> None:
         self.clock = clock
         self.cost = cost
+        self.stall_bounded = stall_bounded
+        self.succeed_after = succeed_after
         self.timeouts: list[float] = []
+        self.stalls: list[float] = []
 
     def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
         raise AssertionError("a budgeted writer must be called through put_within")
 
     def put_within(
-        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
+        self,
+        path: Path,
+        key: str,
+        sha256_hex: str,
+        md5_b64: str,
+        *,
+        timeout_s: float,
+        stall_s: float,
     ) -> None:
         self.timeouts.append(timeout_s)
-        self.clock.advance(self.cost)
+        self.stalls.append(stall_s)
+        if self.succeed_after is not None and len(self.timeouts) > self.succeed_after:
+            return
+        self.clock.advance(min(self.cost, stall_s) if self.stall_bounded else self.cost)
         raise BackupUploadError("refused")
 
 
@@ -1215,7 +1242,71 @@ def test_upload_attempts_share_the_remaining_budget_and_stop_when_it_is_spent(
             packaged_head(), _NEXT_REVISION
         )
     assert writer.timeouts == [10, 4]
+    assert writer.stalls == [10 / 3, 2]
     assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_stalled_attempt_gives_up_early_and_leaves_room_for_the_retries(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    # Each failing attempt would stall for 1000 s, but gives up at its stall bound.
+    writer = _TimedWriter(clock, cost=1000, stall_bounded=True, succeed_after=2)
+    receipt = _budget_hook(environ, writer, 30).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert receipt.key.endswith(".dump.age")
+    assert writer.timeouts == [30, 20, 10]
+    assert writer.stalls == [10, 10, 10]
+    assert [entry.name for entry in _scratch(environ).iterdir()] == ["receipt.json"]
+
+
+def test_the_s3_writer_abandons_an_attempt_that_outlasts_the_budget(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    reading = threading.Event()
+    stopped = threading.Event()
+
+    class Trickling:
+        """Accepts the body one byte at a time and never finishes."""
+
+        def put_object(self, **kwargs: Any) -> None:
+            body = kwargs["Body"]
+            try:
+                while True:
+                    body.read(1)
+                    reading.set()
+                    time.sleep(0.01)
+            finally:
+                stopped.set()
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=Trickling())
+    with pytest.raises(BackupTimeoutError, match="did not finish"):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=0.3, stall_s=0.1
+        )
+    assert reading.is_set()
+    # The abandoned attempt stops at its next read of the file.
+    assert stopped.wait(timeout=10)
+
+
+def test_a_failure_inside_the_budget_reaches_the_caller_unchanged(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+
+    class Refusing:
+        def put_object(self, **_: Any) -> None:
+            raise EndpointConnectionError(endpoint_url="https://rustfs.test:9000")
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=Refusing())
+    with pytest.raises(BackupUploadError, match="EndpointConnectionError"):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=30, stall_s=10
+        )
 
 
 class _FlakyWriter:
@@ -1252,7 +1343,7 @@ def test_the_upload_is_retried_at_most_three_times(
     assert failing.calls == backup.UPLOAD_ATTEMPTS == 3
 
 
-def test_the_s3_writer_bounds_one_attempt_by_the_time_left(
+def test_the_s3_writer_builds_its_client_with_the_stall_bound(
     environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
@@ -1268,9 +1359,9 @@ def test_the_s3_writer_bounds_one_attempt_by_the_time_left(
 
     monkeypatch.setattr(backup, "build_s3_client", build)
     backup.S3ObjectWriter(backup_config(environ)).put_within(
-        path, "k.dump.age", sha_hex, md5_b64, timeout_s=12.5
+        path, "k.dump.age", sha_hex, md5_b64, timeout_s=12.5, stall_s=4.0
     )
-    assert requested == [12.5]
+    assert requested == [4.0]
 
     monkeypatch.undo()
     bounded = backup.build_s3_client(backup_config(environ), timeout_s=5).meta.config

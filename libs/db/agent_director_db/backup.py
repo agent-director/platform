@@ -17,13 +17,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
 from agent_director_db import backup_crypto, migrate
@@ -181,23 +182,13 @@ class ObjectWriter(Protocol):
         ...
 
 
-class BudgetedObjectWriter(ObjectWriter, Protocol):
-    """A writer that can bound one upload attempt by the time left in the budget."""
-
-    def put_within(
-        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
-    ) -> None:
-        """One upload attempt that gives up after ``timeout_s`` seconds."""
-        ...
-
-
 def build_s3_client(config: BackupConfig, *, timeout_s: float | None = None) -> Any:
     """A path-style S3 client with explicit credentials and verified TLS.
 
     Without ``timeout_s`` the client retries up to three times with generous
     timeouts. With it the client makes exactly one attempt and both its connect
-    and read timeouts stay within ``timeout_s``, so the caller owns the retries
-    and the deadline.
+    and read timeouts (each one socket operation) stay within ``timeout_s``, so
+    the caller owns the retries and the deadline.
     """
     import boto3
     from botocore.config import Config
@@ -229,6 +220,26 @@ def build_s3_client(config: BackupConfig, *, timeout_s: float | None = None) -> 
     )
 
 
+class _Abandoned(Exception):
+    """Raised inside an upload whose caller has stopped waiting for it."""
+
+
+class _AbandonableBody:
+    """The open file as a request body that stops reading once abandoned."""
+
+    def __init__(self, handle: BinaryIO, abandoned: threading.Event) -> None:
+        self._handle = handle
+        self._abandoned = abandoned
+
+    def read(self, size: int = -1) -> bytes:
+        if self._abandoned.is_set():
+            raise _Abandoned
+        return self._handle.read(size)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+
 class S3ObjectWriter:
     """Single-request ``PutObject`` of the open file; never a managed transfer.
 
@@ -240,27 +251,61 @@ class S3ObjectWriter:
     def __init__(self, config: BackupConfig, client: Any | None = None) -> None:
         self._config = config
         self._bucket = config.bucket
-        self._injected = client
-        self._default_client: Any | None = client
-
-    def _client(self) -> Any:
-        if self._default_client is None:
-            self._default_client = build_s3_client(self._config)
-        return self._default_client
+        self._client = client
 
     def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
-        self._put(self._client(), path, key, sha256_hex, md5_b64)
+        client = self._client or build_s3_client(self._config)
+        self._put(client, path, key, sha256_hex, md5_b64, threading.Event())
 
     def put_within(
-        self, path: Path, key: str, sha256_hex: str, md5_b64: str, *, timeout_s: float
+        self,
+        path: Path,
+        key: str,
+        sha256_hex: str,
+        md5_b64: str,
+        *,
+        timeout_s: float,
+        stall_s: float,
     ) -> None:
-        client = self._injected
-        if client is None:
-            client = build_s3_client(self._config, timeout_s=timeout_s)
-        self._put(client, path, key, sha256_hex, md5_b64)
+        """One attempt that is abandoned after ``timeout_s`` seconds in total.
+
+        ``stall_s`` bounds each socket operation, so an attempt that makes no
+        progress fails after ``stall_s`` and leaves time for another one. The
+        attempt itself runs on a worker thread: when ``timeout_s`` passes the
+        caller stops waiting, the worker's next read of the file raises, and the
+        attempt ends with ``BackupTimeoutError`` however slowly the server was
+        accepting bytes.
+        """
+        client = self._client or build_s3_client(self._config, timeout_s=stall_s)
+        abandoned = threading.Event()
+        failures: list[Exception] = []
+
+        def attempt() -> None:
+            try:
+                self._put(client, path, key, sha256_hex, md5_b64, abandoned)
+            except Exception as exc:  # noqa: BLE001 -- handed to the caller, which raises it
+                failures.append(exc)
+
+        worker = threading.Thread(target=attempt, name="backup-upload", daemon=True)
+        worker.start()
+        worker.join(timeout_s)
+        if worker.is_alive():
+            abandoned.set()
+            raise BackupTimeoutError(
+                f"upload of {key} did not finish within the time left of the "
+                "backup budget"
+            )
+        if failures:
+            raise failures[0]
 
     def _put(
-        self, client: Any, path: Path, key: str, sha256_hex: str, md5_b64: str
+        self,
+        client: Any,
+        path: Path,
+        key: str,
+        sha256_hex: str,
+        md5_b64: str,
+        abandoned: threading.Event,
     ) -> None:
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -272,11 +317,11 @@ class S3ObjectWriter:
             )
         expected = base64.b64encode(bytes.fromhex(sha256_hex)).decode("ascii")
         try:
-            with path.open("rb") as body:
+            with path.open("rb") as handle:
                 response = client.put_object(
                     Bucket=self._bucket,
                     Key=key,
-                    Body=body,
+                    Body=_AbandonableBody(handle, abandoned),
                     ContentLength=size,
                     ContentMD5=md5_b64,
                     ChecksumSHA256=expected,
@@ -578,7 +623,14 @@ class PgDumpBackup:
             )
 
     def _upload(self, cipher: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
-        """At most ``UPLOAD_ATTEMPTS`` single attempts, all inside the budget."""
+        """At most ``UPLOAD_ATTEMPTS`` single attempts, all inside the budget.
+
+        A writer that offers ``put_within`` gets, for each attempt, what is left
+        of the budget as a hard limit and an equal share of it (``left`` over the
+        attempts still to make) as the limit on a stall. An attempt that stalls
+        therefore fails with time left for the next one, and an attempt that is
+        still sending when the budget ends is abandoned.
+        """
         put_within = getattr(self._writer, "put_within", None)
         failure: BackupUploadError | None = None
         for attempt in range(UPLOAD_ATTEMPTS):
@@ -587,7 +639,14 @@ class PgDumpBackup:
             left = self._remaining("the upload")
             try:
                 if put_within is not None:
-                    put_within(cipher, key, sha256_hex, md5_b64, timeout_s=left)
+                    put_within(
+                        cipher,
+                        key,
+                        sha256_hex,
+                        md5_b64,
+                        timeout_s=left,
+                        stall_s=left / (UPLOAD_ATTEMPTS - attempt),
+                    )
                 else:
                     self._writer.put(cipher, key, sha256_hex, md5_b64)
                 return
