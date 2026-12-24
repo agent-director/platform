@@ -178,6 +178,7 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             ),
             UniqueConstraint("owner_id", "id"),
             UniqueConstraint("run_id", "seq"),
+            Index("ix_run_events_project_id_run_id", "project_id", "run_id"),
             CheckConstraint(
                 "jsonb_typeof(payload) = 'object'", name="payload_is_object"
             ),

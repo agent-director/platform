@@ -3072,6 +3072,12 @@ def _runs_audit() -> None:
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_run_events_owner_id_id")),
         sa.UniqueConstraint("run_id", "seq", name=op.f("uq_run_events_run_id_seq")),
     )
+    op.create_index(
+        op.f("ix_run_events_project_id_run_id"),
+        "run_events",
+        ["project_id", "run_id"],
+        unique=False,
+    )
 
     op.create_table(
         "decisions",

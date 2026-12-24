@@ -1,12 +1,13 @@
-"""Foreign keys into purged tables are index-covered, and the purge stays fast.
+"""Foreign keys into purged tables are index-covered.
 
 A delete on a parent row makes PostgreSQL look up the referencing rows through
 the foreign key's columns. Without an index that lookup scans the child table
 once per deleted parent row, so a purge is quadratic in the project's row count.
+The catalog tests below are the guard: a purge's duration on a loaded host is
+not.
 """
 
 import os
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -18,17 +19,11 @@ from _migration_support import (
     connect,
     last_revision_with,
     run_sql,
-    scalar,
 )
 from test_purge_completeness import (
-    PURGE_PROJECT,
-    PURGE_RUNS,
-    archive,
     seed_project,
     seed_shared,
 )
-
-from agent_director_db.ids import make_id
 
 # The columns every foreign key shares with its owner or project scope. A
 # foreign key counts as covered when an index leads with the columns that name
@@ -221,7 +216,6 @@ def _explain(env: Mapping[str, str], query: str) -> list[dict[str, Any]]:
 # --- Plans and purge -------------------------------------------------------
 
 _RUNS = int(os.environ.get("PURGE_TRIPWIRE_RUNS", "2000"))
-_PURGE_BOUND_SECONDS = 30.0
 
 
 def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, runs: int) -> None:
@@ -316,48 +310,22 @@ def populated(migrated_db: DbEnv) -> Any:
     return seed
 
 
-def test_purging_a_project_with_thousands_of_runs_stays_within_bound(
-    migrated_db: DbEnv, populated: Any
-) -> None:
-    archive(migrated_db.owner, populated.project)
-    started = time.monotonic()
-    with connect(migrated_db.owner) as connection:
-        run_sql(
-            connection,
-            f"SELECT public.{PURGE_PROJECT}(%s, 'tripwire', %s)",
-            (populated.project, make_id("audit")),
-        )
-    elapsed = time.monotonic() - started
-    print(f"purge_project over {_RUNS} runs: {elapsed:.2f}s")
-    assert elapsed < _PURGE_BOUND_SECONDS
-    assert (
-        scalar(
-            migrated_db.owner,
-            f"SELECT count(*) FROM runs WHERE project_id = '{populated.project}'",
-        )
-        == 0
-    )
-
-
-def test_purging_old_runs_of_a_project_with_thousands_of_runs_stays_within_bound(
-    migrated_db: DbEnv, populated: Any
-) -> None:
-    before = _run_count(migrated_db.owner, populated.project)
-    started = time.monotonic()
-    with connect(migrated_db.owner) as connection:
-        run_sql(
-            connection,
-            f"SELECT public.{PURGE_RUNS}(%s, now(), 'tripwire', %s)",
-            (populated.project, make_id("audit")),
-        )
-    elapsed = time.monotonic() - started
-    print(f"purge_runs_before over {_RUNS} runs: {elapsed:.2f}s")
-    assert elapsed < _PURGE_BOUND_SECONDS
-    assert _run_count(migrated_db.owner, populated.project) < before
-
-
-def _run_count(env: Mapping[str, str], project: str) -> int:
-    return int(scalar(env, f"SELECT count(*) FROM runs WHERE project_id = '{project}'"))
+def test_a_project_scoped_run_events_lookup_uses_an_index(migrated_db: DbEnv) -> None:
+    """The purge and the project-scoped export filter ``run_events`` by project."""
+    for query in (
+        "DELETE FROM run_events WHERE project_id = 'project-x'",
+        "SELECT * FROM run_events WHERE project_id = 'project-x'",
+    ):
+        scans = [
+            node
+            for node in _explain(migrated_db.owner, query)
+            if node.get("Relation Name") == "run_events"
+            and node["Node Type"] != "ModifyTable"
+        ]
+        assert scans, query
+        for node in scans:
+            assert node["Node Type"] != "Seq Scan", (query, node)
+            assert "project_id" in node.get("Index Cond", ""), (query, node)
 
 
 def test_the_grade_loss_view_looks_up_outcomes_through_their_index(

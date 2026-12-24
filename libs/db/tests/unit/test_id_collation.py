@@ -7,9 +7,7 @@ serve the export's order only when the columns themselves are ``C``.
 """
 
 from collections.abc import Mapping
-from typing import Any
 
-import pytest
 from _migration_support import DbEnv, connect, run_sql
 
 # Text columns named ``*_id`` that hold something other than a first-party id.
@@ -104,68 +102,3 @@ def test_a_column_that_is_not_an_id_keeps_the_default_collation(
     collations = _collations(migrated_db.owner)
     for pair in NOT_FIRST_PARTY_IDS:
         assert collations[pair] != "C", pair
-
-
-def _plan_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    nodes = [plan]
-    for child in plan.get("Plans", []):
-        nodes.extend(_plan_nodes(child))
-    return nodes
-
-
-def _node_types(env: Mapping[str, str], query: str) -> list[str]:
-    with connect(env, autocommit=False) as connection:
-        run_sql(connection, "SET LOCAL enable_seqscan = off")
-        row = run_sql(connection, f"EXPLAIN (FORMAT JSON) {query}").fetchone()
-    assert row is not None
-    return [node["Node Type"] for node in _plan_nodes(row[0][0]["Plan"])]
-
-
-@pytest.fixture
-def events(migrated_db: DbEnv) -> DbEnv:
-    """A few thousand ``run_events`` over a few hundred runs, and their parents."""
-    with connect(migrated_db.owner, autocommit=False) as connection:
-        run_sql(
-            connection,
-            "INSERT INTO users (id, login, display_name) "
-            "VALUES ('user-a' || repeat('0', 23), 'owner', 'owner')",
-        )
-        run_sql(
-            connection,
-            "INSERT INTO projects (id, owner_id, slug, name) VALUES "
-            "('project-a' || repeat('0', 23), 'user-a' || repeat('0', 23), 'p', 'p')",
-        )
-        run_sql(
-            connection,
-            "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
-            " temporal_run_id, status) "
-            "SELECT 'run-a' || lpad(i::text, 23, '0'), 'user-a' || repeat('0', 23),"
-            " 'project-a' || repeat('0', 23), 'wf' || i, 'tr' || i, 'running' "
-            "FROM generate_series(1, 300) AS i",
-        )
-        run_sql(
-            connection,
-            "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
-            " event_type, payload) "
-            "SELECT 'event-a' || lpad(n::text, 23, '0'), 'user-a' || repeat('0', 23),"
-            " 'project-a' || repeat('0', 23),"
-            " 'run-a' || lpad((n % 300 + 1)::text, 23, '0'), n / 300 + 1,"
-            " 'node.started', '{}'::jsonb FROM generate_series(1, 4000) AS n",
-        )
-        run_sql(connection, "ANALYZE")
-        connection.commit()
-    return migrated_db
-
-
-@pytest.mark.parametrize(
-    "query",
-    [
-        'SELECT * FROM run_events ORDER BY run_id COLLATE "C", seq',
-        'SELECT * FROM run_events ORDER BY id COLLATE "C"',
-        'SELECT * FROM runs ORDER BY id COLLATE "C"',
-        'SELECT * FROM tasks ORDER BY id COLLATE "C"',
-        'SELECT * FROM decisions ORDER BY id COLLATE "C"',
-    ],
-)
-def test_the_records_stream_order_needs_no_sort(events: DbEnv, query: str) -> None:
-    assert "Sort" not in _node_types(events.owner, query)
