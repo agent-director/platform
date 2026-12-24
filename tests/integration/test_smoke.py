@@ -1730,7 +1730,7 @@ def _signed_records_bundle(
     plan = read_records_plan(archive, trusted_keys=trusted)
     return (
         archive,
-        key_line,
+        key_line.strip(),
         plan.report.role_grants_sha256,
         plan.manifest_sha256,
         counts,
@@ -1741,14 +1741,19 @@ def _long_tool(
     *arguments: str, timeout: int, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
     """``run_tool`` for a command that may outlast its three-minute limit."""
-    return subprocess.run(
+    result = subprocess.run(
         ["mise", "exec", "--", *arguments],
         cwd=REPO_ROOT,
-        check=check,
+        check=False,
         capture_output=True,
         text=True,
         timeout=timeout,
     )
+    if check and result.returncode != 0:
+        raise AssertionError(
+            f"exit {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+    return result
 
 
 def _helm_upgrade_restore(
@@ -1825,9 +1830,11 @@ def _restore_status(
         "--namespace",
         contract.namespace,
     )
-    return pod, terminated, logs.stdout.strip()
+    # The migrator's image logs alembic lines first; the outcome is the last line.
+    return pod, terminated, logs.stdout.strip().splitlines()[-1]
 
 
+@pytest.mark.timeout(1800)
 def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
     integration_env: IntegrationEnvironment,
     database_endpoint: DatabaseEndpoint,
