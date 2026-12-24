@@ -7,7 +7,6 @@ The catalog tests below are the guard: a purge's duration on a loaded host is
 not.
 """
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -213,43 +212,14 @@ def _explain(env: Mapping[str, str], query: str) -> list[dict[str, Any]]:
     return _plan_nodes(row[0][0]["Plan"])
 
 
-# --- Plans and purge -------------------------------------------------------
+# --- Plans -----------------------------------------------------------------
 
-_RUNS = int(os.environ.get("PURGE_TRIPWIRE_RUNS", "2000"))
+_GRADES = 2000
 
 
-def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, runs: int) -> None:
-    """Add ``runs`` runs, half of them forks, each with children that point at it."""
+def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, rows: int) -> None:
+    """Add ``rows`` evaluations with a matured grade each, one in eight with an outcome."""
     suffix = "lpad(i::text, 23, '0')"
-    run_sql(
-        connection,
-        "INSERT INTO runs (id, owner_id, project_id, task_id, temporal_workflow_id,"
-        " temporal_run_id, status, ended_at, parent_run_id) "
-        f"SELECT 'run-b' || {suffix}, %(owner)s, %(project)s, %(task)s,"
-        " 'wf-b' || i, 'tr-b' || i, 'succeeded', now() - interval '3 days',"
-        f" CASE WHEN i %% 2 = 0 THEN 'run-b' || lpad((i - 1)::text, 23, '0') END "
-        "FROM generate_series(1, %(runs)s) AS i",
-        {
-            "owner": seed.shared.owner,
-            "project": seed.project,
-            "task": seed.task,
-            "runs": runs,
-        },
-    )
-    run_sql(
-        connection,
-        "INSERT INTO phase_transitions (id, owner_id, project_id, task_id, run_id,"
-        " from_phase, to_phase, actor_kind) "
-        f"SELECT 'transition-b' || {suffix}, %(owner)s, %(project)s, %(task)s,"
-        " 'run-b' || lpad(i::text, 23, '0'), 'questions', 'research', 'system' "
-        "FROM generate_series(1, %(runs)s) AS i WHERE i %% 2 = 1",
-        {
-            "owner": seed.shared.owner,
-            "project": seed.project,
-            "task": seed.task,
-            "runs": runs,
-        },
-    )
     run_sql(
         connection,
         "INSERT INTO pr_risk_evaluations (id, owner_id, project_id, repo_binding_id,"
@@ -257,13 +227,13 @@ def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, runs: int) -> N
         " verdict, verdict_rule_version, lineage_root_id) "
         f"SELECT 'riskeval-b' || {suffix}, %(owner)s, %(project)s, %(repo)s, i + 100,"
         " repeat('a', 40), repeat('b', 64), 'behavioral', 'SHADOW', '{}'::jsonb,"
-        " 'review', 'v1', %(task)s FROM generate_series(1, %(runs)s) AS i",
+        " 'review', 'v1', %(task)s FROM generate_series(1, %(rows)s) AS i",
         {
             "owner": seed.shared.owner,
             "project": seed.project,
             "repo": seed.repo,
             "task": seed.task,
-            "runs": runs,
+            "rows": rows,
         },
     )
     # A native grade must be current, so backdating one to mature it needs the
@@ -275,12 +245,12 @@ def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, runs: int) -> N
         " verdict, severity, miss_tag, grader_user_id, graded_at) "
         f"SELECT 'grade-b' || {suffix}, %(owner)s, %(project)s,"
         " 'riskeval-b' || lpad(i::text, 23, '0'), 'REVIEW_IN_FUTURE', 'tweak',"
-        " 'subtle_bug', %(human)s, now() - interval '90 days' FROM generate_series(1, %(runs)s) AS i",
+        " 'subtle_bug', %(human)s, now() - interval '90 days' FROM generate_series(1, %(rows)s) AS i",
         {
             "owner": seed.shared.owner,
             "project": seed.project,
             "human": seed.shared.human,
-            "runs": runs,
+            "rows": rows,
         },
     )
     run_sql(connection, "ALTER TABLE pr_operator_grades ENABLE TRIGGER USER")
@@ -290,11 +260,11 @@ def _seed_bulk(connection: "psycopg.Connection[Any]", seed: Any, runs: int) -> N
         " evidence_ref) "
         f"SELECT 'outcome-b' || {suffix}, %(owner)s, %(project)s,"
         " 'grade-b' || lpad(i::text, 23, '0'), 'revert', 'revert of the change' "
-        "FROM generate_series(1, %(runs)s) AS i WHERE i %% 8 = 0",
+        "FROM generate_series(1, %(rows)s) AS i WHERE i %% 8 = 0",
         {
             "owner": seed.shared.owner,
             "project": seed.project,
-            "runs": runs,
+            "rows": rows,
         },
     )
 
@@ -304,7 +274,7 @@ def populated(migrated_db: DbEnv) -> Any:
     with connect(migrated_db.owner, autocommit=False) as connection:
         shared = seed_shared(connection, "bulk")
         seed = seed_project(connection, shared, "bulk")
-        _seed_bulk(connection, seed, _RUNS)
+        _seed_bulk(connection, seed, _GRADES)
         run_sql(connection, "ANALYZE")
         connection.commit()
     return seed

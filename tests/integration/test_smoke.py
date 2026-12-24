@@ -921,37 +921,44 @@ def test_platform_app_role_is_least_privilege(
     app = role_endpoint(
         integration_env, database_endpoint, "databaseAppCredentialSecret"
     )
-    connection = connect_role(app)
-    assert connection.execute("SELECT current_user").fetchone() == (
-        required_value(integration_env.lifecycle, "databaseAppRole"),
-    )
-    assert connection.execute("SELECT count(*) FROM alembic_version").fetchone() == (1,)
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        connection.execute("CREATE TABLE app_must_not_create (id integer)")
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        connection.execute("UPDATE alembic_version SET version_num = version_num")
-    _assert_no_session_switch_execute(connection)
-    _assert_executable_functions_are_exactly_expected(connection, APP_GRANTED_FUNCTIONS)
-    _assert_audit_trail_is_append_only(connection)
-    with pytest.raises(
-        psycopg.errors.InsufficientPrivilege,
-        match=r"permission denied for view effective_spec_artifact_approvals",
-    ):
-        connection.execute(
-            "UPDATE effective_spec_artifact_approvals SET surface = surface"
+    # Each role's session lives only for its own checks: a session that sits idle
+    # while another role is checked can be dropped by a middlebox or the server.
+    with connect_role(app) as connection:
+        assert connection.execute("SELECT current_user").fetchone() == (
+            required_value(integration_env.lifecycle, "databaseAppRole"),
         )
-    with pytest.raises(
-        psycopg.errors.InsufficientPrivilege,
-        match=r"permission denied for function agent_director_purge_project",
-    ):
-        connection.execute(
-            "SELECT agent_director_purge_project(%s::text, %s::text, %s::text)",
-            (
-                "project-" + IMPOSSIBLE_ID_BODY,
-                "least-privilege check",
-                "audit-" + IMPOSSIBLE_ID_BODY,
-            ),
+        assert connection.execute(
+            "SELECT count(*) FROM alembic_version"
+        ).fetchone() == (1,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("CREATE TABLE app_must_not_create (id integer)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("UPDATE alembic_version SET version_num = version_num")
+        _assert_no_session_switch_execute(connection)
+        _assert_executable_functions_are_exactly_expected(
+            connection, APP_GRANTED_FUNCTIONS
         )
+        _assert_audit_trail_is_append_only(connection)
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for view effective_spec_artifact_approvals",
+        ):
+            connection.execute(
+                "UPDATE effective_spec_artifact_approvals SET surface = surface"
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for function agent_director_purge_project",
+        ):
+            connection.execute(
+                "SELECT agent_director_purge_project(%s::text, %s::text, %s::text)",
+                (
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "least-privilege check",
+                    "audit-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        _assert_no_database_privileges_beyond_connect(connection)
     probe = role_endpoint(
         integration_env, database_endpoint, "databaseProbeCredentialSecret"
     )
@@ -965,7 +972,6 @@ def test_platform_app_role_is_least_privilege(
             probe_connection, PROBE_GRANTED_FUNCTIONS
         )
         _assert_no_database_privileges_beyond_connect(probe_connection)
-    _assert_no_database_privileges_beyond_connect(connection)
 
 
 def _assert_no_database_privileges_beyond_connect(
