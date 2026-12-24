@@ -474,13 +474,22 @@ UNWRAPPED_TOOL = re.compile(
     r"|jq (?:-[a-z]+|length))\b"
 )
 UNWRAPPED_SCRIPT = re.compile(rf"(?<!{re.escape(SCRIPT_PREFIX)})release\.py")
+# The signing job checks out nothing, so it has no mise.toml and uses the runner's jq.
+RUNNER_JQ_JOB = ("_build-scan-push.yml", "attest")
 
 
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
 def test_pinned_tools_and_the_release_script_run_through_mise(path: Path) -> None:
     """gh and crane come from mise.toml, and release.py runs from the checked-out ref."""
     runs = [code_lines(s["run"]) for s in workflow_steps(path) if "run" in s]
-    assert [run for run in runs if UNWRAPPED_TOOL.search(run)] == []
+    unwrapped = [
+        (name, tool)
+        for name, job in workflow_jobs(path).items()
+        for step in job.get("steps", ())
+        for tool in UNWRAPPED_TOOL.findall(code_lines(step.get("run", "")))
+        if not ((path.name, name) == RUNNER_JQ_JOB and tool.startswith("jq "))
+    ]
+    assert unwrapped == []
     assert [run for run in runs if UNWRAPPED_SCRIPT.search(run)] == []
 
 
