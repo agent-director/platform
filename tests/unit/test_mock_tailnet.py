@@ -493,11 +493,11 @@ def test_up_creates_each_user_once(fake: FakeCluster) -> None:
     ]
 
 
-def test_up_mints_one_reusable_ephemeral_key_per_node_for_its_owner(
+def test_up_mints_one_reusable_key_per_node_for_its_owner(
     fake: FakeCluster,
 ) -> None:
     run_up(fake)
-    common = ["--reusable", "--ephemeral", "--expiration", "720h"]
+    common = ["--reusable", "--expiration", "720h"]
     json_output = ["--output", "json"]
     assert [key["arguments"] for key in fake.auth_keys] == [
         [*common, "--tags", "tag:agent-director", *json_output],
@@ -2013,14 +2013,14 @@ def test_the_mock_contacts_no_outside_service() -> None:
     assert config["disable_check_updates"] is True
     assert config["derp"]["urls"] == []
     assert config["derp"]["auto_update_enabled"] is False
-    assert config["node"]["ephemeral"]["inactivity_timeout"] == "2m"
 
 
-def test_client_nodes_are_ephemeral_and_other_listeners_use_no_tailnet() -> None:
+def test_client_nodes_are_permanent_and_other_listeners_use_no_tailnet() -> None:
     caddyfile = (MANIFESTS / "client.Caddyfile").read_text()
     # Options of every node are at the second level; blocks at that level are single nodes.
     options = re.findall(r"(?m)^\t\t([a-z_][^{\n]*)$", caddyfile.split("\n}\n")[0])
-    assert options == [f"control_url {INGRESS['controlUrl']}", "ephemeral"]
+    assert options == [f"control_url {INGRESS['controlUrl']}"]
+    assert "ephemeral" not in INGRESS
     service = manifest("headscale.yaml", "Service")
     metadata = service["metadata"]
     headscale = (

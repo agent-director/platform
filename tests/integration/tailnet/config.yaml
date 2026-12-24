@@ -37,10 +37,6 @@ dns:
   override_local_dns: false
   nameservers:
     global: []
-node:
-  ephemeral:
-    # While a dead node's entry exists, a new node with the same name gets another DNS name.
-    inactivity_timeout: 2m
 policy:
   mode: file
   path: /etc/headscale/policy.hujson

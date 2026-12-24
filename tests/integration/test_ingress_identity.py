@@ -53,8 +53,6 @@ POLICY_TIMEOUT = 60.0
 # pause between attempts is enough.
 POLICY_INTERVAL = 1.0
 
-# A stopped ingress logs its ephemeral node out by itself.
-NODE_LOGOUT_TIMEOUT = 20.0
 POD_START_TIMEOUT = 60.0
 
 
@@ -278,16 +276,10 @@ class IngressLifecycle:
         self.scale(SERVER, NAMESPACE, f"app={SERVER}", replicas)
 
     def forget_node(self) -> None:
-        """Wait until the stopped ingress has left the tailnet, and remove its entry if it stays."""
+        """Remove the entry of the stopped ingress, which would keep its DNS name."""
         cluster = self.tailnet.cluster
-        name = ingress_values()["hostname"]
-        deadline = time.monotonic() + NODE_LOGOUT_TIMEOUT
-        while nodes := list_nodes(cluster, name):
-            if time.monotonic() > deadline:
-                for node in nodes:
-                    delete_node(cluster, node["id"])
-                return
-            time.sleep(2)
+        for node in list_nodes(cluster, ingress_values()["hostname"]):
+            delete_node(cluster, node["id"])
 
     def delete_claim(self) -> None:
         name = self.claim["metadata"]["name"]

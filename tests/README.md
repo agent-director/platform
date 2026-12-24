@@ -98,6 +98,8 @@ Each port of the client pod sends requests as one identity:
 | 9005 | nobody: straight to the API, around the ingress. The API's NetworkPolicy must block it |
 | 9006 | nobody: straight to Headscale. It shows that the pod can reach other pods at all |
 
+The nodes reconnect by themselves after an outage, and a deploy restarts the client pod if one of its nodes is still offline. Only a node that you delete from Headscale stays away until you restart `deployment/tailnet-client` in the namespace `mock-tailnet`.
+
 When a deploy or a test cannot reach the ingress, it prints the pod states, the tailnet nodes and the logs of Headscale, the client pod and the ingress.
 
 ### What the mock does not prove

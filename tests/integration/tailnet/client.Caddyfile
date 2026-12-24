@@ -5,7 +5,6 @@
 	tailscale {
 		# Without it the nodes would try to join Tailscale's own control server.
 		control_url http://10.96.0.80:8080
-		ephemeral
 		admin {
 			auth_key {env.KEY_ADMIN}
 		}

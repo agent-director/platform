@@ -574,9 +574,9 @@ def mint_key(cluster: Cluster, owner: Sequence[str]) -> tuple[int, str]:
         cluster,
         "preauthkeys",
         "create",
-        # A pod that lost its state registers again with the same key.
+        # A pod that lost its state registers again with the same key. Not ephemeral: Headscale
+        # deletes such a node when it is offline for a while, and a running one never returns.
         "--reusable",
-        "--ephemeral",
         "--expiration",
         KEY_LIFETIME,
         *owner,
@@ -871,8 +871,9 @@ def restart_lost_client(
 ) -> None:
     """Restart the client pod if one of its nodes registered and is offline.
 
-    A missing entry shows nothing, because a client node registers on its first use. An entry
-    older than the running container can belong to an earlier pod.
+    A missing entry shows nothing, because a client node registers on its first use; only a
+    person deletes the entry of a living one. An entry older than the running container can
+    belong to an earlier pod.
     """
     online = {node["name"] for node in nodes if node.get("online", False)}
     registered = [
@@ -922,7 +923,7 @@ def up(cluster: Cluster, target: Target, now: datetime) -> None:
     if check_target(cluster, target) and headscale_settled(cluster, now):
         # Every node is offline for a moment after a restart of Headscale, which the apply
         # below can cause, so dead nodes can only be told apart before it. A living node whose
-        # entry is deleted does not register again. Otherwise Headscale's own timeout cleans up.
+        # entry is deleted does not register again. Otherwise a later ``up`` cleans up.
         nodes = list_nodes(cluster, "")
         # Before the deletion, so the next ``up`` repeats a restart that failed.
         restart_lost_client(cluster, nodes, now)

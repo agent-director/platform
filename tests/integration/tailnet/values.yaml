@@ -4,7 +4,6 @@ caddyTailscale:
   enabled: true
   hostname: ingress
   tailnet: kind.test.ts.net
-  ephemeral: true
   controlUrl: http://10.96.0.80:8080
   secretName: mock-tailnet-ingress-auth
   tls:
