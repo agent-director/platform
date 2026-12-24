@@ -24,7 +24,7 @@ keeps an accidental name collision an error).
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -84,6 +84,31 @@ class RuntimeRole:
 RUNTIME_ROLES: tuple[RuntimeRole, ...] = (
     RuntimeRole("app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE),
 )
+
+# The privileges the baseline gives a runtime role. The grants and revokes the
+# helpers emit and the runner's check of what a runtime role holds
+# (``runtime_grants``) both read these, so a change here changes both.
+#
+# Default privileges (and so every ordinary table and sequence the owner
+# creates) give a runtime role these:
+TABLE_DEFAULT_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE")
+SEQUENCE_DEFAULT_PRIVILEGES = ("USAGE", "SELECT")
+# A runtime role loses these on an append-only table, and these on a
+# delete-guarded one; a view gives it ``SELECT`` only.
+APPEND_ONLY_REVOKED_PRIVILEGES = ("UPDATE", "DELETE", "TRUNCATE")
+DELETE_GUARDED_REVOKED_PRIVILEGES = ("DELETE", "TRUNCATE")
+VIEW_PRIVILEGES = ("SELECT",)
+ALEMBIC_VERSION_PRIVILEGES = ("SELECT",)
+# The columns a runtime role may still ``UPDATE`` on an append-only table that
+# has an ``AllowedUpdate``. A revision that passes ``allowed_update`` to
+# ``make_append_only`` for a table lists that table's columns here and reads
+# them back from this map, so the grant and the runner's check cannot differ.
+APPEND_ONLY_UPDATE_COLUMNS: Mapping[str, tuple[str, ...]] = {
+    "spec_artifacts": ("auto_advanced", "auto_advanced_actor_kind"),
+    "dormant_symbol_registry": ("cleared_by_checkpoint_id", "cleared_at"),
+    "openappa_policy_revisions": ("published_by_user_id", "published_at"),
+    "openappa_battery_revisions": ("published_by_user_id", "published_at"),
+}
 
 
 # Objects emitted by the helpers in this process, read by the catalog tests.
@@ -189,6 +214,37 @@ def _bind(op: Any) -> Any:
     return op.get_bind()
 
 
+def append_only_trigger(table: str) -> str:
+    """Name of the row trigger ``make_append_only`` creates on ``table``."""
+    return _derived_name(table, "", "_append_only")
+
+
+def delete_guard_trigger(table: str) -> str:
+    """Name of the row trigger ``make_delete_guarded`` creates on ``table``."""
+    return _derived_name(table, "", "_delete_guard")
+
+
+def expected_relation_privileges(
+    relkind: str, *, append_only: bool = False, delete_guarded: bool = False
+) -> frozenset[str]:
+    """The privileges a runtime role holds on one relation of ``public``.
+
+    ``relkind`` is the ``pg_class`` kind: ``v`` for a view, ``S`` for a
+    sequence, anything else for a table. ``append_only`` and ``delete_guarded``
+    say which helper protected the table.
+    """
+    if relkind == "S":
+        return frozenset(SEQUENCE_DEFAULT_PRIVILEGES)
+    if relkind == "v":
+        return frozenset(VIEW_PRIVILEGES)
+    privileges = set(TABLE_DEFAULT_PRIVILEGES)
+    if append_only:
+        privileges -= set(APPEND_ONLY_REVOKED_PRIVILEGES)
+    if delete_guarded:
+        privileges -= set(DELETE_GUARDED_REVOKED_PRIVILEGES)
+    return frozenset(privileges)
+
+
 def baseline_grant_statements(
     owner: str,
     runtime_roles: Sequence[str],
@@ -196,7 +252,14 @@ def baseline_grant_statements(
     *,
     alembic_version_exists: bool,
 ) -> list[str]:
-    """The grants that a filtered restore or a recreated role can lose.
+    """The grants that a filtered restore can lose and that carry no table data.
+
+    These are the database, schema and ``alembic_version`` grants, the
+    ``PUBLIC`` revokes and the default ``EXECUTE`` revoke. They do not include
+    the table, sequence, column and function privileges or the default
+    privileges of a runtime role: a role dropped together with its owned
+    objects loses those, ``runtime_grants`` refuses it, and nothing here
+    restores them.
 
     Callers execute them in order; the revision that first establishes the
     baseline and the runner that re-asserts it on every run share this list.
@@ -235,7 +298,10 @@ $database_privileges$
         ),
     ]
     if alembic_version_exists:
-        statements.append(f"GRANT SELECT ON public.alembic_version TO {grantees}")
+        statements.append(
+            f"GRANT {', '.join(ALEMBIC_VERSION_PRIVILEGES)} "
+            f"ON public.alembic_version TO {grantees}"
+        )
     return statements
 
 
@@ -246,11 +312,11 @@ def default_privilege_statements(owner: str, runtime_roles: Sequence[str]) -> li
     return [
         (
             f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA public "
-            f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {grantees}"
+            f"GRANT {', '.join(TABLE_DEFAULT_PRIVILEGES)} ON TABLES TO {grantees}"
         ),
         (
             f"ALTER DEFAULT PRIVILEGES FOR ROLE {owner_q} IN SCHEMA public "
-            f"GRANT USAGE, SELECT ON SEQUENCES TO {grantees}"
+            f"GRANT {', '.join(SEQUENCE_DEFAULT_PRIVILEGES)} ON SEQUENCES TO {grantees}"
         ),
     ]
 
@@ -287,13 +353,14 @@ def make_append_only(
     """Make ``table`` append-only for every runtime role, with trigger defence in depth."""
     roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
-    trigger = _derived_name(table, "", "_append_only")
+    trigger = append_only_trigger(table)
     truncate_trigger = _derived_name(table, "", "_append_only_truncate")
     trigger_q = quote_identifier(trigger, "trigger name")
     truncate_trigger_q = quote_identifier(truncate_trigger, "trigger name")
+    revoked = ", ".join(APPEND_ONLY_REVOKED_PRIVILEGES)
 
     if allowed_update is None:
-        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
+        _execute(op, f"REVOKE {revoked} ON {table_q} FROM {roles_q}")
         _execute(
             op,
             f"CREATE TRIGGER {trigger_q} BEFORE UPDATE OR DELETE ON {table_q} "
@@ -344,7 +411,7 @@ END
 $body$
 """,
         )
-        _execute(op, f"REVOKE UPDATE, DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
+        _execute(op, f"REVOKE {revoked} ON {table_q} FROM {roles_q}")
         _execute(op, f"GRANT UPDATE ({column_list}) ON {table_q} TO {roles_q}")
         _execute(
             op,
@@ -857,9 +924,10 @@ def make_delete_guarded(op: Any, table: str) -> None:
     """
     roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
-    delete_trigger = _derived_name(table, "", "_delete_guard")
+    delete_trigger = delete_guard_trigger(table)
     truncate_trigger = _derived_name(table, "", "_delete_guard_truncate")
-    _execute(op, f"REVOKE DELETE, TRUNCATE ON {table_q} FROM {roles_q}")
+    revoked = ", ".join(DELETE_GUARDED_REVOKED_PRIVILEGES)
+    _execute(op, f"REVOKE {revoked} ON {table_q} FROM {roles_q}")
     _execute(
         op,
         f"CREATE TRIGGER {quote_identifier(delete_trigger, 'trigger name')} "
@@ -1101,7 +1169,7 @@ def create_view(op: Any, name: str, select_sql: str) -> None:
     roles_q = _grantees(runtime_roles())
     _execute(op, f"CREATE VIEW {view_q} WITH (security_invoker = true) AS {select_sql}")
     _execute(op, f"REVOKE ALL ON {view_q} FROM {roles_q}")
-    _execute(op, f"GRANT SELECT ON {view_q} TO {roles_q}")
+    _execute(op, f"GRANT {', '.join(VIEW_PRIVILEGES)} ON {view_q} TO {roles_q}")
     REGISTERED_VIEWS.add(name)
 
 

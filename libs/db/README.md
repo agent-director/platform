@@ -28,6 +28,7 @@
 | `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow`, `RunEventPayload`, `AuditDetails` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py` (with `RUNTIME_ROLES`), and `versions/`, which holds the single baseline revision `0001_baseline` |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
+| `agent_director_db/runtime_grants.py` | The check of what each runtime role holds, `RuntimeGrantsError` and `repair_statements` |
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), importable without the `ops` extra |
 | `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
@@ -56,11 +57,11 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 
 Exit codes: `0` success, `1` error, `2` invalid arguments (argparse), `75` (`EX_TEMPFAIL`) for anything a retry can clear: the database, a role or the migration lock did not become available within `--lock-timeout`, a row lock timed out, a deadlock was detected, or the database dropped the connection (`LockTimeout`, `LockConflict` and `DatabaseUnavailable`, see "Import refusals"). The kubelet's initContainer backoff retries a `75`. `director db <args>` (the `director` CLI) exits `127` when `director-db` is not installed. The connection comes from the `PG*` variables only; the URL and the environment are never logged.
 
-The `db-migrator` image has no console scripts. It ships `/usr/local/bin/director-db`, a wrapper that runs `python -m agent_director_db.cli`, so the commands in this file run in the image as written.
+The `db-migrator` image has no console scripts. It ships `/usr/local/bin/director-db`, a wrapper that runs `python -P -m agent_director_db.cli`, so the commands in this file run in the image as written. Use `director-db` rather than `python -m agent_director_db.cli`: `-P` keeps the working directory off `sys.path`, so a bundle directory cannot shadow a module, and `PYTHONPATH=/app` names the source packages.
 
 `upgrade` opens one connection for the whole run. It takes a session-level `pg_try_advisory_lock` on it and polls every 2 seconds, and the same session then runs the DDL, so losing the session rolls back the DDL together with the lock. While it waits it logs the holder's pid, user name, application name and client address. The wait is the first thing that happens, before any dump: a purge, an export or an import in progress holds the same key, so the migrator waits for it (see "Interactions with deploys"). The holder's own run time must fit inside the waiting migrator's `--lock-timeout` and the deploy wait budget. If the holder is a stuck session, an operator with the right to do so ends it with `SELECT pg_terminate_backend(<pid>)` (the pid is in the log line), after confirming it is not a migration in progress. The session sets `lock_timeout=10s` (a DDL statement that waits on a table lock fails fast), `statement_timeout=0` (DDL is never time-boxed) and `client_connection_check_interval=10s`.
 
-Under the lock it re-asserts the baseline grants, then decides between three cases:
+Under the lock it re-asserts the baseline grants and, on a database that already has a schema, checks that every runtime role holds the privileges the baseline gives it (see "A recreated runtime role"), then decides between three cases:
 
 - **Fresh install** (no `alembic_version`, and `public` holds only extension members): no backup, apply the whole chain.
 - **Up to date**: nothing to apply.
@@ -70,18 +71,42 @@ An `alembic_version` table that is missing or empty beside objects that no revis
 
 A database whose stored revision is not in this image's chain is refused with `SchemaAheadError` (exit 1) before anything changes: the image is older than the schema, and the message names the stored revision and this image's head. Roll forward to the release that wrote that revision, or restore. `director-db check` prints the same refusal. An id from a squashed or unknown history is refused the same way, so a kind or development database created before the baseline was edited in place must be recreated.
 
-Alembic runs on the same connection, one transaction per revision, so a failing revision leaves the earlier ones committed. The grants that a filtered restore or a recreated role loses are re-asserted on every run, up-to-date runs included, both before Alembic starts and after it finishes, so a function that a revision creates is never born executable by `PUBLIC`. They are:
+Alembic runs on the same connection, one transaction per revision, so a failing revision leaves the earlier ones committed. The grants that a filtered restore loses are re-asserted on every run, up-to-date runs included, both before Alembic starts and after it finishes, so a function that a revision creates is never born executable by `PUBLIC`. They are:
 
 - `CONNECT` and `TEMPORARY` on the database are revoked from `PUBLIC`. `CONNECT` is granted to the owner, every runtime role and the probe role, and `TEMPORARY` to nobody but the owner, so a role of the cluster that the list does not name cannot connect or create temporary objects.
 - No `CREATE` on `public` for `PUBLIC`, and `USAGE` on it for every runtime role and the probe role.
 - No default `EXECUTE` on new functions for `PUBLIC`.
 - `SELECT` on `alembic_version` for every runtime role and the probe role.
 
-After the upgrade the runner also confirms the lock is still held by its session and checks the stored revision.
+After the upgrade the runner also confirms the lock is still held by its session, checks the stored revision and checks the runtime roles again.
+
+**A recreated runtime role.** A runtime role that was dropped together with what it owns (`DROP OWNED BY`, `DROP ROLE`) and created again keeps its name and gets `CONNECT` back from the list above, but has lost everything else: its default privileges and every table, sequence, column and function privilege. The runner does not repair this, because a blanket `GRANT ... ON ALL TABLES` would undo the `REVOKE` of an append-only table and its column grants. It checks instead, on every run that finds a schema, before the backup and before any revision, and again before it reports success (`FRESH_INSTALL`, `UP_TO_DATE` or `UPGRADED`). For each role in `RUNTIME_ROLES` it compares what the role holds by name (not through membership or `PUBLIC`) with what the baseline gives it, read from the constants in `migrations/helpers.py` that the baseline grants with:
+
+- the default privileges of the owner in `public`: `SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT` on sequences;
+- the privileges on every table, view and sequence the owner owns: the table privileges above, minus `UPDATE, DELETE, TRUNCATE` on an append-only table and minus `DELETE, TRUNCATE` on a delete-guarded one (found through the trigger the helper created), `SELECT` only on a view and on `alembic_version`, and nothing beyond;
+- the column `UPDATE` privileges of an append-only table that allows one (`APPEND_ONLY_UPDATE_COLUMNS`);
+- `EXECUTE` on the CHECK functions and on nothing else.
+
+A difference, a missing privilege or an extra one, is refused with `RuntimeGrantsError` (exit 1, like `SchemaAheadError`). The message names the role and the kinds of difference with a count of objects, for example `role 'platform_app': default privileges on tables (1 differ), table, view and sequence privileges (<n> differ)`, and never a value. The `db-migrate` initContainer then exits non-zero, `unified-api` stays down and nothing was changed. To recover, print the statements that remove the differences, review them, run them as the owner, and let the next run confirm. `repair_statements` names only the objects that differ, so an append-only table never gets back a privilege it was not meant to have:
+
+```sh
+kubectl exec -n <ns> db-oneoff -- python -P -c '
+import os
+from agent_director_db.engine import create_sync
+from agent_director_db.runtime_grants import repair_statements
+engine = create_sync(os.environ)
+with engine.connect() as connection:
+    for statement in repair_statements(connection):
+        print(statement + ";")
+' > repair.sql
+kubectl exec -i -n <ns> db-oneoff -- psql -v ON_ERROR_STOP=1 --single-transaction -f - < repair.sql
+```
+
+The pod is the owner's one-off pod of "Running commands in the cluster" (`PGUSER` is the owner). Read `repair.sql` before the second command. Then delete the pod and let the migrator run again, or run `director-db upgrade`: the runner re-asserts the baseline grants (`CONNECT`, schema `USAGE`, `alembic_version`) first and reports `UP_TO_DATE` once the check passes. A database restored with `pg_restore` keeps these privileges, because the dump carries them; the restore drill checks that.
 
 Every revision is forward-only: `downgrade()` raises. The only rollback is restoring the pre-migration dump. The migrator must reach PostgreSQL directly, not through a transaction-mode pooler, because session-level advisory locks do not survive one.
 
-Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`. The runtime roles are the `RUNTIME_ROLES` list in `migrations/helpers.py` (today only the app role). Every listed role receives what the app role receives, every `REVOKE` names every listed role, and the runner waits for each of them and re-asserts their baseline grants on every run, which also covers a database restored from a dump.
+Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`. The runtime roles are the `RUNTIME_ROLES` list in `migrations/helpers.py` (today only the app role). Every listed role receives what the app role receives, every `REVOKE` names every listed role, and the runner waits for each of them, re-asserts their database, schema and `alembic_version` grants on every run (which also covers a database restored from a dump) and refuses a role whose other privileges differ from the baseline's (see "A recreated runtime role").
 
 **The baseline.** The schema is one revision, `0001_baseline`, built from one function per section (roles and privileges, identity, catalogue, spec, runs and audit, risk, OpenAPPA and the purge functions); the section headings below follow it. Until the first release the baseline is edited in place, and a database built from an earlier edit must be recreated. From the first release every revision is forward-only (see `CONTRIBUTING.md`).
 
@@ -104,7 +129,7 @@ Role names default to `platform_app` and `platform_probe` and can be set with `P
 
 ## Running commands in the cluster
 
-Export, import, a purge and a restore run from a one-off pod built from the `db-migrator` image, with the connection described only by `PG*` variables. The image's entrypoint is `python -m agent_director_db.cli`, so the pod overrides `command` with `sleep` and each step runs through `kubectl exec`, where `director-db`, `psql`, `pg_restore` and `python` are on the `PATH`. `<release>` is the Helm release, `<ns>` its namespace and `<fullname>` the chart's resource-name prefix (see the chart README). Take the image reference from the running migrator: `kubectl get deployment -n <ns> <unified-api deployment> -o jsonpath='{.spec.template.spec.initContainers[0].image}'`.
+Export, import, a purge and a restore run from a one-off pod built from the `db-migrator` image, with the connection described only by `PG*` variables. The image's entrypoint is `python -P -m agent_director_db.cli`, so the pod overrides `command` with `sleep` and each step runs through `kubectl exec`, where `director-db`, `psql`, `pg_restore` and `python` are on the `PATH`. `<release>` is the Helm release, `<ns>` its namespace and `<fullname>` the chart's resource-name prefix (see the chart README). Take the image reference from the running migrator: `kubectl get deployment -n <ns> <unified-api deployment> -o jsonpath='{.spec.template.spec.initContainers[0].image}'`.
 
 | Purpose | Secret (keys `username`, `password`) | `PGDATABASE` |
 |---|---|---|
@@ -227,7 +252,7 @@ The sequence is fixed:
 7. Print the receipt line (stdout and termination message) and write `receipt.json` (`0600`: revisions, key, digests, time) directly in the scratch directory, outside the `backup-<id>` directories that the stale cleanup removes. The scratch `emptyDir` survives container restarts and ends with the pod.
 8. Remove the per-run directory, whatever happened.
 
-**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each step gets only the time that is left. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails after an equal share of the time left (a third for the first of three attempts), so a retry still has time. An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump: a default install supports a dump of at most 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
+**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each subprocess and the upload get only the time that is left; encryption cannot be interrupted, so the budget is checked when it finishes. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails after an equal share of the time left (a third for the first of three attempts), so a retry still has time. An attempt that has already sent its whole body cannot be stopped: the server can still store that object after the backup has failed, which leaves an encrypted object that no receipt names (the writer cannot delete it; the bucket lifecycle rule expires it). An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump: a default install supports a dump of at most 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod.
 
@@ -271,7 +296,7 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
    kubectl delete pod -n <ns> db-owner
    ```
 
-6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default privileges, and then applies any revision newer than the dump.
+6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default `EXECUTE` revoke. The table and default privileges of the runtime roles come from the dump, and the runner checks them before it applies any revision newer than the dump.
 
 `libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump, and checks that a function the newer revision creates is executable by neither `PUBLIC` nor the probe role.
 

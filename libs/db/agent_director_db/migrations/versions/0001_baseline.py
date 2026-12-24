@@ -2888,7 +2888,7 @@ def _spec() -> None:
         op,
         "spec_artifacts",
         allowed_update=helpers.AllowedUpdate(
-            columns=["auto_advanced", "auto_advanced_actor_kind"],
+            columns=helpers.APPEND_ONLY_UPDATE_COLUMNS["spec_artifacts"],
             condition_sql=(
                 "NOT OLD.auto_advanced AND NEW.auto_advanced"
                 " AND NEW.auto_advanced_actor_kind IS NOT NULL"
@@ -3912,7 +3912,7 @@ def _risk() -> None:
         op,
         "dormant_symbol_registry",
         allowed_update=helpers.AllowedUpdate(
-            columns=["cleared_by_checkpoint_id", "cleared_at"],
+            columns=helpers.APPEND_ONLY_UPDATE_COLUMNS["dormant_symbol_registry"],
             condition_sql=(
                 "OLD.cleared_at IS NULL AND OLD.cleared_by_checkpoint_id IS NULL"
                 " AND NEW.cleared_at IS NOT NULL"
@@ -4321,7 +4321,7 @@ def _openappa() -> None:
             op,
             table,
             allowed_update=helpers.AllowedUpdate(
-                columns=["published_by_user_id", "published_at"],
+                columns=helpers.APPEND_ONLY_UPDATE_COLUMNS[table],
                 condition_sql="OLD.published_at IS NULL AND NEW.published_at IS NOT NULL",
             ),
         )

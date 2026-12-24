@@ -2,10 +2,12 @@
 
 ``upgrade`` waits for the database and every runtime and probe role, then opens
 one migration connection and takes the session-level migration lock on it. That
-same connection re-asserts the baseline grants, decides between a fresh
-install, an up-to-date schema and a pending upgrade, refuses a schema that is
-ahead of the image, runs the backup hook before touching a managed schema,
-applies Alembic, verifies the stored revision and re-asserts the grants again.
+same connection re-asserts the baseline grants, refuses a runtime role that
+does not hold the privileges the baseline gives it (``runtime_grants``),
+decides between a fresh install, an up-to-date schema and a pending upgrade,
+refuses a schema that is ahead of the image, runs the backup hook before
+touching a managed schema, applies Alembic, verifies the stored revision,
+re-asserts the grants again and checks the runtime roles once more.
 Because the lock and the DDL share a session, losing the session rolls the DDL
 back together with the lock.
 """
@@ -26,6 +28,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
+from agent_director_db import runtime_grants
 from agent_director_db.backup_types import BackupHook, BackupReceipt
 from agent_director_db.engine import create_sync, database_url
 from agent_director_db.locks import (
@@ -219,7 +222,13 @@ def _pending_count(script: ScriptDirectory, current: str | None, head: str) -> i
 
 
 def reassert_baseline_grants(conn: Connection) -> None:
-    """Re-issue the grants a filtered restore or a recreated role would have lost."""
+    """Re-issue the database, schema and ``alembic_version`` grants and the ``PUBLIC`` revokes.
+
+    A filtered restore loses these. The table, sequence, column and function
+    privileges and the default privileges of a runtime role that was dropped
+    and created again are not re-issued here: ``runtime_grants`` refuses that
+    role instead.
+    """
     owner = conn.execute(text("SELECT current_user")).scalar_one()
     for statement in helpers.baseline_grant_statements(
         owner,
@@ -343,6 +352,10 @@ def _locked_upgrade(
     # Before the DDL: a restored database has lost its default privileges, and
     # every function a revision creates would otherwise be born executable.
     reassert_baseline_grants(conn)
+    if current is not None:
+        # Refused before any backup or DDL: a revision applied over a role
+        # without its default privileges would leave its new tables ungranted.
+        runtime_grants.verify_runtime_role_grants(conn)
     if current is not None and _pending_count(script, current, head) == 0:
         return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
@@ -372,4 +385,5 @@ def _locked_upgrade(
     if stored != head:
         raise RuntimeError(f"expected revision {head} after upgrade, found {stored}")
     reassert_baseline_grants(conn)
+    runtime_grants.verify_runtime_role_grants(conn)
     return UpgradeResult(outcome, current, head, receipt)
