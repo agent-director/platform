@@ -1210,6 +1210,8 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
     text = "\n".join(harness.commands).replace(str(harness.root), "ROOT")
     text = re.sub(r"(verify|private-values|substrate-values)\.\w{8}", r"\1.TEMP", text)
     text = re.sub(r"(?<= --version )\S+", "VERSION", text)
+    # The kind backup identity is generated on the first deploy of each cluster.
+    text = re.sub(r"\bage1[0-9a-z]{58}\b", "RECIPIENT", text)
     text = text.replace(
         "kubectl --context kind-owned-unit --request-timeout=15s ", "kubectl "
     )
@@ -1220,24 +1222,40 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
 def normal_deploy_commands() -> list[str]:
     """What ``tool_commands`` shows for a full deploy with a real tailnet and without the mock."""
     pull = "image.pullPolicy=IfNotPresent"
-    cluster = (
-        "--timeout 600s --kube-context kind-owned-unit"
+    kube = (
+        " --kube-context kind-owned-unit"
         " --kubeconfig ROOT/.cache/clusters/owned-unit/kubeconfig"
     )
+    cluster = "--timeout 600s" + kube
+    # The platform release waits for the schema migration as well.
+    migration = "--timeout 900s" + kube
     platform = " ".join(
         [
             "release-unit charts/platform --namespace platform-unit",
             *(
                 f"--set {component}.image.tag=local"
-                for component in ("workers", "unifiedApi", "frontend", "caddyTailscale")
+                for component in (
+                    "workers",
+                    "unifiedApi",
+                    "frontend",
+                    "caddyTailscale",
+                    "dbMigrator",
+                )
             ),
             "--set workers.substrateNamespace=substrate-unit",
             "--set rustfs.substrateNamespace=substrate-unit",
             "-f charts/platform/values-kind.yaml",
             *(
                 f"--set {component}.{pull}"
-                for component in ("unifiedApi", "frontend", "workers", "caddyTailscale")
+                for component in (
+                    "unifiedApi",
+                    "frontend",
+                    "workers",
+                    "caddyTailscale",
+                    "dbMigrator",
+                )
             ),
+            '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',
             "-f ROOT/.cache/deploy/private-values.TEMP",
             "--set-string caddyTailscale.tailnet=real.example.ts.net",
             "--set workers.substratePort=50051 --set temporal.enabled=true",
@@ -1263,9 +1281,9 @@ def normal_deploy_commands() -> list[str]:
         ("temporal", "temporal_visibility"),
     ]
     releases = [
-        ("provider-unit", "provider-release-unit"),
-        ("platform-unit", "release-unit"),
-        ("substrate-unit", "substrate-release-unit"),
+        ("provider-unit", "provider-release-unit", "600s"),
+        ("platform-unit", "release-unit", "900s"),
+        ("substrate-unit", "substrate-release-unit", "600s"),
     ]
     verify = "kubectl --kubeconfig ROOT/.cache/clusters/owned-unit/verify.TEMP --context kind-owned-unit"
     return sorted(
@@ -1291,7 +1309,7 @@ def normal_deploy_commands() -> list[str]:
             "kubectl create namespace platform-unit --dry-run=client -o json",
             # The two namespaces and the Secret tailscale-auth.
             *["kubectl apply -f -"] * 3,
-            f"helm upgrade --install {platform} --wait --wait-for-jobs {cluster}",
+            f"helm upgrade --install {platform} --wait --wait-for-jobs {migration}",
             (
                 "kubectl wait --for=create postgresql/release-unit-db --namespace platform-unit"
                 " --timeout 600s"
@@ -1312,9 +1330,16 @@ def normal_deploy_commands() -> list[str]:
                 )
             ),
             "kubectl get configmap kube-root-ca.crt --namespace platform-unit -o json",
-            # The first reads the trust settings, the second copies them.
+            # For each trust bundle, the first reads its settings, the second copies them.
             *[
                 "kubectl get configmap release-unit-db-trust --namespace platform-unit -o json"
+            ]
+            * 2,
+            *[
+                (
+                    "kubectl get configmap release-unit-platform-rustfs-trust"
+                    " --namespace platform-unit -o json"
+                )
             ]
             * 2,
             "kubectl create namespace substrate-unit --dry-run=client -o json",
@@ -1323,7 +1348,7 @@ def normal_deploy_commands() -> list[str]:
                 " -o json"
             ),
             f"kubectl get secret agent-substrate.{credentials} --namespace platform-unit -o json",
-            *["kubectl apply --namespace substrate-unit -f -"] * 3,
+            *["kubectl apply --namespace substrate-unit -f -"] * 4,
             (
                 "helm upgrade --install substrate-release-unit charts/agent-substrate"
                 f" -f ROOT/.cache/deploy/substrate-values.TEMP {substrate}"
@@ -1331,7 +1356,7 @@ def normal_deploy_commands() -> list[str]:
             ),
             *(
                 command
-                for namespace, release in releases
+                for namespace, release, timeout in releases
                 for command in (
                     (
                         f"kubectl get deployments --namespace {namespace}"
@@ -1339,7 +1364,7 @@ def normal_deploy_commands() -> list[str]:
                     ),
                     (
                         f"kubectl rollout status deployment/controller-unit --namespace {namespace}"
-                        " --timeout 600s"
+                        f" --timeout {timeout}"
                     ),
                 )
             ),
