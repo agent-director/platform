@@ -87,8 +87,8 @@ Role names default to `platform_app` and `platform_probe` and can be set with `P
 
 **Failed migration.** Each revision commits on its own, so a revision that fails halfway leaves the earlier ones applied and the failed one rolled back, and the `db-migrate` initContainer exits non-zero. The kubelet restarts it with backoff, and every restart retries the same revision. To recover:
 
-1. Scale `unified-api` to 0 to stop the retries (the workers keep their last state and report not ready if the head changed).
-2. Find the backup. The summary line `backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>` is printed on stdout right after the upload, before any DDL, and is also written to the container's termination message, so it survives the failure: `kubectl logs <pod> -c db-migrate`, or `kubectl describe pod <pod>` (the `db-migrate` state's message). A pod reuses its first dump for every restart (see "Pre-migration backup"), so a stuck migration uploads one object per pod, and the earlier dump is the correct restore point after a partial apply. Copy the line off-cluster.
+1. Copy the backup line off-cluster first. The line `backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>` is printed on stdout right after the upload, before any DDL, and is also written to the container's termination message, so it survives the failure: `kubectl logs <pod> -c db-migrate`, or `kubectl describe pod <pod>` (the `db-migrate` state's message). It is the only record of the object key and both digests (the writer identity cannot list or read the bucket), and deleting the pod, which scaling the Deployment to 0 does, deletes the logs and the message with it. A pod reuses its first dump for every restart (see "Pre-migration backup"), so a stuck migration uploads one object per pod, and the earlier dump is the correct restore point after a partial apply.
+2. Then scale `unified-api` to 0 to stop the retries (the workers keep their last state and report not ready if the head changed).
 3. Prefer fixing forward: ship a corrected release whose revision applies cleanly from the state the failed one left, and deploy it. Nothing in the failed revision's transaction was kept, so the database is at the last revision that committed.
 4. Restore only when a revision committed bad data or a bad schema that a corrected release cannot repair. Follow "Restore (the only rollback)".
 
@@ -101,6 +101,101 @@ Role names default to `platform_app` and `platform_probe` and can be set with `P
 - The migrator's exclusive try-lock polls for `--lock-timeout` seconds. If one of these is still running, `db-migrate` exits 75 and `unified-api` stays down until the kubelet's retry finds the lock free, so do not deploy during an export, an import or a purge.
 - In the other direction an export waits for a running migration or import for `--lock-timeout` seconds and exits 75 on expiry, and a purge waits for them for as long as the caller's `lock_timeout` allows and then fails with `55P03`. A dry run takes no lock: it only needs the schema at head, which it checks.
 - There is no probe for this in `deploy.sh`: it has no database credential, and a credential on the host would widen the trust boundary. A guard that refuses a deploy while one of these runs belongs to the in-cluster admin import and export Jobs of the identity stream, which are the first callers that run them in the cluster.
+
+## Running commands in the cluster
+
+Export, import, a purge and a restore run from a one-off pod built from the `db-migrator` image, with the connection described only by `PG*` variables. The image's entrypoint is `python -m agent_director_db.cli`, so the pod overrides `command` with `sleep` and each step runs through `kubectl exec`, where `director-db`, `psql`, `pg_restore` and `python` are on the `PATH`. `<release>` is the Helm release, `<ns>` its namespace and `<fullname>` the chart's resource-name prefix (see the chart README). Take the image reference from the running migrator: `kubectl get deployment -n <ns> <unified-api deployment> -o jsonpath='{.spec.template.spec.initContainers[0].image}'`.
+
+| Purpose | Secret (keys `username`, `password`) | `PGDATABASE` |
+|---|---|---|
+| Export and import (the application role, `database.appUser`) | `platform-app.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
+| Purge and restore (the owner) | `platform.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
+| Dropping and creating the database (the cluster superuser) | `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (the operator's own `postgres` user; confirm with `kubectl get secret -n <ns>`) | `postgres` |
+
+The Secret name is `<role>.<release>-db.credentials.postgresql.acid.zalan.do` with underscores in the role name written as hyphens. Put `username` in `PGUSER` and `password` in `PGPASSWORD` with `secretKeyRef`, never in the manifest. The pod needs the release instance label, because the RustFS NetworkPolicy admits only pods of the release.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-oneoff
+  labels:
+    app.kubernetes.io/instance: <release>
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: one-off
+      image: <the db-migrator image reference>
+      command: ["sleep", "3600"]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      env:
+        - {name: PGHOST, value: "<release>-db.<ns>.svc.cluster.local"}
+        - {name: PGPORT, value: "5432"}
+        - {name: PGDATABASE, value: platform}
+        - {name: PGSSLMODE, value: verify-full}
+        - {name: PGCHANNELBINDING, value: require}
+        - {name: PGSSLROOTCERT, value: /etc/db-trust/ca.crt}
+        - name: PGUSER
+          valueFrom: {secretKeyRef: {name: "<secret from the table>", key: username}}
+        - name: PGPASSWORD
+          valueFrom: {secretKeyRef: {name: "<secret from the table>", key: password}}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: tmp, mountPath: /tmp}
+        - {name: db-trust, mountPath: /etc/db-trust, readOnly: true}
+  volumes:
+    - {name: work, emptyDir: {}}
+    - {name: tmp, emptyDir: {}}
+    - name: db-trust
+      configMap:
+        name: <release>-db-trust
+        items: [{key: ca.crt, path: ca.crt}]
+```
+
+The database host must be the Service name above: `verify-full` checks the server certificate against the host name, so a `kubectl port-forward` to `127.0.0.1` does not match the certificate and is not supported for these commands. The trust ConfigMap key is `ca.crt` (`service-ca.crt` with `global.tls.useOcpServingCert`). `PGPORT` is `database.port` (5432 by default).
+
+For the RustFS root key (fetching a dump, see "Restore") add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `<fullname>-rustfs-auth` Secret (keys `accessKey` and `secretKey`), `AWS_CA_BUNDLE=/etc/rustfs-ca/ca.crt`, and a read-only mount of the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, path `ca.crt`) at `/etc/rustfs-ca`. The endpoint is the `DB_BACKUP_S3_ENDPOINT` value on the `db-migrate` initContainer.
+
+The examples name the pod `db-oneoff`; the restore steps use one pod per credential (`db-rustfs`, `db-super`, `db-owner`), so change `metadata.name` to match. Create the pod with `kubectl apply -n <ns> -f -`, wait for it to be Ready, and delete it when done (`kubectl delete pod -n <ns> db-oneoff`): it holds a credential. Move files with `kubectl exec`, which needs nothing but `sh` and `cat` in the image:
+
+```sh
+kubectl exec -i -n <ns> db-oneoff -- sh -c 'cat > /work/FILE' < FILE
+kubectl exec -n <ns> db-oneoff -- cat /work/FILE > FILE
+```
+
+**Export and import.** Use the application role. The trusted-keys file is a regular file owned by the invoking user (the pod's user, since the `exec` creates it) with no group or other write bit.
+
+```sh
+kubectl exec -n <ns> db-oneoff -- director-db export --out /work/bundle
+kubectl exec -n <ns> db-oneoff -- cat /work/bundle/manifest.yaml > manifest.yaml
+ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml
+kubectl exec -i -n <ns> db-oneoff -- sh -c 'cat > /work/bundle/manifest.yaml.sig' < manifest.yaml.sig
+kubectl exec -n <ns> db-oneoff -- director-db pack --dir /work/bundle --tar /work/bundle.tar.gz
+kubectl exec -n <ns> db-oneoff -- cat /work/bundle.tar.gz > bundle.tar.gz
+```
+
+Add `--include-records --i-understand-records-contain-sensitive-data` to the export for a records bundle. To import into the same or another platform, copy `bundle.tar.gz` and a `trusted_keys` file (`authorized_keys` lines) into that platform's pod the same way, then run `director-db import --tar /work/bundle.tar.gz --trusted-keys /work/trusted_keys` for the dry run, and the same command with `--apply` (and `--allow-role-grants --role-grants-sha256 <hash>` when the dry run lists grants) to write. Both sides must run the same release. A records bundle can instead be read in the pod with `director-db import --offline` (no database).
+
+**Purge.** No operator entry point calls the purge functions today: they are granted to nobody but the owner, and the artifact reaper is the first intended caller. An owner can run one by hand, with the owner pod above and a caller-made audit id:
+
+```sh
+kubectl exec -n <ns> db-oneoff -- python -c 'from agent_director_db.ids import make_id; print(make_id("audit"))'
+kubectl exec -n <ns> db-oneoff -- psql -v ON_ERROR_STOP=1 -c "SELECT agent_director_purge_project('<project id>', '<reason>', '<audit id>')"
+```
+
+The project must be archived. First stop everything that writes to the project (a purge and a writer can deadlock, and the purge is the likely victim). The call is one transaction: if it fails with `deadlock detected` (`40P01`), or `lock timeout` (`55P03`) while a migration or import holds the lock, nothing was deleted and the same command, with the same audit id, can be run again. Do not deploy while it runs.
 
 ## Pre-migration backup
 
@@ -119,7 +214,7 @@ Before pending revisions touch a managed schema, `upgrade` takes a verified dump
 
 A missing variable names itself and exits 1 before any DDL. The `PG*` variables reach `pg_dump` and `pg_restore` through an allowlist of `PATH` and `PG*` only, with the same `verify-full` default for non-local hosts as the engine; the password never appears in argv.
 
-Before the sequence, a preflight sums the sizes of the `public` tables and materialized views. A total above the scratch limit refuses with `BackupPreflightError` (exit 1, before any DDL) and names `dbMigrator.scratchSizeLimit`. Then the budget clock starts. If this pod already holds a receipt for the same target revision and reuse is on, the sequence is skipped: the migrator logs `reusing backup taken at <time> key=<key>`, prints the receipt line again and migrates against that dump.
+The budget clock starts when the backup starts. The first thing it does is the reuse check: if this pod already holds a receipt for the same target revision and reuse is on, the migrator logs `reusing backup taken at <time> key=<key>`, prints the receipt line again and migrates against that dump, and the preflight and the sequence below are skipped. Otherwise a preflight, inside the budget, checks the `pg_dump` version and sums the sizes of the `public` tables and materialized views; a total above the scratch limit refuses with `BackupPreflightError` (exit 1, before any DDL) and names `dbMigrator.scratchSizeLimit`.
 
 The sequence is fixed:
 
@@ -132,11 +227,11 @@ The sequence is fixed:
 7. Print the receipt line (stdout and termination message) and write `receipt.json` (`0600`: revisions, key, digests, time) directly in the scratch directory, outside the `backup-<id>` directories that the stale cleanup removes. The scratch `emptyDir` survives container restarts and ends with the pod.
 8. Remove the per-run directory, whatever happened.
 
-**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each step gets only the time that is left, and an expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump: a default install supports a dump of at most 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; retention is a bucket lifecycle rule owned by the retention work.
+**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each step gets only the time that is left, and an expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump: a default install supports a dump of at most 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod.
 
-**Reuse by another database.** `PgDumpBackup` is specific to the `platform` database: it verifies a dump by finding `public.alembic_version` in it. Reusing it for another database needs a database-generic entry point (a verification that does not need `alembic_version`, and keys under that database's own prefix), which the Vikunja database tooling plan owns and will plan against the merged code. It must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
+**Reuse by another database.** `PgDumpBackup` is specific to the `platform` database: it verifies a dump by finding `public.alembic_version` in it. Reusing it for another database needs a database-generic entry point (a verification that does not need `alembic_version`, and keys under that database's own prefix), which the Vikunja database tooling owns and will build against the merged code. It must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
 
 ### Keys
 
@@ -146,11 +241,36 @@ Generate each identity off-cluster with `age-keygen -pq=false` (the post-quantum
 
 Never run `pg_restore --clean` over the live database: it removes only what the dump contains, leaves newer objects behind, and the next `upgrade` then fails with "already exists". Never `DROP SCHEMA public CASCADE`: that would drop Spilo's extension objects. Restore into a recreated database instead:
 
-1. Select the object by the key in the summary line. Decrypt to a file, never a pipe: `age -d -i key.txt -o restore.dump <object>.dump.age`. Check the exit status, then check `sha256(<object>.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the summary line.
-2. Stop writers: scale unified-api and the workers to 0.
-3. As the cluster superuser (an operator-only Secret) run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
-4. Filter the archive: `pg_restore -l restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > restore.list`.
-5. As the owner, with `PGUSER=platform` and no `--role`: `pg_restore -L restore.list --no-owner --exit-on-error -d platform restore.dump`. Do not pass `--no-privileges`; the dump carries the table and schema grants.
+The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is the platform namespace). `pg_restore` and `psql` run in that pod, because the `db-migrator` image carries PostgreSQL 18 clients and a workstation may not. The image has no `age` binary and the private identity stays off the cluster, so decryption runs on the operator's workstation.
+
+1. Fetch the encrypted object by the key in the receipt line. The backup writer can only `PutObject`, so read it with the RustFS root key: start a one-off pod with the RustFS variant of the recipe (the root key from the `<fullname>-rustfs-auth` Secret, keys `accessKey` and `secretKey`, as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; the CA from the `<fullname>-rustfs-trust` ConfigMap as `AWS_CA_BUNDLE`), then download from the endpoint that the `db-migrate` initContainer uses (`DB_BACKUP_S3_ENDPOINT`) and copy the file out:
+
+   ```sh
+   kubectl exec -n <ns> db-rustfs -- python -c '
+   import sys
+   import boto3
+   from botocore.config import Config
+   endpoint, bucket, key = sys.argv[1:4]
+   client = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                         config=Config(s3={"addressing_style": "path"}))
+   client.download_file(bucket, key, "/work/restore.dump.age")
+   ' <endpoint> <bucket> <key>
+   kubectl exec -n <ns> db-rustfs -- cat /work/restore.dump.age > restore.dump.age
+   kubectl delete pod -n <ns> db-rustfs
+   ```
+
+2. Decrypt on the workstation to a file, never a pipe: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status, then check `sha256(restore.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the receipt line.
+3. Stop writers: scale `unified-api` and the workers to 0.
+4. As the cluster superuser run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The superuser credential is the Zalando `postgres` user's Secret, `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (keys `username` and `password`; confirm the name with `kubectl get secret -n <ns>`). Start a one-off pod with that Secret and `PGDATABASE=postgres`, then run `kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE platform WITH (FORCE)' -c 'CREATE DATABASE platform OWNER platform'` and delete the pod. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
+5. As the owner (Secret `platform.<release>-db.credentials.postgresql.acid.zalan.do`, `PGDATABASE=platform`, no `--role`), copy the dump into a one-off pod, filter the archive and restore it. Do not pass `--no-privileges`; the dump carries the table and schema grants.
+
+   ```sh
+   kubectl exec -i -n <ns> db-owner -- sh -c 'cat > /work/restore.dump' < restore.dump
+   kubectl exec -n <ns> db-owner -- sh -c "pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list"
+   kubectl exec -n <ns> db-owner -- pg_restore -L /work/restore.list --no-owner --exit-on-error -d platform /work/restore.dump
+   kubectl delete pod -n <ns> db-owner
+   ```
+
 6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default privileges, and then applies any revision newer than the dump.
 
 `libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump, and checks that a function the newer revision creates is executable by neither `PUBLIC` nor the probe role.
@@ -167,7 +287,7 @@ The baseline's identity section creates five tables. Every id is a TEXT `<prefix
 | `project_members` | Composite key `(project_id, user_id)` and a `role` (`admin`, `member`, `observer`); no id |
 | `repo_bindings` | An ordered set per project: unique `(project_id, slug)` and a deferred unique `(project_id, position)`, so positions can be swapped in one transaction |
 
-**Owner scoping (I5).** Every row carries `owner_id` (`NOT NULL`, references `users.id`) except `users`, which is the owner principal. A project reference is the composite foreign key `(owner_id, project_id)` to `projects (owner_id, id)`, so a row can never point at another tenant's project. Foreign keys to `projects` and `users` are `ON DELETE RESTRICT`.
+**Owner scoping.** Every row carries `owner_id` (`NOT NULL`, references `users.id`) except `users`, which is the owner principal. A project reference is the composite foreign key `(owner_id, project_id)` to `projects (owner_id, id)`, so a row can never point at another tenant's project. Foreign keys to `projects` and `users` are `ON DELETE RESTRICT`.
 
 **Id-shaped text is refused.** `users.login` and every slug column carry a CHECK that refuses `<registered prefix>-<24-character cuid2 body>`, so a human name can never be mistaken for an id. The CHECK is frozen as a literal in the baseline; registering a prefix later needs it rewritten (in place before the first release, in a forward revision after), and `test_catalog_matches_models` fails until it is.
 
@@ -175,7 +295,7 @@ The baseline's identity section creates five tables. Every id is a TEXT `<prefix
 
 ## Catalogue schema
 
-The baseline's catalogue section creates the catalogue definitions and the per-entity project bindings (I5: a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
+The baseline's catalogue section creates the catalogue definitions and the per-entity project bindings (a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
 
 | Table | Purpose |
 |---|---|
@@ -351,7 +471,7 @@ The baseline's OpenAPPA section stores the inputs of the effective-policy compil
 
 **Lock order.** Migration advisory lock, then `users` rows that receive an inserted identity (`FOR UPDATE`, id order), their `project_members` (`FOR SHARE`), the target credentials and then the target integrations that an inserted deployment or binding uses (`FOR SHARE`, id order), each after `SET LOCAL lock_timeout`. A wait that exceeds it or a deadlock raises `LockConflict` (exit 75, nothing written, retry). The `FOR UPDATE` on the users who receive an identity is held until the apply commits, `before_commit` included, so it stalls any insert that is owned by or names one of them: a `before_commit` hook must stay short. No application writer exists yet; the worker-write work owns the redesign (a weaker row lock plus a per-user advisory lock), together with the membership writers of the identity stream. Owner-only users are not locked, so audited API writes continue. The emptiness and natural-key checks do not stop a concurrent API write; a same-key insert is caught by the unique constraint and reported as a conflict.
 
-**Supported invocation.** Run the commands from an operator workstation with the `PG*` variables supplied by a password manager, or as a one-off `kubectl run` whose environment comes from the application Secret. Credentials are never passed in argv: the connection is described only by the `PG*` variables (see "Engine contract"), and the commands read no other secret. The apply transaction runs at `READ COMMITTED` whatever the role's default isolation is.
+**Supported invocation.** Run the commands from the one-off pod of "Running commands in the cluster", which carries the application credential, the database trust CA and a work volume for the bundle. Credentials are never passed in argv: the connection is described only by the `PG*` variables (see "Engine contract"), and the commands read no other secret. The apply transaction runs at `READ COMMITTED` whatever the role's default isolation is.
 
 **Known limitation: replay.** A bundle carries no timestamp or nonce, so a signed bundle can be applied again to another database that is at the same schema revision. Replay is bounded by the revision pin, the insert-only rules (an existing natural key is a conflict, and a merge adds only rows whose keys are new) and the role-grant hash a dry run prints; it is not prevented.
 
@@ -371,7 +491,7 @@ The baseline's OpenAPPA section stores the inputs of the effective-policy compil
 
 **Scale.** Records bundles are for project moves and small restores, and `pg_dump` is the disaster-recovery route for a large database. Measured on a loaded host, an export runs at about 2,600 rows per second and a dry-run import at about 1,500 rows per second. Extrapolated, one million run events take about 6.5 minutes to export and over 25 minutes to apply, with `users` locked for the whole apply. Tasks and runs keep an `id -> parent` and an `id -> file` map in memory while importing and exporting, linear in the row count (about 165 MB per million rows), unlike the per-file bound elsewhere, so raise the memory limit of the pod that runs a large restore. A faster deterministic record emitter belongs to the delete-time export work, the first caller that needs records at scale.
 
-**Clock.** A time the database refuses to see in its future (`reviewed_at`, `graduated_at`, `override_attested_at`) fails the apply with `a record time is later than this database's clock (table <name>)`, naming no value, and the dry run (definitions bundles included) reports `<table>: a record time is later than this database's clock` as a conflict by comparing the bundle's latest such times with the target's `now()`.
+**Clock.** A time the database refuses to see in its future (a decision's `occurred_at`, `reviewed_at`, `graduated_at`, `override_attested_at`) fails the apply with `a record time is later than this database's clock (table <name>)`, naming no value, and the dry run (definitions bundles included) reports `<table>: a record time is later than this database's clock` as a conflict by comparing the bundle's latest such times with the target's `now()`.
 
 **Triggers and provenance.** Every restored row gets `origin = 'import'` and the one import batch id, and the importer writes no native attestation.
 
@@ -380,7 +500,7 @@ The baseline's OpenAPPA section stores the inputs of the effective-policy compil
 | Run and task lineage | The parent must be visible, hence the level order |
 | Human-decision checks (module-review checkpoints, stratum graduation) | The decision must exist and be inserted earlier; its subject must be the row's own id, so ids are kept |
 | Native recency (`graded_at`, `graduated_at`) | Skipped for `origin = 'import'` |
-| Not in the future (`reviewed_at`, `graduated_at`, `override_attested_at`) | Applies to every origin; a source clock ahead of the target's is refused |
+| Not in the future (a decision's `occurred_at`, `reviewed_at`, `graduated_at`, `override_attested_at`) | Applies to every origin; a source clock ahead of the target's is refused |
 | Approvals, grades, risk overrides | Loaded faithfully but excluded by the `effective_*` and `matured_*` views, so they never count as fresh attestations |
 | Stratum graduations and module-review checkpoints | Keep their effect (the documented exception) |
 
@@ -451,12 +571,12 @@ The causes in the exit 1 row are the codes of "Import refusals". The workers pas
 
 **Runbook.**
 
-1. Export the records with `director-db export --out DIR --include-records --i-understand-records-contain-sensitive-data`.
+1. On the source platform, export the records with `director-db export --out DIR --include-records --i-understand-records-contain-sensitive-data` (see "Running commands in the cluster").
 2. Sign `manifest.yaml` with `ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml` and run `director-db pack --dir DIR --tar bundle.tar.gz`.
-3. Deploy the release whose `SCHEMA_HEAD` equals the bundle's `alembic_revision`. A records bundle imports only at its own schema; `git log -- libs/db/agent_director_db/SCHEMA_HEAD` finds that release.
-4. Run `import --offline`, review the grants and copy `role_grants_sha256` and `manifest_sha256`.
-5. Create the PersistentVolumeClaim and copy the archive into it through a short-lived pod.
-6. Set `dbMigrator.firstRunRestore.*` (see the chart README) and deploy with a long enough `MIGRATION_WAIT_TIMEOUT`: the restore adds to the wait. Budget over 25 minutes per million run events, and raise `dbMigrator.resources.limits.memory` for a database with many tasks or runs, whose lineage index is held in memory (about 165 MB per million rows).
+3. Check out the release whose `SCHEMA_HEAD` equals the bundle's `alembic_revision`; its chart and images are what step 6 deploys. This step deploys nothing: an API that starts on the empty database before the restore is configured can seed rows, and the restore then fails closed. A records bundle imports only at its own schema; `git log -- libs/db/agent_director_db/SCHEMA_HEAD` finds that release.
+4. Run `director-db import --tar bundle.tar.gz --trusted-keys trusted_keys --offline`, review the grants and copy `role_grants_sha256` and `manifest_sha256`.
+5. Create the PersistentVolumeClaim and copy the archive into it through a short-lived pod that mounts it, then delete that pod. The claim must exist before step 6 and be mountable by the `unified-api` pod: a `ReadWriteOnce` claim binds to one node, so the copy pod must be gone, and the claim's storage class must be able to place the `unified-api` pod.
+6. Set `dbMigrator.firstRunRestore.*` (see the chart README) and deploy once with a long enough `MIGRATION_WAIT_TIMEOUT`: the restore adds to the wait. Budget over 25 minutes per million run events, and raise `dbMigrator.resources.limits.memory` for a database with many tasks or runs, whose lineage index is held in memory (about 165 MB per million rows).
 7. Confirm `outcome=APPLIED` with `kubectl logs <pod> -c db-first-run-restore`, or in the container's termination message.
 8. Only after `outcome=APPLIED` has been seen once, set `dbMigrator.firstRunRestore.enabled=false` and delete the claim. The bundle holds personal data, and a deleted claim blocks scheduling while the value stays on. Keep the claim if the log says `was not restored from a bundle`: the restore did not run.
 

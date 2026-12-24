@@ -35,7 +35,7 @@ SQLAlchemy 2 typed models with sync psycopg for Alembic, backup and export, and 
 - **Id collation.** Every id column, and every column that holds an id, is `TEXT COLLATE "C"`, so ids order bytewise on every server locale and the key indexes serve `ORDER BY id` as written. Every foreign key into a table that a purge deletes from is covered by an index, and catalog tests enforce both.
 - **Timestamps.** `updated_at` advances on ORM updates only. There is no trigger, so a raw SQL writer sets it itself.
 - **Audit rows are permanent.** `audit_events` is append-only and never purged, so a credential target in an import's audit row is stored as a digest (`<field>_sha256`) except for the endpoint, provider, model and transport. Rows written by the database tooling carry `surface = 'cli'` and `actor_kind = 'system'`, meaning database tooling, with attribution in `details`. The identity stream's admin import and export Jobs and the artifact reaper write their own attributed rows.
-- **Depth left to later work.** Behaviour that the roadmap does not specify for a table is left to the entry that owns it, as a forward migration. Memory tables and `shadow_mounts` are not created here.
+- **Depth left to later work.** Behaviour that is not specified for a table is left to the later work that owns it, as a forward migration. Memory tables and `shadow_mounts` belong to later work and are not created here.
 
 ### Roles and the migrator
 The `platform` owner role owns the schema and is held only by the migrator, an initContainer (`db-migrate`) of `unified-api`. The Deployment strategy is `Recreate`, so only one API pod exists during a migration, and the kubelet runs no probes during init. An initContainer was chosen over migrating in the FastAPI lifespan, because a startup probe sized in advance is killed by a long migration, and every local start of the API would migrate.
@@ -96,7 +96,7 @@ Export and import are CLI-only. The unified API authenticates through `Tailscale
 - Byte identity holds within one pinned ruamel.yaml version and one manifest format version. A dependency bump that changes the emitter is caught by the round-trip test, not prevented.
 - The migrator's lock wait, dump and DDL time must fit the deploy wait, and the chart validates the first two only. The dump budget includes the upload, and the scratch volume must hold twice the dump, so the default supports a dump of at most 1 GiB.
 - A purge, an export or an import blocks a deploy while it runs, and a deploy blocks each of them. A purge that loses a deadlock to a writer fails with `40P01` and is retried, and the writers of a project are stopped before it is purged.
-- Three things are interim and owned by the worker-write work, because no application writer exists yet: the workers' schema gate is checked at startup only, an import's row locks on the users it grants identities to stall their writers until it commits, and workers hold only the probe credential. The same plan gates workers on a first-run restore having finished.
+- Three things are interim and owned by the worker-write work, because no application writer exists yet: the workers' schema gate is checked at startup only, an import's row locks on the users it grants identities to stall their writers until it commits, and workers hold only the probe credential. The same work gates workers on a first-run restore having finished.
 - Retention of the backups is a best-effort bucket lifecycle rule, and a holder of the writer key can overwrite an object or fill the volume.
 
 ### Residual risks

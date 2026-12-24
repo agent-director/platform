@@ -1,4 +1,4 @@
-"""``director-db``: migration and definitions export/import commands.
+"""``director-db``: migration, definitions and records export/import, first-run restore.
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
@@ -444,7 +444,8 @@ def build_parser() -> argparse.ArgumentParser:
     pack.set_defaults(handler=_cmd_pack)
 
     import_ = commands.add_parser(
-        "import", help="dry-run (default) or apply a definitions bundle"
+        "import",
+        help="dry-run (default) or apply a definitions or records bundle",
     )
     source = import_.add_mutually_exclusive_group(required=True)
     source.add_argument("--dir", metavar="DIR")
