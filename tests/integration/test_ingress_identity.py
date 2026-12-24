@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from scripts.mock_tailnet import (
+    API_PORT,
     BYPASS_POLICY,
     CLIENT,
     IDENTITIES,
@@ -47,8 +48,6 @@ WORKFLOW: dict[str, object] = {"name": "identity", "args": {}}
 STATE_PATH = "/api/workflows/x/state"
 NOT_ADMIN = {"detail": "Admin privileges required"}
 
-# The listener of the client pod that skips the ingress.
-BYPASS_PORT = 9005
 POLICY_TIMEOUT = 60.0
 # A policy applies to new connections only. This listener opens one for each request, so a short
 # pause between attempts is enough.
@@ -190,7 +189,7 @@ def test_api_is_unreachable_around_the_ingress(
             "networkpolicy", BYPASS_POLICY, integration_env.contract.namespace
         )
 
-    with tailnet_ready.open(BYPASS_PORT) as client:
+    with tailnet_ready.open(API_PORT) as client:
 
         def wait_status(expected: frozenset[int]) -> httpx.Response:
             """Repeat the forged request until a change of the policies has taken effect."""
@@ -200,7 +199,7 @@ def test_api_is_unreachable_around_the_ingress(
                 if response.status_code in expected:
                     return response
                 assert time.monotonic() < deadline, (
-                    f"Port {BYPASS_PORT} still answers {response.status_code}, "
+                    f"Port {API_PORT} still answers {response.status_code}, "
                     f"expected {sorted(expected)}"
                 )
                 time.sleep(POLICY_INTERVAL)

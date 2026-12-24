@@ -464,6 +464,7 @@ def test_tls_secret_name_is_quoted(chart_dir: str) -> None:
     "url",
     [
         "ftp://x",
+        "evil http://x",
         "http://a b",
         'http://x"}',
         "http://x{y}",
@@ -586,6 +587,12 @@ def test_control_url_accepts_http_and_https(chart_dir: str, url: str) -> None:
             ),
             OTHER_CONTROL_URL,
             id="control-other-crlf",
+        ),
+        pytest.param(
+            TLS_SECRET,
+            override_config(site_lines=(TLS_LINE.replace("tls.key", "tls.pem"),)),
+            NO_TLS,
+            id="tls-other-key-file",
         ),
         *(
             pytest.param(
@@ -796,6 +803,22 @@ def edit_override(old: str, new: str) -> str:
                 ("redir", READY_OPEN, f"    redir /ready /health\n{READY_OPEN}"),
                 ("rewrite", READY_OPEN, f"    rewrite /ready /health\n{READY_OPEN}"),
                 ("other-listener", ":8080 {", ":8081 {"),
+                # Caddy tries a site address with a path before the one without.
+                (
+                    "site-for-the-path",
+                    ":8080 {\n",
+                    ":8080/ready {\n    respond 200\n}\n:8080 {\n",
+                ),
+                (
+                    "regular-expression",
+                    READY_OPEN,
+                    f"    @r path_regexp ^/ready$\n    respond @r 200\n{READY_OPEN}",
+                ),
+                (
+                    "block-before-the-handler",
+                    READY_OPEN,
+                    f"    handle /other {{\n        respond 200\n    }}\n{READY_OPEN}",
+                ),
                 (
                     "other-target-port",
                     READY_PROXY,
@@ -828,10 +851,60 @@ def test_override_with_the_shipped_ready_block_renders(
     assert "handle /ready {" in caddyfile_of(rendered)
 
 
-def test_unknown_key_under_tls_is_rejected_by_the_schema(chart_dir: str) -> None:
-    assert SCHEMA_ERROR in ingress_error(
-        chart_dir, json_settings={"caddyTailscale.tls.unknownKey": "x"}
+@pytest.mark.parametrize("blank", ["  ", "\t"], ids=["spaces", "tab"])
+def test_white_space_between_the_words_of_the_ready_block_may_differ(
+    chart_dir: str, blank: str
+) -> None:
+    config = override_config()
+    for words in (
+        ":8080 {",
+        "handle /ready {",
+        "reverse_proxy http://",
+        ":80 {",
+        "header_up Host ",
+        "transport tailscale ",
+        "handle_response {",
+        "                respond 200",
+    ):
+        assert config.count(words) == 1
+        indent = words[: len(words) - len(words.lstrip())]
+        config = config.replace(words, indent + words.lstrip().replace(" ", blank))
+    rendered = render_ingress(chart_dir, json_settings={CADDY_CONFIG: config})
+    assert f"header_up{blank}Host{blank}" in caddyfile_of(rendered)
+
+
+@pytest.mark.parametrize(
+    ("namespace", "settings"),
+    [
+        (NAMESPACE, {"caddyTailscale.hostname": "ready-ingress"}),
+        ("ready", {}),
+        (NAMESPACE, {CONTROL_URL: "https://ready.example.com"}),
+        (NAMESPACE, {CONTROL_URL: "https://hs.example.com/ready"}),
+    ],
+    ids=["hostname", "namespace", "control-host", "control-path"],
+)
+def test_a_name_that_starts_with_ready_is_no_mention_of_the_path(
+    chart_dir: str, namespace: str, settings: dict[str, str]
+) -> None:
+    rendered = render(
+        Path(chart_dir),
+        {"caddyTailscale.tailnet": "test.ts.net", **settings},
+        release=RELEASE,
+        namespace=namespace,
     )
+    assert any("Caddyfile" in (item.get("data") or {}) for item in rendered)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    # Helm removes a default that is set to null.
+    [{"caddyTailscale.tls.unknownKey": "x"}, {TLS_SECRET: None}],
+    ids=["unknown-key", "no-secret-name"],
+)
+def test_tls_accepts_exactly_the_secret_name(
+    chart_dir: str, setting: dict[str, object]
+) -> None:
+    assert SCHEMA_ERROR in ingress_error(chart_dir, json_settings=setting)
 
 
 def test_disabled_ingress_skips_the_directive_checks(chart_dir: str) -> None:

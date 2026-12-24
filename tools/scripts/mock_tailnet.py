@@ -117,6 +117,10 @@ IDENTITIES: dict[str, Identity] = {
         Identity("tagged", 9004, tag="tag:ci-client"),
     )
 }
+# Requests to these ports of the client pod go straight to the API and to Headscale,
+# without an identity.
+API_PORT = 9005
+HEADSCALE_PORT = 9006
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,9 @@ class Cluster:
             stdin=json.dumps(document),
             secret=secret,
         )
+
+    def restart(self, name: str, namespace: str) -> None:
+        self.run("rollout", "restart", f"deployment/{name}", "--namespace", namespace)
 
     def wait_rollout(self, name: str, namespace: str) -> None:
         self.run(
@@ -524,14 +531,14 @@ def delete_node(cluster: Cluster, node_id: int) -> None:
     headscale(cluster, "nodes", "delete", "--identifier", str(node_id), "--force")
 
 
-def delete_offline_nodes(cluster: Cluster) -> bool:
+def delete_offline_nodes(cluster: Cluster, nodes: Sequence[Mapping[str, Any]]) -> bool:
     """Remove entries of dead nodes, which would keep their DNS name from a successor.
 
     Return whether the ingress is online.
     """
     ingress = ingress_values()["hostname"]
     ingress_online = False
-    for node in list_nodes(cluster, ""):
+    for node in nodes:
         if node.get("online", False):
             ingress_online |= node["name"].startswith(ingress)
         elif node["name"].startswith((ingress, *IDENTITIES)):
@@ -848,6 +855,31 @@ def headscale_settled(cluster: Cluster, now: datetime) -> bool:
     return now - max(started, *times) >= RECONNECT_TIME
 
 
+def restart_lost_client(
+    cluster: Cluster, nodes: Sequence[Mapping[str, Any]], now: datetime
+) -> None:
+    """Restart the client pod if one of its nodes registered and is offline.
+
+    A missing entry shows nothing, because a client node registers on its first use. An entry
+    older than the running container can belong to an earlier pod.
+    """
+    online = {node["name"] for node in nodes if node.get("online", False)}
+    registered = [
+        node["created_at"]["seconds"]
+        for node in nodes
+        if node["name"] in IDENTITIES and node["name"] not in online
+    ]
+    if not registered:
+        return
+    started = running_since(cluster, NAMESPACE, f"app={CLIENT}")
+    if (
+        started is not None
+        and now - started >= RECONNECT_TIME
+        and max(registered) >= started.timestamp()
+    ):
+        cluster.restart(CLIENT, NAMESPACE)
+
+
 def restart_ingress(
     cluster: Cluster, target: Target, *inputs: Mapping[str, str], lost: bool
 ) -> None:
@@ -863,13 +895,7 @@ def restart_ingress(
     if recorded == current and not lost:
         return
     for name in ingress_deployments(cluster, target):
-        cluster.run(
-            "rollout",
-            "restart",
-            f"deployment/{name}",
-            "--namespace",
-            target.namespace,
-        )
+        cluster.restart(name, target.namespace)
     cluster.run(
         "annotate",
         "namespace",
@@ -886,7 +912,10 @@ def up(cluster: Cluster, target: Target, now: datetime) -> None:
         # Every node is offline for a moment after a restart of Headscale, which the apply
         # below can cause, so dead nodes can only be told apart before it. A living node whose
         # entry is deleted does not register again. Otherwise Headscale's own timeout cleans up.
-        ingress_online = delete_offline_nodes(cluster)
+        nodes = list_nodes(cluster, "")
+        # Before the deletion, so the next ``up`` repeats a restart that failed.
+        restart_lost_client(cluster, nodes, now)
+        ingress_online = delete_offline_nodes(cluster, nodes)
         # A running ingress without a node never joins again by itself. It is then not Ready, but
         # its startup probe has passed, unlike that of one that is still joining.
         selector = ingress_selector(target.release)

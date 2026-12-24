@@ -31,14 +31,16 @@ from cryptography.x509.verification import PolicyBuilder, Store
 
 from scripts import mock_tailnet
 from scripts.mock_tailnet import (
+    API_PORT,
     BYPASS_POLICY,
+    HEADSCALE_PORT,
     IDENTITIES,
     PEER_POLICY,
     MockTailnetError,
     Target,
 )
 from tests.integration.tailnet_client import WITHOUT_ACCESS
-from tests.unit.test_chart_contracts import render
+from tests.unit.test_chart_contracts import helm_template, render
 
 ROOT = Path(__file__).absolute().parents[2]
 MANIFESTS = ROOT / "tests/integration/tailnet"
@@ -77,6 +79,15 @@ def kubernetes_time(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def container_status(since: datetime, started: bool = True) -> Resource:
+    running = {"startedAt": kubernetes_time(since)}
+    return {"state": {"running": running}, "started": started}
+
+
+def pod_with(containers: list[Resource]) -> Resource:
+    return {"metadata": {}, "status": {"containerStatuses": containers}}
+
+
 def synthetic_key(number: int) -> str:
     digest = hashlib.sha256(f"nonfunctional key {number}".encode()).hexdigest()
     return f"{KEY_PREFIX}{digest[:12]}-{digest}"
@@ -103,6 +114,8 @@ class FakeCluster:
         self.ingress_since: datetime | None = None
         self.ingress_started = True
         self.ingress_stopping = False
+        # When the container of the client pod started.
+        self.client_since: datetime | None = None
 
     def restart_headscale(self) -> None:
         self.available_since = self.running_since = self.now
@@ -209,6 +222,7 @@ class FakeCluster:
             pods = {
                 ("mock-tailnet", "app=headscale"): self.headscale_pod(),
                 ("apps", INGRESS_LABELS): self.ingress_pod(),
+                ("mock-tailnet", "app=tailnet-client"): self.client_pod(),
             }
             pod = pods[namespace, option("--selector")]
             return json.dumps({"kind": "List", "items": [pod] if pod else []})
@@ -247,20 +261,25 @@ class FakeCluster:
     def ingress_pod(self) -> Resource | None:
         if self.ingress_since is None:
             return None
-        status = {
-            "state": {"running": {"startedAt": kubernetes_time(self.ingress_since)}},
-            "started": self.ingress_started,
-        }
-        metadata = {"deletionTimestamp": "now"} if self.ingress_stopping else {}
-        return {"metadata": metadata, "status": {"containerStatuses": [status]}}
+        pod = pod_with([container_status(self.ingress_since, self.ingress_started)])
+        if self.ingress_stopping:
+            pod["metadata"]["deletionTimestamp"] = "now"
+        return pod
+
+    def client_pod(self) -> Resource | None:
+        if self.client_since is None:
+            return None
+        return pod_with([container_status(self.client_since)])
 
     def reported_nodes(self) -> list[Resource]:
         """The node list; no node is online until it had time to reconnect."""
+        created = {"created_at": {"seconds": int(NOW.timestamp())}}
+        nodes = [{**created, **node} for node in self.nodes]
         if self.running_since and self.now - self.running_since >= RECONNECTED:
-            return self.nodes
+            return nodes
         return [
             {key: value for key, value in node.items() if key != "online"}
-            for node in self.nodes
+            for node in nodes
         ]
 
     def headscale(self, arguments: list[str]) -> str:
@@ -607,6 +626,14 @@ OLD_INGRESS_NODE: Resource = {"id": 2, "name": "ingress"}
         pytest.param([OLD_INGRESS_NODE], 61, 61, True, True, id="offline entry"),
         pytest.param([INGRESS_NODE], 61, 61, True, False, id="online"),
         pytest.param(
+            [{"id": 1, "name": "member", "online": True}],
+            61,
+            61,
+            True,
+            True,
+            id="only a client online",
+        ),
+        pytest.param(
             [OLD_INGRESS_NODE, INGRESS_NODE], 61, 61, True, False, id="old entry left"
         ),
         # Living nodes may still be offline, or not listed yet.
@@ -684,6 +711,102 @@ def test_an_ingress_restart_that_failed_is_repeated(fake: FakeCluster) -> None:
     fake.calls.clear()
     run_up(fake)
     assert any(command.startswith("rollout restart") for command in fake.commands())
+
+
+CLIENT_RESTART = "rollout restart deployment/tailnet-client --namespace mock-tailnet"
+
+
+def client_node(number: int, name: str, age: int, online: bool = False) -> Resource:
+    """A node that registered ``age`` seconds before the ``up`` of the test."""
+    created = {"seconds": int((NOW + timedelta(days=1)).timestamp()) - age}
+    node = {"id": number, "name": name, "created_at": created}
+    return {**node, "online": True} if online else node
+
+
+@pytest.mark.parametrize(
+    ("nodes", "headscale", "client", "restarted"),
+    [
+        pytest.param([client_node(1, "member", 50)], 61, 61, True, id="lost"),
+        pytest.param(
+            [client_node(1, "member", 50), client_node(2, "admin", 50, True)],
+            61,
+            61,
+            True,
+            id="one of two lost",
+        ),
+        pytest.param([client_node(1, "member", 50, True)], 61, 61, False, id="online"),
+        # Client nodes register on their first use.
+        pytest.param([], 3600, 3600, False, id="never used"),
+        pytest.param(
+            [client_node(1, "member", 90)], 3600, 61, False, id="of an earlier pod"
+        ),
+        pytest.param(
+            [client_node(1, "member", 50), client_node(2, "member", 40, True)],
+            61,
+            61,
+            False,
+            id="registered again",
+        ),
+        pytest.param([client_node(1, "ingress", 50)], 61, 61, False, id="ingress"),
+        pytest.param([client_node(1, "member", 50)], 3600, 59, False, id="new pod"),
+        pytest.param(
+            [client_node(1, "member", 50)], 59, 3600, False, id="Headscale restarted"
+        ),
+        pytest.param([client_node(1, "member", 50)], 61, None, False, id="no pod"),
+    ],
+)
+def test_up_restarts_the_client_only_when_it_lost_a_node(
+    fake: FakeCluster,
+    nodes: list[Resource],
+    headscale: int,
+    client: int | None,
+    restarted: bool,
+) -> None:
+    now = NOW + timedelta(days=1)
+    run_up(fake)
+    fake.nodes = copy.deepcopy(nodes)
+    fake.available_since = fake.running_since = now - timedelta(seconds=headscale)
+    if client is not None:
+        fake.client_since = now - timedelta(seconds=client)
+    fake.calls.clear()
+    run_up(fake, now=now)
+    assert fake.commands().count(CLIENT_RESTART) == int(restarted)
+
+
+def test_a_failed_restart_of_a_client_that_lost_a_node_is_repeated(
+    fake: FakeCluster,
+) -> None:
+    now = NOW + timedelta(days=1)
+    run_up(fake)
+    fake.client_since = now - timedelta(hours=1)
+    fake.nodes = [client_node(1, "member", 50)]
+    fake.replies["rollout restart"] = lambda: subprocess.CompletedProcess([], 1, "", "")
+    with pytest.raises(MockTailnetError):
+        run_up(fake, now=now)
+    fake.replies.clear()
+    fake.calls.clear()
+    run_up(fake, now=now)
+    assert CLIENT_RESTART in fake.commands()
+    assert fake.nodes == []
+
+
+@pytest.mark.parametrize(
+    ("second_started", "since"), [(True, NOW), (False, None)], ids=["both", "one"]
+)
+def test_a_pod_runs_since_its_last_container_started(
+    fake: FakeCluster, second_started: bool, since: datetime | None
+) -> None:
+    pod = pod_with(
+        [
+            container_status(NOW - timedelta(hours=1)),
+            container_status(NOW, second_started),
+            container_status(NOW - timedelta(hours=2)),
+        ]
+    )
+    listed = json.dumps({"items": [pod]})
+    fake.replies["get pod "] = lambda: subprocess.CompletedProcess([], 0, listed, "")
+    cluster = mock_tailnet.connect("kind-demo", fake)
+    assert mock_tailnet.running_since(cluster, "apps", "app=demo") == since
 
 
 def test_up_removes_offline_nodes_before_it_can_restart_headscale(
@@ -1061,6 +1184,50 @@ def test_check_render_refuses_any_other_control_server(replacement: str) -> None
 
 
 @pytest.mark.parametrize(
+    "replacement",
+    [
+        CONTROL_LINE,
+        f"{CONTROL_LINE}  # the mock",
+        f"# {OTHER_SERVER}\n{CONTROL_LINE}",
+        f"{CONTROL_LINE}\n{CONTROL_LINE}",
+        f"{CONTROL_LINE}\t\r",
+        "",
+        f"# {CONTROL_LINE}",
+        OTHER_SERVER,
+        f"{CONTROL_LINE}\n{OTHER_SERVER}",
+        f"{CONTROL_LINE}.evil.example",
+        f'"control_url" {INGRESS["controlUrl"]}',
+        f"{CONTROL_LINE}\n`control_url` http://control.example.com",
+        f"{CONTROL_LINE}\ningress {{ {OTHER_SERVER} }}",
+        f"{CONTROL_LINE} \\\nhttp://control.example.com",
+        f"ephemeral \\\n{CONTROL_LINE}",
+        CONTROL_LINE.replace(".", "x"),
+    ],
+)
+def test_the_chart_and_check_render_agree_on_the_control_server(
+    replacement: str,
+) -> None:
+    documents, config, _ = rendered_ingress()
+    config["data"]["Caddyfile"] = config["data"]["Caddyfile"].replace(
+        CONTROL_LINE, replacement
+    )
+    try:
+        mock_tailnet.check_render(documents)
+        refused = False
+    except MockTailnetError as error:
+        assert "control_url" in str(error)
+        refused = True
+    # Backticks and braces of the rendered text are no template actions, so it is a valid value.
+    result = helm_template(
+        ROOT / "charts/platform",
+        values_files=[MANIFESTS / "values.yaml"],
+        json_settings={"caddyTailscale.caddyConfig": config["data"]["Caddyfile"]},
+    )
+    assert (result.returncode != 0) is refused, result.stderr
+    assert not refused or "control_url" in result.stderr
+
+
+@pytest.mark.parametrize(
     "directive",
     [
         "auth_key {}",
@@ -1258,9 +1425,9 @@ def test_clients_sets_image_pull_policy_api_address_and_checksum_together(
     assert fake.commands()[-1].startswith("rollout status deployment/tailnet-client")
 
 
-@pytest.mark.parametrize("changed", ["nothing", "key", "ca"])
-def test_the_client_restarts_for_a_new_key_or_ca(
-    fake: FakeCluster, changed: str
+@pytest.mark.parametrize("changed", ["nothing", "key", "ca", "config"])
+def test_the_client_restarts_for_a_new_key_ca_or_config(
+    fake: FakeCluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
     def template() -> Resource:
         deployment = fake.objects[("deployment", "mock-tailnet", "tailnet-client")]
@@ -1273,6 +1440,12 @@ def test_the_client_restarts_for_a_new_key_or_ca(
         del fake.auth_keys[1]
     if changed == "ca":
         del fake.objects[CA]
+    if changed == "config":
+        manifests = tmp_path / "tailnet"
+        shutil.copytree(MANIFESTS, manifests)
+        caddyfile = manifests / "client.Caddyfile"
+        caddyfile.write_text(caddyfile.read_text() + "\n# changed\n")
+        monkeypatch.setattr(mock_tailnet, "MANIFESTS", manifests)
     run_up(fake)
     run_clients(fake)
     assert (template() == before) is (changed == "nothing")
@@ -1301,7 +1474,13 @@ def test_an_api_address_that_would_not_resolve_is_refused(
     assert fake.applied() == []
 
 
-def test_clients_needs_a_finished_up(fake: FakeCluster) -> None:
+@pytest.mark.parametrize("missing", [CLIENT_SECRET, CA], ids=["keys", "ca"])
+def test_clients_needs_a_finished_up(
+    fake: FakeCluster, missing: tuple[str, str, str]
+) -> None:
+    run_up(fake)
+    del fake.objects[missing]
+    fake.calls.clear()
     with pytest.raises(MockTailnetError, match="run up first"):
         run_clients(fake)
     assert fake.applied() == []
@@ -1568,7 +1747,10 @@ def patch_probe(
     def get(url: str, **options: Any) -> httpx.Response:
         assert url == "http://127.0.0.1:1/api/workflows/probe/state"
         assert options["trust_env"] is False
-        assert options["headers"]["X-Requested-With"] == "XMLHttpRequest"
+        assert options["headers"] == {
+            "User-Agent": "Mozilla/5.0",
+            "X-Requested-With": "XMLHttpRequest",
+        }
         clock[0] += 5
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
         if isinstance(answer, Exception):
@@ -1824,8 +2006,12 @@ def test_client_nodes_are_ephemeral_and_other_listeners_use_no_tailnet() -> None
         caddyfile,
     )
     assert [(port, upstream, lines.split()) for port, upstream, lines in direct] == [
-        ("9005", "{$API_ADDRESS}", ["dial_timeout", "5s", "keepalive", "off"]),
-        ("9006", headscale, ["dial_timeout", "5s"]),
+        (
+            str(API_PORT),
+            "{$API_ADDRESS}",
+            ["dial_timeout", "5s", "keepalive", "off"],
+        ),
+        (str(HEADSCALE_PORT), headscale, ["dial_timeout", "5s"]),
     ]
 
 

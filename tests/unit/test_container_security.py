@@ -2,7 +2,6 @@
 
 import copy
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -440,35 +439,23 @@ def test_run_hardened_prints_stderr_of_a_failed_run(
     assert "exec: refused" in capsys.readouterr().out
 
 
-@pytest.fixture(name="render_ingress_workload")
-def render_ingress_workload_fixture(chart_dir: str) -> Callable[[], Resource]:
-    def render_workload() -> Resource:
-        documents = render(
-            Path(chart_dir),
-            {
-                "caddyTailscale.enabled": True,
-                "caddyTailscale.tailnet": "integration.invalid",
-            },
+def test_rendered_ingress_maps_to_the_chart_security_settings(chart_dir: str) -> None:
+    documents = render(
+        Path(chart_dir),
+        {
+            "caddyTailscale.enabled": True,
+            "caddyTailscale.tailnet": "integration.invalid",
+        },
+    )
+    (ingress,) = [
+        document
+        for document in documents
+        if document["kind"] == "Deployment"
+        and any(
+            container["name"] == "caddy"
+            for container in document["spec"]["template"]["spec"]["containers"]
         )
-        found = [
-            document
-            for document in documents
-            if document["kind"] == "Deployment"
-            and any(
-                container["name"] == "caddy"
-                for container in document["spec"]["template"]["spec"]["containers"]
-            )
-        ]
-        assert len(found) == 1
-        return found[0]
-
-    return render_workload
-
-
-def test_rendered_ingress_maps_to_the_chart_security_settings(
-    render_ingress_workload: Callable[[], Resource],
-) -> None:
-    ingress = render_ingress_workload()
+    ]
     assert docker_flags(ingress, "caddy") == [
         "--user",
         "10001:10001",

@@ -19,8 +19,9 @@
 {{- end }}
 {{- end }}
 {{- if .Values.caddyTailscale.enabled }}
-{{- /* caddyConfig is itself a value, so an override would otherwise ignore these settings without an error. Comment lines are dropped first, so a commented-out directive does not count. Each directive is judged by counting: every mention must be the one exact line (an inline comment, trailing blanks and a CR are tolerated), so a quoted name, a one-line block or a continued line cannot carry another value. */}}
+{{- /* caddyConfig is itself a value, so an override would otherwise ignore these settings without an error. Comment lines are dropped first, so a commented-out directive does not count, and continued lines are joined. Each directive is judged by counting: every mention must be the one exact line (an inline comment, trailing blanks and a CR are tolerated), so a quoted name, a one-line block or a continued line cannot carry another value. */}}
 {{- $caddyfile := regexReplaceAll `(?m)^[ \t]*#.*$` (tpl .Values.caddyTailscale.caddyConfig .) "" }}
+{{- $caddyfile = regexReplaceAll `\\\r?\n` $caddyfile " " }}
 {{- with .Values.caddyTailscale.controlUrl }}
 {{- $mentions := len (regexFindAll `control_url` $caddyfile -1) }}
 {{- $exact := len (regexFindAll (printf `(?m)^[ \t]*control_url[ \t]+%s(?:[ \t]+#.*)?[ \t\r]*$` (regexQuoteMeta .)) $caddyfile -1) }}
@@ -46,10 +47,11 @@
 {{- if not (regexMatch (printf `(?m)^[ \t]*bind tailscale/%s(?:[ \t]+#.*)?[ \t\r]*$` (regexQuoteMeta $node)) $caddyfile) }}
 {{- fail (printf "caddyConfig has no `bind tailscale/%s` line; add it to the site block, or the site is not served on this pod's tailnet node and the pod never becomes Ready" $node) }}
 {{- end }}
-{{- /* Caddy answers a path without a handler with an empty 200, and a respond, redir or rewrite can answer before the proxy, so only the shipped block shows that a Ready pod has joined its tailnet. Any other mention of /ready could bypass it. */}}
+{{- /* Caddy answers a path without a handler with an empty 200, and a respond, redir or rewrite can answer before the proxy, so only the shipped block shows that a Ready pod has joined its tailnet. Any other mention of /ready could bypass it, also as the path of a site address. A host name, a node name and the control server's URL may start with or contain the word, so those are removed before the count. */}}
 {{- $host := regexQuoteMeta (printf "%s.%s" $node .Values.caddyTailscale.tailnet) }}
-{{- $ready := printf `(?m)^[ \t]*:8080 \{[^{}]*^[ \t]*handle /ready \{\s+reverse_proxy http://%s:80 \{\s+header_up Host %s\s+transport tailscale %s\s+handle_response \{\s+respond 200\s+\}\s+\}\s+\}` $host $host (regexQuoteMeta $node) }}
-{{- if or (not (regexMatch $ready $caddyfile)) (ne (len (regexFindAll `/ready` $caddyfile -1)) 1) }}
-{{- fail "caddyConfig must contain the shipped `handle /ready` block inside its `:8080` listener, and no other mention of /ready; otherwise the pod could be Ready without a tailnet. Copy the block unchanged from caddyTailscale.caddyConfig in the chart's values.yaml; only whole comment lines and other white space may differ" }}
+{{- $ready := printf `(?m)^[ \t]*:8080[ \t]+\{[^{}]*^[ \t]*handle[ \t]+/ready[ \t]+\{\s+reverse_proxy[ \t]+http://%s:80[ \t]+\{\s+header_up[ \t]+Host[ \t]+%s\s+transport[ \t]+tailscale[ \t]+%s\s+handle_response[ \t]+\{\s+respond[ \t]+200\s+\}\s+\}\s+\}` $host $host (regexQuoteMeta $node) }}
+{{- $withoutNames := regexReplaceAll `control_url[ \t]+https?://\S+|://|tailscale/` $caddyfile "" }}
+{{- if or (not (regexMatch $ready $caddyfile)) (ne (len (regexFindAll `/ready` $withoutNames -1)) 1) }}
+{{- fail "caddyConfig must contain the shipped `handle /ready` block inside its `:8080` listener, and no other mention of /ready; otherwise the pod could be Ready without a tailnet. Copy the block unchanged from caddyTailscale.caddyConfig in the chart's values.yaml; only whole comment lines and other white space may differ. No other `{...}`, a block or a placeholder, may stand before it in that listener" }}
 {{- end }}
 {{- end }}
