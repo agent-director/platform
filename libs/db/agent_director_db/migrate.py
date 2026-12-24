@@ -222,20 +222,28 @@ def _pending_count(script: ScriptDirectory, current: str | None, head: str) -> i
 
 
 def reassert_baseline_grants(conn: Connection) -> None:
-    """Re-issue the database, schema and ``alembic_version`` grants and the ``PUBLIC`` revokes.
+    """Re-issue the database, schema and ``alembic_version`` grants and the revokes.
 
-    A filtered restore loses these. The table, sequence, column and function
-    privileges and the default privileges of a runtime role that was dropped
-    and created again are not re-issued here: ``runtime_grants`` refuses that
-    role instead.
+    A filtered restore loses these. The revokes are ``TEMPORARY`` and ``CREATE``
+    from ``PUBLIC``, and ``TEMPORARY`` on the database and ``CREATE`` on
+    ``public`` from every runtime role and the probe role by name. The table,
+    sequence, column and function privileges and the default privileges of a
+    runtime role that was dropped and created again are not re-issued here:
+    ``runtime_grants`` refuses that role instead.
     """
     owner = conn.execute(text("SELECT current_user")).scalar_one()
-    for statement in helpers.baseline_grant_statements(
-        owner,
-        helpers.runtime_roles(),
-        helpers.probe_role(),
-        alembic_version_exists=_version_table_exists(conn),
-    ):
+    runtime_roles = helpers.runtime_roles()
+    probe = helpers.probe_role()
+    statements = [
+        *helpers.baseline_grant_statements(
+            owner,
+            runtime_roles,
+            probe,
+            alembic_version_exists=_version_table_exists(conn),
+        ),
+        *helpers.runtime_revoke_statements([*runtime_roles, probe]),
+    ]
+    for statement in statements:
         conn.execute(text(statement))
 
 

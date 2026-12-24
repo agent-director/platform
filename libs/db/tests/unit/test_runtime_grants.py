@@ -497,6 +497,48 @@ def test_a_table_outside_the_lists_keeps_the_protection_its_trigger_gives(
     assert _gaps(migrated_db) == []
 
 
+def test_the_runner_revokes_temporary_and_create_from_runtime_and_probe_roles(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        f'GRANT TEMPORARY ON DATABASE "{migrated_db.database}" TO platform_app, platform_probe',
+        "GRANT CREATE ON SCHEMA public TO platform_app, platform_probe",
+    )
+    for role in (APP, "platform_probe"):
+        assert scalar(
+            migrated_db.owner,
+            f"SELECT has_database_privilege('{role}', current_database(), 'TEMPORARY')",
+        )
+        assert scalar(
+            migrated_db.owner,
+            f"SELECT has_schema_privilege('{role}', 'public', 'CREATE')",
+        )
+
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+    for role in (APP, "platform_probe"):
+        assert not scalar(
+            migrated_db.owner,
+            f"SELECT has_database_privilege('{role}', current_database(), 'TEMPORARY')",
+        )
+        assert not scalar(
+            migrated_db.owner,
+            f"SELECT has_schema_privilege('{role}', 'public', 'CREATE')",
+        )
+
+
+def test_the_revokes_skip_a_role_that_does_not_exist(migrated_db: DbEnv) -> None:
+    statements = helpers.runtime_revoke_statements(["no_such_role_here", APP])
+
+    _owner_executes(migrated_db, *statements)
+
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT has_schema_privilege('platform_app', 'public', 'CREATE')",
+    )
+
+
 def test_a_second_runtime_role_is_checked_too(
     fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
