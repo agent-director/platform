@@ -109,6 +109,30 @@ APPEND_ONLY_UPDATE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "openappa_policy_revisions": ("published_by_user_id", "published_at"),
     "openappa_battery_revisions": ("published_by_user_id", "published_at"),
 }
+# Every table the baseline made append-only or delete-guarded. The runner's check
+# treats these as protected whichever triggers a table still has, and refuses
+# one whose triggers (named by ``protection_triggers``) are missing or
+# disabled. A revision that calls ``make_append_only`` or
+# ``make_delete_guarded`` for a table adds it here.
+APPEND_ONLY_TABLES: tuple[str, ...] = (
+    "audit_events",
+    "decisions",
+    "dormant_symbol_registry",
+    "module_review_checkpoints",
+    "openappa_battery_revisions",
+    "openappa_policy_revisions",
+    "path_zone_overrides",
+    "phase_transitions",
+    "pr_grade_outcomes",
+    "pr_operator_grades",
+    "pr_risk_evaluations",
+    "project_risk_profiles",
+    "run_events",
+    "spec_artifact_approvals",
+    "spec_artifact_phases",
+    "spec_artifacts",
+)
+DELETE_GUARDED_TABLES: tuple[str, ...] = ("stratum_calibration_state",)
 
 
 # Objects emitted by the helpers in this process, read by the catalog tests.
@@ -219,9 +243,37 @@ def append_only_trigger(table: str) -> str:
     return _derived_name(table, "", "_append_only")
 
 
+def append_only_truncate_trigger(table: str) -> str:
+    """Name of the statement trigger ``make_append_only`` creates on ``table``."""
+    return _derived_name(table, "", "_append_only_truncate")
+
+
+def append_only_guard_function(table: str) -> str:
+    """Name of the trigger function ``make_append_only`` creates for an ``AllowedUpdate``."""
+    return _derived_name(table, "agent_director_", "_guard")
+
+
 def delete_guard_trigger(table: str) -> str:
     """Name of the row trigger ``make_delete_guarded`` creates on ``table``."""
     return _derived_name(table, "", "_delete_guard")
+
+
+def delete_guard_truncate_trigger(table: str) -> str:
+    """Name of the statement trigger ``make_delete_guarded`` creates on ``table``."""
+    return _derived_name(table, "", "_delete_guard_truncate")
+
+
+def protection_triggers(table: str) -> tuple[str, str]:
+    """The row and the ``TRUNCATE`` trigger that keep ``table`` protected.
+
+    Raises ``ValueError`` for a table that is in neither ``APPEND_ONLY_TABLES``
+    nor ``DELETE_GUARDED_TABLES``.
+    """
+    if table in APPEND_ONLY_TABLES:
+        return append_only_trigger(table), append_only_truncate_trigger(table)
+    if table in DELETE_GUARDED_TABLES:
+        return delete_guard_trigger(table), delete_guard_truncate_trigger(table)
+    raise ValueError("table is neither append-only nor delete-guarded")
 
 
 def expected_relation_privileges(
@@ -354,7 +406,7 @@ def make_append_only(
     roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
     trigger = append_only_trigger(table)
-    truncate_trigger = _derived_name(table, "", "_append_only_truncate")
+    truncate_trigger = append_only_truncate_trigger(table)
     trigger_q = quote_identifier(trigger, "trigger name")
     truncate_trigger_q = quote_identifier(truncate_trigger, "trigger name")
     revoked = ", ".join(APPEND_ONLY_REVOKED_PRIVILEGES)
@@ -376,7 +428,7 @@ def make_append_only(
         column_array = ", ".join(
             quote_literal(column, "column name") for column in columns
         )
-        function = _derived_name(table, "agent_director_", "_guard")
+        function = append_only_guard_function(table)
         function_q = quote_identifier(function, "function name")
         owner_literal = _owner_literal(_bind(op))
         _execute(
@@ -925,7 +977,7 @@ def make_delete_guarded(op: Any, table: str) -> None:
     roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
     delete_trigger = delete_guard_trigger(table)
-    truncate_trigger = _derived_name(table, "", "_delete_guard_truncate")
+    truncate_trigger = delete_guard_truncate_trigger(table)
     revoked = ", ".join(DELETE_GUARDED_REVOKED_PRIVILEGES)
     _execute(op, f"REVOKE {revoked} ON {table_q} FROM {roles_q}")
     _execute(

@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _migration_support import (
@@ -316,6 +317,184 @@ def test_a_revision_applied_over_a_healthy_role_keeps_passing(
 
     assert result.outcome is UpgradeOutcome.UPGRADED
     assert not _has(fresh_db, APP, "ledger", "DELETE")
+
+
+def _repair(env: DbEnv) -> list[str]:
+    engine = create_sync(env.owner)
+    try:
+        with engine.connect() as connection:
+            return runtime_grants.repair_statements(connection)
+    finally:
+        engine.dispose()
+
+
+def _trigger_state(env: DbEnv, table: str, trigger: str) -> str | None:
+    return scalar(
+        env.owner,
+        "SELECT t.tgenabled::text FROM pg_trigger AS t "
+        f"WHERE t.tgrelid = 'public.{table}'::regclass AND t.tgname = '{trigger}'",
+    )
+
+
+def test_the_lists_match_what_the_baseline_protected(
+    frozen_registries: Any,
+) -> None:
+    assert set(helpers.APPEND_ONLY_TABLES) == set(frozen_registries.append_only_tables)
+    delete_guarded = {
+        table
+        for table, trigger in frozen_registries.triggers
+        if trigger == helpers.delete_guard_trigger(table)
+    }
+    assert set(helpers.DELETE_GUARDED_TABLES) == delete_guarded
+    assert set(helpers.APPEND_ONLY_UPDATE_COLUMNS) <= set(helpers.APPEND_ONLY_TABLES)
+    for table in (*helpers.APPEND_ONLY_TABLES, *helpers.DELETE_GUARDED_TABLES):
+        for trigger in helpers.protection_triggers(table):
+            assert (table, trigger) in frozen_registries.triggers
+
+
+def test_a_table_outside_the_lists_has_no_protection_triggers() -> None:
+    with pytest.raises(ValueError, match="neither append-only nor delete-guarded"):
+        helpers.protection_triggers("users")
+
+
+def test_a_dropped_trigger_with_update_and_delete_granted_is_refused(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        "DROP TRIGGER audit_events_append_only ON public.audit_events",
+        "GRANT UPDATE, DELETE ON public.audit_events TO platform_app",
+    )
+
+    with pytest.raises(runtime_grants.ProtectionTriggerError) as refused:
+        _upgrade(migrated_db)
+
+    assert isinstance(refused.value, RuntimeGrantsError)
+    message = str(refused.value)
+    assert "audit_events" in message
+    assert "audit_events_append_only" in message
+    assert "missing" in message
+    assert "A missing append-only trigger" in message
+    # The listed table is append-only whichever triggers it has, so the grant
+    # is a gap on its own too.
+    assert [gap.kind for gap in _gaps(migrated_db)] == [TABLE_KIND]
+
+    _owner_executes(migrated_db, *_repair(migrated_db))
+
+    assert (
+        _trigger_state(migrated_db, "audit_events", "audit_events_append_only") == "O"
+    )
+    for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
+        assert not _has(migrated_db, APP, "audit_events", privilege)
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+
+@pytest.mark.parametrize(
+    ("table", "trigger"),
+    [
+        ("audit_events", "audit_events_append_only"),
+        ("audit_events", "audit_events_append_only_truncate"),
+        ("spec_artifacts", "spec_artifacts_append_only"),
+        ("stratum_calibration_state", "stratum_calibration_state_delete_guard"),
+        (
+            "stratum_calibration_state",
+            "stratum_calibration_state_delete_guard_truncate",
+        ),
+    ],
+)
+def test_a_missing_trigger_alone_is_refused_and_recreated_by_the_printed_statement(
+    migrated_db: DbEnv, table: str, trigger: str
+) -> None:
+    _owner_executes(migrated_db, f"DROP TRIGGER {trigger} ON public.{table}")
+
+    with pytest.raises(runtime_grants.ProtectionTriggerError) as refused:
+        _upgrade(migrated_db)
+
+    assert table in str(refused.value)
+    assert trigger in str(refused.value)
+    statements = _repair(migrated_db)
+    assert len(statements) == 1
+    assert statements[0].startswith(f"CREATE TRIGGER {trigger} ")
+
+    _owner_executes(migrated_db, *statements)
+
+    assert _trigger_state(migrated_db, table, trigger) == "O"
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+
+def test_a_recreated_update_guard_trigger_calls_the_table_guard_function(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db, "DROP TRIGGER spec_artifacts_append_only ON public.spec_artifacts"
+    )
+
+    (statement,) = _repair(migrated_db)
+
+    assert "public.agent_director_spec_artifacts_guard()" in statement
+    assert "BEFORE UPDATE OR DELETE" in statement
+
+
+def test_a_disabled_trigger_is_refused_and_enabled_by_the_printed_statement(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        "ALTER TABLE public.decisions DISABLE TRIGGER decisions_append_only",
+    )
+
+    with pytest.raises(runtime_grants.ProtectionTriggerError) as refused:
+        _upgrade(migrated_db)
+
+    assert "decisions_append_only" in str(refused.value)
+    assert "disabled" in str(refused.value)
+    assert _repair(migrated_db) == [
+        "ALTER TABLE public.decisions ENABLE TRIGGER decisions_append_only"
+    ]
+
+    _owner_executes(migrated_db, *_repair(migrated_db))
+
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+
+def test_a_trigger_enabled_for_replica_sessions_only_is_refused(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        "ALTER TABLE public.decisions ENABLE REPLICA TRIGGER decisions_append_only",
+    )
+
+    with pytest.raises(runtime_grants.ProtectionTriggerError):
+        _upgrade(migrated_db)
+
+
+def test_the_trigger_refusal_comes_before_the_backup(migrated_db: DbEnv) -> None:
+    _owner_executes(
+        migrated_db, "DROP TRIGGER run_events_append_only ON public.run_events"
+    )
+    hook = RecordingHook()
+
+    with pytest.raises(runtime_grants.ProtectionTriggerError):
+        migrate.upgrade(migrated_db.owner, lock_timeout_s=30, backup=hook)
+
+    assert hook.calls == []
+
+
+def test_a_table_outside_the_lists_keeps_the_protection_its_trigger_gives(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        "CREATE TABLE public.ledger (id int)",
+        "REVOKE UPDATE, DELETE, TRUNCATE ON public.ledger FROM platform_app",
+        (
+            "CREATE TRIGGER ledger_append_only BEFORE UPDATE OR DELETE ON public.ledger "
+            "FOR EACH ROW EXECUTE FUNCTION public.agent_director_reject_mutation()"
+        ),
+    )
+
+    assert _gaps(migrated_db) == []
 
 
 def test_a_second_runtime_role_is_checked_too(

@@ -13,11 +13,24 @@ run as the owner.
 The expected privileges come from the constants and helpers that the baseline
 grants with (``migrations/helpers.py``): the default privileges, the revokes of
 an append-only or delete-guarded table, the privileges of a view and the
-columns an append-only table may still update. Which tables the helpers
-protected is read from the trigger each of them creates.
+columns an append-only table may still update. The tables the helpers protect
+are the ones listed in ``APPEND_ONLY_TABLES`` and ``DELETE_GUARDED_TABLES``,
+whichever triggers they still have, and a table made append-only or
+delete-guarded outside those lists counts as protected while it has the trigger
+the helper creates.
 
-Only privileges granted to the role by name are compared, not the ones it
-inherits, so a superuser or a member of a wider role is judged like any other.
+The privileges only restrict what a runtime role may ask for; the triggers
+refuse the rest. ``verify_runtime_role_grants`` therefore also refuses a listed
+table whose row or ``TRUNCATE`` trigger is missing or disabled, with
+``ProtectionTriggerError``, and ``repair_statements`` prints the statements that
+bring those triggers back.
+
+The compared privileges are those granted to the role by name, in ``public``:
+the default privileges of the owner, the privileges on tables, views and
+sequences, column ``UPDATE`` and function ``EXECUTE``. Privileges the role
+inherits through membership, grants to ``PUBLIC`` on the platform's objects,
+materialized views and default ``EXECUTE`` grants are not compared. A
+superuser or a member of a wider role is judged like any other.
 """
 
 from collections import defaultdict
@@ -40,6 +53,24 @@ FUNCTIONS = "function privileges"
 
 class RuntimeGrantsError(Exception):
     """A runtime role does not hold the privileges the baseline gives it."""
+
+
+class ProtectionTriggerError(RuntimeGrantsError):
+    """An append-only or delete-guarded table lost a trigger, or the trigger is disabled."""
+
+
+@dataclass(frozen=True)
+class TriggerProblem:
+    """One trigger of a protected table that is missing or disabled.
+
+    ``statement`` is the ``CREATE TRIGGER`` or ``ALTER TABLE ... ENABLE
+    TRIGGER`` statement that brings it back.
+    """
+
+    table: str
+    trigger: str
+    state: str
+    statement: str
 
 
 @dataclass(frozen=True)
@@ -99,12 +130,27 @@ _RELATIONS = text(
 
 _TRIGGERS = text(
     """
-    SELECT c.relname AS table_name, t.tgname AS trigger_name
+    SELECT c.relname AS table_name, t.tgname AS trigger_name, t.tgenabled AS enabled
     FROM pg_trigger AS t
     JOIN pg_class AS c ON c.oid = t.tgrelid
     WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace
     """
 )
+
+_TABLES = text(
+    """
+    SELECT c.relname
+    FROM pg_class AS c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+      AND c.relkind IN ('r', 'p')
+    """
+)
+
+# ``tgenabled`` of a trigger that fires in an ordinary session: enabled
+# (``O``) or enabled always (``A``). ``D`` is disabled and ``R`` fires only in
+# a replica session.
+_FIRING = frozenset({"O", "A"})
 
 _COLUMNS = text(
     """
@@ -169,7 +215,12 @@ def _difference(
     return statements
 
 
-def _protected_by(table: str, trigger: Callable[[str], str], names: set[str]) -> bool:
+def _protected_by(
+    table: str, listed: tuple[str, ...], trigger: Callable[[str], str], names: set[str]
+) -> bool:
+    """Whether ``table`` is on ``listed`` or has the trigger the helper creates."""
+    if table in listed:
+        return True
     try:
         return trigger(table) in names
     except ValueError:
@@ -214,7 +265,7 @@ def _relation_gaps(
 ) -> tuple[list[GrantGap], set[str]]:
     """The relation and column gaps, and the tables whose columns are expected."""
     triggers: dict[str, set[str]] = defaultdict(set)
-    for table, trigger in conn.execute(_TRIGGERS).all():
+    for table, trigger, _enabled in conn.execute(_TRIGGERS).all():
         triggers[table].add(trigger)
 
     statements: list[str] = []
@@ -229,10 +280,16 @@ def _relation_gaps(
             expected = helpers.expected_relation_privileges(
                 kind,
                 append_only=_protected_by(
-                    name, helpers.append_only_trigger, triggers[name]
+                    name,
+                    helpers.APPEND_ONLY_TABLES,
+                    helpers.append_only_trigger,
+                    triggers[name],
                 ),
                 delete_guarded=_protected_by(
-                    name, helpers.delete_guard_trigger, triggers[name]
+                    name,
+                    helpers.DELETE_GUARDED_TABLES,
+                    helpers.delete_guard_trigger,
+                    triggers[name],
                 ),
             )
         noun = "SEQUENCE" if kind == "S" else "TABLE"
@@ -303,6 +360,60 @@ def _function_gaps(conn: Connection, role: str, role_q: str) -> list[GrantGap]:
     return [GrantGap(role, FUNCTIONS, len(statements), tuple(statements))]
 
 
+def _trigger_statement(table: str, trigger: str, state: str) -> str:
+    table_q = _qualified(table)
+    trigger_q = _PREPARER.quote(trigger)
+    if state == "disabled":
+        return f"ALTER TABLE {table_q} ENABLE TRIGGER {trigger_q}"
+    row, _truncate = helpers.protection_triggers(table)
+    if trigger != row:
+        return (
+            f"CREATE TRIGGER {trigger_q} BEFORE TRUNCATE ON {table_q} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION public.{helpers.REJECT_MUTATION_FUNCTION}()"
+        )
+    if table in helpers.DELETE_GUARDED_TABLES:
+        event, function = "DELETE", helpers.REJECT_MUTATION_FUNCTION
+    elif table in helpers.APPEND_ONLY_UPDATE_COLUMNS:
+        event = "UPDATE OR DELETE"
+        function = helpers.append_only_guard_function(table)
+    else:
+        event, function = "UPDATE OR DELETE", helpers.REJECT_MUTATION_FUNCTION
+    return (
+        f"CREATE TRIGGER {trigger_q} BEFORE {event} ON {table_q} "
+        f"FOR EACH ROW EXECUTE FUNCTION public.{_PREPARER.quote(function)}()"
+    )
+
+
+def find_trigger_problems(conn: Connection) -> list[TriggerProblem]:
+    """Every trigger of a listed table that is missing or does not fire.
+
+    A listed table that does not exist is skipped: it holds no rows to protect.
+    ``conn`` is the owner's connection.
+    """
+    present = {table for (table,) in conn.execute(_TABLES).all()}
+    enabled = {
+        (table, trigger): flag for table, trigger, flag in conn.execute(_TRIGGERS).all()
+    }
+    problems: list[TriggerProblem] = []
+    for table in (*helpers.APPEND_ONLY_TABLES, *helpers.DELETE_GUARDED_TABLES):
+        if table not in present:
+            continue
+        for trigger in helpers.protection_triggers(table):
+            flag = enabled.get((table, trigger))
+            if flag is None:
+                state = "missing"
+            elif flag not in _FIRING:
+                state = "disabled"
+            else:
+                continue
+            problems.append(
+                TriggerProblem(
+                    table, trigger, state, _trigger_statement(table, trigger, state)
+                )
+            )
+    return problems
+
+
 def find_gaps(conn: Connection) -> list[GrantGap]:
     """Every difference between a runtime role and what the baseline gives it.
 
@@ -326,8 +437,24 @@ def find_gaps(conn: Connection) -> list[GrantGap]:
 def verify_runtime_role_grants(conn: Connection) -> None:
     """Raise ``RuntimeGrantsError`` unless every runtime role holds its baseline grants.
 
-    The message names each role and the kinds of difference, never a value.
+    ``ProtectionTriggerError``, a ``RuntimeGrantsError``, comes first when a
+    listed table lost a trigger. The message names each role and the kinds of
+    difference, or each table and trigger, never a value.
     """
+    problems = find_trigger_problems(conn)
+    if problems:
+        described = "; ".join(
+            f"table {problem.table!r}: trigger {problem.trigger!r} is {problem.state}"
+            for problem in problems
+        )
+        raise ProtectionTriggerError(
+            f"an append-only or delete-guarded table is not protected by its triggers "
+            f"({described}). The migrator does not change it: find out how the trigger "
+            "was lost, print the statements with "
+            "agent_director_db.runtime_grants.repair_statements, review them, run them "
+            "as the owner and run the upgrade again "
+            "(libs/db/README.md, 'A missing append-only trigger')"
+        )
     gaps = find_gaps(conn)
     if not gaps:
         return
@@ -347,9 +474,14 @@ def verify_runtime_role_grants(conn: Connection) -> None:
 
 
 def repair_statements(conn: Connection) -> list[str]:
-    """The ``GRANT`` and ``REVOKE`` statements that remove every difference.
+    """The statements that remove every difference.
 
-    They name each object that differs and no other, so an append-only table
-    keeps the privileges it was never meant to give. Nothing is executed.
+    The trigger statements come first, then the ``GRANT`` and ``REVOKE``
+    statements. They name each object that differs and no other, so an
+    append-only table keeps the privileges it was never meant to give. Nothing
+    is executed.
     """
-    return [statement for gap in find_gaps(conn) for statement in gap.statements]
+    return [
+        *(problem.statement for problem in find_trigger_problems(conn)),
+        *(statement for gap in find_gaps(conn) for statement in gap.statements),
+    ]
