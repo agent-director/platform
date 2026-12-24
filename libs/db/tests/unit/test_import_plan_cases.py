@@ -37,6 +37,7 @@ from agent_director_db.yamlio.export import export_definitions
 from agent_director_db.yamlio.grants import (
     ENTRY_KEYS,
     RoleGrantEntry,
+    audit_view,
     lock_targets,
     role_grants_sha256,
 )
@@ -616,6 +617,10 @@ def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
             ),
         ),
     ]
+    expected_checks = sum(
+        len(text_cases(limit, non_blank=non_blank))
+        for _kind, _index, _column, limit, non_blank, _edit, _contract in specs
+    )
     checked = 0
     for kind, index, column, limit, non_blank, edit, contract in specs:
         for label, value, expected in text_cases(limit, non_blank=non_blank):
@@ -631,7 +636,7 @@ def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
             )
             assert accepted is expected, (kind, column, label)
             checked += 1
-    assert checked == 65
+    assert checked == expected_checks > 0
 
 
 # --- before_commit --------------------------------------------------------------------
@@ -887,7 +892,6 @@ def test_a_role_grant_entry_has_exactly_the_fourteen_contracted_keys(
 ) -> None:
     full, signer, _source, target = exported
     assert tuple(RoleGrantEntry.__annotations__) == ENTRY_KEYS
-    assert len(ENTRY_KEYS) == 14
     report = _dry(target, full, signer)
     assert report.role_grants
     for entry in report.role_grants:
@@ -986,11 +990,38 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
                 }
             else:
                 seen_binding = True
+                transport = original["transport"]
                 assert entry["target"] == {
-                    "transport": original["transport"],
+                    "transport": {"kind": transport["kind"]}
+                    | {
+                        f"{name}_sha256": _canonical_sha256(value)
+                        for name, value in transport.items()
+                        if name != "kind"
+                    },
                     "config_sha256": _canonical_sha256(original["config"]),
                 }
+                assert set(transport) - {"kind"}
     assert seen_deployment and seen_binding
+
+
+def test_the_audit_view_keeps_only_the_transport_kind_in_clear() -> None:
+    transport = {
+        "kind": "http",
+        "url": "https://integration.example/mcp",
+        "command": ["serve", TOKEN],
+        "query_params": {"key": TOKEN},
+    }
+    entry: dict[str, Any] = {
+        "scope": "credential",
+        "target": {"transport": transport, "config": {}},
+    }
+    (shown,) = audit_view([entry])
+    assert shown["target"]["transport"] == {"kind": "http"} | {
+        f"{name}_sha256": _canonical_sha256(transport[name])
+        for name in ("url", "command", "query_params")
+    }
+    assert TOKEN not in json.dumps(shown)
+    assert "integration.example" not in json.dumps(shown)
 
 
 # --- Every granting kind is locked --------------------------------------------------

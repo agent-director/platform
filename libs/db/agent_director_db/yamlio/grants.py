@@ -338,9 +338,20 @@ def compute_role_grants(
     return cast("list[RoleGrantEntry]", sorted(entries, key=_dumps))
 
 
-_CLEAR_TARGET_FIELDS: Final = frozenset(
-    {"provider", "upstream_model", "api_base", "transport"}
-)
+_CLEAR_TARGET_FIELDS: Final = frozenset({"provider", "upstream_model", "api_base"})
+_CLEAR_TRANSPORT_FIELDS: Final = frozenset({"kind"})
+
+
+def _digested(view: Mapping[str, Any], clear: frozenset[str]) -> dict[str, Any]:
+    """``view`` with every field outside ``clear`` replaced by ``<field>_sha256``."""
+    return {
+        (name if name in clear else f"{name}_sha256"): (
+            value
+            if name in clear
+            else hashlib.sha256(_dumps(value).encode("utf-8")).hexdigest()
+        )
+        for name, value in view.items()
+    }
 
 
 def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -348,25 +359,32 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
     The audit trail is append-only, so a value that can be edited or purged in its
     own row must not be copied into it. In a credential grant's ``target`` the
-    endpoint and the transport stay in clear and every other field (the
-    deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
-    becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
-    ``role_grants_sha256`` hashes. The import's own ``role_grants_sha256`` still
-    binds the whole target, so an operator can tell what was approved.
+    endpoint (``provider``, ``upstream_model``, ``api_base``) stays in clear and
+    every other field (the deployment's ``query_params`` and ``extra_body``, the
+    binding's ``config``) becomes ``<field>_sha256``, the SHA-256 of the canonical
+    JSON that ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only
+    its ``kind`` in clear; its other fields (``url``, ``command``,
+    ``query_params``) are stored the same way. The import's own
+    ``role_grants_sha256`` still binds the whole target, so an operator can tell
+    what was approved.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:
         item = dict(entry)
         target = item.get("target")
         if isinstance(target, Mapping):
-            item["target"] = {
-                (name if name in _CLEAR_TARGET_FIELDS else f"{name}_sha256"): (
-                    value
-                    if name in _CLEAR_TARGET_FIELDS
-                    else hashlib.sha256(_dumps(value).encode("utf-8")).hexdigest()
-                )
-                for name, value in target.items()
-            }
+            transport = target.get("transport")
+            digested = _digested(
+                {
+                    name: value
+                    for name, value in target.items()
+                    if not (name == "transport" and isinstance(value, Mapping))
+                },
+                _CLEAR_TARGET_FIELDS,
+            )
+            if isinstance(transport, Mapping):
+                digested["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
+            item["target"] = digested
         shown.append(item)
     return shown
 

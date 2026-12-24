@@ -1249,9 +1249,10 @@ def test_a_chain_that_a_directory_accepts_is_refused_as_an_archive(
     whole = records.archive_stream_size(
         path.stat().st_size for path in bundle.iterdir()
     )
-    # An archive read costs the whole archive, a directory read only its files.
+    # The second read of an archive costs the whole archive again, the second
+    # read of a directory only the files that hold its rows.
     assert whole > 4 * runs_total
-    monkeypatch.setattr(records, "LINEAGE_REREAD_FLOOR", whole)
+    monkeypatch.setattr(records, "LINEAGE_REREAD_FLOOR", 0)
     assert _dry(target, bundle, signer).conflicts == []
     with pytest.raises(ExportRefused) as refused:
         pack_bundle(bundle, tmp_path / "split.tar.gz")
@@ -1288,12 +1289,22 @@ def test_the_same_runs_in_fewer_files_pass_as_an_archive(
     whole = records.archive_stream_size(path.stat().st_size for path in one.iterdir())
     runs_total = _record_files(one, "runs")[0].stat().st_size
     assert whole > 4 * runs_total
-    # One read of the archive fits the floor, where the two reads that the same
-    # rows need in two files did not.
-    monkeypatch.setattr(records, "LINEAGE_REREAD_FLOOR", whole)
+    # With no floor at all, the one read these rows need is still accepted, where
+    # the two reads that the same rows need in two files are not.
+    monkeypatch.setattr(records, "LINEAGE_REREAD_FLOOR", 0)
     archive = tmp_path / "one.tar.gz"
     pack_bundle(one, archive)
     assert _dry(target, archive, signer).conflicts == []
+
+
+def test_an_archive_read_once_is_accepted_however_large_it_is() -> None:
+    kind_sizes = {1: 10 * 1024 * 1024}
+    bound = records.LINEAGE_REREAD_FACTOR * kind_sizes[1] + records.LINEAGE_REREAD_FLOOR
+    for archive_size in (bound, 10 * bound, 10_000 * bound):
+        assert not records._rereads_too_much({1: {1}}, kind_sizes, archive_size)
+    # Each read after the first costs the whole archive again.
+    assert not records._rereads_too_much({1: {1}, 2: {1}}, kind_sizes, bound)
+    assert records._rereads_too_much({1: {1}, 2: {1}}, kind_sizes, bound + 1)
 
 
 def test_an_archive_member_larger_than_the_remaining_budget_is_refused_at_its_header(

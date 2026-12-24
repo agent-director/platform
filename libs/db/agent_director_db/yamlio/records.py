@@ -199,14 +199,16 @@ def _rereads_too_much(
 
     From a directory a read opens only the files that hold its rows. From an
     archive (``archive_size`` is its decompressed size) every read decompresses
-    the archive to its end and starts again from the beginning, so each read costs
-    the whole archive.
+    the archive to its end and starts again from the beginning, so each read after
+    the first costs the whole archive again. The first read is the one a bundle
+    in file order needs anyway, so it is not counted: an archive that needs one
+    read is never refused, whatever its size.
     """
     total = sum(sizes.values())
     if archive_size is None:
         opened = sum(sizes[number] for files in read_files.values() for number in files)
     else:
-        opened = len(read_files) * archive_size
+        opened = (len(read_files) - 1) * archive_size
     return opened > LINEAGE_REREAD_FACTOR * total + LINEAGE_REREAD_FLOOR
 
 
