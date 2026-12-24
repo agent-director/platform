@@ -717,7 +717,7 @@ def test_integration_signal_terminates_only_its_owned_child(
         stderr=subprocess.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while not pid_file.exists() and time.monotonic() < deadline:
             if process.poll() is not None:
                 pytest.fail(

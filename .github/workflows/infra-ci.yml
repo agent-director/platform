@@ -47,13 +47,18 @@ jobs:
           restore-keys: |
             nx-cache-${{ runner.os }}-
 
+      - name: Read the Go version
+        id: go
+        run: printf 'version=%s\n' "$(mise exec -- go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
       # Compiled packages only: the Go modules download in seconds, while compiling them takes over a minute.
       # A step of its own, because the kind job restores the shared cache by its exact path list.
+      # An entry has about 350 MB, so the key changes only with what makes the packages compile again.
       - name: Cache Go build results
         uses: actions/cache@v6.1.0
         with:
           path: .cache/go/build
-          key: go-build-${{ runner.os }}-${{ hashFiles('images/caddy-tailscale/identitytest/go.sum', 'mise.lock') }}
+          key: go-build-${{ runner.os }}-${{ steps.go.outputs.version }}-${{ hashFiles('images/caddy-tailscale/identitytest/go.sum') }}
           restore-keys: |
             go-build-${{ runner.os }}-
 
@@ -88,6 +93,7 @@ jobs:
   kind-integration:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: scan-and-lint
     env:
       CLUSTER_NAME: platform-ci-${{ github.run_id }}-${{ github.run_attempt }}

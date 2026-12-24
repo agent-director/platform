@@ -734,6 +734,13 @@ def client_node(number: int, name: str, age: int, online: bool = False) -> Resou
             True,
             id="one of two lost",
         ),
+        pytest.param(
+            [client_node(1, "admin", 90), client_node(2, "member", 50)],
+            3600,
+            60,
+            True,
+            id="lost next to one of an earlier pod",
+        ),
         pytest.param([client_node(1, "member", 50, True)], 61, 61, False, id="online"),
         # Client nodes register on their first use.
         pytest.param([], 3600, 3600, False, id="never used"),
@@ -1201,6 +1208,7 @@ def test_check_render_refuses_any_other_control_server(replacement: str) -> None
         f"{CONTROL_LINE}\ningress {{ {OTHER_SERVER} }}",
         f"{CONTROL_LINE} \\\nhttp://control.example.com",
         f"ephemeral \\\n{CONTROL_LINE}",
+        CONTROL_LINE.replace(" ", " \\\n"),
         CONTROL_LINE.replace(".", "x"),
     ],
 )
@@ -1257,6 +1265,7 @@ def test_check_render_refuses_an_auth_key_without_showing_it(directive: str) -> 
         "ingress {\nimport settings\n}",
         "ingress {\nhostname {env.HOST}\n}\nimport settings",
         "webui # }\nimport settings",
+        "webui # note \\\nimport settings",
         'hostname "}"\nimport settings',
     ],
 )
@@ -1270,6 +1279,24 @@ def test_check_render_refuses_an_import_among_the_tailscale_settings(
         CONTROL_LINE, f"{CONTROL_LINE}\n{directive}"
     )
     with pytest.raises(MockTailnetError, match="import"):
+        mock_tailnet.check_render(documents)
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "auth{$UNSET:_}key KEY",
+        "ingress {\ncontrol{$UNSET:_}url http://control.example.com\n}",
+        "auth{args[0]}key KEY",
+    ],
+)
+def test_check_render_refuses_text_that_caddy_replaces(directive: str) -> None:
+    documents, config, _ = rendered_ingress()
+    text = config["data"]["Caddyfile"]
+    config["data"]["Caddyfile"] = text.replace(
+        CONTROL_LINE, f"{CONTROL_LINE}\n{directive}"
+    )
+    with pytest.raises(MockTailnetError, match="Caddy puts there"):
         mock_tailnet.check_render(documents)
 
 

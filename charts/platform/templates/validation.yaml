@@ -29,7 +29,7 @@
 {{- fail (printf "caddyTailscale.controlUrl is set but caddyConfig has no control_url line; add `control_url %s` to the tailscale block" .) }}
 {{- end }}
 {{- if ne $mentions $exact }}
-{{- fail (printf "every control_url line must equal caddyTailscale.controlUrl (%s); caddyConfig mentions control_url %d times and %d of them are the line `control_url %s` (a quoted name, a one-line block or a continued line does not count as that line)" . $mentions $exact .) }}
+{{- fail (printf "every control_url line must equal caddyTailscale.controlUrl (%s); caddyConfig mentions control_url %d times and %d of them are the line `control_url %s` (a quoted name or a one-line block does not count as that line)" . $mentions $exact .) }}
 {{- end }}
 {{- end }}
 {{- if .Values.caddyTailscale.tls.secretName }}

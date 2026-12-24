@@ -68,7 +68,7 @@ make test-integration
 make teardown
 ```
 
-You can also pass an explicit `CLUSTER_NAME=<unique-name>` when running multiple clusters concurrently. Creation uses a worktree-local kubeconfig under `.cache/clusters/<name>/kubeconfig`. Integration builds and loads the exported images, deploys the selected profile, and uses fixture-owned loopback forwards with dynamically selected ports. The default `PROFILE=kind` runs the Temporal CLI dev server **inside kind** behind a Service. CI runs `PROFILE=full`, with the full Temporal server.
+You can also pass an explicit `CLUSTER_NAME=<unique-name>` when running multiple clusters concurrently. Integration runs in one checkout share `.cache/integration` and pytest's directory, so run them one after the other. Creation uses a worktree-local kubeconfig under `.cache/clusters/<name>/kubeconfig`. Integration builds and loads the exported images, deploys the selected profile, and uses fixture-owned loopback forwards with dynamically selected ports. The default `PROFILE=kind` runs the Temporal CLI dev server **inside kind** behind a Service. CI runs `PROFILE=full`, with the full Temporal server.
 
 The suite also deploys the Tailscale ingress and connects it to a disposable tailnet in the same cluster, so it needs no Tailscale account. `make deploy MOCK_TAILNET=true` does the same without the tests. See [CONTRIBUTING.md](CONTRIBUTING.md#using-the-ingress-locally).
 

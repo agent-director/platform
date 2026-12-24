@@ -901,7 +901,7 @@ def test_a_name_that_starts_with_ready_is_no_mention_of_the_path(
     [{"caddyTailscale.tls.unknownKey": "x"}, {TLS_SECRET: None}],
     ids=["unknown-key", "no-secret-name"],
 )
-def test_tls_accepts_exactly_the_secret_name(
+def test_tls_rejects_other_keys_and_a_missing_secret_name(
     chart_dir: str, setting: dict[str, object]
 ) -> None:
     assert SCHEMA_ERROR in ingress_error(chart_dir, json_settings=setting)

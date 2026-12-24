@@ -3503,15 +3503,21 @@ def test_the_go_suite_runs_in_nx_without_network_side_effects_or_stale_results()
 
 def test_infra_ci_caches_go_build_results_apart_from_the_shared_cache() -> None:
     workflow = _workflow("infra-ci.yml")
-    caches = [
-        step["with"]
-        for step in _uses(_steps(workflow, "scan-and-lint"), "actions/cache")
+    steps = _steps(workflow, "scan-and-lint")
+    go_caches = [
+        step
+        for step in _uses(steps, "actions/cache")
+        if ".cache/go" in step["with"]["path"]
     ]
-    go_caches = [cache for cache in caches if ".cache/go" in cache["path"]]
     assert len(go_caches) == 1
-    assert go_caches[0]["path"] == ".cache/go/build"
-    key = go_caches[0]["key"]
-    assert f"hashFiles('{GO_SUITE}/go.sum', 'mise.lock')" in key
+    assert go_caches[0]["with"]["path"] == ".cache/go/build"
+    key = go_caches[0]["with"]["key"]
+    assert f"hashFiles('{GO_SUITE}/go.sum')" in key
+    # The output of a step that is missing or runs later is empty, without an error.
+    assert "steps.go.outputs.version" in key
+    before = steps[: steps.index(go_caches[0])]
+    (version,) = [step for step in before if step.get("id") == "go"]
+    assert "go env GOVERSION" in version["run"]
 
     # actions/cache restores an entry only for the path list it was saved with.
     shared = {

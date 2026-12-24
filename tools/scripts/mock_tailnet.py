@@ -395,6 +395,8 @@ def tailscale_settings(caddyfile: str) -> Iterator[str]:
     pattern = r'#.*|"((?:\\.|[^"\\])*)"|`([^`]*)`|(\S+)'
     for match in re.finditer(pattern, caddyfile):
         word = match[3]
+        if word == "\\":  # A continued line.
+            continue
         if depth:
             depth += (word == "{") - (word == "}")
             yield match[match.lastindex or 0]
@@ -428,9 +430,9 @@ def check_render(documents: Iterable[Any]) -> str:
         )
     (container,) = pod["containers"]
 
-    # Counts mentions like the chart's templates/validation.yaml: a quoted name, a one-line block
-    # or a continued line is a mention, but not the exact line.
-    caddyfile = re.sub(
+    # Counts mentions like the chart's templates/validation.yaml, after joining continued lines: a
+    # quoted name or a one-line block is a mention, but not the exact line.
+    text = re.sub(
         r"(?m)^[ \t]*#.*$",
         "",
         "\n".join(
@@ -439,9 +441,17 @@ def check_render(documents: Iterable[Any]) -> str:
             if resource.get("kind") == "ConfigMap"
         ),
     )
+    caddyfile = re.sub(r"\\\r?\n", " ", text)
+    # Caddy replaces both before it reads the words, so they can split or hide a directive's name.
+    for replaced in ("{$", "{args"):
+        if replaced in caddyfile:
+            raise MockTailnetError(
+                f"The rendered ingress uses {replaced}…}} in its Caddyfile; what Caddy puts there "
+                "cannot be checked"
+            )
     mentions = len(re.findall("control_url", caddyfile))
     exact = re.findall(
-        rf"(?m)(?<!\\\n)^[ \t]*control_url[ \t]+{re.escape(values['controlUrl'])}"
+        rf"(?m)^[ \t]*control_url[ \t]+{re.escape(values['controlUrl'])}"
         r"(?:[ \t]+#.*)?[ \t\r]*$",
         caddyfile,
     )
@@ -455,7 +465,8 @@ def check_render(documents: Iterable[Any]) -> str:
             "The rendered ingress has an auth_key directive; the mock gives it its key"
         )
 
-    if "import" in tailscale_settings(caddyfile):
+    # Not the joined lines: a comment ends with its line, also after a backslash.
+    if "import" in tailscale_settings(text):
         raise MockTailnetError(
             "The rendered ingress has an import in its tailscale block; the settings it adds "
             "cannot be checked"

@@ -91,12 +91,12 @@ Two optional values change how the ingress joins its tailnet and serves it:
   start-up, so a renewed certificate needs a pod restart.
 
 `caddyConfig` is itself a value. Rendering fails when either setting is used and the
-rendered `caddyConfig` lacks its directive or carries a second one. Every mention of
-`control_url` must be the line `control_url <controlUrl>`, so a quoted name, a one-line
-block or a line continuation fails. The exact `tls` line above must be present and no
-other `tls` token followed by an argument may appear; a bare `tls` (as in
-`transport http { tls }`) is allowed. Comment lines do not count and a trailing comment
-after the directive is accepted.
+rendered `caddyConfig` lacks its directive or carries a different one. Every mention of
+`control_url` must be the line `control_url <controlUrl>`, so a quoted name or a one-line
+block fails. A line that ends in `\` is joined with the next one first. The exact `tls`
+line above must be present and no other `tls` token followed by an argument may appear; a
+bare `tls` (as in `transport http { tls }`) is allowed. Comment lines do not count and a
+trailing comment after the directive is accepted.
 
 The ingress pod is Ready only once its tailnet listener serves. The startup and readiness
 probes request `/ready` on port 8080, which calls the site through the pod's own tailnet
@@ -109,6 +109,13 @@ Know these limits and requirements when you rely on `/ready` or override `caddyC
 
 - `/ready` proves that the ingress node joined its tailnet, not that other devices can
   still reach it. A pod stays Ready when the control server goes away later.
+- `/ready` calls the ingress by its DNS name, so the node must get exactly the name it asks
+  for. While another node of the tailnet has that name, Tailscale gives the new node another
+  one, such as `<name>-1`. The pod then never becomes Ready, or is Ready although the other
+  node answered. `helm uninstall` deletes the volume with the node's state, but by default the
+  node stays in the tailnet: delete it there before you install again. Give each cluster its
+  own `caddyTailscale.hostname`, because the generated name depends only on the namespace and
+  the release.
 - `/ready` does not cover certificates: the ingress is Ready even when it cannot get one
   or serves one that has expired.
 - `caddyTailscale.tailnet` is required. With an empty value Caddy rejects the site address
@@ -118,7 +125,9 @@ Know these limits and requirements when you rely on `/ready` or override `caddyC
   rendering fails. Copy the block from `values.yaml`; only white space and whole comment
   lines may differ. In that listener, put every other `{…}`, a block or a placeholder,
   after it. The check is this strict because, for example, `respond /ready 200` would make
-  the pod Ready without a tailnet.
+  the pod Ready without a tailnet. It finds mistakes, not every bypass: do not let a
+  wildcard, such as `redir https://…` or `rewrite * /health`, answer for `/ready` in that
+  listener.
 - An overridden `caddyConfig` must also contain the line `bind tailscale/<node>` for this
   pod's node name (`caddyTailscale.hostname`, or the generated name), or rendering fails:
   a site that binds another node is never served where `/ready` calls it.

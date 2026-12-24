@@ -350,7 +350,7 @@ The kind values leave the Tailscale ingress off. The mock tailnet lets you use t
 
 In this mode `deploy.sh` ignores `TAILSCALE_AUTH_KEY` and `TAILSCALE_DOMAIN`, also from `.env`, and says so. A real key never reaches the mock. Set `MOCK_TAILNET` on the command line. In `.env` it is an error.
 
-A cluster has either the mock or a real tailnet. While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when the cluster holds the state of an ingress that joined another tailnet.
+While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when its namespace holds the state of an ingress that joined another tailnet and belongs to the same release or to none. It does not look for an ingress in other namespaces or of other releases.
 
 ### Agent Substrate Sandbox Capabilities
 Temporal workers are control-plane workloads, not the sandbox itself. Agent Substrate manages sandbox execution. When implementing sandbox-bound work:
