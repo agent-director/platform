@@ -18,12 +18,13 @@ from _import_support import (
     owner_engine,
     rewrite_rows,
 )
-from _migration_support import DbEnv, scalar
+from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_definitions import seed_definitions
 from fixtures.seed_records import seed_records
 
 from agent_director_db import cli, first_run, locks, termination
 from agent_director_db.engine import create_sync
+from agent_director_db.ids import make_id
 from agent_director_db.yamlio import import_ as importer
 from agent_director_db.yamlio import load
 from agent_director_db.yamlio.errors import ImportRejected
@@ -217,11 +218,114 @@ def test_a_restored_database_is_skipped_without_opening_the_bundle(
     users = scalar(target.owner, "SELECT count(*) FROM users")
     imports = _imports(target.owner)
     missing = tmp_path / "nowhere" / "bundle.tar.gz"
-    code = _restore(monkeypatch, target.app, missing, tmp_path / "no-keys")
+    code = _restore(
+        monkeypatch,
+        target.app,
+        missing,
+        tmp_path / "no-keys",
+        manifest=_manifest_digest(prepared.tar),
+    )
     assert code == 0
     assert "outcome=SKIPPED reason=already_restored" in capsys.readouterr().out
     assert scalar(target.owner, "SELECT count(*) FROM users") == users
     assert _imports(target.owner) == imports
+
+
+def test_a_restored_database_is_skipped_when_the_pin_matches_in_either_case(
+    prepared: Prepared,
+) -> None:
+    pinned = _manifest_digest(prepared.tar)
+    assert (
+        first_run.restore_if_empty(
+            prepared.target.app,
+            prepared.tar,
+            prepared.signer.trusted,
+            pinned,
+            prepared.digest,
+        ).outcome
+        is first_run.Outcome.APPLIED
+    )
+    stored = scalar(
+        prepared.target.owner,
+        "SELECT details ->> 'manifest_sha256' FROM audit_events "
+        "WHERE event_type = 'db.import' LIMIT 1",
+    )
+    assert stored == pinned
+    for spelling in (pinned, pinned.upper()):
+        skipped = first_run.restore_if_empty(
+            prepared.target.app,
+            prepared.tar,
+            prepared.signer.trusted,
+            spelling,
+        )
+        assert skipped.outcome is first_run.Outcome.SKIPPED
+
+
+def test_a_restored_database_is_refused_when_the_pin_names_another_bundle(
+    prepared: Prepared,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = prepared.target
+    assert (
+        _restore(
+            monkeypatch,
+            target.app,
+            prepared.tar,
+            prepared.signer.trusted,
+            prepared.digest,
+        )
+        == 0
+    )
+    capsys.readouterr()
+    before = (_counts(target.owner), _imports(target.owner))
+    code = _restore(
+        monkeypatch,
+        target.app,
+        tmp_path / "nowhere" / "bundle.tar.gz",
+        tmp_path / "no-keys",
+        manifest=WRONG_HASH,
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "outcome=" not in captured.out
+    assert "restored from a different bundle than the pinned manifest" in captured.err
+    for value in (WRONG_HASH, _manifest_digest(prepared.tar)):
+        assert value not in captured.err
+    assert (_counts(target.owner), _imports(target.owner)) == before
+
+
+def test_a_restored_database_whose_audit_row_has_no_digest_is_refused(
+    prepared: Prepared,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The row that marks the restore records no manifest, so the pin cannot be checked."""
+    target = prepared.target
+    seed_definitions(owner_engine(target.owner), 0)
+    with connect(target.owner) as connection:
+        run_sql(
+            connection,
+            "INSERT INTO audit_events (id, owner_id, event_type, actor_kind, surface, "
+            "details) SELECT %s, id, 'db.import', 'system', 'cli', "
+            '\'{"scope": "definitions+records"}\'::jsonb '
+            "FROM users WHERE login = 'alice'",
+            (make_id("audit"),),
+        )
+    code = _restore(
+        monkeypatch,
+        target.app,
+        tmp_path / "nowhere" / "bundle.tar.gz",
+        tmp_path / "no-keys",
+        manifest=_manifest_digest(prepared.tar),
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "outcome=" not in captured.out
+    assert "records no bundle manifest digest" in captured.err
+    assert _manifest_digest(prepared.tar) not in captured.err
 
 
 def test_a_database_with_rows_that_was_never_restored_is_refused(

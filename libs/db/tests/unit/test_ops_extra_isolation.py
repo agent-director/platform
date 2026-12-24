@@ -153,7 +153,7 @@ from agent_director_db import cli
 code = cli.main(
     ["first-run-restore", "--source", "/nonexistent/bundle.tar.gz",
      "--trusted-keys", "/nonexistent/trusted_keys",
-     "--bundle-manifest-sha256", "{"0" * 64}"]
+     "--bundle-manifest-sha256", "{plan.manifest_sha256}"]
 )
 assert code == 0, code
 loaded = sorted(m for m in sys.modules if m.startswith("agent_director_db.yamlio"))

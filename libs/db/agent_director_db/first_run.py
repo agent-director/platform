@@ -2,11 +2,14 @@
 
 ``restore_if_empty`` runs once per deploy, after the migration and before the
 API starts, as the application role. When a database already holds a row it
-reports ``SKIPPED`` only if a records import wrote its ``db.import`` audit row,
-and never opens the bundle, so a deploy that follows a restore costs one
-read-only transaction. A database that holds rows but was never restored from a
-bundle is refused, because reporting success would let the rollout go green
-without the records. When every table is empty the bundle goes to the records
+reports ``SKIPPED`` only if a records import wrote its ``db.import`` audit row
+and that row's ``manifest_sha256`` is the digest the operator pinned. It never
+opens the bundle, so a deploy that follows a restore costs one read-only
+transaction. A database that holds rows but was never restored from a bundle is
+refused, because reporting success would let the rollout go green without the
+records. So is a restored database whose audit row names another manifest, or
+none, because the pinned bundle is then not the one that was restored. When
+every table is empty the bundle goes to the records
 import, which verifies the signature against the trusted keys, checks the
 manifest against the digest the operator pinned, re-checks emptiness under the
 migration lock and commits in one transaction: a failure leaves the database
@@ -33,7 +36,7 @@ from agent_director_db.yamlio.errors import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio.guards import (
     non_empty_tables,
     principal_problem,
-    restored_from_records,
+    records_import_manifests,
     translate_database_error,
 )
 
@@ -51,8 +54,9 @@ class RestoreResult:
     message: str
 
 
-def _database_state(engine: Engine) -> tuple[list[str], bool]:
-    """The tables that hold a row and whether a records import filled this database.
+def _database_state(engine: Engine) -> tuple[list[str], list[str | None]]:
+    """The tables that hold a row and the manifest digests of the records imports
+    that filled this database (empty when none did).
 
     Both are read in one read-only transaction. The connecting role and the
     schema revision are checked first, so a database that ``db-migrate`` has not
@@ -75,9 +79,9 @@ def _database_state(engine: Engine) -> tuple[list[str], bool]:
                     ImportRejectCode.REVISION_MISMATCH,
                 )
             tables = non_empty_tables(connection)
-            restored = bool(tables) and restored_from_records(connection)
+            manifests = records_import_manifests(connection) if tables else []
             connection.rollback()
-            return tables, restored
+            return tables, manifests
     except DBAPIError as error:
         translated = translate_database_error(error)
         if isinstance(translated, (LockConflict, DatabaseUnavailable)):
@@ -93,6 +97,27 @@ def _require_inside(source: Path, root: Path) -> None:
         raise ImportRejected("the bundle path leaves the claim mount")
 
 
+def _require_pinned_bundle(manifests: list[str | None], pinned: str) -> None:
+    """Refuse a restored database unless the pin names the bundle it was restored from.
+
+    The messages name the condition only: neither the pinned digest nor the
+    recorded one is echoed.
+    """
+    if None in manifests:
+        raise ImportRejected(
+            "the database was restored by an import whose audit row records no "
+            "bundle manifest digest, so the pinned digest cannot be checked; "
+            "nothing was imported",
+            ImportRejectCode.CONFLICT,
+        )
+    if manifests != [pinned.lower()]:
+        raise ImportRejected(
+            "the database was restored from a different bundle than the pinned "
+            "manifest digest names; nothing was imported",
+            ImportRejectCode.HASH_MISMATCH,
+        )
+
+
 def restore_if_empty(
     environ: Mapping[str, str],
     source: Path,
@@ -106,21 +131,23 @@ def restore_if_empty(
     ``bundle_manifest_sha256`` and ``role_grants_sha256`` are what
     ``director-db import --offline`` printed for the bundle the operator
     reviewed. A bundle with another manifest is refused, and so is one that holds
-    role grants without the matching grant hash. With ``source_root`` the source
+    role grants without the matching grant hash. A database that holds rows is
+    skipped only when it was restored from the pinned manifest. With ``source_root`` the source
     must resolve inside it. Every refusal raises and leaves the database empty;
     ``LockTimeout`` and its subclasses are retryable.
     """
     engine = create_sync(environ)
     try:
-        populated, restored = _database_state(engine)
+        populated, manifests = _database_state(engine)
         if populated:
-            if not restored:
+            if not manifests:
                 raise ImportRejected(
                     f"the database is not empty ({len(populated)} tables hold rows) "
                     "and was not restored from a bundle; nothing was imported and "
                     "the bundle is kept",
                     ImportRejectCode.CONFLICT,
                 )
+            _require_pinned_bundle(manifests, bundle_manifest_sha256)
             return RestoreResult(
                 Outcome.SKIPPED,
                 "first-run-restore outcome=SKIPPED reason=already_restored "

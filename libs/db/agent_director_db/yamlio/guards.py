@@ -23,7 +23,7 @@ __all__ = [
     "non_empty_tables",
     "principal_problem",
     "read_revision",
-    "restored_from_records",
+    "records_import_manifests",
     "translate_database_error",
 ]
 
@@ -81,21 +81,24 @@ def non_empty_tables(connection: Connection) -> list[str]:
     )
 
 
-def restored_from_records(connection: Connection) -> bool:
-    """Whether a records import wrote its ``db.import`` audit row to this database.
+def records_import_manifests(connection: Connection) -> list[str | None]:
+    """The manifest digest of every records import this database was filled from.
 
-    The row is the marker that a database was filled from a bundle, as opposed
-    to filled by something else. Any role that may insert audit rows can write
-    one, so this tells an operator's mistake from a restore; it does not stop a
-    writer who forges the row.
+    One entry per distinct value in the ``db.import`` audit rows of a records
+    import; ``None`` stands for a row that holds no digest. An empty list means
+    no records import wrote a row, so the database was filled by something else.
+    The rows are the marker that a database was filled from a bundle: any role
+    that may insert audit rows can write one, so this tells an operator's
+    mistake from a restore; it does not stop a writer who forges a row.
     """
-    row = connection.execute(
+    rows = connection.execute(
         text(
-            "SELECT 1 FROM audit_events WHERE event_type = 'db.import' "
-            "AND details ->> 'scope' = 'definitions+records' LIMIT 1"
+            "SELECT DISTINCT details ->> 'manifest_sha256' FROM audit_events "
+            "WHERE event_type = 'db.import' "
+            "AND details ->> 'scope' = 'definitions+records'"
         )
-    ).first()
-    return row is not None
+    ).all()
+    return sorted((row[0] for row in rows), key=lambda value: value or "")
 
 
 def read_revision(connection: Connection) -> str | None:
