@@ -158,7 +158,7 @@ Some mechanics cannot run before the workflows are on `main`. Check these, in th
 1. The first `Build and Push Images` push run on `main` succeeds, and the scan step of a build leg scans a `@sha256:` reference. Then check one image of that run, where `<sha>` is the head of the push:
    - `crane digest ghcr.io/agent-director/<name>:<sha>` prints its digest.
    - Its revision label is `<sha>`. Read it with the `crane config` command in "Verifying images" below.
-   - Its attestation passes the `gh attestation verify` command there. In the output, the subject name is the image, `githubWorkflowTrigger` is `push`, and `sourceRepositoryDigest` is `<sha>`.
+   - All three signed statements (build provenance, SBOM, and scan result) pass their `gh attestation verify` commands there. In each output, the subject name is the image, `githubWorkflowTrigger` is `push`, and `sourceRepositoryDigest` is `<sha>`.
 2. Two pull requests that the merge queue lands in one push are both built. Queue two small ones together, then check that the build matrix lists both commits. Check an image of the older commit as above. Its revision label is the older commit, and its `sourceRepositoryDigest` is the head of the push. If the queue lands them separately, try again.
 3. `Image Security Scan` uploads its SARIF reports. Dispatch it only after the build of the head of `main` has succeeded. Otherwise it finds no images, skips the scan, and still ends green. Code scanning then shows a category `image/<name>/main` for each image, and the `issue` job is skipped.
 
@@ -205,9 +205,9 @@ mise exec -- uv run --no-project tools/scripts/release.py suggest
    ```
 
    It has three jobs.
-   - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies an attestation for that digest and image name. The attestation must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, and its source commit must be the release commit or a later first-parent commit of `main`.
+   - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies all three signed statements (build provenance, SBOM, and scan result) for that digest and image name. Each must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, with a source commit that is the release commit or a later first-parent commit of `main`, and the SBOM and scan predicates must match that image, digest, and release commit on the same attestation entry.
    - `verify` checks the image plan against the registry again. It then rescans every digest with a freshly downloaded vulnerability database at the full thresholds, using the policy of the workflow ref, and records the scan time. Only after the last scan does it check out the release commit. It starts a kind cluster, pulls the images by digest, loads them with `kind load`, and runs the integration suite with `PROFILE=full`. It rebuilds nothing. The release commit's own scripts and charts run here, because they are part of what is released.
-   - `promote` waits for approval of the `release` environment. Approve it within 24 hours of the scan, or the run refuses. It then reads the digests and attestations again, tags each digest `X.Y.Z` (the substrate images also get `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`), writes the release notes, and creates the tag `vX.Y.Z` and the GitHub Release on the release commit with the release App's token. It checks that the tag points at the release commit. A Release is marked Latest only when its version is the highest `v*` tag.
+   - `promote` waits for approval of the `release` environment. Approve it within 24 hours of the scan, or the run refuses. It then reads the digests and all three signed statements again, tags each digest `X.Y.Z` (the substrate images also get `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`), writes the release notes, and creates the tag `vX.Y.Z` and the GitHub Release on the release commit with the release App's token. It checks that the tag points at the release commit. A Release is marked Latest only when its version is the highest `v*` tag.
 
    If an image or attestation is missing, `resolve` adds a one-line hint from `release.py build-status` to the run summary. The hint is not a gate.
 
@@ -236,7 +236,11 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 
 ### Verifying images
 
-Do not trust the digest table in the Release notes alone. Anyone with `contents: write` on the repository can edit a Release. The notes show the same three checks, which you can run for any image.
+Do not trust the digest table in the Release notes alone. Anyone with `contents: write` on the repository can edit a Release. The notes show the same checks, which you can run for any image. Every released image carries three signed statements from `_build-scan-push.yml`:
+
+- Build provenance (`https://slsa.dev/provenance/v1`): which workflow, repository, branch, trigger, and source commit built the digest.
+- SBOM (`https://spdx.dev/Document/v2.3`): the SPDX 2.3 package inventory Trivy produced for that exact image and digest.
+- Scan result (`https://cosign.sigstore.dev/attestation/vuln/v1`): the Trivy scan at build time passed the repository's vulnerability and secret gates for that exact image, digest, and release commit.
 
 Resolve the commit from the tag. The tag is looked up as `commits/tags/vX.Y.Z`. Do not drop the `tags/` part: a bare name under `commits/` can also match a branch of that name, and the tag ruleset does not cover branches.
 
@@ -244,7 +248,7 @@ Resolve the commit from the tag. The tag is looked up as `commits/tags/vX.Y.Z`. 
 gh api repos/agent-director/platform/commits/tags/vX.Y.Z --jq .sha
 ```
 
-Verify the attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/<name>`:
+Verify the provenance attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/<name>`:
 
 ```sh
 gh attestation verify oci://ghcr.io/agent-director/<name>@<digest> \
@@ -253,6 +257,30 @@ gh attestation verify oci://ghcr.io/agent-director/<name>@<digest> \
     --source-ref refs/heads/main \
     --deny-self-hosted-runners \
     --predicate-type https://slsa.dev/provenance/v1 \
+    --format json
+```
+
+Verify the SBOM attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/<name>`:
+
+```sh
+gh attestation verify oci://ghcr.io/agent-director/<name>@<digest> \
+    --repo agent-director/platform \
+    --signer-workflow agent-director/platform/.github/workflows/_build-scan-push.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners \
+    --predicate-type https://spdx.dev/Document/v2.3 \
+    --format json
+```
+
+Verify the scan attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/<name>`:
+
+```sh
+gh attestation verify oci://ghcr.io/agent-director/<name>@<digest> \
+    --repo agent-director/platform \
+    --signer-workflow agent-director/platform/.github/workflows/_build-scan-push.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners \
+    --predicate-type https://cosign.sigstore.dev/attestation/vuln/v1 \
     --format json
 ```
 
@@ -311,7 +339,7 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `exercised`: list the images that ran in the integration cluster. `--exemptions FILE` lists the images allowed not to run and makes any other image that did not run, or an exempt image that did, exit 1; `--ignore-namespace NS` (repeatable) leaves the pods of a namespace out.
 - `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
 - `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
-- `verify-attestations`: require an attestation for every image of a plan.
+- `verify-attestations`: require provenance, SBOM, and scan attestations for every image of a plan.
 - `retag`: tag every image digest with the version, and never move an existing tag.
 - `notes`: write the GitHub Release notes.
 - `commit-payload`: print the GraphQL request that commits the version bump of the working tree.

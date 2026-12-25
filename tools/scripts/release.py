@@ -22,6 +22,7 @@ import tomllib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, cast
 
@@ -33,6 +34,33 @@ REGISTRY = "ghcr.io/agent-director"
 REPOSITORY = "agent-director/platform"
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 SIGNER_WORKFLOW = f"{REPOSITORY}/.github/workflows/_build-scan-push.yml"
+PROVENANCE_PREDICATE = "https://slsa.dev/provenance/v1"
+SBOM_PREDICATE = "https://spdx.dev/Document/v2.3"
+SCAN_PREDICATE = "https://cosign.sigstore.dev/attestation/vuln/v1"
+STATEMENTS: tuple[tuple[str, str], ...] = (
+    ("provenance", PROVENANCE_PREDICATE),
+    ("SBOM", SBOM_PREDICATE),
+    ("scan", SCAN_PREDICATE),
+)
+TRIVY_SCANNER_URI = "https://github.com/aquasecurity/trivy"
+RFC3339 = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})",
+    re.ASCII,
+)
+GITHUB_REMOTE_PATTERNS = (
+    re.compile(
+        r"git@github\.com:([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"ssh://(?:[A-Za-z0-9._~!$&'()*+,;=:%-]+@)?github\.com(?::22)?/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"https://(?:[A-Za-z0-9._~!$&'()*+,;=:%-]+@)?github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?",
+        re.IGNORECASE,
+    ),
+)
 PLATFORM = "linux/amd64"
 # Git modes of a regular file.
 FILE_MODES = {"100644", "100755"}
@@ -584,9 +612,30 @@ def images_at(source: Source) -> list[dict[str, str]]:
     )
 
 
+def check_git_ref(ref: str, *, full: bool = False) -> str:
+    """Reject option-like refs and, when ``full``, require a single ``refs/...`` ref."""
+    shown = one_line(repr(ref[:100]))
+    if not ref or ref.startswith("-"):
+        raise ReleaseError(f"invalid git ref {shown}")
+    if full and (
+        not ref.startswith("refs/")
+        or ".." in ref
+        or "@{" in ref
+        or any(
+            char.isspace() or not char.isprintable() or char in "^~:?*[\\"
+            for char in ref
+        )
+    ):
+        raise ReleaseError(
+            f"ref must be a single fully-qualified refs/... ref: {shown}"
+        )
+    return ref
+
+
 def first_parent(root: Path, ref: str) -> list[str]:
     """First-parent commits reachable from ``ref``, newest first."""
-    return git(root, "rev-list", "--first-parent", ref).split()
+    check_git_ref(ref)
+    return git(root, "rev-list", "--first-parent", ref, "--").split()
 
 
 def build_matrix(root: Path, after: str, before: str | None) -> list[dict[str, str]]:
@@ -942,7 +991,37 @@ def image_plan(
     return plan
 
 
-def attestation_argv(name: str, digest: str) -> list[str]:
+def reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token}")
+
+
+def is_non_negative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_rfc3339(value: object) -> datetime | None:
+    """Parse an RFC 3339 timestamp with up to 9 fractional digits into an aware datetime."""
+    if not isinstance(value, str):
+        return None
+    match = RFC3339.fullmatch(value)
+    if match is None:
+        return None
+    base, fraction, offset = match.groups()
+    normalized = (
+        f"{base}.{fraction[:6]}{offset}" if fraction is not None else f"{base}{offset}"
+    )
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def attestation_argv(
+    name: str, digest: str, predicate_type: str = PROVENANCE_PREDICATE
+) -> list[str]:
     """`gh attestation verify` pinned to the signer workflow and the main branch."""
     return [
         "gh",
@@ -957,7 +1036,7 @@ def attestation_argv(name: str, digest: str) -> list[str]:
         "refs/heads/main",
         "--deny-self-hosted-runners",
         "--predicate-type",
-        "https://slsa.dev/provenance/v1",
+        predicate_type,
         "--format",
         "json",
     ]
@@ -966,9 +1045,19 @@ def attestation_argv(name: str, digest: str) -> list[str]:
 @dataclass(frozen=True)
 class Attestation:
     subjects: list[tuple[str, str]]  # (name, sha256 hex)
+    predicate_type: str
+    predicate: object
     trigger: str
     source_digest: str
     workflow_sha: str
+
+
+@dataclass(frozen=True)
+class Evidence:
+    image: str
+    digest: str
+    scanned_at: str
+    db_updated_at: str
 
 
 def gh_version(runner: Runner) -> str:
@@ -992,7 +1081,8 @@ def parse_attestation(result: object, runner: Runner) -> Attestation:
         return value
 
     certificate = ("verificationResult", "signature", "certificate")
-    subject_path = ("verificationResult", "statement", "subject")
+    statement = ("verificationResult", "statement")
+    subject_path = (*statement, "subject")
     listed = lookup(result, *subject_path)
     subjects: list[tuple[str, str]] = []
     for subject in as_objects(listed):
@@ -1001,8 +1091,12 @@ def parse_attestation(result: object, runner: Runner) -> Attestation:
             subjects.append((name, sha256))
     if not isinstance(listed, list) or not subjects:
         raise missing(*subject_path)
+    predicate_type = text(*statement, "predicateType")
+    predicate = lookup(result, *statement, "predicate")
     return Attestation(
         subjects,
+        predicate_type,
+        predicate,
         text(*certificate, "githubWorkflowTrigger"),
         text(*certificate, "sourceRepositoryDigest"),
         text(*certificate, "githubWorkflowSHA"),
@@ -1010,7 +1104,11 @@ def parse_attestation(result: object, runner: Runner) -> Attestation:
 
 
 def attestation_problem(
-    attestation: Attestation, image: Image, sha: str, chain: Sequence[str]
+    attestation: Attestation,
+    image: Image,
+    sha: str,
+    chain: Sequence[str],
+    predicate_type: str = PROVENANCE_PREDICATE,
 ) -> str | None:
     """Why this attestation does not bind ``image`` to ``sha``, or None if it does.
 
@@ -1021,53 +1119,227 @@ def attestation_problem(
         attestation.subjects
     ):
         return "its subject is not this image"
+    if attestation.predicate_type != predicate_type:
+        return (
+            f"its predicate type is {one_line(repr(attestation.predicate_type)[:200])}, "
+            f"not {predicate_type}"
+        )
     if attestation.trigger != "push":
-        return f"it was made by a {one_line(repr(attestation.trigger))} run"
+        return f"it was made by a {one_line(repr(attestation.trigger)[:200])} run"
     source = attestation.source_digest
     if SHA40.fullmatch(source) is None:
         return "its source digest is not a commit SHA"
     if attestation.workflow_sha != source:
         return "its workflow SHA differs from its source digest"
     if source not in chain:
-        return "its source commit is not on the first-parent history of origin/main"
+        return "its source commit is not on the first-parent history of main"
     if sha not in chain[chain.index(source) :]:
         return "the release commit is not its source commit or an ancestor of it"
     return None
 
 
-def verify_attestations(
-    root: Path, sha: str, images: Sequence[Image], runner: Runner
-) -> None:
-    """Require, for every image, an attestation that binds its digest to ``sha``."""
-    chain = first_parent(root, MAIN_REF)
-    for image in images:
-        result = runner(attestation_argv(image.name, image.digest))
-        if result.returncode != 0:
-            raise ReleaseError(
-                f"{image.name}: gh attestation verify failed: "
-                f"{one_line(result.stderr.strip())}"
+def sbom_problem(predicate: object, image: Image) -> str | None:
+    """Why an SPDX predicate does not describe ``image``, or None if it does."""
+    if not isinstance(predicate, dict):
+        return "predicate is not a JSON object"
+    data = cast(dict[str, Any], predicate)
+    if data.get("spdxVersion") != "SPDX-2.3":
+        return (
+            f"spdxVersion is {one_line(repr(data.get('spdxVersion'))[:200])}, "
+            "expected 'SPDX-2.3'"
+        )
+    if data.get("SPDXID") != "SPDXRef-DOCUMENT":
+        return (
+            f"SPDXID is {one_line(repr(data.get('SPDXID'))[:200])}, "
+            "expected 'SPDXRef-DOCUMENT'"
+        )
+    expected_name = f"{REGISTRY}/{image.name}@{image.digest}"
+    if data.get("name") != expected_name:
+        return (
+            f"document name is {one_line(repr(data.get('name'))[:200])}, "
+            f"expected {expected_name!r}"
+        )
+    packages = data.get("packages")
+    if not isinstance(packages, list) or not packages:
+        return "packages must be a non-empty list"
+    for item in cast(list[object], packages):
+        if not isinstance(item, dict):
+            return "packages must contain only objects"
+        pkg_name = cast(dict[str, object], item).get("name")
+        if not isinstance(pkg_name, str) or not pkg_name.strip():
+            return "every package must have a non-empty string name"
+    return None
+
+
+def scan_problem(
+    predicate: object, image: Image, sha: str
+) -> tuple[str | None, tuple[str, str] | None]:
+    """Why a scan predicate is invalid for ``image`` at ``sha``, or its timestamps."""
+
+    def fail(reason: str) -> tuple[str, None]:
+        return reason, None
+
+    if not isinstance(predicate, dict):
+        return fail("predicate is not a JSON object")
+    expected_image = f"{REGISTRY}/{image.name}@{image.digest}"
+    invoked_image = lookup(predicate, "invocation", "image")
+    if invoked_image != expected_image:
+        return fail(
+            f"invocation.image is {one_line(repr(invoked_image)[:200])}, "
+            f"expected {expected_image!r}"
+        )
+    invoked_commit = lookup(predicate, "invocation", "commit")
+    if invoked_commit != sha:
+        return fail(
+            f"invocation.commit is {one_line(repr(invoked_commit)[:200])}, "
+            f"expected {sha!r}"
+        )
+    scanner_uri = lookup(predicate, "scanner", "uri")
+    if scanner_uri != TRIVY_SCANNER_URI:
+        return fail(
+            f"scanner.uri is {one_line(repr(scanner_uri)[:200])}, "
+            f"expected {TRIVY_SCANNER_URI!r}"
+        )
+    scanner_version = lookup(predicate, "scanner", "version")
+    if not isinstance(scanner_version, str) or not scanner_version.strip():
+        return fail("scanner.version must be a non-empty string")
+    policy = lookup(predicate, "scanner", "result", "policy")
+    if not isinstance(policy, str) or not policy.strip():
+        return fail("scanner.result.policy must be a non-empty string")
+    passed = lookup(predicate, "scanner", "result", "passed")
+    if passed is not True:
+        return fail(
+            f"scanner.result.passed is {one_line(repr(passed)[:200])}, expected True"
+        )
+    counts = (
+        (
+            "library.high",
+            lookup(predicate, "scanner", "result", "counts", "library", "high"),
+            True,
+        ),
+        (
+            "library.critical",
+            lookup(predicate, "scanner", "result", "counts", "library", "critical"),
+            True,
+        ),
+        (
+            "os.high",
+            lookup(predicate, "scanner", "result", "counts", "os", "high"),
+            False,
+        ),
+        (
+            "os.critical",
+            lookup(predicate, "scanner", "result", "counts", "os", "critical"),
+            True,
+        ),
+        ("secrets", lookup(predicate, "scanner", "result", "counts", "secrets"), True),
+    )
+    for label, value, must_be_zero in counts:
+        if not is_non_negative_int(value):
+            return fail(
+                f"scanner.result.counts.{label} is {one_line(repr(value)[:200])}, "
+                "expected a non-negative integer"
             )
+        if must_be_zero and value != 0:
+            return fail(f"scanner.result.counts.{label} is {value}, expected 0")
+    started_raw = lookup(predicate, "metadata", "scanStartedOn")
+    started_dt = parse_rfc3339(started_raw)
+    if started_dt is None:
+        return fail(
+            f"metadata.scanStartedOn is not a valid RFC 3339 timestamp: "
+            f"{one_line(repr(started_raw)[:200])}"
+        )
+    finished_raw = lookup(predicate, "metadata", "scanFinishedOn")
+    finished_dt = parse_rfc3339(finished_raw)
+    if finished_dt is None:
+        return fail(
+            f"metadata.scanFinishedOn is not a valid RFC 3339 timestamp: "
+            f"{one_line(repr(finished_raw)[:200])}"
+        )
+    if started_dt > finished_dt:
+        return fail("metadata.scanStartedOn is after metadata.scanFinishedOn")
+    db_updated_raw = lookup(predicate, "scanner", "db", "lastUpdate")
+    if parse_rfc3339(db_updated_raw) is None:
+        return fail(
+            f"scanner.db.lastUpdate is not a valid RFC 3339 timestamp: "
+            f"{one_line(repr(db_updated_raw)[:200])}"
+        )
+    return None, (cast(str, finished_raw), cast(str, db_updated_raw))
+
+
+def verify_statement(
+    image: Image,
+    sha: str,
+    chain: Sequence[str],
+    runner: Runner,
+    label: str,
+    predicate_type: str,
+) -> tuple[Attestation, tuple[str, str] | None]:
+    """Verify one signed statement type for ``image`` and return the matching entry."""
+    result = runner(attestation_argv(image.name, image.digest, predicate_type))
+    if result.returncode != 0:
+        raise ReleaseError(
+            f"{image.name}: {label}: gh attestation verify failed: "
+            f"{one_line(result.stderr.strip()[:500])}"
+        )
+    try:
+        parsed: object = json.loads(result.stdout, parse_constant=reject_json_constant)
+    except (ValueError, RecursionError) as error:
+        raise ReleaseError(f"{image.name}: {label}: gh printed invalid JSON") from error
+    results = cast(list[object], parsed) if isinstance(parsed, list) else []
+    if not results:
+        raise ReleaseError(f"{image.name}: {label}: no attestation results")
+    problems: list[str] = []
+    for entry in results:
         try:
-            parsed: object = json.loads(result.stdout)
-        except json.JSONDecodeError as error:
-            raise ReleaseError(f"{image.name}: gh printed invalid JSON") from error
-        results = cast(list[object], parsed) if isinstance(parsed, list) else []
-        if not results:
-            raise ReleaseError(f"{image.name}: no attestation results")
-        problems: list[str] = []
-        for entry in results:
-            try:
-                attestation = parse_attestation(entry, runner)
-            except ReleaseError as error:
-                raise ReleaseError(f"{image.name}: {error}") from error
-            problem = attestation_problem(attestation, image, sha, chain)
-            if problem is None:
-                break
-            problems.append(problem)
-        else:
-            raise ReleaseError(
-                f"{image.name}: no attestation passes every check: {'; '.join(problems)}"
-            )
+            attestation = parse_attestation(entry, runner)
+        except ReleaseError as error:
+            raise ReleaseError(f"{image.name}: {label}: {error}") from error
+        problem = attestation_problem(
+            attestation, image, sha, chain, predicate_type=predicate_type
+        )
+        timestamps: tuple[str, str] | None = None
+        if problem is None:
+            if predicate_type == SBOM_PREDICATE:
+                problem = sbom_problem(attestation.predicate, image)
+            elif predicate_type == SCAN_PREDICATE:
+                problem, timestamps = scan_problem(attestation.predicate, image, sha)
+        if problem is None:
+            return attestation, timestamps
+        problems.append(problem)
+    raise ReleaseError(
+        f"{image.name}: {label}: no attestation passes every check: "
+        f"{'; '.join(problems)}"
+    )
+
+
+def verify_image_evidence(
+    image: Image, sha: str, chain: Sequence[str], runner: Runner
+) -> Evidence:
+    """Verify provenance, SBOM, and scan statements for ``image`` in order."""
+    timestamps: tuple[str, str] | None = None
+    for label, predicate_type in STATEMENTS:
+        _, found = verify_statement(image, sha, chain, runner, label, predicate_type)
+        if predicate_type == SCAN_PREDICATE:
+            timestamps = found
+    if timestamps is None:
+        raise ReleaseError(f"{image.name}: scan: missing scan timestamps")
+    scanned_at, db_updated_at = timestamps
+    return Evidence(image.name, image.digest, scanned_at, db_updated_at)
+
+
+def verify_attestations(
+    root: Path,
+    sha: str,
+    images: Sequence[Image],
+    runner: Runner,
+    ref: str = MAIN_REF,
+) -> list[Evidence]:
+    """Require, for every image, valid provenance, SBOM, and scan attestations."""
+    check_git_ref(ref, full=True)
+    head_sha = commit_of(root, ref)
+    chain = first_parent(root, head_sha)
+    return [verify_image_evidence(image, sha, chain, runner) for image in images]
 
 
 # --- Promote -----------------------------------------------------------------
@@ -1084,14 +1356,92 @@ def write_github_output(values: dict[str, str]) -> None:
         handle.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
+def validate_repository(repository: str, *, label: str = "repository") -> str:
+    """Validate ``owner/repo``, rejecting path traversal dot segments."""
+    if REPOSITORY_NAME.fullmatch(repository) is None:
+        raise ReleaseError(f"invalid {label} {one_line(repr(repository)[:200])}")
+    owner, name = repository.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ReleaseError(f"invalid {label} {one_line(repr(repository)[:200])}")
+    return repository
+
+
 def github_repository() -> str:
     """``owner/name`` from $GITHUB_REPOSITORY, which API paths are built from."""
     repository = os.environ.get("GITHUB_REPOSITORY")
     if not repository:
         raise ReleaseError("GITHUB_REPOSITORY is not set")
-    if REPOSITORY_NAME.fullmatch(repository) is None:
-        raise ReleaseError(f"invalid GITHUB_REPOSITORY {one_line(repr(repository))}")
-    return repository
+    return validate_repository(repository, label="GITHUB_REPOSITORY")
+
+
+def github_remote_repository(url: str) -> str | None:
+    """Normalized ``owner/repo`` if ``url`` is a strict GitHub SSH/HTTPS remote URL."""
+    for pattern in GITHUB_REMOTE_PATTERNS:
+        match = pattern.fullmatch(url)
+        if match is not None:
+            candidate = match.group(1)
+            if REPOSITORY_NAME.fullmatch(candidate) is None:
+                return None
+            owner, name = candidate.split("/", 1)
+            if owner in {".", ".."} or name in {".", ".."}:
+                return None
+            return candidate.lower()
+    return None
+
+
+def canonical_main(root: Path, repository: str = REPOSITORY) -> str:
+    """Return ``refs/remotes/<remote>/main`` for the one remote pointing at ``repository``."""
+    expected = validate_repository(repository).lower()
+    remote_names = [line for line in git(root, "remote").splitlines() if line]
+    remotes: dict[str, list[str]] = {}
+    for remote in remote_names:
+        result = subprocess.run(
+            ["git", "config", "--get-all", "--", f"remote.{remote}.url"],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            urls = [
+                line
+                for line in result.stdout.decode("utf-8", "replace").splitlines()
+                if line
+            ]
+            if urls:
+                remotes[remote] = urls
+        elif result.returncode != 1:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise ReleaseError(f"git config failed: {detail}")
+    if not remotes:
+        raise ReleaseError(
+            f"no git remotes configured; cannot find main for {repository}"
+        )
+    matching: list[str] = []
+    for remote, urls in sorted(remotes.items()):
+        repos = [github_remote_repository(url) for url in urls]
+        if expected not in repos:
+            continue
+        if any(found != expected for found in repos):
+            raise ReleaseError(
+                f"remote {one_line(remote[:200])} has conflicting fetch URLs for {repository}"
+            )
+        matching.append(remote)
+    if not matching:
+        names = ", ".join(one_line(name[:200]) for name in sorted(remotes))
+        raise ReleaseError(f"no git remote points at {repository} (remotes: {names})")
+    if len(matching) > 1:
+        names = ", ".join(one_line(name[:200]) for name in matching)
+        raise ReleaseError(f"multiple git remotes point at {repository}: {names}")
+    remote = matching[0]
+    ref = f"refs/remotes/{remote}/main"
+    try:
+        commit_of(root, ref)
+    except ReleaseError as error:
+        safe_remote = one_line(remote[:200])
+        raise ReleaseError(
+            f"{one_line(ref[:200])} is not fetched; run `git fetch {safe_remote}`"
+        ) from error
+    return ref
 
 
 def parent_of(root: Path, sha: str) -> str | None:
@@ -1382,31 +1732,82 @@ def gh_get(runner: Runner, path: str, *flags: str) -> str | None:
     raise ReleaseError(f"gh api {path} failed: {one_line(result.stderr.strip())}")
 
 
-def tag_state(version: str, commit: str, runner: Runner) -> str:
+def tag_state(
+    version: str,
+    commit: str,
+    runner: Runner,
+    repository: str | None = None,
+) -> str:
     """``absent``, ``resumable``, ``released`` or ``conflict`` for ``vVERSION``.
 
     The tag resolves only through ``commits/tags/``: a branch of the same name is not
     covered by the tag ruleset, and the unqualified endpoint could return its commit.
     """
-    repository = github_repository()
-    tag = f"v{version}"
-    ref = gh_get(runner, f"repos/{repository}/git/ref/tags/{tag}", "--jq", ".ref")
-    release = gh_get(
-        runner, f"repos/{repository}/releases/tags/{tag}", "--jq", ".tag_name"
+    repo = (
+        github_repository() if repository is None else validate_repository(repository)
     )
+    tag = f"v{version}"
+    ref = gh_get(runner, f"repos/{repo}/git/ref/tags/{tag}", "--jq", ".ref")
+    release = gh_get(runner, f"repos/{repo}/releases/tags/{tag}", "--jq", ".tag_name")
     if release is not None and release.removesuffix("\n") != tag:
         raise ReleaseError(f"the release of {tag} is named {one_line(repr(release))}")
     if ref is None:
         return "absent" if release is None else "released"
     if ref.removesuffix("\n") != f"refs/tags/{tag}":
         raise ReleaseError(f"{tag} resolves to the ref {one_line(repr(ref))}")
-    answer = gh_get(runner, f"repos/{repository}/commits/tags/{tag}", "--jq", ".sha")
+    answer = gh_get(runner, f"repos/{repo}/commits/tags/{tag}", "--jq", ".sha")
     found = (answer or "").removesuffix("\n")
     if SHA40.fullmatch(found) is None:
         raise ReleaseError(f"{tag} exists but resolves to no commit")
     if found != commit:
         return "conflict"
     return "resumable" if release is None else "released"
+
+
+def released_commit(
+    version: str,
+    runner: Runner,
+    repository: str = REPOSITORY,
+) -> str:
+    """Commit of a published, non-draft, non-prerelease GitHub Release ``vVERSION``.
+
+    Requires both ``refs/tags/vVERSION`` and the GitHub Release, and resolves the
+    commit only through ``commits/tags/vVERSION``. Never reads ``GITHUB_REPOSITORY``.
+    """
+    parse_version(version)
+    repo = validate_repository(repository)
+    tag = f"v{version}"
+    ref = gh_get(runner, f"repos/{repo}/git/ref/tags/{tag}", "--jq", ".ref")
+    if ref is None:
+        raise ReleaseError(f"{tag} has no tag in {repo}")
+    if ref.removesuffix("\n") != f"refs/tags/{tag}":
+        raise ReleaseError(f"{tag} resolves to the ref {one_line(repr(ref)[:200])}")
+    release_text = gh_get(runner, f"repos/{repo}/releases/tags/{tag}")
+    if release_text is None:
+        raise ReleaseError(f"{tag} has no GitHub Release in {repo}")
+    try:
+        release = json.loads(release_text, parse_constant=reject_json_constant)
+    except (ValueError, RecursionError) as error:
+        raise ReleaseError(
+            f"gh api repos/{repo}/releases/tags/{tag} printed invalid JSON"
+        ) from error
+    if not isinstance(release, dict):
+        raise ReleaseError(f"the release of {tag} is not a JSON object")
+    release_obj = cast(dict[str, Any], release)
+    tag_name = release_obj.get("tag_name")
+    if tag_name != tag:
+        raise ReleaseError(
+            f"the release of {tag} is named {one_line(repr(tag_name)[:200])}"
+        )
+    if release_obj.get("draft") is not False:
+        raise ReleaseError(f"{tag} release is a draft or missing draft flag")
+    if release_obj.get("prerelease") is not False:
+        raise ReleaseError(f"{tag} release is a prerelease or missing prerelease flag")
+    answer = gh_get(runner, f"repos/{repo}/commits/tags/{tag}", "--jq", ".sha")
+    found = (answer or "").removesuffix("\n")
+    if SHA40.fullmatch(found) is None:
+        raise ReleaseError(f"{tag} exists but resolves to no commit")
+    return found
 
 
 def images_equal(first: Sequence[Image], second: Sequence[Image]) -> None:
@@ -1618,17 +2019,27 @@ def render_notes(
     sample = images[0]
     reference = f"{REGISTRY}/{sample.name}@{sample.digest}"
     label = "'.config.Labels[\"" + REVISION_LABEL + "\"]'"
-    blocks.append(
-        "## Verify\n\n"
-        "Resolve the commit from the ruleset-protected tag:\n\n"
-        f"```sh\ngh api repos/{REPOSITORY}/commits/tags/{tag} --jq .sha\n```\n\n"
-        "Verify the attestation of an image, and check that the subject name in its "
-        f"output is {md_code(f'{REGISTRY}/{sample.name}')}:\n\n"
-        f"```sh\n{command_lines(attestation_argv(sample.name, sample.digest))}\n```\n\n"
+    verify_blocks = [
+        "Resolve the commit from the ruleset-protected tag:",
+        f"```sh\ngh api repos/{REPOSITORY}/commits/tags/{tag} --jq .sha\n```",
+    ]
+    for statement_label, predicate_type in STATEMENTS:
+        verify_blocks.append(
+            f"Verify the {statement_label} attestation of an image, and check that "
+            f"the subject name in its output is "
+            f"{md_code(f'{REGISTRY}/{sample.name}')}:"
+        )
+        verify_blocks.append(
+            f"```sh\n{command_lines(attestation_argv(sample.name, sample.digest, predicate_type))}\n```"
+        )
+    verify_blocks.append(
         "An attestation alone also passes for older `main` builds, so require the "
-        "image's revision label to equal the commit above:\n\n"
+        "image's revision label to equal the commit above:"
+    )
+    verify_blocks.append(
         f"```sh\ncrane config --platform {PLATFORM} {reference} | jq -r {label}\n```"
     )
+    blocks.append("## Verify\n\n" + "\n\n".join(verify_blocks))
     heading = f"## Changes since {previous}" if previous else "## Changes"
     shown = commits if previous else commits[:FIRST_RELEASE_CHANGES]
     lines = [f"- {md_code(item.subject)} ({item.sha[:7]})" for item in shown]
@@ -1691,9 +2102,10 @@ class ScanTarget:
 
 def commit_of(root: Path, ref: str) -> str:
     """The commit a fully qualified ref names."""
+    check_git_ref(ref)
     sha = git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
     if SHA40.fullmatch(sha) is None:
-        raise ReleaseError(f"{ref} resolves to {one_line(sha[:100])!r}")
+        raise ReleaseError(f"{one_line(ref[:100])} resolves to {one_line(sha[:100])!r}")
     return sha
 
 
@@ -2195,7 +2607,7 @@ def command_images(args: argparse.Namespace, root: Path, runner: Runner) -> int:
 def command_verify_attestations(
     args: argparse.Namespace, root: Path, runner: Runner
 ) -> int:
-    verify_attestations(root, args.sha, read_images(args.images), runner)
+    verify_attestations(root, args.sha, read_images(args.images), runner, ref=args.ref)
     return 0
 
 
@@ -2445,10 +2857,12 @@ def build_parser() -> argparse.ArgumentParser:
     plan.set_defaults(run=command_images)
 
     verify = commands.add_parser(
-        "verify-attestations", help="require a build attestation for every image"
+        "verify-attestations",
+        help="require provenance, SBOM, and scan attestations for every image",
     )
     verify.add_argument("sha", type=sha_argument)
     verify.add_argument("--images", type=Path, required=True)
+    verify.add_argument("--ref", default=MAIN_REF)
     verify.set_defaults(run=command_verify_attestations)
 
     promote = commands.add_parser(

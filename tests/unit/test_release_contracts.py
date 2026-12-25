@@ -4721,8 +4721,27 @@ def test_contributing_gives_the_verification_commands_of_the_release_notes() -> 
         with_placeholders(block)
         for block in shell_blocks(markdown_section(notes, NOTES_VERIFY_SECTION))
     ]
-    assert len(from_notes) == 3
+    assert len(from_notes) == 5
     assert shell_blocks(markdown_section(contributing, VERIFY_SECTION)) == from_notes
     # A branch of the same name as the tag must never be able to answer.
     assert "commits/tags/vX.Y.Z" in contributing
     assert "commits/v" not in contributing
+
+
+def test_release_predicate_types_match_build_scan_push_workflow() -> None:
+    workflow_path = WORKFLOWS / "_build-scan-push.yml"
+    steps = workflow_jobs(workflow_path)["attest"]["steps"]
+    (sbom_step,) = (step for step in steps if step["name"] == "Attest the SBOM")
+    assert "sbom-path" in sbom_step["with"]
+    (scan_step,) = (step for step in steps if step["name"] == "Attest the scan result")
+    assert scan_step["with"]["predicate-type"] == release.SCAN_PREDICATE
+    (provenance_step,) = (
+        step for step in steps if step["name"] == "Attest the build provenance"
+    )
+    assert "sbom-path" not in provenance_step["with"]
+    assert "predicate-type" not in provenance_step["with"]
+    (check_step,) = (
+        step for step in steps if step["name"] == "Check the scan evidence"
+    )
+    assert '.spdxVersion == "SPDX-2.3"' in check_step["run"]
+    assert release.SBOM_PREDICATE == "https://spdx.dev/Document/v2.3"

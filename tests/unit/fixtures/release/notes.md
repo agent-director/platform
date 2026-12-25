@@ -22,7 +22,7 @@ Resolve the commit from the ruleset-protected tag:
 gh api repos/agent-director/platform/commits/tags/v0.0.1 --jq .sha
 ```
 
-Verify the attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/ateapi`:
+Verify the provenance attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/ateapi`:
 
 ```sh
 gh attestation verify oci://ghcr.io/agent-director/ateapi@sha256:c0db4103a53f269bf25bcddeed18895b3546f7831c8fa6c0eb3880df8cc1df35 \
@@ -31,6 +31,30 @@ gh attestation verify oci://ghcr.io/agent-director/ateapi@sha256:c0db4103a53f269
     --source-ref refs/heads/main \
     --deny-self-hosted-runners \
     --predicate-type https://slsa.dev/provenance/v1 \
+    --format json
+```
+
+Verify the SBOM attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/ateapi`:
+
+```sh
+gh attestation verify oci://ghcr.io/agent-director/ateapi@sha256:c0db4103a53f269bf25bcddeed18895b3546f7831c8fa6c0eb3880df8cc1df35 \
+    --repo agent-director/platform \
+    --signer-workflow agent-director/platform/.github/workflows/_build-scan-push.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners \
+    --predicate-type https://spdx.dev/Document/v2.3 \
+    --format json
+```
+
+Verify the scan attestation of an image, and check that the subject name in its output is `ghcr.io/agent-director/ateapi`:
+
+```sh
+gh attestation verify oci://ghcr.io/agent-director/ateapi@sha256:c0db4103a53f269bf25bcddeed18895b3546f7831c8fa6c0eb3880df8cc1df35 \
+    --repo agent-director/platform \
+    --signer-workflow agent-director/platform/.github/workflows/_build-scan-push.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners \
+    --predicate-type https://cosign.sigstore.dev/attestation/vuln/v1 \
     --format json
 ```
 
