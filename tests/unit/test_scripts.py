@@ -34,7 +34,8 @@ FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
 shift 2
-printf '%s\n' "$*" >> "$FAKE_LOG"
+# One write per entry: bash splits a long line, and the other side of a pipe would land in the middle of it.
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$*" >> "$FAKE_LOG"
 command=$1
 shift
 if [[ "$command" == jq ]]; then exec "$FAKE_JQ" "$@"; fi
@@ -83,6 +84,7 @@ case "$command" in
         ;;
       *' get configmap '*)
         if [[ "${FAIL_STAGE:-}" == ca ]]; then printf '%s' '{"data":{}}';
+        elif [[ -n "${FAKE_SERVICE_CA:-}" && "$args" != *' kube-root-ca.crt '* ]]; then printf '%s' '{"data":{"service-ca.crt":"public-ca"}}';
         else printf '%s' '{"data":{"ca.crt":"public-ca"}}'; fi
         ;;
       *' get secret '*)
@@ -91,6 +93,11 @@ case "$command" in
         else printf '%s' '{"data":{"username":"cGxhdGZvcm1fdGVzdA==","password":"c3ludGhldGljLXRlc3QtdmFsdWU="},"metadata":{"name":"credential"}}'; fi # betterleaks:allow
         ;;
       *' get deployments '*) printf '%s' '{"items":[{"metadata":{"name":"controller-unit"}}]}' ;;
+      *' get deployment '*)
+        [[ "${FAKE_RUSTFS_TLS:-false}" == true ]] || { printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[]}]}}}}'; exit 0; }
+        printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUSTFS_TLS_PATH","value":"/opt/tls"}]}]}}}}'
+        ;;
+      *' logs '*) printf '%s\n' 'migrator log line' ;;
       *' get pods '*) printf '%s' '{"items":[{"metadata":{"name":"db-unit"},"status":{"phase":"Running"}}]}' ;;
       *' exec '*)
         IFS= read -r ignored || true
@@ -133,7 +140,12 @@ case "$command" in
             fi
           done
         fi
+        if [[ -n "${FAKE_PLATFORM_PID_FILE:-}" && " $* " == *' charts/platform '* ]]; then
+          printf '%s' "$$" > "$FAKE_PLATFORM_PID_FILE"
+          exec sleep 30
+        fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
+        if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
         ;;
       *) exit 93 ;;
     esac
@@ -155,9 +167,12 @@ case "$command" in
         fi
         ;;
       *' python -c '*)
-        [[ "$1" == run && ( "$2" == --locked || "$2" == --no-project ) && "$3" == python && "$4" == -c ]] || exit 94
-        code=$5
-        shift 5
+        [[ "$1" == run && ( "$2" == --locked || "$2" == --no-project ) ]] || exit 94
+        shift 2
+        [[ "$1" != --no-sync ]] || shift
+        [[ "$1" == python && "$2" == -c ]] || exit 94
+        code=$3
+        shift 3
         exec "$FAKE_PYTHON" -c "$code" "$@"
         ;;
       *' pytest '*)
@@ -250,6 +265,10 @@ class ScriptHarness:
             "FAKE_DIAGNOSE_STATUS",
             "FAKE_TEST_PID_FILE",
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
+            "FAKE_PLATFORM_PID_FILE",
+            "FAKE_RUSTFS_TLS",
+            "FAKE_SERVICE_CA",
+            "MIGRATION_WAIT_TIMEOUT",
         ):
             self.env.pop(key, None)
         ingress = ingress_values()
@@ -262,6 +281,9 @@ class ScriptHarness:
                         "platform": (),
                         "langfuse": (),
                         "temporal": (),
+                        # Listed before the substrate user: selection must not depend on render order.
+                        "platform_app": (),
+                        "platform_probe": (),
                         "agent_substrate": (),
                     },
                     "databases": {
@@ -277,6 +299,11 @@ class ScriptHarness:
                 "kind": "ConfigMap",
                 "metadata": {"name": "release-unit-db-trust"},
                 "data": {"ca.crt": "cert"},
+            },
+            {
+                "kind": "ConfigMap",
+                "metadata": {"name": "release-unit-platform-rustfs-trust"},
+                "data": {"ca.crt": "rustfs-cert"},
             },
             {
                 "kind": "Secret",
@@ -652,11 +679,300 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
     )
     assert version_match is not None
     assert f"--version {version_match.group(1)}" in commands[operator]
-    for component in ("unifiedApi", "frontend", "workers", "caddyTailscale"):
+    for component in (
+        "unifiedApi",
+        "frontend",
+        "workers",
+        "caddyTailscale",
+        "dbMigrator",
+    ):
         assert f"--set {component}.image.pullPolicy=IfNotPresent" in commands[platform]
+        assert f"--set {component}.image.tag=local" in commands[platform]
     # The Temporal schema and namespace Jobs are not hooks, so a failed Job must
     # fail the release instead of leaving it deployed without a namespace.
     assert "--wait --wait-for-jobs" in commands[platform]
+
+
+def deploy_leftovers(harness: ScriptHarness) -> list[str]:
+    directory = harness.root / ".cache" / "deploy"
+    return (
+        sorted(path.name for path in directory.glob("*")) if directory.exists() else []
+    )
+
+
+def substrate_upgrades(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if command.startswith("helm upgrade --install substrate-release-unit")
+    ]
+
+
+def test_platform_release_alone_uses_the_migration_wait_budget(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["MIGRATION_WAIT_TIMEOUT"] = "1200s"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    by_target = {
+        "platform": "helm upgrade --install release-unit charts/platform",
+        "provider": "helm upgrade --install provider-release-unit",
+        "substrate": "helm upgrade --install substrate-release-unit",
+    }
+    for name, prefix in by_target.items():
+        command = next(item for item in harness.commands if item.startswith(prefix))
+        expected = "1200s" if name == "platform" else "600s"
+        assert f"--timeout {expected}" in command, name
+    rollouts = [item for item in harness.commands if " rollout status " in item]
+    for namespace, expected in (
+        ("platform-unit", "1200s"),
+        ("provider-unit", "600s"),
+        ("substrate-unit", "600s"),
+    ):
+        selected = [item for item in rollouts if f"--namespace {namespace} " in item]
+        assert selected
+        assert all(f"--timeout {expected}" in item for item in selected), namespace
+    assert "--atomic" not in (REPO_ROOT / "tools/scripts/deploy.sh").read_text()
+    assert not any("--atomic" in command for command in harness.commands)
+    assert re.search(
+        r"^MIGRATION_WAIT_TIMEOUT=\$\{MIGRATION_WAIT_TIMEOUT:-900s\}$",
+        (REPO_ROOT / "tools/scripts/deploy.sh").read_text(),
+        re.MULTILINE,
+    )
+
+
+@pytest.mark.parametrize("value", ["300s", "479s", "7m", "1m"])
+def test_a_migration_wait_below_the_chart_budget_is_refused(
+    harness: ScriptHarness, value: str
+) -> None:
+    harness.env["MIGRATION_WAIT_TIMEOUT"] = value
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "MIGRATION_WAIT_TIMEOUT must be at least 480s" in result.stderr
+    assert not any(command.startswith("helm ") for command in harness.commands)
+
+
+@pytest.mark.parametrize("value", ["480s", "8m", "1h"])
+def test_a_migration_wait_at_or_above_the_chart_budget_is_accepted(
+    harness: ScriptHarness, value: str
+) -> None:
+    harness.env["MIGRATION_WAIT_TIMEOUT"] = value
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+
+
+def test_migration_logs_are_printed_when_the_platform_wait_fails(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "platform"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert any(
+        " logs " in command and "--container db-migrate" in command
+        for command in harness.commands
+    )
+    assert "migrator log line" in result.stderr
+
+
+def test_deploy_keeps_a_single_exit_trap() -> None:
+    script = (REPO_ROOT / "tools/scripts/deploy.sh").read_text()
+    assert len(re.findall(r"^trap \S+ EXIT$", script, re.MULTILINE)) == 1
+    assert "trap cleanup_private_values EXIT" in script
+
+
+def test_kind_deploy_supplies_a_reused_throwaway_backup_recipient(
+    harness: ScriptHarness,
+) -> None:
+    assert harness.run("deploy.sh", "deploy").returncode == 0
+    identity = harness.root / ".cache/clusters/owned-unit/db-backup-age.key"
+    assert identity.stat().st_mode & 0o777 == 0o600
+    first = identity.read_text()
+    assert first.startswith("AGE-SECRET-KEY-")
+    flag = re.compile(
+        r'--set-json dbMigrator\.backupEncryption\.recipients=\["(age1[0-9a-z]{58})"\]'
+    )
+    platform = next(
+        command
+        for command in harness.commands
+        if command.startswith("helm upgrade --install release-unit charts/platform")
+    )
+    recipient = flag.search(platform)
+    assert recipient is not None
+    assert first.strip() not in platform
+    (harness.root / "commands.log").unlink()
+    assert harness.run("deploy.sh", "deploy").returncode == 0
+    assert identity.read_text() == first
+    again = flag.search(
+        next(
+            command
+            for command in harness.commands
+            if command.startswith("helm upgrade --install release-unit charts/platform")
+        )
+    )
+    assert again is not None and again.group(1) == recipient.group(1)
+
+
+def test_non_kind_deploy_never_generates_a_backup_identity(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["CLUSTER_NAME"] = ""
+    harness.env["KUBE_CONTEXT"] = "prod-cluster"
+    assert harness.run("deploy.sh", "deploy").returncode == 0
+    assert not list(harness.root.glob(".cache/clusters/*/db-backup-age.key"))
+    platform = next(
+        command
+        for command in harness.commands
+        if command.startswith("helm upgrade --install release-unit charts/platform")
+    )
+    assert "backupEncryption.recipients" not in platform
+
+
+def test_substrate_receives_the_rustfs_trust_and_the_right_database_user(
+    harness: ScriptHarness,
+) -> None:
+    capture = harness.root / "captured-substrate-values.json"
+    harness.env["FAKE_SUBSTRATE_VALUES_CAPTURE"] = str(capture)
+    assert harness.run("deploy.sh", "deploy").returncode == 0
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["database"]["user"] == "agent_substrate"
+    assert captured["database"]["name"] == "agent_substrate"
+    assert captured["rustfs"]["trustConfigMap"] == "release-unit-platform-rustfs-trust"
+    assert captured["rustfs"]["trustKey"] == "ca.crt"
+    copied = [
+        command
+        for command in harness.commands
+        if " get configmap release-unit-platform-rustfs-trust " in command
+    ]
+    assert len(copied) >= 2  # waited for, then copied
+    assert deploy_leftovers(harness) == []
+
+
+def test_openshift_trust_bundles_are_read_from_the_service_ca_key(
+    harness: ScriptHarness,
+) -> None:
+    capture = harness.root / "captured-substrate-values.json"
+    harness.env["FAKE_SUBSTRATE_VALUES_CAPTURE"] = str(capture)
+    harness.env["FAKE_SERVICE_CA"] = "true"
+    manifest = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    documents = list(yaml.safe_load_all(manifest.read_text(encoding="utf-8")))
+    for document in documents:
+        if document["metadata"]["name"].endswith("-trust"):
+            # The service CA fills the bundle in the cluster; the chart renders it empty.
+            document["data"] = {}
+            document["metadata"]["annotations"] = {
+                "service.beta.openshift.io/inject-cabundle": "true"
+            }
+    manifest.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["database"]["trustKey"] == "service-ca.crt"
+    assert captured["rustfs"]["trustKey"] == "service-ca.crt"
+
+
+@pytest.mark.parametrize("stage", ["platform", "sql"])
+def test_failure_after_the_tls_rollout_still_upgrades_substrate_once(
+    harness: ScriptHarness, stage: str
+) -> None:
+    harness.env["FAIL_STAGE"] = stage
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert len(substrate_upgrades(harness)) == 1
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize("stage", ["mock-clients", "mock-probe"])
+def test_a_failed_tailnet_step_after_the_tls_rollout_still_upgrades_substrate_once(
+    mock_harness: ScriptHarness, stage: str
+) -> None:
+    mock_harness.env["FAIL_STAGE"] = stage
+    mock_harness.env["FAKE_RUSTFS_TLS"] = "true"
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 49
+    assert len(substrate_upgrades(mock_harness)) == 1
+    assert deploy_leftovers(mock_harness) == []
+
+
+def test_a_failed_substrate_upgrade_is_not_repeated_by_the_catch_up(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "substrate"
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    assert harness.run("deploy.sh", "deploy").returncode == 52
+    assert len(substrate_upgrades(harness)) == 1
+    assert deploy_leftovers(harness) == []
+
+
+def test_failure_before_rustfs_serves_tls_leaves_substrate_untouched(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "platform"
+    harness.env["FAKE_RUSTFS_TLS"] = "false"
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert substrate_upgrades(harness) == []
+    assert deploy_leftovers(harness) == []
+
+
+def test_render_failure_leaves_substrate_and_platform_untouched(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    Path(harness.env["FAKE_PLATFORM_MANIFEST"]).write_text("[]", encoding="utf-8")
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert substrate_upgrades(harness) == []
+    assert not any(
+        command.startswith("helm upgrade --install release-unit")
+        for command in harness.commands
+    )
+    assert deploy_leftovers(harness) == []
+
+
+def test_contract_failure_after_the_platform_upgrade_leaves_substrate_untouched(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    manifest = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    documents = [
+        document
+        for document in yaml.safe_load_all(manifest.read_text(encoding="utf-8"))
+        if document.get("kind") != "Job"
+    ]
+    manifest.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert substrate_upgrades(harness) == []
+    assert deploy_leftovers(harness) == []
+
+
+def test_interrupted_platform_upgrade_skips_the_substrate_catch_up(
+    harness: ScriptHarness,
+) -> None:
+    # SIGINT is not exercised: xdist workers start with it ignored, and bash cannot trap an inherited ignore.
+    signum = signal.SIGTERM
+    pid_file = harness.root / "platform-helm.pid"
+    harness.env["FAKE_PLATFORM_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    process = subprocess.Popen(
+        ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
+        cwd=harness.root,
+        env=harness.env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        process.send_signal(signum)
+        # bash runs its trap once the foreground helm call ends.
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        assert process.wait(timeout=10) == 128 + signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    assert substrate_upgrades(harness) == []
+    assert deploy_leftovers(harness) == []
 
 
 def test_non_kind_deploy_omits_local_pull_policy_overrides(
@@ -943,6 +1259,8 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
     text = "\n".join(harness.commands).replace(str(harness.root), "ROOT")
     text = re.sub(r"(verify|private-values|substrate-values)\.\w{8}", r"\1.TEMP", text)
     text = re.sub(r"(?<= --version )\S+", "VERSION", text)
+    # The kind backup identity is generated on the first deploy of each cluster.
+    text = re.sub(r"\bage1[0-9a-z]{58}\b", "RECIPIENT", text)
     text = text.replace(
         "kubectl --context kind-owned-unit --request-timeout=15s ", "kubectl "
     )
@@ -953,24 +1271,40 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
 def normal_deploy_commands() -> list[str]:
     """What ``tool_commands`` shows for a full deploy with a real tailnet and without the mock."""
     pull = "image.pullPolicy=IfNotPresent"
-    cluster = (
-        "--timeout 600s --kube-context kind-owned-unit"
+    kube = (
+        " --kube-context kind-owned-unit"
         " --kubeconfig ROOT/.cache/clusters/owned-unit/kubeconfig"
     )
+    cluster = "--timeout 600s" + kube
+    # The platform release waits for the schema migration as well.
+    migration = "--timeout 900s" + kube
     platform = " ".join(
         [
             "release-unit charts/platform --namespace platform-unit",
             *(
                 f"--set {component}.image.tag=local"
-                for component in ("workers", "unifiedApi", "frontend", "caddyTailscale")
+                for component in (
+                    "workers",
+                    "unifiedApi",
+                    "frontend",
+                    "caddyTailscale",
+                    "dbMigrator",
+                )
             ),
             "--set workers.substrateNamespace=substrate-unit",
             "--set rustfs.substrateNamespace=substrate-unit",
             "-f charts/platform/values-kind.yaml",
             *(
                 f"--set {component}.{pull}"
-                for component in ("unifiedApi", "frontend", "workers", "caddyTailscale")
+                for component in (
+                    "unifiedApi",
+                    "frontend",
+                    "workers",
+                    "caddyTailscale",
+                    "dbMigrator",
+                )
             ),
+            '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',
             "-f ROOT/.cache/deploy/private-values.TEMP",
             "--set-string caddyTailscale.tailnet=real.example.ts.net",
             "--set workers.substratePort=50051 --set temporal.enabled=true",
@@ -996,9 +1330,9 @@ def normal_deploy_commands() -> list[str]:
         ("temporal", "temporal_visibility"),
     ]
     releases = [
-        ("provider-unit", "provider-release-unit"),
-        ("platform-unit", "release-unit"),
-        ("substrate-unit", "substrate-release-unit"),
+        ("provider-unit", "provider-release-unit", "600s"),
+        ("platform-unit", "release-unit", "900s"),
+        ("substrate-unit", "substrate-release-unit", "600s"),
     ]
     verify = "kubectl --kubeconfig ROOT/.cache/clusters/owned-unit/verify.TEMP --context kind-owned-unit"
     return sorted(
@@ -1024,7 +1358,7 @@ def normal_deploy_commands() -> list[str]:
             "kubectl create namespace platform-unit --dry-run=client -o json",
             # The two namespaces and the Secret tailscale-auth.
             *["kubectl apply -f -"] * 3,
-            f"helm upgrade --install {platform} --wait --wait-for-jobs {cluster}",
+            f"helm upgrade --install {platform} --wait --wait-for-jobs {migration}",
             (
                 "kubectl wait --for=create postgresql/release-unit-db --namespace platform-unit"
                 " --timeout 600s"
@@ -1045,9 +1379,16 @@ def normal_deploy_commands() -> list[str]:
                 )
             ),
             "kubectl get configmap kube-root-ca.crt --namespace platform-unit -o json",
-            # The first reads the trust settings, the second copies them.
+            # For each trust bundle, the first reads its settings, the second copies them.
             *[
                 "kubectl get configmap release-unit-db-trust --namespace platform-unit -o json"
+            ]
+            * 2,
+            *[
+                (
+                    "kubectl get configmap release-unit-platform-rustfs-trust"
+                    " --namespace platform-unit -o json"
+                )
             ]
             * 2,
             "kubectl create namespace substrate-unit --dry-run=client -o json",
@@ -1056,7 +1397,7 @@ def normal_deploy_commands() -> list[str]:
                 " -o json"
             ),
             f"kubectl get secret agent-substrate.{credentials} --namespace platform-unit -o json",
-            *["kubectl apply --namespace substrate-unit -f -"] * 3,
+            *["kubectl apply --namespace substrate-unit -f -"] * 4,
             (
                 "helm upgrade --install substrate-release-unit charts/agent-substrate"
                 f" -f ROOT/.cache/deploy/substrate-values.TEMP {substrate}"
@@ -1064,7 +1405,7 @@ def normal_deploy_commands() -> list[str]:
             ),
             *(
                 command
-                for namespace, release in releases
+                for namespace, release, timeout in releases
                 for command in (
                     (
                         f"kubectl get deployments --namespace {namespace}"
@@ -1072,7 +1413,7 @@ def normal_deploy_commands() -> list[str]:
                     ),
                     (
                         f"kubectl rollout status deployment/controller-unit --namespace {namespace}"
-                        " --timeout 600s"
+                        f" --timeout {timeout}"
                     ),
                 )
             ),
@@ -1712,7 +2053,8 @@ def test_relocated_tools_scripts_root_and_image_matrix_discovery() -> None:
     )
     matrix = json.loads(result.stdout)
     assert "component" in matrix
-    assert len(matrix["component"]) == 11
+    assert len(matrix["component"]) == 12
     names = {item["name"] for item in matrix["component"]}
     assert "objectstore-plugin" in names
     assert "vikunja" in names
+    assert "db-migrator" in names

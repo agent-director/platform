@@ -2,6 +2,16 @@
 # Renovate reads repository, version and digest with a regular expression. Keep them
 # next to each other, in this order, with only the version in quotes.
 images:
+  - repository: cgr.dev/chainguard/minio-client
+    version: "latest"
+    digest: sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86
+    scope: platform
+    trust:
+      exception:
+        reason: Chainguard signs this image with cosign only, and `gh attestation verify` has no attestation to check.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-23
   - repository: docker.io/amazon/aws-cli
     version: "2.38.5"
     digest: sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1

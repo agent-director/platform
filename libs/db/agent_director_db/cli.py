@@ -1,0 +1,538 @@
+"""``director-db``: migration, definitions and records export/import, first-run restore.
+
+Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
+readiness or database availability failure that a retry can clear
+(``EX_TEMPFAIL``).
+Optional operational dependencies are imported only by the subcommands that
+need them. Logging goes to stderr; neither the connection URL nor the
+environment is ever logged.
+"""
+
+import argparse
+import dataclasses
+import getpass
+import json
+import logging
+import os
+import re
+import socket
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import alembic.command
+from sqlalchemy.exc import DBAPIError
+
+from agent_director_db import migrate
+from agent_director_db.backup_types import (
+    DEFAULT_DUMP_TIMEOUT_S,
+    BackupHook,
+    LazyBackupHook,
+)
+from agent_director_db.engine import create_sync
+from agent_director_db.locks import LockTimeout, transient_error
+from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_TEMPFAIL = 75
+DEFAULT_LOCK_TIMEOUT_S = 120
+
+_VERSION_COLUMN_LENGTH = 32
+_REVISION_NUMBER = re.compile(r"^(\d{4})_")
+
+_logger = logging.getLogger("agent_director_db.cli")
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=logging.INFO,
+        format="level=%(levelname)s logger=%(name)s msg=%(message)r",
+        force=True,
+    )
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, DBAPIError):
+        first = str(exc.orig).strip().splitlines()
+        return f"{type(exc).__name__}: {first[0] if first else 'database error'}"
+    if isinstance(exc, ImportRejected):
+        return f"{type(exc).__name__}[{exc.code.value}]: {exc}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _current_revision(environ: Mapping[str, str]) -> str | None:
+    engine = create_sync(environ)
+    try:
+        with engine.connect() as connection:
+            return migrate.current_revision(connection)
+    finally:
+        engine.dispose()
+
+
+def _summary(result: migrate.UpgradeResult, bucket: str | None) -> str:
+    if result.outcome == migrate.UpgradeOutcome.FRESH_INSTALL:
+        return "fresh install; no backup"
+    if result.outcome == migrate.UpgradeOutcome.UP_TO_DATE:
+        return "up to date"
+    receipt = result.backup
+    if receipt is None or bucket is None:
+        return f"migrated {result.from_rev} -> {result.to_rev}; no backup receipt"
+    return (
+        f"migrated {result.from_rev} -> {result.to_rev}; "
+        f"backup s3://{bucket}/{receipt.key} "
+        f"sha256(cipher)={receipt.cipher_sha256} sha256(plain)={receipt.plain_sha256}"
+    )
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    bucket: list[str] = []
+
+    def build_backup() -> BackupHook:
+        # Imported here so runs that need no backup never load the ops extra.
+        from agent_director_db import backup
+
+        hook, config = backup.build_hook(os.environ, dump_timeout_s=args.dump_timeout)
+        bucket.append(config.bucket)
+        return hook
+
+    result = migrate.upgrade(
+        os.environ,
+        lock_timeout_s=args.lock_timeout,
+        backup=LazyBackupHook(build_backup),
+    )
+    sys.stdout.write(
+        f"outcome={result.outcome} from={result.from_rev or 'none'} to={result.to_rev}\n"
+    )
+    sys.stdout.write(f"{_summary(result, bucket[0] if bucket else None)}\n")
+    return EXIT_OK
+
+
+def _cmd_current(_: argparse.Namespace) -> int:
+    revision = _current_revision(os.environ)
+    sys.stdout.write(f"{revision or 'none'}\n")
+    return EXIT_OK
+
+
+def _cmd_check(_: argparse.Namespace) -> int:
+    revision = _current_revision(os.environ)
+    head = migrate.schema_head()
+    if revision != head:
+        if revision is not None:
+            try:
+                migrate.require_known_revision(revision)
+            except migrate.SchemaAheadError as ahead:
+                sys.stderr.write(f"{_describe(ahead)}\n")
+                return EXIT_ERROR
+        sys.stderr.write(f"schema is at {revision or 'none'}, expected {head}\n")
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+def _cmd_heads(_: argparse.Namespace) -> int:
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory.from_config(migrate.alembic_config())
+    for head in script.get_heads():
+        sys.stdout.write(f"{head}\n")
+    return EXIT_OK
+
+
+def _slug(message: str, limit: int) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", message.lower()).strip("_")[:limit].strip("_")
+    return slug or "revision"
+
+
+def next_revision_id(message: str, existing: Sequence[str]) -> str:
+    """``NNNN_<slug>`` after the highest numbered id in ``existing``."""
+    numbers = [
+        int(m.group(1)) for rev in existing if (m := _REVISION_NUMBER.match(rev))
+    ]
+    prefix = f"{max(numbers, default=0) + 1:04d}_"
+    return prefix + _slug(message, _VERSION_COLUMN_LENGTH - len(prefix))
+
+
+def create_revision(
+    message: str,
+    *,
+    autogenerate: bool,
+    environ: Mapping[str, str],
+    version_path: Path = migrate.VERSIONS_DIR,
+    schema_head_file: Path = migrate.SCHEMA_HEAD_FILE,
+) -> str:
+    """Generate a revision on a database that is at head and record it in SCHEMA_HEAD."""
+    from alembic.script import ScriptDirectory
+
+    extra = [] if version_path == migrate.VERSIONS_DIR else [str(version_path)]
+    config = migrate.alembic_config(extra)
+    config.attributes["environ"] = environ
+    script = ScriptDirectory.from_config(config)
+    head = migrate.schema_head(config)
+    revision = _current_revision(environ)
+    if revision != head:
+        raise RuntimeError(
+            f"refusing to create a revision: the database is at {revision or 'none'}, "
+            f"head is {head}; run `director-db upgrade` first"
+        )
+    existing = [rev.revision for rev in script.walk_revisions()]
+    rev_id = next_revision_id(message, existing)
+    alembic.command.revision(
+        config,
+        message=message,
+        autogenerate=autogenerate,
+        rev_id=rev_id,
+        version_path=str(version_path),
+    )
+    schema_head_file.write_text(f"{rev_id}\n", encoding="utf-8")
+    return rev_id
+
+
+def _cmd_revision(args: argparse.Namespace) -> int:
+    rev_id = create_revision(
+        args.message, autogenerate=args.autogenerate, environ=os.environ
+    )
+    sys.stdout.write(f"{rev_id}\n")
+    return EXIT_OK
+
+
+TRUSTED_KEYS_ENV = "DB_IMPORT_TRUSTED_KEYS_FILE"
+_HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+RECORDS_WARNING = (
+    "warning: a records bundle holds personal data, the audit trail and whatever a "
+    "run event's payload leaked; keep it private, sign it and delete it when done\n"
+)
+
+
+def _actor() -> str:
+    """``<OS user>@<host>``: who ran the command, recorded in the import's audit row."""
+    try:
+        user = getpass.getuser()
+    except (KeyError, OSError):
+        user = "unknown"
+    return f"{user}@{os.environ.get('HOSTNAME') or socket.gethostname()}"
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db.yamlio.errors import ExportRefused
+    from agent_director_db.yamlio.export import export_definitions, pack_bundle
+
+    kinds = (
+        None if args.kinds is None else [name for name in args.kinds.split(",") if name]
+    )
+    if args.tar is not None and os.path.lexists(args.tar):
+        raise ExportRefused(OUTPUT_EXISTS_MESSAGE)
+    if args.include_records:
+        if not args.i_understand_records_contain_sensitive_data:
+            raise ExportRefused(
+                "--include-records needs --i-understand-records-contain-sensitive-data"
+            )
+        sys.stderr.write(RECORDS_WARNING)
+    engine = create_sync(os.environ)
+    try:
+        digest = export_definitions(
+            engine,
+            Path(args.out),
+            project=args.project,
+            references_only_users=args.references_only_users,
+            kinds=kinds,
+            include_records=args.include_records,
+            lock_timeout_s=args.lock_timeout,
+        )
+    finally:
+        engine.dispose()
+    if args.tar is not None:
+        pack_bundle(Path(args.out), Path(args.tar))
+    sys.stdout.write(f"manifest sha256 {digest}\n")
+    return EXIT_OK
+
+
+def _cmd_pack(args: argparse.Namespace) -> int:
+    from agent_director_db.yamlio.export import pack_bundle
+
+    sys.stdout.write(f"manifest sha256 {pack_bundle(Path(args.dir), Path(args.tar))}\n")
+    return EXIT_OK
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    if args.allow_role_grants and args.role_grants_sha256 is None:
+        _logger.error(
+            "--allow-role-grants needs --role-grants-sha256, the hash a dry run printed"
+        )
+        return EXIT_ERROR
+    if args.role_grants_sha256 is not None and not _HEX_SHA256.match(
+        args.role_grants_sha256
+    ):
+        _logger.error("--role-grants-sha256 must be 64 hexadecimal characters")
+        return EXIT_ERROR
+    keys_file = args.trusted_keys or os.environ.get(TRUSTED_KEYS_ENV)
+    if args.apply and not keys_file:
+        _logger.error(
+            "--apply needs trusted keys: pass --trusted-keys or set %s",
+            TRUSTED_KEYS_ENV,
+        )
+        return EXIT_ERROR
+    if not keys_file:
+        sys.stderr.write(
+            "note: no trusted keys were given; the signature was not checked\n"
+        )
+    if args.offline:
+        from agent_director_db.yamlio.import_ import read_records_plan
+
+        plan = read_records_plan(
+            Path(args.dir or args.tar),
+            trusted_keys=Path(keys_file) if keys_file else None,
+        )
+        # The report is a dry run's; the manifest digest is what pins the bundle.
+        sys.stdout.write(
+            json.dumps(
+                {
+                    **dataclasses.asdict(plan.report),
+                    "manifest_sha256": plan.manifest_sha256,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        sys.stdout.write("\n")
+        return EXIT_OK
+    from agent_director_db.yamlio.import_ import run_import
+
+    engine = create_sync(os.environ)
+    try:
+        report = run_import(
+            engine,
+            Path(args.dir or args.tar),
+            apply=args.apply,
+            merge=args.merge,
+            allow_role_grants=args.allow_role_grants,
+            role_grants_sha256=args.role_grants_sha256,
+            actor=_actor(),
+            trusted_keys=Path(keys_file) if keys_file else None,
+        )
+    finally:
+        engine.dispose()
+    sys.stdout.write(json.dumps(dataclasses.asdict(report), indent=2, sort_keys=True))
+    sys.stdout.write("\n")
+    return EXIT_OK
+
+
+def _cmd_first_run_restore(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the import machinery.
+    from agent_director_db import first_run
+    from agent_director_db.termination import write_termination_message
+
+    digest = args.role_grants_sha256
+    for name, value in (
+        ("--role-grants-sha256", digest),
+        ("--bundle-manifest-sha256", args.bundle_manifest_sha256),
+    ):
+        if value is not None and not _HEX_SHA256.match(value):
+            _logger.error("%s must be 64 hexadecimal characters", name)
+            return EXIT_ERROR
+    result = first_run.restore_if_empty(
+        os.environ,
+        Path(args.source),
+        Path(args.trusted_keys),
+        args.bundle_manifest_sha256,
+        digest,
+        Path(args.source_root) if args.source_root else None,
+    )
+    sys.stdout.write(f"{result.message}\n")
+    write_termination_message(result.message)
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="director-db", description="Agent Director database migrations."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    upgrade = commands.add_parser("upgrade", help="apply pending revisions")
+    upgrade.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the database and the migration lock "
+        f"(default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    upgrade.add_argument(
+        "--dump-timeout",
+        type=float,
+        default=DEFAULT_DUMP_TIMEOUT_S,
+        metavar="SECONDS",
+        help="one time budget for the whole backup: the version check, pg_dump, "
+        "pg_restore --list, encryption and the upload "
+        f"(default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry, before any DDL",
+    )
+    upgrade.set_defaults(handler=_cmd_upgrade)
+
+    current = commands.add_parser("current", help="print the stored revision or 'none'")
+    current.set_defaults(handler=_cmd_current)
+
+    check = commands.add_parser("check", help="exit 0 only when the schema is at head")
+    check.set_defaults(handler=_cmd_check)
+
+    heads = commands.add_parser("heads", help="print the revision heads (no database)")
+    heads.set_defaults(handler=_cmd_heads)
+
+    revision = commands.add_parser(
+        "revision", help="developer only: create a revision on a database at head"
+    )
+    revision.add_argument("-m", "--message", required=True)
+    revision.add_argument("--autogenerate", action="store_true")
+    revision.set_defaults(handler=_cmd_revision)
+
+    export = commands.add_parser(
+        "export",
+        help="write the definitions bundle (and optionally records) to a new directory",
+    )
+    export.add_argument("--out", required=True, metavar="DIR")
+    export.add_argument(
+        "--tar",
+        metavar="FILE",
+        help="also pack the directory as a .tar.gz (unsigned: sign the directory "
+        "and use 'pack' for a bundle that can be applied)",
+    )
+    export.add_argument(
+        "--references-only-users",
+        action="store_true",
+        help="write no users or identities; login references must resolve in the target",
+    )
+    export.add_argument(
+        "--kinds", metavar="A,B", help="export only these kinds; the rest are empty"
+    )
+    export.add_argument(
+        "--project",
+        metavar="SLUG",
+        help="export one project and what it needs: <slug> or <owner login>/<slug> "
+        "(a slug, never an id)",
+    )
+    export.add_argument(
+        "--include-records",
+        action="store_true",
+        help="also export the records (tasks, runs, decisions, audit rows, ...); "
+        "needs --i-understand-records-contain-sensitive-data and cannot be "
+        "combined with --references-only-users or --kinds",
+    )
+    export.add_argument(
+        "--i-understand-records-contain-sensitive-data",
+        action="store_true",
+        help="acknowledge that a records bundle holds personal data and audit rows",
+    )
+    export.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the migration lock, which an export holds in "
+        f"shared mode (default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    export.set_defaults(handler=_cmd_export)
+
+    pack = commands.add_parser(
+        "pack", help="pack a signed bundle directory as a deterministic .tar.gz"
+    )
+    pack.add_argument("--dir", required=True, metavar="DIR")
+    pack.add_argument("--tar", required=True, metavar="FILE")
+    pack.set_defaults(handler=_cmd_pack)
+
+    import_ = commands.add_parser(
+        "import",
+        help="dry-run (default) or apply a definitions or records bundle",
+    )
+    source = import_.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dir", metavar="DIR")
+    source.add_argument("--tar", metavar="FILE")
+    import_.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help=f"allowed signers file (default: ${TRUSTED_KEYS_ENV}); required to apply",
+    )
+    import_.add_argument("--apply", action="store_true", help="write the rows")
+    import_.add_argument(
+        "--merge",
+        action="store_true",
+        help="add to non-empty tables; keys still unique",
+    )
+    import_.add_argument(
+        "--allow-role-grants",
+        action="store_true",
+        help="accept the grants a dry run listed; needs --role-grants-sha256",
+    )
+    import_.add_argument(
+        "--role-grants-sha256",
+        metavar="HEX",
+        help="the grant list hash a dry run printed; the apply refuses a changed list",
+    )
+    import_.add_argument(
+        "--offline",
+        action="store_true",
+        help="read a records bundle and print the report a dry run would, with "
+        "no database; the role_grants_sha256 is the one an apply needs. "
+        "Cannot be combined with --apply or --merge",
+    )
+    import_.set_defaults(handler=_cmd_import)
+
+    restore = commands.add_parser(
+        "first-run-restore",
+        help="import a signed records bundle only when every table is empty",
+    )
+    restore.add_argument(
+        "--source",
+        required=True,
+        metavar="PATH",
+        help="a packed .tar.gz or a bundle directory; never opened when the "
+        "database already holds a row",
+    )
+    restore.add_argument(
+        "--trusted-keys", required=True, metavar="FILE", help="allowed signers file"
+    )
+    restore.add_argument(
+        "--bundle-manifest-sha256",
+        required=True,
+        metavar="HEX",
+        help="the manifest_sha256 `import --offline` printed for the reviewed "
+        "bundle; any other bundle is refused",
+    )
+    restore.add_argument(
+        "--source-root",
+        metavar="DIR",
+        help="the mount that holds the bundle; a source whose real path leaves it "
+        "is refused",
+    )
+    restore.add_argument(
+        "--role-grants-sha256",
+        metavar="HEX",
+        help="the role_grants_sha256 `import --offline` printed; needed when the "
+        "bundle holds role grants",
+    )
+    restore.set_defaults(handler=_cmd_first_run_restore)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "offline", False) and (args.apply or args.merge):
+        parser.error("--offline cannot be combined with --apply or --merge")
+    _configure_logging()
+    try:
+        return int(args.handler(args))
+    except LockTimeout as exc:
+        _logger.error("%s", exc)
+        return EXIT_TEMPFAIL
+    except DBAPIError as exc:
+        transient = transient_error(exc, args.command)
+        _logger.error("%s", _describe(exc) if transient is None else transient)
+        return EXIT_ERROR if transient is None else EXIT_TEMPFAIL
+    except Exception as exc:  # noqa: BLE001 - every failure maps to exit code 1
+        _logger.error("%s", _describe(exc))
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,28 +1,42 @@
 import base64
+import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
+import sys
 import textwrap
 import time
 import warnings
+from collections.abc import Generator
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
+import psycopg
+import psycopg.errors
+import psycopg.sql
 import pytest
 import yaml
 
 from tests.integration.conftest import (
     REPO_ROOT,
+    ClusterContract,
     DatabaseEndpoint,
     IntegrationEnvironment,
     Resource,
+    connect_role,
     parse_resources,
     required_value,
+    role_endpoint,
+    run_one_off_pod,
     run_tool,
     secret_data,
     substrate_service,
@@ -604,10 +618,12 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
     ]
     assert len(pg_resources) == 1
     pg_spec = pg_resources[0]["spec"]
+    # The flagless app and probe roles own no database, so only the substrate user qualifies.
+    database_owners = set(pg_spec["databases"].values())
     substrate_user = next(
         user
         for user in pg_spec["users"]
-        if user not in {"platform", "langfuse", "temporal"}
+        if user not in {"platform", "langfuse", "temporal"} and user in database_owners
     )
     substrate_db = next(
         db_name
@@ -671,6 +687,639 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
 
 
+def _pod_ready(pod: Resource) -> bool:
+    return any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in pod.get("status", {}).get("conditions", [])
+    )
+
+
+def _ready_pod(integration_env: IntegrationEnvironment, selector_key: str) -> Resource:
+    contract = integration_env.contract
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "--selector",
+            required_value(integration_env.lifecycle, selector_key),
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    ready = [pod for pod in pods if _pod_ready(pod)]
+    assert ready, f"No Ready pod for {selector_key}"
+    return ready[0]
+
+
+def _migrator_pod_spec(
+    integration_env: IntegrationEnvironment,
+    *,
+    command: list[str] | None = None,
+    args: list[str] | None = None,
+    environment: bool = True,
+    root_key: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """A one-off pod running the migrator image with the initContainer's env, Secrets and volumes."""
+    lifecycle = integration_env.lifecycle
+    deployment = next(
+        resource
+        for resource in integration_env.platform_manifest
+        if resource["kind"] == "Deployment"
+        and resource["metadata"]["name"]
+        == required_value(lifecycle, "unifiedApiDeployment")
+    )
+    pod = deployment["spec"]["template"]["spec"]
+    init = next(item for item in pod["initContainers"] if item["name"] == "db-migrate")
+    container: dict[str, object] = {
+        key: value for key, value in init.items() if key not in {"args", "command"}
+    }
+    container["name"] = "one-off"
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    if not environment:
+        container["env"] = list[object]()
+        container["volumeMounts"] = [{"name": "migrator-tmp", "mountPath": "/tmp"}]
+        volumes: list[object] = [{"name": "migrator-tmp", "emptyDir": {}}]
+    else:
+        mounted = {mount["name"] for mount in init["volumeMounts"]}
+        volumes = [volume for volume in pod["volumes"] if volume["name"] in mounted]
+        env = {item["name"]: item for item in init["env"]}
+        if root_key:
+            rustfs = next(
+                resource
+                for resource in integration_env.platform_manifest
+                if resource["kind"] == "Deployment"
+                and resource["spec"]["selector"]["matchLabels"].get("app") == "rustfs"
+            )
+            rustfs_env = {
+                item["name"]: item
+                for item in rustfs["spec"]["template"]["spec"]["containers"][0]["env"]
+            }
+            env["AWS_ACCESS_KEY_ID"] = {
+                "name": "AWS_ACCESS_KEY_ID",
+                "valueFrom": rustfs_env["RUSTFS_ACCESS_KEY"]["valueFrom"],
+            }
+            env["AWS_SECRET_ACCESS_KEY"] = {
+                "name": "AWS_SECRET_ACCESS_KEY",
+                "valueFrom": rustfs_env["RUSTFS_SECRET_KEY"]["valueFrom"],
+            }
+        for name, value in (extra_env or {}).items():
+            env[name] = {"name": name, "value": value}
+        container["env"] = list(env.values())
+    return {
+        "automountServiceAccountToken": False,
+        "securityContext": pod["securityContext"],
+        "containers": [container],
+        "volumes": volumes,
+    }
+
+
+def _run_python_in_migrator_image(
+    integration_env: IntegrationEnvironment,
+    directory: Path,
+    name: str,
+    script: str,
+    root_key: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    spec = _migrator_pod_spec(
+        integration_env,
+        command=["python", "-c", textwrap.dedent(script)],
+        root_key=root_key,
+        extra_env=extra_env,
+    )
+    return run_one_off_pod(integration_env, directory, name, spec, timeout=180)
+
+
+S3_CLIENT_PRELUDE = """
+import base64, json, os
+from botocore.exceptions import ClientError
+from agent_director_db.backup import BackupConfig, build_s3_client
+config = BackupConfig.from_environment(os.environ)
+client = build_s3_client(config)
+bucket = config.bucket
+"""
+
+
+def test_db_migrator_init_container_completed(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    status = next(
+        entry
+        for entry in pod["status"]["initContainerStatuses"]
+        if entry["name"] == "db-migrate"
+    )
+    assert status["state"]["terminated"]["exitCode"] == 0
+    logs = contract.kubectl(
+        "logs",
+        pod["metadata"]["name"],
+        "--container",
+        "db-migrate",
+        "--namespace",
+        contract.namespace,
+    )
+    output = logs.stdout + logs.stderr
+    assert re.search(r"fresh install; no backup|up to date|migrated ", output), output
+    owner = secret_data(
+        contract,
+        contract.namespace,
+        required_value(integration_env.lifecycle, "databaseCredentialSecret"),
+    )
+    assert owner["password"] not in output
+    assert not re.search(r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^@\s]+@", output)
+    assert "postgresql://" not in output
+
+
+def test_platform_schema_at_head(
+    integration_env: IntegrationEnvironment,
+    database_endpoint: DatabaseEndpoint,
+    tmp_path: Path,
+) -> None:
+    heads = run_one_off_pod(
+        integration_env,
+        tmp_path,
+        "schema-heads",
+        _migrator_pod_spec(integration_env, args=["heads"], environment=False),
+    ).split()
+    assert len(heads) == 1, f"Expected exactly one Alembic head, got {heads}"
+    app = role_endpoint(
+        integration_env, database_endpoint, "databaseAppCredentialSecret"
+    )
+    connection = connect_role(app)
+    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None and row[0] == heads[0]
+
+
+SESSION_SWITCH_FUNCTIONS = ["set_user", "set_user_u", "set_session_auth", "reset_user"]
+# The set_user extension grants reset_user to PUBLIC and the superuser owns it, so the
+# platform owner cannot revoke it. It only undoes a switch; without one it returns OK.
+PUBLIC_SESSION_RESET = {"reset_user()", "reset_user(text)"}
+
+
+def _assert_no_session_switch_execute(
+    connection: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    rows = connection.execute(
+        "SELECT p.oid::regprocedure::text, has_function_privilege(current_user, p.oid, 'EXECUTE')"
+        " FROM pg_proc p WHERE p.proname = ANY(%s)",
+        (SESSION_SWITCH_FUNCTIONS,),
+    ).fetchall()
+    executable = {name for name, allowed in rows if allowed}
+    assert executable <= PUBLIC_SESSION_RESET, (
+        f"Role can EXECUTE session-switching functions: {sorted(executable)}"
+    )
+
+
+# Spilo's PUBLIC-executable function set, held as an accepted residual: the images
+# install these with EXECUTE granted to PUBLIC and the platform owner cannot revoke them.
+SPILO_PUBLIC_FUNCTIONS = {
+    "public.pg_stat_kcache()",
+    "public.pg_stat_statements(boolean)",
+    "public.pg_stat_statements_info()",
+    "public.reset_user()",
+    "public.reset_user(text)",
+    "user_management.random_password(integer)",
+}
+# Functions the schema grants to a role on purpose, by schema-qualified name. They are
+# matched by name (the registry in the db helpers fills only while migrations run).
+APP_GRANTED_FUNCTIONS = {"public.agent_director_command_ok"}
+PROBE_GRANTED_FUNCTIONS: set[str] = set()
+
+
+def _assert_executable_functions_are_exactly_expected(
+    connection: psycopg.Connection[tuple[Any, ...]], granted: set[str]
+) -> None:
+    rows = connection.execute(
+        "SELECT n.nspname || '.' || p.proname, oidvectortypes(p.proargtypes)"
+        " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+        " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')"
+        " AND has_function_privilege(current_user, p.oid, 'EXECUTE')"
+    ).fetchall()
+    executable = {f"{name}({arguments})" for name, arguments in rows}
+    expected = SPILO_PUBLIC_FUNCTIONS | {
+        signature for signature in executable if signature.split("(", 1)[0] in granted
+    }
+    assert executable == expected, (
+        f"unexpected: {sorted(executable - expected)}, "
+        f"missing: {sorted(expected - executable)}"
+    )
+    for name in granted:
+        assert any(s.split("(", 1)[0] == name for s in executable), (
+            f"granted function {name} is not executable"
+        )
+
+
+def test_platform_app_role_is_least_privilege(
+    integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
+) -> None:
+    app = role_endpoint(
+        integration_env, database_endpoint, "databaseAppCredentialSecret"
+    )
+    # Each role's session lives only for its own checks: a session that sits idle
+    # while another role is checked can be dropped by a middlebox or the server.
+    with connect_role(app) as connection:
+        assert connection.execute("SELECT current_user").fetchone() == (
+            required_value(integration_env.lifecycle, "databaseAppRole"),
+        )
+        assert connection.execute(
+            "SELECT count(*) FROM alembic_version"
+        ).fetchone() == (1,)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("CREATE TABLE app_must_not_create (id integer)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("UPDATE alembic_version SET version_num = version_num")
+        _assert_no_session_switch_execute(connection)
+        _assert_executable_functions_are_exactly_expected(
+            connection, APP_GRANTED_FUNCTIONS
+        )
+        _assert_audit_trail_is_append_only(connection)
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for view effective_spec_artifact_approvals",
+        ):
+            connection.execute(
+                "UPDATE effective_spec_artifact_approvals SET surface = surface"
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for function agent_director_purge_project",
+        ):
+            connection.execute(
+                "SELECT agent_director_purge_project(%s::text, %s::text, %s::text)",
+                (
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "least-privilege check",
+                    "audit-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        _assert_no_database_privileges_beyond_connect(connection)
+    # Closing a TLS session ends its port-forward, so the probe role gets its own tunnel.
+    with integration_env.forward_manager.scoped_forward(
+        integration_env.contract.namespace,
+        required_value(integration_env.lifecycle, "databaseService"),
+        required_value(integration_env.lifecycle, "databasePort"),
+    ) as probe_port:
+        probe = replace(
+            role_endpoint(
+                integration_env, database_endpoint, "databaseProbeCredentialSecret"
+            ),
+            port=probe_port,
+        )
+        _assert_probe_role_is_least_privilege(probe)
+
+
+def _assert_probe_role_is_least_privilege(probe: DatabaseEndpoint) -> None:
+    with connect_role(probe) as probe_connection:
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table audit_events",
+        ):
+            probe_connection.execute("SELECT 1 FROM audit_events LIMIT 1")
+        _assert_executable_functions_are_exactly_expected(
+            probe_connection, PROBE_GRANTED_FUNCTIONS
+        )
+        _assert_no_database_privileges_beyond_connect(probe_connection)
+
+
+def _assert_no_database_privileges_beyond_connect(
+    connection: "psycopg.Connection[Any]",
+) -> None:
+    """The database grants PUBLIC nothing, and the connected role no temporary objects."""
+    assert connection.execute(
+        "SELECT count(*) FROM pg_database AS d, "
+        "aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) AS a "
+        "WHERE d.datname = current_database() AND a.grantee = 0"
+    ).fetchone() == (0,)
+    assert connection.execute(
+        "SELECT has_database_privilege(current_user, current_database(), 'CONNECT'), "
+        "has_database_privilege(current_user, current_database(), 'TEMPORARY')"
+    ).fetchone() == (True, False)
+    with pytest.raises(
+        psycopg.errors.InsufficientPrivilege,
+        match=r"permission denied to create temporary tables in database",
+    ):
+        connection.execute("CREATE TEMP TABLE temp_must_not_create (id integer)")
+
+
+# A well-formed id body that no row carries: a letter then 23 characters of [a-z0-9].
+IMPOSSIBLE_ID_BODY = "z" + "0" * 23
+
+
+class _RollBack(Exception):
+    """Raised inside a transaction to discard everything it wrote."""
+
+
+def _assert_audit_trail_is_append_only(
+    connection: psycopg.Connection[tuple[Any, ...]],
+) -> None:
+    """The app role can append an audit row but cannot rewrite or remove it.
+
+    The owner row and the audit row are written in one transaction that is
+    rolled back, so the permanent trail stays untouched.
+    """
+    owner_id = "user-a" + "1" * 23
+    audit_id = "audit-a" + "2" * 23
+    with pytest.raises(_RollBack), connection.transaction():
+        connection.execute(
+            "INSERT INTO users (id, login, display_name) VALUES (%s, %s, %s)",
+            (owner_id, "least-privilege-owner", "Least privilege owner"),
+        )
+        inserted = connection.execute(
+            "INSERT INTO audit_events"
+            " (id, owner_id, event_type, actor_kind, surface)"
+            " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (audit_id, owner_id, "least_privilege.check", "system", "cli"),
+        ).fetchone()
+        assert inserted == (audit_id,)
+        for statement in (
+            "UPDATE audit_events SET event_type = event_type",
+            "DELETE FROM audit_events",
+        ):
+            with (
+                pytest.raises(
+                    psycopg.errors.InsufficientPrivilege,
+                    match=r"permission denied for table audit_events",
+                ),
+                connection.transaction(),
+            ):
+                connection.execute(statement)
+        raise _RollBack
+
+
+def test_db_backup_bucket_is_write_only(
+    integration_env: IntegrationEnvironment, tmp_path: Path, chart_dir: str
+) -> None:
+    contract = integration_env.contract
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "writer-probe",
+        S3_CLIENT_PRELUDE
+        + """
+import uuid
+key = "writer-probe/" + uuid.uuid4().hex
+results = {}
+for name, call in {
+    "put": lambda: client.put_object(Bucket=bucket, Key=key, Body=b"probe"),
+    "get": lambda: client.get_object(Bucket=bucket, Key=key),
+    "list": lambda: client.list_objects_v2(Bucket=bucket),
+    "delete": lambda: client.delete_object(Bucket=bucket, Key=key),
+}.items():
+    try:
+        call()
+        results[name] = "ok"
+    except ClientError as error:
+        results[name] = error.response["Error"]["Code"]
+print("RESULT " + json.dumps(results))
+""",
+    )
+    match = re.search(r"^RESULT (\{.*\})$", output, re.MULTILINE)
+    assert match is not None, output
+    results = json.loads(match.group(1))
+    assert results["put"] == "ok", results
+    assert {results["get"], results["list"], results["delete"]}.isdisjoint({"ok"}), (
+        results
+    )
+
+    # The writer key is generated once: a server-side no-op upgrade renders the live value back.
+    writer_secret = required_value(integration_env.lifecycle, "dbBackupWriterSecret")
+    live = secret_data(contract, contract.namespace, writer_secret)
+    assert re.fullmatch(r"[A-Za-z0-9]{32}", live["accessKey"])
+    upgrade = run_tool(
+        "helm",
+        "upgrade",
+        contract.release,
+        chart_dir,
+        "--namespace",
+        contract.namespace,
+        "--kube-context",
+        contract.context,
+        "--kubeconfig",
+        contract.kubeconfig,
+        "--reuse-values",
+        "--dry-run=server",
+    ).stdout
+    manifest = upgrade.split("\nMANIFEST:\n", 1)[1].split("\nNOTES:", 1)[0]
+    rendered = next(
+        resource
+        for resource in parse_resources(manifest)
+        if resource["kind"] == "Secret"
+        and resource["metadata"]["name"] == writer_secret
+    )
+    assert rendered["stringData"]["accessKey"] == live["accessKey"]
+    assert rendered["stringData"]["secretKey"] == live["secretKey"]
+
+
+def test_migrator_backup_writes_to_rustfs(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    # pyrage is a compiled module without type stubs.
+    pyrage: Any = importlib.import_module("pyrage")
+    x25519: Any = importlib.import_module("pyrage.x25519")
+
+    selftest = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "backup-selftest",
+        """
+        from agent_director_db.backup import run_backup_selftest
+        run_backup_selftest()
+        """,
+    )
+    match = re.search(
+        r"^backup s3://(\S+?)/(\S+) sha256\(cipher\)=([0-9a-f]{64}) sha256\(plain\)=([0-9a-f]{64})$",
+        selftest,
+        re.MULTILINE,
+    )
+    assert match is not None, selftest
+    bucket, key, cipher_sha256, plain_sha256 = match.groups()
+    assert bucket == required_value(integration_env.lifecycle, "dbBackupBucket")
+    assert key.startswith("platform/") and key.endswith(".dump.age")
+
+    fetched = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "backup-fetch",
+        S3_CLIENT_PRELUDE
+        + """
+body = client.get_object(Bucket=bucket, Key=os.environ["FETCH_KEY"])["Body"].read()
+print("OBJECT " + base64.b64encode(body).decode())
+""",
+        root_key=True,
+        extra_env={"FETCH_KEY": key},
+    )
+    encoded = re.search(r"^OBJECT (\S+)$", fetched, re.MULTILINE)
+    assert encoded is not None, "Root key could not fetch the stored dump"
+    ciphertext = base64.b64decode(encoded.group(1), validate=True)
+    assert ciphertext.startswith(b"age-encryption.org/v1")
+    assert hashlib.sha256(ciphertext).hexdigest() == cipher_sha256
+
+    identity_file = (
+        REPO_ROOT
+        / ".cache"
+        / "clusters"
+        / integration_env.contract.cluster_name
+        / "db-backup-age.key"
+    )
+    identity = x25519.Identity.from_str(
+        identity_file.read_text(encoding="utf-8").strip()
+    )
+    plaintext = pyrage.decrypt(ciphertext, [identity])
+    assert hashlib.sha256(plaintext).hexdigest() == plain_sha256
+    dump = tmp_path / "platform.dump"
+    dump.write_bytes(plaintext)
+    listing = run_tool("pg_restore", "--list", str(dump)).stdout
+    assert "alembic_version" in listing
+
+
+def test_rustfs_serves_tls_only(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "rustfs-tls",
+        """
+        import json, os, ssl, urllib.request
+        https = os.environ["DB_BACKUP_S3_ENDPOINT"]
+        results = {}
+        def attempt(name, url, context):
+            try:
+                with urllib.request.urlopen(url + "/health", context=context, timeout=10) as response:
+                    results[name] = response.status
+            except Exception as error:
+                results[name] = type(error).__name__ + ": " + str(getattr(error, "reason", error))
+        attempt("with_ca", https, ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"]))
+        attempt("without_ca", https, ssl.create_default_context())
+        attempt("plain_http", https.replace("https://", "http://", 1), None)
+        print("RESULT " + json.dumps(results))
+        """,
+    )
+    match = re.search(r"^RESULT (\{.*\})$", output, re.MULTILINE)
+    assert match is not None, output
+    results = json.loads(match.group(1))
+    assert results["with_ca"] == 200, results
+    assert "CERTIFICATE_VERIFY_FAILED" in str(results["without_ca"]), results
+    assert not isinstance(results["plain_http"], int), results
+
+
+def test_db_backup_bucket_lifecycle_configured(
+    integration_env: IntegrationEnvironment, tmp_path: Path
+) -> None:
+    contract = integration_env.contract
+    jobs = json.loads(
+        contract.kubectl(
+            "get",
+            "job",
+            "-l",
+            f"app=rustfs-bucket-init,app.kubernetes.io/instance={contract.release}",
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    configured = {
+        item["name"]: item.get("value")
+        for job in jobs
+        for item in job["spec"]["template"]["spec"]["containers"][0]["env"]
+    }["DB_BACKUP_LIFECYCLE"]
+    days = json.loads(str(configured))["Rules"][0]["Expiration"]["Days"]
+    output = _run_python_in_migrator_image(
+        integration_env,
+        tmp_path,
+        "lifecycle",
+        S3_CLIENT_PRELUDE
+        + """
+rules = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
+print("RESULT " + json.dumps([rule["Expiration"]["Days"] for rule in rules]))
+""",
+        root_key=True,
+    )
+    match = re.search(r"^RESULT (\[.*\])$", output, re.MULTILINE)
+    assert match is not None, output
+    assert json.loads(match.group(1)) == [days]
+
+
+def test_unified_api_has_no_db_credentials(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    main = next(
+        entry for entry in pod["spec"]["containers"] if entry["name"] == "unified-api"
+    )
+    names = {item["name"] for item in main.get("env", [])}
+    forbidden = {name for name in names if re.match(r"(PG|AWS_|DB_)", name)}
+    assert not forbidden and "DATABASE_URL" not in names, forbidden
+    assert not main.get("envFrom")
+    assert not [
+        item
+        for item in main.get("env", [])
+        if "secretKeyRef" in item.get("valueFrom", {})
+        and ".credentials.postgresql.acid.zalan.do"
+        in item["valueFrom"]["secretKeyRef"]["name"]
+    ]
+    mounts = {mount["name"] for mount in main.get("volumeMounts", [])}
+    assert mounts.isdisjoint(
+        {"db-trust", "rustfs-trust", "backup-scratch", "migrator-tmp"}
+    ), mounts
+
+
+def test_worker_ready_implies_schema_at_head(
+    integration_env: IntegrationEnvironment, database_endpoint: DatabaseEndpoint
+) -> None:
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "workersSelector")
+    worker = pod["spec"]["containers"][0]
+    env = {item["name"]: item.get("value") for item in worker["env"]}
+    head_file = env["DB_SCHEMA_HEAD_FILE"]
+    assert head_file
+    shipped = contract.kubectl(
+        "exec",
+        pod["metadata"]["name"],
+        "--namespace",
+        contract.namespace,
+        "--container",
+        worker["name"],
+        "--",
+        "python",
+        "-c",
+        f"print(open({head_file!r}, encoding='utf-8').read().strip())",
+    ).stdout.strip()
+    probe = role_endpoint(
+        integration_env, database_endpoint, "databaseProbeCredentialSecret"
+    )
+    connection = connect_role(probe)
+    assert connection.execute("SELECT current_user").fetchone() == (
+        required_value(integration_env.lifecycle, "databaseProbeRole"),
+    )
+    row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None and row[0] == shipped
+    others = [
+        name
+        for (name,) in connection.execute(
+            "SELECT tablename FROM pg_tables"
+            " WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+        ).fetchall()
+    ]
+    assert others, "Expected domain tables beside alembic_version"
+    for table in others:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                psycopg.sql.SQL("SELECT 1 FROM {} LIMIT 1").format(
+                    psycopg.sql.Identifier(table)
+                )
+            )
+    _assert_no_session_switch_execute(connection)
+
+
 INGRESS_CONTAINER = "caddy"
 
 
@@ -695,6 +1344,8 @@ def render_ingress(
         contract.namespace,
         "-f",
         str(Path(chart_dir) / "values-kind.yaml"),
+        "-f",
+        str(Path(chart_dir) / "ci" / "test-recipient-values.yaml"),
         "--set",
         "caddyTailscale.enabled=true",
         "--set",
@@ -925,3 +1576,481 @@ def test_rendered_waf_filters_requests(
         raise
     finally:
         run_tool("docker", "rm", "--force", container)
+
+
+# --- First-run records restore ---------------------------------------------------------------
+# Keep this the last test in the module: it needs a platform database that no earlier test filled
+# (the audit-trail check rolls back), and it leaves the restored records behind.
+
+POSTGRES_TOOL = "github:theseus-rs/postgresql-binaries"
+RESTORE_PVC = "first-run-bundle"
+RESTORE_SOURCE_MAP = "first-run-bundle-source"
+RESTORE_CONFIGMAP_LIMIT = 900 * 1024  # a ConfigMap holds at most 1 MiB
+RESTORE_VALUES = "dbMigrator.firstRunRestore"
+RESTORE_UNCOMPARED = {"alembic_version", "audit_events"}
+RESTORE_COPY_SCRIPT = """
+import os, shutil
+shutil.copyfile("/source/bundle.tar.gz", "/restore/bundle.tar.gz")
+print("COPIED", os.path.getsize("/restore/bundle.tar.gz"))
+"""
+
+
+@contextlib.contextmanager
+def _host_postgres(directory: Path) -> Generator[dict[str, str]]:
+    """A throwaway PostgreSQL server on a loopback port; yields the owner's ``PG*`` variables."""
+    from agent_director_db.migrations import helpers
+
+    located = subprocess.run(
+        ["mise", "where", POSTGRES_TOOL],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    bin_dir = Path(located.stdout.strip()) / "bin"
+    directory.mkdir(parents=True)
+    data = directory / "data"
+    subprocess.run(
+        [
+            str(bin_dir / "initdb"),
+            "--auth=trust",
+            "--username=postgres",
+            "--encoding=UTF8",
+            "--locale=C",
+            "--no-sync",
+            "-D",
+            str(data),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with (directory / "postgres.log").open("wb") as log:
+        server = subprocess.Popen(
+            [
+                str(bin_dir / "postgres"),
+                "-D",
+                str(data),
+                "-c",
+                "listen_addresses=127.0.0.1",
+                "-c",
+                f"port={port}",
+                "-c",
+                "unix_socket_directories=",
+                "-c",
+                "fsync=off",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    admin = psycopg.connect(
+                        host="127.0.0.1",
+                        port=port,
+                        user="postgres",
+                        dbname="postgres",
+                        sslmode="disable",
+                        autocommit=True,
+                        connect_timeout=5,
+                    )
+                    break
+                except psycopg.OperationalError:
+                    if server.poll() is not None or time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.2)
+            with admin:
+                for role in (
+                    "platform",
+                    *helpers.runtime_roles(),
+                    helpers.probe_role(),
+                ):
+                    admin.execute(
+                        psycopg.sql.SQL("CREATE ROLE {} LOGIN").format(
+                            psycopg.sql.Identifier(role)
+                        )
+                    )
+                admin.execute("CREATE DATABASE restore_source OWNER platform")
+            yield {
+                "PGHOST": "127.0.0.1",
+                "PGPORT": str(port),
+                "PGDATABASE": "restore_source",
+                "PGUSER": "platform",
+                "PGSSLMODE": "disable",
+            }
+        finally:
+            # SIGINT is PostgreSQL's fast shutdown.
+            server.send_signal(signal.SIGINT)
+            try:
+                server.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def _signed_records_bundle(
+    directory: Path,
+) -> tuple[Path, str, str, str, dict[str, int]]:
+    """Seed a host database with the unit-test records, export, sign with a throwaway key and pack.
+
+    Returns the archive, the signer's ``authorized_keys`` line, the role-grant hash and the
+    manifest digest of the bundle, and the row count of every platform table in the source database.
+    """
+    unit_tests = str(REPO_ROOT / "libs" / "db" / "tests" / "unit")
+    sys.path.insert(0, unit_tests)
+    try:
+        from fixtures.seed_records import seed_records
+        from sshsig_signer import authorized_key_line, generate_key, sign
+    finally:
+        sys.path.remove(unit_tests)
+    from sqlalchemy import func, select
+
+    from agent_director_db import migrate
+    from agent_director_db.backup_types import NoBackupConfigured
+    from agent_director_db.base import Base
+    from agent_director_db.engine import create_sync
+    from agent_director_db.migrations import helpers
+    from agent_director_db.yamlio.export import export_definitions, pack_bundle
+    from agent_director_db.yamlio.import_ import read_records_plan
+
+    bundle = directory / "bundle"
+    archive = directory / "bundle.tar.gz"
+    trusted = directory / "trusted-keys"
+    key = generate_key()
+    key_line = authorized_key_line(key)
+    with _host_postgres(directory / "server") as owner_env:
+        migrate.upgrade(owner_env, lock_timeout_s=60, backup=NoBackupConfigured())
+        owner = create_sync(owner_env)
+        application = create_sync({**owner_env, "PGUSER": helpers.app_role()})
+        try:
+            seed_records(owner, 1)
+            export_definitions(application, bundle, include_records=True)
+            with owner.connect() as connection:
+                counts = {
+                    table.name: connection.execute(
+                        select(func.count()).select_from(table)
+                    ).scalar_one()
+                    for table in Base.metadata.sorted_tables
+                }
+        finally:
+            application.dispose()
+            owner.dispose()
+    (bundle / "manifest.yaml.sig").write_bytes(
+        sign(key, (bundle / "manifest.yaml").read_bytes())
+    )
+    pack_bundle(bundle, archive)
+    trusted.write_text(key_line, encoding="utf-8")
+    trusted.chmod(0o600)
+    plan = read_records_plan(archive, trusted_keys=trusted)
+    return (
+        archive,
+        key_line.strip(),
+        plan.report.role_grants_sha256,
+        plan.manifest_sha256,
+        counts,
+    )
+
+
+def _long_tool(
+    *arguments: str, timeout: int, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """``run_tool`` for a command that may outlast its three-minute limit."""
+    result = subprocess.run(
+        ["mise", "exec", "--", *arguments],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and result.returncode != 0:
+        raise AssertionError(
+            f"exit {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+    return result
+
+
+def _helm_upgrade_restore(
+    contract: ClusterContract, chart_dir: str, *settings: str, timeout: int = 900
+) -> None:
+    _long_tool(
+        "helm",
+        "upgrade",
+        contract.release,
+        chart_dir,
+        "--namespace",
+        contract.namespace,
+        "--kube-context",
+        contract.context,
+        "--kubeconfig",
+        contract.kubeconfig,
+        "--reset-then-reuse-values",
+        *settings,
+        "--wait",
+        "--wait-for-jobs",
+        "--timeout",
+        f"{timeout}s",
+        timeout=timeout + 60,
+    )
+
+
+def _populated_tables(
+    connection: psycopg.Connection[tuple[Any, ...]], tables: list[str]
+) -> list[str]:
+    return [
+        table
+        for table in tables
+        if connection.execute(
+            psycopg.sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(
+                psycopg.sql.Identifier(table)
+            )
+        ).fetchone()
+        == (True,)
+    ]
+
+
+def _row_counts(
+    connection: psycopg.Connection[tuple[Any, ...]], tables: list[str]
+) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for table in tables:
+        row = connection.execute(
+            psycopg.sql.SQL("SELECT count(*) FROM {}").format(
+                psycopg.sql.Identifier(table)
+            )
+        ).fetchone()
+        assert row is not None
+        counts[table] = row[0]
+    return counts
+
+
+def _restore_status(
+    integration_env: IntegrationEnvironment,
+) -> tuple[Resource, dict[str, Any], str]:
+    """The Ready API pod, the restore initContainer's terminated state and its logged line."""
+    contract = integration_env.contract
+    pod = _ready_pod(integration_env, "unifiedApiSelector")
+    status = next(
+        entry
+        for entry in pod["status"]["initContainerStatuses"]
+        if entry["name"] == "db-first-run-restore"
+    )
+    terminated = status["state"]["terminated"]
+    logs = contract.kubectl(
+        "logs",
+        pod["metadata"]["name"],
+        "--container",
+        "db-first-run-restore",
+        "--namespace",
+        contract.namespace,
+    )
+    # The migrator's image logs alembic lines first; the outcome is the last line.
+    return pod, terminated, logs.stdout.strip().splitlines()[-1]
+
+
+@pytest.mark.timeout(1800)
+def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
+    integration_env: IntegrationEnvironment,
+    database_endpoint: DatabaseEndpoint,
+    chart_dir: str,
+    tmp_path: Path,
+) -> None:
+    contract = integration_env.contract
+    lifecycle = integration_env.lifecycle
+    archive, key_line, grants_hash, manifest_hash, expected = _signed_records_bundle(
+        tmp_path / "host"
+    )
+    assert archive.stat().st_size < RESTORE_CONFIGMAP_LIMIT, archive.stat().st_size
+    tables = sorted(expected)
+    assert sum(expected.values()) > 0
+
+    connection = connect_role(database_endpoint)
+    assert _populated_tables(connection, tables) == [], (
+        "the platform database must be empty before the first-run restore"
+    )
+
+    claim = tmp_path / "claim.json"
+    claim.write_text(
+        json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": RESTORE_PVC},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    namespace = contract.namespace
+    restore_settings = (
+        "--set",
+        f"{RESTORE_VALUES}.enabled=true",
+        "--set",
+        f"{RESTORE_VALUES}.bundle.existingClaim={RESTORE_PVC}",
+        "--set-json",
+        f"{RESTORE_VALUES}.trustedKeys={json.dumps([key_line])}",
+        "--set-string",
+        f"{RESTORE_VALUES}.bundleManifestSha256={manifest_hash}",
+        "--set-string",
+        f"{RESTORE_VALUES}.roleGrantsSha256={grants_hash}",
+    )
+    try:
+        contract.kubectl("create", "--namespace", namespace, "--filename", str(claim))
+        contract.kubectl(
+            "create",
+            "configmap",
+            RESTORE_SOURCE_MAP,
+            "--namespace",
+            namespace,
+            f"--from-file=bundle.tar.gz={archive}",
+        )
+        # The one-off pod gets the migrator image's security context; it copies the archive onto the claim.
+        spec: dict[str, Any] = _migrator_pod_spec(
+            integration_env,
+            command=["python", "-c", textwrap.dedent(RESTORE_COPY_SCRIPT)],
+            environment=False,
+        )
+        spec["containers"][0]["volumeMounts"] += [
+            {"name": "bundle-source", "mountPath": "/source", "readOnly": True},
+            {"name": "restore-bundle", "mountPath": "/restore"},
+        ]
+        spec["volumes"] += [
+            {"name": "bundle-source", "configMap": {"name": RESTORE_SOURCE_MAP}},
+            {
+                "name": "restore-bundle",
+                "persistentVolumeClaim": {"claimName": RESTORE_PVC},
+            },
+        ]
+        copied = run_one_off_pod(
+            integration_env, tmp_path, "restore-copy", spec, timeout=180
+        )
+        assert f"COPIED {archive.stat().st_size}" in copied
+
+        _helm_upgrade_restore(contract, chart_dir, *restore_settings)
+
+        pod, terminated, line = _restore_status(integration_env)
+        applied = re.compile(
+            r"first-run-restore outcome=APPLIED rows=(\d+) role_grants=\d+ "
+            rf"role_grants_sha256={grants_hash} manifest_sha256={manifest_hash} "
+            r"signer=SHA256:\S+"
+        )
+        # An exit code of 0 also proves the ConfigMap-mounted trusted keys passed the owner and mode
+        # check under fsGroup 65532.
+        assert terminated["exitCode"] == 0, terminated
+        assert applied.fullmatch(terminated["message"].strip()), terminated["message"]
+        assert applied.fullmatch(line), line
+        restore = next(
+            item
+            for item in pod["spec"]["initContainers"]
+            if item["name"] == "db-first-run-restore"
+        )
+        credentials = {
+            item["valueFrom"]["secretKeyRef"]["name"]
+            for item in restore["env"]
+            if "secretKeyRef" in item.get("valueFrom", {})
+        }
+        assert credentials == {required_value(lifecycle, "databaseAppCredentialSecret")}
+        assert {item["name"] for item in restore["volumeMounts"]} >= {
+            "restore-bundle",
+            "restore-trust",
+        }
+        assert all(
+            mount.get("readOnly")
+            for mount in restore["volumeMounts"]
+            if mount["name"] != "restore-tmp"
+        )
+        migrator = next(
+            item
+            for item in pod["spec"]["initContainers"]
+            if item["name"] == "db-migrate"
+        )
+        assert {mount["name"] for mount in restore["volumeMounts"]} & {
+            mount["name"] for mount in migrator["volumeMounts"]
+        } == {"db-trust"}
+
+        restored = _row_counts(connection, tables)
+        for table in tables:
+            if table not in RESTORE_UNCOMPARED:
+                assert restored[table] == expected[table], table
+        assert restored["audit_events"] >= expected["audit_events"]
+        imports = connection.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type = 'db.import'"
+        ).fetchone()
+        assert imports is not None and imports[0] >= 1
+
+        deployment = required_value(lifecycle, "unifiedApiDeployment")
+        contract.kubectl(
+            "rollout", "restart", f"deployment/{deployment}", "--namespace", namespace
+        )
+        _long_tool(
+            "kubectl",
+            "--context",
+            contract.context,
+            "--kubeconfig",
+            contract.kubeconfig,
+            "rollout",
+            "status",
+            f"deployment/{deployment}",
+            "--namespace",
+            namespace,
+            "--timeout=600s",
+            timeout=660,
+        )
+        second_pod, terminated, line = _restore_status(integration_env)
+        assert second_pod["metadata"]["name"] != pod["metadata"]["name"]
+        assert terminated["exitCode"] == 0, terminated
+        skipped = re.compile(
+            r"first-run-restore outcome=SKIPPED reason=already_restored "
+            r"non_empty_tables=\d+"
+        )
+        assert skipped.fullmatch(terminated["message"].strip()), terminated["message"]
+        assert skipped.fullmatch(line), line
+        assert _row_counts(connection, tables) == restored
+        again = connection.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type = 'db.import'"
+        ).fetchone()
+        assert again == imports
+    finally:
+        # The claim holds personal data, and a deleted claim would block scheduling while the value stays on.
+        _helm_upgrade_restore(
+            contract,
+            chart_dir,
+            "--set",
+            f"{RESTORE_VALUES}.enabled=false",
+            "--set",
+            f"{RESTORE_VALUES}.bundle.existingClaim=",
+            "--set-json",
+            f"{RESTORE_VALUES}.trustedKeys=[]",
+            "--set-string",
+            f"{RESTORE_VALUES}.bundleManifestSha256=",
+            "--set-string",
+            f"{RESTORE_VALUES}.roleGrantsSha256=",
+        )
+        contract.kubectl(
+            "delete",
+            "persistentvolumeclaim",
+            RESTORE_PVC,
+            "--namespace",
+            namespace,
+            "--ignore-not-found",
+            "--wait=false",
+            check=False,
+        )
+        contract.kubectl(
+            "delete",
+            "configmap",
+            RESTORE_SOURCE_MAP,
+            "--namespace",
+            namespace,
+            "--ignore-not-found",
+            check=False,
+        )

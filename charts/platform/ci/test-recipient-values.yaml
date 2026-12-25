@@ -1,0 +1,6 @@
+# Public age recipient for lint, render and scanner runs only. It has no known private identity
+# and protects no data; operators supply their own recipient.
+dbMigrator:
+  backupEncryption:
+    recipients:
+      - age1t86j3wmmy2wg58mefkh9uewej0qd544edmkhnvr8h63m8t8hp90s6uelwt

@@ -174,7 +174,9 @@ func chartDirectives(t *testing.T) []string {
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	var stderr bytes.Buffer
+	// The chart refuses to render without a backup recipient, so the public test recipient comes first.
 	helm := exec.CommandContext(ctx, "helm", "template", "identity", chartDir,
+		"--values", filepath.Join(chartDir, "ci", "test-recipient-values.yaml"),
 		"--set", "caddyTailscale.hostname="+ingress,
 		"--set", "caddyTailscale.tailnet="+tailnet,
 		"--show-only", "templates/caddy-tailscale.yaml")

@@ -53,6 +53,78 @@ app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- define "platform.databaseCredential" -}}
 {{- printf "%s.%s.credentials.postgresql.acid.zalan.do" (.user | replace "_" "-") (include "platform.databaseName" .root) -}}
 {{- end -}}
+{{/* Credential Secret names for the flagless app and probe roles. Arg: root context. */}}
+{{- define "platform.databaseAppCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.appUser) -}}
+{{- end -}}
+{{- define "platform.databaseProbeCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.probeUser) -}}
+{{- end -}}
+{{/* Secret holding the backup writer's PutObject-only RustFS key. Arg: root context. */}}
+{{- define "platform.dbBackupWriterSecret" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "db-backup-writer") -}}
+{{- end -}}
+{{- define "platform.rustfsTLSSecret" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "rustfs-tls") -}}
+{{- end -}}
+{{/*
+The RustFS root key and, without the OpenShift service CA, its certificate: the values of the existing Secrets, or new
+ones. Resolved once per render and cached in the root context that Helm shares across this chart's templates, because
+the Secrets, the trust ConfigMap and the rollout checksum must all see the same generated values. Returns JSON.
+Arg: root context.
+*/}}
+{{- define "platform.rustfsSecretData" -}}
+{{- if not (hasKey . "_platformRustfsSecretData") -}}
+{{- $data := dict "accessKey" (.Values.rustfs.accessKey | default "rustfsadmin") "secretKey" (.Values.rustfs.secretKey | default (randAlphaNum 32)) -}}
+{{- $auth := lookup "v1" "Secret" .Release.Namespace (include "platform.resourceName" (dict "root" . "component" "rustfs-auth")) -}}
+{{- if $auth -}}
+{{- $_ := set $data "accessKey" (index $auth.data "accessKey" | b64dec) -}}
+{{- $_ := set $data "secretKey" (index $auth.data "secretKey" | b64dec) -}}
+{{- end -}}
+{{- if not .Values.global.tls.useOcpServingCert -}}
+{{- $tls := lookup "v1" "Secret" .Release.Namespace (include "platform.rustfsTLSSecret" .) -}}
+{{- if $tls -}}
+{{- $_ := set $data "caCert" (index $tls.data "ca.crt" | b64dec) -}}
+{{- $_ := set $data "tlsCert" (index $tls.data "tls.crt" | b64dec) -}}
+{{- $_ := set $data "tlsKey" (index $tls.data "tls.key" | b64dec) -}}
+{{- else -}}
+{{- $service := include "platform.serviceName" (dict "root" . "component" "rustfs") -}}
+{{- $ca := genCA (printf "%s-ca" $service) 3650 -}}
+{{- $cert := genSignedCert $service nil (list $service (printf "%s.%s" $service .Release.Namespace) (printf "%s.%s.svc" $service .Release.Namespace) (include "platform.serviceDNS" (dict "root" . "component" "rustfs"))) 3650 $ca -}}
+{{- $_ := set $data "caCert" $ca.Cert -}}
+{{- $_ := set $data "tlsCert" $cert.Cert -}}
+{{- $_ := set $data "tlsKey" $cert.Key -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set . "_platformRustfsSecretData" $data -}}
+{{- end -}}
+{{- get . "_platformRustfsSecretData" | toJson -}}
+{{- end -}}
+{{/*
+Rollout checksum of those values. Anyone who may read the Deployment sees it, so the root key goes through scrypt
+(derivePassword) first: a plain hash would let them test guesses of a weak key quickly. Arg: root context.
+*/}}
+{{- define "platform.rustfsSecretChecksum" -}}
+{{- $data := include "platform.rustfsSecretData" . | fromJson -}}
+{{- $slowKey := derivePassword 1 "maximum" $data.secretKey $data.accessKey "rustfs-rollout-checksum" -}}
+{{- set $data "secretKey" $slowKey | toJson | sha256sum -}}
+{{- end -}}
+{{- define "platform.rustfsTrust" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "rustfs-trust") -}}
+{{- end -}}
+{{/* RustFS speaks TLS only. Every client uses this URL with the CA from the trust ConfigMap. Arg: root context. */}}
+{{- define "platform.rustfsURL" -}}
+{{- printf "https://%s:%s" (include "platform.serviceDNS" (dict "root" . "component" "rustfs")) (include "platform.port" (dict "root" . "component" "rustfs")) -}}
+{{- end -}}
+{{/* Pod volume carrying the public RustFS CA as ca.crt. Mount it read-only at /etc/rustfs-ca. Arg: root context. */}}
+{{- define "platform.rustfsTrustVolume" -}}
+- name: rustfs-trust
+  configMap:
+    name: {{ include "platform.rustfsTrust" . }}
+    items:
+      - key: {{ include "platform.databaseCAKey" . }}
+        path: ca.crt
+{{- end -}}
 {{- define "platform.databaseTLSSecret" -}}
 {{- printf "%s-tls" (include "platform.databaseName" .) -}}
 {{- end -}}
@@ -212,6 +284,21 @@ Generate a stable, collision-free Tailscale hostname.
       port: {{ int $e.port }}
     - protocol: TCP
       port: {{ int $e.port }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Byte count of a binary quantity written as <integer>Mi or <integer>Gi (the only forms the schema accepts for
+dbMigrator.scratchSizeLimit). Call with the quantity string.
+*/}}
+{{- define "platform.quantityBytes" -}}
+{{- $quantity := toString . -}}
+{{- if hasSuffix "Gi" $quantity -}}
+{{- printf "%d" (mul (int64 (trimSuffix "Gi" $quantity)) 1073741824) -}}
+{{- else if hasSuffix "Mi" $quantity -}}
+{{- printf "%d" (mul (int64 (trimSuffix "Mi" $quantity)) 1048576) -}}
+{{- else -}}
+{{- fail (printf "quantity %q must be written as <integer>Mi or <integer>Gi" $quantity) -}}
 {{- end -}}
 {{- end -}}
 

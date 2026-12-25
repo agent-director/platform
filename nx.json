@@ -15,7 +15,8 @@
       "{workspaceRoot}/uv.lock",
       "{workspaceRoot}/mise.toml",
       "{workspaceRoot}/mise.lock",
-      "{workspaceRoot}/libs/contracts/**/*"
+      "{workspaceRoot}/libs/contracts/**/*",
+      "{workspaceRoot}/libs/db/**/*"
     ],
     "nodeWorkspace": [
       "{workspaceRoot}/package.json",

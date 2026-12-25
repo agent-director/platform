@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.types import Message, Scope
@@ -575,3 +576,148 @@ async def test_chat_proxy_preserves_chunk_validation(
             await chat_proxy(request, "user@example.com", settings, client)
     assert error.value.status_code == expected_status
     assert deliveries == 2
+
+
+STATE_PATH = "/api/workflows/wf_123/state"
+INTERNAL_LOGIN = {"Tailscale-User-Login": "orchestrator@internal"}
+
+
+def i16_client(**overrides: str) -> TestClient:
+    """A client over explicit settings, so no ambient ENV can change the outcome."""
+    settings = Settings(litellm_url="http://models.test:4321", **overrides)
+    return TestClient(create_app(settings))
+
+
+def test_i16_default_settings_are_production() -> None:
+    assert Settings(litellm_url="http://models.test:4321").environment == "production"
+    assert (
+        Settings.from_environment(
+            {"LITELLM_URL": "http://models.test:4321"}
+        ).environment
+        == "production"
+    )
+
+
+def test_i16_missing_login_is_rejected_under_default_settings() -> None:
+    with i16_client() as client:
+        response = client.get(STATE_PATH)
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Missing Tailscale-User-Login header"}
+
+
+@pytest.mark.parametrize(
+    "extra_headers",
+    [
+        {},
+        {"Authorization": "Bearer wrong-token"},
+        {"Authorization": "Bearer "},
+    ],
+)
+def test_i16_internal_login_without_the_token_is_rejected_under_default_settings(
+    extra_headers: dict[str, str],
+) -> None:
+    with i16_client() as client:
+        response = client.get(STATE_PATH, headers={**INTERNAL_LOGIN, **extra_headers})
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Invalid internal service token"}
+
+
+def test_i16_internal_login_is_rejected_when_a_token_is_configured_but_not_sent() -> (
+    None
+):
+    with i16_client(internal_token="configured-token") as client:
+        response = client.get(STATE_PATH, headers=INTERNAL_LOGIN)
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Invalid internal service token"}
+
+
+def test_i16_dev_environment_control_reaches_both_fallbacks() -> None:
+    """Without this control the rejections above would also pass if the requests were malformed."""
+    with i16_client(environment="dev") as client:
+        assert client.get(STATE_PATH).status_code == 200
+        assert client.get(STATE_PATH, headers=INTERNAL_LOGIN).status_code == 200
+
+
+def schema_paths(application: FastAPI) -> list[str]:
+    return list(application.openapi()["paths"])
+
+
+def export_surface_violations(application: FastAPI) -> list[str]:
+    violations = [
+        f"schema path {path}"
+        for path in schema_paths(application)
+        if "/export" in path or "/import" in path
+    ]
+    # FastAPI documents its own docs routes with include_in_schema=False; any other
+    # hidden route would escape the schema check above.
+    # iter_route_contexts is the function FastAPI's own schema generator uses: its
+    # include_in_schema merges the route flag with the include-time flag, and its
+    # path carries the include prefix.
+    violations += [
+        f"hidden route {context.path}"
+        for context in iter_route_contexts(application.routes)
+        if context.include_in_schema is False and context.path not in FASTAPI_DOCS_PATHS
+    ]
+    return violations
+
+
+FASTAPI_DOCS_PATHS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+
+
+def planted_app(
+    path: str,
+    *,
+    include_in_schema: bool = True,
+    prefix: str = "",
+    hide_on_include: bool = False,
+) -> FastAPI:
+    def endpoint() -> dict[str, str]:
+        return {}
+
+    application = create_app(Settings(litellm_url="http://models.test:4321"))
+    planted = APIRouter()
+    planted.add_api_route(
+        path, endpoint, methods=["POST"], include_in_schema=include_in_schema
+    )
+    if hide_on_include:
+        application.include_router(planted, prefix=prefix, include_in_schema=False)
+    else:
+        application.include_router(planted, prefix=prefix)
+    return application
+
+
+def test_i16_unified_api_exposes_no_export_or_import_route() -> None:
+    assert (
+        export_surface_violations(
+            create_app(Settings(litellm_url="http://models.test:4321"))
+        )
+        == []
+    )
+
+
+def test_i16_guard_control_finds_a_known_route() -> None:
+    application = create_app(Settings(litellm_url="http://models.test:4321"))
+    assert "/v1/chat/completions" in schema_paths(application)
+    assert "/v1/chat/completions" in {
+        context.path for context in iter_route_contexts(application.routes)
+    }
+
+
+def test_i16_guard_control_fails_for_a_planted_export_router() -> None:
+    application = planted_app("/api/export", include_in_schema=True)
+    assert export_surface_violations(application) == ["schema path /api/export"]
+
+
+def test_i16_guard_control_fails_for_a_planted_hidden_router() -> None:
+    application = planted_app("/api/backup", include_in_schema=False)
+    assert export_surface_violations(application) == ["hidden route /api/backup"]
+
+
+def test_i16_guard_control_fails_for_a_router_hidden_at_include_time() -> None:
+    application = planted_app("/export", prefix="/api", hide_on_include=True)
+    assert export_surface_violations(application) == ["hidden route /api/export"]
+
+
+def test_i16_guard_control_reports_the_prefix_of_a_hidden_route() -> None:
+    application = planted_app("/backup", prefix="/api", include_in_schema=False)
+    assert export_surface_violations(application) == ["hidden route /api/backup"]

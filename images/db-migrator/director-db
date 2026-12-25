@@ -1,0 +1,4 @@
+#!/bin/sh
+# The image installs no console scripts, so this wrapper gives operators the documented command name.
+# -P keeps the current directory off sys.path, so a bundle directory cannot shadow a module.
+exec /app/.venv/bin/python -P -m agent_director_db.cli "$@"

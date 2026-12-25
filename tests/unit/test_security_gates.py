@@ -334,6 +334,22 @@ def test_mise_extract_version_uses_the_last_matching_rule(
     assert _mise_extract_version(rules, "github:temporalio/cli") == expected
 
 
+def test_postgresql_test_binaries_are_locked_and_capped_below_major_19() -> None:
+    entry = _assert_mise_tool_locked("github:theseus-rs/postgresql-binaries")
+    assert str(entry["version"]).split(".")[0] == "18"
+
+    rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))[
+        "packageRules"
+    ]
+    matching = [
+        rule
+        for rule in rules
+        if "theseus-rs/postgresql-binaries" in rule.get("matchPackageNames", [])
+    ]
+    assert matching, "renovate.json has no rule for theseus-rs/postgresql-binaries"
+    assert all(rule.get("allowedVersions") == "<19" for rule in matching)
+
+
 def test_dev_temporal_makefile_target_binds_loopback() -> None:
     _assert_mise_tool_locked("github:temporalio/cli")
     dev_temporal = subprocess.run(
@@ -552,6 +568,8 @@ def test_kube_linter_scans_enabled_kind_workload_not_only_defaults(
             "platform",
             "-f",
             str(ROOT / "charts/platform/values-kind.yaml"),
+            "-f",
+            str(ROOT / "charts/platform" / PLATFORM_RECIPIENTS),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -594,7 +612,7 @@ def test_kube_linter_scans_enabled_kind_workload_not_only_defaults(
 
 
 def _trivy_scan(
-    directory: Path,
+    directory: Path, *helm_values: str
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     executable = _tool_binary("trivy")
     assert not (ROOT / ".trivyignore.yaml").exists()
@@ -618,7 +636,15 @@ def _trivy_scan(
         "json",
     ]
     result = subprocess.run(
-        [*command, "."], cwd=directory, capture_output=True, text=True, check=False
+        [
+            *command,
+            *(arg for path in helm_values for arg in ("--helm-values", path)),
+            ".",
+        ],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode in {0, 1}, result.stdout + result.stderr
     assert result.stdout.strip().startswith("{"), result.stdout + result.stderr
@@ -633,6 +659,10 @@ def _trivy_failures(report: dict[str, Any]) -> set[tuple[str, str]]:
         for finding in (item.get("Misconfigurations") or ())
         if finding["Status"] == "FAIL"
     }
+
+
+PLATFORM_RECIPIENTS = "ci/test-recipient-values.yaml"
+CHECKOV_PLATFORM_VARS = ("--var-file", f"charts/platform/{PLATFORM_RECIPIENTS}")
 
 
 def _copy_chart(directory: Path, name: str) -> Path:
@@ -697,13 +727,50 @@ def test_trivy_platform_workloads_scanned(tmp_path: Path) -> None:
             "allowPrivilegeEscalation: false\n            privileged: true",
         )
     )
-    result, report = _trivy_scan(tmp_path)
+    result, report = _trivy_scan(tmp_path, f"charts/platform/{PLATFORM_RECIPIENTS}")
     assert result.returncode == 1, result.stdout + result.stderr
     assert any(
         item["Target"] == target and item["MisconfSummary"]["Successes"] > 0
         for item in report["Results"]
     )
     assert _trivy_failures(report) == {(target, "KSV-0017")}
+
+
+def test_scan_iac_substrate_pass_scans_substrate_templates_the_first_pass_skips(
+    tmp_path: Path,
+) -> None:
+    _copy_chart(tmp_path, "platform")
+    _copy_chart(tmp_path, "agent-substrate")
+    _, first = _trivy_scan(tmp_path, f"charts/platform/{PLATFORM_RECIPIENTS}")
+    substrate_templates = "charts/agent-substrate/templates/"
+    assert not any(
+        item["Target"].startswith(substrate_templates) for item in first["Results"]
+    )
+    separate = tmp_path / "substrate-only"
+    separate.mkdir()
+    _copy_chart(separate, "agent-substrate")
+    _, second = _trivy_scan(separate)
+    assert any(
+        item["Target"].startswith(substrate_templates)
+        and item["MisconfSummary"]["Successes"] > 0
+        for item in second["Results"]
+    )
+
+
+def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> None:
+    lines = [
+        line.strip()
+        for line in (ROOT / "Makefile").read_text().splitlines()
+        if "trivy fs" in line and "--scanners misconfig,secret" in line
+    ]
+    assert len(lines) == 2
+    assert any(
+        f"--helm-values charts/platform/{PLATFORM_RECIPIENTS}" in line for line in lines
+    )
+    assert any(
+        line.endswith("charts/agent-substrate") and "--helm-values" not in line
+        for line in lines
+    )
 
 
 def _makefile_var(name: str) -> str:
@@ -717,7 +784,7 @@ def _makefile_var(name: str) -> str:
 
 
 def _run_checkov(
-    directory: Path, framework: str, *extra_args: str
+    directory: Path, framework: str, *extra_args: str, quiet: bool = True
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     proxy_vars = {
         "http_proxy",
@@ -739,7 +806,7 @@ def _run_checkov(
             framework,
             "--config-file",
             ".checkov.yaml",
-            "--quiet",
+            *(("--quiet",) if quiet else ()),
             "--compact",
             "-o",
             "json",
@@ -764,22 +831,33 @@ def _prepare_checkov_workspace(tmp_path: Path, charts: tuple[str, ...]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("charts", "args"),
+    ("chart", "args"),
     [
         pytest.param(
-            ("platform", "agent-substrate"), ("-d", "charts"), id="default-charts"
+            "platform",
+            ("-d", "charts/platform", *CHECKOV_PLATFORM_VARS),
+            id="platform-default",
         ),
         pytest.param(
-            ("platform",),
-            ("-d", "charts/platform", "--var-file", "charts/platform/values-kind.yaml"),
+            "agent-substrate", ("-d", "charts/agent-substrate"), id="substrate"
+        ),
+        pytest.param(
+            "platform",
+            (
+                "-d",
+                "charts/platform",
+                "--var-file",
+                "charts/platform/values-kind.yaml",
+                *CHECKOV_PLATFORM_VARS,
+            ),
             id="platform-kind",
         ),
     ],
 )
 def test_checkov_helm_charts_pass_cleanly(
-    tmp_path: Path, charts: tuple[str, ...], args: tuple[str, ...]
+    tmp_path: Path, chart: str, args: tuple[str, ...]
 ) -> None:
-    _prepare_checkov_workspace(tmp_path, charts)
+    _prepare_checkov_workspace(tmp_path, (chart,))
     result, reports = _run_checkov(tmp_path, "helm", *args)
     assert result.returncode == 0, result.stdout + result.stderr
     passed = sum(report["summary"]["passed"] for report in reports)
@@ -788,6 +866,27 @@ def test_checkov_helm_charts_pass_cleanly(
     assert passed > 0
     assert failed == 0
     assert parsing_errors == 0
+    # A silently failed render would pass with nothing scanned, so the scan must name this chart's resources.
+    _, verbose = _run_checkov(tmp_path, "helm", *args, quiet=False)
+    scanned = {
+        check["resource"]
+        for report in verbose
+        for check in report.get("results", {}).get("passed_checks", ())
+    }
+    if chart == "platform":
+        assert any(
+            resource.startswith("Deployment.") and resource.endswith("-unified-api")
+            for resource in scanned
+        )
+        assert any(
+            resource.startswith("Job.") and "rustfs-bucket-init" in resource
+            for resource in scanned
+        )
+    else:
+        assert any(
+            resource.startswith("Deployment.") and resource.endswith("-ateapi")
+            for resource in scanned
+        )
 
 
 def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
@@ -797,7 +896,7 @@ def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
     assert "runAsUser: 65532" in original
     frontend_tpl.write_text(original.replace("runAsUser: 65532", "runAsUser: 1000", 1))
     violating_result, violating_reports = _run_checkov(
-        tmp_path, "helm", "-d", "charts/platform"
+        tmp_path, "helm", "-d", "charts/platform", *CHECKOV_PLATFORM_VARS
     )
     assert violating_result.returncode != 0, (
         violating_result.stdout + violating_result.stderr
@@ -1030,6 +1129,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
 
     project_paths = {
         "contracts": "libs/contracts",
+        "db": "libs/db",
         "core": "apps/core",
         "sandbox-exec": "apps/sandbox-exec",
         "ui": "apps/ui",
@@ -1046,7 +1146,14 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert {"lint", "format-check", "typecheck", "test", "build"} <= set(
         make_var("NX_CI_TARGETS")
     )
-    python_projects = ("core", "sandbox-exec", "contracts", "scripts", "repo-tests")
+    python_projects = (
+        "core",
+        "sandbox-exec",
+        "contracts",
+        "db",
+        "scripts",
+        "repo-tests",
+    )
     for name in python_projects:
         assert "ruff check" in targets[name]["lint"]["command"], name
         assert "ruff format --check" in targets[name]["format-check"]["command"], name
@@ -1069,11 +1176,13 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "apps/core/tests/unit",
         "apps/sandbox-exec/tests/unit",
         "libs/contracts/tests/unit",
+        "libs/db/tests/unit",
     }
     assert set(make_var("NX_PYTEST_PROJECTS")) == {
         "core",
         "sandbox-exec",
         "contracts",
+        "db",
         "repo-tests",
     }
     for name in make_var("NX_PYTEST_PROJECTS"):
@@ -1237,15 +1346,49 @@ def test_attestation_runs_only_after_a_scanned_push_and_never_checks_out_code() 
     for job in jobs.values():
         assert not any(fn in job["if"] for fn in STATUS_FUNCTIONS)
     assert _uses(jobs["attest"]["steps"], "actions/checkout") == []
-    (attest,) = _uses(jobs["attest"]["steps"], "actions/attest")
-    assert attest["with"] == {
+    assert _uses(jobs["attest"]["steps"], "jdx/mise-action") == []
+    assert not any("mise" in s.get("run", "") for s in jobs["attest"]["steps"])
+    build_push = _workflow("build-push.yml")["jobs"]["build-push"]
+    assert build_push["if"] == "github.event_name == 'push' && " + MAIN_REF
+
+
+def test_attest_signs_the_sbom_then_the_scan_then_the_provenance() -> None:
+    steps = _steps(_workflow("_build-scan-push.yml"), "attest")
+    subject = {
         "subject-name": "${{ inputs.image }}",
         "subject-digest": "${{ needs.push-scan.outputs.digest }}",
         "push-to-registry": True,
         "create-storage-record": False,
     }
-    build_push = _workflow("build-push.yml")["jobs"]["build-push"]
-    assert build_push["if"] == "github.event_name == 'push' && " + MAIN_REF
+    # Provenance is last: promote requires it, so it must imply the other two.
+    assert [s["with"] for s in _uses(steps, "actions/attest")] == [
+        {**subject, "sbom-path": "${{ runner.temp }}/evidence/sbom.spdx.json"},
+        {
+            **subject,
+            "predicate-type": "https://cosign.sigstore.dev/attestation/vuln/v1",
+            "predicate-path": "${{ runner.temp }}/evidence/scan.json",
+        },
+        subject,
+    ]
+
+
+def test_push_scan_uploads_the_evidence_of_the_scan_by_file_name() -> None:
+    steps = _steps(_workflow("_build-scan-push.yml"), "push-scan")
+    scan = _index(steps, lambda s: s.get("run") == "make scan-image")
+    (upload,) = _uses(steps, "actions/upload-artifact")
+    name = _index(steps, lambda s: s.get("id") == "evidence")
+    assert scan < name < steps.index(upload)
+    paths = upload["with"].pop("path").splitlines()
+    assert paths == [
+        "${{ runner.temp }}/evidence/sbom.spdx.json",
+        "${{ runner.temp }}/evidence/scan.json",
+    ]
+    assert upload["with"] == {
+        "name": "${{ steps.evidence.outputs.name }}",
+        "if-no-files-found": "error",
+        "overwrite": True,
+        "retention-days": 7,
+    }
 
 
 def test_push_scan_restores_nothing_from_any_cache() -> None:
@@ -1291,6 +1434,8 @@ def test_push_scan_builds_once_and_binds_the_image_to_its_commit() -> None:
     assert scan["env"] == {
         "IMAGE_REF": "${{ inputs.image }}@${{ steps.build.outputs.digest }}",
         "TRIVY_IMAGE_FLAGS": "--skip-db-update --skip-java-db-update",
+        "SCAN_EVIDENCE_DIR": "${{ runner.temp }}/evidence",
+        "SCAN_EVIDENCE_COMMIT": "${{ inputs.commit }}",
     }
     assert steps.index(scan) > steps.index(build)
 
@@ -1364,8 +1509,20 @@ def test_attest_validates_the_digest_before_logging_in_or_signing() -> None:
     attest = _index(
         steps, lambda s: str(s.get("uses", "")).startswith("actions/attest@")
     )
-    assert validate < login < attest
+    name = _index(steps, lambda s: s.get("id") == "evidence")
+    (download,) = _uses(steps, "actions/download-artifact")
+    check = _index(steps, lambda s: s.get("name") == EVIDENCE_CHECK)
+    assert validate == 0
+    assert validate < name < steps.index(download) < check < login < attest
     assert r"^sha256:[0-9a-f]{64}$" in steps[validate]["run"]
+    assert download["with"] == {
+        "name": "${{ steps.evidence.outputs.name }}",
+        "path": "${{ runner.temp }}/evidence",
+    }
+    assert steps[check]["env"] == {
+        "COMMIT": "${{ inputs.commit }}",
+        "IMAGE_REF": "${{ inputs.image }}@${{ needs.push-scan.outputs.digest }}",
+    }
 
 
 def _cache_steps(
@@ -1673,6 +1830,9 @@ def test_git_in_a_directory_without_a_repository_never_reaches_the_checkout() ->
 
 VALID_SHA = "0123456789abcdef0123456789abcdef01234567"
 VALID_DIGEST = "sha256:" + "ab" * 32
+VALID_IMAGE = "ghcr.io/agent-director/unified-api"
+EVIDENCE_NAME = "Name the scan evidence"
+EVIDENCE_CHECK = "Check the scan evidence"
 
 
 @pytest.mark.parametrize(
@@ -1699,6 +1859,8 @@ VALID_DIGEST = "sha256:" + "ab" * 32
             "DIGEST",
             VALID_DIGEST,
         ),
+        ("_build-scan-push.yml", "push-scan", EVIDENCE_NAME, "COMMIT", VALID_SHA),
+        ("_build-scan-push.yml", "attest", EVIDENCE_NAME, "COMMIT", VALID_SHA),
     ],
 )
 def test_attested_value_validation_scripts_reject_everything_but_one_exact_value(
@@ -1710,9 +1872,15 @@ def test_attested_value_validation_scripts_reject_everything_but_one_exact_value
     valid: str,
 ) -> None:
     step = _step_named(_workflow(workflow_name), job_name, step_name)
+    others = {"IMAGE": VALID_IMAGE} if step_name == EVIDENCE_NAME else {}
 
     def run(value: str) -> subprocess.CompletedProcess[str]:
-        return _run_step(step, tmp_path, {variable: value})
+        return _run_step(
+            step,
+            tmp_path,
+            {**others, variable: value},
+            runner_env={"GITHUB_OUTPUT": str(tmp_path / "output")},
+        )
 
     assert run(valid).returncode == 0
     for invalid in (
@@ -1727,6 +1895,177 @@ def test_attested_value_validation_scripts_reject_everything_but_one_exact_value
         result = run(invalid)
         assert result.returncode == 1, repr(invalid)
         assert result.stderr.strip(), repr(invalid)
+
+
+@pytest.mark.parametrize("job_name", ["push-scan", "attest"])
+def test_each_job_names_the_evidence_from_the_inputs(
+    tmp_path: Path, job_name: str
+) -> None:
+    step = _step_named(_workflow("_build-scan-push.yml"), job_name, EVIDENCE_NAME)
+    assert step["id"] == "evidence"
+    # Not from an output of push-scan, which ran repository code.
+    assert step["env"] == {
+        "COMMIT": "${{ inputs.commit }}",
+        "IMAGE": "${{ inputs.image }}",
+    }
+    output = tmp_path / "output"
+
+    def run(image: str) -> subprocess.CompletedProcess[str]:
+        output.write_text("", encoding="utf-8")
+        return _run_step(
+            step,
+            tmp_path,
+            {"COMMIT": VALID_SHA, "IMAGE": image},
+            runner_env={"GITHUB_OUTPUT": str(output)},
+        )
+
+    assert run(VALID_IMAGE).returncode == 0
+    assert output.read_text(encoding="utf-8") == (
+        f"name=evidence-unified-api-{VALID_SHA}\n"
+    )
+    for invalid in (
+        "",
+        "unified-api",
+        VALID_IMAGE.upper(),
+        VALID_IMAGE + "/",
+        VALID_IMAGE + ":latest",
+        VALID_IMAGE + "\nname=other",
+        "name=other\n" + VALID_IMAGE,
+    ):
+        result = run(invalid)
+        assert result.returncode == 1, repr(invalid)
+        assert result.stderr.strip(), repr(invalid)
+        assert output.read_text(encoding="utf-8") == "", repr(invalid)
+
+
+EVIDENCE_LIMIT = 16 * 1024 * 1024
+EVIDENCE_FILES = ("sbom.spdx.json", "scan.json")
+
+
+def _check_evidence(
+    tmp_path: Path, change: Callable[[Path], object] = lambda directory: None
+) -> subprocess.CompletedProcess[str]:
+    """Run the check of the attest job on good evidence that `change` has altered."""
+    directory = tmp_path / "temp/evidence"
+    directory.mkdir(parents=True)
+    ref = f"{VALID_IMAGE}@{VALID_DIGEST}"
+    # Trivy names an SPDX document after the reference it scanned.
+    sbom = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": ref}
+    scan = {"invocation": {"image": ref, "commit": VALID_SHA}}
+    for name, value in zip(EVIDENCE_FILES, (sbom, scan), strict=True):
+        (directory / name).write_text(json.dumps(value), encoding="utf-8")
+    change(directory)
+    return _run_step(
+        _step_named(_workflow("_build-scan-push.yml"), "attest", EVIDENCE_CHECK),
+        tmp_path,
+        {"COMMIT": VALID_SHA, "IMAGE_REF": ref},
+        runner_env={"RUNNER_TEMP": str(tmp_path / "temp")},
+    )
+
+
+def test_evidence_check_accepts_files_that_name_the_signed_image(
+    tmp_path: Path,
+) -> None:
+    result = _check_evidence(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", EVIDENCE_FILES)
+@pytest.mark.parametrize("kind", ["link", "dangling", "directory", "missing"])
+def test_evidence_check_refuses_anything_but_a_regular_file(
+    tmp_path: Path, name: str, kind: str
+) -> None:
+    def change(directory: Path) -> None:
+        file = directory / name
+        good = file.rename(tmp_path / "elsewhere")
+        if kind == "link":
+            file.symlink_to(good)
+        elif kind == "dangling":
+            file.symlink_to(tmp_path / "nowhere")
+        elif kind == "directory":
+            file.mkdir()
+
+    result = _check_evidence(tmp_path, change)
+    assert result.returncode == 1
+    assert f"{name} is not a regular file" in result.stderr
+
+
+@pytest.mark.parametrize("name", EVIDENCE_FILES)
+def test_evidence_check_accepts_exactly_16_mb_and_no_more(
+    tmp_path: Path, name: str
+) -> None:
+    def pad(size: int) -> Callable[[Path], object]:
+        def change(directory: Path) -> None:
+            file = directory / name
+            file.write_text(file.read_text().ljust(size), encoding="utf-8")
+
+        return change
+
+    at_limit = _check_evidence(tmp_path / "at", pad(EVIDENCE_LIMIT))
+    assert at_limit.returncode == 0, at_limit.stderr
+    over = _check_evidence(tmp_path / "over", pad(EVIDENCE_LIMIT + 1))
+    assert over.returncode == 1
+    assert f"{name} is larger than 16 MB" in over.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        *((name, None, "") for name in EVIDENCE_FILES),
+        *((name, None, "{") for name in EVIDENCE_FILES),
+        *((name, None, "[]") for name in EVIDENCE_FILES),
+        # Two documents, each valid on its own.
+        ("sbom.spdx.json", '"}', '"}{}'),
+        ("scan.json", '"}}', '"}}{}'),
+        *((name, VALID_DIGEST, "sha256:" + "cd" * 32) for name in EVIDENCE_FILES),
+        *((name, "unified-api@", "relay@") for name in EVIDENCE_FILES),
+        ("scan.json", VALID_SHA, "f" * 40),
+        ("scan.json", '"commit"', '"other"'),
+        # The attest action takes the predicate type from the version.
+        ("sbom.spdx.json", "SPDX-2.3", "SPDX-2.2"),
+        ("sbom.spdx.json", '"SPDXID"', '"other"'),
+    ],
+)
+def test_evidence_check_refuses_content_that_is_not_for_the_signed_image(
+    tmp_path: Path, name: str, old: str | None, new: str
+) -> None:
+    def change(directory: Path) -> None:
+        file = directory / name
+        good = file.read_text(encoding="utf-8")
+        bad = new if old is None else good.replace(old, new)
+        assert bad != good
+        file.write_text(bad, encoding="utf-8")
+
+    result = _check_evidence(tmp_path, change)
+    assert result.returncode == 1
+    assert f"{name} is not" in result.stderr
+
+
+@pytest.mark.parametrize("name", EVIDENCE_FILES)
+@pytest.mark.parametrize(
+    "value", [b"NaN", b"nan", b"Infinity", b"-Infinity", b"01", b"+1", b".5", b'"\xff"']
+)
+def test_evidence_check_refuses_invalid_json_that_jq_accepts(
+    tmp_path: Path, name: str, value: bytes
+) -> None:
+    def change(directory: Path) -> None:
+        file = directory / name
+        file.write_bytes(b'{"extra":' + value + b"," + file.read_bytes()[1:])
+
+    result = _check_evidence(tmp_path, change)
+    assert result.returncode == 1
+    assert f"{name} is not valid JSON" in result.stderr
+
+
+@pytest.mark.parametrize("name", EVIDENCE_FILES)
+def test_evidence_check_refuses_a_byte_order_mark(tmp_path: Path, name: str) -> None:
+    def change(directory: Path) -> None:
+        file = directory / name
+        file.write_bytes(b"\xef\xbb\xbf" + file.read_bytes())
+
+    result = _check_evidence(tmp_path, change)
+    assert result.returncode == 1
+    assert f"{name} is not valid JSON" in result.stderr
 
 
 MATRIX_ROWS = (

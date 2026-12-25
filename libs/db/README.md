@@ -1,0 +1,635 @@
+# db
+
+`agent-director-db`: the canonical PostgreSQL data model for Agent Director. This package holds the engine factory, the SQLAlchemy declarative base and shared mixins, and the test fixture that runs unit tests against a real PostgreSQL 18 server.
+
+## Boundary
+
+- Depends on `agent-director-contracts` only among first-party packages (`implicitDependencies: ["contracts"]` in `project.json`).
+- Never imports `unified_api`, `orchestrator`, `director`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
+- Base dependencies are what a runtime consumer needs (SQLAlchemy, Alembic, psycopg, Pydantic). Operational tooling lives in the `ops` extra, which the root workspace and CI install.
+- Supports Python 3.11 and later. Ids are TEXT `<prefix>-<cuid2>` values generated client-side by `agent_director_db.ids.make_id` (`cuid2==3.1.0`); the prefixes and the id pattern come from `contracts.uids`, and no column has a database default for an id.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `agent_director_db/base.py` | `Base`, the constraint naming convention, `IdText` (the column type of every id and every column that holds one: `TEXT COLLATE "C"`), and the `PrefixedIdPrimaryKey` (the prefix is `prefix_for(__tablename__)`; an `id_prefix` override must match it for a mapped table), `OwnerScoped`, `Timestamps`, `Versioned`, `Seeded`, and `ImportProvenance` mixins |
+| `agent_director_db/ids.py` | `make_id(prefix)`, the table-to-prefix mapping (`TABLE_ENTITY`, `entity_for(table)`, `prefix_for(table)`), `id_check_sql(column, prefix)` (the column is an id with that prefix), and `not_an_id_sql(column)` (the column matches no registered prefix, for slug and login columns) |
+| `agent_director_db/enums.py` | `TextEnum`: one value set that yields a `StrEnum` and a named `CHECK` |
+| `agent_director_db/engine.py` | `database_url`, `create_sync`, `create_async`, `require_head` |
+| `agent_director_db/models/` | Model registry: importing the package registers every table on `Base.metadata` |
+| `agent_director_db/models/identity.py` | `users`, `user_identities`, `projects`, `project_members`, `repo_bindings` |
+| `agent_director_db/models/catalogue.py` | The catalogue definitions, `credentials`, their join tables, `model_deployments`, `workflow_nodes` and `workflow_edges` |
+| `agent_director_db/models/bindings.py` | `BindingMixin`, one `Project<Entity>Binding` class per `project_<entity>_bindings` table, and the `BINDING_ENTITIES` registry |
+| `agent_director_db/models/spec.py` | `tasks`, `spec_artifacts`, `spec_artifact_phases`, `spec_artifact_approvals`, `phase_transitions` |
+| `agent_director_db/models/runs.py` | `runs`, `run_events` |
+| `agent_director_db/models/audit.py` | `decisions`, `audit_events` |
+| `agent_director_db/models/policy.py` | `openappa_policies`, `openappa_batteries` and their revision tables |
+| `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow`, `RunEventPayload`, `AuditDetails` |
+| `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py` (with `RUNTIME_ROLES`), and `versions/`, which holds the single baseline revision `0001_baseline` |
+| `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
+| `agent_director_db/runtime_grants.py` | The check of what each runtime role holds and of the triggers of every append-only and delete-guarded table, `RuntimeGrantsError`, `ProtectionTriggerError` and `repair_statements` |
+| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
+| `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), importable without the `ops` extra |
+| `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
+| `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
+| `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
+| `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
+| `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
+| `agent_director_db/cli.py` | The `director-db` console script |
+| `agent_director_db/SCHEMA_HEAD` | One line: the head revision id, rewritten by `director-db revision` |
+| `tests/unit/conftest.py` | PostgreSQL 18 session server, per-worker databases, and the function-scoped `fresh_db`, `migrated_db` and `scratch_db` fixtures |
+
+## Engine contract
+
+Connections are described only by libpq variables: `PGHOST` (a hostname or an absolute Unix-socket directory), `PGUSER`, and `PGDATABASE` are required; `PGPORT`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`, and `PGCONNECT_TIMEOUT` (default `10`) are optional. A network host with `PGSSLMODE` unset gets `verify-full`; socket and loopback hosts keep libpq's default. `PGCHANNELBINDING` is also read by libpq, and the chart sets it to `require` for the migrator and the workers' schema gate, so a server without SCRAM channel binding is refused (see `charts/platform/README.md`). A `DATABASE_URL` variable is refused, so a password-bearing DSN cannot be reintroduced. The password is held as a URL field that SQLAlchemy masks, and engines hide statement parameters.
+
+## Migrations and the `director-db` CLI
+
+| Command | Behaviour |
+|---|---|
+| `director-db upgrade [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Wait for the database and every runtime and probe role, take the migration lock, back up, and apply pending revisions. Default lock timeout 120 s. Default dump budget 600 s; the chart sets 180 s (`dbMigrator.dumpBudgetSeconds`) |
+| `director-db current` | Print the stored revision, or `none` |
+| `director-db check` | Exit 0 only when the schema is at head |
+| `director-db heads` | Print the revision heads; opens no database connection |
+| `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
+| `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
+
+Exit codes: `0` success, `1` error, `2` invalid arguments (argparse), `75` (`EX_TEMPFAIL`) for anything a retry can clear: the database, a role or the migration lock did not become available within `--lock-timeout`, a lock timed out (a DDL statement's included), a deadlock was detected, or the database refused or dropped the connection (`LockTimeout`, `LockConflict` and `DatabaseUnavailable`, see "Import refusals"). This holds for every command. A refused or broken connection carries no SQLSTATE, and neither does a wrong password, so a wrong password exits `75` too; the message carries the driver's reason. An error in a revision's own SQL exits `1`. The kubelet's initContainer backoff retries a `75`. `director db <args>` (the `director` CLI) exits `127` when `director-db` is not installed. The connection comes from the `PG*` variables only; the URL and the environment are never logged.
+
+The `db-migrator` image has no console scripts. It ships `/usr/local/bin/director-db`, a wrapper that runs `python -P -m agent_director_db.cli`, so the commands in this file run in the image as written. Use `director-db` rather than `python -m agent_director_db.cli`: `-P` keeps the working directory off `sys.path`, so a bundle directory cannot shadow a module, and `PYTHONPATH=/app` names the source packages.
+
+`upgrade` opens one connection for the whole run. It takes a session-level `pg_try_advisory_lock` on it and polls every 2 seconds, and the same session then runs the DDL, so losing the session rolls back the DDL together with the lock. While it waits it logs the holder's pid, user name, application name and client address (`client_addr=hidden` when the holder is a session of another role, whose address PostgreSQL does not show to this one). The wait is the first thing that happens, before any dump: a purge, an export or an import in progress holds the same key, so the migrator waits for it (see "Interactions with deploys"). The holder's own run time must fit inside the waiting migrator's `--lock-timeout` and the deploy wait budget. If the holder is a stuck session, an operator with the right to do so ends it with `SELECT pg_terminate_backend(<pid>)` (the pid is in the log line), after confirming it is not a migration in progress. The session sets `lock_timeout=10s` (a DDL statement that waits on a table lock fails fast), `statement_timeout=0` (DDL is never time-boxed) and `client_connection_check_interval=10s` (a statement ends soon after its client closed the connection). A node that is lost closes nothing, so every session that takes the lock, an import's and an export's included, also sets `tcp_keepalives_idle=30`, `tcp_keepalives_interval=10` and `tcp_keepalives_count=5`: the server then ends the session, and frees the lock, about 80 seconds after the node is gone.
+
+Under the lock it re-asserts the baseline grants and, on a database that already has a schema, checks that every append-only and delete-guarded table still has its triggers (see "A missing append-only trigger") and that every runtime role and the probe role hold the privileges the baseline gives them (see "A recreated runtime role"), judged by the revisions the database holds (see "Rules and revisions"), then decides between three cases:
+
+- **Fresh install** (no `alembic_version`, and `public` holds only extension members): no backup, apply the whole chain.
+- **Up to date**: nothing to apply.
+- **Pending revisions** on a managed schema: call the backup hook with `(from, to)` first, and abort if it raises. `upgrade` passes a `LazyBackupHook` that builds the real backup (see below) only at this point; there is no flag to skip it.
+
+An `alembic_version` table that is missing or empty beside objects that no revision created (a table, view, sequence, function or type that is not an extension member) is refused with `UnmanagedSchemaError` (exit 1) rather than migrated without a backup. Extension members are recognised through `pg_depend`, which covers Spilo's `pg_stat_statements`, `pg_stat_kcache` and `set_user`.
+
+A database whose stored revision is not in this image's chain is refused with `SchemaAheadError` (exit 1) before anything changes: the image is older than the schema, and the message names the stored revision and this image's head. Roll forward to the release that wrote that revision, or restore. `director-db check` prints the same refusal. An id from a squashed or unknown history is refused the same way, so a kind or development database created before the baseline was edited in place must be recreated.
+
+Alembic runs on the same connection, one transaction per revision, so a failing revision leaves the earlier ones committed. The grants that a filtered restore loses are re-asserted on every run, up-to-date runs included, both before Alembic starts and after it finishes, so a function that a revision creates is never born executable by `PUBLIC`. They are:
+
+- `CONNECT` and `TEMPORARY` on the database are revoked from `PUBLIC`. `CONNECT` is granted to the owner, every runtime role and the probe role, and `TEMPORARY` to nobody but the owner, so a role of the cluster that the list does not name cannot connect or create temporary objects.
+- `TEMPORARY` on the database is also revoked from every runtime role and the probe role by name, so a grant to one of them does not survive a run. A role that does not exist is skipped.
+- No `CREATE` on `public` for `PUBLIC` or, by name, for any runtime role or the probe role, and `USAGE` on it for every runtime role and the probe role.
+- No default `EXECUTE` on new functions for `PUBLIC`.
+- `SELECT` on `alembic_version` for every runtime role and the probe role.
+
+After the upgrade the runner also confirms the lock is still held by its session, checks the stored revision and checks the triggers and the roles again, now by every rule of the image.
+
+**A recreated runtime role.** A runtime role that was dropped together with what it owns (`DROP OWNED BY`, `DROP ROLE`) and created again keeps its name and gets `CONNECT` back from the list above, but has lost everything else: its default privileges and every table, sequence, column and function privilege. The runner does not repair this, because a blanket `GRANT ... ON ALL TABLES` would undo the `REVOKE` of an append-only table and its column grants. It checks instead, on every run that finds a schema, before the backup and before any revision, and again before it reports success (`FRESH_INSTALL`, `UP_TO_DATE` or `UPGRADED`). For each role in `RUNTIME_ROLES` it compares what the role holds by name (not through membership or `PUBLIC`) with what the baseline gives it, read from the constants in `migrations/helpers.py` that the baseline grants with:
+
+- the default privileges of the owner in `public`: `SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT` on sequences;
+- the privileges on every table, view and sequence the owner owns: the table privileges above, minus `UPDATE, DELETE, TRUNCATE` on an append-only table and minus `DELETE, TRUNCATE` on a delete-guarded one (the tables in `APPEND_ONLY_TABLES` and `DELETE_GUARDED_TABLES` in `migrations/helpers.py`, whichever triggers they have, plus any table that carries the trigger a helper creates), `SELECT` only on a view and on `alembic_version`, and no other privilege on any of them;
+- the column `UPDATE` privileges of an append-only table that allows one (`APPEND_ONLY_UPDATE_COLUMNS`);
+- `EXECUTE` on the CHECK functions and on no other function the owner owns.
+
+The baseline gives no privilege `WITH GRANT OPTION`, so a grant option on any of these is a difference too. The probe role is compared in the same way, because every worker holds its credential: it holds `SELECT` on `alembic_version` and no other table, view, sequence, column, function or default privilege.
+
+**What the check covers.** For every runtime role and the probe role, the compared privileges are the default privileges of the owner in `public`, the privileges on tables, views and sequences, every column privilege, and function `EXECUTE`, each granted to the role by name, and the grant option of each. Together with the append-only triggers (see "A missing append-only trigger") that is the whole check. Four things are outside it: a grant to `PUBLIC` on a platform object (for example `UPDATE` on `audit_events`), a privilege the role inherits through membership of another role, a materialized view, and a default `EXECUTE` grant on functions. `TEMPORARY` on the database and `CREATE` on `public` are not compared either; the runner revokes them from every runtime role and the probe role on every run instead. A grant option on `CONNECT` or on schema `USAGE` is not looked for. In the cases above the append-only triggers still reject `UPDATE`, `DELETE` and `TRUNCATE` on the append-only tables, so the guarantee there rests on the triggers, not on the privilege check. The trigger check confirms only that each protected trigger exists under its name and is enabled; it does not compare the trigger's events, timing or `WHEN` clause, or the body of its guard function. The owner role is trusted here, as it is for every other DDL: whoever holds its credential can replace a trigger or a guard function and the check still passes.
+
+A difference, a missing privilege or an extra one, is refused with `RuntimeGrantsError` (exit 1, like `SchemaAheadError`). The message names the role and the kinds of difference with a count of objects, for example `role 'platform_app': default privileges on tables (1 differ), table, view and sequence privileges (<n> differ)`, and never a value. The `db-migrate` initContainer then exits non-zero, `unified-api` stays down and nothing was changed. To recover, print the statements that remove the differences, review them, run them as the owner, print them again until nothing is left (a revoked grant option also takes what the role had passed on), and let the next run confirm. `repair_statements` names only the objects that differ, so an append-only table never gets back a privilege it was not meant to have. Its statements, run once and in order, leave no difference: PostgreSQL applies `REVOKE UPDATE ON TABLE` to the column privileges as well, so the expected ones are granted again right after it, and a privilege held with a grant option is revoked with `CASCADE`, which also takes it from whoever the role passed it on to:
+
+```sh
+kubectl exec -n <ns> db-oneoff -- python -P -c '
+import os
+from agent_director_db.engine import create_sync
+from agent_director_db.runtime_grants import repair_statements
+engine = create_sync(os.environ)
+with engine.connect() as connection:
+    for statement in repair_statements(connection):
+        print(statement + ";")
+' > repair.sql
+kubectl exec -i -n <ns> db-oneoff -- psql -v ON_ERROR_STOP=1 --single-transaction -f - < repair.sql
+```
+
+The pod is the owner's one-off pod of "Running commands in the cluster" (`PGUSER` is the owner). Read `repair.sql` before the second command. Then delete the pod and let the migrator run again, or run `director-db upgrade`: the runner re-asserts the baseline grants (`CONNECT`, schema `USAGE`, `alembic_version`) first and reports `UP_TO_DATE` once the check passes. A database restored with `pg_restore` keeps these privileges, because the dump carries them; the restore drill checks that.
+
+**A missing append-only trigger.** The privileges keep a runtime role from asking for an `UPDATE`, `DELETE` or `TRUNCATE` on an append-only table; the triggers refuse the rest, and they are the only guard against the owner role and against a privilege that comes through `PUBLIC` or membership. `APPEND_ONLY_TABLES` and `DELETE_GUARDED_TABLES` in `migrations/helpers.py` list every such table. On every run that finds a schema, before the backup and before any revision, and again before it reports success, the runner checks that each listed table has the row trigger and the `TRUNCATE` trigger the helper creates (`protection_triggers`) and that both fire in an ordinary session (enabled, or enabled always). A trigger that is missing, disabled, or enabled for replica sessions only is refused with `ProtectionTriggerError`, a `RuntimeGrantsError` (exit 1). The message names the table, the trigger and whether it is missing or disabled, never a value; the same run is refused even when no runtime role holds an extra privilege. A listed table is judged append-only whichever triggers it has, so the grants a runtime role holds on it are still compared with the append-only set, and a role that was granted `UPDATE` or `DELETE` after the trigger was dropped is reported too.
+
+Only the owner or a superuser can drop or disable a trigger, so treat the refusal as a sign that something with that right changed the database: find out who did it and whether rows of the table were rewritten or deleted (compare with the last backup) before restoring the trigger. Then recover as for a recreated role. `repair_statements` prints a `CREATE TRIGGER` for each missing trigger (calling the table's own guard function when the table allows a column update) or an `ALTER TABLE ... ENABLE TRIGGER` for each disabled one, followed by the `GRANT` and `REVOKE` statements that remove any privilege difference. Run the same two `kubectl exec` commands as above, read `repair.sql` between them, and run the upgrade again; the run reports `UP_TO_DATE` once the check passes. A revision that makes a table append-only or delete-guarded adds it to the list in the same change (see `CONTRIBUTING.md`).
+
+**Rules and revisions.** Every entry of `RUNTIME_ROLES`, `APPEND_ONLY_TABLES`, `DELETE_GUARDED_TABLES` and `APPEND_ONLY_UPDATE_COLUMNS` names the revision that introduced it. Before the backup and the DDL the database is judged by the entries of the revisions it holds (the stored one and those before it), so a release may add a runtime role, make an existing table append-only or add an updatable column without being refused on every existing database, while a database that drifted from its own rules still is. After the DDL every entry applies. `repair_statements` prints for the revisions the database holds. A role that is new in a release must exist before the upgrade starts, as every role must: the runner waits for it and exits 75, and gives it `CONNECT`, schema `USAGE` and `SELECT` on `alembic_version` before its revision grants the rest.
+
+Every revision is forward-only: `downgrade()` raises. The only rollback is restoring the pre-migration dump. The migrator must reach PostgreSQL directly, not through a transaction-mode pooler, because session-level advisory locks do not survive one.
+
+Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`. The runtime roles are the `RUNTIME_ROLES` list in `migrations/helpers.py` (today only the app role). Every listed role receives what the app role receives, every `REVOKE` names every listed role, and the runner waits for each of them, re-asserts their database, schema and `alembic_version` grants and revokes `TEMPORARY` and schema `CREATE` from them on every run (which also covers a database restored from a dump) and refuses a role whose other privileges differ from the baseline's (see "A recreated runtime role"). It also refuses an append-only or delete-guarded table whose triggers are missing or disabled (see "A missing append-only trigger").
+
+**The baseline.** The schema is one revision, `0001_baseline`, built from one function per section (roles and privileges, identity, catalogue, spec, runs and audit, risk, OpenAPPA and the purge functions); the section headings below follow it. Until the first release the baseline is edited in place, and a database built from an earlier edit must be recreated. From the first release every revision is forward-only (see `CONTRIBUTING.md`).
+
+**Failed migration.** Each revision commits on its own, so a revision that fails halfway leaves the earlier ones applied and the failed one rolled back, and the `db-migrate` initContainer exits non-zero. The kubelet restarts it with backoff, and every restart retries the same revision. To recover:
+
+1. Copy the backup line off-cluster first. The line `backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>` is printed on stdout right after the upload, before any DDL, and is also written to the container's termination message, so it survives the failure: `kubectl logs <pod> -c db-migrate`, or `kubectl describe pod <pod>` (the `db-migrate` state's message). It is the only record of the object key and both digests (the writer identity cannot list or read the bucket), and deleting the pod, which scaling the Deployment to 0 does, deletes the logs and the message with it. A pod reuses its first dump for every restart (see "Pre-migration backup"), so a stuck migration uploads one object per pod, and the earlier dump is the correct restore point after a partial apply.
+2. Then scale `unified-api` to 0 to stop the retries (the workers keep their last state and report not ready if the head changed).
+3. Prefer fixing forward: ship a corrected release whose revision applies cleanly from the state the failed one left, and deploy it. Nothing in the failed revision's transaction was kept, so the database is at the last revision that committed.
+4. Restore only when a revision committed bad data or a bad schema that a corrected release cannot repair. Follow "Restore (the only rollback)".
+
+**Workers and the schema gate.** The workers' gate applies at startup only. A worker starts polling Temporal once `alembic_version` equals the head recorded in its image; after that, a head change only makes it report not ready (expand-only migrations keep it compatible, so a running worker is not broken by one). When the two differ the worker logs `schema revision mismatch: the database is at <stored>, expected <expected>`, once for each change. Workers hold only the probe credential, which can read `alembic_version` and nothing else, and write nothing today. Continuous gating or a worker scale-down around migrations, the decision on the identity workers use for writes (app-role workers with the gate reading `alembic_version` as the app role, or a second prefixed Postgres mapping), and gating the workers on a first-run restore having finished are all open until the first change in which workers write to the database.
+
+**Interactions with deploys.** A purge, an export and an import all take the migration lock, so each one blocks a deploy while it runs and a deploy blocks each of them:
+
+- `director-db import --apply` (a definitions or records import, and the first-run restore) holds the lock exclusively for its apply transaction.
+- `director-db export` holds it in shared mode for its whole run, and each purge function takes it in shared mode as its first statement (`pg_advisory_xact_lock_shared`). Shared holders run together, and each excludes the migrator and an apply.
+- The migrator's exclusive try-lock polls for `--lock-timeout` seconds. If one of these is still running, `db-migrate` exits 75 and `unified-api` stays down until the kubelet's retry finds the lock free, so do not deploy during an export, an import or a purge.
+- In the other direction an export waits for a running migration or import for `--lock-timeout` seconds and exits 75 on expiry, and a purge waits for them for as long as the caller's `lock_timeout` allows and then fails with `55P03`. A dry run takes no lock: it only needs the schema at head, which it checks.
+- There is no probe for this in `deploy.sh`: it has no database credential, and a credential on the host would widen the trust boundary. A guard that refuses a deploy while one of these runs belongs to in-cluster admin import and export Jobs, which would be the first callers that run them in the cluster.
+
+## Running commands in the cluster
+
+Export, import, a purge and a restore run from a one-off pod built from the `db-migrator` image, with the connection described only by `PG*` variables. The image's entrypoint is `python -P -m agent_director_db.cli`, so the pod overrides `command` with `sleep` and each step runs through `kubectl exec`, where `director-db`, `psql`, `pg_restore` and `python` are on the `PATH`. `<release>` is the Helm release, `<ns>` its namespace and `<fullname>` the chart's resource-name prefix (see the chart README). Take the image reference from the running migrator: `kubectl get deployment -n <ns> <unified-api deployment> -o jsonpath='{.spec.template.spec.initContainers[0].image}'`.
+
+| Purpose | Secret (keys `username`, `password`) | `PGDATABASE` |
+|---|---|---|
+| Export and import (the application role, `database.appUser`) | `platform-app.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
+| Purge and restore (the owner) | `platform.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
+| Dropping and creating the database (the cluster superuser) | `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (the operator's own `postgres` user; confirm with `kubectl get secret -n <ns>`) | `postgres` |
+
+The Secret name is `<role>.<release>-db.credentials.postgresql.acid.zalan.do` with underscores in the role name written as hyphens. Put `username` in `PGUSER` and `password` in `PGPASSWORD` with `secretKeyRef`, never in the manifest. The pod needs the release instance label, because the RustFS NetworkPolicy admits only pods of the release.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-oneoff
+  labels:
+    app.kubernetes.io/instance: <release>
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: one-off
+      image: <the db-migrator image reference>
+      command: ["sleep", "3600"]
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      env:
+        - {name: PGHOST, value: "<release>-db.<ns>.svc.cluster.local"}
+        - {name: PGPORT, value: "5432"}
+        - {name: PGDATABASE, value: platform}
+        - {name: PGSSLMODE, value: verify-full}
+        - {name: PGCHANNELBINDING, value: require}
+        - {name: PGSSLROOTCERT, value: /etc/db-trust/ca.crt}
+        - name: PGUSER
+          valueFrom: {secretKeyRef: {name: "<secret from the table>", key: username}}
+        - name: PGPASSWORD
+          valueFrom: {secretKeyRef: {name: "<secret from the table>", key: password}}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: tmp, mountPath: /tmp}
+        - {name: db-trust, mountPath: /etc/db-trust, readOnly: true}
+  volumes:
+    - {name: work, emptyDir: {}}
+    - {name: tmp, emptyDir: {}}
+    - name: db-trust
+      configMap:
+        name: <release>-db-trust
+        items: [{key: ca.crt, path: ca.crt}]
+```
+
+The database host must be the Service name above: `verify-full` checks the server certificate against the host name, so a `kubectl port-forward` to `127.0.0.1` does not match the certificate and is not supported for these commands. The trust ConfigMap key is `ca.crt` (`service-ca.crt` with `global.tls.useOcpServingCert`). `PGPORT` is `database.port` (5432 by default).
+
+For the RustFS root key (fetching a dump, see "Restore") add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `<fullname>-rustfs-auth` Secret (keys `accessKey` and `secretKey`), `AWS_CA_BUNDLE=/etc/rustfs-ca/ca.crt`, and a read-only mount of the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, or `service-ca.crt` with `global.tls.useOcpServingCert`; path `ca.crt`) at `/etc/rustfs-ca`. The endpoint is the `DB_BACKUP_S3_ENDPOINT` value on the `db-migrate` initContainer.
+
+The examples name the pod `db-oneoff`; the restore steps use one pod per credential (`db-rustfs`, `db-super`, `db-owner`), so change `metadata.name` to match. Create the pod with `kubectl apply -n <ns> -f -`, wait for it to be Ready, and delete it when done (`kubectl delete pod -n <ns> db-oneoff`): it holds a credential. Move files with `kubectl exec`, which needs nothing but `sh` and `cat` in the image:
+
+```sh
+kubectl exec -i -n <ns> db-oneoff -- sh -c 'cat > /work/FILE' < FILE
+kubectl exec -n <ns> db-oneoff -- cat /work/FILE > FILE
+```
+
+**Export and import.** Use the application role. The trusted-keys file is a regular file owned by the invoking user (the pod's user, since the `exec` creates it) with no group or other write bit.
+
+```sh
+kubectl exec -n <ns> db-oneoff -- director-db export --out /work/bundle
+kubectl exec -n <ns> db-oneoff -- cat /work/bundle/manifest.yaml > manifest.yaml
+ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml
+kubectl exec -i -n <ns> db-oneoff -- sh -c 'cat > /work/bundle/manifest.yaml.sig' < manifest.yaml.sig
+kubectl exec -n <ns> db-oneoff -- director-db pack --dir /work/bundle --tar /work/bundle.tar.gz
+kubectl exec -n <ns> db-oneoff -- cat /work/bundle.tar.gz > bundle.tar.gz
+```
+
+Add `--include-records --i-understand-records-contain-sensitive-data` to the export for a records bundle. To import into the same or another platform, copy `bundle.tar.gz` and a `trusted_keys` file (`authorized_keys` lines) into that platform's pod the same way, then run `director-db import --tar /work/bundle.tar.gz --trusted-keys /work/trusted_keys` for the dry run, and the same command with `--apply` (and `--allow-role-grants --role-grants-sha256 <hash>` when the dry run lists grants) to write. Both sides must run the same release. A records bundle can instead be read in the pod with `director-db import --offline` (no database).
+
+**Purge.** No operator entry point calls the purge functions today: they are granted to nobody but the owner, and the artifact reaper is the first intended caller. An owner can run one by hand, with the owner pod above and a caller-made audit id:
+
+```sh
+kubectl exec -n <ns> db-oneoff -- python -c 'from agent_director_db.ids import make_id; print(make_id("audit"))'
+kubectl exec -n <ns> db-oneoff -- psql -v ON_ERROR_STOP=1 -c "SELECT agent_director_purge_project('<project id>', '<reason>', '<audit id>')"
+```
+
+The project must be archived. First stop everything that writes to the project (a purge and a writer can deadlock, and the purge is the likely victim). The call is one transaction: if it fails with `deadlock detected` (`40P01`), or `lock timeout` (`55P03`) while a migration or import holds the lock, nothing was deleted and the same command, with the same audit id, can be run again. Do not deploy while it runs.
+
+## Pre-migration backup
+
+Before pending revisions touch a managed schema, `upgrade` takes a verified dump, encrypts it on the node, and uploads it to a write-only bucket. The backup prints its receipt line, `backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>`, to stdout and to the container's termination message as soon as the upload succeeds, before any DDL runs, so a failed migration still shows it (`kubectl logs`, `kubectl describe`). `upgrade` then prints the usual `outcome=` line and one summary line: `migrated <from> -> <to>; backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>`, or `fresh install; no backup`, or `up to date`. Copy the line off-cluster: the restore procedure needs the object key and both digests.
+
+| Variable | Meaning |
+|---|---|
+| `DB_BACKUP_S3_ENDPOINT` | `https://` endpoint of the object store, with no credentials, path, query or fragment |
+| `AWS_CA_BUNDLE` | Absolute path of the mounted trust bundle; the client always verifies TLS against it |
+| `DB_BACKUP_AGE_RECIPIENTS` | Comma- or newline-separated `age1…` X25519 recipients; at least one, and keep at least two (operator and recovery) |
+| `DB_BACKUP_BUCKET` | S3 bucket name (3 to 63 characters) |
+| `DB_BACKUP_SCRATCH_DIR` | Absolute, existing, writable directory (the pod's `emptyDir`) |
+| `DB_BACKUP_SCRATCH_LIMIT_BYTES` | Optional. The scratch volume's size limit in bytes, a positive integer; the chart sets it from `dbMigrator.scratchSizeLimit`. Without it the free space of the scratch directory is the limit |
+| `DB_BACKUP_REUSE_POD_RECEIPT` | Optional, `1` to reuse this pod's earlier backup for the same target revision. The chart sets it on `db-migrate`; the CLI never does |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | The PutObject-only writer identity; region defaults to `us-east-1` |
+
+A missing variable names itself and exits 1 before any DDL. The `PG*` variables reach `pg_dump` and `pg_restore` through an allowlist of `PATH` and `PG*` only, with the same `verify-full` default for non-local hosts as the engine; the password never appears in argv.
+
+The budget clock starts when the backup starts. The first thing it does is to remove the `backup-<id>` directories that killed runs left in the scratch directory, so their plaintext dumps are gone even when this run is then refused, and do not count against its space. Next is the reuse check: if this pod already holds a receipt for the same target revision and reuse is on, the migrator logs `reusing backup taken at <time> key=<key>`, prints the receipt line again and migrates against that dump, and the preflight and the sequence below are skipped. Otherwise a preflight, inside the budget, checks the `pg_dump` version and sums the sizes of the `public` tables and materialized views; a total above the scratch limit refuses with `BackupPreflightError` (exit 1, before any DDL) and names `dbMigrator.scratchSizeLimit`.
+
+The sequence is fixed:
+
+1. Compare `pg_dump --version` with the server's major version; an older client refuses.
+2. Create a fresh `0700` `backup-<id>` directory in the scratch directory.
+3. `pg_dump --format=custom --schema=public --compress=zstd:3` (the file is `0600`), so Spilo's helper schemas never enter the dump. A test fails if any non-extension `platform` object exists outside `public` or any large object exists. The dump is snapshot-consistent and runs while the advisory lock is held and the API is stopped by `Recreate`.
+4. `pg_restore --list` must exit 0 and list `public.alembic_version`; nothing that fails is ever encrypted or uploaded.
+5. Encrypt with age, then unlink the plaintext at once. Plaintext exists on node disk only briefly.
+6. Upload with a single `PutObject` of the open file (up to three attempts, all inside the budget): `ChecksumSHA256` and `Content-MD5` come from the same read pass, and success requires the server to echo the SHA-256 we sent. A bare 2xx is never trusted. Every backup uses a fresh key, `<database>/<from>_to_<to>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`.
+7. Print the receipt line (stdout and termination message) and write `receipt.json` (`0600`: revisions, key, digests, time) directly in the scratch directory, outside the `backup-<id>` directories that the stale cleanup removes. The scratch `emptyDir` survives container restarts and ends with the pod.
+8. Remove the per-run directory, whatever happened.
+
+**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each subprocess and the upload get only the time that is left; encryption cannot be interrupted, so the budget is checked when it finishes. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails after an equal share of the time left (a third for the first of three attempts), so a retry still has time. An attempt that has already sent its whole body cannot be stopped: the server can still store that object after the backup has failed, which leaves an encrypted object that no receipt names (the writer cannot delete it; the bucket lifecycle rule expires it). An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump, plus what encryption adds (a header of a few KiB and 16 bytes for each 64 KiB): a default install supports a dump of just under 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
+
+**Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
+
+**Reuse by another database.** `PgDumpBackup` is specific to the `platform` database: it verifies a dump by finding `public.alembic_version` in it. Reusing it for another database needs a database-generic entry point (a verification that does not need `alembic_version`, and keys under that database's own prefix), which the Vikunja database tooling owns and will build against the merged code. It must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
+
+### Keys
+
+Generate each identity off-cluster with `age-keygen -pq=false` (the post-quantum `age1pq1…` form is rejected) and keep the private key out of the cluster. Rotating recipients affects only future dumps. If every identity is lost, existing dumps cannot be restored.
+
+### Restore (the only rollback)
+
+Never run `pg_restore --clean` over the live database: it removes only what the dump contains, leaves newer objects behind, and the next `upgrade` then fails with "already exists". Never `DROP SCHEMA public CASCADE`: that would drop Spilo's extension objects. Restore into a recreated database instead:
+
+The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is the platform namespace). `pg_restore` and `psql` run in that pod, because the `db-migrator` image carries PostgreSQL 18 clients and a workstation may not. The image has no `age` binary and the private identity stays off the cluster, so decryption runs on the operator's workstation.
+
+1. Fetch the encrypted object by the key in the receipt line. The backup writer can only `PutObject`, so read it with the RustFS root key: start a one-off pod with the RustFS variant of the recipe (the root key from the `<fullname>-rustfs-auth` Secret, keys `accessKey` and `secretKey`, as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; the CA from the `<fullname>-rustfs-trust` ConfigMap as `AWS_CA_BUNDLE`), then download from the endpoint that the `db-migrate` initContainer uses (`DB_BACKUP_S3_ENDPOINT`) and copy the file out:
+
+   ```sh
+   kubectl exec -n <ns> db-rustfs -- python -c '
+   import sys
+   import boto3
+   from botocore.config import Config
+   endpoint, bucket, key = sys.argv[1:4]
+   client = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                         config=Config(s3={"addressing_style": "path"}))
+   client.download_file(bucket, key, "/work/restore.dump.age")
+   ' <endpoint> <bucket> <key>
+   kubectl exec -n <ns> db-rustfs -- cat /work/restore.dump.age > restore.dump.age
+   kubectl delete pod -n <ns> db-rustfs
+   ```
+
+2. Decrypt on the workstation to a file, never a pipe: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status, then check `sha256(restore.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the receipt line.
+3. Stop writers: scale `unified-api` and the workers to 0.
+4. As the cluster superuser run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The superuser credential is the Zalando `postgres` user's Secret, `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (keys `username` and `password`; confirm the name with `kubectl get secret -n <ns>`). Start a one-off pod with that Secret and `PGDATABASE=postgres`, then run `kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE platform WITH (FORCE)' -c 'CREATE DATABASE platform OWNER platform'` and delete the pod. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
+5. As the owner (Secret `platform.<release>-db.credentials.postgresql.acid.zalan.do`, `PGDATABASE=platform`, no `--role`), copy the dump into a one-off pod, filter the archive and restore it. Do not pass `--no-privileges`; the dump carries the table and schema grants.
+
+   ```sh
+   kubectl exec -i -n <ns> db-owner -- sh -c 'cat > /work/restore.dump' < restore.dump
+   kubectl exec -n <ns> db-owner -- sh -c "pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list"
+   kubectl exec -n <ns> db-owner -- pg_restore -L /work/restore.list --no-owner --exit-on-error -d platform /work/restore.dump
+   kubectl delete pod -n <ns> db-owner
+   ```
+
+6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default `EXECUTE` revoke. The table and default privileges of the runtime roles come from the dump, and the runner checks them before it applies any revision newer than the dump.
+
+`libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump, and checks that a function the newer revision creates is executable by neither `PUBLIC` nor the probe role.
+
+## Identity schema
+
+The baseline's identity section creates five tables. Every id is a TEXT `<prefix>-<cuid2>` with a named `id_format` CHECK built from the registry.
+
+| Table | Purpose |
+|---|---|
+| `users` | The owner principal: `login` (unique, lowercase, not empty, no whitespace at either end, no `/`, never id-shaped), `display_name`, `is_active`, `is_break_glass`, `platform_role` (`admin`, `operator` or `viewer`, default `viewer`) |
+| `user_identities` | One external identity per `(surface, tailnet, external_id)`, mapped to a platform user. `owner_id` is the owning principal and `user_id` the mapped user, and the two are independent: several identities of different users can sit under one owner, so no CHECK ties them. A `tailscale` identity needs a `tailnet` in normal form (lowercase, non-empty, no whitespace, no trailing dot) and no other surface may have one. `cli` and `tailscale` external ids are lowercase |
+| `projects` | Unique `slug` per owner; `state` and `archived_at` agree; `validation_pipeline` is a JSONB array of `{"command": str}` in execution order; four auto-advance flags and no publish flag |
+| `project_members` | Composite key `(project_id, user_id)` and a `role` (`admin`, `member`, `observer`); no id |
+| `repo_bindings` | An ordered set per project: unique `(project_id, slug)` and a deferred unique `(project_id, position)`, so positions can be swapped in one transaction |
+
+**Owner scoping.** Every row carries `owner_id` (`NOT NULL`, references `users.id`) except `users`, which is the owner principal. A project reference is the composite foreign key `(owner_id, project_id)` to `projects (owner_id, id)`, so a row can never point at another tenant's project. Foreign keys to `projects` and `users` are `ON DELETE RESTRICT`.
+
+**Id-shaped text is refused.** `users.login` and every slug column carry a CHECK that refuses `<registered prefix>-<24-character cuid2 body>`, so a human name can never be mistaken for an id. The CHECK is frozen as a literal in the baseline; registering a prefix later needs it rewritten (in place before the first release, in a forward revision after), and `test_catalog_matches_models` fails until it is.
+
+**A login holds no slash.** `<owner login>/<slug>` names a project on the command line and in a bundle's manifest. The CHECK `ck_users_login_format`, the ORM rule (`register_login`) and the bundle model refuse the same values.
+
+**`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
+
+## Catalogue schema
+
+The baseline's catalogue section creates the catalogue definitions and the per-entity project bindings (a definition is owned by a user and never carries a `project_id`; a binding row makes it available to a project).
+
+| Table | Purpose |
+|---|---|
+| `integrations`, `logical_models`, `instruction_profiles`, `variants`, `agents`, `blocks`, `workflows` | Definitions: `slug` (unique per owner, never id-shaped), `name`, `description`, `is_global`, `overrides_id`, versioning, seed and import columns. The enums (`IntegrationKind`, `InstructionCategory`, `BlockKind`, `WorkflowNodeKind`, `TransportKind`) are re-exported from `contracts.enums` |
+| `credentials` | Metadata only, scoped `global` or `project` (`id`, `scope`, `project_id` and `integration_id` are immutable). `integration_id`, when set, names the one integration the credential was made for. `secret_name` is `GENERATED ALWAYS AS (id) STORED`, the name of the Kubernetes Secret, and cannot be written. No column holds secret bytes |
+| `model_deployments` | The ordered deployments of a logical model: `provider`, `upstream_model`, an https `api_base`, `query_params` (only with `api_base`), `extra_body` and an optional global credential |
+| `agent_instruction_profiles`, `agent_variants`, `block_integration_requirements`, `workflow_nodes`, `workflow_edges` | Ordered or required references. The first three are composite-key join tables with no id; an edge cannot join nodes of two workflows |
+| `project_<entity>_bindings` (one per `BINDING_ENTITIES` entry) | One table per entity, each listed in `BINDING_ENTITIES` and importable as `Project<Entity>Binding` from `models/bindings.py`: `auto_created`, a guarded `config`, and `UNIQUE (project_id, <entity>_id)`. An integration binding also carries an optional `credential_id` |
+
+**Override rule.** A definition may override a global definition of the same name (`overrides_id`). Triggers keep the rule true under concurrency: the target must be global with the same name, an overridden definition cannot change its `name` or `is_global`, and a project cannot bind two different overrides of one global. Each locks the target row before its dependants. A binding needs its definition to exist first (`23503`), and the `id` of a definition never changes, so neither the order of writes within a statement nor an exchange of ids gets around the rule.
+
+**Credential scope.** An integration binding may use a global credential or a project credential of its own project; a model deployment may use only a global credential, because a logical model is shared across projects. The credential must exist first (`23503`), also when one statement writes both.
+
+**Credential and integration.** A credential with an `integration_id` may be bound only to that integration; one without stays usable anywhere in its scope. An override is a different integration here, in both directions: it has its own transport, so a credential made for the global definition would be sent to the address the override names. An override that needs a secret gets a credential of its own, or one without an integration. Both sides are closed on `UPDATE`: the binding is checked again when its integration or credential changes, and a credential's `integration_id` is immutable. The rule covers integration bindings; a model deployment is not checked against `integration_id`.
+
+**Minimum children.** A logical model needs one deployment and a workflow one node. A CHECK cannot count rows, so deferred constraint triggers (`make_min_children`) check at commit: a parent inserted with its children, every child replaced in one transaction, and a parent deleted with its children all pass. The check finds the parent by its id at commit, which is one reason that id is immutable. Fixtures must insert a deployment or node with each parent.
+
+**Limits.** Every contracts cap, minimum and URL rule has a database counterpart: non-blank names and bodies, length caps (256, 2048, 4096 and 65536 characters), `blocks.command` through the `agent_director_command_ok(jsonb)` CHECK function (1 to 64 elements, a non-blank first element, 4096 characters each; `create_check_function` also grants it to the app role), endpoint URLs on `api_base` and `integrations.transport ->> 'url'`, and the slug and not-an-id CHECKs on every slug column and on `workflow_nodes.node_key`. Limits inside JSONB (tool names, `query_params`, the transport's `command`) are enforced by `validate_row`. The URL patterns come from `contracts.definitions` and the other limits are literals, so the boundary test (`test_models_catalogue.py`), which runs each value through the database and the contracts model, is their drift guard. The baseline holds every pattern as a literal.
+
+### Write-time validation
+
+`models/config_schemas.py` registers a validator for each JSONB column (`register_config_schema`, `register_row_schema`) and a rule for text columns (`register_slug`, `register_login`, `register_text_rule`). `validate_row(model, values)` applies them and returns the row with each JSONB value in canonical form (`TypeAdapter.dump_python(value, mode="json", by_alias=True)`). A mapper listener calls it for ORM writes. A Core or bulk writer must call it before the first statement: only the ORM listener runs on its own.
+
+- The `clone_url` and not-an-id rules also run in Python, so a rejected value never reaches PostgreSQL.
+- **Catalogue validators.** `IntegrationTransport`, `BlockContract` and `ToolScope` come from `contracts.definitions` and also reject credential-shaped values. `workflow_nodes.parameter_overrides` is a `JsonPassthrough`. `model_deployments` is validated as a whole row (`DeploymentRow`, with `provider`, `upstream_model`, `api_base` and `cache_enabled` as inputs) so that `query_params` needs an `api_base`, and its `query_params` values are scanned for credential-shaped tokens; `extra_body` is not. Binding `config` is `IntegrationBindingConfig` for integrations and `EmptyBindingConfig` (only `{}`) elsewhere.
+- **Text rule.** A text column of a catalogue table, and `blocks.command`, that is wholly a URL with userinfo is refused, so an exported bundle never fails to import. A URL inside longer text and `git@host:path` are accepted. The error names the column, never the value.
+- `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
+- A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
+
+### Rules for writers
+
+- **`updated_at`.** The `Timestamps` mixin sets `created_at` and `updated_at` from the database on insert, and `updated_at` advances on an ORM `UPDATE` only (SQLAlchemy's `onupdate`). There is no trigger, so a raw SQL, Core or bulk `UPDATE` must set `updated_at` itself, or the row keeps its old time. An explicit value (an import) wins.
+- **Ids are `COLLATE "C"`.** Every id column and every column that holds an id is `TEXT COLLATE "C"` (`base.IdText`), so ids order bytewise on every server locale and the primary-key and foreign-key indexes serve `ORDER BY id` as written. A new column that holds an id uses `IdText`, and a query that orders ids needs no `COLLATE` clause. A catalog test fails for an id column of another collation.
+- **Foreign-key indexes.** Every foreign key into a table that a purge deletes from is covered by an index whose leading columns are the referencing columns, so a purge's `DELETE` does not scan the child table once per deleted row. A catalog test (`test_fk_indexes.py`) fails for one that is not, and an allowlist names the few foreign keys on tables that hold a handful of rows per project or owner, each with its reason.
+- **Raw SQL inserts** pass `id` (there is no database default) and run the same checks the ORM would; see "Write-time validation".
+
+## Running the database tests
+
+The tests need the PostgreSQL 18 binaries from `mise.toml` (`github:theseus-rs/postgresql-binaries`):
+
+```sh
+mise install --locked
+mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit -n 0 -q
+```
+
+The fixture starts a server on `127.0.0.1` at an ephemeral port with data under `.cache/pytest/pg18/<run-id>/`, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, and probe roles, plus `superuser` (the `initdb` superuser), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+
+## Specification ladder schema
+
+The baseline's spec section creates the tables that carry a task up the specification ladder. Every row is owned by a project: `(owner_id, project_id)` references `projects (owner_id, id)`, and each child references its parent through `(project_id, <parent>_id)`, so a child can never point at a parent in another project.
+
+| Table | Purpose |
+|---|---|
+| `tasks` | Id `task-<cuid2>`, generated client-side with no server default, so a root task sets `lineage_root_id` to its own id in one `INSERT` (a raw SQL insert must pass `id`). `task_origin` (`operator`, `github_event`, `supervisor`, `agent`) is separate from the `origin` import-provenance column. Only an operator task may take a `workflow_profile` other than `full`. `parent_task_id` and `lineage_root_id` are composite foreign keys; the root reference is `DEFERRABLE INITIALLY DEFERRED` so a root can reference itself. `id`, `lineage_root_id`, `task_origin`, `project_id` and `parent_task_id` are immutable. Four nullable `auto_advance_*_override` booleans inherit the project flag when `NULL`, and `auto_advance_overridden_by_user_id` is set exactly when any is non-null. `workflow_profile_overridden_by_user_id` is an optional reference to the user who set the profile. There is no publish override |
+| `spec_artifacts` | One revision of a rung (`questions`, `research`, `design`, `outline`, `plan`); a revision is a new `seq` (1 to 99, `UNIQUE (task_id, seq)`), never an update. Every row is `artifact_class = 'result'`. `shadow_repo_path` must equal `task_id/NN-kind-slug.md`. `content_sha256` is 64 lowercase hex characters. `auto_advanced` and `auto_advanced_actor_kind` are the only columns that may change, once, from false to true |
+| `spec_artifact_phases` | Typed outline frontmatter (`change_class`, `door_class`), keyed by `(artifact_id, position)` with no id of its own. Indexed on `(project_id, artifact_id)` for the project purge |
+| `spec_artifact_approvals` | A human or virtual developer approves an artifact, or revokes an approval, on a `ClientSurface` (`ui`, `cli`, `acp`, `slack`, `api`, `break_glass`). `action` is `approve` or `revoke` and has no default. A human row names its user (see "Approvals and revokes") |
+| `phase_transitions` | `from_phase` to `to_phase` over `LadderPhase`, with the actor, the optional gated artifact and run, and the auto-advance basis. The gated artifact belongs to the transition's task (a composite foreign key). A transition to `publish` is auto-advanced only on the `graduation_6_7b` basis. `run_id` is a composite foreign key `(project_id, run_id)` to `runs (project_id, id)`, and a run that has a task must have this one (a trigger). A run without a task, an interactive one, may move any task of its project: the schema cannot tell which it worked on |
+
+**Append-only.** `spec_artifacts`, `spec_artifact_phases`, `spec_artifact_approvals` and `phase_transitions` are append-only: the app role has no `UPDATE`, `DELETE` or `TRUNCATE`, and a trigger stops the owner role as well. The one exception is the artifact's auto-advance record, a column-level `UPDATE` grant whose trigger accepts only the false-to-true change of those two columns and nothing else in the row.
+
+**Lineage.** A trigger on `INSERT` requires a child task's `lineage_root_id` to equal its parent's. It locks only the parent row, `FOR KEY SHARE`, the lock the foreign key check takes too: a concurrent delete of the parent makes the insert wait and then fail, and an update of other parent columns does not block it. A missing parent raises `23503` in the trigger itself, because the foreign key is checked only at the end of the statement and a multi-row `INSERT` listing a child first would otherwise skip the root comparison (a wrong root, or a two-row cycle). A multi-row `INSERT` must therefore list a parent before its children; a root mismatch raises `P0001`. Because the parent pointer and the root are immutable, the compared value cannot change under a stored child.
+
+**Provenance.** Every table carries the import provenance columns. The `effective_spec_artifact_approvals` view (`security_invoker`, `SELECT` only for the app role) lists only `origin = 'native'` approvals that are in force, so an imported approval is never a fresh attestation.
+
+**Approvals and revokes.** A revoke ends every approval the same approver made of that artifact up to and including its own `decided_at`; approving again later counts again. The approver of a human row is `user_id`. A virtual developer has no identity in this table, so all virtual developers are one approver: any of them revokes what any of them approved. A human's revoke never touches a virtual developer's approval, nor the other way round. At equal times the revoke wins, so a tie, such as both rows written in one transaction with the default time, reads as not approved. A native revoke without an approval by that approver at or before its time is refused (`P0001`). An imported approval satisfies that, so an approver can withdraw one: it was not in force anyway, and the row records the withdrawal. An imported revoke is not checked (a restore writes rows in id order) and withdraws nothing, in line with the rule that imported rows have no effect.
+
+## Runs, decisions and the audit trail
+
+The baseline's runs-and-audit section creates the execution records and adds the `(project_id, run_id)` foreign key to `phase_transitions`.
+
+| Table | Purpose |
+|---|---|
+| `runs` | Id `run-<cuid2>`. One execution in a project: an optional task, an optional fork parent (`parent_run_id`, same project, never itself), an optional workflow with the `workflow_version` it had at dispatch (both set or both empty), the Temporal workflow and run ids (`UNIQUE` together), `status` (`RunStatus`), `current_node_key`, a `state_object_key` for offloaded state, `started_at` and `ended_at`. A terminal status (`succeeded`, `failed`, `cancelled`) and `ended_at` go together. A run is mutable, but `id`, `project_id`, `task_id`, `parent_run_id`, the Temporal ids, `workflow_id`, `workflow_version`, `workflow_profile` and `started_at` are immutable. A fork parent must be stored first: a trigger raises `23503` for one that is not, so a multi-row `INSERT` lists a parent before its children, and with the immutable pointer the parents of a run never form a cycle |
+| `run_events` | Id `event-<cuid2>`. The ordered event stream of a run: `seq` (bigint, `UNIQUE (run_id, seq)`, allocated by the writer), `event_type` (free text, owned by the producer), `node_key`, a guarded `payload` object capped at 64 KiB of its text form (`octet_length(payload::text) <= 65536`, which does not depend on compression, so a restore accepts what was accepted once; a larger payload goes outside the database behind `payload_object_key`). Append-only. Indexed on `(project_id, run_id)` (`ix_run_events_project_id_run_id`) so a project purge and a project-scoped export read only that project's events, besides the primary key and the two unique constraints |
+| `decisions` | Id `decision-<cuid2>`. A durable decision of a `DecisionKind` about a subject, with `outcome`, a required, non-blank `reason`, the actor (a human names a user), the `ClientSurface`, and an optional run of the same project. `project_id` is empty for a global decision, which can name no run. `subject_type` holds a table name and `subject_id` an id of any first-party prefix; the pair is a pointer, not a foreign key. Append-only |
+| `audit_events` | Id `audit-<cuid2>`. The audit trail: event type, actor (a human names a user; an optional `actor_identity_id`), the `ClientSurface`, an optional subject, and a guarded `details` object. `project_id` (`project-…`), `run_id` (`run-…`) and `subject_id` (any first-party prefix) are format-checked text with no foreign key, so a row outlives the project or run it names. Indexed by `(project_id, occurred_at)`, `(event_type, occurred_at)` and `(actor_identity_id)`, the last for the delete of an identity. Append-only |
+
+**Audit actor.** `audit_events.actor_identity_id` is a plain foreign key to `user_identities (id)`, an exception to the owner-consistent convention: an audit row's owner is the tenant of its subject, while the acting identity can belong to another owner (a platform admin, a break-glass session), and an audit write must never fail on an owner mismatch.
+
+**Recorded times.** No row can be corrected later, so a time ahead of the clock is refused whatever the row's `origin` (`P0001`, `a time recorded in <table> cannot be in the future`; `infinity` too). It covers `occurred_at` of `audit_events`, `decisions`, `run_events` and `phase_transitions`, `spec_artifact_approvals.decided_at`, `pr_risk_evaluations.evaluated_at`, `pr_grade_outcomes.observed_at`, `module_review_checkpoints.reviewed_at`, `dormant_symbol_registry.cleared_at`, the attestation times of a risk profile and a zone, and `stratum_calibration_state.graduated_at`. The bound is the statement's time on the database's clock, so a writer leaves the column to its default or takes the time from the database. Two times are bounded for a native row only: `pr_operator_grades.graded_at` and `published_at` of a policy or battery revision. The times of a mutable row (`created_at`, `updated_at`, a run's `started_at` and `ended_at`, the breaker and honeypot times) are not checked.
+
+**Guarded JSON.** `run_events.payload` is validated by `RunEventPayload` and `audit_events.details` by `AuditDetails`. Both accept any field (`extra="allow"`) but reject a key that names a credential, at any depth, and a URL with userinfo. Values are not scanned for credential-shaped tokens. A key named `credentials` is rejected, so an audit row never holds an object keyed by table name.
+
+**Append-only and the reaper exemption.** `run_events`, `decisions` and `audit_events` are append-only: the app role has no `UPDATE`, `DELETE` or `TRUNCATE`, and a trigger stops the owner role as well. The one exception is a `DELETE` by the owner role while the transaction-local `agent_director.purge` setting is `on`, which only the two purge functions switch on.
+
+**Purge functions.** Two `SECURITY DEFINER` functions, owned by the migration role, pin `search_path`, revoke `EXECUTE` from `PUBLIC`, and are granted to nobody: a reaper role is granted execution later, never the app or probe role. The caller passes `p_audit_id`, made with `make_id('audit')`; a guard before the first delete rejects a malformed or reused one with the error the `audit_events` `CHECK` and primary key would give, so a bad id deletes nothing. Both reject a blank reason (and the run purge a missing `p_before`), raise `project not found` for a project id that does not exist (and the project purge raises `project must be archived` for a project that is not archived), and write one audit row whose `details` hold `deleted` (a list of `{"table", "rows"}`), `reason`, `session_user` and `client_addr`.
+
+- `agent_director_purge_project(p_project_id, p_reason, p_audit_id)` locks the project row `FOR UPDATE`, needs `state = 'archived'` (a concurrent un-archive waits and then fails the call), deletes every row the project owns (children before parents, ending with `projects`) and returns the `deleted` list. It leaves `audit_events` alone.
+- `agent_director_purge_runs_before(p_project_id, p_before, p_reason, p_audit_id)` deletes the project's runs that ended before `p_before`, with their events, and returns `{"deleted": [...], "kept_runs": n}`. A run that a phase transition or a decision names, a run that has not ended, and a run with a retained fork child stay. `kept_runs` counts every run of the project that ended before `p_before` and still exists afterwards. The audit row's `details` also hold `kept_runs` and the cutoff (`before`). The candidates are locked `FOR UPDATE` while they are selected, so a run reopened concurrently is re-checked and kept. The list of tables whose `run_id` keeps a run is frozen in the baseline, and a test fails when a foreign key into `runs` is missing from it.
+
+**Purge and the migration lock.** Each purge function takes the migration lock in shared mode (`pg_advisory_xact_lock_shared`) as its first statement, before the reason guard and the project row lock. A purge therefore waits for a running migration or import (for as long as the caller's `lock_timeout` allows, then `55P03`), and while it runs it holds off a deploy: the migrator polls for the lock before it dumps and exits 75 if the purge outlasts `--lock-timeout` (see "Interactions with deploys"). A purge takes the project row first and then the project's rows, while a writer of those rows locks a child and then inserts a row that takes `FOR KEY SHARE` on the project. A purge and such a writer can deadlock, and PostgreSQL may pick the purge as the victim: the call fails with `40P01`, everything it did is rolled back, and it is safe to retry. Stop the writers of a project before purging it; the artifact reaper, which runs purges, owns that quiescing step.
+
+**Audit rows are permanent.** `audit_events` is append-only and a purge never deletes it, so nothing written into a row can be edited or removed afterwards. A `db.import` row therefore does not copy credential targets: in the stored grant list, a credential target's `provider`, `upstream_model`, `api_base` and `transport.kind` stay in clear, and every other field (`query_params`, `extra_body`, `config`, and the transport's `url`, `command` and `query_params`) is stored as `<field>_sha256`, the SHA-256 of its canonical JSON. A row also belongs to one owner for good, so it lists only that owner's grants: those of the owner's projects, credentials and identity rows. A platform role belongs to no tenant and is listed in the row of the user who receives it. A login's memberships of other owners' projects are left out of the entry and counted in `other_memberships`. Every row of a batch carries `role_grants_total` and `role_grants_sha256`, the number and the hash of the whole batch's grants (the hash the apply was given, which binds every target in full), so a row that lists fewer says so. Rows written by this package's tooling (the purge functions and the import) carry `surface = 'cli'` and `actor_kind = 'system'`, which means database tooling, and attribute the work in `details` (`session_user` for both, `client_addr` for a purge, `actor` for an import). Other writers, such as an admin import or export Job and the artifact reaper, record their own attributed rows.
+
+The purge list is frozen in the baseline and the purge functions are created once, over the final list. A change that adds a table with a `project_id` column adds the table to that list (before the first release) or re-creates `agent_director_purge_project` with the table added in a forward revision (`create_purge_project_function`), and adds a seeder to `SEEDERS` in `tests/unit/test_purge_completeness.py`, which fails with `unseeded project table: <name>` until it does. The purge list is `0001_baseline._PURGE_TABLES`. A change that adds such a table extends it in place in the baseline before the first release; after it, a new revision copies the list and re-creates the function, because changing the output of a helper fails the fingerprint test.
+
+## Pull-request risk governance
+
+The baseline's risk section creates the records the risk funnel and its calibration read. Every row is owned by a project: each child references its parents through `(project_id, <parent>_id)`, and a decision is cited through `(project_id, <decision>_id)` against `decisions (project_id, id)`, so a global decision (no project) can never back a project's record. Every foreign key is `ON DELETE RESTRICT`. The Git object names (`base_sha`, `head_sha`, `last_human_reviewed_sha`, `introduced_sha`) are lowercase hexadecimal of 40 (SHA-1) or 64 (SHA-256) characters; uppercase and any other length are refused.
+
+| Table | Purpose |
+|---|---|
+| `project_risk_profiles` | Id `riskprof-<cuid2>`. One version of a project's profile (`UNIQUE (project_id, profile_version)`; a change is a new row). A new version is the project's highest plus one (`create_sequential_revision_trigger`), because the highest one is effective and a number that skipped ahead would pin the tier. The six operator answers (`audience`, `financial_compliance`, `fips199`, `safety_nets`, `verification_oracle`, `landing_posture`) and `inferred_floor_tier` are `NOT NULL` with no default, so a missing answer can never read as `T0`. `computed_tier` is a `STORED` generated column over the answers and cannot be written. A downward override of the floor (`override_tier < inferred_floor_tier`) carries a justification, the attesting user (`overridden_by_user_id`) and an expiry within 90 days of the attestation; its five columns are all set or all empty, and an attestation later than `now()` is refused by a trigger. `answered_by_user_id` is required and there is no actor-kind column, so only a human answers. Append-only |
+| `path_zone_overrides` | Id `zone-<cuid2>`. The tier of a path glob in one repository, as part of one profile version; `UNIQUE (risk_profile_id, position)` is `DEFERRABLE INITIALLY DEFERRED`. A tier below the profile's `inferred_floor_tier` needs a sign-off, and a zone is written together with its profile (see "Zone sign-off"). Append-only |
+| `pr_risk_evaluations` | Id `riskeval-<cuid2>`. One funnel evaluation of a pull request: `routing_mode`, a guarded `stage_facts` object (`stage0` is required, the later stages optional; facts only, never prose), `verdict` and the `verdict_rule_version` that produced it, and an optional lineage root task, which must be a root (a composite foreign key compares the column with the task's id and its `lineage_root_id`). Indexed by `(repo_binding_id, pr_number, evaluated_at)`. Append-only |
+| `module_review_checkpoints` | Id `chkpt-<cuid2>`. A human's approval of a module's cumulative diff at one commit. `review_decision_id` must cite a human `module_review_approval` decision of the same project with `outcome` `accept`, made by `reviewed_by_user_id` (a trigger). Append-only history; `current_module_review_checkpoints` lists the latest row of each `(repo_binding_id, module_path)` |
+| `dormant_symbol_registry` | Id `symbol-<cuid2>`. A symbol introduced without review, with the evaluation that introduced it, one of the same repository binding (a composite foreign key). At most one row is active (`cleared_at IS NULL`) per module symbol (a partial unique index). The one permitted update clears it, once, with a checkpoint of the same repository and module (a composite foreign key); `DELETE` is never allowed |
+| `pr_operator_grades` | Id `grade-<cuid2>`. A human grader's verdict on an evaluation. `REVIEW_IN_FUTURE` carries a severity and a miss tag; the other verdicts carry neither. `grader_user_id` is required and there is no actor-kind column. A person has one native grade per evaluation and corrects it with a new row (see "Corrections"). Append-only |
+| `pr_grade_outcomes` | Id `outcome-<cuid2>`. A revert or incident observed after a grade, with an `evidence_ref` (a text that is wholly a URL with userinfo is refused on write). The grade stays immutable. Append-only |
+| `stratum_calibration_state` | Id `stratum-<cuid2>`. The mutable calibration state of one autonomy unit `(repo_binding, zone, change_stratum, author_family)`, which is unique and immutable together with the id. A graduation out of `SHADOW` needs `graduated_at`, an expiry within 90 days and `graduation_decision_id`, which must cite a human `stratum_graduation` decision whose `subject_type` is `stratum_calibration_state`, whose `subject_id` is the row and whose `outcome` is `accept` (a trigger). `e_process_state` is the engine's own object and accepts any field |
+
+**Views.** All are `security_invoker` with `SELECT` only for the app role.
+
+- `effective_project_risk_tier`: per project, for the latest profile version, `GREATEST(computed_tier, override_tier)` while a native override has not expired, and `GREATEST(computed_tier, inferred_floor_tier)` otherwise. An imported or expired override is ignored, which fails toward the higher tier. The tiers compare as text (`T0` to `T3`).
+- `matured_pr_operator_grades`: native grades made at least 60 days (1,440 hours, whatever the session's time zone) ago that no other grade replaces. An imported grade is never a fresh attestation.
+- `pr_grade_losses`: the loss of each matured grade (`ALLOW_IN_FUTURE` 0.0, `tweak` 0.1, `reversible_bug` 0.5, `severe_or_security` 1.0, `ASK_AGAIN` 1.0); any `pr_grade_outcomes` row makes it 1.0, also one recorded against a grade it replaced.
+
+**Zone sign-off.** A `path_zone_overrides` row whose `tier` is below its profile's `inferred_floor_tier` carries `justification`, `attested_by_user_id`, `attested_at` (not in the future) and `expires_at` (within 90 days), all set or all empty; a tier at or above the floor needs none. The floor is what the project-level override is measured against, and it is stored with the profile and never changes. The computed tier is not used because the project-level rule does not use it either, and the effective tier is not because it moves when an override lapses. No view reads zones yet: the first reader must ignore a sign-off that has expired or was imported, as `effective_project_risk_tier` does for a profile. A zone can be written only in the transaction that writes its profile (`P0001` otherwise), so nobody lowers a tier under a profile that was already answered and attested; a change is a new profile version with its zones. The trigger asks whether the transaction that wrote the profile row is still in progress: a visible row for which that is true was written by the current transaction or one of its savepoints.
+
+**Corrections.** A native grade is unique per `(evaluation_id, grader_user_id)`. A correction is a new row whose `replaces_grade_id` names the grade it replaces, which must be of the same person, evaluation and `origin` (a composite foreign key), be stored first (a trigger, so no cycle) and be replaced only once (unique). To correct a correction, replace the latest row. A replaced grade leaves both views, and the new one matures 60 days after its own `graded_at`. Outcomes stay attached to the grade they were recorded against and still count for the replacement, so a correction cannot shed a revert or an incident. Imported grades are not limited to one per person.
+
+**Decision attribution triggers.** `module_review_checkpoints` and `stratum_calibration_state` check the decision they cite when a row is inserted or its decision, project, id or user changes. A violation raises `P0001`; a missing decision raises `23503` in the trigger, because the foreign key is checked only at the end of the statement. The trigger reads the decision without a row lock: decisions are append-only, and the app role cannot lock a row it cannot update. The composite foreign key takes the `FOR KEY SHARE` lock, so a purge deleting the decision at the same time makes the insert wait and then fail with `23503`.
+
+**One decision, one record.** A `module_review_approval` decision backs at most one checkpoint (`UNIQUE (review_decision_id)`), and a `stratum_graduation` decision at most one graduation (`UNIQUE (graduation_decision_id)`). The decision's `subject_id` is not bound for a checkpoint: the subject vocabulary belongs to the producers. A graduation decision names its row, so the unique constraint is a backstop there, and the trigger does the rest: when `graduated_at` moves to a new time (a renewal), the row must cite a different decision that was made after the previous `graduated_at` and at or before the new one, so no decision backs a second period (a renewal that cites the same decision, or an older one, raises `P0001`). Any `UPDATE` that cites another decision needs a native one, also on an imported row. `graduated_at` may not lie in the future, on insert or update, and nor may a checkpoint's `reviewed_at` (a trigger that compares with `now()`).
+
+**Graduation freshness and deletion.** Only the `INSERT` of an imported `stratum_calibration_state` row keeps an older graduation. A native row's `graduated_at` on insert, and any row's `graduated_at` set or changed by an update, must be a time no more than five minutes before `now()` (`_GRADUATION_TOLERANCE_SECONDS`), and the decision it cites must have been made at or before `graduated_at` and no more than seven days before it (`_GRADUATION_DECISION_WINDOW`), so an old decision cannot back a new period whatever the row's history. An update cannot set `graduated_at` from a time to `NULL`: a graduation ends through `mode` or expiry. While `graduated_at` is unchanged, `graduation_expires_at` may move earlier but never later, so an expired graduation comes back only as a new one. The app role has no `DELETE` or `TRUNCATE` on the table, and the owner may delete only while the purge setting is on, so a row cannot be dropped and written again.
+
+**Grade times.** A native `pr_operator_grades` row must carry a `graded_at` no later than the statement and no more than five minutes before the transaction's `now()` (the tolerance is `_GRADE_TOLERANCE_SECONDS` in the baseline), so a grade cannot be backdated to mature at once, and a default-time insert in a long transaction passes. A row with `origin = 'import'` keeps the time it carries and never matures.
+
+**JSON schemas.** `prescan_facts` (`PrescanFacts`) and `stage_facts` (`StageFacts`) reject unknown fields. `PrescanFacts` declares only the top-level facts (`detected_surfaces`, `fan_in`, `ci_maturity`, `flag_maturity`, `otel_maturity`), none with a default, so an absent fact is `null`; `fan_in` and the maturity values are owned by the pre-scan (`fan_in` is an open object, the maturities are short text). `error_budget_policy` (`ErrorBudgetPolicy`) and `e_process_state` (`EProcessState`) accept any field. All are `GuardedModel`s, so a credential-named key and a URL with userinfo are refused at any depth.
+
+**Breaker.** After a breaker trip sets `mode` back to `SHADOW`, `mode` can return to `GRADUATED_AUTO_MERGE` without a new decision. That is left for the breaker's owner.
+
+**Purge.** `agent_director_purge_project` lists every risk table, children before parents (grade outcomes, grades, dormant symbols, checkpoints and calibration state, evaluations, zone overrides, profiles), before `decisions`, `tasks` and `repo_bindings`. No risk table references `runs`, so the run purge's list is unchanged. A test checks that the frozen list is foreign-key safe and covers every table with a `project_id`.
+
+## OpenAPPA policies and batteries
+
+The baseline's OpenAPPA section stores the inputs of the effective-policy compiler: hierarchical policies, reusable batteries, and a revision chain for each. The schema stores and versions the TOML; compiling it into an effective policy per project and agent context, validating it, publishing it and reloading it belong to the policy compiler and are not database behaviour.
+
+| Table | Purpose |
+|---|---|
+| `openappa_policies` | A catalogue definition with a `layer` (`PolicyLayer`: `global_base`, `project_override`, `agent_override`). `global_base` is the only global layer (`(layer = 'global_base') = is_global`); an override is never global and reaches a project through a binding. An `agent_override` names its agent (`agent_id`, a composite foreign key to `agents`) and no other layer may. Composition order is `(layer, slug)`, owned by the compiler, so there is no `position` column |
+| `openappa_batteries` | A catalogue definition with an optional `integration_id`. A global battery is one of the default read-only batteries shipped for a standard integration |
+| `openappa_policy_revisions`, `openappa_battery_revisions` | Ids `polrev-<cuid2>` and `batrev-<cuid2>`. The append-only history of a definition: `revision` (from 1, `UNIQUE` with the parent), `toml_source` (not empty) and `toml_sha256`, which a CHECK ties to the source (`encode(sha256(convert_to(toml_source, 'UTF8')), 'hex')`). The revisions are definition content, so an export nests them under their definition |
+| `project_openappa_policy_bindings`, `project_openappa_battery_bindings` | Bindings of the two definitions, listed in `BINDING_ENTITIES` as `ProjectOpenappaPolicyBinding` and `ProjectOpenappaBatteryBinding`. Their `config` is `EmptyBindingConfig` (only `{}`), registered by the registry iteration |
+
+**Definition rules.** The override and single-override triggers of the catalogue apply to both definitions, with the same lock order (the global target `FOR NO KEY UPDATE`, a binder's definition `FOR KEY SHARE`, a retarget's own row `FOR UPDATE`): an override names a global definition of the same name, an overridden definition cannot change its `name` or `is_global`, and a project cannot bind two different overrides of one global.
+
+**Revision numbers.** A trigger (`create_sequential_revision_trigger`) requires a new revision to be the parent's highest number plus one, so a gap or a repeat raises `P0001`. The read takes no lock: the unique constraint serializes writers. The app role can never delete a revision, and the owner can delete one only through a deliberate manual bypass of the purge setting, so a read can only be at or below the true maximum, and two writers of the same next number make the later one wait and fail with `23505`; a number that skips ahead never passes. The rows of one multi-row `INSERT` see each other, so list them in number order. Because a definition's revisions reference it with `ON DELETE RESTRICT`, a definition that has revisions cannot be deleted.
+
+**Append-only and publishing.** A revision is never updated or deleted by the app role, and a trigger stops the owner role too (except a purge). The one change is the publish stamp: `published_by_user_id` and `published_at` are set together, once, on a revision that has neither (a second publish, an unpublish and any other changed column raise `P0001`). The app role holds a column-level `UPDATE` on those two columns only. Any `UPDATE` that sets `published_at`, whatever the row's `origin`, must set a time no more than five minutes before the transaction time and not after the statement, so a publish cannot be backdated or post-dated. On `INSERT` the same bound applies to a native row only: a row with `origin = 'import'` is inserted with the `published_at` it carries (or none, and is then published under the bound above). `origin` cannot be changed.
+
+**Current revision.** `openappa_policy_current_revisions` and `openappa_battery_current_revisions` (`security_invoker`, `SELECT` only for the app role) list the highest published revision of each definition, so there is no mutable pointer.
+
+**Purge.** `agent_director_purge_project` lists the two binding tables. The policies, batteries and their revisions are owned by a user and carry no `project_id`, so a project purge leaves them alone. None of these tables references `runs`, so the run purge's list does not include them.
+
+## Definitions export and import
+
+`director-db export`, `pack` and `import` move the catalogue between two databases at the same schema head. Every module is in `agent_director_db/yamlio/`; none is imported by `director-db --help` or by the base modules, and the engine needs the `ops` extra (`ruamel.yaml==0.19.1`, `cryptography`). The pin matters: the emitter's output is the file format, so a ruamel upgrade must keep the byte-identity tests green.
+
+**Not a backup.** A definitions-only bundle is a format for sharing, diffing and seeding, not a disaster-recovery backup. Importing it generates new ids for every definition except credentials, so a surviving record that points at an old id would dangle. Recover from the pre-migration dump (see "Restore"), or from a `--include-records` bundle imported into an empty database at the exact schema it was exported at (see "Exact release"). For a large database `pg_dump` is the disaster-recovery route.
+
+**Bundle.** A directory (or a deterministic `.tar.gz`) with `manifest.yaml`, `manifest.yaml.sig` and one `<kind>.yaml` per registered kind (users, identities, projects, members, repo bindings, integrations, credentials, the catalogue definitions with their nested rows, OpenAPPA, risk profiles and the nine binding kinds). The manifest names the format version, the schema revision, the scope, the narrowing options and the SHA-256 of every file; the signature covers the manifest bytes only. Ids are written for credentials only (their rows are referenced by id in grants); every other row is identified by its natural key, and references are written as logins and slugs.
+
+**Registry.** `yamlio/registry.py` declares each kind's columns, how each is rendered and why every other column is left out (provenance, generated, list order, same as the parent). Tests derive the table set from `Base.metadata` and the column set from the ORM, so a new table or column fails until it is registered or excluded with a reason. The tables of run records are registered as record kinds (`RECORD_KINDS`) and are written only in the records scope; a test fails if a table has neither a kind nor an excluded reason.
+
+**Byte identity.** Exporting, importing and exporting again writes the same bytes (the manifest and every file). Strings are double-quoted, mapping keys are sorted by their UTF-8 bytes (null first), floats are written with an explicit mantissa dot, and rows are ordered by natural key; imported rows get `origin = 'import'` and the importer never writes a native attestation, so `effective_project_risk_tier` and the approval views ignore an imported override.
+
+**Numbers.** PostgreSQL stores a JSONB number as an exact decimal, and a bundle holds it as an integer or a 64-bit float, like the models that validate the column. An export that would have to round a number (`0.123456789012345678901234567890`), or that meets an integer of more than 4,300 digits, is refused with `<table>.<column> holds a number that a bundle cannot carry without rounding it`; use `pg_dump` for such a database. Only the rows the export writes are checked. A trailing zero is not kept (`1.50` comes back as `1.5`, the same value).
+
+**Options.** `--references-only-users` writes no users or identities, so the bundle's login references must resolve in the target. Without `--merge` only user logins resolve against the target; every other reference must be defined by the bundle. `--kinds a,b` writes only those kinds and empties the rest; the manifest records both. `--project SLUG` (or `OWNER/SLUG`) and `--include-records` are described below. The output directory must not exist or must be empty, files are created exclusively with mode `0600` in a `0700` directory, and the connecting role must be an application role.
+
+**Signing.** Sign `manifest.yaml` with `ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml`, which writes `manifest.yaml.sig`; then `director-db pack --dir DIR --tar FILE`. Verification is pure Python on ed25519 keys; the hash is `sha256` or `sha512`. The trusted-keys file is an `authorized_keys`-style list (`--trusted-keys FILE` or `DB_IMPORT_TRUSTED_KEYS_FILE`) that must be a regular file owned by the invoking user or root with no group or other write bit. In Kubernetes mount the Secret with `defaultMode: 0440` and set `fsGroup`.
+
+**Import.** The signature is checked first, before any connection: under `--apply` a missing or invalid signature, or no trusted keys, is refused. Then every file is hashed against the manifest, parsed once from those bytes (anchors, aliases, tags, merge keys, NUL and lone surrogates, depth and size bombs are refused) and validated by strict models that never echo a submitted value. The tar reader is a strict ustar parser (regular files only, no PAX or GNU headers, no links or directories, fixed names and order, size caps), so use `pack` to build the archive; a tar made by GNU tar defaults is refused.
+
+| Mode | Behaviour |
+|---|---|
+| Dry run (default) | One `REPEATABLE READ READ ONLY` snapshot, no lock, no write. Reports counts, conflicts, the role grants and their hash. It cannot see rules only the write path enforces (the single-override trigger, CHECKs) |
+| `--apply` | The principal must be an application role (not a superuser, not `BYPASSRLS`, not the owner, not a member of the owner role). It takes the migration advisory lock exclusively (so it blocks a deploy and a deploy blocks it), then row locks, checks everything again and inserts in one transaction with one `import_batch_id`; one `db.import` audit row for each owner of an inserted definition or record, and for each user who receives a platform role, records the batch, signer, actor, session user and that owner's grants (credential targets as digests, see "Audit rows are permanent"). When only users without a grant are inserted, the first of them gets the row |
+| `--merge` | Adds rows to non-empty tables. Natural keys (a null part matches a null part), credential ids and repository positions must still be new |
+
+**Role grants.** An import can create a platform role, a project admin, an identity another login could use, or a credential reference with the place it is used. A dry run lists each as a 14-key entry and prints `role_grants_sha256`. `--apply` refuses any grant unless `--allow-role-grants` is given, and the CLI requires `--role-grants-sha256` with it, so the apply refuses a grant list that changed since the operator read it. The entry for a credential used by a deployment or binding carries the target (provider, model, base URL, query parameters, `extra_body`, transport, config), so changing where a credential is sent changes the hash.
+
+A binding of a logical model to a project (`project_logical_model_bindings`) lets the project use the credentials of the model's deployments, so it is listed too, with one entry for each deployment that has a credential, whether the model comes with the bundle or is already in the target. A model without a credential is no grant. A binding of an agent or a workflow is not listed, although the agent, or a block of the workflow, may name such a model: the list covers direct bindings only, so review those bindings yourself.
+
+**Lock order.** Migration advisory lock, then `users` rows that receive an inserted identity (`FOR UPDATE`, id order), their `project_members` (`FOR SHARE`), the target credentials, then the target integrations that an inserted deployment or binding uses (`FOR SHARE`, id order), then the target `logical_models` that an inserted binding gives to a project (`FOR UPDATE`, so no deployment can be added) with all their `model_deployments` (`FOR SHARE`), each after `SET LOCAL lock_timeout`. The rows are read table by table, so a commit of another session between two reads can show a row whose owner was not read; the apply then reads everything again, at most five times, and ends in `LockConflict` after that. A wait that exceeds it or a deadlock raises `LockConflict` (exit 75, nothing written, retry). The `FOR UPDATE` on the users who receive an identity is held until the apply commits, `before_commit` included, so it stalls any insert that is owned by or names one of them: a `before_commit` hook must stay short. No application writer exists yet; the first change that adds one has to redesign this (a weaker row lock plus a per-user advisory lock), together with the membership writers. Owner-only users are not locked, so audited API writes continue. The emptiness and natural-key checks do not stop a concurrent API write; a same-key insert is caught by the unique constraint and reported as a conflict.
+
+**Supported invocation.** Run the commands from the one-off pod of "Running commands in the cluster", which carries the application credential, the database trust CA and a work volume for the bundle. Credentials are never passed in argv: the connection is described only by the `PG*` variables (see "Engine contract"), and the commands read no other secret. The apply transaction runs at `READ COMMITTED` whatever the role's default isolation is.
+
+**Known limitation: replay.** A bundle carries no timestamp or nonce, so a signed bundle can be applied again to another database that is at the same schema revision. Replay is bounded by the revision pin, the insert-only rules (an existing natural key is a conflict, and a merge adds only rows whose keys are new) and the role-grant hash a dry run prints; it is not prevented.
+
+### Project closure (`--project`)
+
+`--project <slug>` or `--project <owner login>/<slug>` writes one project and what it needs. A bare slug that more than one owner has is refused with the owners listed; a project id is refused (`--project takes a project slug, never a project id`); an unknown name is refused without echoing it. The manifest records the qualified form. The closure is a fixed point over the reference renderers: the project, its owner and members, repositories and integrations, its bindings, and everything a bound or referenced definition references (agents, models, credentials, workflows and nested workflows, blocks), plus every identity of an included user. It honours `--references-only-users` and `--kinds`. On import every row of a named-project bundle is checked against the claim, so a signed bundle that carries another project's row is refused (`manifest: a row of <kind> is outside the named project`).
+
+### Records scope (`--include-records`)
+
+`export --include-records --i-understand-records-contain-sensitive-data` adds the run records to the bundle (scope `definitions+records`) and prints a warning on stderr: the files hold personal data, the audit trail and whatever a run event's payload leaked. It cannot be combined with `--references-only-users` or `--kinds`. With `--project` it carries only that project's records, plus the project-less decisions its records point at; the audit rows of other projects, of no project and of a purged project are left out. Every row must also belong to the project's owner: an audit row names its project without a foreign key, so another owner's row, or another owner's project-less decision, can point into the project, and it is left out (the pointer to it stays as an id). An import refuses such a row in a project bundle (`<kind>: a row is outside the named project`). `db.import` audit rows are never exported.
+
+**Files.** Each record kind is written as `<kind>.0001.yaml`, `.0002.yaml`, ... without a gap (a kind with no rows has one file holding `[]`). A new file starts before a row that would take the file past `RECORD_FILE_BYTES` (32 MiB) or `RECORD_FILE_NODES` (500,000). A row larger than a file alone, or a kind that needs more files than the member cap allows, is refused with a pointer to `pg_dump`. Rows are read through a server-side cursor inside the export's `REPEATABLE READ READ ONLY` snapshot and ordered by id (`COLLATE "C"`; run events by run id and sequence), so memory stays bounded by one file. Every record row keeps its id, except deployments and workflow nodes and edges, which get new ones. `pack` streams the members and hashes them twice, so no file is held whole. An export or an archive that its own importer would refuse for its size is refused when it is made: an export counts its manifest and sets aside the largest signature a reader accepts (16 KiB), and `pack` counts each member's header and padding. Packed members have mode `0600`, like the files of an export. Rows of tasks or runs whose parents form a cycle are refused by name (`the parents of some rows of runs form a cycle ...`).
+
+**Import.** A records bundle imports only into an empty database: `--merge` is refused, and the apply takes `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE` after the migration advisory lock (every table is owned by a user, so no row can arrive without a user insert, which the lock blocks), then checks every table is empty. A wait past `lock_timeout` is a `LockConflict`; a user committed meanwhile is refused with `target not empty: users`. The dry run reports tables that already hold rows as conflicts. Import reads in two passes with one file in memory at a time. Pass 1 (before any connection) hashes, parses and validates each file, checks that ids ascend strictly, counts rows and keeps a small `id -> parent` index for tasks, runs and grades. Pass 2 re-reads each file, hashes it again against the manifest (a file that changed in between is `hash_mismatch`) and inserts it. Tasks, runs and grades need a parent before its child, so a file is read once per *read*: each read inserts, in ascending file order, every row whose parent is already in (a file's rows level by level). Parents normally precede children and one read suffices; a chain running against the file order costs one more read per few links, but a read opens only the files that hold its rows. What is bounded is the bytes the reads open together: `LINEAGE_REREAD_FACTOR` (4) times the kind's size plus `LINEAGE_REREAD_FLOOR` (64 MiB). A deep chain that touches one file per read stays inside it; a bundle built so that every read opens most files is refused (`<kind>: the lineage needs too much re-reading of the files`), and export runs the same check and refuses with a pointer to `pg_dump` rather than write a bundle import would refuse. An archive can only be read forward, so each extra read of tasks or runs decompresses the whole archive to its end and starts again: for an archive every read after the first is counted at the archive's full decompressed size against the same bound, so an archive that needs one read is accepted at any size. A lineage a directory accepts can therefore be refused as an archive (`<kind>: the lineage needs too much re-reading of the archive; unpack it to a directory first`), and `pack` (and so `export --tar`) refuses it with `the lineage of <kind> would need too much re-reading to import from an archive; import the directory instead, or use pg_dump ...`. The same rows in fewer files (a lineage that needs one read) pass as an archive. A member whose tar header declares a size that would pass the remaining byte budget is refused before its body is read. A bundle gets the larger caps (2000 members, 20 GiB) only when its signature is valid; otherwise the definitions caps (200 members, 512 MiB) apply, the dry run included. In pass 1 all reads of the bundle, rescans included, count against one budget of those caps (a directory member counts its size once, an archive counts the furthest point of its decompressed stream, so a bundle exactly at the cap passes), and an archive must list its members in the order `pack` writes them (manifest, signature, definition files sorted, then each record kind's files in load order); any other order is refused with `bundle: the archive members are not in the order pack writes them`, so pass 1 opens an archive twice and never more. Pass 2 (signed bundles only) counts each open on its own. Per-file caps stay 64 MiB and 1,000,000 nodes. `pack` takes the caps from the manifest's scope alone, since it reads the operator's own directory. The order of the record kinds is part of the packed bytes: changing it needs a new `format_version`.
+
+**Exact release.** A records bundle imports only at the schema it was exported at: the manifest's `alembic_revision` must equal the database's and this image's head, because the records are inserted with their ids and every trigger of that schema applies. The refusal is a `revision_mismatch` that names the bundle's revision and the database's, says that a records bundle imports only at the schema it was exported at, and tells the operator to restore the bundle with the release whose `SCHEMA_HEAD` is the bundle's revision into a scratch database and then upgrade that database forward, or to use the `pg_dump` route. `git log -- libs/db/agent_director_db/SCHEMA_HEAD` finds that release. The bundle carries no producer version, so the history of `SCHEMA_HEAD` is the only map from revision to release.
+
+**Scale.** Records bundles are for project moves and small restores, and `pg_dump` is the disaster-recovery route for a large database. Measured on a loaded host, an export runs at about 2,600 rows per second and a dry-run import at about 1,500 rows per second. Extrapolated, one million run events take about 6.5 minutes to export and over 25 minutes to apply, with `users` locked for the whole apply. Tasks and runs keep an `id -> parent` and an `id -> file` map in memory while importing and exporting, linear in the row count (about 165 MB per million rows), unlike the per-file bound elsewhere, so raise the memory limit of the pod that runs a large restore. A faster deterministic record emitter belongs to the delete-time export work, the first caller that needs records at scale.
+
+**Clock.** A time the database refuses to see in its future (see "Recorded times") fails the apply with `a record time is later than this database's clock (table <name>)`, naming no value, and the dry run (definitions bundles included) reports `<table>: a record time is later than this database's clock` as a conflict by comparing the bundle's latest such times with the target's `now()`.
+
+**Triggers and provenance.** Every restored row gets `origin = 'import'` and the one import batch id, and the importer writes no native attestation.
+
+| Rule | Effect on an imported row |
+|---|---|
+| Run and task lineage, and a grade that replaces another | The parent (or the replaced grade) must be visible, hence the level order |
+| Human-decision checks (module-review checkpoints, stratum graduation) | The decision must exist and be inserted earlier; its subject must be the row's own id, so ids are kept |
+| Native recency (`graded_at`, `graduated_at`) | Skipped for `origin = 'import'` on insert; a later graduation of a restored stratum is held to it |
+| Not in the future (see "Recorded times") | Applies to every origin; a source clock ahead of the target's is refused |
+| Approvals and revokes, grades, risk overrides | Loaded faithfully but excluded by the `effective_*` and `matured_*` views, so they never count as fresh attestations |
+| Stratum graduations and module-review checkpoints | Keep their effect (the documented exception) |
+
+Audit rows and other append-only rows are inserted as they are; the importer writes its own `db.import` row afterwards. The dry run cannot see rules only the write path enforces, such as these triggers.
+
+**In-process API.** `import_bundle` does not compare the grant list with a hash the caller saw earlier. A caller that needs that check must compare `report.role_grants_sha256` inside `before_commit` and raise to roll the transaction back. An exception from the hook, a database error included, is re-raised unchanged.
+
+**YAML.** The loader refuses any `%YAML` directive other than 1.2 and every tag directive, so a document cannot opt into YAML 1.1 resolution (`on` stays text), and refuses an integer too long to convert (`yaml: a number is too large`), an escape that names no character (`yaml: malformed document`) and an unquoted date, real or not (`yaml: a value of an unsupported type`). The listing of a bundle directory stops at 2,000 entries, the most any bundle may have. Archive header fields are plain octal digits.
+
+**CLI.**
+
+```
+director-db export --out DIR [--tar FILE] [--references-only-users] [--kinds a,b]
+    [--project SLUG] [--include-records --i-understand-records-contain-sensitive-data]
+    [--lock-timeout SECONDS]
+director-db pack --dir DIR --tar FILE
+director-db import (--dir DIR | --tar FILE) [--trusted-keys FILE] [--apply] [--merge]
+    [--allow-role-grants --role-grants-sha256 HEX] [--offline]
+```
+
+Import prints the report as JSON on stdout. A refusal is one line on stderr in the log format, `level=ERROR logger=agent_director_db.cli msg='ImportRejected[<code>]: <message>'`, where `<code>` is an `ImportRejectCode` value (a signature refusal reads `SignatureRejected[<code>]: ...`; the message names the rule and the place and never a submitted value). Exit codes: 0 success, 1 refused or failed, 2 invalid arguments (including `--offline` with `--apply` or `--merge`), 75 retryable. The in-process entry point is `agent_director_db.yamlio.import_.import_bundle` (also importable lazily from `agent_director_db.yamlio`), whose `before_commit(connection, report)` hook runs in the open transaction with a copy of the report and rolls everything back if it raises.
+
+### Import refusals
+
+Every `ImportRejected` carries exactly one code. Only the last three rows are transient (exit 75, nothing written); every other refusal is deterministic, so repeating the same import fails the same way until the bundle, the keys or the target change.
+
+| Code or error | Meaning | Raised in | A retry can succeed |
+|---|---|---|---|
+| `signature_absent` | `manifest.yaml.sig` is missing from the bundle | Apply and first-run restore. A dry run reports the signature as `absent` | No |
+| `signature_invalid` | The signature is malformed, was not made by a trusted key, or no trusted keys were supplied | Apply and first-run restore. A dry run reports the signature as `invalid` | No |
+| `revision_mismatch` | The bundle's schema revision is not the database's, or the database is not at this image's head. A records bundle names its revision and the release to restore it with (see "Records scope") | Dry run, apply and first-run restore | No |
+| `hash_mismatch` | A file, the manifest or (for a first-run restore) the pinned manifest digest does not match its recorded SHA-256, including the digest a restored database recorded; a file that changed between the two read passes also counts | Dry run, apply and first-run restore | No |
+| `role_grants_refused` | The bundle holds role grants and `--allow-role-grants` was not given, or the grant list no longer matches `--role-grants-sha256` | Apply (the CLI also refuses `--allow-role-grants` without the hash before it connects) | No |
+| `conflict` | A natural key, credential id or repository position already exists, a records target is not empty (`target not empty: <kind>`), a unique constraint refused a row, or a first-run restore found a database that holds rows but was never restored from a bundle, or whose restore audit row records no manifest digest | Apply and first-run restore. A dry run lists conflicts in its report instead of raising | No |
+| `invalid` | Anything else the bundle or the target breaks: malformed or oversized input, an unknown field, a rule a CHECK or trigger enforces (including a record time later than the database's clock), a refused principal such as the owner or a superuser | Dry run (what it can see), apply and first-run restore | No |
+| `LockTimeout` | The migration lock stayed held by another session for the whole wait: an apply waits for a migration or another apply, an export for a migration or an apply | Apply, export, first-run restore | Yes, once the holder ends |
+| `LockConflict` | A row lock timed out or a deadlock was detected; nothing was written | Apply and first-run restore | Yes |
+| `DatabaseUnavailable` | The connection was refused or dropped (no SQLSTATE, or class 08), or the server shut down, ran out of a resource or cancelled the statement (class 40, 53, 57 or 58); nothing was written, except that an error during `COMMIT` is ambiguous | Apply, dry run and first-run restore | Yes. After a failure during `COMMIT`, run a dry run first: the work may have committed |
+
+`LockTimeout`, `LockConflict` and `DatabaseUnavailable` are not `ImportRejected`; the CLI prints their message and exits 75, and `LockConflict` and `DatabaseUnavailable` are subclasses of `LockTimeout`, so one handler covers all three. The CLI maps the same database errors of every other command, `upgrade` and `export` included, to exit 75. `ExportRefused` (a bad request, an existing output path, a number a bundle cannot hold, a lineage that needs too much re-reading, a refused `pack`) is a separate error and exits 1.
+
+## First-run records restore
+
+`director-db first-run-restore --source PATH --trusted-keys FILE --bundle-manifest-sha256 HEX [--source-root DIR] [--role-grants-sha256 HEX]` imports a signed records bundle into a database that holds nothing yet, and does nothing otherwise. The chart runs it as the `db-first-run-restore` initContainer (see the chart README), after `db-migrate` and before the API starts.
+
+**What it does.** It connects with the `PG*` variables as the application role and refuses the owner, a superuser and a database that is not at the schema head. Then it reads, in one read-only transaction, whether any platform table holds a row and which manifest digests the `db.import` audit rows of a records import record (`details.manifest_sha256`, the digest `--bundle-manifest-sha256` pins). If a table holds a row and the audit rows record exactly the pinned digest, it prints `first-run-restore outcome=SKIPPED reason=already_restored non_empty_tables=<n>` and exits 0 without opening the bundle, the trusted-keys file or the source path, so a deploy that follows a restore is a no-op and nothing is ever merged. If the audit rows record another digest, the command exits 1 with `the database was restored from a different bundle than the pinned manifest digest names; nothing was imported` (`hash_mismatch`). If a row records no digest, it exits 1 with `the database was restored by an import whose audit row records no bundle manifest digest, so the pinned digest cannot be checked; nothing was imported` (`conflict`). Neither message echoes a digest, and a green rollout therefore always means the pinned bundle is the one that was restored. If a table holds a row and there is no such audit row, the database was filled by something else (for example an API that seeded a first user before the restore was switched on): the command exits 1 with `the database is not empty (<n> tables hold rows) and was not restored from a bundle; nothing was imported and the bundle is kept`, so the rollout cannot go green without the records. The audit row is a marker that separates an operator's mistake from a restore; any role that may append audit rows can write one, so it does not stop a malicious application-role writer. If every table is empty it checks that the source exists and, when `--source-root` is given, that its real path (links followed) stays under that directory, then hands it to the records import with `first_run=True`, which refuses anything but a signed records bundle that holds users, and refuses a bundle whose manifest digest is not the one pinned with `--bundle-manifest-sha256`, before it touches the database. The import then takes the migration lock and `LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`, checks emptiness again, inserts in one transaction and writes the `db.import` audit rows, one per owner. A failure or a kill before the commit leaves the database empty, and the next attempt retries; after the commit the audit row keeps the database from ever looking empty again. On success the command prints, and also writes to the container's termination message, one line: `first-run-restore outcome=APPLIED rows=<n> role_grants=<n> role_grants_sha256=<hex> manifest_sha256=<hex> signer=<fingerprint>`; the signer is the verified bundle's, not read back after the commit. It never prints the import report, because the role grants name credential targets.
+
+**Source.** A packed archive (`director-db pack`) or a signed bundle directory. A symbolic link and anything that is not a regular file are refused: Secret and ConfigMap volumes expose every file through a `..data` link, and a Secret is capped at 1 MiB, so the chart reads the bundle from an operator-created PersistentVolumeClaim. The trusted keys are `ssh-ed25519` lines in a regular file that is not writable by group or others and is owned by the invoking user or root.
+
+**Role grants.** A bundle that confers privilege (a privileged user, a project admin, a credential with its target) is refused unless `--role-grants-sha256` carries the hash of its grant list. Read the hash, and review the grants, without a database:
+
+```
+director-db import --tar bundle.tar.gz --trusted-keys trusted_keys --offline
+```
+
+`--offline` prints the report a dry run would (counts, `role_grants`, `role_grants_sha256`, `signature`, no conflicts, `applied` false) plus `manifest_sha256`, the digest of the manifest that the signature covers, and needs no `PG*` variable. The role-grant hash alone does not identify a bundle: another bundle signed by the same key can hold the same grants. `manifest_sha256` does, and `--bundle-manifest-sha256` (required) makes the restore refuse any other bundle with `hash_mismatch` before it touches the database, without echoing either digest. It reads only a records bundle, because the grants of a records bundle depend on the bundle alone: it goes into an empty database. A definitions bundle is refused, and `--offline` with `--apply` or `--merge` is an argument error (exit 2).
+
+**Exit codes.**
+
+| Exit | Cause | What to do |
+|---|---|---|
+| 0 | `APPLIED` or `SKIPPED` | Nothing |
+| 1 | The signature is absent or not from a trusted key; a hash mismatch; the bundle is not a records bundle with users; the bundle's revision is not the database's; role grants without the matching hash; the manifest is not the pinned one; the database holds rows but was never restored from a bundle, or was restored from a bundle other than the pinned one, or by an import whose audit row records no manifest digest; the source is missing, a link, not a regular file or outside the claim mount; the trusted-keys file is unusable; the database is not at head; the connecting role is the owner or a superuser; another importer filled the database first (`conflict`) | Read the message (it names the rule, never a value), fix the cause and redeploy; the database is still empty |
+| 2 | A required argument is missing or an argument is unknown (argparse) | Fix the container's arguments. A malformed hash is exit 1 |
+| 75 | The migration lock stayed held, a row lock timed out, or the database was unavailable | Retry; the kubelet restarts the initContainer |
+
+The causes in the exit 1 row are the codes of "Import refusals". The workers pass their schema gate as soon as `db-migrate` finishes, possibly while `db-first-run-restore` is still importing. They write nothing today; before workers write, they must also be gated on the restore having finished.
+
+**Runbook.**
+
+1. On the source platform, export the records with `director-db export --out DIR --include-records --i-understand-records-contain-sensitive-data` (see "Running commands in the cluster").
+2. Sign `manifest.yaml` with `ssh-keygen -Y sign -f KEY -n agent-director-export@v1 manifest.yaml` and run `director-db pack --dir DIR --tar bundle.tar.gz`.
+3. Check out the release whose `SCHEMA_HEAD` equals the bundle's `alembic_revision`; its chart and images are what step 6 deploys. This step deploys nothing: an API that starts on the empty database before the restore is configured can seed rows, and the restore then fails closed. A records bundle imports only at its own schema; `git log -- libs/db/agent_director_db/SCHEMA_HEAD` finds that release.
+4. Run `director-db import --tar bundle.tar.gz --trusted-keys trusted_keys --offline`, review the grants and copy `role_grants_sha256` and `manifest_sha256`.
+5. Create the PersistentVolumeClaim and copy the archive into it through a short-lived pod that mounts it, then delete that pod. The claim must exist before step 6 and be mountable by the `unified-api` pod: a `ReadWriteOnce` claim binds to one node, so the copy pod must be gone, and the claim's storage class must be able to place the `unified-api` pod.
+6. Set `dbMigrator.firstRunRestore.*` (see the chart README) and deploy once with a long enough `MIGRATION_WAIT_TIMEOUT`: the restore adds to the wait. Budget over 25 minutes per million run events, and raise `dbMigrator.resources.limits.memory` for a database with many tasks or runs, whose lineage index is held in memory (about 165 MB per million rows).
+7. Confirm `outcome=APPLIED` with `kubectl logs <pod> -c db-first-run-restore`, or in the container's termination message.
+8. Only after `outcome=APPLIED` has been seen once, set `dbMigrator.firstRunRestore.enabled=false` and delete the claim. The bundle holds personal data, and a deleted claim blocks scheduling while the value stays on. Keep the claim if the log says `was not restored from a bundle`: the restore did not run. While `enabled` stays on, keep `bundleManifestSha256` at the restored bundle's digest: a deploy that pins another bundle exits 1 rather than reporting `SKIPPED`.
+
+A stratum graduation and a module-review checkpoint keep their effect after a restore (the documented exception); every other restored approval, grade and override is excluded by the `effective_*` views.

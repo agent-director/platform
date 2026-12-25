@@ -12,6 +12,7 @@ dependencies = [
     "httpx",
     "pyyaml==6.0.4",
     "cachetools==8.0.5",
+    "psycopg[binary]==3.3.10",
 ]
 
 [project.scripts]

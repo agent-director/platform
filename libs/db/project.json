@@ -1,0 +1,22 @@
+{
+  "name": "db",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "library",
+  "sourceRoot": "libs/db/agent_director_db",
+  "implicitDependencies": ["contracts"],
+  "tags": ["scope:shared", "type:db"],
+  "targets": {
+    "lint": {
+      "command": "mise exec -- ruff check libs/db"
+    },
+    "format-check": {
+      "command": "mise exec -- ruff format --check libs/db"
+    },
+    "typecheck": {
+      "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml libs/db"
+    },
+    "test": {
+      "command": "mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit --basetemp=.cache/pytest/tmp-db"
+    }
+  }
+}
