@@ -442,7 +442,9 @@ def _passes_guard(value: object) -> bool:
 
 
 def _is_text_list(value: object) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    return isinstance(value, list) and all(
+        isinstance(item, str) and _is_storable_text(item) for item in value
+    )
 
 
 def register_text_guard(model_cls: type, *columns: str) -> None:

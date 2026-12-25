@@ -447,7 +447,8 @@ def test_the_text_guards_refuse_a_whole_url_with_userinfo_only() -> None:
     assert caught.value.column == "label"
     assert hostile not in str(caught.value)
     assert validate_row(Scratch, {"items": ["git", f"x {hostile}"]})
-    for bad in (["git", hostile], "git", ["a", 1], [["a"]], {"a": "b"}):
+    unstorable = ([f"a{chr(0)}"], [f"a{chr(0xD800)}"])
+    for bad in (["git", hostile], "git", ["a", 1], [["a"]], {"a": "b"}, *unstorable):
         with pytest.raises(RowValidationError):
             validate_row(Scratch, {"items": bad})
 
