@@ -5,13 +5,24 @@ import subprocess
 import sys
 import textwrap
 
-from agent_director_db.locks import MIGRATION_LOCK_KEY, lock_halves
+from agent_director_db.locks import (
+    MIGRATION_LOCK_KEY,
+    VIKUNJA_PROVISION_LOCK_KEY,
+    lock_halves,
+)
 
 
 def test_lock_key_is_the_documented_derivation() -> None:
     digest = hashlib.sha256(b"agent-director:schema-migrations").digest()
     assert MIGRATION_LOCK_KEY == int.from_bytes(digest[:8], "big", signed=True)
     assert -(2**63) <= MIGRATION_LOCK_KEY < 2**63
+
+
+def test_vikunja_provision_lock_key_is_the_documented_derivation() -> None:
+    digest = hashlib.sha256(b"agent-director:vikunja-provision").digest()
+    assert VIKUNJA_PROVISION_LOCK_KEY == int.from_bytes(digest[:8], "big", signed=True)
+    assert -(2**63) <= VIKUNJA_PROVISION_LOCK_KEY < 2**63
+    assert VIKUNJA_PROVISION_LOCK_KEY != MIGRATION_LOCK_KEY
 
 
 def test_lock_halves_are_the_unsigned_representation() -> None:

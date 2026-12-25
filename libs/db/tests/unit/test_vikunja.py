@@ -4,10 +4,13 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
 
 import psycopg
 import pytest
@@ -24,7 +27,12 @@ from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import backup, cli, migrate, vikunja
 from agent_director_db.engine import create_sync
-from agent_director_db.vikunja import MigrationStatus, VikunjaState
+from agent_director_db.vikunja import (
+    MigrationStatus,
+    VikunjaProvisionError,
+    VikunjaSchemaError,
+    VikunjaState,
+)
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "vikunja_schema.sql"
 _ARCHIVE_ENTRIES_TO_SKIP = re.compile(
@@ -35,6 +43,7 @@ _OLDER_HEAD = "20260906180128"
 _EXPECTED_HEAD = "20261217124829"
 _NEWER_HEAD = "20261231235959"
 _EXPECTED_COUNT = 2
+_TOKEN_PREFIX = "t" + "k_"
 _OPS_MODULES = (
     "ruamel",
     "ruamel.yaml",
@@ -744,3 +753,771 @@ def test_vikunja_backup_restores_into_empty_database(
     assert done.returncode == 0, done.stderr
 
     assert _contents(scratch_db.owner, tables) == rows_at_dump
+
+
+# --- provisioning helpers -----------------------------------------------------
+
+
+def _new_token() -> str:
+    return f"{_TOKEN_PREFIX}{secrets.token_hex(20)}"
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _write_valid_tokens(token_dir: Path) -> tuple[str, str]:
+    token_dir.mkdir(parents=True, exist_ok=True)
+    orch = _new_token()
+    dash = _new_token()
+    (token_dir / "orchestrator").write_text(f"{orch}\n", encoding="utf-8")
+    (token_dir / "dashboard").write_text(f"{dash}\n", encoding="utf-8")
+    return orch, dash
+
+
+class _UserRow(TypedDict):
+    id: int
+    username: str
+    password: object
+    status: int
+    issuer: object
+    bot_owner_id: int | None
+    xmin: str
+
+
+class _TokenRow(TypedDict):
+    id: int
+    title: str
+    owner_id: int
+    token_sha256: object
+    token_salt: object
+    token_hash: object
+    token_last_eight: object
+    permissions: object
+    expires_at: object
+    xmin: str
+
+
+def _fetch_users(env: Mapping[str, str]) -> dict[str, _UserRow]:
+    with connect(env) as connection:
+        rows = run_sql(
+            connection,
+            """
+            SELECT id, username, password, status, issuer, bot_owner_id, xmin::text
+            FROM public.users
+            ORDER BY id ASC
+            """,
+        ).fetchall()
+    return {
+        str(row[1]): {
+            "id": int(row[0]),
+            "username": str(row[1]),
+            "password": row[2],
+            "status": int(row[3]),
+            "issuer": row[4],
+            "bot_owner_id": None if row[5] is None else int(row[5]),
+            "xmin": str(row[6]),
+        }
+        for row in rows
+    }
+
+
+def _fetch_tokens(env: Mapping[str, str]) -> list[_TokenRow]:
+    with connect(env) as connection:
+        rows = run_sql(
+            connection,
+            """
+            SELECT id, title, owner_id, token_sha256, token_salt, token_hash,
+                   token_last_eight, permissions, expires_at, xmin::text
+            FROM public.api_tokens
+            ORDER BY id ASC
+            """,
+        ).fetchall()
+    return [
+        {
+            "id": int(row[0]),
+            "title": str(row[1]),
+            "owner_id": int(row[2]),
+            "token_sha256": row[3],
+            "token_salt": row[4],
+            "token_hash": row[5],
+            "token_last_eight": row[6],
+            "permissions": row[7],
+            "expires_at": row[8],
+            "xmin": str(row[9]),
+        }
+        for row in rows
+    ]
+
+
+def _fail_wait_for_readiness(*_: object, **__: object) -> object:
+    raise AssertionError("wait_for_readiness must not be called")
+
+
+def _capture_output_and_logs(
+    capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> str:
+    captured = capsys.readouterr()
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    return f"{captured.out}\n{captured.err}\n{log_text}"
+
+
+# --- permission pins ----------------------------------------------------------
+
+
+def test_vikunja_bot_permissions_and_specs_are_pinned() -> None:
+    expected_orchestrator = {
+        "projects": ("read_all", "read_one", "create", "update"),
+        "projects_users": ("read_all", "create"),
+        "tasks": ("read_all", "read_one", "create", "update"),
+        "tasks_relations": ("create", "delete"),
+        "tasks_comments": ("read_all", "create"),
+    }
+    expected_dashboard = {
+        "projects": ("read_all", "read_one"),
+        "tasks": ("read_all", "read_one"),
+        "tasks_comments": ("read_all",),
+    }
+
+    assert vikunja.OWNER_USERNAME == "platform-owner"
+    assert vikunja.TOKEN_EXPIRY == datetime(2099, 1, 1, 0, 0, 0)
+    assert vikunja.ORCHESTRATOR_PERMISSIONS == expected_orchestrator
+    assert vikunja.DASHBOARD_PERMISSIONS == expected_dashboard
+    assert [
+        (spec.username, spec.token_file, spec.token_title, spec.permissions)
+        for spec in vikunja.BOT_SPECS
+    ] == [
+        (
+            "bot-orchestrator",
+            "orchestrator",
+            "platform-managed:orchestrator",
+            expected_orchestrator,
+        ),
+        (
+            "bot-dashboard",
+            "dashboard",
+            "platform-managed:dashboard",
+            expected_dashboard,
+        ),
+    ]
+    for perms in (vikunja.ORCHESTRATOR_PERMISSIONS, vikunja.DASHBOARD_PERMISSIONS):
+        assert "delete" not in perms.get("projects", ())
+        assert "delete" not in perms.get("tasks", ())
+
+
+# --- token reading ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["orchestrator", "dashboard"])
+def test_provision_missing_token_file_exits_1_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    missing: str,
+) -> None:
+    token_dir = tmp_path / "tokens"
+    orch, dash = _write_valid_tokens(token_dir)
+    (token_dir / missing).unlink()
+    present_token = dash if missing == "orchestrator" else orch
+    monkeypatch.setattr(migrate, "wait_for_readiness", _fail_wait_for_readiness)
+
+    with caplog.at_level(logging.DEBUG):
+        code = cli.main(["vikunja", "provision", "--token-dir", str(token_dir)])
+
+    assert code == cli.EXIT_ERROR
+    combined = _capture_output_and_logs(capsys, caplog)
+    assert missing in combined
+    assert present_token not in combined
+    assert _sha256_hex(present_token) not in combined
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_prefix",
+        "too_short",
+        "uppercase_hex",
+        "trailing_space",
+        "double_newline",
+        "non_utf8",
+    ],
+)
+def test_provision_malformed_token_exits_1_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    token_dir = tmp_path / "tokens"
+    valid_orch, valid_dash = _write_valid_tokens(token_dir)
+    base = _new_token()
+    secrets_to_hide = [valid_orch, valid_dash, base]
+
+    if case == "wrong_prefix":
+        bad_raw = f"xx_{secrets.token_hex(20)}"
+        secrets_to_hide.append(bad_raw)
+        (token_dir / "orchestrator").write_text(f"{bad_raw}\n", encoding="utf-8")
+    elif case == "too_short":
+        bad_raw = f"{_TOKEN_PREFIX}{secrets.token_hex(19)}"
+        secrets_to_hide.append(bad_raw)
+        (token_dir / "orchestrator").write_text(f"{bad_raw}\n", encoding="utf-8")
+    elif case == "uppercase_hex":
+        bad_raw = f"{_TOKEN_PREFIX}{secrets.token_hex(20).upper()}"
+        secrets_to_hide.append(bad_raw)
+        (token_dir / "orchestrator").write_text(f"{bad_raw}\n", encoding="utf-8")
+    elif case == "trailing_space":
+        (token_dir / "orchestrator").write_text(f"{base} \n", encoding="utf-8")
+    elif case == "double_newline":
+        (token_dir / "orchestrator").write_text(f"{base}\n\n", encoding="utf-8")
+    elif case == "non_utf8":
+        (token_dir / "orchestrator").write_bytes(f"{base}\n".encode("ascii") + b"\xff")
+
+    monkeypatch.setattr(migrate, "wait_for_readiness", _fail_wait_for_readiness)
+
+    with caplog.at_level(logging.DEBUG):
+        code = cli.main(["vikunja", "provision", "--token-dir", str(token_dir)])
+
+    assert code == cli.EXIT_ERROR
+    combined = _capture_output_and_logs(capsys, caplog)
+    assert "orchestrator" in combined
+    for value in secrets_to_hide:
+        assert value not in combined
+        assert _sha256_hex(value) not in combined
+
+
+def test_provision_equal_tokens_exits_1_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token_dir = tmp_path / "tokens"
+    token_dir.mkdir()
+    shared = _new_token()
+    (token_dir / "orchestrator").write_text(f"{shared}\n", encoding="utf-8")
+    (token_dir / "dashboard").write_text(f"{shared}\n", encoding="utf-8")
+    monkeypatch.setattr(migrate, "wait_for_readiness", _fail_wait_for_readiness)
+
+    with caplog.at_level(logging.DEBUG):
+        code = cli.main(["vikunja", "provision", "--token-dir", str(token_dir)])
+
+    assert code == cli.EXIT_ERROR
+    combined = _capture_output_and_logs(capsys, caplog)
+    assert shared not in combined
+    assert _sha256_hex(shared) not in combined
+
+
+def test_read_tokens_accepts_kubernetes_secret_symlinks(tmp_path: Path) -> None:
+    mount_dir = tmp_path / "secret-mount"
+    backing_dir = mount_dir / "..2026_12_25_00_00_00"
+    backing_dir.mkdir(parents=True)
+    orch = _new_token()
+    dash = _new_token()
+    (backing_dir / "orchestrator").write_text(f"{orch}\n", encoding="utf-8")
+    (backing_dir / "dashboard").write_text(f"{dash}\n", encoding="utf-8")
+    data_link = mount_dir / "..data"
+    data_link.symlink_to(backing_dir.name)
+    (mount_dir / "orchestrator").symlink_to("..data/orchestrator")
+    (mount_dir / "dashboard").symlink_to("..data/dashboard")
+
+    hashes = vikunja.read_tokens(mount_dir)
+
+    assert hashes == {
+        "orchestrator": _sha256_hex(orch),
+        "dashboard": _sha256_hex(dash),
+    }
+
+
+def test_provision_validates_tokens_before_database_readiness_wait(
+    fresh_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token_dir = tmp_path / "bad-tokens"
+    token_dir.mkdir()
+    _apply_env(monkeypatch, {**fresh_db.owner, "PGPORT": "1"})
+
+    def fail_if_called(*_: object, **__: object) -> object:
+        raise AssertionError("database readiness wait should not run")
+
+    monkeypatch.setattr(migrate, "wait_for_readiness", fail_if_called)
+
+    code = cli.main(
+        [
+            "vikunja",
+            "provision",
+            "--token-dir",
+            str(token_dir),
+            "--lock-timeout",
+            "30",
+        ]
+    )
+
+    assert code == cli.EXIT_ERROR
+
+
+# --- provisioning against PostgreSQL 18 ---------------------------------------
+
+
+def test_provision_first_run_and_idempotent_second_run(
+    fresh_db: DbEnv,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    orch, dash = _write_valid_tokens(token_dir)
+
+    with caplog.at_level(logging.DEBUG):
+        first = vikunja.provision(
+            fresh_db.owner, token_dir=token_dir, lock_timeout_s=30
+        )
+
+    assert first == vikunja.ProvisionResult(
+        users_created=3,
+        users_updated=0,
+        tokens_created=2,
+        tokens_updated=0,
+        tokens_deleted=0,
+    )
+    users_after_first = _fetch_users(fresh_db.owner)
+    assert set(users_after_first) == {
+        "platform-owner",
+        "bot-orchestrator",
+        "bot-dashboard",
+    }
+    owner = users_after_first["platform-owner"]
+    assert owner["issuer"] == "local"
+    assert owner["status"] == 0
+    assert owner["password"] == ""
+    assert owner["bot_owner_id"] is None
+    for bot_name in ("bot-orchestrator", "bot-dashboard"):
+        bot = users_after_first[bot_name]
+        assert bot["issuer"] == "local"
+        assert bot["status"] == 0
+        assert bot["password"] == ""
+        assert bot["bot_owner_id"] == owner["id"]
+
+    tokens_after_first = _fetch_tokens(fresh_db.owner)
+    tokens_by_title = {row["title"]: row for row in tokens_after_first}
+    assert set(tokens_by_title) == {
+        "platform-managed:orchestrator",
+        "platform-managed:dashboard",
+    }
+    expected_expiry = datetime(2099, 1, 1, 0, 0, 0)
+    for spec, raw in (
+        (vikunja.BOT_SPECS[0], orch),
+        (vikunja.BOT_SPECS[1], dash),
+    ):
+        row = tokens_by_title[spec.token_title]
+        assert row["owner_id"] == users_after_first[spec.username]["id"]
+        assert row["token_salt"] is None
+        assert row["token_hash"] is None
+        assert row["token_last_eight"] is None
+        assert row["token_sha256"] == _sha256_hex(raw)
+        assert row["expires_at"] == expected_expiry
+        assert row["permissions"] == {
+            key: list(values) for key, values in spec.permissions.items()
+        }
+
+    log_text = "\n".join(record.getMessage() for record in caplog.records)
+    for secret in (orch, dash, _sha256_hex(orch), _sha256_hex(dash)):
+        assert secret not in log_text
+
+    second = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert second == vikunja.ProvisionResult(
+        users_created=0,
+        users_updated=0,
+        tokens_created=0,
+        tokens_updated=0,
+        tokens_deleted=0,
+    )
+    users_after_second = _fetch_users(fresh_db.owner)
+    tokens_by_title_second = {
+        row["title"]: row for row in _fetch_tokens(fresh_db.owner)
+    }
+    for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
+        assert (
+            users_after_second[username]["xmin"] == users_after_first[username]["xmin"]
+        )
+    for title in ("platform-managed:orchestrator", "platform-managed:dashboard"):
+        assert tokens_by_title_second[title]["xmin"] == tokens_by_title[title]["xmin"]
+
+
+def test_provision_rotating_one_token_updates_only_that_row(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _, dash = _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    users_before = _fetch_users(fresh_db.owner)
+    tokens_before = {row["title"]: row for row in _fetch_tokens(fresh_db.owner)}
+
+    rotated_orch = _new_token()
+    (token_dir / "orchestrator").write_text(f"{rotated_orch}\n", encoding="utf-8")
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result == vikunja.ProvisionResult(
+        users_created=0,
+        users_updated=0,
+        tokens_created=0,
+        tokens_updated=1,
+        tokens_deleted=0,
+    )
+    users_after = _fetch_users(fresh_db.owner)
+    tokens_after = {row["title"]: row for row in _fetch_tokens(fresh_db.owner)}
+    for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
+        assert users_after[username]["xmin"] == users_before[username]["xmin"]
+    orch_after = tokens_after["platform-managed:orchestrator"]
+    dash_after = tokens_after["platform-managed:dashboard"]
+    assert orch_after["token_sha256"] == _sha256_hex(rotated_orch)
+    assert orch_after["xmin"] != tokens_before["platform-managed:orchestrator"]["xmin"]
+    assert dash_after["token_sha256"] == _sha256_hex(dash)
+    assert dash_after["xmin"] == tokens_before["platform-managed:dashboard"]["xmin"]
+
+
+def test_provision_clears_legacy_token_columns(fresh_db: DbEnv, tmp_path: Path) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    orch, _ = _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            """
+            UPDATE public.api_tokens
+            SET token_salt = 'legacy-salt',
+                token_hash = 'legacy-hash',
+                token_last_eight = 'deadbeef'
+            WHERE title = 'platform-managed:orchestrator'
+            """
+        )
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result.tokens_updated == 1
+    tokens = {row["title"]: row for row in _fetch_tokens(fresh_db.owner)}
+    orch_row = tokens["platform-managed:orchestrator"]
+    assert orch_row["token_sha256"] == _sha256_hex(orch)
+    assert orch_row["token_salt"] is None
+    assert orch_row["token_hash"] is None
+    assert orch_row["token_last_eight"] is None
+
+
+def test_provision_deletes_unmanaged_and_duplicate_tokens_only_for_managed_users(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    users = _fetch_users(fresh_db.owner)
+    original_tokens = {row["title"]: row for row in _fetch_tokens(fresh_db.owner)}
+    orig_orch_id = original_tokens["platform-managed:orchestrator"]["id"]
+    orig_dash_id = original_tokens["platform-managed:dashboard"]["id"]
+
+    with connect(fresh_db.owner) as connection:
+        other_row = run_sql(
+            connection,
+            """
+            INSERT INTO public.users (username, password, status, issuer, created, updated)
+            VALUES ('other-human', '', 0, 'local',
+                    '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+            RETURNING id
+            """,
+        ).fetchone()
+        assert other_row is not None
+        other_id = int(other_row[0])
+        other_token_id: int | None = None
+        for title, owner_id, digest in (
+            (
+                "manual-owner-token",
+                users["platform-owner"]["id"],
+                _sha256_hex(_new_token()),
+            ),
+            (
+                "manual-orchestrator-token",
+                users["bot-orchestrator"]["id"],
+                _sha256_hex(_new_token()),
+            ),
+            (
+                "platform-managed:dashboard",
+                users["bot-dashboard"]["id"],
+                _sha256_hex(_new_token()),
+            ),
+            (
+                "other-user-token",
+                other_id,
+                _sha256_hex(_new_token()),
+            ),
+        ):
+            inserted = connection.execute(
+                """
+                INSERT INTO public.api_tokens
+                    (title, owner_id, token_sha256, permissions, expires_at, created)
+                VALUES (%s, %s, %s, '{}'::json,
+                        '2099-01-01 00:00:00', '2026-01-01 00:00:00')
+                RETURNING id
+                """,
+                (title, owner_id, digest),
+            ).fetchone()
+            assert inserted is not None
+            if title == "other-user-token":
+                other_token_id = int(inserted[0])
+        assert other_token_id is not None
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result.tokens_deleted == 3
+    remaining = _fetch_tokens(fresh_db.owner)
+    assert {(row["id"], row["title"]) for row in remaining} == {
+        (orig_orch_id, "platform-managed:orchestrator"),
+        (orig_dash_id, "platform-managed:dashboard"),
+        (other_token_id, "other-user-token"),
+    }
+    assert any(
+        row["id"] == other_token_id and row["owner_id"] == other_id for row in remaining
+    )
+
+
+def test_provision_resets_nonzero_status_and_clears_owner_password(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            """
+            UPDATE public.users
+            SET status = 1
+            WHERE username IN ('platform-owner', 'bot-orchestrator', 'bot-dashboard')
+            """
+        )
+        connection.execute(
+            """
+            UPDATE public.users
+            SET password = %s
+            WHERE username = 'platform-owner'
+            """,
+            (secrets.token_hex(16),),
+        )
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result.users_updated == 3
+    users = _fetch_users(fresh_db.owner)
+    for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
+        assert users[username]["status"] == 0
+        assert users[username]["password"] == ""
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_message"),
+    [
+        ("human_named_bot_dashboard", "does not belong to"),
+        ("bot_orchestrator_wrong_owner", "does not belong to"),
+        ("owner_is_bot", "must not have a bot_owner_id"),
+        ("owner_bad_issuer", "issuer"),
+        ("bot_orchestrator_bad_issuer", "issuer"),
+        ("bot_dashboard_bad_issuer", "issuer"),
+    ],
+)
+def test_provision_refusals_roll_back_entire_transaction(
+    fresh_db: DbEnv,
+    tmp_path: Path,
+    scenario: str,
+    expected_message: str,
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+
+    with connect(fresh_db.owner) as connection:
+        if scenario == "human_named_bot_dashboard":
+            connection.execute(
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('bot-dashboard', '', 0, 'local', NULL,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                """
+            )
+        elif scenario == "bot_orchestrator_wrong_owner":
+            other = run_sql(
+                connection,
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('other-human', '', 0, 'local', NULL,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                RETURNING id
+                """,
+            ).fetchone()
+            assert other is not None
+            connection.execute(
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('bot-orchestrator', '', 0, 'local', %s,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                """,
+                (int(other[0]),),
+            )
+        elif scenario == "owner_is_bot":
+            other = run_sql(
+                connection,
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('other-human', '', 0, 'local', NULL,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                RETURNING id
+                """,
+            ).fetchone()
+            assert other is not None
+            connection.execute(
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('platform-owner', '', 0, 'local', %s,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                """,
+                (int(other[0]),),
+            )
+        elif scenario == "owner_bad_issuer":
+            connection.execute(
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('platform-owner', '', 0, 'openid', NULL,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                """
+            )
+        elif scenario in ("bot_orchestrator_bad_issuer", "bot_dashboard_bad_issuer"):
+            owner = run_sql(
+                connection,
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES ('platform-owner', '', 1, 'local', NULL,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                RETURNING id
+                """,
+            ).fetchone()
+            assert owner is not None
+            bot_name = (
+                "bot-orchestrator"
+                if scenario == "bot_orchestrator_bad_issuer"
+                else "bot-dashboard"
+            )
+            connection.execute(
+                """
+                INSERT INTO public.users
+                    (username, password, status, issuer, bot_owner_id, created, updated)
+                VALUES (%s, '', 0, 'openid', %s,
+                        '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                """,
+                (bot_name, int(owner[0])),
+            )
+
+    before = _contents(fresh_db.owner, ("users", "api_tokens"))
+
+    with pytest.raises(VikunjaProvisionError, match=expected_message):
+        vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert _contents(fresh_db.owner, ("users", "api_tokens")) == before
+
+
+def test_provision_preflight_reports_dropped_token_sha256(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+    with connect(fresh_db.owner) as connection:
+        connection.execute("ALTER TABLE public.api_tokens DROP COLUMN token_sha256")
+
+    with pytest.raises(VikunjaSchemaError) as excinfo:
+        vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    message = str(excinfo.value)
+    assert "api_tokens.token_sha256" in message
+    assert "Vikunja's schema changed; update vikunja.py" in message
+
+
+@pytest.mark.parametrize("table", ["users", "api_tokens"])
+def test_provision_preflight_reports_unexpected_required_column(
+    fresh_db: DbEnv, tmp_path: Path, table: str
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            sql.SQL(
+                "ALTER TABLE public.{} ADD COLUMN unexpected_req TEXT NOT NULL"
+            ).format(sql.Identifier(table))
+        )
+
+    with pytest.raises(VikunjaSchemaError) as excinfo:
+        vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    message = str(excinfo.value)
+    assert f"{table}.unexpected_req" in message
+    assert "Vikunja's schema changed; update vikunja.py" in message
+
+
+def test_provision_unique_violation_logs_no_token_or_hash(
+    fresh_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    orch, dash = _write_valid_tokens(token_dir)
+    orch_sha = _sha256_hex(orch)
+    dash_sha = _sha256_hex(dash)
+
+    with connect(fresh_db.owner) as connection:
+        other = run_sql(
+            connection,
+            """
+            INSERT INTO public.users
+                (username, password, status, issuer, bot_owner_id, created, updated)
+            VALUES ('other-human', '', 0, 'local', NULL,
+                    '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+            RETURNING id
+            """,
+        ).fetchone()
+        assert other is not None
+        connection.execute(
+            """
+            INSERT INTO public.api_tokens
+                (title, owner_id, token_sha256, permissions, expires_at, created)
+            VALUES ('existing-token', %s, %s, '{}'::json,
+                    '2099-01-01 00:00:00', '2026-01-01 00:00:00')
+            """,
+            (int(other[0]), orch_sha),
+        )
+
+    before = _contents(fresh_db.owner, ("users", "api_tokens"))
+    _apply_env(monkeypatch, fresh_db.owner)
+
+    with caplog.at_level(logging.DEBUG):
+        code = cli.main(["vikunja", "provision", "--token-dir", str(token_dir)])
+
+    assert code == cli.EXIT_ERROR
+    combined = _capture_output_and_logs(capsys, caplog)
+    assert "VikunjaProvisionError" in combined
+    assert "constraint:" in combined
+    for secret in (orch, dash, orch_sha, dash_sha):
+        assert secret not in combined
+    assert _contents(fresh_db.owner, ("users", "api_tokens")) == before

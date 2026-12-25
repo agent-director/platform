@@ -408,6 +408,20 @@ def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
+    result = vikunja.provision(
+        os.environ,
+        token_dir=Path(args.token_dir),
+        lock_timeout_s=args.lock_timeout,
+    )
+    sys.stdout.write(
+        f"users_created={result.users_created} users_updated={result.users_updated} "
+        f"tokens_created={result.tokens_created} tokens_updated={result.tokens_updated} "
+        f"tokens_deleted={result.tokens_deleted}\n"
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="director-db", description="Agent Director database migrations."
@@ -617,6 +631,27 @@ def build_parser() -> argparse.ArgumentParser:
         f"(default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
     )
     vikunja_prepare.set_defaults(handler=_cmd_vikunja_prepare, action="vikunja prepare")
+    vikunja_provision = vikunja_commands.add_parser(
+        "provision",
+        help="provision Vikunja service accounts and token hashes from token files",
+    )
+    vikunja_provision.add_argument(
+        "--token-dir",
+        required=True,
+        metavar="DIR",
+        help="directory holding the 'orchestrator' and 'dashboard' token files",
+    )
+    vikunja_provision.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the database and the provision lock "
+        f"(default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    vikunja_provision.set_defaults(
+        handler=_cmd_vikunja_provision, action="vikunja provision"
+    )
     return parser
 
 
