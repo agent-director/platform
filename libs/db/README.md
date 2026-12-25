@@ -29,13 +29,14 @@
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py` (with `RUNTIME_ROLES`), and `versions/`, which holds the single baseline revision `0001_baseline` |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
 | `agent_director_db/runtime_grants.py` | The check of what each runtime role holds and of the triggers of every append-only and delete-guarded table, `RuntimeGrantsError`, `ProtectionTriggerError` and `repair_statements` |
-| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
+| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), importable without the `ops` extra |
 | `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
 | `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
+| `agent_director_db/vikunja.py` | Pre-migration inspection, backup coordination, and service-account provisioning behind `director-db vikunja` (see "Vikunja database tooling") |
 | `agent_director_db/cli.py` | The `director-db` console script |
 | `agent_director_db/SCHEMA_HEAD` | One line: the head revision id, rewritten by `director-db revision` |
 | `tests/unit/conftest.py` | PostgreSQL 18 session server, per-worker databases, and the function-scoped `fresh_db`, `migrated_db` and `scratch_db` fixtures |
@@ -54,6 +55,8 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
+| `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
+| `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
 Exit codes: `0` success, `1` error, `2` invalid arguments (argparse), `75` (`EX_TEMPFAIL`) for anything a retry can clear: the database, a role or the migration lock did not become available within `--lock-timeout`, a lock timed out (a DDL statement's included), a deadlock was detected, or the database refused or dropped the connection (`LockTimeout`, `LockConflict` and `DatabaseUnavailable`, see "Import refusals"). This holds for every command. A refused or broken connection carries no SQLSTATE, and neither does a wrong password, so a wrong password exits `75` too; the message carries the driver's reason. An error in a revision's own SQL exits `1`. The kubelet's initContainer backoff retries a `75`. `director db <args>` (the `director` CLI) exits `127` when `director-db` is not installed. The connection comes from the `PG*` variables only; the URL and the environment are never logged.
 
@@ -267,7 +270,7 @@ The sequence is fixed:
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
 
-**Reuse by another database.** `PgDumpBackup` is specific to the `platform` database: it verifies a dump by finding `public.alembic_version` in it. Reusing it for another database needs a database-generic entry point (a verification that does not need `alembic_version`, and keys under that database's own prefix), which the Vikunja database tooling owns and will build against the merged code. It must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
+**Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `_verify` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup object keys already use `PGDATABASE` as their prefix (`<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
 
 ### Keys
 
@@ -637,3 +640,95 @@ The causes in the exit 1 row are the codes of "Import refusals". The workers pas
 8. Only after `outcome=APPLIED` has been seen once, set `dbMigrator.firstRunRestore.enabled=false` and delete the claim. The bundle holds personal data, and a deleted claim blocks scheduling while the value stays on. Keep the claim if the log says `was not restored from a bundle`: the restore did not run. While `enabled` stays on, keep `bundleManifestSha256` at the restored bundle's digest: a deploy that pins another bundle exits 1 rather than reporting `SKIPPED`.
 
 A stratum graduation and a module-review checkpoint keep their effect after a restore (the documented exception); every other restored approval, grade and override is excluded by the `effective_*` views.
+
+## Vikunja database tooling
+
+`agent_director_db/vikunja.py` holds the database operations for the Vikunja task tracker behind `director-db vikunja`. Both subcommands connect using only the `PG*` environment variables (see "Engine contract"), import neither `contracts` nor the `ops` extra at module load time, and never log token values or hashes.
+
+### `director-db vikunja prepare`
+
+```sh
+director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]
+```
+
+Waits for PostgreSQL to become reachable (with no platform runtime or probe role checks), reads `public.migration`, classifies the database relative to the image's expected migration state, and triggers an encrypted pre-migration backup when migrations are pending.
+
+| Argument | Meaning |
+|---|---|
+| `--expected-head ID` | Required. Exactly 14 digits (`[0-9]{14}`): the newest migration ID expected in the Vikunja image |
+| `--expected-count N` | Required. Positive integer: the expected number of 14-digit migration IDs in the Vikunja image |
+| `--lock-timeout SECONDS` | Optional (default `120`). Positive finite number of seconds to wait for PostgreSQL to become reachable; exits `75` on expiry |
+| `--dump-timeout SECONDS` | Optional (default `600`). Positive finite time budget for the whole backup (version check, `pg_dump`, `pg_restore --list`, encryption and upload); exits `1` on expiry |
+
+Only rows in `public.migration` whose `id` is exactly 14 digits count toward `db_head` (the maximum) and `db_count` (the count). The database is classified into one of five states:
+
+- **`FRESH`**: `public.migration` does not exist and `public` holds no non-extension objects (recognized via `pg_depend`, as in `upgrade`). No backup is taken; the `ops` extra is not imported and no `DB_BACKUP_*` variable is read.
+- **`UNMANAGED`**: `public.migration` does not exist and `public` holds non-extension objects. Refused with `UnmanagedSchemaError` (exit `1`), naming the objects, so Vikunja cannot initialize over unbacked-up data.
+- **`CURRENT`**: `db_head == expected_head` and `db_count == expected_count`. No backup is taken; the `ops` extra is not imported and no `DB_BACKUP_*` variable is read.
+- **`AHEAD`**: `db_head > expected_head`, or `db_head == expected_head` and `db_count > expected_count`. Refused with `VikunjaSchemaAheadError` (exit `1`) before any backup or write. The message states that the image is older than the database, that deploying the newer chart fixes it, and that going back requires the restore procedure in the chart README.
+- **`BEHIND`**: any other managed state (including an older head with a higher count, or an empty `public.migration` table). Calls `backup.build_hook` lazily with `version_table="migration"`, so the dump is verified to contain `public.migration` in its table of contents and uploaded under `<PGDATABASE>/<db_head or "none">_to_<expected_head>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`. If the backup fails or expires, `prepare` exits `1` so migrations do not run.
+
+**Interrupted-installation hint.** When the database is `BEHIND`, `public.migration` contains a `SCHEMA_INIT` row, and `public.users` is missing or empty, `prepare` logs a warning that the first installation was probably interrupted, that the database holds no data, and that recreating it is the fix. It only logs the warning and never repairs or deletes anything.
+
+On success, stdout prints `status=<STATUS> db_head=<head|none> db_count=<N> expected_head=<ID> expected_count=<N>`. When a backup is taken, the backup hook prints the receipt line (`backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>`) and writes it to the termination message as soon as the upload succeeds.
+
+| Exit | Cause |
+|---|---|
+| `0` | `FRESH` or `CURRENT` (no backup), or `BEHIND` after the backup succeeded |
+| `1` | `UNMANAGED` or `AHEAD` database, missing or invalid backup configuration while `BEHIND`, backup failure or `--dump-timeout` expiry, or any other non-transient error |
+| `2` | Invalid arguments (argparse validation of `--expected-head`, `--expected-count`, `--lock-timeout`, or `--dump-timeout`) |
+| `75` | Database did not become reachable within `--lock-timeout`, or a retryable lock or availability error (`LockTimeout`, `LockConflict`, `DatabaseUnavailable`) |
+
+**Restoring a Vikunja dump.** Follow the same recreate-and-filter procedure as "Restore (the only rollback)" above (never `pg_restore --clean` over the live database and never `DROP SCHEMA public CASCADE`):
+
+1. Download the encrypted object named by the receipt line from RustFS using the root key recipe in "Running commands in the cluster".
+2. Decrypt off-cluster to a file (never a pipe) with `age -d -i key.txt -o restore.dump restore.dump.age`, and confirm `sha256(cipher)` and `sha256(plain)` match the receipt line.
+3. Stop Vikunja workloads so nothing writes to the database.
+4. As the cluster superuser, drop and recreate the Vikunja database owned by the Vikunja owner role (`DROP DATABASE <db> WITH (FORCE); CREATE DATABASE <db> OWNER <owner>;`).
+5. Copy `restore.dump` into a one-off pod using the Vikunja owner role, filter out the `public` schema and extension entries from the table of contents, and restore without `--no-privileges`:
+
+   ```sh
+   pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list
+   pg_restore -L /work/restore.list --no-owner --exit-on-error -d <db> /work/restore.dump
+   ```
+
+6. Restart the Vikunja workload.
+
+### `director-db vikunja provision`
+
+```sh
+director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]
+```
+
+Reads and validates the managed API token files, verifies the Vikunja schema, and reconciles the three platform-owned accounts and their token hashes in a single locked transaction.
+
+| Argument | Meaning |
+|---|---|
+| `--token-dir DIR` | Required. Directory holding the regular files `orchestrator` and `dashboard` |
+| `--lock-timeout SECONDS` | Optional (default `120`). Positive finite number of seconds to wait for PostgreSQL readiness and the provision advisory lock; exits `75` on expiry |
+
+**Token files.** `orchestrator` and `dashboard` are read and validated before waiting for the database, so a bad Secret fails immediately. Each file must be a regular file (opened non-blocking, at most 128 bytes of UTF-8) holding, after stripping at most one trailing newline, a 43-character Vikunja API token (the 3-character prefix plus 40 lowercase hex characters). The two files must hold distinct tokens. Only the lowercase hex SHA-256 of the full token text (prefix included) is stored. Error messages name the file path and reason, never a token value or hash; integrity errors report only the constraint name.
+
+**Locking and schema preflight.** After readiness, `provision` opens one transaction, runs `SET LOCAL search_path = public`, and takes a transaction-level exclusive advisory lock on `VIKUNJA_PROVISION_LOCK_KEY` (derived from `agent-director:vikunja-provision`, separate from `MIGRATION_LOCK_KEY`). Any failure rolls back the entire transaction. Before writing, it queries `information_schema.columns` for `public.users` and `public.api_tokens` and refuses with `VikunjaSchemaError` (exit `1`, naming the columns and stating that Vikunja's schema changed) if any required column is missing or if either table has any other `NOT NULL` column without a default, identity, or generated expression:
+
+- `public.users`: `id`, `username`, `password`, `status`, `issuer`, `bot_owner_id`, `created`, `updated`
+- `public.api_tokens`: `id`, `title`, `owner_id`, `token_sha256`, `token_salt`, `token_hash`, `token_last_eight`, `permissions`, `expires_at`, `created`
+
+**Managed accounts and permissions.** All three accounts have `issuer = 'local'`, `status = 0` (active), and an empty password (`''`). Managed tokens expire at `2099-01-01 00:00:00` (naive UTC). Neither bot has delete permission on `projects` or `tasks`.
+
+| Account | Role / owner | Token file / title | Permissions |
+|---|---|---|---|
+| `platform-owner` | Owning account (`bot_owner_id IS NULL`) | None | — |
+| `bot-orchestrator` | Bot owned by `platform-owner` | `orchestrator` / `platform-managed:orchestrator` | `projects`: `read_all`, `read_one`, `create`, `update`; `projects_users`: `read_all`, `create`; `tasks`: `read_all`, `read_one`, `create`, `update`; `tasks_relations`: `create`, `delete`; `tasks_comments`: `read_all`, `create` |
+| `bot-dashboard` | Bot owned by `platform-owner` | `dashboard` / `platform-managed:dashboard` | `projects`: `read_all`, `read_one`; `tasks`: `read_all`, `read_one`; `tasks_comments`: `read_all` |
+
+An existing `platform-owner` with a non-null `bot_owner_id`, an existing bot whose `bot_owner_id` does not match `platform-owner`, or any managed account with an `issuer` other than `'local'` is refused with exit `1`. A managed account with a non-zero `status` or a non-empty `password` is reset to `status = 0` and `password = ''`.
+
+**Token ownership, legacy columns, and idempotency.** `provision` owns every token of `platform-owner`, `bot-orchestrator`, and `bot-dashboard`:
+
+- For each bot, it matches the managed row by `(owner_id, title)` (choosing the lowest `id` if duplicates exist), inserts it if absent, or updates it when any field differs.
+- The legacy columns `token_salt`, `token_hash`, and `token_last_eight` are always kept `NULL` (an empty string would collide with the unique index on `token_hash`).
+- Every other `public.api_tokens` row owned by any of the three managed accounts (extra, duplicate, or hand-made tokens) is deleted. Tokens owned by other users are untouched.
+- Token hashes are compared with `hmac.compare_digest`, legacy columns are checked to be `NULL`, `permissions` is stored as a JSON object of string arrays and compared after parsing in Python (PostgreSQL `json` has no `=` operator), and `expires_at` is compared directly. Re-running with unchanged inputs performs no writes.
+
+On success, stdout prints `users_created=<n> users_updated=<n> tokens_created=<n> tokens_updated=<n> tokens_deleted=<n>`. Exit codes: `0` success, `1` error (token file failure, schema preflight mismatch, account conflict, integrity error), `2` invalid arguments, `75` readiness timeout, provision lock timeout, or retryable database error.
