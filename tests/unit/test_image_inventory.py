@@ -1495,7 +1495,7 @@ def test_review_reports_a_verified_entry_that_no_longer_verifies(
             for name, item in (
                 ("null-referrer", None),
                 ("text-referrer", "sha256"),
-                ("empty-referrer", {}),
+                ("empty-referrer", dict[str, str]()),
                 ("referrer-type-is-no-text", {"digest": DIGEST, "artifactType": 1}),
             )
         ),
