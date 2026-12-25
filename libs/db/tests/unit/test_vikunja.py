@@ -1,6 +1,7 @@
 """Tests for Vikunja pre-migration inspection, backup coordination, and restore."""
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -1755,7 +1756,15 @@ def test_provision_update_unique_violation_logs_no_token_or_hash(
     assert _contents(fresh_db.owner, ("users", "api_tokens")) == before
 
 
-@pytest.mark.parametrize("drift", ["permissions", "expires_at"])
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "permissions",
+        "permissions_json_string",
+        "permissions_double_encoded",
+        "expires_at",
+    ],
+)
 def test_provision_reconciles_drifted_permissions_and_expiry(
     fresh_db: DbEnv,
     tmp_path: Path,
@@ -1774,6 +1783,32 @@ def test_provision_reconciles_drifted_permissions_and_expiry(
                 SET permissions = '{"projects":["read_all","delete"]}'::json
                 WHERE title = 'platform-managed:dashboard'
                 """
+            )
+        elif drift == "permissions_json_string":
+            connection.execute(
+                """
+                UPDATE public.api_tokens
+                SET permissions = '"corrupt"'::json
+                WHERE title = 'platform-managed:dashboard'
+                """
+            )
+        elif drift == "permissions_double_encoded":
+            double_encoded = json.dumps(
+                json.dumps(
+                    {
+                        key: list(values)
+                        for key, values in vikunja.DASHBOARD_PERMISSIONS.items()
+                    },
+                    sort_keys=True,
+                )
+            )
+            connection.execute(
+                """
+                UPDATE public.api_tokens
+                SET permissions = CAST(%s AS json)
+                WHERE title = 'platform-managed:dashboard'
+                """,
+                (double_encoded,),
             )
         else:
             connection.execute(

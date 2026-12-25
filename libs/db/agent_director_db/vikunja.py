@@ -603,12 +603,7 @@ def _ensure_token(
         and row.token_hash is None
         and row.token_last_eight is None
     )
-    stored_perms = (
-        json.loads(row.permissions)
-        if isinstance(row.permissions, str)
-        else row.permissions
-    )
-    same_perms = stored_perms == desired_perms
+    same_perms = row.permissions == desired_perms
     stored_expiry = row.expires_at
     if isinstance(stored_expiry, datetime) and stored_expiry.tzinfo is not None:
         stored_expiry = stored_expiry.astimezone(UTC).replace(tzinfo=None)
