@@ -47,6 +47,7 @@ from agent_director_db.models.bindings import (
 from agent_director_db.models.catalogue import (
     Agent,
     Block,
+    CatalogueDefinition,
     Credential,
     InstructionProfile,
     Integration,
@@ -2331,9 +2332,11 @@ def test_secret_shaped_values_are_scanned_only_where_the_contract_says() -> None
 def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
     hostile = "ssh://" + "git@github.com/org/repo.git"
     longer = f"clone {hostile} and build"
+    definitions = CatalogueDefinition.__subclasses__()
+    assert len(definitions) == 9
     for model, column in (
-        (Variant, "description"),
-        (Variant, "name"),
+        *((model, "name") for model in definitions),
+        *((model, "description") for model in definitions),
         (InstructionProfile, "body"),
         (Variant, "prompt_prefix"),
         (Block, "inline_script"),
@@ -2343,10 +2346,6 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
         (ModelDeployment, "provider"),
         (ModelDeployment, "upstream_model"),
         (ModelDeployment, "api_base"),
-        (Workflow, "description"),
-        (Agent, "description"),
-        (Integration, "description"),
-        (LogicalModel, "description"),
     ):
         failure = _rejected(model, {column: hostile})
         assert failure is not None, (model.__name__, column)
