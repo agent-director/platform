@@ -688,10 +688,18 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         for index, command in enumerate(commands)
         if command.startswith("kubectl ") and " exec " in command
     ]
+    crd_apply = next(
+        index
+        for index, command in enumerate(commands)
+        if "apply --server-side --force-conflicts -f -" in command
+    )
+    # `helm show crds | kube apply` runs both stages concurrently in a shell pipeline,
+    # so either side may log first, while both complete between RBAC and operator install.
     assert (
         platform_ns
         < rbac
-        < crds
+        < min(crds, crd_apply)
+        < max(crds, crd_apply)
         < operator
         < platform
         < min(sql)
@@ -705,7 +713,6 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         "--repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
         in commands[crds]
     )
-    assert any("apply --server-side --force-conflicts -f -" in cmd for cmd in commands)
     assert (
         "--repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
         in commands[operator]

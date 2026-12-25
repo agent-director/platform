@@ -1979,6 +1979,32 @@ def test_postgres_operator_rbac_same_namespace_renders_six_scoped_objects(
             "verbs": ["get", "list", "watch"],
         }
     ]
+    secrets_rules = [
+        rule for rule in operator_role["rules"] if "secrets" in rule["resources"]
+    ]
+    assert secrets_rules == [
+        {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "verbs": ["create", "delete", "get", "patch", "update"],
+        }
+    ]
+    exec_rules = [
+        rule for rule in operator_role["rules"] if "pods/exec" in rule["resources"]
+    ]
+    assert exec_rules == [
+        {
+            "apiGroups": [""],
+            "resources": ["pods/exec"],
+            "verbs": ["create"],
+        }
+    ]
+    operator_binding = resource(documents, "RoleBinding", "platform-postgres-operator")
+    assert operator_binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "platform-postgres-operator",
+    }
 
     sa = resource(documents, "ServiceAccount", "platform-postgres-operator")
     assert sa.get("automountServiceAccountToken") is not False
@@ -2035,6 +2061,11 @@ def test_postgres_operator_rbac_separate_namespace_adds_config_role(
     config_binding = resource(
         documents, "RoleBinding", "platform-postgres-operator-config"
     )
+    assert config_binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "platform-postgres-operator-config",
+    }
     assert config_binding["subjects"] == [
         {
             "kind": "ServiceAccount",
@@ -2043,6 +2074,11 @@ def test_postgres_operator_rbac_separate_namespace_adds_config_role(
         }
     ]
     operator_binding = resource(documents, "RoleBinding", "platform-postgres-operator")
+    assert operator_binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": "platform-postgres-operator",
+    }
     assert operator_binding["subjects"] == [
         {
             "kind": "ServiceAccount",
