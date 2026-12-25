@@ -24,12 +24,13 @@ keeps an accidental name collision an error).
 
 import os
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql.elements import conv
 from sqlalchemy.sql.sqltypes import String
 
 from agent_director_db.locks import MIGRATION_LOCK_KEY
@@ -67,13 +68,22 @@ class RuntimeRole:
     """One runtime database role and where its name comes from.
 
     The name resolves from ``-x <x_key>=``, then the ``env_key`` environment
-    variable, then ``default``.
+    variable, then ``default``. ``revision`` is the revision that first grants
+    the role its privileges on the existing objects.
     """
 
     x_key: str
     env_key: str
     default: str
+    revision: str = field(kw_only=True)
 
+
+# The rules below hold from the revision each entry names. Before the runner
+# applies a pending revision it judges the database by the entries of the
+# revisions already applied (``runtime_roles``, ``update_columns``,
+# ``append_only_tables`` and ``delete_guarded_tables`` take them), so a release may
+# add an entry; afterwards it applies them all.
+BASELINE_REVISION = "0001_baseline"
 
 # Every role here receives the same privileges: default table and sequence
 # privileges, schema ``USAGE``, ``SELECT`` on ``alembic_version``,
@@ -82,7 +92,9 @@ class RuntimeRole:
 # them. A change that needs another runtime role appends an entry here, and one
 # whose role needs less than the app adds the narrowing field in the same edit.
 RUNTIME_ROLES: tuple[RuntimeRole, ...] = (
-    RuntimeRole("app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE),
+    RuntimeRole(
+        "app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE, revision=BASELINE_REVISION
+    ),
 )
 
 # The privileges the baseline gives a runtime role. The grants and revokes the
@@ -100,39 +112,59 @@ DELETE_GUARDED_REVOKED_PRIVILEGES = ("DELETE", "TRUNCATE")
 VIEW_PRIVILEGES = ("SELECT",)
 ALEMBIC_VERSION_PRIVILEGES = ("SELECT",)
 # The columns a runtime role may still ``UPDATE`` on an append-only table that
-# has an ``AllowedUpdate``. A revision that passes ``allowed_update`` to
-# ``make_append_only`` for a table lists that table's columns here and reads
-# them back from this map, so the grant and the runner's check cannot differ.
-APPEND_ONLY_UPDATE_COLUMNS: Mapping[str, tuple[str, ...]] = {
-    "spec_artifacts": ("auto_advanced", "auto_advanced_actor_kind"),
-    "dormant_symbol_registry": ("cleared_by_checkpoint_id", "cleared_at"),
-    "openappa_policy_revisions": ("published_by_user_id", "published_at"),
-    "openappa_battery_revisions": ("published_by_user_id", "published_at"),
+# has an ``AllowedUpdate``, each with the revision that granted it. A revision
+# that passes ``allowed_update`` to ``make_append_only`` for a table lists that
+# table's columns here with its own id and reads them back through
+# ``update_columns``, naming the revisions it means, so the grant and the runner's
+# check cannot differ and a column added later does not change what an older
+# revision renders.
+APPEND_ONLY_UPDATE_COLUMNS: Mapping[str, Mapping[str, str]] = {
+    "spec_artifacts": {
+        "auto_advanced": BASELINE_REVISION,
+        "auto_advanced_actor_kind": BASELINE_REVISION,
+    },
+    "dormant_symbol_registry": {
+        "cleared_by_checkpoint_id": BASELINE_REVISION,
+        "cleared_at": BASELINE_REVISION,
+    },
+    "openappa_policy_revisions": {
+        "published_by_user_id": BASELINE_REVISION,
+        "published_at": BASELINE_REVISION,
+    },
+    "openappa_battery_revisions": {
+        "published_by_user_id": BASELINE_REVISION,
+        "published_at": BASELINE_REVISION,
+    },
 }
-# Every table the baseline made append-only or delete-guarded. The runner's check
-# treats these as protected whichever triggers a table still has, and refuses
-# one whose triggers (named by ``protection_triggers``) are missing or
-# disabled. A revision that calls ``make_append_only`` or
-# ``make_delete_guarded`` for a table adds it here.
-APPEND_ONLY_TABLES: tuple[str, ...] = (
-    "audit_events",
-    "decisions",
-    "dormant_symbol_registry",
-    "module_review_checkpoints",
-    "openappa_battery_revisions",
-    "openappa_policy_revisions",
-    "path_zone_overrides",
-    "phase_transitions",
-    "pr_grade_outcomes",
-    "pr_operator_grades",
-    "pr_risk_evaluations",
-    "project_risk_profiles",
-    "run_events",
-    "spec_artifact_approvals",
-    "spec_artifact_phases",
-    "spec_artifacts",
+# Every table a revision made append-only or delete-guarded, with that revision.
+# The runner's check treats these as protected whichever triggers a table still
+# has, and refuses one whose triggers (named by ``protection_triggers``) are
+# missing or disabled. A revision that calls ``make_append_only`` or
+# ``make_delete_guarded`` for a table adds it here with its own id.
+APPEND_ONLY_TABLES: Mapping[str, str] = dict.fromkeys(
+    (
+        "audit_events",
+        "decisions",
+        "dormant_symbol_registry",
+        "module_review_checkpoints",
+        "openappa_battery_revisions",
+        "openappa_policy_revisions",
+        "path_zone_overrides",
+        "phase_transitions",
+        "pr_grade_outcomes",
+        "pr_operator_grades",
+        "pr_risk_evaluations",
+        "project_risk_profiles",
+        "run_events",
+        "spec_artifact_approvals",
+        "spec_artifact_phases",
+        "spec_artifacts",
+    ),
+    BASELINE_REVISION,
 )
-DELETE_GUARDED_TABLES: tuple[str, ...] = ("stratum_calibration_state",)
+DELETE_GUARDED_TABLES: Mapping[str, str] = {
+    "stratum_calibration_state": BASELINE_REVISION
+}
 
 
 # Objects emitted by the helpers in this process, read by the catalog tests.
@@ -161,6 +193,15 @@ def quote_literal(value: str, what: str = "value") -> str:
     validate_identifier(value, what)
     assert _STRING_LITERAL is not None
     return _STRING_LITERAL(value)
+
+
+def _constraint_literal(name: str) -> str:
+    """A constraint's stored name as a literal: a long name is stored shortened."""
+    if re.fullmatch(r"[a-z][a-z0-9_]*", name) is None:
+        raise ValueError("unsafe constraint name")
+    stored = _PREPARER.truncate_and_render_constraint_name(conv(name))
+    assert stored is not None
+    return quote_literal(stored, "constraint name")
 
 
 def qualified_table(table: str) -> str:
@@ -206,10 +247,38 @@ def probe_role() -> str:
     )
 
 
-def runtime_roles() -> tuple[str, ...]:
+def _introduced(
+    entries: Mapping[str, str], revisions: Collection[str] | None
+) -> tuple[str, ...]:
+    """The keys of ``entries`` whose revision is in ``revisions``, or all of them."""
+    return tuple(
+        name
+        for name, revision in entries.items()
+        if revisions is None or revision in revisions
+    )
+
+
+def append_only_tables(revisions: Collection[str] | None = None) -> tuple[str, ...]:
+    """The append-only tables, or those ``revisions`` made append-only."""
+    return _introduced(APPEND_ONLY_TABLES, revisions)
+
+
+def delete_guarded_tables(revisions: Collection[str] | None = None) -> tuple[str, ...]:
+    """The delete-guarded tables, or those ``revisions`` guarded."""
+    return _introduced(DELETE_GUARDED_TABLES, revisions)
+
+
+def update_columns(
+    table: str, revisions: Collection[str] | None = None
+) -> tuple[str, ...]:
+    """The updatable columns of an append-only table, or those ``revisions`` granted."""
+    return _introduced(APPEND_ONLY_UPDATE_COLUMNS.get(table, {}), revisions)
+
+
+def runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
     """The resolved name of every role in ``RUNTIME_ROLES``, in list order.
 
-    Raises ``ValueError`` when two entries resolve to one name or an entry
+    With ``revisions``, only the roles those revisions introduced. Raises ``ValueError`` when two entries resolve to one name or an entry
     resolves to the probe role, which is not a runtime role.
     """
     names = tuple(_resolve(role) for role in RUNTIME_ROLES)
@@ -217,7 +286,11 @@ def runtime_roles() -> tuple[str, ...]:
         raise ValueError("two runtime roles resolve to the same name")
     if probe_role() in names:
         raise ValueError("a runtime role resolves to the probe role name")
-    return names
+    return tuple(
+        name
+        for name, role in zip(names, RUNTIME_ROLES, strict=True)
+        if revisions is None or role.revision in revisions
+    )
 
 
 def _grantees(roles: Sequence[str], what: str = "runtime role name") -> str:
@@ -721,6 +794,11 @@ def create_single_override_trigger(
     a share lock on the global cannot both upgrade to an exclusive one. The lock
     order, definition and then global, is the same as in the definition's own
     override trigger.
+
+    A missing definition raises ``23503`` here rather than passing: the foreign
+    key is checked at the end of the statement, so a data-modifying CTE that wrote
+    the binding before the definition would otherwise bind a second override
+    unseen. A row without a definition is left for the ``NOT NULL`` constraint.
     """
     binding_q = qualified_table(binding_table)
     definition_q = qualified_table(definition_table)
@@ -731,8 +809,15 @@ def create_single_override_trigger(
         _derived_name(stem, "agent_director_", "_binding_single_override"),
         "  global_id text;",
         f"""
+  IF NEW.{column_q} IS NULL THEN
+    RETURN NEW;
+  END IF;
   SELECT d.overrides_id INTO global_id FROM {definition_q} AS d
     WHERE d.id = NEW.{column_q} FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the definition bound by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
+  END IF;
   IF global_id IS NULL THEN
     RETURN NEW;
   END IF;
@@ -759,16 +844,23 @@ def create_single_override_trigger(
 def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     """Restrict which credential a row's ``credential_id`` may name.
 
-    ``rule`` is ``"same_project"`` (a project-scoped credential must belong to
-    the row's own ``project_id``; a global one is always allowed) or
-    ``"global_only"`` (only a global credential, for a row that is shared across
-    projects). A missing credential is left to the foreign key.
+    ``rule`` is ``"integration_binding"`` (a project-scoped credential must belong
+    to the row's own ``project_id``, a global one is allowed in every project,
+    and a credential made for an integration may be used only with that
+    ``integration_id``) or ``"global_only"`` (only a global credential, for a row
+    that is shared across projects). A credential made for a definition is not
+    accepted for an override of it, nor the other way round: an override has a
+    transport of its own, so the secret would go to another address. A missing credential raises ``23503`` here rather than passing: the
+    foreign key is checked at the end of the statement, so a data-modifying CTE
+    that wrote the row before the credential would otherwise skip the rule. The
+    compared columns and the id of a credential never change
+    (``make_immutable_columns``), so the read takes no row lock.
     """
     conditions = {
-        "same_project": (
+        "integration_binding": (
             "c_scope = 'project' AND c_project IS DISTINCT FROM NEW.project_id",
             "a project credential can be used only in its own project",
-            "BEFORE INSERT OR UPDATE OF credential_id, project_id",
+            "BEFORE INSERT OR UPDATE OF credential_id, project_id, integration_id",
         ),
         "global_only": (
             "c_scope <> 'global'",
@@ -779,19 +871,32 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     if rule not in conditions:
         raise ValueError(f"unknown credential rule: {rule!r}")
     condition, message, event = conditions[rule]
+    integration_sql = ""
+    if rule == "integration_binding":
+        integration_sql = """
+  IF c_integration IS NOT NULL
+     AND c_integration IS DISTINCT FROM NEW.integration_id THEN
+    RAISE EXCEPTION 'the credential was made for another integration'
+      USING ERRCODE = 'P0001';
+  END IF;"""
     function = _create_trigger_function(
         op,
         _derived_name(table, "agent_director_", "_credential_scope"),
-        "  c_scope text;\n  c_project text;",
+        "  c_scope text;\n  c_project text;\n  c_integration text;",
         f"""
   IF NEW.credential_id IS NULL THEN
     RETURN NEW;
   END IF;
-  SELECT c.scope, c.project_id INTO c_scope, c_project
+  SELECT c.scope, c.project_id, c.integration_id
+    INTO c_scope, c_project, c_integration
     FROM public.credentials AS c WHERE c.id = NEW.credential_id;
-  IF FOUND AND ({condition}) THEN
-    RAISE EXCEPTION '{message}' USING ERRCODE = 'P0001';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the credential named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
   END IF;
+  IF {condition} THEN
+    RAISE EXCEPTION '{message}' USING ERRCODE = 'P0001';
+  END IF;{integration_sql}
   RETURN NEW;""",
     )
     _create_trigger(
@@ -845,6 +950,194 @@ def create_lineage_parent_trigger(op: Any, table: str) -> None:
         op,
         table,
         _derived_name(table, "", "_lineage_parent"),
+        "BEFORE INSERT",
+        function,
+    )
+
+
+def create_parent_first_trigger(
+    op: Any,
+    table: str,
+    parent_column: str,
+    *,
+    key_columns: Sequence[str] = ("project_id",),
+    lock: bool = True,
+) -> None:
+    """Require the parent a new row names to be stored already.
+
+    ``table`` has ``id``, ``project_id`` and ``parent_column``, a self-reference
+    whose foreign key is on ``key_columns`` and ``parent_column`` and named by the
+    convention. That key is checked at the end of the statement, so rows of one
+    multi-row ``INSERT`` could name each other and form a cycle. The trigger
+    raises the key's own ``23503`` for a parent that is not visible yet; a parent
+    listed earlier in the same statement is. It fires on ``INSERT`` only, because
+    the parent pointer, the project and the id are immutable afterwards
+    (``make_immutable_columns`` or ``make_append_only``). It reads the parent
+    ``FOR KEY SHARE``, the lock the foreign key check takes; an append-only table
+    passes ``lock=False``, because the app role cannot lock a row it cannot
+    update, and the foreign key check then waits for a concurrent delete. A row
+    that names itself is left for the ``CHECK``.
+    """
+    table_q = qualified_table(table)
+    parent_q = quote_identifier(parent_column, "column name")
+    constraint = _constraint_literal(
+        f"fk_{table}_{'_'.join([*key_columns, parent_column])}_{table}"
+    )
+    lock_sql = "\n    FOR KEY SHARE" if lock else ""
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_parent_first"),
+        "",
+        f"""
+  IF NEW.{parent_q} IS NULL OR NEW.{parent_q} = NEW.id THEN
+    RETURN NEW;
+  END IF;
+  PERFORM 1 FROM {table_q} AS p
+    WHERE p.project_id = NEW.project_id AND p.id = NEW.{parent_q}{lock_sql};
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the parent row named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503', CONSTRAINT = {constraint};
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_parent_first"),
+        "BEFORE INSERT",
+        function,
+    )
+
+
+def create_run_task_trigger(op: Any, table: str) -> None:
+    """Require the run a new row names to be a run of the row's own task.
+
+    ``table`` is append-only and has ``project_id``, ``task_id`` and a nullable
+    ``run_id`` with the foreign key ``fk_<table>_project_id_run_id_runs``. A run
+    may have no task (an interactive run), and such a run may be named by a row
+    of any task of its project, which no foreign key can express. The task, the
+    project and the id of a run are immutable, so the check on ``INSERT`` holds
+    for good. The run is read without a lock: the foreign key check takes it. A
+    run that is not visible yet raises that key's ``23503``, a run of another
+    task ``P0001``.
+    """
+    constraint = _constraint_literal(f"fk_{table}_project_id_run_id_runs")
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_run_task"),
+        "  run_task text;",
+        f"""
+  IF NEW.run_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT r.task_id INTO run_task FROM public.runs AS r
+    WHERE r.project_id = NEW.project_id AND r.id = NEW.run_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the run named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503', CONSTRAINT = {constraint};
+  END IF;
+  IF run_task IS NOT NULL AND run_task IS DISTINCT FROM NEW.task_id THEN
+    RAISE EXCEPTION 'the run named by % belongs to another task', TG_TABLE_NAME
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op, table, _derived_name(table, "", "_run_task"), "BEFORE INSERT", function
+    )
+
+
+def create_revocation_trigger(op: Any, table: str) -> None:
+    """Refuse a native revoke that has no earlier approval by the same approver.
+
+    ``table`` is append-only and records approvals of an artifact: ``project_id``,
+    ``artifact_id``, ``action`` (``approve`` or ``revoke``), the approver
+    (``actor_kind`` and ``user_id``) and ``decided_at``. The approver of a human
+    row is its user; a virtual developer has no identity here, so all of them
+    are one approver. The approval may be an imported one, and one decided at the
+    same time counts. An imported row is not checked: a restore writes rows in
+    the order of their ids, and an imported revoke has no effect anyway. It
+    takes no lock; an approval that is not committed yet is not found.
+    """
+    table_q = qualified_table(table)
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_revocation"),
+        "",
+        f"""
+  IF NEW.action IS DISTINCT FROM 'revoke' OR NEW.origin = 'import' THEN
+    RETURN NEW;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM {table_q} AS a
+    WHERE a.project_id = NEW.project_id AND a.artifact_id = NEW.artifact_id
+      AND a.action = 'approve' AND a.actor_kind = NEW.actor_kind
+      AND a.user_id IS NOT DISTINCT FROM NEW.user_id
+      AND a.decided_at <= NEW.decided_at
+  ) THEN
+    RAISE EXCEPTION 'a revoke in % has no earlier approval by its approver',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op, table, _derived_name(table, "", "_revocation"), "BEFORE INSERT", function
+    )
+
+
+def create_zone_sign_off_trigger(op: Any) -> None:
+    """Tie a ``path_zone_overrides`` row to its profile and require a sign-off.
+
+    Both tables are append-only, so an ``INSERT`` trigger is enough.
+
+    * The profile must have been written by the current transaction, so nobody
+      adds a zone to a stored profile. A visible row whose inserting transaction
+      is still in progress was written by the current one, in it or in one of
+      its savepoints: any other transaction's row is visible only once that
+      transaction has committed. ``xmin`` holds the low 32 bits of the
+      transaction id, which are extended to the full id nearest the current one.
+      A row too old for that maps to another id, which is not in progress (or not
+      assigned yet, an error), so it is refused as well.
+    * A tier below ``inferred_floor_tier`` needs the sign-off (``attested_at``;
+      a ``CHECK`` keeps its columns together). The floor is what the project's
+      own override is measured against. It is stored with the profile and never
+      changes, unlike the effective tier, which moves when an override lapses.
+
+    A profile that is not visible yet raises the foreign key's ``23503``.
+    """
+    constraint = _constraint_literal(
+        "fk_path_zone_overrides_project_id_risk_profile_id_project_risk_profiles"
+    )
+    function = _create_trigger_function(
+        op,
+        "agent_director_path_zone_overrides_sign_off",
+        "  floor_tier text;\n  written bigint;\n  current_xact bigint;",
+        f"""
+  SELECT p.inferred_floor_tier, p.xmin::text::bigint INTO floor_tier, written
+    FROM public.project_risk_profiles AS p
+    WHERE p.project_id = NEW.project_id AND p.id = NEW.risk_profile_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the risk profile of a zone override must exist first'
+      USING ERRCODE = '23503', CONSTRAINT = {constraint};
+  END IF;
+  current_xact := pg_current_xact_id()::text::bigint;
+  written := current_xact - 2147483648
+    + ((written - current_xact + 2147483648) & 4294967295);
+  IF written < 0
+     OR pg_xact_status(written::text::xid8) IS DISTINCT FROM 'in progress' THEN
+    RAISE EXCEPTION 'a zone override must be written together with its risk profile'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF NEW.tier COLLATE "C" < floor_tier COLLATE "C" AND NEW.attested_at IS NULL THEN
+    RAISE EXCEPTION 'a zone override below the inferred floor needs a sign-off'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        "path_zone_overrides",
+        "path_zone_overrides_sign_off",
         "BEFORE INSERT",
         function,
     )
@@ -996,6 +1289,40 @@ def create_native_recency_trigger(
     )
 
 
+def create_no_extension_trigger(
+    op: Any, table: str, start_column: str, end_column: str
+) -> None:
+    """Refuse an ``UPDATE`` that moves the end of a period without starting a new one.
+
+    While ``start_column`` is unchanged, ``end_column`` may keep its value or be
+    set earlier. A later end, or none, would revive a period that had expired or
+    prolong one without what a new start requires. It reads no other row and
+    takes no lock.
+    """
+    start_q = quote_identifier(start_column, "column name")
+    end_q = quote_identifier(end_column, "column name")
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_no_extension"),
+        "",
+        f"""
+  IF NEW.{start_q} IS NOT DISTINCT FROM OLD.{start_q}
+     AND OLD.{end_q} IS NOT NULL
+     AND (NEW.{end_q} IS NULL OR NEW.{end_q} > OLD.{end_q}) THEN
+    RAISE EXCEPTION 'the period of a % cannot be extended without a new start',
+      TG_TABLE_NAME USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_no_extension"),
+        "BEFORE UPDATE",
+        function,
+    )
+
+
 def make_delete_guarded(op: Any, table: str) -> None:
     """Allow rows of ``table`` to be removed only by the purge functions.
 
@@ -1051,8 +1378,10 @@ def create_human_decision_trigger(
 
     The cited ``decisions`` row must belong to the row's own project, have
     ``decision_kind`` and ``actor_kind = 'human'``, be native when the citing row
-    is native (an imported attestation never counts for a native row, while an
-    imported row may cite an imported decision), and, when given, be made by
+    is native or the write is an ``UPDATE`` (an imported attestation never counts
+    for a native row or for a later change of any row, while a row may be
+    inserted as an import with the imported decision it was restored with), and,
+    when given, be made by
     the user in ``user_column``, name the row itself as its subject
     (``subject_type = subject_table`` and ``subject_id`` equal to the row's
     ``id``) and carry ``outcome``. A violation raises ``P0001``. A missing
@@ -1082,7 +1411,10 @@ def create_human_decision_trigger(
         f"d_kind IS DISTINCT FROM {kind_literal}",
         "d_actor IS DISTINCT FROM 'human'",
         "d_project IS DISTINCT FROM NEW.project_id",
-        "(NEW.origin = 'native' AND d_origin IS DISTINCT FROM 'native')",
+        (
+            "((TG_OP = 'UPDATE' OR NEW.origin = 'native')"
+            " AND d_origin IS DISTINCT FROM 'native')"
+        ),
     ]
     unchanged = [
         f"NEW.{decision_q} IS NOT DISTINCT FROM OLD.{decision_q}",
@@ -1183,6 +1515,10 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
     parent takes, so a removal never waits for an uncommitted insert of a row
     that references the parent. Inserting a parent with its children, replacing
     every child, and deleting both together all pass.
+
+    Both triggers look the parent up by its id at commit, so the id must not
+    change: the revision also passes ``id`` of ``parent`` to
+    ``make_immutable_columns``.
     """
     parent_q = qualified_table(parent)
     child_q = qualified_table(child)
@@ -1359,6 +1695,12 @@ _REASON_GUARD = """
   END IF;
 """
 
+_CUTOFF_GUARD = """
+  IF p_before IS NULL THEN
+    RAISE EXCEPTION 'a purge cutoff is required';
+  END IF;
+"""
+
 
 def _audit_id_guard(audit_id_pattern: str) -> str:
     """Reject a malformed or already used ``p_audit_id`` before any delete.
@@ -1454,9 +1796,16 @@ def create_purge_runs_function(
     the parent of a run that is kept. ``kept_runs`` counts every run of the
     project that ended before ``p_before`` and still exists afterwards. The
     candidates are selected ``FOR UPDATE``, so a run reopened concurrently is
-    re-checked after the wait and dropped. The audit row takes its ``owner_id``
-    from the project and its ``id`` from the caller's ``p_audit_id``, which is
-    checked up front as in the project purge.
+    re-checked after the wait and dropped. ``p_before`` is required. The audit
+    row takes its ``owner_id`` from the project and its ``id`` from the caller's
+    ``p_audit_id``, which is checked up front as in the project purge, and
+    records the cutoff.
+
+    The runs to keep are found from the bottom up: the parent of every run that
+    is not a candidate, and every ancestor of it. Candidates are held in arrays,
+    whose length a cached generic plan does not know, so they are only ever
+    removed with ``EXCEPT`` (which hashes or sorts) and never compared with a run
+    one by one: the time stays near linear in the number of runs.
 
     The body names columns of tables that other revisions create (``runs``,
     ``run_events``, ``projects``, ``audit_events`` and every referencing table);
@@ -1472,28 +1821,37 @@ def create_purge_runs_function(
     )
     statements = (
         _REASON_GUARD
+        + _CUTOFF_GUARD
         + _audit_id_guard(audit_id_pattern)
         + _PROJECT_LOCK_SHARED
         + f"""
-  SELECT coalesce(array_agg(c.id), ARRAY[]::text[]) INTO v_ids FROM (
-    SELECT r.id FROM public.runs AS r
+  SELECT coalesce(array_agg(c.id), ARRAY[]::text[]),
+         coalesce(array_agg(c.parent_run_id), ARRAY[]::text[])
+    INTO v_ids, v_parents FROM (
+    SELECT r.id, r.parent_run_id FROM public.runs AS r
     WHERE r.project_id = p_project_id
       AND r.ended_at IS NOT NULL
       AND r.ended_at < p_before{references}
     ORDER BY r.id
     FOR UPDATE OF r
   ) AS c;
-  LOOP
-    SELECT coalesce(array_agg(x.id), ARRAY[]::text[]) INTO v_next
-      FROM unnest(v_ids) AS x(id)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM public.runs AS c
-        WHERE c.project_id = p_project_id
-          AND c.parent_run_id = x.id AND c.id <> ALL (v_ids)
-      );
-    EXIT WHEN cardinality(v_next) = cardinality(v_ids);
-    v_ids := v_next;
-  END LOOP;
+  WITH RECURSIVE kept(id) AS (
+    SELECT f.parent_run_id FROM (
+      SELECT r.id, r.parent_run_id FROM public.runs AS r
+      WHERE r.project_id = p_project_id AND r.parent_run_id IS NOT NULL
+      EXCEPT
+      SELECT c.id, c.parent_run_id FROM unnest(v_ids, v_parents) AS c(id, parent_run_id)
+    ) AS f
+    UNION
+    SELECT r.parent_run_id FROM kept AS k
+      JOIN public.runs AS r ON r.project_id = p_project_id AND r.id = k.id
+      WHERE r.parent_run_id IS NOT NULL
+  )
+  SELECT coalesce(array_agg(x.id), ARRAY[]::text[]) INTO v_ids FROM (
+    SELECT c.id FROM unnest(v_ids) AS c(id)
+    EXCEPT
+    SELECT k.id FROM kept AS k
+  ) AS x;
   DELETE FROM public.run_events WHERE run_id = ANY (v_ids);
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   v_deleted := v_deleted || jsonb_build_array(
@@ -1508,7 +1866,7 @@ def create_purge_runs_function(
 """
         + _AUDIT_INSERT.format(
             event="'db.purge_runs'",
-            details="'deleted', v_deleted, 'kept_runs', v_kept",
+            details="'deleted', v_deleted, 'kept_runs', v_kept, 'before', p_before",
         )
     )
     _render_purge_function(
@@ -1519,7 +1877,7 @@ def create_purge_runs_function(
         ),
         declarations=(
             "  v_deleted jsonb := '[]'::jsonb;\n  v_rows bigint;\n"
-            "  v_ids text[];\n  v_next text[];\n  v_kept bigint;\n"
+            "  v_ids text[];\n  v_parents text[];\n  v_kept bigint;\n"
             "  v_owner text;"
         ),
         statements=statements,

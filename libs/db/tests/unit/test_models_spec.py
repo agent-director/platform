@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import psycopg
@@ -138,6 +139,7 @@ class Rows:
             "owner_id": self.owner,
             "project_id": project,
             "artifact_id": artifact,
+            "action": "approve",
             "actor_kind": "virtual_developer",
             "surface": "api",
         }
@@ -270,6 +272,7 @@ def test_the_enums_have_exactly_the_listed_values() -> None:
         "api",
         "break_glass",
     }
+    assert values(enums.ApprovalAction) == {"approve", "revoke"}
     assert values(enums.AutoAdvanceBasis) == {
         "project_flag",
         "task_override",
@@ -288,6 +291,7 @@ def test_enum_columns_match_their_check_constraints(migrated_db: DbEnv) -> None:
         ("spec_artifacts", "auto_advanced_actor_kind", enums.ActorKind),
         ("spec_artifact_phases", "change_class", enums.ChangeClass),
         ("spec_artifact_phases", "door_class", enums.DoorClass),
+        ("spec_artifact_approvals", "action", enums.ApprovalAction),
         ("spec_artifact_approvals", "surface", enums.ClientSurface),
         ("phase_transitions", "from_phase", enums.LadderPhase),
         ("phase_transitions", "to_phase", enums.LadderPhase),
@@ -334,11 +338,16 @@ def test_children_reference_parents_in_the_same_project() -> None:
         ("spec_artifact_phases", "artifact_id", "spec_artifacts"),
         ("spec_artifact_approvals", "artifact_id", "spec_artifacts"),
         ("phase_transitions", "task_id", "tasks"),
-        ("phase_transitions", "gated_artifact_id", "spec_artifacts"),
     ):
         assert_composite_fk(
             _meta(table), ("project_id", column), target, ("project_id", "id")
         )
+    assert_composite_fk(
+        _meta("phase_transitions"),
+        ("project_id", "task_id", "gated_artifact_id"),
+        "spec_artifacts",
+        ("project_id", "task_id", "id"),
+    )
 
 
 def test_the_lineage_root_reference_is_deferred_and_no_other_reference_is() -> None:
@@ -466,6 +475,28 @@ def test_a_root_must_be_its_own_lineage_root(world: World) -> None:
         lambda r: r.task(world.project, lineage_root_id=other_root, id=make_id("task")),
     )
     assert check_name(error) == "ck_tasks_root_is_own_lineage_root"
+
+
+def test_exchanging_task_ids_cannot_build_a_cycle(world: World) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world.owner)
+        chain = [world.task]
+        for _ in range(3):
+            chain.append(
+                rows.task(
+                    world.project,
+                    parent_task_id=chain[-1],
+                    lineage_root_id=world.task,
+                )
+            )
+    first, last = chain[1], chain[3]
+    error = error_of_sql(
+        world.app,
+        "UPDATE tasks SET id = CASE id WHEN %s THEN %s ELSE %s END WHERE id IN (%s, %s)",
+        (first, last, first, first, last),
+    )
+    assert error.sqlstate == "P0001"
+    assert "immutable column" in str(error)
 
 
 def test_a_task_cannot_be_its_own_parent(world: World) -> None:
@@ -1161,6 +1192,111 @@ def test_the_view_leaves_out_imported_approvals(world: World) -> None:
     assert scalar(world.env, "SELECT count(*) FROM spec_artifact_approvals") == 2
 
 
+def _effective(world: World) -> set[str]:
+    return {row[0] for row in _rows(world.app, f"SELECT id FROM {VIEW}")}
+
+
+def _ago(minutes: int) -> datetime:
+    return datetime.now(UTC) - timedelta(minutes=minutes)
+
+
+def test_an_approval_names_its_action(world: World) -> None:
+    error = _fails(
+        world, lambda r: r.approval(world.project, world.artifact, action=None)
+    )
+    assert isinstance(error, psycopg.errors.NotNullViolation)
+    assert error.diag.column_name == "action"
+    assert _meta("spec_artifact_approvals").c.action.server_default is None
+    error = _fails(
+        world, lambda r: r.approval(world.project, world.artifact, action="maybe")
+    )
+    assert check_name(error) == "ck_spec_artifact_approvals_action_values"
+
+
+def test_a_revoke_withdraws_the_approvals_of_the_same_approver(world: World) -> None:
+    human = {"actor_kind": "human", "user_id": world.human, "surface": "ui"}
+    other = {**human, "user_id": world.owner}
+    with connect(world.app) as connection:
+        rows = Rows(connection, world.owner)
+
+        def record(minutes: int, **columns: object) -> str:
+            return rows.approval(
+                world.project, world.artifact, decided_at=_ago(minutes), **columns
+            )
+
+        record(60, **human)
+        record(50, **human)
+        by_other = record(55, **other)
+        virtual = record(55)
+        assert len(_effective(world)) == 4
+        record(40, action="revoke", **human)
+        # The other person's and the virtual developer's approvals stand.
+        assert _effective(world) == {by_other, virtual}
+        record(30, action="revoke")
+        assert _effective(world) == {by_other}
+        # Approving again after a revoke counts, and a second revoke ends that.
+        again = record(20, **human)
+        assert _effective(world) == {by_other, again}
+        record(10, action="revoke", **human)
+        assert _effective(world) == {by_other}
+
+
+def test_a_revoke_at_the_time_of_the_approval_wins(world: World) -> None:
+    """One transaction gives both rows the same default time."""
+    with connect(world.app, autocommit=False) as connection:
+        rows = Rows(connection, world.owner)
+        rows.approval(world.project, world.artifact)
+        rows.approval(world.project, world.artifact, action="revoke")
+        rows.approval(world.project, world.artifact)
+        connection.commit()
+    assert _effective(world) == set()
+
+
+def test_a_revoke_needs_an_earlier_approval_by_the_same_approver(
+    world: World,
+) -> None:
+    human = {"actor_kind": "human", "user_id": world.human, "surface": "ui"}
+    with connect(world.env) as connection:
+        rows = Rows(connection, world.owner)
+        elsewhere = rows.artifact(world.project, world.task, seq=2, slug="other")
+        rows.approval(world.project, elsewhere, **human)
+        rows.approval(world.project, world.artifact)
+        rows.approval(
+            world.project, world.artifact, **{**human, "user_id": world.owner}
+        )
+        rows.approval(world.project, world.artifact, decided_at=_ago(5), **human)
+    for columns in (
+        {**human, "user_id": world.other_owner},
+        {**human, "decided_at": _ago(10)},
+    ):
+        error = _fails(
+            world,
+            lambda r, c=columns: r.approval(
+                world.project, world.artifact, action="revoke", **c
+            ),
+        )
+        assert error.sqlstate == "P0001"
+        assert "has no earlier approval" in str(error)
+    assert len(_effective(world)) == 4
+
+
+def test_an_imported_approval_or_revoke_has_no_effect(world: World) -> None:
+    imported = {"origin": "import", "import_batch_id": make_id("import")}
+    with connect(world.env) as connection:
+        rows = Rows(connection, world.owner)
+        # A restore writes rows in id order, so a revoke can precede its approval.
+        rows.approval(world.project, world.artifact, action="revoke", **imported)
+        rows.approval(world.project, world.artifact, decided_at=_ago(30), **imported)
+        assert _effective(world) == set()
+        # An imported approval can be revoked natively: the withdrawal is recorded.
+        rows.approval(
+            world.project, world.artifact, action="revoke", decided_at=_ago(20)
+        )
+        native = rows.approval(world.project, world.artifact, decided_at=_ago(10))
+        rows.approval(world.project, world.artifact, action="revoke", **imported)
+    assert _effective(world) == {native}
+
+
 def _rows(env: Mapping[str, str], statement: str) -> list[tuple[Any, ...]]:
     with connect(env) as connection:
         return [tuple(row) for row in run_sql(connection, statement).fetchall()]
@@ -1274,6 +1410,40 @@ def test_a_transition_names_a_run_of_its_own_project_or_none(world: World) -> No
         )
 
 
+def test_a_transition_gates_on_an_artifact_of_its_own_task(world: World) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world.owner)
+        sibling = rows.task(world.project)
+        rows.transition(world.project, world.task, gated_artifact_id=world.artifact)
+    error = _fails(
+        world,
+        lambda r: r.transition(
+            world.project, sibling, gated_artifact_id=world.artifact
+        ),
+    )
+    assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+
+
+def test_a_transition_names_a_run_of_its_own_task_or_a_run_without_one(
+    world: World,
+) -> None:
+    with connect(world.app) as connection:
+        rows = Rows(connection, world.owner)
+        sibling = rows.task(world.project)
+        own = rows.run(world.project, task_id=world.task)
+        free = rows.run(world.project)
+        foreign = rows.run(world.project, task_id=sibling)
+        for run in (own, free):
+            rows.transition(world.project, world.task, run_id=run)
+    for env in (world.env, world.app):
+        with connect(env) as connection, pytest.raises(psycopg.Error) as caught:
+            Rows(connection, world.owner).transition(
+                world.project, world.task, run_id=foreign
+            )
+        assert caught.value.sqlstate == "P0001"
+        assert "belongs to another task" in str(caught.value)
+
+
 def test_a_transition_cannot_cross_projects(world: World) -> None:
     error = _fails(world, lambda r: r.transition(world.other_project, world.task))
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
@@ -1295,6 +1465,30 @@ def test_transitions_are_append_only(world: World) -> None:
 
 
 # --- The app role ----------------------------------------------------------------------
+
+
+def test_an_approval_or_transition_time_ahead_of_the_clock_is_refused(
+    world: World,
+) -> None:
+    for ahead in ("2999-01-01T00:00:00+00:00", "infinity"):
+        actions: tuple[tuple[str, Callable[[Rows], object]], ...] = (
+            (
+                "spec_artifact_approvals",
+                lambda r, a=ahead: r.approval(
+                    world.project, world.artifact, decided_at=a
+                ),
+            ),
+            (
+                "phase_transitions",
+                lambda r, a=ahead: r.transition(
+                    world.project, world.task, occurred_at=a
+                ),
+            ),
+        )
+        for table, action in actions:
+            error = _fails(world, action)
+            assert error.sqlstate == "P0001", table
+            assert f"a time recorded in {table} cannot be in the future" in str(error)
 
 
 def test_the_app_role_can_run_the_ladder(world: World) -> None:

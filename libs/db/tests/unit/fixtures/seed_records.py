@@ -288,6 +288,7 @@ def _seed_project(
             {
                 "id": make_id("approval"),
                 "artifact_id": outline["id"],
+                "action": "approve",
                 "actor_kind": "human",
                 "user_id": carol,
                 "surface": "ui",
@@ -295,9 +296,22 @@ def _seed_project(
             {
                 "id": make_id("approval"),
                 "artifact_id": outline["id"],
+                "action": "approve",
                 "actor_kind": "virtual_developer",
                 "surface": "api",
             },
+        ],
+    )
+    rows(
+        "spec_artifact_approvals",
+        [
+            {
+                "id": make_id("approval"),
+                "artifact_id": outline["id"],
+                "action": "revoke",
+                "actor_kind": "virtual_developer",
+                "surface": "api",
+            }
         ],
     )
 
@@ -489,7 +503,20 @@ def _seed_project(
             },
         ],
     )
-    records.grades = [review_grade, allow_grade]
+    correction = make_id("grade")
+    rows(
+        "pr_operator_grades",
+        [
+            {
+                "id": correction,
+                "evaluation_id": evaluation,
+                "verdict": "ASK_AGAIN",
+                "grader_user_id": bob,
+                "replaces_grade_id": allow_grade,
+            }
+        ],
+    )
+    records.grades = [review_grade, allow_grade, correction]
     rows(
         "pr_grade_outcomes",
         [

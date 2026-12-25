@@ -89,6 +89,16 @@ _OVERRIDE_EXPIRY = (
     " AND (override_expires_at AT TIME ZONE 'UTC')"
     " <= (override_attested_at AT TIME ZONE 'UTC') + interval '90 days')"
 )
+_ZONE_SIGN_OFF_TOGETHER = (
+    "((justification IS NULL) = (attested_by_user_id IS NULL)"
+    " AND (justification IS NULL) = (attested_at IS NULL)"
+    " AND (justification IS NULL) = (expires_at IS NULL))"
+)
+_ZONE_SIGN_OFF_EXPIRY = (
+    "expires_at IS NULL OR (expires_at > attested_at"
+    " AND (expires_at AT TIME ZONE 'UTC')"
+    " <= (attested_at AT TIME ZONE 'UTC') + interval '90 days')"
+)
 _COMPUTED_TIER = (
     "CASE WHEN financial_compliance = 'regulated_pci_hipaa_soc2'"
     " OR fips199 = 'high_pii_secrets_authoritative_state'"
@@ -131,7 +141,8 @@ def _not_blank(column: str, *, name: str) -> CheckConstraint:
 
 
 class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
-    """One version of a project's risk profile. Append-only: a change is a new version.
+    """One version of a project's risk profile. Append-only: a change is a new version,
+    numbered one above the project's highest (a trigger enforces it).
 
     The six operator answers are ``NOT NULL`` and have no default, so a missing
     answer can never read as the lowest tier. ``computed_tier`` is generated from
@@ -226,7 +237,15 @@ class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Ba
 
 
 class PathZoneOverride(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
-    """The tier of a path glob in one repository, as part of one profile version. Append-only."""
+    """The tier of a path glob in one repository, as part of one profile version. Append-only.
+
+    A zone is written in the transaction that writes its profile (a trigger), so a
+    stored profile never gains one. A tier below the profile's
+    ``inferred_floor_tier``, the value the profile's own override is measured
+    against, needs a sign-off (a trigger): a justification, the user who attested
+    it, the time and an expiry within 90 days, all set or all empty. A lapsed or
+    imported sign-off no longer lowers anything; the reader applies that.
+    """
 
     __tablename__ = "path_zone_overrides"
 
@@ -236,6 +255,16 @@ class PathZoneOverride(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
     path_glob: Mapped[str] = mapped_column(Text, nullable=False)
     tier: Mapped[str] = mapped_column(Text, nullable=False)
     position: Mapped[int] = mapped_column(Integer, nullable=False)
+    justification: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attested_by_user_id: Mapped[str | None] = mapped_column(
+        IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    attested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = _created_at()
 
     @declared_attr.directive
@@ -257,6 +286,12 @@ class PathZoneOverride(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
             RISK_TIER.check("tier", name="tier_values"),
             CheckConstraint("position >= 0", name="position_nonnegative"),
             _not_blank("path_glob", name="path_glob_not_blank"),
+            CheckConstraint(_ZONE_SIGN_OFF_TOGETHER, name="sign_off_all_or_none"),
+            CheckConstraint(
+                "justification IS NULL OR btrim(justification) <> ''",
+                name="justification_not_blank",
+            ),
+            CheckConstraint(_ZONE_SIGN_OFF_EXPIRY, name="expiry_within_90_days"),
         )
 
 
@@ -266,6 +301,7 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
     ``stage_facts`` holds the facts each stage derived, never prose.
     ``verdict_rule_version`` names the deterministic rule that produced
     ``verdict``. ``base_sha`` and ``head_sha`` are lowercase Git object names.
+    ``lineage_root_id`` names a root task, never a child.
     """
 
     __tablename__ = "pr_risk_evaluations"
@@ -296,7 +332,13 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
             *mixin_table_args(cls),
             _project_fk(),
             _child_fk("repo_binding_id", "repo_bindings"),
-            _child_fk("lineage_root_id", "tasks"),
+            # A root is its own lineage root, so the column is compared with both.
+            ForeignKeyConstraint(
+                ["project_id", "lineage_root_id", "lineage_root_id"],
+                ["tasks.project_id", "tasks.id", "tasks.lineage_root_id"],
+                name="fk_pr_risk_evaluations_project_id_lineage_root_id_tasks",
+                ondelete="RESTRICT",
+            ),
             UniqueConstraint("owner_id", "id"),
             Index(
                 "ix_pr_risk_evaluations_project_id_lineage_root_id",
@@ -304,6 +346,8 @@ class PrRiskEvaluation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
                 "lineage_root_id",
             ),
             UniqueConstraint("project_id", "id"),
+            # The target of a dormant symbol's evaluation: one of its repository.
+            UniqueConstraint("project_id", "repo_binding_id", "id"),
             Index(
                 "ix_pr_risk_evaluations_repo_binding_id_pr_number_evaluated_at",
                 "repo_binding_id",
@@ -328,8 +372,8 @@ class ModuleReviewCheckpoint(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance
 
     The history is the table; ``current_module_review_checkpoints`` lists the
     latest row of each module. ``review_decision_id`` cites a human
-    ``module_review_approval`` decision of the same project, made by
-    ``reviewed_by_user_id`` (a trigger enforces it).
+    ``module_review_approval`` decision of the same project with the outcome
+    ``accept``, made by ``reviewed_by_user_id`` (a trigger enforces it).
     """
 
     __tablename__ = "module_review_checkpoints"
@@ -376,7 +420,8 @@ class DormantSymbolRegistry(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
 
     A symbol is active while it is not cleared, and at most one active row exists
     per symbol of a module. The one permitted update clears it, once, with a
-    checkpoint of the same repository and module (the composite foreign key).
+    checkpoint of the same repository and module, and the evaluation that
+    introduced it is one of the same repository (composite foreign keys).
     Rows are never deleted: the lookup is repository-wide and has no time limit.
     """
 
@@ -404,7 +449,15 @@ class DormantSymbolRegistry(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
             *mixin_table_args(cls),
             _project_fk(),
             _child_fk("repo_binding_id", "repo_bindings"),
-            _child_fk("introduced_evaluation_id", "pr_risk_evaluations"),
+            ForeignKeyConstraint(
+                ["project_id", "repo_binding_id", "introduced_evaluation_id"],
+                [
+                    "pr_risk_evaluations.project_id",
+                    "pr_risk_evaluations.repo_binding_id",
+                    "pr_risk_evaluations.id",
+                ],
+                ondelete="RESTRICT",
+            ),
             ForeignKeyConstraint(
                 ["repo_binding_id", "module_path", "cleared_by_checkpoint_id"],
                 [
@@ -416,8 +469,9 @@ class DormantSymbolRegistry(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
             ),
             UniqueConstraint("owner_id", "id"),
             Index(
-                "ix_dormant_symbol_registry_project_id_introduced_evaluation_id",
+                "ix_dormant_symbol_registry_introduced_evaluation_id",
                 "project_id",
+                "repo_binding_id",
                 "introduced_evaluation_id",
             ),
             Index(
@@ -455,6 +509,11 @@ class PrOperatorGrade(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
     carry neither. ``grader_user_id`` is required and there is no actor-kind
     column, so only a human can grade. A grade becomes a calibration label 60
     days after it was made (``matured_pr_operator_grades``).
+
+    A person has one native grade per evaluation. A correction is a new row whose
+    ``replaces_grade_id`` names the grade it replaces: one of the same person,
+    evaluation and origin, replaced once. The replaced grade no longer counts and
+    the new one matures from its own time.
     """
 
     __tablename__ = "pr_operator_grades"
@@ -467,6 +526,7 @@ class PrOperatorGrade(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
     grader_user_id: Mapped[str] = mapped_column(
         IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+    replaces_grade_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     graded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -481,12 +541,41 @@ class PrOperatorGrade(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
             _project_fk(),
             _child_fk("evaluation_id", "pr_risk_evaluations"),
             UniqueConstraint("owner_id", "id"),
-            Index(
-                "ix_pr_operator_grades_project_id_evaluation_id",
-                "project_id",
-                "evaluation_id",
-            ),
             UniqueConstraint("project_id", "id"),
+            ForeignKeyConstraint(
+                [
+                    "project_id",
+                    "evaluation_id",
+                    "grader_user_id",
+                    "origin",
+                    "replaces_grade_id",
+                ],
+                [
+                    "pr_operator_grades.project_id",
+                    "pr_operator_grades.evaluation_id",
+                    "pr_operator_grades.grader_user_id",
+                    "pr_operator_grades.origin",
+                    "pr_operator_grades.id",
+                ],
+                ondelete="RESTRICT",
+            ),
+            # The target of a correction; it also serves the lookup by evaluation.
+            UniqueConstraint(
+                "project_id", "evaluation_id", "grader_user_id", "origin", "id"
+            ),
+            UniqueConstraint("replaces_grade_id"),
+            Index(
+                "uq_pr_operator_grades_native_original",
+                "evaluation_id",
+                "grader_user_id",
+                unique=True,
+                postgresql_where=text(
+                    "origin = 'native' AND replaces_grade_id IS NULL"
+                ),
+            ),
+            CheckConstraint(
+                "replaces_grade_id IS DISTINCT FROM id", name="replaces_is_not_self"
+            ),
             GRADE_VERDICT.check("verdict", name="verdict_values"),
             GRADE_SEVERITY.check("severity", name="severity_values"),
             MISS_TAG.check("miss_tag", name="miss_tag_values"),
@@ -544,8 +633,10 @@ class StratumCalibrationState(
     immutable, and a graduation out of ``SHADOW`` needs ``graduated_at``, an
     expiry within 90 days, and ``graduation_decision_id``, which must cite a
     human ``stratum_graduation`` decision whose subject is this row and whose
-    outcome is ``accept`` (a trigger enforces it). ``e_process_state`` is the
-    engine's own document and accepts any field.
+    outcome is ``accept`` (a trigger enforces it). A graduation set by an update
+    is current and cites a native decision, also on an imported row, and its
+    expiry can move earlier but never later. ``e_process_state`` is the engine's
+    own document and accepts any field.
     """
 
     __tablename__ = "stratum_calibration_state"

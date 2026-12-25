@@ -226,6 +226,26 @@ def _pending_count(script: ScriptDirectory, current: str | None, head: str) -> i
     return len(list(script.iterate_revisions(head, current or "base")))
 
 
+def applied_revisions(script: ScriptDirectory, current: str) -> frozenset[str]:
+    """``current`` and every revision before it."""
+    return frozenset(
+        revision.revision for revision in script.iterate_revisions(current, "base")
+    )
+
+
+def stored_revisions(conn: Connection) -> frozenset[str] | None:
+    """The revisions the database holds, or ``None`` before the first one.
+
+    Raises ``SchemaAheadError`` when this image does not know the stored one.
+    """
+    current = current_revision(conn)
+    if current is None:
+        return None
+    script = ScriptDirectory.from_config(alembic_config())
+    require_known_revision(current, script)
+    return applied_revisions(script, current)
+
+
 def reassert_baseline_grants(conn: Connection) -> None:
     """Re-issue the database, schema and ``alembic_version`` grants and the revokes.
 
@@ -235,6 +255,10 @@ def reassert_baseline_grants(conn: Connection) -> None:
     sequence, column and function privileges and the default privileges of a
     runtime role that was dropped and created again are not re-issued here:
     ``runtime_grants`` refuses that role instead.
+
+    Every role of this image is named, also one that a pending revision
+    introduces: these privileges give no access to a table but
+    ``alembic_version``, and the revision grants the rest.
     """
     owner = conn.execute(text("SELECT current_user")).scalar_one()
     runtime_roles = helpers.runtime_roles()
@@ -368,7 +392,11 @@ def _locked_upgrade(
     if current is not None:
         # Refused before any backup or DDL: a revision applied over a role
         # without its default privileges would leave its new tables ungranted.
-        runtime_grants.verify_runtime_role_grants(conn)
+        # The database is judged by the rules of the revisions it holds; what a
+        # pending revision introduces is checked after the DDL.
+        runtime_grants.verify_runtime_role_grants(
+            conn, applied_revisions(script, current)
+        )
     if current is not None and _pending_count(script, current, head) == 0:
         return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 

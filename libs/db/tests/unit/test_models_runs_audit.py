@@ -1,8 +1,6 @@
 """Runs, run events, decisions and the audit trail."""
 
-import base64
-import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -538,13 +536,15 @@ def test_a_fork_parent_must_be_a_run_of_the_same_project(world: World) -> None:
     )
 
 
-def test_a_child_run_listed_before_its_parent_in_one_insert_is_accepted(
+def _insert_runs(
+    connection: "psycopg.Connection[Any]",
     world: World,
-) -> None:
-    parent, child = make_id("run"), make_id("run")
-    marks = ", ".join(["(%s, %s, %s, %s, %s, %s)"] * 2)
+    rows: Sequence[tuple[str, str | None]],
+) -> object:
+    """Insert ``(id, parent)`` runs with one multi-row statement."""
+    marks = ", ".join(["(%s, %s, %s, %s, %s, %s)"] * len(rows))
     params: list[object] = []
-    for identifier, parent_id in ((child, parent), (parent, None)):
+    for identifier, parent_id in rows:
         params += [
             identifier,
             world.owner,
@@ -553,13 +553,35 @@ def test_a_child_run_listed_before_its_parent_in_one_insert_is_accepted(
             f"tr-{identifier}",
             parent_id,
         ]
-    with connect(world.env) as connection:
-        run_sql(
-            connection,
-            "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
-            f" temporal_run_id, parent_run_id) VALUES {marks}",
-            params,
+    return run_sql(
+        connection,
+        "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
+        f" temporal_run_id, parent_run_id) VALUES {marks}",
+        params,
+    )
+
+
+def test_two_runs_of_one_insert_cannot_name_each_other(world: World) -> None:
+    first, second = make_id("run"), make_id("run")
+    for env in (world.env, world.app):
+        error = error_of_action(
+            env,
+            lambda c: _insert_runs(c, world, [(first, second), (second, first)]),
         )
+        assert error.sqlstate == "23503"
+        assert error.diag.constraint_name == "fk_runs_project_id_parent_run_id_runs"
+    assert scalar(world.env, "SELECT count(*) FROM runs") == 0
+
+
+def test_a_parent_run_is_listed_before_its_child_in_one_insert(world: World) -> None:
+    parent, child = make_id("run"), make_id("run")
+    error = error_of_action(
+        world.env, lambda c: _insert_runs(c, world, [(child, parent), (parent, None)])
+    )
+    assert error.sqlstate == "23503"
+    assert "must exist first" in str(error)
+    with connect(world.app) as connection:
+        _insert_runs(connection, world, [(parent, None), (child, parent)])
     assert (
         scalar(
             world.env,
@@ -567,6 +589,21 @@ def test_a_child_run_listed_before_its_parent_in_one_insert_is_accepted(
         )
         == parent
     )
+
+
+def test_a_fork_of_a_run_that_is_being_deleted_waits_and_is_refused(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        parent = Rows(connection, world.owner).run(world.project)
+    error = race(
+        world.env,
+        lambda holder: run_sql(holder, "DELETE FROM runs WHERE id = %s", (parent,)),
+        lambda other: Rows(other, world.owner).run(world.project, parent_run_id=parent),
+        blocked_env=world.app,
+    )
+    assert error is not None and error.sqlstate == "23503"
+    assert scalar(world.env, "SELECT count(*) FROM runs") == 0
 
 
 def test_a_temporal_run_is_recorded_once(world: World) -> None:
@@ -696,49 +733,56 @@ def test_run_events_are_append_only(world: World) -> None:
     assert_append_only(world.env, world.app, "run_events", "event_type")
 
 
-def _payload_with_size(env: Mapping[str, str], size: int) -> dict[str, str]:
-    """An incompressible payload whose stored size is exactly ``size`` bytes."""
-
-    def measured(text: str) -> int:
-        return int(scalar(env, f'SELECT pg_column_size(\'{{"d": "{text}"}}\'::jsonb)'))
-
-    length = size - (measured("a" * 1000) - 1000)
-    text = base64.b64encode(os.urandom(length)).decode()[:length]
-    # The stored size is the text length plus a constant; one correction settles it.
-    length += size - measured(text)
-    text = base64.b64encode(os.urandom(length)).decode()[:length]
-    assert measured(text) == size
-    return {"d": text}
+def _payload_with_size(size: int, filler: str = "a") -> dict[str, str]:
+    """A payload whose text form (``{"d": "..."}``) is exactly ``size`` bytes."""
+    room = size - len('{"d": ""}')
+    width = len(filler.encode())
+    return {"d": filler * (room // width) + "a" * (room % width)}
 
 
 def test_the_payload_is_capped_at_the_inline_size(world: World) -> None:
     with connect(world.env) as connection:
         run = Rows(connection, world.owner).run(world.project)
-        Rows(connection, world.owner).event(
-            world.project,
-            run,
-            1,
-            payload=_payload_with_size(world.env, PAYLOAD_MAX_BYTES),
-        )
-    for seq, size in ((2, PAYLOAD_MAX_BYTES + 1), (3, PAYLOAD_MAX_BYTES + 500)):
-        error = error_of_action(
-            world.env,
-            lambda c, s=seq, z=size: Rows(c, world.owner).event(
-                world.project, run, s, payload=_payload_with_size(world.env, z)
-            ),
-        )
-        assert check_name(error) == "ck_run_events_payload_size"
+        # The cap counts bytes, so a two-byte character counts twice.
+        for seq, filler in ((1, "a"), (2, "é")):
+            Rows(connection, world.owner).event(
+                world.project,
+                run,
+                seq,
+                payload=_payload_with_size(PAYLOAD_MAX_BYTES, filler),
+            )
+    for seq, size in ((3, PAYLOAD_MAX_BYTES + 1), (4, PAYLOAD_MAX_BYTES + 500)):
+        for filler in ("a", "é"):
+            error = error_of_action(
+                world.env,
+                lambda c, s=seq, z=size, f=filler: Rows(c, world.owner).event(
+                    world.project, run, s, payload=_payload_with_size(z, f)
+                ),
+            )
+            assert check_name(error) == "ck_run_events_payload_size"
     assert PAYLOAD_MAX_BYTES == 65536
-    assert scalar(world.env, "SELECT count(*) FROM run_events") == 1
+    assert scalar(world.env, "SELECT count(*) FROM run_events") == 2
 
 
-def test_a_compressible_payload_over_the_cap_is_also_rejected(world: World) -> None:
+def test_the_payload_cap_ignores_how_the_value_is_stored(world: World) -> None:
+    """A value copied from a table is compressed already; the cap still sees its
+    text, so what one ``INSERT`` accepts a restore of the dump accepts too."""
     with connect(world.env) as connection:
-        run = Rows(connection, world.owner).run(world.project)
+        rows = Rows(connection, world.owner)
+        run = rows.run(world.project)
+        source = rows.audit(details=_payload_with_size(PAYLOAD_MAX_BYTES + 1))
+    assert (
+        scalar(world.env, "SELECT pg_column_size(details) FROM audit_events")
+        < PAYLOAD_MAX_BYTES
+    )
     error = error_of_action(
         world.env,
-        lambda c: Rows(c, world.owner).event(
-            world.project, run, 1, payload={"d": "a" * (PAYLOAD_MAX_BYTES + 10)}
+        lambda c: run_sql(
+            c,
+            "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+            " event_type, payload) SELECT %s, %s, %s, %s, 1, 'e', details"
+            " FROM audit_events WHERE id = %s",
+            (make_id("event"), world.owner, world.project, run, source),
         ),
     )
     assert check_name(error) == "ck_run_events_payload_size"
@@ -874,6 +918,15 @@ def test_a_decision_needs_a_reason_and_its_subject(world: World) -> None:
         assert isinstance(error, psycopg.errors.NotNullViolation), column
 
 
+def test_a_blank_decision_reason_is_rejected(world: World) -> None:
+    for blank in ("", "   "):
+        _rejected_by(
+            world,
+            lambda r, b=blank: r.decision(world.project, reason=b),
+            "ck_decisions_reason_not_blank",
+        )
+
+
 def test_a_human_decision_names_its_user(world: World) -> None:
     _rejected_by(
         world,
@@ -995,6 +1048,40 @@ def test_a_decision_dated_ahead_of_the_clock_is_refused_whatever_its_origin(
             assert error.sqlstate == "P0001"
             assert "a time recorded in decisions cannot be in the future" in str(error)
     assert scalar(world.env, "SELECT count(*) FROM decisions") == 0
+
+
+def test_an_event_time_ahead_of_the_clock_is_refused(world: World) -> None:
+    with connect(world.env) as connection:
+        run = Rows(connection, world.owner).run(world.project)
+    native: dict[str, object] = {}
+    imported: dict[str, object] = {
+        "origin": "import",
+        "import_batch_id": make_id("import"),
+    }
+    for env in (world.env, world.app):
+        for ahead in ("2999-01-01T00:00:00+00:00", "infinity"):
+            for origin in (native, imported):
+                columns: dict[str, object] = {"occurred_at": ahead, **origin}
+                error = error_of_action(
+                    env,
+                    lambda c, o=columns: Rows(c, world.owner).event(
+                        world.project, run, 1, **o
+                    ),
+                )
+                assert error.sqlstate == "P0001"
+                assert "a time recorded in run_events cannot be in the future" in str(
+                    error
+                )
+                error = error_of_action(
+                    env, lambda c, o=columns: Rows(c, world.owner).audit(**o)
+                )
+                assert error.sqlstate == "P0001"
+                assert "a time recorded in audit_events cannot be in the future" in str(
+                    error
+                )
+    with connect(world.app) as connection:
+        Rows(connection, world.owner).event(world.project, run, 1)
+        Rows(connection, world.owner).audit()
 
 
 def test_a_decision_stamped_during_its_transaction_is_accepted(world: World) -> None:

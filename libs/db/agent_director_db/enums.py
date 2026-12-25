@@ -69,6 +69,7 @@ def enum_check(enum: type[Enum], column: str, *, name: str) -> CheckConstraint:
 # models and the import schemas share one definition.
 __all__ = [
     "ACTOR_KIND",
+    "APPROVAL_ACTION",
     "ARTIFACT_CLASS",
     "ARTIFACT_KIND",
     "AUDIENCE",
@@ -102,6 +103,7 @@ __all__ = [
     "VERIFICATION_ORACLE",
     "WORKFLOW_PROFILE",
     "ActorKind",
+    "ApprovalAction",
     "ArtifactClass",
     "ArtifactKind",
     "Audience",
@@ -188,6 +190,7 @@ ACTOR_KIND = TextEnum("ActorKind", ["human", "virtual_developer", "agent", "syst
 CLIENT_SURFACE = TextEnum(
     "ClientSurface", ["ui", "cli", "acp", "slack", "api", "break_glass"]
 )
+APPROVAL_ACTION = TextEnum("ApprovalAction", ["approve", "revoke"])
 AUTO_ADVANCE_BASIS = TextEnum(
     "AutoAdvanceBasis", ["project_flag", "task_override", "graduation_6_7b"]
 )
@@ -217,6 +220,7 @@ ArtifactClass = ARTIFACT_CLASS.enum
 LadderPhase = LADDER_PHASE.enum
 ActorKind = ACTOR_KIND.enum
 ClientSurface = CLIENT_SURFACE.enum
+ApprovalAction = APPROVAL_ACTION.enum
 AutoAdvanceBasis = AUTO_ADVANCE_BASIS.enum
 RunStatus = RUN_STATUS.enum
 DecisionKind = DECISION_KIND.enum

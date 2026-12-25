@@ -285,15 +285,17 @@ def _seed_spec_artifact_phases(seed: Seed) -> None:
 
 
 def _seed_spec_artifact_approvals(seed: Seed) -> None:
-    seed.put(
-        "spec_artifact_approvals",
-        {
-            "id": make_id("approval"),
-            "artifact_id": seed.artifact,
-            "actor_kind": "virtual_developer",
-            "surface": "api",
-        },
-    )
+    for action in ("approve", "revoke"):
+        seed.put(
+            "spec_artifact_approvals",
+            {
+                "id": make_id("approval"),
+                "artifact_id": seed.artifact,
+                "action": action,
+                "actor_kind": "virtual_developer",
+                "surface": "api",
+            },
+        )
 
 
 def _seed_runs(seed: Seed) -> None:
@@ -474,17 +476,20 @@ def _seed_dormant_symbol_registry(seed: Seed) -> None:
 
 
 def _seed_pr_operator_grades(seed: Seed) -> None:
-    seed.grade = seed.put(
-        "pr_operator_grades",
-        {
-            "id": make_id("grade"),
-            "evaluation_id": seed.evaluation,
-            "verdict": "REVIEW_IN_FUTURE",
-            "severity": "tweak",
-            "miss_tag": "subtle_bug",
-            "grader_user_id": seed.shared.human,
-        },
-    )
+    replaced: str | None = None
+    for _ in range(2):
+        seed.grade = replaced = seed.put(
+            "pr_operator_grades",
+            {
+                "id": make_id("grade"),
+                "evaluation_id": seed.evaluation,
+                "verdict": "REVIEW_IN_FUTURE",
+                "severity": "tweak",
+                "miss_tag": "subtle_bug",
+                "grader_user_id": seed.shared.human,
+                "replaces_grade_id": replaced,
+            },
+        )
 
 
 def _seed_pr_grade_outcomes(seed: Seed) -> None:
@@ -1230,6 +1235,77 @@ def test_purge_runs_checks_its_arguments_before_deleting(
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert _run_ids(world.env, run_set.project) == before
     assert scalar(world.env, "SELECT count(*) FROM run_events") == events_before
+
+
+def test_purge_runs_needs_a_cutoff_and_records_it(
+    purge_world: PurgeWorld, run_set: RunSet
+) -> None:
+    world = purge_world
+    before = _run_ids(world.env, run_set.project)
+    audit_before = _audit_count(world.env)
+    error = error_of_sql(
+        world.env,
+        f"SELECT public.{PURGE_RUNS}(%s, NULL, 'r', %s)",
+        (run_set.project, make_id("audit")),
+    )
+    assert "a purge cutoff is required" in str(error)
+    assert _run_ids(world.env, run_set.project) == before
+    assert _audit_count(world.env) == audit_before
+
+    audit_id = make_id("audit")
+    _purge_runs(world.env, run_set.project, run_set.cutoff, "retention", audit_id)
+    recorded = scalar(
+        world.env,
+        f"SELECT details ->> 'before' FROM audit_events WHERE id = '{audit_id}'",
+    )
+    assert datetime.fromisoformat(recorded) == run_set.cutoff
+
+
+@pytest.mark.parametrize("plan", ["force_generic_plan", "force_custom_plan"])
+def test_a_run_purge_keeps_every_ancestor_of_a_kept_run_under_any_plan(
+    plan: str, purge_world: PurgeWorld, run_set: RunSet
+) -> None:
+    world = purge_world
+    old = run_set.cutoff - timedelta(days=5)
+    with connect(world.env, autocommit=False) as connection:
+        seed = Seed(connection, world.shared, "", "chains")
+        seed.project = run_set.project
+
+        def chain(length: int, parent: str | None = None) -> list[str]:
+            runs: list[str] = []
+            for _ in range(length):
+                parent = _run(seed, ended=old, parent=parent, events=1)
+                runs.append(parent)
+            return runs
+
+        gone = chain(6)
+        # A running leaf keeps its whole ancestry, not its siblings.
+        kept = chain(6)
+        leaf = _run(seed, ended=None, parent=kept[-1])
+        siblings = chain(3, kept[2])
+        connection.commit()
+    with connect(world.env) as connection:
+        run_sql(connection, f"SET plan_cache_mode = {plan}")
+        run_sql(
+            connection,
+            f"SELECT public.{PURGE_RUNS}(%s, %s, 'retention', %s)",
+            (run_set.project, run_set.cutoff, make_id("audit")),
+        )
+    remaining = _run_ids(world.env, run_set.project)
+    assert remaining == {*run_set.kept, *kept, leaf}
+    assert not remaining & {*gone, *siblings, *run_set.deletable}
+
+
+def test_the_run_purge_never_scans_its_candidates_once_per_run(
+    migrated_db: DbEnv,
+) -> None:
+    """A generic plan compares ``<> ALL (array)`` element by element for each run,
+    so the time is quadratic. The body removes candidates with set operations."""
+    body = scalar(
+        migrated_db.owner, f"SELECT prosrc FROM pg_proc WHERE proname = '{PURGE_RUNS}'"
+    )
+    assert "ALL (" not in body
+    assert "EXCEPT" in body
 
 
 def test_a_decision_written_during_a_run_purge_is_never_orphaned(

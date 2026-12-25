@@ -12,8 +12,8 @@ same files. A kind with no rows still has one file, empty.
 Import, pass one. Every record file is read once, hashed against the signed
 manifest, parsed and validated, and then forgotten, so a file is the most that is
 in memory. The pass checks the claims the manifest makes, keeps each kind's rows
-in ascending order, counts rows, and keeps for ``tasks`` and ``runs`` (the kinds
-that point at their own kind) only a compact index of ``id -> parent`` that ends
+in ascending order, counts rows, and keeps for ``tasks``, ``runs`` and
+``pr_operator_grades`` (the kinds that point at their own kind) only a compact index of ``id -> parent`` that ends
 as ``id -> level``. Those two maps (``id -> parent`` and ``id -> file``) are the
 exception to the one-file memory bound: they are linear in the number of rows of
 a self-referencing kind, about 165 MB per million rows.
@@ -21,7 +21,7 @@ a self-referencing kind, about 165 MB per million rows.
 Import, pass two. Every file is read again from the bundle on disk, hashed
 again against the same manifest hash, and its rows are inserted. A file that
 changed between the passes fails with ``hash_mismatch`` and the transaction
-rolls back. ``tasks`` and ``runs`` need a parent to exist before its child (the
+rolls back. Those kinds need a parent to exist before its child (the
 lineage trigger and the foreign key), so a file is read once per *read*: each read
 inserts, file by file in ascending order, every row whose parent is already in,
 the rows of one file level by level. Pass one works out which read each row
@@ -45,8 +45,10 @@ this order and with these results:
   holds because both times are kept;
 * the recency triggers (``graded_at``, ``graduated_at``) bound a native row
   only, and an imported row carries the time it had;
-* the not-in-future triggers (``occurred_at`` of a decision, ``reviewed_at``,
-  ``graduated_at``, ``override_attested_at``) apply to every origin: a bundle made on a machine
+* the parent-first trigger of ``runs`` and of ``pr_operator_grades`` (a grade and
+  the one it replaces) needs the parent visible, hence the levels there too;
+* the not-in-future triggers (``FUTURE_COLUMNS``, and the attestation times of a
+  risk profile and its zones) apply to every origin: a bundle made on a machine
   whose clock ran ahead of this database's is refused with the trigger's error.
 
 Imported approvals and grades are never fresh attestations (the effective and
@@ -131,9 +133,16 @@ over. Export applies the same check and refuses what import would."""
 _TOO_MUCH_REREADING = "the lineage needs too much re-reading of the files"
 
 FUTURE_COLUMNS: Final = {
+    "spec_artifact_approvals": "decided_at",
+    "run_events": "occurred_at",
+    "phase_transitions": "occurred_at",
     "decisions": "occurred_at",
+    "pr_risk_evaluations": "evaluated_at",
     "module_review_checkpoints": "reviewed_at",
+    "dormant_symbol_registry": "cleared_at",
+    "pr_grade_outcomes": "observed_at",
     "stratum_calibration_state": "graduated_at",
+    "audit_events": "occurred_at",
 }
 """The record columns the database refuses to hold a time in its own future for."""
 

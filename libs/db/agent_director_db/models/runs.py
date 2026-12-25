@@ -41,8 +41,11 @@ from agent_director_db.models.config_schemas import (
     register_config_schema,
 )
 
-# The inline payload cap in bytes; a larger payload is stored out of line and
-# referenced through ``payload_object_key``.
+# The inline payload cap, in bytes of the text form PostgreSQL gives the value; a
+# larger payload is stored out of line and referenced through
+# ``payload_object_key``. The stored size is no measure: it depends on whether the
+# value was compressed already when the row was written, so a dump could hold a
+# row that its restore refuses.
 PAYLOAD_MAX_BYTES = 65536
 _TERMINAL = " OR ".join(
     f"status = '{status}'" for status in ("succeeded", "failed", "cancelled")
@@ -61,7 +64,8 @@ class Run(PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base)
     """One execution of a workflow, or an interactive session, in a project.
 
     ``task_id`` is empty for an interactive run. ``parent_run_id`` points at the
-    run this one was forked from. ``workflow_version`` is the definition's
+    run this one was forked from, which must be stored first (a trigger), so
+    parents never form a cycle. ``workflow_version`` is the definition's
     ``version`` at dispatch. State and position change as the run executes;
     identity, parentage and the workflow binding never do. Large state lives
     outside the database, behind ``state_object_key``.
@@ -183,7 +187,7 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
                 "jsonb_typeof(payload) = 'object'", name="payload_is_object"
             ),
             CheckConstraint(
-                f"pg_column_size(payload) <= {PAYLOAD_MAX_BYTES}",
+                f"octet_length(payload::text) <= {PAYLOAD_MAX_BYTES}",
                 name="payload_size",
             ),
         )

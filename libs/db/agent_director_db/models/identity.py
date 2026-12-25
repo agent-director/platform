@@ -52,6 +52,9 @@ from agent_director_db.models.config_schemas import (
 )
 
 _SLUG_FORMAT = "slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'"
+# Not empty, no whitespace at either end, and no ``/``: ``<owner login>/<slug>``
+# names a project.
+_LOGIN_FORMAT = "login ~ '^[^[:space:]/]([^/]*[^[:space:]/])?$'"
 _EXTERNAL_ID_TRIMMED = r"external_id ~ '^[^[:space:]](.*[^[:space:]])?$'"
 _TAILNET_NORMAL_FORM = (
     r"tailnet = lower(tailnet) AND tailnet ~ '^[^[:space:]]+$' AND tailnet !~ '\.$'"
@@ -85,6 +88,7 @@ class User(PrefixedIdPrimaryKey, Timestamps, Versioned, ImportProvenance, Base):
             *mixin_table_args(cls),
             UniqueConstraint("login"),
             CheckConstraint("login = lower(login)", name="login_lowercase"),
+            CheckConstraint(_LOGIN_FORMAT, name="login_format"),
             CheckConstraint(not_an_id_sql("login"), name="login_not_an_id"),
             PLATFORM_ROLE.check("platform_role", name="platform_role_values"),
         )

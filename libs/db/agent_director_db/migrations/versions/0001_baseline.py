@@ -143,6 +143,10 @@ def _identity() -> None:
         sa.CheckConstraint(
             "login = lower(login)", name=op.f("ck_users_login_lowercase")
         ),
+        sa.CheckConstraint(
+            "login ~ '^[^[:space:]/]([^/]*[^[:space:]/])?$'",
+            name=op.f("ck_users_login_format"),
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_users")),
         sa.UniqueConstraint("login", name=op.f("uq_users_login")),
     )
@@ -2410,11 +2414,16 @@ END
     ):
         helpers.create_override_triggers(op, entity, binding, column)
         helpers.create_single_override_trigger(op, binding, entity, column)
+        # The binding, override and minimum-children rules find a definition by
+        # its id, so an id can never pass to another row.
+        helpers.make_immutable_columns(op, entity, ["id"])
     helpers.create_credential_scope_trigger(
-        op, "project_integration_bindings", rule="same_project"
+        op, "project_integration_bindings", rule="integration_binding"
     )
     helpers.create_credential_scope_trigger(op, "model_deployments", rule="global_only")
-    helpers.make_immutable_columns(op, "credentials", ["scope", "project_id"])
+    helpers.make_immutable_columns(
+        op, "credentials", ["id", "scope", "project_id", "integration_id"]
+    )
     helpers.make_min_children(
         op, "logical_models", "model_deployments", "logical_model_id"
     )
@@ -2593,6 +2602,12 @@ def _spec() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("pk_tasks")),
         sa.UniqueConstraint("owner_id", "id", name=op.f("uq_tasks_owner_id_id")),
         sa.UniqueConstraint("project_id", "id", name=op.f("uq_tasks_project_id_id")),
+        sa.UniqueConstraint(
+            "project_id",
+            "id",
+            "lineage_root_id",
+            name=op.f("uq_tasks_project_id_id_lineage_root_id"),
+        ),
     )
     op.create_index(
         op.f("ix_tasks_project_id_parent_task_id"),
@@ -2695,6 +2710,12 @@ def _spec() -> None:
             "project_id", "id", name=op.f("uq_spec_artifacts_project_id_id")
         ),
         sa.UniqueConstraint(
+            "project_id",
+            "task_id",
+            "id",
+            name=op.f("uq_spec_artifacts_project_id_task_id_id"),
+        ),
+        sa.UniqueConstraint(
             "task_id", "seq", name=op.f("uq_spec_artifacts_task_id_seq")
         ),
     )
@@ -2735,11 +2756,18 @@ def _spec() -> None:
         ["owner_id"],
         unique=False,
     )
+    op.create_index(
+        op.f("ix_spec_artifact_phases_project_id_artifact_id"),
+        "spec_artifact_phases",
+        ["project_id", "artifact_id"],
+        unique=False,
+    )
 
     op.create_table(
         "spec_artifact_approvals",
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("artifact_id", _id_text(), nullable=False),
+        sa.Column("action", sa.Text(), nullable=False),
         sa.Column("actor_kind", sa.Text(), nullable=False),
         sa.Column("user_id", _id_text(), nullable=True),
         sa.Column("surface", sa.Text(), nullable=False),
@@ -2749,6 +2777,10 @@ def _spec() -> None:
         *_provenance_columns(),
         *_provenance_checks("spec_artifact_approvals"),
         _id_check("spec_artifact_approvals", "approval"),
+        sa.CheckConstraint(
+            "action IN ('approve', 'revoke')",
+            name=op.f("ck_spec_artifact_approvals_action_values"),
+        ),
         sa.CheckConstraint(
             "surface IN ('ui', 'cli', 'acp', 'slack', 'api', 'break_glass')",
             name=op.f("ck_spec_artifact_approvals_surface_values"),
@@ -2846,10 +2878,15 @@ def _spec() -> None:
             ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
-            ["project_id", "gated_artifact_id"],
-            ["spec_artifacts.project_id", "spec_artifacts.id"],
+            ["project_id", "task_id", "gated_artifact_id"],
+            [
+                "spec_artifacts.project_id",
+                "spec_artifacts.task_id",
+                "spec_artifacts.id",
+            ],
             name=op.f(
-                "fk_phase_transitions_project_id_gated_artifact_id_spec_artifacts"
+                "fk_phase_transitions_project_id_task_id_gated_artifact_id"
+                "_spec_artifacts"
             ),
             ondelete="RESTRICT",
         ),
@@ -2865,15 +2902,9 @@ def _spec() -> None:
         unique=False,
     )
     op.create_index(
-        op.f("ix_phase_transitions_project_id_task_id"),
+        op.f("ix_phase_transitions_project_id_task_id_gated_artifact_id"),
         "phase_transitions",
-        ["project_id", "task_id"],
-        unique=False,
-    )
-    op.create_index(
-        op.f("ix_phase_transitions_project_id_gated_artifact_id"),
-        "phase_transitions",
-        ["project_id", "gated_artifact_id"],
+        ["project_id", "task_id", "gated_artifact_id"],
         unique=False,
     )
 
@@ -2882,13 +2913,15 @@ def _spec() -> None:
     # never be rewired into a cycle.
     helpers.create_lineage_parent_trigger(op, "tasks")
     helpers.make_immutable_columns(
-        op, "tasks", ["lineage_root_id", "task_origin", "project_id", "parent_task_id"]
+        op,
+        "tasks",
+        ["id", "lineage_root_id", "task_origin", "project_id", "parent_task_id"],
     )
     helpers.make_append_only(
         op,
         "spec_artifacts",
         allowed_update=helpers.AllowedUpdate(
-            columns=helpers.APPEND_ONLY_UPDATE_COLUMNS["spec_artifacts"],
+            columns=helpers.update_columns("spec_artifacts", [revision]),
             condition_sql=(
                 "NOT OLD.auto_advanced AND NEW.auto_advanced"
                 " AND NEW.auto_advanced_actor_kind IS NOT NULL"
@@ -2897,15 +2930,27 @@ def _spec() -> None:
     )
     helpers.make_append_only(op, "spec_artifact_phases")
     helpers.make_append_only(op, "spec_artifact_approvals")
+    helpers.create_not_in_future_trigger(op, "spec_artifact_approvals", "decided_at")
+    helpers.create_revocation_trigger(op, "spec_artifact_approvals")
     helpers.make_append_only(op, "phase_transitions")
+    helpers.create_not_in_future_trigger(op, "phase_transitions", "occurred_at")
 
-    # Imported approvals are never fresh attestations.
+    # The approvals in force. An imported row is never a fresh attestation, nor
+    # does it withdraw one. A revoke of the same approver at the same time or
+    # later ends an approval, so a tie reads as not approved.
     helpers.create_view(
         op,
         "effective_spec_artifact_approvals",
-        "SELECT id, owner_id, project_id, artifact_id, actor_kind, user_id, surface,"
-        " decided_at, origin, import_batch_id, imported_at"
-        " FROM public.spec_artifact_approvals WHERE origin = 'native'",
+        "SELECT a.id, a.owner_id, a.project_id, a.artifact_id, a.actor_kind,"
+        " a.user_id, a.surface, a.decided_at, a.origin, a.import_batch_id,"
+        " a.imported_at FROM public.spec_artifact_approvals AS a"
+        " WHERE a.origin = 'native' AND a.action = 'approve' AND NOT EXISTS ("
+        "SELECT 1 FROM public.spec_artifact_approvals AS r"
+        " WHERE r.project_id = a.project_id AND r.artifact_id = a.artifact_id"
+        " AND r.action = 'revoke' AND r.origin = 'native'"
+        " AND r.actor_kind = a.actor_kind"
+        " AND r.user_id IS NOT DISTINCT FROM a.user_id"
+        " AND r.decided_at >= a.decided_at)",
     )
 
 
@@ -3062,7 +3107,7 @@ def _runs_audit() -> None:
             name=op.f("ck_run_events_payload_is_object"),
         ),
         sa.CheckConstraint(
-            f"pg_column_size(payload) <= {_PAYLOAD_MAX_BYTES}",
+            f"octet_length(payload::text) <= {_PAYLOAD_MAX_BYTES}",
             name=op.f("ck_run_events_payload_size"),
         ),
         _owner_fk("run_events"),
@@ -3114,6 +3159,9 @@ def _runs_audit() -> None:
             f"surface IN ({_SURFACES})", name=op.f("ck_decisions_surface_values")
         ),
         sa.CheckConstraint(_SUBJECT_ID, name=op.f("ck_decisions_subject_id_format")),
+        sa.CheckConstraint(
+            "btrim(reason) <> ''", name=op.f("ck_decisions_reason_not_blank")
+        ),
         sa.CheckConstraint(
             "((actor_kind = 'human') = (actor_user_id IS NOT NULL))",
             name=op.f("ck_decisions_human_actor_has_user"),
@@ -3216,6 +3264,12 @@ def _runs_audit() -> None:
         ["event_type", "occurred_at"],
         unique=False,
     )
+    op.create_index(
+        op.f("ix_audit_events_actor_identity_id"),
+        "audit_events",
+        ["actor_identity_id"],
+        unique=False,
+    )
 
     # A phase transition can now name the run that made it.
     op.create_foreign_key(
@@ -3226,6 +3280,7 @@ def _runs_audit() -> None:
         ["project_id", "id"],
         ondelete="RESTRICT",
     )
+    helpers.create_run_task_trigger(op, "phase_transitions")
 
     helpers.make_immutable_columns(
         op,
@@ -3243,12 +3298,18 @@ def _runs_audit() -> None:
             "started_at",
         ],
     )
+    # A fork names a stored run, and the parent pointer is immutable, so the
+    # parents of a run can never form a cycle.
+    helpers.create_parent_first_trigger(op, "runs", "parent_run_id")
+    # An append-only row can never be corrected, so one dated ahead of the clock
+    # is refused whatever its origin. A decision dated ahead could otherwise back
+    # a graduation or a renewal made later.
     helpers.make_append_only(op, "run_events")
+    helpers.create_not_in_future_trigger(op, "run_events", "occurred_at")
     helpers.make_append_only(op, "decisions")
-    # A decision can never be corrected, so one dated ahead of the clock could
-    # back a graduation or a renewal made later. It is refused whatever its origin.
     helpers.create_not_in_future_trigger(op, "decisions", "occurred_at")
     helpers.make_append_only(op, "audit_events")
+    helpers.create_not_in_future_trigger(op, "audit_events", "occurred_at")
 
     # The two sanctioned deletion paths for append-only rows. They are owned by
     # the migration role and granted to nobody; a reaper role is granted
@@ -3367,6 +3428,22 @@ _OVERRIDE_EXPIRY = (
     "override_expires_at IS NULL OR (override_expires_at > override_attested_at"
     " AND (override_expires_at AT TIME ZONE 'UTC')"
     " <= (override_attested_at AT TIME ZONE 'UTC') + interval '90 days')"
+)
+
+
+# The sign-off of a zone below its profile's floor: whole or absent, and lapsing
+# like a project's override.
+_ZONE_SIGN_OFF_TOGETHER = (
+    "((justification IS NULL) = (attested_by_user_id IS NULL)"
+    " AND (justification IS NULL) = (attested_at IS NULL)"
+    " AND (justification IS NULL) = (expires_at IS NULL))"
+)
+
+
+_ZONE_SIGN_OFF_EXPIRY = (
+    "expires_at IS NULL OR (expires_at > attested_at"
+    " AND (expires_at AT TIME ZONE 'UTC')"
+    " <= (attested_at AT TIME ZONE 'UTC') + interval '90 days')"
 )
 
 
@@ -3521,6 +3598,10 @@ def _create_zone_overrides() -> None:
         sa.Column("path_glob", sa.Text(), nullable=False),
         sa.Column("tier", sa.Text(), nullable=False),
         sa.Column("position", sa.Integer(), nullable=False),
+        sa.Column("justification", sa.Text(), nullable=True),
+        sa.Column("attested_by_user_id", _id_text(), nullable=True),
+        sa.Column("attested_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
         _timestamp("created_at"),
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
@@ -3532,8 +3613,19 @@ def _create_zone_overrides() -> None:
             "position >= 0", name=op.f(f"ck_{table}_position_nonnegative")
         ),
         _not_blank(table, "path_glob"),
+        sa.CheckConstraint(
+            _ZONE_SIGN_OFF_TOGETHER, name=op.f(f"ck_{table}_sign_off_all_or_none")
+        ),
+        sa.CheckConstraint(
+            "justification IS NULL OR btrim(justification) <> ''",
+            name=op.f(f"ck_{table}_justification_not_blank"),
+        ),
+        sa.CheckConstraint(
+            _ZONE_SIGN_OFF_EXPIRY, name=op.f(f"ck_{table}_expiry_within_90_days")
+        ),
         _owner_fk(table),
         _project_fk(table),
+        _user_fk(table, "attested_by_user_id"),
         _child_fk(table, "risk_profile_id", "project_risk_profiles"),
         _child_fk(table, "repo_binding_id", "repo_bindings"),
         sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
@@ -3586,10 +3678,22 @@ def _create_evaluations() -> None:
         _owner_fk(table),
         _project_fk(table),
         _child_fk(table, "repo_binding_id", "repo_bindings"),
-        _child_fk(table, "lineage_root_id", "tasks"),
+        # A root is its own lineage root, so the column is compared with both.
+        sa.ForeignKeyConstraint(
+            ["project_id", "lineage_root_id", "lineage_root_id"],
+            ["tasks.project_id", "tasks.id", "tasks.lineage_root_id"],
+            name=op.f(f"fk_{table}_project_id_lineage_root_id_tasks"),
+            ondelete="RESTRICT",
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
         _owner_unique(table),
         _project_unique(table),
+        sa.UniqueConstraint(
+            "project_id",
+            "repo_binding_id",
+            "id",
+            name=op.f(f"uq_{table}_project_id_repo_binding_id_id"),
+        ),
     )
     op.create_index(
         op.f("ix_pr_risk_evaluations_project_id_lineage_root_id"),
@@ -3673,7 +3777,19 @@ def _create_symbols() -> None:
         _owner_fk(table),
         _project_fk(table),
         _child_fk(table, "repo_binding_id", "repo_bindings"),
-        _child_fk(table, "introduced_evaluation_id", "pr_risk_evaluations"),
+        sa.ForeignKeyConstraint(
+            ["project_id", "repo_binding_id", "introduced_evaluation_id"],
+            [
+                "pr_risk_evaluations.project_id",
+                "pr_risk_evaluations.repo_binding_id",
+                "pr_risk_evaluations.id",
+            ],
+            name=op.f(
+                f"fk_{table}_project_id_repo_binding_id_introduced_evaluation_id"
+                "_pr_risk_evaluations"
+            ),
+            ondelete="RESTRICT",
+        ),
         sa.ForeignKeyConstraint(
             ["repo_binding_id", "module_path", "cleared_by_checkpoint_id"],
             [
@@ -3692,9 +3808,9 @@ def _create_symbols() -> None:
         _project_unique(table),
     )
     op.create_index(
-        op.f("ix_dormant_symbol_registry_project_id_introduced_evaluation_id"),
+        op.f("ix_dormant_symbol_registry_introduced_evaluation_id"),
         table,
-        ["project_id", "introduced_evaluation_id"],
+        ["project_id", "repo_binding_id", "introduced_evaluation_id"],
         unique=False,
     )
     op.create_index(
@@ -3722,6 +3838,7 @@ def _create_grades() -> None:
         sa.Column("severity", sa.Text(), nullable=True),
         sa.Column("miss_tag", sa.Text(), nullable=True),
         sa.Column("grader_user_id", _id_text(), nullable=False),
+        sa.Column("replaces_grade_id", _id_text(), nullable=True),
         _timestamp("graded_at"),
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
@@ -3743,15 +3860,55 @@ def _create_grades() -> None:
         _project_fk(table),
         _user_fk(table, "grader_user_id"),
         _child_fk(table, "evaluation_id", "pr_risk_evaluations"),
+        sa.CheckConstraint(
+            "replaces_grade_id IS DISTINCT FROM id",
+            name=op.f(f"ck_{table}_replaces_is_not_self"),
+        ),
+        # A correction names a grade of the same person, evaluation and origin.
+        sa.ForeignKeyConstraint(
+            [
+                "project_id",
+                "evaluation_id",
+                "grader_user_id",
+                "origin",
+                "replaces_grade_id",
+            ],
+            [
+                f"{table}.project_id",
+                f"{table}.evaluation_id",
+                f"{table}.grader_user_id",
+                f"{table}.origin",
+                f"{table}.id",
+            ],
+            name=op.f(
+                f"fk_{table}_project_id_evaluation_id_grader_user_id_origin"
+                f"_replaces_grade_id_{table}"
+            ),
+            ondelete="RESTRICT",
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
         _owner_unique(table),
         _project_unique(table),
+        sa.UniqueConstraint(
+            "project_id",
+            "evaluation_id",
+            "grader_user_id",
+            "origin",
+            "id",
+            name=op.f(f"uq_{table}_project_id_evaluation_id_grader_user_id_origin_id"),
+        ),
+        sa.UniqueConstraint(
+            "replaces_grade_id", name=op.f(f"uq_{table}_replaces_grade_id")
+        ),
     )
+    # One native grade per person and evaluation; a correction names the grade it
+    # replaces instead of standing beside it.
     op.create_index(
-        op.f("ix_pr_operator_grades_project_id_evaluation_id"),
+        "uq_pr_operator_grades_native_original",
         table,
-        ["project_id", "evaluation_id"],
-        unique=False,
+        ["evaluation_id", "grader_user_id"],
+        unique=True,
+        postgresql_where=sa.text("origin = 'native' AND replaces_grade_id IS NULL"),
     )
 
 
@@ -3900,11 +4057,27 @@ def _risk() -> None:
     helpers.create_not_in_future_trigger(
         op, "project_risk_profiles", "override_attested_at"
     )
+    # The highest version is the effective one, so a number that skipped ahead
+    # would pin the tier until the versions caught up.
+    helpers.create_sequential_revision_trigger(
+        op, "project_risk_profiles", "project_id", number_column="profile_version"
+    )
     helpers.make_append_only(op, "path_zone_overrides")
+    helpers.create_not_in_future_trigger(op, "path_zone_overrides", "attested_at")
+    helpers.create_zone_sign_off_trigger(op)
     helpers.make_append_only(op, "pr_risk_evaluations")
+    helpers.create_not_in_future_trigger(op, "pr_risk_evaluations", "evaluated_at")
     helpers.make_append_only(op, "module_review_checkpoints")
     helpers.make_append_only(op, "pr_operator_grades")
+    helpers.create_parent_first_trigger(
+        op,
+        "pr_operator_grades",
+        "replaces_grade_id",
+        key_columns=("project_id", "evaluation_id", "grader_user_id", "origin"),
+        lock=False,
+    )
     helpers.make_append_only(op, "pr_grade_outcomes")
+    helpers.create_not_in_future_trigger(op, "pr_grade_outcomes", "observed_at")
 
     # A symbol is cleared once, by a checkpoint, and nothing else about it ever
     # changes.
@@ -3912,13 +4085,16 @@ def _risk() -> None:
         op,
         "dormant_symbol_registry",
         allowed_update=helpers.AllowedUpdate(
-            columns=helpers.APPEND_ONLY_UPDATE_COLUMNS["dormant_symbol_registry"],
+            columns=helpers.update_columns("dormant_symbol_registry", [revision]),
             condition_sql=(
                 "OLD.cleared_at IS NULL AND OLD.cleared_by_checkpoint_id IS NULL"
                 " AND NEW.cleared_at IS NOT NULL"
                 " AND NEW.cleared_by_checkpoint_id IS NOT NULL"
             ),
         ),
+    )
+    helpers.create_not_in_future_trigger(
+        op, "dormant_symbol_registry", "cleared_at", events="INSERT OR UPDATE"
     )
 
     # The human attribution of a checkpoint and of a graduation is checked against
@@ -3929,6 +4105,7 @@ def _risk() -> None:
         "review_decision_id",
         decision_kind="module_review_approval",
         user_column="reviewed_by_user_id",
+        outcome="accept",
     )
     helpers.create_not_in_future_trigger(op, "module_review_checkpoints", "reviewed_at")
     # A grade matures 60 days after it is made, so a native one cannot be backdated.
@@ -3967,14 +4144,20 @@ def _risk() -> None:
     helpers.create_not_in_future_trigger(
         op, "stratum_calibration_state", "graduated_at", events="INSERT OR UPDATE"
     )
-    # A native graduation is stamped when it is made, and its decision is recent
-    # to it, so no old decision can back a new period.
+    # A graduation is stamped when it is made, and its decision is recent to it,
+    # so no old decision can back a new period. Only the INSERT of a restored row
+    # keeps an older time; a later graduation of that row is held to the rule.
     helpers.create_native_recency_trigger(
         op,
         "stratum_calibration_state",
         "graduated_at",
         tolerance_seconds=_GRADUATION_TOLERANCE_SECONDS,
         events="INSERT OR UPDATE",
+        check_updates_for_all_origins=True,
+    )
+    # An expired graduation comes back only as a new one.
+    helpers.create_no_extension_trigger(
+        op, "stratum_calibration_state", "graduated_at", "graduation_expires_at"
     )
     # A stratum row is never deleted outside a project purge, so its history
     # cannot be dropped and re-written.
@@ -4010,7 +4193,10 @@ def _risk() -> None:
         ' c.id COLLATE "C" DESC',
     )
     # An imported grade is never a fresh attestation, and a grade becomes a label
-    # only once the 60-day horizon has passed.
+    # only once the 60-day horizon has passed. The horizon is in elapsed hours:
+    # subtracting days follows the clock changes of the session's time zone. A
+    # replaced grade no longer counts, and its replacement matures from its own
+    # time.
     helpers.create_view(
         op,
         "matured_pr_operator_grades",
@@ -4018,15 +4204,22 @@ def _risk() -> None:
         " g.severity, g.miss_tag, g.grader_user_id, g.graded_at, g.origin,"
         " g.import_batch_id, g.imported_at"
         " FROM public.pr_operator_grades AS g"
-        " WHERE g.graded_at <= now() - interval '60 days' AND g.origin = 'native'",
+        " WHERE g.graded_at <= now() - interval '1440 hours' AND g.origin = 'native'"
+        " AND NOT EXISTS (SELECT 1 FROM public.pr_operator_grades AS r"
+        " WHERE r.replaces_grade_id = g.id)",
     )
+    # An outcome seen after a grade that was corrected later still counts: it was
+    # recorded against another grade of the same person, evaluation and origin.
     helpers.create_view(
         op,
         "pr_grade_losses",
         "SELECT g.id AS grade_id, g.owner_id, g.project_id, g.evaluation_id,"
         " g.graded_at,"
-        " CASE WHEN EXISTS (SELECT 1 FROM public.pr_grade_outcomes AS o"
-        " WHERE o.project_id = g.project_id AND o.grade_id = g.id) THEN 1.0"
+        " CASE WHEN EXISTS (SELECT 1 FROM public.pr_operator_grades AS s"
+        " JOIN public.pr_grade_outcomes AS o"
+        " ON o.project_id = s.project_id AND o.grade_id = s.id"
+        " WHERE s.project_id = g.project_id AND s.evaluation_id = g.evaluation_id"
+        " AND s.grader_user_id = g.grader_user_id AND s.origin = g.origin) THEN 1.0"
         " WHEN g.verdict = 'ALLOW_IN_FUTURE' THEN 0.0"
         " WHEN g.verdict = 'ASK_AGAIN' THEN 1.0"
         " WHEN g.severity = 'tweak' THEN 0.1"
@@ -4309,6 +4502,7 @@ def _openappa() -> None:
     ):
         helpers.create_override_triggers(op, entity, binding, column)
         helpers.create_single_override_trigger(op, binding, entity, column)
+        helpers.make_immutable_columns(op, entity, ["id"])
 
     # A revision is appended, never changed, apart from the one-time publish
     # stamp. Its number follows the previous one, and a native publish time is the
@@ -4321,7 +4515,7 @@ def _openappa() -> None:
             op,
             table,
             allowed_update=helpers.AllowedUpdate(
-                columns=helpers.APPEND_ONLY_UPDATE_COLUMNS[table],
+                columns=helpers.update_columns(table, [revision]),
                 condition_sql="OLD.published_at IS NULL AND NEW.published_at IS NOT NULL",
             ),
         )

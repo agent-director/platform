@@ -516,7 +516,12 @@ def extra_runtime_role(
         "RUNTIME_ROLES",
         (
             *helpers.RUNTIME_ROLES,
-            helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
+            helpers.RuntimeRole(
+                "extra_role",
+                "PLATFORM_EXTRA_ROLE",
+                extra,
+                revision=helpers.BASELINE_REVISION,
+            ),
         ),
     )
     try:

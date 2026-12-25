@@ -351,7 +351,7 @@ def test_an_imported_attestation_never_counts_as_fresh(
         run_sql(
             connection,
             "UPDATE pr_operator_grades SET graded_at = now() - interval '90 days' "
-            "WHERE verdict = 'ALLOW_IN_FUTURE'",
+            "WHERE verdict = 'ASK_AGAIN'",
         )
     assert scalar(source.owner, "SELECT count(*) FROM matured_pr_operator_grades") > 0
     assert (
@@ -1100,6 +1100,28 @@ FUTURE_TIMES = {
         "override_expires_at = now() + interval '30 days' "
         "WHERE override_attested_at IS NOT NULL"
     ),
+    "path_zone_overrides": (
+        "UPDATE path_zone_overrides SET attested_at = now() + interval '2 days', "
+        "expires_at = now() + interval '30 days' WHERE attested_at IS NOT NULL"
+    ),
+    "spec_artifact_approvals": (
+        "UPDATE spec_artifact_approvals SET decided_at = now() + interval '2 days'"
+    ),
+    "run_events": "UPDATE run_events SET occurred_at = now() + interval '2 days'",
+    "phase_transitions": (
+        "UPDATE phase_transitions SET occurred_at = now() + interval '2 days'"
+    ),
+    "pr_risk_evaluations": (
+        "UPDATE pr_risk_evaluations SET evaluated_at = now() + interval '2 days'"
+    ),
+    "dormant_symbol_registry": (
+        "UPDATE dormant_symbol_registry SET cleared_at = now() + interval '2 days' "
+        "WHERE cleared_at IS NOT NULL"
+    ),
+    "pr_grade_outcomes": (
+        "UPDATE pr_grade_outcomes SET observed_at = now() + interval '2 days'"
+    ),
+    "audit_events": "UPDATE audit_events SET occurred_at = now() + interval '2 days'",
 }
 
 
@@ -1119,6 +1141,7 @@ def test_the_future_time_columns_are_the_ones_the_database_guards(pair: Any) -> 
     named = {
         *records.FUTURE_COLUMNS.items(),
         ("project_risk_profiles", "override_attested_at"),
+        ("path_zone_overrides", "attested_at"),
     }
     assert guarded == named
 

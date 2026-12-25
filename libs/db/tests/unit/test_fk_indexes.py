@@ -7,7 +7,7 @@ The catalog tests below are the guard: a purge's duration on a loaded host is
 not.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +23,8 @@ from test_purge_completeness import (
     seed_project,
     seed_shared,
 )
+
+from agent_director_db.migrations import helpers
 
 # The columns every foreign key shares with its owner or project scope. A
 # foreign key counts as covered when an index leads with the columns that name
@@ -45,6 +47,15 @@ ALLOWED_UNCOVERED: dict[tuple[str, tuple[str, ...]], str] = {
         "zone overrides are risk-profile configuration, a handful per repository,"
         " and a repository binding is deleted once per purge"
     ),
+    ("runs", ("owner_id", "workflow_id")): (
+        "a workflow is deleted by hand and one at a time, and the run purge bounds"
+        " the runs"
+    ),
+}
+
+# A purged table without an index on its project, with the reason.
+ALLOWED_PROJECT_SCANS: dict[str, str] = {
+    "credentials": "a handful of rows per owner, so the scan is cheap",
 }
 
 _FOREIGN_KEYS = """
@@ -104,8 +115,16 @@ def read_indexes(
     return indexes
 
 
-def is_covered(foreign_key: ForeignKey, indexes: list[tuple[str, ...]]) -> bool:
-    """Some index leads with the key's columns, or with the columns naming the row."""
+def is_covered(
+    foreign_key: ForeignKey,
+    indexes: list[tuple[str, ...]],
+    unique: Sequence[tuple[str, ...]] = (),
+) -> bool:
+    """Some index leads with the key's columns, or with the columns naming the row.
+
+    A unique index over some of the key's columns covers it too: it finds the one
+    row a value can have.
+    """
     columns = set(foreign_key.columns)
     named = columns - _SCOPE_COLUMNS or columns
     for index in indexes:
@@ -113,7 +132,7 @@ def is_covered(foreign_key: ForeignKey, indexes: list[tuple[str, ...]]) -> bool:
             return True
         if set(index[: len(named)]) == named:
             return True
-    return False
+    return any(set(index) <= columns for index in unique)
 
 
 def purged_tables() -> set[str]:
@@ -124,12 +143,17 @@ def purged_tables() -> set[str]:
 
 def uncovered(env: Mapping[str, str]) -> list[ForeignKey]:
     indexes = read_indexes(env)
+    unique = read_indexes(env, unique=True)
     purged = purged_tables()
     return [
         foreign_key
         for foreign_key in read_foreign_keys(env)
         if foreign_key.referenced in purged
-        and not is_covered(foreign_key, indexes.get(foreign_key.table, []))
+        and not is_covered(
+            foreign_key,
+            indexes.get(foreign_key.table, []),
+            unique.get(foreign_key.table, []),
+        )
     ]
 
 
@@ -146,8 +170,64 @@ def test_every_foreign_key_into_a_purged_table_has_a_covering_index(
     )
 
 
+def record_foreign_keys_without_an_index(env: Mapping[str, str]) -> list[ForeignKey]:
+    """Uncovered foreign keys of the tables that grow with use.
+
+    A row of any other table can be deleted too (a user identity, a definition),
+    and the lookup then scans the whole history. The owner, the project and the
+    users a record names are left out: a user with records is never deleted.
+    """
+    indexes = read_indexes(env)
+    unique = read_indexes(env, unique=True)
+    growing = {*helpers.APPEND_ONLY_TABLES, "runs", "tasks"}
+    return [
+        foreign_key
+        for foreign_key in read_foreign_keys(env)
+        if foreign_key.table in growing
+        and foreign_key.referenced not in {"users", "projects"}
+        and not is_covered(
+            foreign_key,
+            indexes.get(foreign_key.table, []),
+            unique.get(foreign_key.table, []),
+        )
+    ]
+
+
+def test_every_foreign_key_of_a_record_table_has_a_covering_index(
+    migrated_db: DbEnv,
+) -> None:
+    missing = [
+        foreign_key
+        for foreign_key in record_foreign_keys_without_an_index(migrated_db.owner)
+        if (foreign_key.table, foreign_key.columns) not in ALLOWED_UNCOVERED
+    ]
+    assert not missing, "foreign keys with no covering index:\n" + "\n".join(
+        f"  {fk.table}{fk.columns} -> {fk.referenced}  ({fk.name})" for fk in missing
+    )
+
+
+def test_every_purged_table_has_an_index_that_leads_with_its_project(
+    migrated_db: DbEnv,
+) -> None:
+    """The project purge deletes ``WHERE project_id = ...`` from each of them."""
+    indexes = read_indexes(migrated_db.owner)
+    missing = sorted(
+        table
+        for table in purged_tables()
+        if not any(index[0] == "project_id" for index in indexes.get(table, []))
+        and table not in ALLOWED_PROJECT_SCANS
+    )
+    assert not missing, f"a project purge scans the whole of: {missing}"
+
+
 def test_the_allowlist_names_only_uncovered_foreign_keys(migrated_db: DbEnv) -> None:
-    uncovered_keys = {(fk.table, fk.columns) for fk in uncovered(migrated_db.owner)}
+    uncovered_keys = {
+        (fk.table, fk.columns)
+        for fk in (
+            *uncovered(migrated_db.owner),
+            *record_foreign_keys_without_an_index(migrated_db.owner),
+        )
+    }
     stale = sorted(set(ALLOWED_UNCOVERED) - uncovered_keys)
     assert not stale, f"allowlisted foreign keys that are covered or gone: {stale}"
     assert all(reason.strip() for reason in ALLOWED_UNCOVERED.values())
@@ -161,6 +241,8 @@ def test_the_coverage_rule_accepts_leading_columns_only() -> None:
     assert not is_covered(foreign_key, [("seq", "task_id")])
     assert not is_covered(foreign_key, [("project_id", "seq", "task_id")])
     assert not is_covered(foreign_key, [("project_id",)])
+    assert is_covered(foreign_key, [], [("task_id",)])
+    assert not is_covered(foreign_key, [], [("task_id", "seq")])
     assert not is_covered(foreign_key, [])
 
 

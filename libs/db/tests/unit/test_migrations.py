@@ -380,6 +380,13 @@ def test_helpers_reject_unsafe_identifiers(bad: str) -> None:
         lambda: helpers.make_min_children(op, "parents", bad, "parent_id"),
         lambda: helpers.make_min_children(op, "parents", "children", bad),
         lambda: helpers.create_lineage_parent_trigger(op, bad),
+        lambda: helpers.create_parent_first_trigger(op, bad, "parent_id"),
+        lambda: helpers.create_parent_first_trigger(op, "things", bad),
+        lambda: helpers.create_run_task_trigger(op, bad),
+        lambda: helpers.create_revocation_trigger(op, bad),
+        lambda: helpers.create_no_extension_trigger(op, bad, "starts_at", "ends_at"),
+        lambda: helpers.create_no_extension_trigger(op, "things", bad, "ends_at"),
+        lambda: helpers.create_no_extension_trigger(op, "things", "starts_at", bad),
     ]
     for call in calls:
         with pytest.raises(ValueError, match="unsafe|too long"):
@@ -576,7 +583,12 @@ def test_roles_default_and_allow_a_hyphen(monkeypatch: pytest.MonkeyPatch) -> No
     assert helpers.quote_identifier("platform-app") == '"platform-app"'
 
 
-_EXTRA_ROLE = helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", "platform_extra")
+_EXTRA_ROLE = helpers.RuntimeRole(
+    "extra_role",
+    "PLATFORM_EXTRA_ROLE",
+    "platform_extra",
+    revision=helpers.BASELINE_REVISION,
+)
 
 
 def _with_extra_role(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -725,7 +737,7 @@ def test_generated_statements_qualify_every_object_with_public() -> None:
         op, "project_thing_bindings", "things", "thing_id"
     )
     helpers.create_credential_scope_trigger(
-        op, "project_thing_bindings", rule="same_project"
+        op, "project_thing_bindings", rule="integration_binding"
     )
     helpers.make_min_children(op, "parents", "children", "parent_id")
     helpers.create_not_in_future_trigger(op, "stamped", "attested_at")
@@ -744,6 +756,11 @@ def test_generated_statements_qualify_every_object_with_public() -> None:
         op, "stamped", "attested_at", tolerance_seconds=60, events="INSERT OR UPDATE"
     )
     helpers.make_delete_guarded(op, "reviews")
+    helpers.create_parent_first_trigger(op, "things", "parent_id")
+    helpers.create_no_extension_trigger(op, "periods", "starts_at", "ends_at")
+    helpers.create_run_task_trigger(op, "moves")
+    helpers.create_revocation_trigger(op, "approvals")
+    helpers.create_zone_sign_off_trigger(op)
     for statement in op.statements:
         assert "public." in statement
     assert not any(

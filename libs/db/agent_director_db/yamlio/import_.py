@@ -563,6 +563,14 @@ def _future_time_conflicts(connection: Connection, bundle: _Bundle) -> list[str]
     ]
     if attested:
         latest["project_risk_profiles"] = max(attested)
+    zones = [
+        zone.attested_at
+        for row in bundle.models.get("project_risk_profiles", [])
+        for zone in getattr(row, "path_zone_overrides", [])
+        if zone.attested_at is not None
+    ]
+    if zones:
+        latest["path_zone_overrides"] = max(zones)
     if not latest:
         return []
     now = connection.execute(text("SELECT now()")).scalar_one()

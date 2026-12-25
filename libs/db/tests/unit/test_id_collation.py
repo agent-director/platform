@@ -19,6 +19,10 @@ NOT_FIRST_PARTY_IDS = frozenset(
     }
 )
 
+# Foreign-key columns that hold no id: the origin that a correction and the grade
+# it replaces share.
+NOT_IDS_IN_A_FOREIGN_KEY = frozenset({("pr_operator_grades", "origin")})
+
 # Columns that hold a first-party id without ``id`` in their name.
 NAMED_OTHERWISE = frozenset({("credentials", "secret_name")})
 
@@ -80,7 +84,7 @@ def id_columns(env: Mapping[str, str]) -> set[tuple[str, str]]:
     }
     return (
         named
-        | _pairs(env, _FOREIGN_KEY_COLUMNS)
+        | (_pairs(env, _FOREIGN_KEY_COLUMNS) - NOT_IDS_IN_A_FOREIGN_KEY)
         | _pairs(env, _ID_FORMAT_COLUMNS)
         | set(NAMED_OTHERWISE)
     )

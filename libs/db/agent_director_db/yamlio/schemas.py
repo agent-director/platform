@@ -43,6 +43,7 @@ from pydantic import (
 
 from agent_director_db.enums import (
     ACTOR_KIND,
+    APPROVAL_ACTION,
     ARTIFACT_CLASS,
     ARTIFACT_KIND,
     AUDIENCE,
@@ -78,7 +79,11 @@ from agent_director_db.enums import (
     TextEnum,
 )
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
-from agent_director_db.models.config_schemas import RowValidationError, is_not_an_id
+from agent_director_db.models.config_schemas import (
+    RowValidationError,
+    is_login,
+    is_not_an_id,
+)
 from agent_director_db.yamlio.errors import ImportRejected
 from contracts.definitions import (
     AgentDefinition,
@@ -203,6 +208,8 @@ class BundleUser(BundleModel):
     @field_validator("login")
     @classmethod
     def _login_rules(cls, value: str) -> str:
+        if not is_login(value):
+            raise ValueError("a login is not blank or padded and holds no slash")
         if value != value.lower():
             raise ValueError("a login is lowercase")
         if not is_not_an_id(value):
@@ -482,6 +489,10 @@ class BundleZoneOverride(BundleModel):
     repo: Slug
     path_glob: str
     tier: RiskTierValue
+    justification: str | None
+    attested_by: str | None
+    attested_at: Timestamp | None
+    expires_at: Timestamp | None
     created_at: Timestamp
 
 
@@ -536,6 +547,7 @@ DoorClassValue = Annotated[str, AfterValidator(_member_of(DOOR_CLASS))]
 ArtifactKindValue = Annotated[str, AfterValidator(_member_of(ARTIFACT_KIND))]
 ArtifactClassValue = Annotated[str, AfterValidator(_member_of(ARTIFACT_CLASS))]
 ActorKindValue = Annotated[str, AfterValidator(_member_of(ACTOR_KIND))]
+ApprovalActionValue = Annotated[str, AfterValidator(_member_of(APPROVAL_ACTION))]
 ClientSurfaceValue = Annotated[str, AfterValidator(_member_of(CLIENT_SURFACE))]
 LadderPhaseValue = Annotated[str, AfterValidator(_member_of(LADDER_PHASE))]
 AutoAdvanceBasisValue = Annotated[str, AfterValidator(_member_of(AUTO_ADVANCE_BASIS))]
@@ -602,6 +614,7 @@ class BundleApproval(BundleModel):
     owner: str
     project: Slug
     artifact_id: ArtifactId
+    action: ApprovalActionValue
     actor_kind: ActorKindValue
     user: str | None
     surface: ClientSurfaceValue
@@ -729,6 +742,7 @@ class BundleGrade(BundleModel):
     severity: GradeSeverityValue | None
     miss_tag: MissTagValue | None
     grader: str
+    replaces_grade_id: OperatorGradeId | None
     graded_at: Timestamp
 
 

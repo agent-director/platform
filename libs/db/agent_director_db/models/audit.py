@@ -98,6 +98,7 @@ class Decision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             ACTOR_KIND.check("actor_kind", name="actor_kind_values"),
             CLIENT_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(first_party_id_sql("subject_id"), name="subject_id_format"),
+            CheckConstraint("btrim(reason) <> ''", name="reason_not_blank"),
             CheckConstraint(
                 "((actor_kind = 'human') = (actor_user_id IS NOT NULL))",
                 name="human_actor_has_user",
@@ -159,6 +160,9 @@ class AuditEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             Index(
                 "ix_audit_events_event_type_occurred_at", "event_type", "occurred_at"
             ),
+            # The table is never purged, so without this the delete of an identity
+            # scans the whole trail.
+            Index("ix_audit_events_actor_identity_id", "actor_identity_id"),
             ACTOR_KIND.check("actor_kind", name="actor_kind_values"),
             CLIENT_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(

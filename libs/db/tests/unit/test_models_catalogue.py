@@ -16,7 +16,7 @@ import psycopg.errors
 import pytest
 from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
 from _concurrency_support import lock_waiters, race, wait_until
-from _error_support import error_of_sql
+from _error_support import error_of_action, error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
 from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
@@ -1840,6 +1840,251 @@ def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> Non
             " WHERE project_id = %s AND variant_id = %s",
             (second, world.project, first),
         )
+
+
+def test_a_credential_made_for_an_integration_binds_only_that_integration(
+    world: World,
+) -> None:
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        shared = builder.integration(slug="shared", name="same", is_global=True)
+        override = builder.integration(slug="mine", name="same", overrides_id=shared)
+        for_shared = builder.credential(integration_id=shared)
+        for_override = builder.credential(integration_id=override)
+        in_project = builder.credential(
+            scope="project", project=world.project, integration_id=shared
+        )
+        free = builder.credential()
+
+    def bind(integration: str, credential: str) -> Callable[[Builder], object]:
+        return lambda b: b.binding(
+            "integrations", world.project, integration, credential_id=credential
+        )
+
+    # An override has a transport of its own, so the credential of the definition it
+    # replaces would go to another address.
+    for integration, credential in (
+        (world.integration, for_shared),
+        (override, for_shared),
+        (override, in_project),
+        (shared, for_override),
+    ):
+        error = _commit_error(world.env, bind(integration, credential), world.owner)
+        assert isinstance(error, psycopg.errors.RaiseException)
+        assert "made for another integration" in str(error)
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        bind(shared, for_shared)(builder)
+        bind(override, for_override)(builder)
+        bind(world.integration, free)(builder)
+    # Neither side can be moved afterwards.
+    for column, value, where in (
+        ("credential_id", for_shared, world.integration),
+        ("integration_id", world.integration, override),
+    ):
+        error = error_of_sql(
+            world.env,
+            f"UPDATE project_integration_bindings SET {column} = %s"
+            " WHERE project_id = %s AND integration_id = %s"
+            " AND credential_id IS NOT NULL",
+            (value, world.project, where),
+        )
+        assert error.sqlstate == "P0001", column
+        assert "made for another integration" in str(error), column
+    for credential, value in ((for_shared, None), (free, shared)):
+        error = error_of_sql(
+            world.env,
+            "UPDATE credentials SET integration_id = %s WHERE id = %s",
+            (value, credential),
+        )
+        assert error.sqlstate == "P0001"
+        assert "immutable column" in str(error)
+
+
+def _binding_before(
+    connection: "psycopg.Connection[Any]",
+    binding: tuple[str, str, Mapping[str, object]],
+    referenced: tuple[str, Mapping[str, object]],
+) -> object:
+    """Write a referencing row first and the row it names later, in one statement.
+
+    ``binding`` is ``(table, id prefix, columns)``. The second ``INSERT`` reads
+    the first one's ``RETURNING``, so the referenced row does not exist yet when
+    the referencing row's triggers run.
+    """
+    table, prefix, columns = binding
+    first = {"id": make_id(prefix), **columns}
+    target, second = referenced
+    return run_sql(
+        connection,
+        f"WITH b AS (INSERT INTO {table} ({', '.join(first)})"
+        f" VALUES ({', '.join(['%s'] * len(first))}) RETURNING id)"
+        f" INSERT INTO {target} ({', '.join(second)})"
+        f" SELECT {', '.join(['%s'] * len(second))} FROM b",
+        [_adapt(value) for value in (*first.values(), *second.values())],
+    )
+
+
+def test_a_binding_written_before_its_credential_is_refused(world: World) -> None:
+    credential = make_id("cred")
+    row = {
+        "id": credential,
+        "owner_id": world.owner,
+        "slug": "late",
+        "scope": "project",
+        "project_id": world.other_project,
+        "credential_type": "generic",
+    }
+    bindings_first: tuple[tuple[str, str, dict[str, object]], ...] = (
+        (
+            "project_integration_bindings",
+            "binding",
+            {
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "integration_id": world.integration,
+                "credential_id": credential,
+            },
+        ),
+        (
+            "model_deployments",
+            "deploy",
+            {
+                "owner_id": world.owner,
+                "logical_model_id": world.model,
+                "position": 7,
+                "provider": "p",
+                "upstream_model": "m",
+                "credential_id": credential,
+            },
+        ),
+    )
+    for binding in bindings_first:
+        error = error_of_action(
+            world.env,
+            lambda c, b=binding: _binding_before(c, b, ("credentials", row)),
+        )
+        assert error.sqlstate == "23503", binding[0]
+        assert "must exist first" in str(error), binding[0]
+    assert scalar(world.env, "SELECT count(*) FROM credentials") == 0
+
+
+def test_a_binding_written_before_its_definition_is_refused(world: World) -> None:
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        target = builder.variant(slug="g", name="same", is_global=True)
+        first = builder.variant(slug="o1", name="same", overrides_id=target)
+        builder.binding("variants", world.project, first)
+    second = make_id("variant")
+    error = error_of_action(
+        world.env,
+        lambda c: _binding_before(
+            c,
+            (
+                "project_variant_bindings",
+                "binding",
+                {
+                    "owner_id": world.owner,
+                    "project_id": world.project,
+                    "variant_id": second,
+                },
+            ),
+            (
+                "variants",
+                {
+                    "id": second,
+                    "owner_id": world.owner,
+                    "slug": "o2",
+                    "name": "same",
+                    "prompt_prefix": "p",
+                    "overrides_id": target,
+                },
+            ),
+        ),
+    )
+    assert error.sqlstate == "23503"
+    assert "must exist first" in str(error)
+    assert scalar(world.env, "SELECT count(*) FROM project_variant_bindings") == 1
+
+
+def test_a_binding_without_a_definition_is_a_not_null_violation(world: World) -> None:
+    error = _commit_error(
+        world.env,
+        lambda b: b.binding("variants", world.project, world.variant, variant_id=None),
+        world.owner,
+    )
+    assert isinstance(error, psycopg.errors.NotNullViolation)
+
+
+def test_the_id_of_a_definition_and_of_a_credential_is_immutable(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        credential = Builder(connection, world.owner).credential()
+    rows = {
+        "integrations": world.integration,
+        "logical_models": world.model,
+        "instruction_profiles": world.profile,
+        "variants": world.variant,
+        "agents": world.agent,
+        "blocks": world.block,
+        "workflows": world.workflow,
+        "openappa_policies": world.policy,
+        "openappa_batteries": world.battery,
+        "credentials": credential,
+    }
+    for table, identifier in rows.items():
+        error = error_of_sql(
+            world.env,
+            f"UPDATE {table} SET id = %s WHERE id = %s",
+            (make_id(ids.prefix_for(table)), identifier),
+        )
+        assert error.sqlstate == "P0001", table
+        assert "immutable column" in str(error), table
+
+
+def test_a_parent_cannot_shed_its_required_child_by_changing_its_id(
+    world: World,
+) -> None:
+    for table in ("logical_models", "workflows"):
+
+        def insert_then_rename(builder: Builder, table: str = table) -> object:
+            identifier = builder.definition(table, slug="bare")
+            return run_sql(
+                builder.connection,
+                f"UPDATE {table} SET id = %s WHERE id = %s",
+                (make_id(ids.prefix_for(table)), identifier),
+            )
+
+        error = _commit_error(world.env, insert_then_rename, world.owner)
+        assert isinstance(error, psycopg.errors.RaiseException), table
+        assert (
+            scalar(world.env, f"SELECT count(*) FROM {table} WHERE slug = 'bare'") == 0
+        )
+
+    def delete_then_rename(builder: Builder) -> None:
+        run_sql(
+            builder.connection,
+            "DELETE FROM model_deployments WHERE logical_model_id = %s",
+            (model,),
+        )
+        run_sql(
+            builder.connection,
+            "UPDATE logical_models SET id = %s WHERE id = %s",
+            (make_id("model"), model),
+        )
+
+    with _transaction(world.env) as connection:
+        model = Builder(connection, world.owner).model(slug="renamed")
+    error = _commit_error(world.env, delete_then_rename, world.owner)
+    assert isinstance(error, psycopg.errors.RaiseException)
+    assert (
+        scalar(
+            world.env,
+            f"SELECT count(*) FROM model_deployments WHERE logical_model_id = '{model}'",
+        )
+        == 1
+    )
 
 
 def test_every_binding_table_has_the_single_override_trigger(

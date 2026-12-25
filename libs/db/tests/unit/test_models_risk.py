@@ -227,6 +227,18 @@ class Rows:
         }
         return self._row("path_zone_overrides", "zone", base, dict(columns))
 
+    def zoned(
+        self,
+        project: str,
+        repo: str,
+        profile: Mapping[str, object] | None = None,
+        **columns: object,
+    ) -> str:
+        """A profile and one of its zones, written in one transaction."""
+        with self.connection.transaction():
+            identifier = self.profile(project, **(profile or {}))
+            return self.zone(project, identifier, repo, **columns)
+
     def evaluation(self, project: str, repo: str, **columns: object) -> str:
         base: dict[str, object] = {
             "project_id": project,
@@ -556,12 +568,7 @@ def test_every_enum_column_rejects_a_value_outside_its_set(world: World) -> None
     )
     _rejected_by(
         world,
-        lambda r: r.zone(
-            world.project,
-            r.profile(world.project),
-            world.repo,
-            tier="T9",
-        ),
+        lambda r: r.zoned(world.project, world.repo, tier="T9"),
         "ck_path_zone_overrides_tier_values",
     )
 
@@ -610,11 +617,9 @@ def test_children_reference_parents_in_the_same_project() -> None:
         ("path_zone_overrides", "risk_profile_id", "project_risk_profiles"),
         ("path_zone_overrides", "repo_binding_id", "repo_bindings"),
         ("pr_risk_evaluations", "repo_binding_id", "repo_bindings"),
-        ("pr_risk_evaluations", "lineage_root_id", "tasks"),
         ("module_review_checkpoints", "repo_binding_id", "repo_bindings"),
         ("module_review_checkpoints", "review_decision_id", "decisions"),
         ("dormant_symbol_registry", "repo_binding_id", "repo_bindings"),
-        ("dormant_symbol_registry", "introduced_evaluation_id", "pr_risk_evaluations"),
         ("pr_operator_grades", "evaluation_id", "pr_risk_evaluations"),
         ("pr_grade_outcomes", "grade_id", "pr_operator_grades"),
         ("stratum_calibration_state", "repo_binding_id", "repo_bindings"),
@@ -628,6 +633,31 @@ def test_children_reference_parents_in_the_same_project() -> None:
         ("repo_binding_id", "module_path", "cleared_by_checkpoint_id"),
         "module_review_checkpoints",
         ("repo_binding_id", "module_path", "id"),
+    )
+    assert_composite_fk(
+        _meta("dormant_symbol_registry"),
+        ("project_id", "repo_binding_id", "introduced_evaluation_id"),
+        "pr_risk_evaluations",
+        ("project_id", "repo_binding_id", "id"),
+    )
+    # The root is named once and compared with both the id and the root of the task.
+    assert_composite_fk(
+        _meta("pr_risk_evaluations"),
+        ("project_id", "lineage_root_id", "lineage_root_id"),
+        "tasks",
+        ("project_id", "id", "lineage_root_id"),
+    )
+    assert_composite_fk(
+        _meta("pr_operator_grades"),
+        (
+            "project_id",
+            "evaluation_id",
+            "grader_user_id",
+            "origin",
+            "replaces_grade_id",
+        ),
+        "pr_operator_grades",
+        ("project_id", "evaluation_id", "grader_user_id", "origin", "id"),
     )
     assert _meta("pr_risk_evaluations").c.lineage_root_id.nullable is True
     assert _meta("module_review_checkpoints").c.review_decision_id.nullable is False
@@ -872,31 +902,71 @@ def test_an_answer_outside_its_value_set_is_rejected(world: World) -> None:
         )
 
 
-def test_a_profile_version_is_positive_and_unique_per_project(world: World) -> None:
-    _rejected_by(
-        world,
-        lambda r: r.profile(world.project, profile_version=0),
-        "ck_project_risk_profiles_profile_version_positive",
-    )
-    with connect(world.env) as connection:
+def test_a_profile_version_follows_the_previous_one_of_its_project(
+    world: World,
+) -> None:
+    def refused(version: int) -> None:
+        for env in (world.env, world.app):
+            error = error_of_action(
+                env,
+                lambda c: Rows(c, world).profile(
+                    world.project, profile_version=version
+                ),
+            )
+            assert error.sqlstate == "P0001", version
+            assert "must take the next number" in str(error), version
+
+    for version in (0, 2, 2147483647):
+        refused(version)
+    with connect(world.app) as connection:
         rows = Rows(connection, world)
         rows.profile(world.project, profile_version=1)
         rows.profile(world.other_project, profile_version=1)
         rows.profile(world.project, profile_version=2)
-    error = _raises(world, lambda r: r.profile(world.project, profile_version=2))
+    for version in (1, 2, 4):
+        refused(version)
+
+
+def test_the_profile_version_constraints_stand_behind_the_trigger(
+    world: World,
+) -> None:
+    def without_triggers(version: int) -> psycopg.Error:
+        with connect(world.env, autocommit=False) as connection:
+            run_sql(
+                connection, "ALTER TABLE project_risk_profiles DISABLE TRIGGER USER"
+            )
+            rows = Rows(connection, world)
+            rows.profile(world.project, profile_version=1)
+            with pytest.raises(psycopg.Error) as caught:
+                rows.profile(world.project, profile_version=version)
+        return caught.value
+
+    assert check_name(without_triggers(0)) == (
+        "ck_project_risk_profiles_profile_version_positive"
+    )
+    error = without_triggers(1)
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert error.diag.constraint_name == _pg_name(
         "uq_project_risk_profiles_project_id_profile_version"
     )
 
 
+def test_two_writers_of_one_profile_version_cannot_both_win(world: World) -> None:
+    error = race(
+        world.env,
+        lambda holder: Rows(holder, world).profile(world.project),
+        lambda other: Rows(other, world).profile(world.project),
+        blocked_env=world.app,
+    )
+    assert isinstance(error, psycopg.errors.UniqueViolation)
+    assert scalar(world.env, "SELECT count(*) FROM project_risk_profiles") == 1
+
+
 def test_prescan_facts_must_be_an_object(world: World) -> None:
-    for version, value in enumerate((NO_ITEMS, "text", 7), start=1):
+    for value in (NO_ITEMS, "text", 7):
         _rejected_by(
             world,
-            lambda r, v=value, n=version: r.profile(
-                world.project, profile_version=n, prescan_facts=Jsonb(v)
-            ),
+            lambda r, v=value: r.profile(world.project, prescan_facts=Jsonb(v)),
             "ck_project_risk_profiles_prescan_facts_is_object",
         )
 
@@ -920,14 +990,12 @@ def test_the_override_columns_are_all_set_or_all_empty(world: World) -> None:
         "override_expires_at",
     ]
     assert set(full) - {"inferred_floor_tier"} == set(columns)
-    for index, column in enumerate(columns):
+    for column in columns:
         # Dropping one column leaves the other four set.
         partial = {key: value for key, value in full.items() if key != column}
         _rejected_by(
             world,
-            lambda r, p=partial, n=index + 1: r.profile(
-                world.project, profile_version=n, **p
-            ),
+            lambda r, p=partial: r.profile(world.project, **p),
             "ck_project_risk_profiles_override_all_or_none",
         )
         # Setting only one leaves the other four empty.
@@ -937,9 +1005,7 @@ def test_the_override_columns_are_all_set_or_all_empty(world: World) -> None:
         }
         _rejected_by(
             world,
-            lambda r, p=alone, n=index + 10: r.profile(
-                world.project, profile_version=n, **p
-            ),
+            lambda r, p=alone: r.profile(world.project, **p),
             "ck_project_risk_profiles_override_all_or_none",
         )
     with connect(world.env) as connection:
@@ -959,10 +1025,9 @@ def test_a_blank_override_justification_is_rejected(world: World) -> None:
 
 def test_an_override_only_moves_the_tier_down(world: World) -> None:
     """The comparison is over text, so every pair of tiers is tried."""
-    version = 0
+    version = 1
     for floor in TIERS:
         for tier in TIERS:
-            version += 1
             if TIERS.index(tier) < TIERS.index(floor):
                 with connect(world.env) as connection:
                     Rows(connection, world).profile(
@@ -970,6 +1035,7 @@ def test_an_override_only_moves_the_tier_down(world: World) -> None:
                         profile_version=version,
                         **override_columns(world, tier, floor),
                     )
+                version += 1
                 continue
             _rejected_by(
                 world,
@@ -994,7 +1060,8 @@ def test_an_override_expires_within_90_days(world: World) -> None:
         (attested, False),
         (attested - timedelta(days=1), False),
     )
-    for version, (expires, accepted) in enumerate(cases, start=1):
+    version = 1
+    for expires, accepted in cases:
         columns = {
             "override_attested_at": attested,
             "override_expires_at": expires,
@@ -1007,6 +1074,7 @@ def test_an_override_expires_within_90_days(world: World) -> None:
                     profile_version=version,
                     **rows.override("T1", "T2", **columns),
                 )
+            version += 1
         else:
             _rejected_by(
                 world,
@@ -1048,9 +1116,7 @@ def test_profiles_are_append_only(world: World) -> None:
 
 def test_the_app_role_can_record_a_profile_and_its_zones(world: World) -> None:
     with connect(world.app) as connection:
-        rows = Rows(connection, world)
-        profile = rows.profile(world.project)
-        rows.zone(world.project, profile, world.repo)
+        Rows(connection, world).zoned(world.project, world.repo)
     assert scalar(world.env, "SELECT count(*) FROM path_zone_overrides") == 1
 
 
@@ -1151,9 +1217,7 @@ def test_a_project_without_a_profile_has_no_effective_tier(world: World) -> None
 def test_a_zone_override_cannot_name_a_repo_binding_of_another_project(
     world: World,
 ) -> None:
-    with connect(world.env) as connection:
-        profile = Rows(connection, world).profile(world.project)
-    error = _raises(world, lambda r: r.zone(world.project, profile, world.other_repo))
+    error = _raises(world, lambda r: r.zoned(world.project, world.other_repo))
     assert isinstance(error, psycopg.errors.ForeignKeyViolation)
     assert error.diag.constraint_name == _pg_name(
         "fk_path_zone_overrides_project_id_repo_binding_id_repo_bindings"
@@ -1173,36 +1237,193 @@ def test_a_zone_override_cannot_name_a_profile_of_another_project(
 
 
 def test_a_zone_position_is_unique_within_its_profile(world: World) -> None:
-    with connect(world.env) as connection:
-        rows = Rows(connection, world)
-        profile = rows.profile(world.project)
-        other = rows.profile(world.project, profile_version=2)
-        rows.zone(world.project, profile, world.repo, position=0)
-        rows.zone(world.project, other, world.repo, position=0)
-        rows.zone(world.project, profile, world.repo, position=1)
-    error = _raises(
-        world, lambda r: r.zone(world.project, profile, world.second_repo, position=1)
-    )
+    def write(rows: Rows, last: int) -> None:
+        with rows.connection.transaction():
+            profile = rows.profile(world.project)
+            other = rows.profile(world.project, profile_version=2)
+            rows.zone(world.project, profile, world.repo, position=0)
+            rows.zone(world.project, other, world.repo, position=0)
+            rows.zone(world.project, profile, world.second_repo, position=last)
+
+    error = _raises(world, lambda r: write(r, 0))
     assert isinstance(error, psycopg.errors.UniqueViolation)
     assert error.diag.constraint_name == _pg_name(
         "uq_path_zone_overrides_risk_profile_id_position"
     )
+    with connect(world.env) as connection:
+        write(Rows(connection, world), 1)
 
 
 def test_a_zone_needs_a_tier_a_glob_and_a_position(world: World) -> None:
-    with connect(world.env) as connection:
-        profile = Rows(connection, world).profile(world.project)
     _rejected_by(
         world,
-        lambda r: r.zone(world.project, profile, world.repo, position=-1),
+        lambda r: r.zoned(world.project, world.repo, position=-1),
         "ck_path_zone_overrides_position_nonnegative",
     )
     for blank in ("", "  "):
         _rejected_by(
             world,
-            lambda r, b=blank: r.zone(world.project, profile, world.repo, path_glob=b),
+            lambda r, b=blank: r.zoned(world.project, world.repo, path_glob=b),
             "ck_path_zone_overrides_path_glob_not_blank",
         )
+
+
+SIGN_OFF = ("justification", "attested_by_user_id", "attested_at", "expires_at")
+
+
+def sign_off(world: World, **columns: object) -> dict[str, Any]:
+    """The columns of a valid sign-off of a zone below its profile's floor."""
+    attested = NOW - timedelta(days=1)
+    return {
+        "justification": "accepted risk",
+        "attested_by_user_id": world.human,
+        "attested_at": attested,
+        "expires_at": attested + timedelta(days=30),
+        **columns,
+    }
+
+
+def test_a_zone_below_the_floor_of_its_profile_needs_a_sign_off(world: World) -> None:
+    version = 1
+    for floor in TIERS:
+        for tier in TIERS:
+            profile: dict[str, object] = {
+                "inferred_floor_tier": floor,
+                "profile_version": version,
+            }
+
+            def write(
+                rows: Rows,
+                tier: str = tier,
+                profile: dict[str, object] = profile,
+                **evidence: object,
+            ) -> str:
+                return rows.zoned(
+                    world.project, world.repo, profile, tier=tier, **evidence
+                )
+
+            if tier < floor:
+                for env in (world.env, world.app):
+                    error = error_of_action(env, lambda c, w=write: w(Rows(c, world)))
+                    assert error.sqlstate == "P0001", (floor, tier)
+                    assert "needs a sign-off" in str(error)
+                evidence = sign_off(world)
+            else:
+                evidence = dict[str, Any]()
+            with connect(world.app) as connection:
+                write(Rows(connection, world), **evidence)
+            version += 1
+
+
+def test_the_floor_and_not_the_computed_tier_decides_a_zone_sign_off(
+    world: World,
+) -> None:
+    """The project-level override is measured against the inferred floor as well."""
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        rows.zoned(
+            world.project,
+            world.repo,
+            {"inferred_floor_tier": "T1", "audience": "customer_facing"},
+            tier="T1",
+        )
+        assert run_sql(
+            connection, "SELECT computed_tier FROM project_risk_profiles"
+        ).fetchone() == ("T2",)
+
+
+def test_the_sign_off_of_a_zone_is_whole_current_and_bounded(world: World) -> None:
+    def refused(constraint: str, evidence: Mapping[str, Any]) -> None:
+        _rejected_by(
+            world,
+            lambda r: r.zoned(world.project, world.repo, **evidence),
+            constraint,
+        )
+
+    full = sign_off(world)
+    assert set(full) == set(SIGN_OFF)
+    for column in SIGN_OFF:
+        refused("ck_path_zone_overrides_sign_off_all_or_none", {column: full[column]})
+        refused(
+            "ck_path_zone_overrides_sign_off_all_or_none",
+            {key: value for key, value in full.items() if key != column},
+        )
+    refused(
+        "ck_path_zone_overrides_justification_not_blank",
+        sign_off(world, justification="  "),
+    )
+    attested = NOW - timedelta(days=1)
+    for expires in (attested, attested + timedelta(days=90, seconds=1)):
+        refused(
+            "ck_path_zone_overrides_expiry_within_90_days",
+            sign_off(world, expires_at=expires),
+        )
+    ahead = datetime.now(UTC) + timedelta(hours=1)
+    error = _raises(
+        world,
+        lambda r: r.zoned(
+            world.project,
+            world.repo,
+            **sign_off(world, attested_at=ahead, expires_at=ahead + timedelta(days=30)),
+        ),
+    )
+    assert error.sqlstate == "P0001"
+    assert "a time recorded in path_zone_overrides cannot be in the future" in str(
+        error
+    )
+
+
+def test_a_zone_cannot_be_added_to_a_stored_profile(world: World) -> None:
+    with connect(world.env) as connection:
+        profile = Rows(connection, world).profile(world.project)
+    for env in (world.env, world.app):
+        for repo in (world.repo, world.second_repo):
+            error = error_of_action(
+                env,
+                lambda c, r=repo: Rows(c, world).zone(world.project, profile, r),
+            )
+            assert error.sqlstate == "P0001"
+            assert "together with its risk profile" in str(error)
+    # Neither a savepoint nor work done earlier in the transaction hides that.
+    with connect(world.app, autocommit=False) as connection:
+        rows = Rows(connection, world)
+        rows.evaluation(world.project, world.repo)
+        with (
+            pytest.raises(psycopg.errors.RaiseException, match="together with"),
+            connection.transaction(),
+        ):
+            rows.zone(world.project, profile, world.repo)
+
+
+def test_a_profile_and_its_zones_can_be_written_across_savepoints(
+    world: World,
+) -> None:
+    with connect(world.app, autocommit=False) as connection:
+        rows = Rows(connection, world)
+        # A statement first, so each block below is a savepoint and not the
+        # transaction itself.
+        rows.evaluation(world.project, world.repo)
+        with connection.transaction():
+            profile = rows.profile(world.project)
+            rows.zone(world.project, profile, world.repo, position=0)
+        rows.zone(world.project, profile, world.repo, position=1)
+        with connection.transaction(), connection.transaction():
+            rows.zone(world.project, profile, world.repo, position=2)
+        connection.commit()
+    assert scalar(world.env, "SELECT count(*) FROM path_zone_overrides") == 3
+
+
+def test_a_zone_cannot_join_a_profile_another_transaction_just_committed(
+    world: World,
+) -> None:
+    """The writer's own transaction is older than the profile's here."""
+    with connect(world.app, autocommit=False) as connection:
+        rows = Rows(connection, world)
+        rows.evaluation(world.project, world.repo)
+        with connect(world.app) as other:
+            profile = Rows(other, world).profile(world.project)
+        with pytest.raises(psycopg.errors.RaiseException, match="together with"):
+            rows.zone(world.project, profile, world.repo)
 
 
 # --- pr_risk_evaluations -------------------------------------------------------------
@@ -1345,6 +1566,31 @@ def test_an_evaluation_stays_within_its_project(world: World) -> None:
     assert error.diag.constraint_name == _pg_name(
         "fk_pr_risk_evaluations_project_id_lineage_root_id_tasks"
     )
+    # A task of the project that is no root has a root of its own.
+    with connect(world.env) as connection:
+        child = make_id("task")
+        _put(
+            connection,
+            "tasks",
+            {
+                "id": child,
+                "owner_id": world.owner,
+                "project_id": world.project,
+                "title": "t",
+                "task_origin": "operator",
+                "workflow_profile": "full",
+                "parent_task_id": world.task,
+                "lineage_root_id": world.task,
+            },
+        )
+    error = _raises(
+        world,
+        lambda r: r.evaluation(world.project, world.repo, lineage_root_id=child),
+    )
+    assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+    assert error.diag.constraint_name == _pg_name(
+        "fk_pr_risk_evaluations_project_id_lineage_root_id_tasks"
+    )
     with connect(world.env) as connection:
         rows = Rows(connection, world)
         rows.evaluation(world.project, world.repo, lineage_root_id=world.task)
@@ -1407,8 +1653,9 @@ def test_a_checkpoint_cites_only_a_human_module_review_approval(
         other_user = rows.decision(world.project, actor_user_id=world.other_human)
         other_project = rows.decision(world.other_project)
         global_decision = rows.decision(None)
+        rejected = rows.decision(world.project, outcome="reject")
         good = rows.decision(world.project)
-    for decision in (arbitration, virtual, system, other_user):
+    for decision in (arbitration, virtual, system, other_user, rejected):
         _checkpoint_rejected(world, decision)
     # A decision of another project, or a global one, is no review of this project.
     _checkpoint_rejected(world, other_project)
@@ -1709,7 +1956,8 @@ def test_only_one_symbol_row_is_active_per_module_symbol(
         rows.symbol(
             world.project, world.repo, symbols.evaluation, module_path="src/other"
         )
-        rows.symbol(world.project, world.second_repo, symbols.evaluation, symbol="make")
+        elsewhere = rows.evaluation(world.project, world.second_repo)
+        rows.symbol(world.project, world.second_repo, elsewhere, symbol="make")
         rows.symbol(world.project, world.repo, symbols.evaluation, symbol="other")
     error = _raises(
         world, lambda r: r.symbol(world.project, world.repo, symbols.evaluation)
@@ -1915,19 +2163,22 @@ def test_two_concurrent_introductions_of_one_symbol_keep_one_active_row(
     assert scalar(world.env, "SELECT count(*) FROM dormant_symbol_registry") == 1
 
 
-def test_a_symbol_cites_an_evaluation_of_its_own_project(
+def test_a_symbol_cites_an_evaluation_of_its_own_project_and_repository(
     world: World, symbols: SymbolWorld
 ) -> None:
     with connect(world.env) as connection:
-        foreign = Rows(connection, world).evaluation(
-            world.other_project, world.other_repo
+        rows = Rows(connection, world)
+        foreign = rows.evaluation(world.other_project, world.other_repo)
+        sibling = rows.evaluation(world.project, world.second_repo)
+    for evaluation in (foreign, sibling):
+        error = _raises(
+            world, lambda r, e=evaluation: r.symbol(world.project, world.repo, e)
         )
-    error = _raises(world, lambda r: r.symbol(world.project, world.repo, foreign))
-    assert isinstance(error, psycopg.errors.ForeignKeyViolation)
-    assert error.diag.constraint_name == _pg_name(
-        "fk_dormant_symbol_registry_project_id_introduced_evaluation_id"
-        "_pr_risk_evaluations"
-    )
+        assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+        assert error.diag.constraint_name == _pg_name(
+            "fk_dormant_symbol_registry_project_id_repo_binding_id"
+            "_introduced_evaluation_id_pr_risk_evaluations"
+        )
 
 
 def test_a_symbol_row_is_never_deleted_and_the_app_role_can_record_one(
@@ -1990,7 +2241,7 @@ def test_a_review_in_future_grade_carries_a_severity_and_a_miss_tag(
     with connect(world.env) as connection:
         rows = Rows(connection, world)
         for verdict in ("ALLOW_IN_FUTURE", "ASK_AGAIN"):
-            rows.grade(world.project, evaluation, verdict=verdict)
+            rows.grade(world.project, _evaluated(rows), verdict=verdict)
         rows.grade(
             world.project,
             evaluation,
@@ -2033,6 +2284,169 @@ def test_a_grade_needs_a_human_grader_and_a_valid_vocabulary(world: World) -> No
             lambda r, c=columns: r.grade(world.project, evaluation, **c),
             constraint,
         )
+
+
+def test_a_person_grades_an_evaluation_natively_once(world: World) -> None:
+    with connect(world.app) as connection:
+        rows = Rows(connection, world)
+        evaluation = _evaluated(rows)
+        rows.grade(world.project, evaluation)
+        # Another person, and another evaluation, are independent.
+        rows.grade(world.project, evaluation, grader_user_id=world.other_human)
+        rows.grade(world.project, _evaluated(rows))
+    for env in (world.env, world.app):
+        error = error_of_action(
+            env,
+            lambda c: Rows(c, world).grade(
+                world.project, evaluation, verdict="ASK_AGAIN"
+            ),
+        )
+        assert isinstance(error, psycopg.errors.UniqueViolation)
+        assert error.diag.constraint_name == "uq_pr_operator_grades_native_original"
+    # Imported grades are history: they neither count nor stand in the way.
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        for _ in range(2):
+            rows.grade(world.project, evaluation, **_imported())
+
+
+def test_two_people_at_once_grade_once_each_and_one_person_only_once(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        evaluation = _evaluated(Rows(connection, world))
+    error = race(
+        world.app,
+        lambda holder: Rows(holder, world).grade(world.project, evaluation),
+        lambda other: Rows(other, world).grade(world.project, evaluation),
+    )
+    assert isinstance(error, psycopg.errors.UniqueViolation)
+    assert scalar(world.env, "SELECT count(*) FROM pr_operator_grades") == 1
+
+
+def test_a_grade_is_replaced_by_its_own_grader_once(world: World) -> None:
+    with connect(world.app) as connection:
+        rows = Rows(connection, world)
+        evaluation = _evaluated(rows)
+        first = rows.grade(world.project, evaluation)
+        elsewhere = rows.grade(world.project, _evaluated(rows))
+    foreign_key = _pg_name(
+        "fk_pr_operator_grades_project_id_evaluation_id_grader_user_id_origin"
+        "_replaces_grade_id_pr_operator_grades"
+    )
+    # Another grader, a grade of another evaluation, one that does not exist and,
+    # for an imported row, a native grade.
+    cases: tuple[tuple[str, dict[str, object]], ...] = (
+        (first, {"grader_user_id": world.other_human}),
+        (elsewhere, {}),
+        (make_id("grade"), {}),
+        (first, _imported()),
+    )
+    for replaced, columns in cases:
+        error = _raises(
+            world,
+            lambda r, g=replaced, c=columns: r.grade(
+                world.project, evaluation, replaces_grade_id=g, **c
+            ),
+        )
+        assert isinstance(error, psycopg.errors.ForeignKeyViolation), columns
+        assert error.diag.constraint_name == foreign_key
+    with connect(world.app) as connection:
+        rows = Rows(connection, world)
+        second = rows.grade(world.project, evaluation, replaces_grade_id=first)
+    error = _raises(
+        world, lambda r: r.grade(world.project, evaluation, replaces_grade_id=first)
+    )
+    assert isinstance(error, psycopg.errors.UniqueViolation)
+    assert error.diag.constraint_name == "uq_pr_operator_grades_replaces_grade_id"
+    # The replacement is itself corrected the same way.
+    with connect(world.app) as connection:
+        Rows(connection, world).grade(
+            world.project, evaluation, replaces_grade_id=second
+        )
+    itself = make_id("grade")
+    _rejected_by(
+        world,
+        lambda r: r.grade(
+            world.project, evaluation, id=itself, replaces_grade_id=itself
+        ),
+        "ck_pr_operator_grades_replaces_is_not_self",
+    )
+
+
+def test_a_native_grade_cannot_replace_an_imported_one(world: World) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        evaluation = _evaluated(rows)
+        imported = rows.grade(world.project, evaluation, **_imported())
+        latest = rows.grade(
+            world.project, evaluation, replaces_grade_id=imported, **_imported()
+        )
+    error = _raises(
+        world,
+        lambda r: r.grade(world.project, evaluation, replaces_grade_id=latest),
+    )
+    assert isinstance(error, psycopg.errors.ForeignKeyViolation)
+
+
+def test_two_grades_of_one_insert_cannot_replace_each_other(world: World) -> None:
+    with connect(world.env) as connection:
+        evaluation = _evaluated(Rows(connection, world))
+    first, second = make_id("grade"), make_id("grade")
+    row = "(%s, %s, %s, %s, 'ASK_AGAIN', %s, %s)"
+    parameters: list[object] = []
+    for identifier, replaced in ((first, second), (second, first)):
+        parameters += [
+            identifier,
+            world.owner,
+            world.project,
+            evaluation,
+            world.human,
+            replaced,
+        ]
+    error = error_of_action(
+        world.app,
+        lambda c: run_sql(
+            c,
+            "INSERT INTO pr_operator_grades (id, owner_id, project_id, evaluation_id,"
+            f" verdict, grader_user_id, replaces_grade_id) VALUES {row}, {row}",
+            parameters,
+        ),
+    )
+    assert error.sqlstate == "23503"
+    assert "must exist first" in str(error)
+
+
+def test_a_replaced_grade_no_longer_counts_and_its_replacement_matures_anew(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        young, old = _evaluated(rows), _evaluated(rows)
+        replaced = _grade_at(rows, world.project, young, 90)
+        _grade_at(rows, world.project, young, 10, replaces_grade_id=replaced)
+        corrected = _grade_at(rows, world.project, old, 90, verdict="ASK_AGAIN")
+        current = _grade_at(rows, world.project, old, 70, replaces_grade_id=corrected)
+    assert _losses(world) == {current: Decimal("0.0")}
+    assert scalar(world.env, "SELECT id FROM matured_pr_operator_grades") == current
+
+
+def test_a_correction_does_not_shed_an_outcome_seen_after_the_first_grade(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        evaluation = _evaluated(rows)
+        first = _grade_at(rows, world.project, evaluation, 90)
+        rows.outcome(world.project, first)
+        current = _grade_at(
+            rows, world.project, evaluation, 70, replaces_grade_id=first
+        )
+        # Another grader's grade has no outcome of its own.
+        other = _grade_at(
+            rows, world.project, evaluation, 70, grader_user_id=world.other_human
+        )
+    assert _losses(world) == {current: Decimal("1.0"), other: Decimal("0.0")}
 
 
 def test_a_grade_stays_within_the_project_of_its_evaluation(world: World) -> None:
@@ -2115,15 +2529,19 @@ def _losses(world: World) -> dict[str, Decimal]:
         }
 
 
+def _evaluated(rows: Rows) -> str:
+    """A new evaluation: a person grades one natively only once."""
+    return rows.evaluation(rows.world.project, rows.world.repo)
+
+
 def test_the_loss_of_a_grade_follows_the_mapping(world: World) -> None:
     with connect(world.env) as connection:
         rows = Rows(connection, world)
-        evaluation = rows.evaluation(world.project, world.repo)
         cases: dict[str, Decimal] = {}
-        cases[_grade_at(rows, world.project, evaluation, 70)] = Decimal("0.0")
-        cases[_grade_at(rows, world.project, evaluation, 70, verdict="ASK_AGAIN")] = (
-            Decimal("1.0")
-        )
+        cases[_grade_at(rows, world.project, _evaluated(rows), 70)] = Decimal("0.0")
+        cases[
+            _grade_at(rows, world.project, _evaluated(rows), 70, verdict="ASK_AGAIN")
+        ] = Decimal("1.0")
         for severity, loss in (
             ("tweak", "0.1"),
             ("reversible_bug", "0.5"),
@@ -2133,7 +2551,7 @@ def test_the_loss_of_a_grade_follows_the_mapping(world: World) -> None:
                 _grade_at(
                     rows,
                     world.project,
-                    evaluation,
+                    _evaluated(rows),
                     70,
                     verdict="REVIEW_IN_FUTURE",
                     severity=severity,
@@ -2151,18 +2569,17 @@ def test_the_loss_of_a_grade_follows_the_mapping(world: World) -> None:
 def test_any_outcome_makes_the_loss_of_a_grade_one(world: World) -> None:
     with connect(world.env) as connection:
         rows = Rows(connection, world)
-        evaluation = rows.evaluation(world.project, world.repo)
-        allowed = _grade_at(rows, world.project, evaluation, 70)
+        allowed = _grade_at(rows, world.project, _evaluated(rows), 70)
         tweaked = _grade_at(
             rows,
             world.project,
-            evaluation,
+            _evaluated(rows),
             70,
             verdict="REVIEW_IN_FUTURE",
             severity="tweak",
             miss_tag="config_risk",
         )
-        untouched = _grade_at(rows, world.project, evaluation, 70)
+        untouched = _grade_at(rows, world.project, _evaluated(rows), 70)
         rows.outcome(world.project, allowed, outcome="revert")
         rows.outcome(world.project, tweaked, outcome="incident")
         rows.outcome(world.project, tweaked, outcome="revert")
@@ -2175,16 +2592,19 @@ def test_any_outcome_makes_the_loss_of_a_grade_one(world: World) -> None:
 def test_only_native_grades_past_the_label_horizon_count(world: World) -> None:
     with connect(world.env) as connection:
         rows = Rows(connection, world)
-        evaluation = rows.evaluation(world.project, world.repo)
-        old = _grade_at(rows, world.project, evaluation, 61, id=_fixed_id("grade", 1))
-        nearly = _grade_at(
-            rows, world.project, evaluation, 59, id=_fixed_id("grade", 2)
+        old = _grade_at(
+            rows, world.project, _evaluated(rows), 61, id=_fixed_id("grade", 1)
         )
-        fresh = _grade_at(rows, world.project, evaluation, 1, id=_fixed_id("grade", 3))
+        nearly = _grade_at(
+            rows, world.project, _evaluated(rows), 59, id=_fixed_id("grade", 2)
+        )
+        fresh = _grade_at(
+            rows, world.project, _evaluated(rows), 1, id=_fixed_id("grade", 3)
+        )
         imported = _grade_at(
             rows,
             world.project,
-            evaluation,
+            _evaluated(rows),
             90,
             origin="import",
             import_batch_id=make_id("import"),
@@ -2200,6 +2620,85 @@ def test_only_native_grades_past_the_label_horizon_count(world: World) -> None:
     assert not {nearly, fresh, imported} & matured
     # The loss view is built on the matured grades, so it lists the same ones.
     assert set(_losses(world)) == matured
+
+
+def test_the_label_horizon_does_not_depend_on_the_session_time_zone(
+    world: World,
+) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        hour = 1 / 24
+        old = _grade_at(rows, world.project, _evaluated(rows), 60 + hour / 2)
+        _grade_at(rows, world.project, _evaluated(rows), 60 - hour / 2)
+
+    def in_zone(turn: datetime, end: datetime, offsets: str) -> list[str]:
+        """The matured grades seen from a zone whose clock changes at ``turn``."""
+        zone = f"{offsets},{turn.timetuple().tm_yday - 1},{end.timetuple().tm_yday - 1}"
+        with connect(world.app) as connection:
+            run_sql(connection, "SELECT set_config('TimeZone', %s, false)", (zone,))
+            shift = run_sql(
+                connection,
+                "SELECT date_part('timezone', now())"
+                " - date_part('timezone', now() - interval '1440 hours')",
+            ).fetchone()
+            assert shift is not None and abs(shift[0]) == 3600, zone
+            return [
+                row[0]
+                for row in run_sql(
+                    connection, "SELECT id FROM matured_pr_operator_grades"
+                ).fetchall()
+            ]
+
+    # The clock went forward, and in the second zone back, 30 days ago.
+    middle, later = NOW - timedelta(days=30), NOW + timedelta(days=60)
+    assert in_zone(middle, later, "AAA0BBB") == [old]
+    assert in_zone(later, middle, "AAA0BBB") == [old]
+
+
+def test_an_outcome_evaluation_or_clearing_time_ahead_of_the_clock_is_refused(
+    world: World, symbols: SymbolWorld
+) -> None:
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        grade = rows.grade(world.project, symbols.evaluation)
+        symbol = rows.symbol(world.project, world.repo, symbols.evaluation)
+    for ahead in ("2999-01-01T00:00:00+00:00", "infinity"):
+        actions: dict[str, tuple[Callable[[Rows], object], ...]] = {
+            "pr_grade_outcomes": (
+                lambda r, a=ahead: r.outcome(world.project, grade, observed_at=a),
+            ),
+            "pr_risk_evaluations": (
+                lambda r, a=ahead: r.evaluation(
+                    world.project, world.repo, evaluated_at=a
+                ),
+            ),
+            "dormant_symbol_registry": (
+                lambda r, a=ahead: r.symbol(
+                    world.project,
+                    world.repo,
+                    symbols.evaluation,
+                    symbol="other",
+                    cleared_at=a,
+                    cleared_by_checkpoint_id=symbols.checkpoint,
+                ),
+                lambda r, a=ahead: run_sql(
+                    r.connection,
+                    "UPDATE dormant_symbol_registry SET cleared_at = %s,"
+                    " cleared_by_checkpoint_id = %s WHERE id = %s",
+                    (a, symbols.checkpoint, symbol),
+                ),
+            ),
+        }
+        for table, attempts in actions.items():
+            for attempt in attempts:
+                for env in (world.env, world.app):
+                    error = error_of_action(
+                        env, lambda c, act=attempt: act(Rows(c, world))
+                    )
+                    assert error.sqlstate == "P0001", table
+                    assert f"a time recorded in {table} cannot be in the future" in str(
+                        error
+                    )
 
 
 def test_the_app_role_reads_the_derived_views_and_cannot_change_them(
@@ -3068,9 +3567,8 @@ def test_a_native_grade_cannot_be_backdated_or_postdated(world: World) -> None:
     for env in (world.env, world.app):
         for seconds in accepted:
             with connect(env) as connection:
-                Rows(connection, world).grade(
-                    world.project, evaluation, graded_at=at(seconds)
-                )
+                rows = Rows(connection, world)
+                rows.grade(world.project, _evaluated(rows), graded_at=at(seconds))
         for seconds in rejected:
             error = error_of_action(
                 env,
@@ -3094,7 +3592,8 @@ def test_a_native_grade_cannot_be_backdated_or_postdated(world: World) -> None:
         )
     # A grade without an explicit time takes the statement time.
     with connect(world.app) as connection:
-        Rows(connection, world).grade(world.project, evaluation)
+        rows = Rows(connection, world)
+        rows.grade(world.project, _evaluated(rows))
     assert scalar(world.env, "SELECT count(*) FROM matured_pr_operator_grades") == 0
 
 
@@ -3139,12 +3638,12 @@ def test_the_recency_lower_bound_is_the_transaction_time(world: World) -> None:
 
 
 def test_a_default_time_insert_in_a_long_transaction_passes(world: World) -> None:
-    with connect(world.env) as connection:
-        evaluation = Rows(connection, world).evaluation(world.project, world.repo)
     for env in (world.env, world.app):
         with connect(env, autocommit=False) as connection:
+            rows = Rows(connection, world)
+            evaluation = _evaluated(rows)
             run_sql(connection, "SELECT pg_sleep(0.2)")
-            Rows(connection, world).grade(world.project, evaluation)
+            rows.grade(world.project, evaluation)
             connection.commit()
 
 
@@ -3241,6 +3740,134 @@ def test_a_native_graduation_cannot_be_backdated(world: World) -> None:
     error = error_of_action(world.app, _renew(stratum, decision, graduated))
     assert error.sqlstate == "P0001"
     assert "must be current" in str(error)
+
+
+def _restored_stratum(world: World, **columns: object) -> str:
+    """An imported stratum whose graduation began 40 days ago on an imported decision."""
+    stratum = make_id("stratum")
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        _, cited = rows.graduation(
+            world.project,
+            stratum,
+            graduated=datetime.now(UTC) - timedelta(days=40),
+            **_imported(),
+        )
+        rows.stratum(
+            world.project,
+            world.repo,
+            id=stratum,
+            zone=stratum,
+            **{**cited, **_imported(), **columns},
+        )
+    return stratum
+
+
+def test_a_restored_stratum_is_renewed_under_the_native_rules(world: World) -> None:
+    stratum = _restored_stratum(world)
+    backdated, fresh = datetime.now(UTC) - timedelta(days=1), _fresh()
+
+    def decided(at: datetime, **columns: object) -> str:
+        with connect(world.env) as connection:
+            decision, _ = Rows(connection, world).graduation(
+                world.project, stratum, graduated=at, **columns
+            )
+        return decision
+
+    old_time = decided(backdated)
+    imported = decided(fresh, **_imported())
+    native = decided(fresh)
+    for env in (world.env, world.app):
+        error = error_of_action(env, _renew(stratum, old_time, backdated))
+        assert error.sqlstate == "P0001"
+        assert "must be current" in str(error)
+        error = error_of_action(env, _renew(stratum, imported, fresh))
+        assert error.sqlstate == "P0001"
+        assert "attribution rule" in str(error)
+        # The citation alone cannot move to an imported decision either.
+        error = error_of_action(
+            env,
+            lambda c: run_sql(
+                c,
+                "UPDATE stratum_calibration_state SET graduation_decision_id = %s"
+                " WHERE id = %s",
+                (imported, stratum),
+            ),
+        )
+        assert error.sqlstate == "P0001"
+    with connect(world.app) as connection:
+        # The engine still updates the rest of a restored row.
+        run_sql(
+            connection,
+            "UPDATE stratum_calibration_state SET n_observed = n_observed + 1"
+            " WHERE id = %s",
+            (stratum,),
+        )
+        _renew(stratum, native, fresh)(connection)
+    assert (
+        scalar(
+            world.env,
+            "SELECT origin || ' ' || graduation_decision_id"
+            f" FROM stratum_calibration_state WHERE id = '{stratum}'",
+        )
+        == f"import {native}"
+    )
+
+
+def test_a_restored_stratum_in_shadow_graduates_under_the_native_rules(
+    world: World,
+) -> None:
+    stratum = make_id("stratum")
+    backdated, fresh = datetime.now(UTC) - timedelta(days=1), _fresh()
+    with connect(world.env) as connection:
+        rows = Rows(connection, world)
+        rows.stratum(world.project, world.repo, id=stratum, **_imported())
+        old, _ = rows.graduation(world.project, stratum, graduated=backdated)
+        imported, _ = rows.graduation(
+            world.project, stratum, graduated=fresh, **_imported()
+        )
+        native, _ = rows.graduation(world.project, stratum, graduated=fresh)
+    for decision, at in ((old, backdated), (imported, fresh)):
+        error = error_of_action(world.app, _renew(stratum, decision, at))
+        assert error.sqlstate == "P0001"
+    with connect(world.app) as connection:
+        _renew(stratum, native, fresh)(connection)
+
+
+def test_a_graduation_cannot_be_extended_without_a_renewal(world: World) -> None:
+    def expire(
+        stratum: str, expires: object, mode: str = "GRADUATED_AUTO_MERGE"
+    ) -> Callable[["psycopg.Connection[Any]"], object]:
+        return lambda c: run_sql(
+            c,
+            "UPDATE stratum_calibration_state SET graduation_expires_at = %s,"
+            " mode = %s WHERE id = %s",
+            (expires, mode, stratum),
+        )
+
+    now = datetime.now(UTC)
+    # One graduation has expired; the other is running.
+    expired = _restored_stratum(world, graduation_expires_at=now - timedelta(days=10))
+    running = _restored_stratum(world, graduation_expires_at=now + timedelta(days=10))
+    for env in (world.env, world.app):
+        for stratum in (expired, running):
+            error = error_of_action(env, expire(stratum, now + timedelta(days=20)))
+            assert error.sqlstate == "P0001"
+            assert "cannot be extended" in str(error)
+    with connect(world.app) as connection:
+        expire(running, now + timedelta(days=5))(connection)
+        # Unchanged is allowed, and lowering is not undone afterwards.
+        expire(running, now + timedelta(days=5), "SHADOW")(connection)
+    error = error_of_action(world.app, expire(running, now + timedelta(days=6)))
+    assert "cannot be extended" in str(error)
+    # A renewal sets a new expiry.
+    fresh = _fresh()
+    with connect(world.env) as connection:
+        decision, _ = Rows(connection, world).graduation(
+            world.project, running, graduated=fresh
+        )
+    with connect(world.app) as connection:
+        _renew(running, decision, fresh)(connection)
 
 
 def test_a_graduation_cannot_be_cleared_and_made_again(world: World) -> None:

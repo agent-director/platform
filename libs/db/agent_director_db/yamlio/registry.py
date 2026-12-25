@@ -423,6 +423,10 @@ _ZONES = ChildKind(
         Col("repo", "repo_binding_id", "slug", "repo_bindings"),
         Col("path_glob", "path_glob"),
         Col("tier", "tier"),
+        Col("justification", "justification"),
+        Col("attested_by", "attested_by_user_id", "login", "users"),
+        Col("attested_at", "attested_at", "time"),
+        Col("expires_at", "expires_at", "time"),
         Col("created_at", "created_at", "time"),
     ),
     excluded={
@@ -785,7 +789,8 @@ def _repo() -> Col:
 
 def _build_record_kinds() -> tuple[RecordKind, ...]:
     """The record kinds in load order: every reference points to an earlier kind
-    (or, within ``tasks`` and ``runs``, to an earlier level of the same kind)."""
+    (or, within ``tasks``, ``runs`` and ``pr_operator_grades``, to an earlier level
+    of the same kind)."""
     overrides = (
         "auto_advance_questions_to_research_override",
         "auto_advance_research_to_design_override",
@@ -835,6 +840,7 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
         SpecArtifactApproval,
         schemas.BundleApproval,
         Col("artifact_id", "artifact_id"),
+        Col("action", "action"),
         Col("actor_kind", "actor_kind"),
         _user("user", "user_id"),
         Col("surface", "surface"),
@@ -956,7 +962,9 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
         Col("severity", "severity"),
         Col("miss_tag", "miss_tag"),
         _user("grader", "grader_user_id"),
+        Col("replaces_grade_id", "replaces_grade_id"),
         Col("graded_at", "graded_at", "time"),
+        self_reference="replaces_grade_id",
     )
     outcomes = _record(
         "pr_grade_outcomes",

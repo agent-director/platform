@@ -38,6 +38,7 @@ from agent_director_db.base import (
 )
 from agent_director_db.enums import (
     ACTOR_KIND,
+    APPROVAL_ACTION,
     ARTIFACT_CLASS,
     ARTIFACT_KIND,
     AUTO_ADVANCE_BASIS,
@@ -139,6 +140,8 @@ class Task(
                 "ix_tasks_project_id_lineage_root_id", "project_id", "lineage_root_id"
             ),
             UniqueConstraint("project_id", "id"),
+            # The target of a reference that must name a lineage root.
+            UniqueConstraint("project_id", "id", "lineage_root_id"),
             TASK_ORIGIN.check("task_origin", name="task_origin_values"),
             WORKFLOW_PROFILE.check("workflow_profile", name="workflow_profile_values"),
             CHANGE_CLASS.check("change_class", name="change_class_values"),
@@ -205,6 +208,8 @@ class SpecArtifact(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             ),
             UniqueConstraint("owner_id", "id"),
             UniqueConstraint("project_id", "id"),
+            # The target of a transition's gate: an artifact of the same task.
+            UniqueConstraint("project_id", "task_id", "id"),
             UniqueConstraint("task_id", "seq"),
             ARTIFACT_KIND.check("kind", name="kind_values"),
             ARTIFACT_CLASS.check("artifact_class", name="artifact_class_values"),
@@ -266,20 +271,30 @@ class SpecArtifactPhase(OwnerScoped, ImportProvenance, Base):
             CHANGE_CLASS.check("change_class", name="change_class_values"),
             DOOR_CLASS.check("door_class", name="door_class_values"),
             Index("ix_spec_artifact_phases_owner_id", "owner_id"),
+            Index(
+                "ix_spec_artifact_phases_project_id_artifact_id",
+                "project_id",
+                "artifact_id",
+            ),
         )
 
 
 class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
-    """A decision that approves an artifact. Append-only: revoking adds a row.
+    """An approval of an artifact, or the revoke of one. Append-only.
 
-    Rows with ``origin = 'import'`` are never fresh attestations; the
-    ``effective_spec_artifact_approvals`` view leaves them out.
+    ``action`` says which. The approver of a human row is ``user_id``; a virtual
+    developer has no identity here, so all of them are one approver. A revoke ends
+    every approval the same approver made of the artifact up to and including its
+    ``decided_at``, and needs one (a trigger). ``effective_spec_artifact_approvals``
+    lists the approvals in force. It leaves out rows with ``origin = 'import'``:
+    they are never fresh attestations, and an imported revoke withdraws nothing.
     """
 
     __tablename__ = "spec_artifact_approvals"
 
     project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     artifact_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
     actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
     user_id: Mapped[str | None] = mapped_column(
         IdText, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
@@ -308,6 +323,7 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
                 "project_id",
                 "artifact_id",
             ),
+            APPROVAL_ACTION.check("action", name="action_values"),
             CLIENT_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(
                 "actor_kind IN ('human', 'virtual_developer')",
@@ -323,8 +339,9 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
 class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     """A move of a task from one ladder phase to another. Append-only.
 
-    ``run_id`` names the run that made the move, when one did, and is held to the
-    same project as the transition.
+    ``gated_artifact_id`` is an artifact of the same task. ``run_id`` names the run
+    that made the move, when one did: a run of the same task, or a run of the
+    project that has no task (a trigger).
     """
 
     __tablename__ = "phase_transitions"
@@ -361,8 +378,12 @@ class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
                 ondelete="RESTRICT",
             ),
             ForeignKeyConstraint(
-                ["project_id", "gated_artifact_id"],
-                ["spec_artifacts.project_id", "spec_artifacts.id"],
+                ["project_id", "task_id", "gated_artifact_id"],
+                [
+                    "spec_artifacts.project_id",
+                    "spec_artifacts.task_id",
+                    "spec_artifacts.id",
+                ],
                 ondelete="RESTRICT",
             ),
             ForeignKeyConstraint(
@@ -372,10 +393,10 @@ class PhaseTransition(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
             ),
             UniqueConstraint("owner_id", "id"),
             Index("ix_phase_transitions_project_id_run_id", "project_id", "run_id"),
-            Index("ix_phase_transitions_project_id_task_id", "project_id", "task_id"),
             Index(
-                "ix_phase_transitions_project_id_gated_artifact_id",
+                "ix_phase_transitions_project_id_task_id_gated_artifact_id",
                 "project_id",
+                "task_id",
                 "gated_artifact_id",
             ),
             LADDER_PHASE.check("from_phase", name="from_phase_values"),

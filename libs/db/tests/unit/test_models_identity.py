@@ -1,6 +1,7 @@
 """Identity tables: users, surface identities, projects, members, repo bindings."""
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, cast
 
@@ -16,6 +17,7 @@ from _migration_support import (
     run_sql,
     scalar,
 )
+from pydantic import ValidationError
 from schema_asserts import (
     assert_append_only,
     assert_check_rejects,
@@ -64,7 +66,9 @@ from agent_director_db.models.identity import (
     User,
     UserIdentity,
 )
+from agent_director_db.yamlio.schemas import BundleUser
 
+_STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 TABLES = ("users", "user_identities", "projects", "project_members", "repo_bindings")
 _BODY = "a" * 24
 _DIGEST_BODY = "b" + "0" * 23
@@ -706,7 +710,18 @@ def test_repo_slugs_are_unique_per_project_and_never_id_shaped(
         f"user-{_DIGEST_BODY}",
         f"user-1{'a' * 23}",
         "user-",
+        "a",
+        "a b",
         "",
+        " ",
+        " alice",
+        "alice ",
+        "\talice",
+        "alice\n",
+        "two/parts",
+        "/",
+        "/alice",
+        "alice/",
     ],
 )
 def test_the_login_rule_gives_the_database_verdict(
@@ -723,8 +738,40 @@ def test_the_login_rule_gives_the_database_verdict(
         python_accepts = False
     else:
         python_accepts = True
-    # An empty login is not constrained by the database; it is not an id either.
-    assert accepted == python_accepts, repr(value)
+    try:
+        BundleUser(
+            login=value,
+            display_name="x",
+            is_active=True,
+            is_break_glass=False,
+            platform_role="viewer",
+            created_at=_STAMP,
+            updated_at=_STAMP,
+            version=1,
+        )
+    except ValidationError:
+        bundle_accepts = False
+    else:
+        bundle_accepts = True
+    assert accepted == python_accepts == bundle_accepts, repr(value)
+
+
+@pytest.mark.parametrize(
+    "login", ["", " ", " alice", "alice ", "alice\n", "two/parts", "/"]
+)
+def test_a_login_is_not_blank_padded_or_split_by_a_slash(
+    migrated_db: DbEnv, login: str
+) -> None:
+    """``<owner login>/<slug>`` names a project, so a login holds no slash."""
+    assert_check_rejects(
+        migrated_db.owner,
+        "INSERT INTO users (id, login, display_name) VALUES (%s, %s, 'x')",
+        (make_id("user"), login),
+        "ck_users_login_format",
+    )
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(User, {"login": login})
+    assert caught.value.column == "login"
 
 
 @pytest.mark.parametrize(

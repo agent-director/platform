@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,14 @@ from _migration_support import (
     DbEnv,
     NoopHook,
     RecordingHook,
+    RecordingOp,
     connect,
     packaged_head,
     run_sql,
     scalar,
     write_test_revision,
 )
+from alembic.script import ScriptDirectory
 
 from agent_director_db import cli, migrate, runtime_grants
 from agent_director_db.engine import create_sync
@@ -24,6 +27,8 @@ from agent_director_db.migrations import helpers
 from agent_director_db.runtime_grants import RuntimeGrantsError
 
 APP = "platform_app"
+PROBE = "platform_probe"
+BASELINE = helpers.BASELINE_REVISION
 TABLE_KIND = runtime_grants.RELATIONS
 DEFAULT_TABLES_KIND = runtime_grants.DEFAULT_TABLES
 
@@ -249,6 +254,182 @@ def test_a_revoked_table_privilege_is_the_only_statement_printed(
     finally:
         engine.dispose()
     assert statements == ["GRANT SELECT ON TABLE public.users TO platform_app"]
+
+
+@pytest.mark.parametrize("table", sorted(helpers.APPEND_ONLY_UPDATE_COLUMNS))
+def test_a_table_update_is_revoked_without_losing_the_column_grants(
+    migrated_db: DbEnv, table: str
+) -> None:
+    """``REVOKE UPDATE ON TABLE`` also takes the column privileges away."""
+    _owner_executes(migrated_db, f"GRANT UPDATE ON public.{table} TO platform_app")
+
+    _owner_executes(migrated_db, *_repair(migrated_db))
+
+    assert _gaps(migrated_db) == []
+    assert not _has(migrated_db, APP, table, "UPDATE")
+    for column in helpers.APPEND_ONLY_UPDATE_COLUMNS[table]:
+        assert scalar(
+            migrated_db.owner,
+            f"SELECT has_column_privilege('{APP}', 'public.{table}', "
+            f"'{column}', 'UPDATE')",
+        )
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+
+
+_DEFAULTS = "ALTER DEFAULT PRIVILEGES FOR ROLE platform IN SCHEMA public"
+
+
+@pytest.mark.parametrize(
+    ("grant", "kind", "repair"),
+    [
+        (
+            "GRANT SELECT ON public.users TO platform_app WITH GRANT OPTION",
+            TABLE_KIND,
+            [
+                (
+                    "REVOKE GRANT OPTION FOR SELECT ON TABLE public.users "
+                    "FROM platform_app CASCADE"
+                )
+            ],
+        ),
+        (
+            "GRANT TRUNCATE ON public.users TO platform_app WITH GRANT OPTION",
+            TABLE_KIND,
+            ["REVOKE TRUNCATE ON TABLE public.users FROM platform_app CASCADE"],
+        ),
+        (
+            (
+                "GRANT UPDATE (cleared_at) ON public.dormant_symbol_registry "
+                "TO platform_app WITH GRANT OPTION"
+            ),
+            runtime_grants.COLUMNS,
+            [
+                (
+                    "REVOKE GRANT OPTION FOR UPDATE (cleared_at) ON TABLE "
+                    "public.dormant_symbol_registry FROM platform_app CASCADE"
+                )
+            ],
+        ),
+        (
+            (
+                "GRANT EXECUTE ON FUNCTION public.agent_director_command_ok(jsonb) "
+                "TO platform_app WITH GRANT OPTION"
+            ),
+            runtime_grants.FUNCTIONS,
+            [
+                (
+                    "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION "
+                    "public.agent_director_command_ok(c jsonb) "
+                    "FROM platform_app CASCADE"
+                )
+            ],
+        ),
+        (
+            f"{_DEFAULTS} GRANT SELECT ON TABLES TO platform_app WITH GRANT OPTION",
+            DEFAULT_TABLES_KIND,
+            [
+                (
+                    f"{_DEFAULTS} REVOKE GRANT OPTION FOR SELECT ON TABLES "
+                    "FROM platform_app CASCADE"
+                )
+            ],
+        ),
+    ],
+)
+def test_a_grant_option_is_refused_and_repaired(
+    migrated_db: DbEnv, grant: str, kind: str, repair: list[str]
+) -> None:
+    _owner_executes(migrated_db, grant)
+
+    with pytest.raises(RuntimeGrantsError) as refused:
+        _upgrade(migrated_db)
+
+    assert kind in str(refused.value)
+    assert _repair(migrated_db) == repair
+    _owner_executes(migrated_db, *repair)
+    assert _gaps(migrated_db) == []
+
+
+def test_a_privilege_passed_on_through_a_grant_option_goes_with_it(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db, "GRANT SELECT ON public.users TO platform_app WITH GRANT OPTION"
+    )
+    with connect(migrated_db.app) as connection:
+        run_sql(connection, "GRANT SELECT ON public.users TO platform_probe")
+
+    _owner_executes(migrated_db, *_repair(migrated_db))
+
+    assert _gaps(migrated_db) == []
+    assert not _has(migrated_db, PROBE, "users", "SELECT")
+    assert _has(migrated_db, APP, "users", "SELECT")
+
+
+@pytest.mark.parametrize(
+    ("statement", "kind"),
+    [
+        ("GRANT SELECT ON public.users TO platform_probe", TABLE_KIND),
+        ("GRANT INSERT ON public.alembic_version TO platform_probe", TABLE_KIND),
+        ("GRANT SELECT ON public.pr_grade_losses TO platform_probe", TABLE_KIND),
+        (
+            "GRANT SELECT ON public.alembic_version TO platform_probe WITH GRANT OPTION",
+            TABLE_KIND,
+        ),
+        (
+            (
+                "CREATE SEQUENCE public.counter; "
+                "GRANT USAGE ON SEQUENCE public.counter TO platform_probe"
+            ),
+            TABLE_KIND,
+        ),
+        (
+            "GRANT SELECT (login) ON public.users TO platform_probe",
+            runtime_grants.COLUMNS,
+        ),
+        (
+            (
+                "GRANT EXECUTE ON FUNCTION public.agent_director_command_ok(jsonb) "
+                "TO platform_probe"
+            ),
+            runtime_grants.FUNCTIONS,
+        ),
+        (
+            (
+                "GRANT EXECUTE ON FUNCTION "
+                "public.agent_director_purge_project(text, text, text) TO platform_probe"
+            ),
+            runtime_grants.FUNCTIONS,
+        ),
+        (
+            f"{_DEFAULTS} GRANT SELECT ON TABLES TO platform_probe",
+            DEFAULT_TABLES_KIND,
+        ),
+        (
+            f"{_DEFAULTS} GRANT USAGE ON SEQUENCES TO platform_probe",
+            runtime_grants.DEFAULT_SEQUENCES,
+        ),
+    ],
+)
+def test_a_privilege_of_the_probe_role_is_refused_and_repaired(
+    migrated_db: DbEnv, statement: str, kind: str
+) -> None:
+    _owner_executes(migrated_db, *statement.split("; "))
+
+    with pytest.raises(RuntimeGrantsError) as refused:
+        _upgrade(migrated_db)
+
+    message = str(refused.value)
+    assert kind in message
+    assert PROBE in message
+    assert APP not in message
+    assert [(gap.role, gap.kind) for gap in _gaps(migrated_db)] == [(PROBE, kind)]
+
+    _owner_executes(migrated_db, *_repair(migrated_db))
+
+    assert _gaps(migrated_db) == []
+    assert _has(migrated_db, PROBE, "alembic_version", "SELECT")
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
 
 
 @pytest.mark.parametrize(
@@ -551,7 +732,9 @@ def test_a_second_runtime_role_is_checked_too(
         "RUNTIME_ROLES",
         (
             *helpers.RUNTIME_ROLES,
-            helpers.RuntimeRole("extra_role", "PLATFORM_EXTRA_ROLE", extra),
+            helpers.RuntimeRole(
+                "extra_role", "PLATFORM_EXTRA_ROLE", extra, revision=BASELINE
+            ),
         ),
     )
     try:
@@ -565,3 +748,223 @@ def test_a_second_runtime_role_is_checked_too(
         with connect(fresh_db.superuser) as admin:
             run_sql(admin, f'DROP OWNED BY "{extra}"')
             run_sql(admin, f'DROP ROLE "{extra}"')
+
+
+# --- A release that changes the rules --------------------------------------------------
+
+NEXT = "9110_next"
+
+
+@dataclass
+class Release:
+    """A pending revision and the entry the new image lists for it."""
+
+    statements: list[str]
+    # Privilege changes made by hand that the old rules refuse.
+    drift: tuple[str, ...]
+    # What the new rules expect, as a query that is true after the upgrade.
+    holds: str
+
+
+@pytest.fixture(params=["role", "append-only table", "updatable column"])
+def release(
+    request: pytest.FixtureRequest, migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Release]:
+    if request.param == "append-only table":
+        monkeypatch.setattr(
+            helpers,
+            "APPEND_ONLY_TABLES",
+            {**helpers.APPEND_ONLY_TABLES, "project_members": NEXT},
+        )
+        op = RecordingOp()
+        helpers.make_append_only(op, "project_members")
+        yield Release(
+            op.statements,
+            (
+                "REVOKE UPDATE ON public.project_members FROM platform_app",
+                "GRANT DELETE ON public.audit_events TO platform_app",
+            ),
+            "SELECT NOT has_table_privilege('platform_app', 'public.project_members',"
+            " 'DELETE')",
+        )
+        return
+    if request.param == "updatable column":
+        monkeypatch.setattr(
+            helpers,
+            "APPEND_ONLY_UPDATE_COLUMNS",
+            {
+                **helpers.APPEND_ONLY_UPDATE_COLUMNS,
+                "spec_artifacts": {
+                    **helpers.APPEND_ONLY_UPDATE_COLUMNS["spec_artifacts"],
+                    "blob_object_key": NEXT,
+                },
+                "decisions": {"reasoning": NEXT},
+            },
+        )
+        yield Release(
+            [
+                "GRANT UPDATE (blob_object_key) ON public.spec_artifacts TO platform_app",
+                "GRANT UPDATE (reasoning) ON public.decisions TO platform_app",
+            ],
+            (
+                "GRANT UPDATE (reasoning) ON public.decisions TO platform_app",
+                "GRANT UPDATE ON public.spec_artifacts TO platform_app",
+            ),
+            "SELECT has_column_privilege('platform_app', 'public.decisions',"
+            " 'reasoning', 'UPDATE')",
+        )
+        return
+    extra = f"grants_next_{uuid.uuid4().hex[:8]}"
+    with connect(migrated_db.superuser) as admin:
+        run_sql(admin, f'CREATE ROLE "{extra}" LOGIN')
+    monkeypatch.setattr(
+        helpers,
+        "RUNTIME_ROLES",
+        (
+            *helpers.RUNTIME_ROLES,
+            helpers.RuntimeRole(
+                "next_role", "PLATFORM_NEXT_ROLE", extra, revision=NEXT
+            ),
+        ),
+    )
+    try:
+        # The statements that would complete the role are what its revision runs.
+        yield Release(
+            [
+                statement
+                for gap in _gaps(migrated_db)
+                for statement in gap.statements
+                if "alembic_version" not in statement
+            ],
+            (
+                "REVOKE SELECT ON public.users FROM platform_app",
+                "GRANT SELECT ON public.users TO platform_probe",
+            ),
+            f"SELECT has_table_privilege('{extra}', 'public.users', 'SELECT')",
+        )
+    finally:
+        with connect(migrated_db.superuser) as admin:
+            run_sql(admin, f'DROP OWNED BY "{extra}"')
+            run_sql(admin, f'DROP ROLE "{extra}"')
+
+
+def _upgrade_to_next(
+    env: DbEnv, directory: Path, statements: list[str]
+) -> tuple[migrate.UpgradeResult | RuntimeGrantsError, RecordingHook]:
+    write_test_revision(directory, NEXT, packaged_head(), statements)
+    hook = RecordingHook()
+    try:
+        return (
+            migrate.upgrade(
+                env.owner,
+                lock_timeout_s=30,
+                backup=hook,
+                version_locations=[str(directory)],
+            ),
+            hook,
+        )
+    except RuntimeGrantsError as error:
+        return error, hook
+
+
+def test_a_release_may_change_the_rules_of_an_existing_database(
+    migrated_db: DbEnv, release: Release, tmp_path: Path
+) -> None:
+    assert not scalar(migrated_db.owner, release.holds)
+    # The new image finds nothing to repair before its revision ran.
+    assert _repair(migrated_db) == []
+
+    result, hook = _upgrade_to_next(migrated_db, tmp_path, release.statements)
+
+    assert isinstance(result, migrate.UpgradeResult), result
+    assert result.outcome is UpgradeOutcome.UPGRADED
+    assert hook.calls == [(BASELINE, NEXT)]
+    assert scalar(migrated_db.owner, release.holds)
+    again, hook = _upgrade_to_next(migrated_db, tmp_path, release.statements)
+    assert isinstance(again, migrate.UpgradeResult)
+    assert again.outcome is UpgradeOutcome.UP_TO_DATE
+
+
+def test_drift_is_refused_before_the_backup_of_such_a_release(
+    migrated_db: DbEnv, release: Release, tmp_path: Path
+) -> None:
+    for drift in (*release.drift, "DROP TRIGGER decisions_append_only ON decisions"):
+        _owner_executes(migrated_db, drift)
+
+        result, hook = _upgrade_to_next(migrated_db, tmp_path, release.statements)
+
+        assert isinstance(result, RuntimeGrantsError), drift
+        assert hook.calls == []
+        assert not scalar(
+            migrated_db.owner,
+            f"SELECT count(*) FROM alembic_version WHERE version_num = '{NEXT}'",
+        )
+        # The printed statements restore the old rules and nothing of the new ones.
+        _owner_executes(migrated_db, *_repair(migrated_db))
+        assert _repair(migrated_db) == []
+    result, _ = _upgrade_to_next(migrated_db, tmp_path, release.statements)
+    assert isinstance(result, migrate.UpgradeResult), result
+
+
+def test_a_revision_that_does_not_do_what_its_entry_says_is_refused_after_the_ddl(
+    migrated_db: DbEnv, release: Release, tmp_path: Path
+) -> None:
+    result, hook = _upgrade_to_next(migrated_db, tmp_path, [])
+
+    assert isinstance(result, RuntimeGrantsError)
+    assert hook.calls == [(BASELINE, NEXT)]
+
+
+def test_a_role_that_is_new_in_a_release_is_waited_for_before_the_lock(
+    migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The operator creates it from the same deploy, and the revision needs it."""
+    monkeypatch.setattr(
+        helpers,
+        "RUNTIME_ROLES",
+        (
+            *helpers.RUNTIME_ROLES,
+            helpers.RuntimeRole(
+                "next_role", "PLATFORM_NEXT_ROLE", "no_such_role_yet", revision=NEXT
+            ),
+        ),
+    )
+    hook = RecordingHook()
+    with pytest.raises(migrate.ReadinessTimeout, match="no_such_role_yet"):
+        migrate.upgrade(migrated_db.owner, lock_timeout_s=1, backup=hook)
+    assert hook.calls == []
+
+
+def test_every_entry_names_a_packaged_revision() -> None:
+    script = ScriptDirectory.from_config(migrate.alembic_config([]))
+    known = {revision.revision for revision in script.walk_revisions()}
+    named = {
+        *(role.revision for role in helpers.RUNTIME_ROLES),
+        *helpers.APPEND_ONLY_TABLES.values(),
+        *helpers.DELETE_GUARDED_TABLES.values(),
+        *(
+            revision
+            for columns in helpers.APPEND_ONLY_UPDATE_COLUMNS.values()
+            for revision in columns.values()
+        ),
+    }
+    assert named <= known
+
+
+def test_a_column_added_later_does_not_change_what_an_older_revision_renders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = helpers.update_columns("spec_artifacts", [BASELINE])
+    monkeypatch.setattr(
+        helpers,
+        "APPEND_ONLY_UPDATE_COLUMNS",
+        {
+            "spec_artifacts": {
+                **helpers.APPEND_ONLY_UPDATE_COLUMNS["spec_artifacts"],
+                "slug": NEXT,
+            }
+        },
+    )
+    assert helpers.update_columns("spec_artifacts", [BASELINE]) == before
+    assert helpers.update_columns("spec_artifacts") == (*before, "slug")
+    assert helpers.update_columns("users") == ()

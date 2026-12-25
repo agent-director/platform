@@ -676,6 +676,10 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     path_glob="docs/**",
                     tier="T0",
                     position=0,
+                    justification="Text only.\n",
+                    attested_by_user_id=users["alice"].id,
+                    attested_at=now - timedelta(minutes=1),
+                    expires_at=now + timedelta(days=30),
                 ),
                 PathZoneOverride(
                     owner_id=owner,

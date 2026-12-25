@@ -62,6 +62,7 @@ __all__ = [
     "clone_url_is_valid",
     "guard_keys_and_urls",
     "is_forbidden_key",
+    "is_login",
     "is_not_an_id",
     "json_depth_exceeds",
     "register_config_schema",
@@ -254,6 +255,15 @@ def is_not_an_id(value: str) -> bool:
 def is_slug(value: str) -> bool:
     """Return whether ``value`` has the slug shape (the id rule is separate)."""
     return _SLUG.fullmatch(value) is not None
+
+
+def is_login(value: str) -> bool:
+    """Return whether ``value`` has the login shape (case and the id rule are separate).
+
+    A login is not empty, has no whitespace at either end and holds no ``/``,
+    because ``<owner login>/<slug>`` names a project.
+    """
+    return value != "" and value == value.strip() and "/" not in value
 
 
 def clone_url_is_valid(value: str) -> bool:
@@ -458,7 +468,8 @@ def register_slug(model_cls: type, column: str) -> None:
 
 
 def register_login(model_cls: type, column: str) -> None:
-    """Apply the lowercase rule and the not-an-id rule to ``column``."""
+    """Apply the login shape, the lowercase rule and the not-an-id rule to ``column``."""
+    register_text_rule(model_cls, column, "login shape", is_login)
     register_text_rule(model_cls, column, "lowercase", _is_lowercase)
     register_text_rule(model_cls, column, "not an id", is_not_an_id)
 
