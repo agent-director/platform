@@ -26,14 +26,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, NoReturn
+from typing import Any, Final, NoReturn
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Engine, Row, create_engine, text
 from sqlalchemy.exc import IntegrityError
 
 from agent_director_db import migrate
 from agent_director_db.backup_types import BackupHook, BackupReceipt
-from agent_director_db.engine import create_sync
+from agent_director_db.engine import database_url
 from agent_director_db.locks import (
     VIKUNJA_PROVISION_LOCK_KEY,
     acquire_migration_xact_lock,
@@ -199,6 +199,16 @@ def classify(
     return MigrationStatus.BEHIND
 
 
+def _create_vikunja_engine(environ: Mapping[str, str]) -> Engine:
+    """Create a sync engine with client TCP keepalives matching ``migrate``."""
+    return create_engine(
+        database_url(environ),
+        pool_pre_ping=True,
+        hide_parameters=True,
+        connect_args=dict(migrate._KEEPALIVES),
+    )
+
+
 def _users_missing_or_empty(conn: Connection) -> bool:
     if conn.execute(text("SELECT to_regclass('public.users')")).scalar_one() is None:
         return True
@@ -233,13 +243,16 @@ def prepare(
     ).dispose()
 
     interrupted_install = False
-    engine = create_sync(environ)
+    engine = _create_vikunja_engine(environ)
     try:
         with engine.connect() as conn:
+            conn.execute(text("SET LOCAL search_path = public"))
             state = read_state(conn)
             other_objects = (
                 migrate.foreign_objects(conn, ignore=()) if state is None else []
             )
+            if state is None and ("relation", "migration") in other_objects:
+                state = read_state(conn)
             status = classify(state, bool(other_objects), expected_head, expected_count)
             db_head = "" if state is None else state.head
             db_count = 0 if state is None else state.count
@@ -513,19 +526,10 @@ def _raise_sanitized_token_integrity_error(
     ) from None
 
 
-def _ensure_token(
-    conn: Connection,
-    spec: BotSpec,
-    *,
-    owner_id: int,
-    token_sha256: str,
-    now: datetime,
-) -> tuple[int, bool, bool]:
-    desired_perms = {key: list(values) for key, values in spec.permissions.items()}
-    desired_perms_json = json.dumps(
-        desired_perms, sort_keys=True, separators=(",", ":")
-    )
-    rows = conn.execute(
+def _fetch_kept_token_row(
+    conn: Connection, *, owner_id: int, title: str
+) -> Row[Any] | None:
+    return conn.execute(
         text(
             """
             SELECT id, token_sha256, token_salt, token_hash, token_last_eight,
@@ -533,11 +537,27 @@ def _ensure_token(
             FROM public.api_tokens
             WHERE owner_id = :owner_id AND title = :title
             ORDER BY id ASC
+            LIMIT 1
             """
         ),
-        {"owner_id": owner_id, "title": spec.token_title},
-    ).all()
-    if not rows:
+        {"owner_id": owner_id, "title": title},
+    ).first()
+
+
+def _ensure_token(
+    conn: Connection,
+    spec: BotSpec,
+    *,
+    owner_id: int,
+    token_sha256: str,
+    now: datetime,
+    existing_row: Row[Any] | None,
+) -> tuple[int, bool, bool]:
+    desired_perms = {key: list(values) for key, values in spec.permissions.items()}
+    desired_perms_json = json.dumps(
+        desired_perms, sort_keys=True, separators=(",", ":")
+    )
+    if existing_row is None:
         try:
             token_id = int(
                 conn.execute(
@@ -565,7 +585,7 @@ def _ensure_token(
             _raise_sanitized_token_integrity_error(spec.username, exc)
         return token_id, True, False
 
-    row = rows[0]
+    row = existing_row
     stored_sha = row.token_sha256
     same_hash = isinstance(stored_sha, str) and hmac.compare_digest(
         stored_sha, token_sha256
@@ -581,7 +601,10 @@ def _ensure_token(
         else row.permissions
     )
     same_perms = stored_perms == desired_perms
-    same_expiry = row.expires_at == TOKEN_EXPIRY
+    stored_expiry = row.expires_at
+    if isinstance(stored_expiry, datetime) and stored_expiry.tzinfo is not None:
+        stored_expiry = stored_expiry.astimezone(UTC).replace(tzinfo=None)
+    same_expiry = stored_expiry == TOKEN_EXPIRY
     if same_hash and legacy_clean and same_perms and same_expiry:
         return int(row.id), False, False
 
@@ -631,10 +654,11 @@ def provision(
     tokens_created = 0
     tokens_updated = 0
 
-    engine = create_sync(environ)
+    engine = _create_vikunja_engine(environ)
     try:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL search_path = public"))
+            conn.execute(text("SET LOCAL lock_timeout = '10s'"))
             acquire_migration_xact_lock(
                 conn,
                 timeout_s=lock_timeout_s,
@@ -649,7 +673,7 @@ def provision(
             users_updated += int(updated)
 
             managed_ids = [owner_id]
-            kept_token_ids: list[int] = []
+            bot_targets: list[tuple[BotSpec, int, str]] = []
             for spec in BOT_SPECS:
                 bot_id, created, updated = _ensure_bot(
                     conn, spec, owner_id=owner_id, now=now
@@ -657,28 +681,90 @@ def provision(
                 users_created += int(created)
                 users_updated += int(updated)
                 managed_ids.append(bot_id)
+                bot_targets.append((spec, bot_id, token_hashes[spec.token_file]))
 
-                token_id, tok_created, tok_updated = _ensure_token(
+            kept_rows: dict[int, Row[Any]] = {}
+            kept_ids: list[int] = []
+            for spec, bot_id, _ in bot_targets:
+                existing = _fetch_kept_token_row(
+                    conn, owner_id=bot_id, title=spec.token_title
+                )
+                if existing is not None:
+                    kept_rows[bot_id] = existing
+                    kept_ids.append(int(existing.id))
+
+            if kept_ids:
+                deleted = conn.execute(
+                    text(
+                        """
+                        DELETE FROM public.api_tokens
+                        WHERE owner_id = ANY(:managed_ids)
+                          AND NOT (id = ANY(:kept_ids))
+                        """
+                    ),
+                    {"managed_ids": managed_ids, "kept_ids": kept_ids},
+                ).rowcount
+            else:
+                deleted = conn.execute(
+                    text(
+                        """
+                        DELETE FROM public.api_tokens
+                        WHERE owner_id = ANY(:managed_ids)
+                        """
+                    ),
+                    {"managed_ids": managed_ids},
+                ).rowcount
+
+            # Clear colliding hashes on managed rows that are already changing
+            # before updating/inserting so swaps and shifts never trip the
+            # unique index, while unchanged rows keep their xmin.
+            changing_hashes: dict[int, str] = {}
+            for _, bot_id, desired_sha in bot_targets:
+                existing = kept_rows.get(bot_id)
+                if existing is None:
+                    changing_hashes[bot_id] = desired_sha
+                    continue
+                stored_sha = existing.token_sha256
+                if not (
+                    isinstance(stored_sha, str)
+                    and hmac.compare_digest(stored_sha, desired_sha)
+                ):
+                    changing_hashes[bot_id] = desired_sha
+
+            clear_ids = [
+                int(existing.id)
+                for bot_id, existing in kept_rows.items()
+                if bot_id in changing_hashes
+                and isinstance(existing.token_sha256, str)
+                and any(
+                    other_bot_id != bot_id
+                    and hmac.compare_digest(existing.token_sha256, other_desired)
+                    for other_bot_id, other_desired in changing_hashes.items()
+                )
+            ]
+            if clear_ids:
+                conn.execute(
+                    text(
+                        """
+                        UPDATE public.api_tokens
+                        SET token_sha256 = NULL
+                        WHERE id = ANY(:ids)
+                        """
+                    ),
+                    {"ids": clear_ids},
+                )
+
+            for spec, bot_id, desired_sha in bot_targets:
+                _, tok_created, tok_updated = _ensure_token(
                     conn,
                     spec,
                     owner_id=bot_id,
-                    token_sha256=token_hashes[spec.token_file],
+                    token_sha256=desired_sha,
                     now=now,
+                    existing_row=kept_rows.get(bot_id),
                 )
                 tokens_created += int(tok_created)
                 tokens_updated += int(tok_updated)
-                kept_token_ids.append(token_id)
-
-            deleted = conn.execute(
-                text(
-                    """
-                    DELETE FROM public.api_tokens
-                    WHERE owner_id = ANY(:managed_ids)
-                      AND NOT (id = ANY(:kept_ids))
-                    """
-                ),
-                {"managed_ids": managed_ids, "kept_ids": kept_token_ids},
-            ).rowcount
     finally:
         engine.dispose()
 

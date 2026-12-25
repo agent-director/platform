@@ -373,18 +373,15 @@ def _parse_positive_seconds(value: str) -> float:
 
 
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
-    bucket: list[str] = []
-
     def build_backup() -> BackupHook:
         # Imported here so runs that need no backup never load the ops extra.
         from agent_director_db import backup
 
-        hook, config = backup.build_hook(
+        hook, _ = backup.build_hook(
             os.environ,
             dump_timeout_s=args.dump_timeout,
             version_table="migration",
         )
-        bucket.append(config.bucket)
         return hook
 
     result = vikunja.prepare(
@@ -399,12 +396,6 @@ def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
         f"db_count={result.db_count} expected_head={result.expected_head} "
         f"expected_count={result.expected_count}\n"
     )
-    if result.backup is not None and bucket:
-        sys.stdout.write(
-            f"backup s3://{bucket[0]}/{result.backup.key} "
-            f"sha256(cipher)={result.backup.cipher_sha256} "
-            f"sha256(plain)={result.backup.plain_sha256}\n"
-        )
     return EXIT_OK
 
 
