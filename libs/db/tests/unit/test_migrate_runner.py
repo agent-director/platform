@@ -14,6 +14,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from _concurrency_support import wait_until
 from _migration_support import (
     DbEnv,
     NoopHook,
@@ -444,15 +445,6 @@ def test_k_every_run_reasserts_the_baseline_grants(fresh_db: DbEnv) -> None:
     )
 
 
-def _wait_until(predicate: Callable[[], object], seconds: float = 20) -> bool:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return False
-
-
 def test_the_migration_lock_lives_on_the_session_that_runs_the_ddl(
     fresh_db: DbEnv,
 ) -> None:
@@ -518,7 +510,7 @@ def test_losing_the_lock_session_rolls_the_ddl_back_before_a_second_runner_start
     runner = threading.Thread(target=run_first)
     runner.start()
     try:
-        assert _wait_until(lambda: scalar(migrated_db.superuser, sleeping) is not None)
+        assert wait_until(lambda: scalar(migrated_db.superuser, sleeping) is not None)
         ddl_pid = scalar(migrated_db.superuser, sleeping)
         holder = scalar(
             migrated_db.superuser,

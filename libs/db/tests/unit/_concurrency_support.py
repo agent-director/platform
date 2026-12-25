@@ -23,6 +23,17 @@ def wait_until(condition: Callable[[], bool], timeout: float = 20) -> bool:
         time.sleep(0.05)
 
 
+def lock_waiters(env: Mapping[str, str]) -> int:
+    """How many sessions on ``env``'s database are waiting on a lock."""
+    return int(
+        scalar(
+            env,
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+    )
+
+
 def is_blocked_by(env: Mapping[str, str], holder_pid: int, blocked_pid: int) -> bool:
     """Whether backend ``blocked_pid`` waits on a lock backend ``holder_pid`` holds."""
     return bool(

@@ -6,7 +6,6 @@ the database accepts importable.
 """
 
 import threading
-import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,7 +15,7 @@ import psycopg
 import psycopg.errors
 import pytest
 from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
-from _concurrency_support import race
+from _concurrency_support import lock_waiters, race, wait_until
 from _error_support import error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
 from psycopg.types.json import Jsonb
@@ -792,18 +791,9 @@ def test_a_concurrent_rename_waits_for_an_uncommitted_override(world: World) -> 
         Builder(holder, world.owner).variant(slug="o", name="same", overrides_id=target)
         thread = threading.Thread(target=rename)
         thread.start()
-        deadline = time.monotonic() + 20
-        waiting = 0
-        while time.monotonic() < deadline and not waiting:
-            waiting = int(
-                scalar(
-                    world.env,
-                    "SELECT count(*) FROM pg_stat_activity "
-                    "WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                )
-            )
-            time.sleep(0.05)
-        assert waiting, "the rename did not wait for the override"
+        assert wait_until(lambda: lock_waiters(world.env) > 0), (
+            "the rename did not wait for the override"
+        )
         holder.commit()
         thread.join(30)
     error = outcome.get("error")
@@ -1324,18 +1314,7 @@ def test_two_removers_of_the_last_two_nodes_serialize_at_commit(world: World) ->
             thread.start()
         for event in events:
             assert event.wait(20)
-        deadline = time.monotonic() + 20
-        waiting = 0
-        while time.monotonic() < deadline:
-            waiting = scalar(
-                world.env,
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                "current_database() AND wait_event_type = 'Lock'",
-            )
-            if waiting == 2:
-                break
-            time.sleep(0.05)
-        assert waiting == 2
+        assert wait_until(lambda: lock_waiters(world.env) == 2)
         gate.commit()
     for thread in threads:
         thread.join(30)
