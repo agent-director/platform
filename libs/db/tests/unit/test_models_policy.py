@@ -703,6 +703,25 @@ def test_a_slug_is_unique_per_owner_and_never_id_shaped(
     assert _constraint(error) == f"ck_{entity}_slug_not_an_id"
 
 
+@pytest.mark.parametrize("model", [OpenappaPolicy, OpenappaBattery])
+def test_the_write_path_holds_a_definition_to_the_catalogue_text_rules(
+    model: type,
+) -> None:
+    url = "https://" + "u:p@h/"
+    for column, value in (
+        ("slug", "Bad"),
+        ("slug", f"agent-{'a' * 24}"),
+        ("name", url),
+        ("description", url),
+    ):
+        with pytest.raises(RowValidationError) as caught:
+            validate_row(model, {column: value})
+        assert caught.value.column == column
+        assert value not in str(caught.value)
+    fine = {"slug": "read-only", "name": "Read only", "description": f"see {url} now"}
+    assert validate_row(model, fine) == fine
+
+
 # --- Revisions -----------------------------------------------------------------------------
 
 

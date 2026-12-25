@@ -919,7 +919,7 @@ def test_a_decision_needs_a_reason_and_its_subject(world: World) -> None:
 
 
 def test_a_blank_decision_reason_is_rejected(world: World) -> None:
-    for blank in ("", "   "):
+    for blank in ("", "   ", "\t\n", "\u00a0\u3000"):
         _rejected_by(
             world,
             lambda r, b=blank: r.decision(world.project, reason=b),
@@ -1180,6 +1180,21 @@ def test_an_audit_event_needs_its_surface_and_valid_enums(world: World) -> None:
         world,
         lambda r: r.audit(actor_user_id=world.human),
         "ck_audit_events_human_actor_has_user",
+    )
+
+
+def test_an_audit_event_can_name_an_identity_of_another_owner(world: World) -> None:
+    """A platform admin acts on a tenant's subject, and the write must not fail."""
+    with connect(world.app) as connection:
+        event = Rows(connection, world.other_owner).audit(
+            actor_kind="human",
+            actor_user_id=world.human,
+            actor_identity_id=world.identity,
+        )
+    assert scalar(
+        world.env,
+        "SELECT a.owner_id <> i.owner_id FROM audit_events a"
+        f" JOIN user_identities i ON i.id = a.actor_identity_id WHERE a.id = '{event}'",
     )
 
 

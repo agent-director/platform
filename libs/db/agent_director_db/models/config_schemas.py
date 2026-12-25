@@ -13,6 +13,7 @@ from the column name, a location made of indices and declared field names, and a
 fixed message per error type.
 """
 
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
@@ -512,6 +513,24 @@ def json_depth_exceeds(value: object, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _holds_non_finite(value: object) -> bool:
+    """Return whether ``value`` holds a float that JSON cannot carry.
+
+    Pydantic writes one as ``null``, which is a different fact and one that the
+    column's schema can refuse when the row is imported again.
+    """
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return True
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
+
+
 _MESSAGES: Final[Mapping[str, str]] = {
     "extra_forbidden": "an unknown field is not allowed",
     "missing": "a required field is missing",
@@ -565,13 +584,14 @@ def _validate_group(
         payload = row
     else:
         payload = present[columns[0]]
-    if json_depth_exceeds(payload):
-        raise RowValidationError(
-            ", ".join(present),
-            "",
-            f"the value is nested deeper than {MAX_JSON_DEPTH} levels",
-        )
+    for column, value in present.items():
+        if json_depth_exceeds(value):
+            raise RowValidationError(
+                column, "", f"the value is nested deeper than {MAX_JSON_DEPTH} levels"
+            )
     label = ", ".join(columns)
+    if _holds_non_finite(list(present.values())):
+        raise RowValidationError(label, "", "a number is not finite")
     failure: RowValidationError | None = None
     canonical: object = None
     try:
@@ -581,6 +601,9 @@ def _validate_group(
         )
     except ValidationError as error:
         failure = _describe(label, registration.known_names, error)
+    except ValueError:
+        # A free-form field took an object, or bytes, that JSON cannot carry.
+        failure = RowValidationError(label, "", "the value is not JSON data")
     # Raised after the handler ends, so neither ``__cause__`` nor ``__context__``
     # keeps the original error, which still holds the input.
     if failure is not None:
@@ -639,11 +662,12 @@ def _validate_on_write(
         return
     state = cast("InstanceState[Any]", inspect(target))
     values = {name: state.dict[name] for name in names if name in state.dict}
-    # A row schema needs its input columns even when the write touches only the
-    # JSONB ones; an expired input is loaded here.
+    # A row schema judges its columns together, so a write that touches one of them
+    # needs them all; an expired one is loaded here.
     for columns, registration in _ROW_SCHEMAS.get(model_cls, []):
-        if any(column in values for column in columns):
-            for name in registration.inputs:
+        group = (*columns, *registration.inputs)
+        if any(name in values for name in group):
+            for name in group:
                 if name not in values:
                     values[name] = getattr(target, name)
     checked = validate_row(model_cls, values)
@@ -651,7 +675,8 @@ def _validate_on_write(
     for columns, _ in _ROW_SCHEMAS.get(model_cls, []):
         json_names.update(columns)
     for name, value in checked.items():
-        if name in json_names and value != values[name]:
+        # ``repr`` and not ``==``: the canonical form of 3.0 can be 3, and they are equal.
+        if name in json_names and repr(value) != repr(values[name]):
             setattr(target, name, value)
 
 

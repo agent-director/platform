@@ -40,7 +40,10 @@ from agent_director_db.base import Base
 from agent_director_db.engine import create_sync
 from agent_director_db.ids import make_id
 from agent_director_db.models import bindings, catalogue, config_schemas
-from agent_director_db.models.bindings import BINDING_ENTITIES
+from agent_director_db.models.bindings import (
+    BINDING_ENTITIES,
+    ProjectIntegrationBinding,
+)
 from agent_director_db.models.catalogue import (
     Agent,
     Block,
@@ -1788,7 +1791,6 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         Builder(connection, world.owner).binding(
             "integrations", world.other_project, world.integration, credential_id=shared
         )
-    # Moving a binding to another project keeps the rule.
     error = error_of_sql(
         world.env,
         "UPDATE project_integration_bindings SET credential_id = %s"
@@ -1796,6 +1798,20 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         (foreign, world.project),
     )
     assert error.sqlstate == "P0001"
+    # Moving a binding to another project keeps the rule.
+    with connect(world.env) as connection:
+        run_sql(
+            connection,
+            "DELETE FROM project_integration_bindings WHERE project_id = %s",
+            (world.other_project,),
+        )
+    error = error_of_sql(
+        world.env,
+        "UPDATE project_integration_bindings SET project_id = %s WHERE project_id = %s",
+        (world.other_project, world.project),
+    )
+    assert error.sqlstate == "P0001"
+    assert "credential" in str(error)
 
 
 def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> None:
@@ -1833,6 +1849,14 @@ def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> Non
         (second, world.project, plain),
     )
     assert error.sqlstate == "P0001"
+    # So is moving a binding of the second override into the project.
+    error = error_of_sql(
+        world.env,
+        "UPDATE project_variant_bindings SET project_id = %s WHERE variant_id = %s",
+        (world.project, second),
+    )
+    assert error.sqlstate == "P0001"
+    assert "overrides" in str(error)
     with connect(world.env) as connection:
         run_sql(
             connection,
@@ -2318,6 +2342,7 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
         (WorkflowEdge, "condition"),
         (ModelDeployment, "provider"),
         (ModelDeployment, "upstream_model"),
+        (ModelDeployment, "api_base"),
         (Workflow, "description"),
         (Agent, "description"),
         (Integration, "description"),
@@ -2576,6 +2601,55 @@ def test_an_orm_update_of_one_json_column_still_validates_the_whole_row(
             assert deployment.extra_body == {"fine": 1}
     finally:
         engine.dispose()
+
+
+def test_an_orm_update_of_a_plain_column_validates_the_row_it_belongs_to(
+    world: World,
+) -> None:
+    """``query_params`` need an ``api_base``, also when only that one is written."""
+    engine = create_sync(world.env)
+    try:
+        with Session(engine) as session:
+            deployment = session.get(ModelDeployment, world.deployment)
+            assert deployment is not None
+            deployment.api_base = "https://h/"
+            deployment.query_params = {"a": "b"}
+            session.commit()
+            deployment.api_base = None
+            with pytest.raises(RowValidationError):
+                session.flush()
+            session.rollback()
+            deployment.provider = "other"
+            session.commit()
+            assert deployment.query_params == {"a": "b"}
+    finally:
+        engine.dispose()
+
+
+def test_an_orm_write_stores_the_canonical_form_of_an_equal_number(
+    world: World,
+) -> None:
+    engine = create_sync(world.env)
+    try:
+        with Session(engine) as session:
+            session.add(
+                ProjectIntegrationBinding(
+                    owner_id=world.owner,
+                    project_id=world.project,
+                    integration_id=world.integration,
+                    config={"settings": {"limit": 3.0}},
+                )
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+    assert (
+        scalar(
+            world.env,
+            "SELECT config #>> '{settings,limit}' FROM project_integration_bindings",
+        )
+        == "3"
+    )
 
 
 # --- Database counterparts of the contracts limits ---------------------------------------

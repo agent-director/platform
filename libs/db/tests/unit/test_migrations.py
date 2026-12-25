@@ -34,6 +34,7 @@ from sqlalchemy import (
     MetaData,
     Table,
     Text,
+    UniqueConstraint,
     text,
 )
 
@@ -975,6 +976,7 @@ def test_purge_functions_parse(migrated_db: DbEnv) -> None:
 @dataclass
 class CatalogReading:
     checks: dict[str, str] = field(default_factory=dict)
+    keys: dict[str, str] = field(default_factory=dict)
     predicates: dict[str, str | None] = field(default_factory=dict)
     generated: dict[str, tuple[str, str]] = field(default_factory=dict)
     collations: dict[str, str] = field(default_factory=dict)
@@ -984,20 +986,21 @@ _INDEX_PREDICATE = re.compile(r" WHERE (.*)$")
 
 
 def read_catalog(env: Mapping[str, str], tables: set[str]) -> CatalogReading:
-    """Read CHECK bodies, index predicates and generated columns back from PostgreSQL."""
+    """Read constraints, index predicates and generated columns back from PostgreSQL."""
     reading = CatalogReading()
     if not tables:
         return reading
     names = sorted(tables)
     with connect(env) as connection:
-        for table, name, definition in connection.execute(
-            "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid) "
+        for table, name, kind, definition in connection.execute(
+            "SELECT c.relname, k.conname, k.contype, pg_get_constraintdef(k.oid) "
             "FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
-            "WHERE k.contype = 'c' AND c.relnamespace = 'public'::regnamespace "
-            "AND c.relname = ANY(%s)",
+            "WHERE k.contype IN ('c', 'p', 'u', 'f', 'x') "
+            "AND c.relnamespace = 'public'::regnamespace AND c.relname = ANY(%s)",
             (names,),
         ):
-            reading.checks[f"{table}.{name}"] = definition
+            kept = reading.checks if kind == "c" else reading.keys
+            kept[f"{table}.{name}"] = definition
         for table, name, definition, has_predicate in connection.execute(
             "SELECT t.relname, i.relname, pg_get_indexdef(x.indexrelid), x.indpred IS NOT NULL "
             "FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid "
@@ -1080,6 +1083,7 @@ def compare_catalog(
     model_reading = read_catalog(scratch, tables)
     problems = [
         *_diff("check", migrated_reading.checks, model_reading.checks),
+        *_diff("key", migrated_reading.keys, model_reading.keys),
         *_diff(
             "index predicate", migrated_reading.predicates, model_reading.predicates
         ),
@@ -1095,7 +1099,11 @@ def compare_catalog(
 
 
 def _widgets(
-    *, check: str = "qty > 0", where: str | None = "qty > 5", persisted: bool = True
+    *,
+    check: str = "qty > 0",
+    where: str | None = "qty > 5",
+    persisted: bool = True,
+    deferrable: bool = True,
 ) -> MetaData:
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
     Table(
@@ -1106,6 +1114,7 @@ def _widgets(
         Column("label", Text),
         Column("double_qty", Integer, Computed("qty * 2", persisted=persisted)),
         CheckConstraint(check, name="qty_positive"),
+        UniqueConstraint("qty", deferrable=deferrable),
         Index(
             "ix_widgets_label", "label", postgresql_where=text(where) if where else None
         ),
@@ -1150,6 +1159,11 @@ def test_catalog_comparison_passes_matching_models_and_counts_what_it_compared(
             "computed without persisted",
             {"persisted": False},
             "generated column widgets.double_qty differs",
+        ),
+        (
+            "unique constraint not deferrable",
+            {"deferrable": False},
+            "key widgets.uq_widgets_qty differs",
         ),
     ],
 )

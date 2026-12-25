@@ -46,6 +46,7 @@ from agent_director_db.base import (
     Timestamps,
     Versioned,
     mixin_table_args,
+    not_blank_sql,
 )
 from agent_director_db.enums import (
     AUDIENCE,
@@ -75,7 +76,6 @@ from agent_director_db.models.config_schemas import (
 # A Git object name: SHA-1 (40) or SHA-256 (64), lowercase hexadecimal. A
 # per-repository tightening to one length belongs to the repository binding.
 GIT_SHA_PATTERN = "^([0-9a-f]{40}|[0-9a-f]{64})$"
-_NOT_BLANK = "btrim({column}) <> ''"
 # A profile's override is a downward move of the inferred floor and lapses after
 # 90 days. The tier compares as text: every value is ``T`` and one digit.
 _OVERRIDE_TOGETHER = (
@@ -137,7 +137,7 @@ def _created_at() -> Mapped[datetime]:
 
 
 def _not_blank(column: str, *, name: str) -> CheckConstraint:
-    return CheckConstraint(_NOT_BLANK.format(column=column), name=name)
+    return CheckConstraint(not_blank_sql(column), name=name)
 
 
 class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
@@ -221,7 +221,7 @@ class ProjectRiskProfile(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Ba
             ),
             CheckConstraint(_OVERRIDE_TOGETHER, name="override_all_or_none"),
             CheckConstraint(
-                "override_justification IS NULL OR btrim(override_justification) <> ''",
+                not_blank_sql("override_justification"),
                 name="override_justification_not_blank",
             ),
             CheckConstraint(_OVERRIDE_EXPIRY, name="override_expiry_within_90_days"),
@@ -287,10 +287,7 @@ class PathZoneOverride(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base
             CheckConstraint("position >= 0", name="position_nonnegative"),
             _not_blank("path_glob", name="path_glob_not_blank"),
             CheckConstraint(_ZONE_SIGN_OFF_TOGETHER, name="sign_off_all_or_none"),
-            CheckConstraint(
-                "justification IS NULL OR btrim(justification) <> ''",
-                name="justification_not_blank",
-            ),
+            _not_blank("justification", name="justification_not_blank"),
             CheckConstraint(_ZONE_SIGN_OFF_EXPIRY, name="expiry_within_90_days"),
         )
 

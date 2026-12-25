@@ -1698,8 +1698,9 @@ _PROJECT_LOCK_SHARED = """
   END IF;
 """
 
-_REASON_GUARD = """
-  IF p_reason IS NULL OR btrim(p_reason) = '' THEN
+# The reason needs a character that ``str.isspace`` does not call whitespace.
+_REASON_GUARD = r"""
+  IF p_reason IS NULL OR p_reason !~ '[^\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]' THEN
     RAISE EXCEPTION 'a purge reason is required';
   END IF;
 """

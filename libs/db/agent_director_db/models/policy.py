@@ -36,7 +36,7 @@ from agent_director_db.base import (
 )
 from agent_director_db.enums import POLICY_LAYER
 from agent_director_db.models.catalogue import CatalogueDefinition
-from agent_director_db.models.config_schemas import register_slug
+from agent_director_db.models.config_schemas import register_slug, register_text_guard
 
 POLICY_REVISIONS_TABLE = "openappa_policy_revisions"
 BATTERY_REVISIONS_TABLE = "openappa_battery_revisions"
@@ -181,5 +181,6 @@ class OpenappaBatteryRevision(_RevisionColumns, Base):
         )
 
 
-register_slug(OpenappaPolicy, "slug")
-register_slug(OpenappaBattery, "slug")
+for _model in (OpenappaPolicy, OpenappaBattery):
+    register_slug(_model, "slug")
+    register_text_guard(_model, "name", "description")

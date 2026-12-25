@@ -27,8 +27,8 @@ depends_on: str | Sequence[str] | None = None
 # shared helpers in ``migrations/helpers.py``.
 #
 # The sections run in order: roles and privileges, identity, catalogue, spec,
-# runs and audit, risk, OpenAPPA, then the purge functions, which are created
-# once over the final table list.
+# runs and audit, risk, OpenAPPA, the limits of every timestamp, then the purge
+# functions, which are created once over the final table list.
 
 
 def upgrade() -> None:
@@ -39,6 +39,7 @@ def upgrade() -> None:
     _runs_audit()
     _risk()
     _openappa()
+    _representable_times()
     _purge_functions()
 
 
@@ -149,7 +150,8 @@ def _identity() -> None:
             name=op.f("ck_users_platform_role_values"),
         ),
         sa.CheckConstraint(
-            "login = lower(login)", name=op.f("ck_users_login_lowercase")
+            "login = lower(login COLLATE pg_unicode_fast)",
+            name=op.f("ck_users_login_lowercase"),
         ),
         sa.CheckConstraint(
             f"login ~ '^[^{_WHITESPACE}/]([^/]*[^{_WHITESPACE}/])?$'",
@@ -304,7 +306,7 @@ def _identity() -> None:
             name=op.f("ck_user_identities_origin_batch_consistent"),
         ),
         sa.CheckConstraint(
-            "external_id ~ '^[^[:space:]](.*[^[:space:]])?$'",
+            f"external_id ~ '^[^{_WHITESPACE}](.*[^{_WHITESPACE}])?$'",
             name=op.f("ck_user_identities_external_id_trimmed"),
         ),
         sa.CheckConstraint(
@@ -324,11 +326,13 @@ def _identity() -> None:
             name=op.f("ck_user_identities_surface_values"),
         ),
         sa.CheckConstraint(
-            "surface NOT IN ('tailscale', 'cli') OR external_id = lower(external_id)",
+            "surface NOT IN ('tailscale', 'cli')"
+            " OR external_id = lower(external_id COLLATE pg_unicode_fast)",
             name=op.f("ck_user_identities_external_id_normalized"),
         ),
         sa.CheckConstraint(
-            "tailnet = lower(tailnet) AND tailnet ~ '^[^[:space:]]+$' AND tailnet !~ '\\.$'",
+            "tailnet = lower(tailnet COLLATE pg_unicode_fast)"
+            f" AND tailnet ~ '^[^{_WHITESPACE}]+$' AND tailnet !~ '\\.$'",
             name=op.f("ck_user_identities_tailnet_normal_form"),
         ),
         sa.ForeignKeyConstraint(
@@ -455,7 +459,7 @@ def _identity() -> None:
             name=op.f("ck_repo_bindings_origin_batch_consistent"),
         ),
         sa.CheckConstraint(
-            "clone_url !~ '[?#[:space:][:cntrl:]\\\\]'",
+            f"clone_url !~ '[?#\\\\{_WHITESPACE}\\u0001-\\u001F\\u007F-\\u009F]'",
             name=op.f("ck_repo_bindings_clone_url_no_query_or_control"),
         ),
         sa.CheckConstraint(
@@ -3167,9 +3171,7 @@ def _runs_audit() -> None:
             f"surface IN ({_SURFACES})", name=op.f("ck_decisions_surface_values")
         ),
         sa.CheckConstraint(_SUBJECT_ID, name=op.f("ck_decisions_subject_id_format")),
-        sa.CheckConstraint(
-            "btrim(reason) <> ''", name=op.f("ck_decisions_reason_not_blank")
-        ),
+        _not_blank("decisions", "reason"),
         sa.CheckConstraint(
             "((actor_kind = 'human') = (actor_user_id IS NOT NULL))",
             name=op.f("ck_decisions_human_actor_has_user"),
@@ -3484,7 +3486,7 @@ def _in_check(table: str, column: str, values: Sequence[str]) -> sa.CheckConstra
 
 def _not_blank(table: str, column: str) -> sa.CheckConstraint:
     return sa.CheckConstraint(
-        f"btrim({column}) <> ''", name=op.f(f"ck_{table}_{column}_not_blank")
+        f"{column} ~ '[^{_WHITESPACE}]'", name=op.f(f"ck_{table}_{column}_not_blank")
     )
 
 
@@ -3566,10 +3568,7 @@ def _create_profiles() -> None:
         sa.CheckConstraint(
             _OVERRIDE_TOGETHER, name=op.f(f"ck_{table}_override_all_or_none")
         ),
-        sa.CheckConstraint(
-            "override_justification IS NULL OR btrim(override_justification) <> ''",
-            name=op.f(f"ck_{table}_override_justification_not_blank"),
-        ),
+        _not_blank(table, "override_justification"),
         sa.CheckConstraint(
             _OVERRIDE_EXPIRY, name=op.f(f"ck_{table}_override_expiry_within_90_days")
         ),
@@ -3624,10 +3623,7 @@ def _create_zone_overrides() -> None:
         sa.CheckConstraint(
             _ZONE_SIGN_OFF_TOGETHER, name=op.f(f"ck_{table}_sign_off_all_or_none")
         ),
-        sa.CheckConstraint(
-            "justification IS NULL OR btrim(justification) <> ''",
-            name=op.f(f"ck_{table}_justification_not_blank"),
-        ),
+        _not_blank(table, "justification"),
         sa.CheckConstraint(
             _ZONE_SIGN_OFF_EXPIRY, name=op.f(f"ck_{table}_expiry_within_90_days")
         ),
@@ -4559,6 +4555,93 @@ def _openappa() -> None:
             f" r.imported_at FROM public.{table} AS r"
             f" WHERE r.published_at IS NOT NULL"
             f" ORDER BY r.{parent_column}, r.revision DESC",
+        )
+
+
+_MUTABLE_ROW_TIMES = ("created_at", "imported_at", "updated_at")
+# Every timestamp column of every table, sorted within a table.
+_TIME_COLUMNS: dict[str, tuple[str, ...]] = {
+    "agents": _MUTABLE_ROW_TIMES,
+    "audit_events": ("imported_at", "occurred_at"),
+    "blocks": _MUTABLE_ROW_TIMES,
+    "credentials": (
+        "created_at",
+        "imported_at",
+        "revoked_at",
+        "rotated_at",
+        "updated_at",
+    ),
+    "decisions": ("imported_at", "occurred_at"),
+    "dormant_symbol_registry": ("cleared_at", "created_at", "imported_at"),
+    "instruction_profiles": _MUTABLE_ROW_TIMES,
+    "integrations": _MUTABLE_ROW_TIMES,
+    "logical_models": _MUTABLE_ROW_TIMES,
+    "model_deployments": _MUTABLE_ROW_TIMES,
+    "module_review_checkpoints": ("imported_at", "reviewed_at"),
+    "openappa_batteries": _MUTABLE_ROW_TIMES,
+    "openappa_battery_revisions": ("created_at", "imported_at", "published_at"),
+    "openappa_policies": _MUTABLE_ROW_TIMES,
+    "openappa_policy_revisions": ("created_at", "imported_at", "published_at"),
+    "path_zone_overrides": (
+        "attested_at",
+        "created_at",
+        "expires_at",
+        "imported_at",
+    ),
+    "phase_transitions": ("imported_at", "occurred_at"),
+    "pr_grade_outcomes": ("imported_at", "observed_at"),
+    "pr_operator_grades": ("graded_at", "imported_at"),
+    "pr_risk_evaluations": ("evaluated_at", "imported_at"),
+    "project_agent_bindings": _MUTABLE_ROW_TIMES,
+    "project_block_bindings": _MUTABLE_ROW_TIMES,
+    "project_instruction_profile_bindings": _MUTABLE_ROW_TIMES,
+    "project_integration_bindings": _MUTABLE_ROW_TIMES,
+    "project_logical_model_bindings": _MUTABLE_ROW_TIMES,
+    "project_members": _MUTABLE_ROW_TIMES,
+    "project_openappa_battery_bindings": _MUTABLE_ROW_TIMES,
+    "project_openappa_policy_bindings": _MUTABLE_ROW_TIMES,
+    "project_risk_profiles": (
+        "created_at",
+        "imported_at",
+        "override_attested_at",
+        "override_expires_at",
+    ),
+    "project_variant_bindings": _MUTABLE_ROW_TIMES,
+    "project_workflow_bindings": _MUTABLE_ROW_TIMES,
+    "projects": ("archived_at", *_MUTABLE_ROW_TIMES),
+    "repo_bindings": _MUTABLE_ROW_TIMES,
+    "run_events": ("imported_at", "occurred_at"),
+    "runs": ("created_at", "ended_at", "imported_at", "started_at", "updated_at"),
+    "spec_artifact_approvals": ("decided_at", "imported_at"),
+    "spec_artifact_phases": ("imported_at",),
+    "spec_artifacts": ("created_at", "imported_at"),
+    "stratum_calibration_state": (
+        "breaker_tripped_at",
+        "created_at",
+        "graduated_at",
+        "graduation_expires_at",
+        "honeypot_frozen_at",
+        "imported_at",
+        "updated_at",
+    ),
+    "tasks": _MUTABLE_ROW_TIMES,
+    "user_identities": (*_MUTABLE_ROW_TIMES, "verified_at"),
+    "users": _MUTABLE_ROW_TIMES,
+    "variants": _MUTABLE_ROW_TIMES,
+    "workflows": _MUTABLE_ROW_TIMES,
+}
+
+
+def _representable_times() -> None:
+    # ``infinity`` and a year Python cannot hold make every read of the row fail.
+    for table, columns in _TIME_COLUMNS.items():
+        op.create_check_constraint(
+            op.f(f"ck_{table}_times_representable"),
+            table,
+            " AND ".join(
+                f"EXTRACT(year FROM {column} AT TIME ZONE 'UTC') BETWEEN 2 AND 9998"
+                for column in columns
+            ),
         )
 
 

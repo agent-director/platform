@@ -25,6 +25,7 @@ from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
+    WHITESPACE_SQL,
     Base,
     IdText,
     ImportProvenance,
@@ -32,6 +33,7 @@ from agent_director_db.base import (
     PrefixedIdPrimaryKey,
     Timestamps,
     Versioned,
+    is_lowercase_sql,
     mixin_table_args,
 )
 from agent_director_db.enums import (
@@ -52,20 +54,17 @@ from agent_director_db.models.config_schemas import (
 )
 
 _SLUG_FORMAT = "slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'"
-# Every character that ``str.isspace`` calls whitespace. ``[:space:]`` depends on
-# the locale of the database, so the two would disagree on some of them.
-_WHITESPACE = (
-    r"\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A"
-    r"\u2028\u2029\u202F\u205F\u3000"
-)
 # Not empty, no whitespace at either end, and no ``/``: ``<owner login>/<slug>``
 # names a project.
-_LOGIN_FORMAT = f"login ~ '^[^{_WHITESPACE}/]([^/]*[^{_WHITESPACE}/])?$'"
-_EXTERNAL_ID_TRIMMED = r"external_id ~ '^[^[:space:]](.*[^[:space:]])?$'"
+_LOGIN_FORMAT = f"login ~ '^[^{WHITESPACE_SQL}/]([^/]*[^{WHITESPACE_SQL}/])?$'"
+_EXTERNAL_ID_TRIMMED = f"external_id ~ '^[^{WHITESPACE_SQL}](.*[^{WHITESPACE_SQL}])?$'"
 _TAILNET_NORMAL_FORM = (
-    r"tailnet = lower(tailnet) AND tailnet ~ '^[^[:space:]]+$' AND tailnet !~ '\.$'"
+    f"{is_lowercase_sql('tailnet')} AND tailnet ~ '^[^{WHITESPACE_SQL}]+$'"
+    r" AND tailnet !~ '\.$'"
 )
-_CLONE_URL_NO_QUERY_OR_CONTROL = r"clone_url !~ '[?#[:space:][:cntrl:]\\]'"
+_CLONE_URL_NO_QUERY_OR_CONTROL = (
+    rf"clone_url !~ '[?#\\{WHITESPACE_SQL}\u0001-\u001F\u007F-\u009F]'"
+)
 
 
 class User(PrefixedIdPrimaryKey, Timestamps, Versioned, ImportProvenance, Base):
@@ -93,7 +92,7 @@ class User(PrefixedIdPrimaryKey, Timestamps, Versioned, ImportProvenance, Base):
         return (
             *mixin_table_args(cls),
             UniqueConstraint("login"),
-            CheckConstraint("login = lower(login)", name="login_lowercase"),
+            CheckConstraint(is_lowercase_sql("login"), name="login_lowercase"),
             CheckConstraint(_LOGIN_FORMAT, name="login_format"),
             CheckConstraint(not_an_id_sql("login"), name="login_not_an_id"),
             PLATFORM_ROLE.check("platform_role", name="platform_role_values"),
@@ -135,7 +134,8 @@ class UserIdentity(
             ),
             USER_IDENTITY_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(
-                "surface NOT IN ('tailscale', 'cli') OR external_id = lower(external_id)",
+                "surface NOT IN ('tailscale', 'cli') OR "
+                + is_lowercase_sql("external_id"),
                 name="external_id_normalized",
             ),
             CheckConstraint(_EXTERNAL_ID_TRIMMED, name="external_id_trimmed"),

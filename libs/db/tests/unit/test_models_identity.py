@@ -1,9 +1,9 @@
 """Identity tables: users, surface identities, projects, members, repo bindings."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, LiteralString, cast
+from typing import Any, cast
 
 import psycopg
 import psycopg.errors
@@ -53,7 +53,6 @@ from agent_director_db.base import Base
 from agent_director_db.engine import create_sync
 from agent_director_db.ids import make_id
 from agent_director_db.migrations import helpers
-from agent_director_db.models import identity
 from agent_director_db.models.config_schemas import (
     RowValidationError,
     clone_url_is_valid,
@@ -358,7 +357,8 @@ def test_two_slack_identities_with_one_external_id_are_rejected(
 
 
 @pytest.mark.parametrize(
-    "tailnet", ["", "ex.ts.net.", " ex.ts.net", "Ex.ts.net", "a b"]
+    "tailnet",
+    ["", "ex.ts.net.", " ex.ts.net", "Ex.ts.net", "a b", "a\u00a0b", "\u00c9x.ts.net"],
 )
 def test_a_tailnet_must_be_in_normal_form(migrated_db: DbEnv, tailnet: str) -> None:
     owner = _user(migrated_db.owner)
@@ -371,18 +371,23 @@ def test_a_tailnet_must_be_in_normal_form(migrated_db: DbEnv, tailnet: str) -> N
 def test_login_based_surfaces_are_lowercase(migrated_db: DbEnv) -> None:
     owner = _user(migrated_db.owner)
     for surface, tailnet in (("tailscale", "ex.ts.net"), ("cli", None)):
-        statement, params = _identity_sql(owner, owner, surface, "Alice@x", tailnet)
-        assert_check_rejects(
-            migrated_db.owner,
-            statement,
-            params,
-            "ck_user_identities_external_id_normalized",
-        )
+        for external_id in ("Alice@x", "\u00c9ve@x", "\u00c9"):
+            statement, params = _identity_sql(
+                owner, owner, surface, external_id, tailnet
+            )
+            assert_check_rejects(
+                migrated_db.owner,
+                statement,
+                params,
+                "ck_user_identities_external_id_normalized",
+            )
     # Other surfaces keep the external id as the surface wrote it.
     _run(migrated_db.owner, *_identity_sql(owner, owner, "slack", "U0ABC", None))
 
 
-@pytest.mark.parametrize("external_id", ["", " a", "a ", "a\n", "\ta"])
+@pytest.mark.parametrize(
+    "external_id", ["", " a", "a ", "a\n", "\ta", "\u00a0a", "a\u3000", "\x85"]
+)
 def test_an_external_id_has_no_surrounding_whitespace(
     migrated_db: DbEnv, external_id: str
 ) -> None:
@@ -573,6 +578,9 @@ _REJECTED_URLS = [
     "https://h/o/r\x01",
     "https://h/o/r\n",
     "https://h/o/r\x7f",
+    "https://h/o/r\x85",
+    "https://h/o/r\u00a0x",
+    "https://h/o/r\u3000",
 ]
 
 
@@ -724,6 +732,13 @@ def test_repo_slugs_are_unique_per_project_and_never_id_shaped(
         "/",
         "/alice",
         "alice/",
+        "\u00e9ve",
+        "\u00c9ve",
+        "\u00c9",
+        "\u0130",
+        "\u212a",
+        "\u03a3",
+        "\u03c3",
     ],
 )
 def test_the_login_rule_gives_the_database_verdict(
@@ -758,19 +773,85 @@ def test_the_login_rule_gives_the_database_verdict(
     assert accepted == python_accepts == bundle_accepts, repr(value)
 
 
-def test_the_database_and_python_agree_on_whitespace_around_a_login(
+# Every character but NUL, which PostgreSQL text cannot hold, and the surrogates.
+_CHARACTERS = [chr(code) for code in range(1, 0x110000) if not 0xD800 <= code <= 0xDFFF]
+
+
+def _is_lowercase(value: str) -> bool:
+    return value == value.lower()
+
+
+def _is_trimmed(value: str) -> bool:
+    return value == value.strip()
+
+
+def _is_tailnet_text(value: str) -> bool:
+    return _is_lowercase(value) and not any(c.isspace() for c in value)
+
+
+@pytest.mark.parametrize(
+    ("table", "constraint", "column", "text", "python"),
+    [
+        ("users", "login_format", "login", "{}x", is_login),
+        ("users", "login_lowercase", "login", "{}", _is_lowercase),
+        (
+            "user_identities",
+            "external_id_trimmed",
+            "external_id",
+            "x{}",
+            _is_trimmed,
+        ),
+        (
+            "user_identities",
+            "external_id_normalized",
+            "external_id",
+            "{}",
+            _is_lowercase,
+        ),
+        (
+            "user_identities",
+            "tailnet_normal_form",
+            "tailnet",
+            "a{}b",
+            _is_tailnet_text,
+        ),
+        (
+            "repo_bindings",
+            "clone_url_no_query_or_control",
+            "clone_url",
+            "https://h/{}",
+            clone_url_is_valid,
+        ),
+    ],
+)
+def test_the_database_and_python_agree_on_every_character(
     migrated_db: DbEnv,
+    table: str,
+    constraint: str,
+    column: str,
+    text: str,
+    python: Callable[[str], bool],
 ) -> None:
-    """A login that only one of them accepts could be exported but not imported."""
-    logins = [chr(code) + "x" for code in [*range(1, 0x3100), 0xFEFF, 0x1F600]]
+    """A value that only the database accepts is exported but cannot be imported.
+
+    The predicate is read from the migrated database, whose locale is ``C``.
+    """
+    values = [text.format(character) for character in _CHARACTERS]
     with connect(migrated_db.owner) as connection:
-        rows = connection.execute(
-            cast(LiteralString, f"SELECT login, {identity._LOGIN_FORMAT} ")
-            + "FROM unnest(%s::text[]) AS t(login)",
-            (logins,),
+        predicate = run_sql(
+            connection,
+            "SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conname = %s",
+            (f"ck_{table}_{constraint}",),
+        ).fetchone()
+        assert predicate is not None
+        rows = run_sql(
+            connection,
+            f"SELECT {column}, {predicate[0]}"
+            f" FROM unnest(%s::text[]) AS t({column}), (SELECT 'cli' AS surface) AS s",
+            (values,),
         ).fetchall()
-    assert len(rows) == len(logins)
-    assert [login for login, accepted in rows if accepted is not is_login(login)] == []
+    assert len(rows) == len(values)
+    assert [value for value, accepted in rows if accepted is not python(value)] == []
 
 
 @pytest.mark.parametrize(
@@ -894,6 +975,15 @@ def test_an_orm_write_of_an_invalid_pipeline_is_refused(
             assert caught.value.column == "validation_pipeline"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("model", [Project, RepoBinding])
+def test_the_write_path_refuses_a_malformed_slug(model: type) -> None:
+    for slug in ("Bad", "-a", "a_b", f"repo-{_BODY}", "a" * 64):
+        with pytest.raises(RowValidationError) as caught:
+            validate_row(model, {"slug": slug})
+        assert caught.value.column == "slug"
+    assert validate_row(model, {"slug": "fine"}) == {"slug": "fine"}
 
 
 def test_an_orm_write_of_an_id_shaped_slug_or_login_is_refused(

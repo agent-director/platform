@@ -903,7 +903,7 @@ def test_the_owner_can_delete_outside_the_function_with_the_setting_on(
 
 def test_a_blank_reason_is_refused(purge_world: PurgeWorld) -> None:
     world = purge_world
-    for reason in ("", "   ", None):
+    for reason in ("", "   ", "\t\n", "\u00a0\u3000", None):
         error = error_of_sql(
             world.env,
             f"SELECT public.{PURGE_PROJECT}(%s, %s, %s)",

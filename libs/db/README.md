@@ -329,6 +329,8 @@ The baseline's identity section creates five tables. Every id is a TEXT `<prefix
 
 **A login holds no slash.** `<owner login>/<slug>` names a project on the command line and in a bundle's manifest. The CHECK `ck_users_login_format`, the ORM rule (`register_login`) and the bundle model refuse the same values.
 
+**Text rules do not depend on the locale.** "Whitespace" is what Python's `str.isspace` accepts, listed character by character in the CHECK, and "lowercase" uses the built-in `pg_unicode_fast` collation, so the database and Python give the same verdict on every server. A text that must not be blank needs a character that is not whitespace.
+
 **`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
 
 ## Catalogue schema
@@ -362,10 +364,12 @@ The baseline's catalogue section creates the catalogue definitions and the per-e
 - **Text rule.** A text column of a catalogue table, and `blocks.command`, that is wholly a URL with userinfo is refused, so an exported bundle never fails to import. A URL inside longer text and `git@host:path` are accepted. The error names the column, never the value.
 - `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
 - A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
+- A JSONB value that JSON cannot carry (`nan`, an infinity, bytes, any other object) is refused.
 
 ### Rules for writers
 
 - **`updated_at`.** The `Timestamps` mixin sets `created_at` and `updated_at` from the database on insert, and `updated_at` advances on an ORM `UPDATE` only (SQLAlchemy's `onupdate`). There is no trigger, so a raw SQL, Core or bulk `UPDATE` must set `updated_at` itself, or the row keeps its old time. An explicit value (an import) wins.
+- **Allowed years.** Every table with a timestamp column has a CHECK `ck_<table>_times_representable`: each time lies in the years 2 to 9998 in UTC. PostgreSQL also stores `infinity` and years that a Python `datetime` cannot hold, and one such value makes every read of its row fail, the export included. The years at both ends are left out because a session time zone can move a time there out of Python's range. A bundle time has the same limits.
 - **Ids are `COLLATE "C"`.** Every id column and every column that holds an id is `TEXT COLLATE "C"` (`base.IdText`), so ids order bytewise on every server locale and the primary-key and foreign-key indexes serve `ORDER BY id` as written. A new column that holds an id uses `IdText`, and a query that orders ids needs no `COLLATE` clause. A catalog test fails for an id column of another collation.
 - **Foreign-key indexes.** Every foreign key into a table that a purge deletes from is covered by an index whose leading columns are the referencing columns, so a purge's `DELETE` does not scan the child table once per deleted row. A catalog test (`test_fk_indexes.py`) fails for one that is not, and an allowlist names the few foreign keys on tables that hold a handful of rows per project or owner, each with its reason.
 - **Raw SQL inserts** pass `id` (there is no database default) and run the same checks the ORM would; see "Write-time validation".

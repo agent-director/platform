@@ -134,7 +134,7 @@ def test_the_guard_is_imported_from_contracts_and_not_redefined() -> None:
 def test_the_guard_rejects_secret_like_keys(key: str) -> None:
     with pytest.raises(ValueError, match="forbidden secret-like key"):
         guard_keys_and_urls({key: "x"})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="forbidden secret-like key"):
         ValidationPipeline.validate_python([{"command": "make", key: "x"}])
 
 
@@ -142,6 +142,8 @@ def test_the_guard_rejects_url_userinfo() -> None:
     url = "https://" + "u:p@h"
     with pytest.raises(ValueError, match="userinfo"):
         guard_keys_and_urls({"endpoint": url})
+    with pytest.raises(ValueError, match="userinfo"):
+        ValidationPipeline.validate_python([{"command": url}])
 
 
 @pytest.mark.parametrize(
@@ -370,12 +372,16 @@ def test_errors_never_echo_input_for_every_catalogue_registration() -> None:
         if model_cls.__module__ not in modules:
             continue
         for column, column_rules in rules.items():
+            rejected = 0
             for value in (url, [url, SENTINEL], SENTINEL.upper() + "!"):
                 failure = _rejection(model_cls, column, value)
                 if failure is None:
                     continue
+                rejected += 1
                 _assert_clean(failure)
                 assert failure.column == column
+            # The URL, and the value of the wrong type.
+            assert rejected >= 2, (model_cls.__name__, column)
             checked += len(column_rules)
     assert checked > 40
 
@@ -452,6 +458,33 @@ def test_the_error_is_not_raised_inside_a_handler() -> None:
     assert caught.value.__cause__ is None
 
 
+# --- Values JSON cannot carry ------------------------------------------------------
+
+
+def test_a_free_form_column_refuses_what_json_cannot_carry() -> None:
+    """Pydantic writes ``nan`` as ``null``, which the same schema can refuse later."""
+    checked = 0
+    for model_cls, columns in config_schemas._JSON_COLUMNS.items():
+        for column, registration in columns.items():
+            for value in (float("nan"), float("inf"), b"\xff", object()):
+                for payload in (
+                    {"stage0": {"x": value}},
+                    {"settings": {"x": [1, value]}},
+                    {"x": value},
+                ):
+                    try:
+                        registration.adapter.validate_python(payload)
+                    except ValueError:
+                        continue
+                    failure = _rejection(model_cls, column, payload)
+                    assert failure is not None, (model_cls.__name__, column, value)
+                    _assert_clean(failure)
+                    assert failure.column == column
+                    checked += 1
+    # Stage facts, run events, audit details, error budgets and calibration state.
+    assert checked >= 5 * 4
+
+
 # --- Nesting -------------------------------------------------------------------
 
 
@@ -469,6 +502,19 @@ def test_forty_eight_levels_are_accepted_and_forty_nine_rejected(
     assert "nested deeper than 48" in caught.value.message
     assert not json_depth_exceeds(build(48))
     assert json_depth_exceeds(build(49))
+
+
+def test_the_columns_of_a_row_schema_have_the_same_limit() -> None:
+    class Free(GuardedModel):
+        left: JsonPassthrough = Field(default_factory=dict)
+        right: JsonPassthrough = Field(default_factory=dict)
+
+    register_row_schema(Scratch, ("left", "right"), Free)
+    row: dict[str, object] = {"left": {}, "right": _nested_dicts(48)}
+    assert validate_row(Scratch, row) == row
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(Scratch, {**row, "right": _nested_dicts(49)})
+    assert caught.value.column == "right"
 
 
 def test_a_hundred_thousand_levels_is_rejected_without_recursion() -> None:
