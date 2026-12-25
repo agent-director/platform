@@ -126,7 +126,7 @@ def schema_head(config: Config | None = None) -> str:
     return head
 
 
-def _wait_for_readiness(
+def wait_for_readiness(
     environ: Mapping[str, str], roles: Sequence[str], deadline: float
 ) -> Engine:
     """Return an engine whose database answers and in which every role exists."""
@@ -169,7 +169,7 @@ _FOREIGN_OBJECTS_SQL = text(
     FROM pg_class AS c
     WHERE c.relnamespace = 'public'::regnamespace
       AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
-      AND c.relname <> 'alembic_version'
+      AND NOT (c.relname = ANY(:ignore))
       AND NOT EXISTS (
         SELECT 1 FROM pg_depend AS d
         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
@@ -198,13 +198,16 @@ _FOREIGN_OBJECTS_SQL = text(
 )
 
 
-def foreign_objects(conn: Connection) -> list[tuple[str, str]]:
-    """Objects in ``public`` that are neither ``alembic_version`` nor extension members.
+def foreign_objects(
+    conn: Connection, *, ignore: Sequence[str] = ("alembic_version",)
+) -> list[tuple[str, str]]:
+    """Objects in ``public`` that are neither in ``ignore`` nor extension members.
 
     Relation row types and implicit array types follow their relation or element
     type, so they are skipped here and reported through it.
     """
-    return [(row[0], row[1]) for row in conn.execute(_FOREIGN_OBJECTS_SQL).all()]
+    rows = conn.execute(_FOREIGN_OBJECTS_SQL, {"ignore": list(ignore)}).all()
+    return [(row[0], row[1]) for row in rows]
 
 
 def _version_table_exists(conn: Connection) -> bool:
@@ -342,7 +345,7 @@ def upgrade(
     script = ScriptDirectory.from_config(config)
     head = schema_head(config)
 
-    _wait_for_readiness(
+    wait_for_readiness(
         environ, (*helpers.runtime_roles(), helpers.probe_role()), deadline
     ).dispose()
     engine = create_migration_engine(environ)

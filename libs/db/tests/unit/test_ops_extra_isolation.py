@@ -26,6 +26,7 @@ _BASE_MODULES = (
     "agent_director_db.models",
     "agent_director_db.engine",
     "agent_director_db.migrate",
+    "agent_director_db.vikunja",
     "agent_director_db.locks",
     "agent_director_db.backup_types",
     "agent_director_db.yamlio",

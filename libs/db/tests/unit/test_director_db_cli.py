@@ -117,8 +117,12 @@ def test_heads_and_help_open_no_database_connection() -> None:
     helped = _run(["--help"], {})
     assert helped.returncode == 0
     assert "usage: director-db" in helped.stdout
-    for command in ("upgrade", "current", "check", "heads", "revision"):
-        assert _run([command, "--help"], {}).returncode == 0
+    for argv in (
+        *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["vikunja", "--help"],
+        ["vikunja", "prepare", "--help"],
+    ):
+        assert _run(argv, {}).returncode == 0
 
 
 def test_the_module_entrypoint_matches_the_console_script() -> None:
@@ -315,6 +319,8 @@ def test_heads_and_help_never_create_an_engine(
     for argv in (
         ["--help"],
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["vikunja", "--help"],
+        ["vikunja", "prepare", "--help"],
     ):
         with pytest.raises(SystemExit) as excinfo:
             cli.main(argv)
