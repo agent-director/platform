@@ -21,6 +21,14 @@ database:
   port: 5432
   substrateUser: agent_substrate
   substrateDatabase: agent_substrate
+  # Flagless Zalando login roles. Zalando grants them nothing: their privileges come only from the
+  # migrator's 0001_baseline revision. Every migrator run re-asserts their CONNECT, schema USAGE and
+  # alembic_version grants and revokes TEMPORARY and schema CREATE from them by name, and refuses a
+  # runtime role whose other privileges differ from the baseline's (RuntimeGrantsError). The app role is
+  # reserved for operator-run export/import pods; the probe role may only read alembic_version (worker
+  # readiness).
+  appUser: platform_app
+  probeUser: platform_probe
 
 rustfs:
   enabled: true
@@ -32,17 +40,86 @@ rustfs:
   consolePort: 9001
   persistence:
     size: 10Gi
+  # The root key reaches mc only through MC_HOST_* (a URL), so it must stay URL-safe: letters and digits.
   accessKey: rustfsadmin
-  secretKey: "" # Generated once and reused on upgrade.
+  secretKey: "" # Generated once and reused on upgrade; an explicit value is at least 32 letters and digits.
   substrateNamespace: agent-substrate
   # Must equal the bucket host in charts/agent-substrate ateapi.snapshotLocation.
   snapshotBucket: substrate-snapshots
+  # Pre-migration dumps. Must differ from snapshotBucket. The migrator writes with a PutObject-only identity
+  # (it cannot read, list, delete or abort a multipart upload). Dumps are age ciphertext, because the substrate
+  # objectstore plugin holds the root key and can read every object. Expiry (dbMigrator.backupRetentionDays)
+  # is enforced by RustFS's background scanner, is best effort, and was verified only by reading the rule back;
+  # reclaiming disk space may lag. Retention policy proper is a later item.
+  # Residual: the writer key can still overwrite an existing key or fill the shared volume. RustFS 1.0.7
+  # documents bucket versioning and If-None-Match conditional writes, but neither is enabled or sent here,
+  # and no quota is set. Backup keys are unique per attempt, so an overwrite needs a guessed key.
+  dbBackupBucket: platform-db-backups
   bucketInit:
     image:
       repository: docker.io/amazon/aws-cli
       tag: "2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1"
       pullPolicy: IfNotPresent
+    # Distroless mc that provisions the backup writer user and policy, one initContainer per step. It receives the
+    # root key, so the digest is the multi-arch index digest (Chainguard publishes only :latest): re-resolve it
+    # and re-scan it with Trivy on every bump. AGPL-licensed.
+    adminImage: cgr.dev/chainguard/minio-client:latest@sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86
     region: us-east-1
+    # Ordering: this hook runs after install/upgrade, while the migrator runs at pod start. On a fresh install the
+    # writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade the
+    # migrator uses the user the previous release's hook created; if that hook never succeeded the upload fails and
+    # the migration aborts (fail closed). Rerun the upgrade after the hook succeeds.
+
+dbMigrator:
+  enabled: true
+  image:
+    repository: ghcr.io/agent-director/db-migrator
+    tag: ""
+    pullPolicy: Always
+  # The migrator is unified-api's initContainer, so these budgets plus expected DDL time must stay below the
+  # deploy wait (MIGRATION_WAIT_TIMEOUT, default 900s, never below 480s). The sum is capped at 420s at render time.
+  lockTimeoutSeconds: 120
+  # One deadline for the whole backup: pg_dump, verification, encryption and upload.
+  dumpBudgetSeconds: 180
+  backupRetentionDays: 30
+  backupEncryption:
+    # age X25519 public keys (never private identities). Required while the migrator is enabled. Generate one
+    # with `age-keygen -pq=false` and keep the identity off the cluster. deploy.sh supplies a throwaway key on kind.
+    recipients: []
+  # Scratch emptyDir for the backup (<integer>Mi or <integer>Gi). The plain dump and its ciphertext coexist, so the
+  # default 2Gi supports a database whose dump is at most 1Gi; the backup refuses anything larger before the
+  # kubelet would evict the pod.
+  scratchSizeLimit: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  # Restores a signed records bundle into an EMPTY database before the API starts. A second initContainer
+  # (db-first-run-restore) runs after db-migrate and holds only the application credential. A database that
+  # was already restored from the pinned bundle is skipped without opening it, so every later deploy is a no-op
+  # and nothing is ever merged; one restored from another bundle is refused. The bundle holds personal data:
+  # create the claim, copy the archive in, and after the restore reports outcome=APPLIED set
+  # dbMigrator.firstRunRestore.enabled=false first, then delete the claim and the archive (the pod cannot
+  # schedule while enabled=true and the claim is gone). Raise the deploy wait (MIGRATION_WAIT_TIMEOUT) for the
+  # restore deploy.
+  firstRunRestore:
+    enabled: false
+    bundle:
+      # An operator-created PersistentVolumeClaim, mounted read-only at /restore.
+      existingClaim: ""
+      # A packed signed archive (`director-db pack`) or a signed bundle directory, relative to the claim's root.
+      path: bundle.tar.gz
+    # authorized_keys lines (ssh-ed25519 only) whose signatures are accepted. Rendered into a ConfigMap.
+    trustedKeys: []
+    # The manifest_sha256 that `director-db import --offline` printed for the bundle you reviewed. Required while
+    # enabled: any other bundle, even one signed by a trusted key, is refused.
+    bundleManifestSha256: ""
+    # The role_grants_sha256 that `director-db import --offline` printed. Needed only when the bundle holds role
+    # grants; a bundle whose grants do not match it is refused.
+    roleGrantsSha256: ""
 
 secrets:
   langfuseNextauthSecret: "secret"

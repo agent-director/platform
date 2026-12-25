@@ -7,6 +7,9 @@ metadata:
     {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 4 }}
 spec:
   replicas: {{ .Values.unifiedApi.replicaCount }}
+  {{- /* Never two pods at once: the old pod must be gone before the migrator of the new one touches the schema. */}}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 6 }}
@@ -29,6 +32,166 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      {{- if .Values.dbMigrator.enabled }}
+      initContainers:
+        - name: db-migrate
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.dbMigrator.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.dbMigrator.image.pullPolicy }}
+          args:
+            - upgrade
+            - --lock-timeout
+            - {{ .Values.dbMigrator.lockTimeoutSeconds | quote }}
+            - --dump-timeout
+            - {{ .Values.dbMigrator.dumpBudgetSeconds | quote }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.dbMigrator.resources | nindent 12 }}
+          env:
+            - name: PGHOST
+              value: {{ include "platform.databaseDNS" . | quote }}
+            - name: PGPORT
+              value: {{ .Values.database.port | quote }}
+            - name: PGDATABASE
+              value: platform
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGCHANNELBINDING
+              value: require
+            - name: PGSSLROOTCERT
+              value: /etc/db-trust/ca.crt
+            # Owner credential: only the migrator may run DDL.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseCredential" (dict "root" . "user" "platform") }}
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseCredential" (dict "root" . "user" "platform") }}
+                  key: password
+            - name: PLATFORM_APP_ROLE
+              value: {{ .Values.database.appUser | quote }}
+            - name: PLATFORM_PROBE_ROLE
+              value: {{ .Values.database.probeUser | quote }}
+            - name: DB_BACKUP_S3_ENDPOINT
+              value: {{ include "platform.rustfsURL" . | quote }}
+            - name: AWS_CA_BUNDLE
+              value: /etc/rustfs-ca/ca.crt
+            - name: DB_BACKUP_AGE_RECIPIENTS
+              value: {{ join "\n" .Values.dbMigrator.backupEncryption.recipients | quote }}
+            - name: DB_BACKUP_BUCKET
+              value: {{ .Values.rustfs.dbBackupBucket | quote }}
+            - name: DB_BACKUP_SCRATCH_DIR
+              value: /backup
+            # The emptyDir's size limit in bytes: the backup refuses a database whose dump and ciphertext cannot fit.
+            - name: DB_BACKUP_SCRATCH_LIMIT_BYTES
+              value: {{ include "platform.quantityBytes" .Values.dbMigrator.scratchSizeLimit | quote }}
+            # The scratch volume outlives container restarts, so a failing migration backs up once per pod.
+            - name: DB_BACKUP_REUSE_POD_RECEIPT
+              value: "1"
+            # PutObject-only identity; the RustFS root key is never referenced here.
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.dbBackupWriterSecret" . }}
+                  key: accessKey
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.dbBackupWriterSecret" . }}
+                  key: secretKey
+            - name: AWS_REGION
+              value: {{ .Values.rustfs.bucketInit.region | quote }}
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: rustfs-trust
+              mountPath: /etc/rustfs-ca
+              readOnly: true
+            - name: backup-scratch
+              mountPath: /backup
+            - name: migrator-tmp
+              mountPath: /tmp
+        {{- if .Values.dbMigrator.firstRunRestore.enabled }}
+        {{- /* Runs after db-migrate succeeds and before unified-api starts. It holds the application credential only: the import refuses the owner role, and it needs no RustFS or backup identity. */}}
+        - name: db-first-run-restore
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.dbMigrator.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.dbMigrator.image.pullPolicy }}
+          args:
+            - first-run-restore
+            - --source
+            - {{ printf "/restore/%s" .Values.dbMigrator.firstRunRestore.bundle.path | quote }}
+            - --trusted-keys
+            - /etc/db-restore-trust/trusted_keys
+            - --bundle-manifest-sha256
+            - {{ .Values.dbMigrator.firstRunRestore.bundleManifestSha256 | quote }}
+            - --source-root
+            - /restore
+            {{- with .Values.dbMigrator.firstRunRestore.roleGrantsSha256 }}
+            - --role-grants-sha256
+            - {{ . | quote }}
+            {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.dbMigrator.resources | nindent 12 }}
+          env:
+            - name: PGHOST
+              value: {{ include "platform.databaseDNS" . | quote }}
+            - name: PGPORT
+              value: {{ .Values.database.port | quote }}
+            - name: PGDATABASE
+              value: platform
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGCHANNELBINDING
+              value: require
+            - name: PGSSLROOTCERT
+              value: /etc/db-trust/ca.crt
+            # Application credential: the import runs under the same privileges as the API.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseAppCredential" . }}
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.databaseAppCredential" . }}
+                  key: password
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: restore-bundle
+              mountPath: /restore
+              readOnly: true
+            - name: restore-trust
+              mountPath: /etc/db-restore-trust
+              readOnly: true
+            # Its own scratch: nothing db-migrate leaves behind is readable here, and nothing written here is read there.
+            - name: restore-tmp
+              mountPath: /tmp
+        {{- end }}
+      {{- end }}
       containers:
         - name: unified-api
           image: {{ include "platform.firstPartyImage" (dict "image" .Values.unifiedApi.image "root" $) | quote }}
@@ -65,18 +228,6 @@ spec:
               value: /app/unified_api/litellm_config.yaml
             - name: ADMIN_ALLOWLIST_PATH
               value: /etc/unified-api/allowlist.yaml
-            - name: PGUSER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.databaseCredential" (dict "root" . "user" "platform") }}
-                  key: username
-            - name: PGPASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.databaseCredential" (dict "root" . "user" "platform") }}
-                  key: password
-            - name: DATABASE_URL
-              value: "postgresql://$(PGUSER):$(PGPASSWORD)@{{ include "platform.databaseDNS" . }}:{{ .Values.database.port }}/platform?sslmode=verify-full&sslrootcert=/etc/db-trust/ca.crt"
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -95,9 +246,6 @@ spec:
               mountPath: /app/unified_api/litellm_config.yaml
               subPath: litellm_config.yaml
               readOnly: true
-            - name: db-trust
-              mountPath: /etc/db-trust
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
@@ -113,6 +261,28 @@ spec:
             items:
               - key: {{ include "platform.databaseCAKey" . }}
                 path: ca.crt
+        {{- if .Values.dbMigrator.enabled }}
+        {{- include "platform.rustfsTrustVolume" . | nindent 8 }}
+        - name: backup-scratch
+          emptyDir:
+            sizeLimit: {{ .Values.dbMigrator.scratchSizeLimit | quote }}
+        - name: migrator-tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.dbMigrator.firstRunRestore.enabled }}
+        - name: restore-bundle
+          persistentVolumeClaim:
+            claimName: {{ .Values.dbMigrator.firstRunRestore.bundle.existingClaim | quote }}
+            readOnly: true
+        - name: restore-trust
+          configMap:
+            name: {{ include "platform.resourceName" (dict "root" . "component" "db-restore-trust") }}
+            defaultMode: 0444
+        - name: restore-tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        {{- end }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

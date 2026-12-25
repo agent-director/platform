@@ -36,6 +36,9 @@ def render_chart(
         chart_dir,
         "--namespace",
         "ingress-tests",
+        # The chart needs a backup recipient to render.
+        "--values",
+        f"{chart_dir}/ci/test-recipient-values.yaml",
     ]
     for key, value in (values or {}).items():
         rendered = str(value).lower() if isinstance(value, bool) else str(value)
@@ -310,7 +313,10 @@ def test_tailscale_disabled(chart_dir: str) -> None:
 def test_disabled_backend_has_no_caddy_egress(
     chart_dir: str, component: str, port: int
 ) -> None:
-    rendered = render_chart(chart_dir, {f"{component}.enabled": False})
+    # The migrator is unified-api's initContainer, so it cannot stay enabled without it.
+    rendered = render_chart(
+        chart_dir, {f"{component}.enabled": False, "dbMigrator.enabled": False}
+    )
     egress = find_manifest(
         rendered, "NetworkPolicy", f"{RELEASE_NAME}-tailscale-egress"
     )

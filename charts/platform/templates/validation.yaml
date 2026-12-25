@@ -4,11 +4,34 @@
 {{- if and .Values.workers.enabled (not (or .Values.temporal.enabled .Values.temporalDev.enabled)) }}
 {{- fail "workers.enabled requires one Temporal profile: set temporal.enabled=true or temporalDev.enabled=true" }}
 {{- end }}
+{{- if ne (len (uniq (list .Values.database.appUser .Values.database.probeUser .Values.database.substrateUser))) 3 }}
+{{- fail "database.appUser, database.probeUser and database.substrateUser must be pairwise distinct" }}
+{{- end }}
+{{- if .Values.dbMigrator.enabled }}
+{{- if ne (int .Values.unifiedApi.replicaCount) 1 }}
+{{- fail "dbMigrator.enabled requires unifiedApi.replicaCount=1: the migrator is an initContainer of a Recreate Deployment" }}
+{{- end }}
+{{- if not .Values.unifiedApi.enabled }}
+{{- fail "dbMigrator.enabled requires unifiedApi.enabled=true: the migrator is unified-api's initContainer, and workers stay gated until it runs" }}
+{{- end }}
+{{- if not .Values.rustfs.enabled }}
+{{- fail "dbMigrator.enabled requires rustfs.enabled=true: pre-migration dumps are uploaded to RustFS" }}
+{{- end }}
+{{- if gt (add (int .Values.dbMigrator.lockTimeoutSeconds) (int .Values.dbMigrator.dumpBudgetSeconds)) 420 }}
+{{- fail "dbMigrator.lockTimeoutSeconds + dbMigrator.dumpBudgetSeconds must not exceed 420 so DDL keeps headroom under the deploy wait; the dump budget is one deadline for the whole backup, upload included" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.dbMigrator.firstRunRestore.enabled (not .Values.dbMigrator.enabled) }}
+{{- fail "dbMigrator.firstRunRestore.enabled requires dbMigrator.enabled=true: the restore is an initContainer that runs after db-migrate" }}
+{{- end }}
+{{- if and .Values.rustfs.enabled (eq .Values.rustfs.dbBackupBucket .Values.rustfs.snapshotBucket) }}
+{{- fail "rustfs.dbBackupBucket must differ from rustfs.snapshotBucket" }}
+{{- end }}
 {{- if .Values.temporal.enabled }}
 {{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. */}}
 {{- $platformName := include "platform.fullname" . }}
 {{- $temporalName := include "platform.temporalFullname" . }}
-{{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-netpol" "temporal-schema" "unified-api" "unified-api-ingress" "workers" "workers-netpol" }}
+{{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "db-backup-policy" "db-backup-writer" "db-restore-trust" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "rustfs-tls" "rustfs-trust" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-netpol" "temporal-schema" "unified-api" "unified-api-ingress" "workers" "workers-netpol" }}
 {{- $temporalSuffixes := list "config" "dynamic-config" "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" }}
 {{- range $component := $platformComponents }}
 {{- range $suffix := $temporalSuffixes }}

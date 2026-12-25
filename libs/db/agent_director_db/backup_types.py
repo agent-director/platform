@@ -1,0 +1,79 @@
+"""Dependency-free backup contracts used by the runner and the CLI."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+DEFAULT_DUMP_TIMEOUT_S = 600.0
+
+
+@dataclass(frozen=True)
+class BackupReceipt:
+    """Proof that a pre-migration dump was verified, encrypted and uploaded."""
+
+    key: str
+    cipher_sha256: str
+    plain_sha256: str
+    recipient_fingerprints: tuple[str, ...]
+
+
+class BackupHook(Protocol):
+    """Called once before pending revisions are applied to a managed schema."""
+
+    def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt | None: ...
+
+
+class BackupError(Exception):
+    """A backup step failed; the migration aborts before any DDL."""
+
+
+class BackupConfigError(BackupError):
+    """A backup setting is invalid. Messages name the variable, never its value."""
+
+
+class BackupNotConfigured(BackupConfigError):
+    """A required backup setting is absent."""
+
+    def __init__(self, variable: str) -> None:
+        super().__init__(f"{variable} is required for the pre-migration backup")
+        self.variable = variable
+
+
+class BackupPreflightError(BackupError):
+    """The environment cannot produce a usable dump."""
+
+
+class BackupVerificationError(BackupError):
+    """The dump failed or did not pass the table-of-contents check."""
+
+
+class BackupTimeoutError(BackupError):
+    """``pg_dump`` or ``pg_restore --list`` exceeded the dump budget."""
+
+
+class BackupUploadError(BackupError):
+    """The object store did not confirm a byte-identical upload."""
+
+
+class NoBackupConfigured:
+    """Refuses every upgrade that needs a backup, failing closed."""
+
+    def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt | None:
+        raise RuntimeError(
+            "no pre-migration backup is configured; refusing to migrate "
+            f"{from_rev} to {to_rev}"
+        )
+
+
+class LazyBackupHook:
+    """Builds the real hook only when a backup is actually needed.
+
+    ``UP_TO_DATE`` and ``FRESH_INSTALL`` runs never call ``before_upgrade``, so
+    they never import the operational packages or read the backup settings.
+    """
+
+    def __init__(self, factory: Callable[[], BackupHook]) -> None:
+        self._factory = factory
+
+    def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt | None:
+        return self._factory().before_upgrade(from_rev, to_rev)

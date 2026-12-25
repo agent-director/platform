@@ -290,6 +290,7 @@ def test_updater_callers_stage_selected_output_sets() -> None:
             "github.com/mholt/caddy-ratelimit",
             1,
         ),
+        ("images/db-migrator/Dockerfile", "python", 1),
         ("images/vikunja/Dockerfile", "go-vikunja/vikunja", 1),
         ("images/mcp-server/Dockerfile", "python", 1),
         ("images/platform-worker/Dockerfile", "python", 1),

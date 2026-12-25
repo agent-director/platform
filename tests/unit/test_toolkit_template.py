@@ -389,6 +389,8 @@ def rendered_kind_profile(chart_dir: str, release: str, namespace: str) -> list[
             namespace,
             "--values",
             str(chart / "values-kind.yaml"),
+            "--values",
+            str(chart / "ci" / "test-recipient-values.yaml"),
         ],
         capture_output=True,
         text=True,

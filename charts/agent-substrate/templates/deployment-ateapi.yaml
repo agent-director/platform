@@ -20,6 +20,9 @@ spec:
         {{- if $tlsChecksum }}
         checksum/tls: {{ $tlsChecksum }}
         {{- end }}
+        {{- with include "agent-substrate.rustfsChecksum" . }}
+        checksum/rustfs: {{ . }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -95,7 +98,10 @@ spec:
         - name: ATE_STORAGE_BACKEND
           value: "s3"
         - name: AWS_ENDPOINT_URL_S3
-          value: {{ printf "http://%s.%s.svc.cluster.local:%v" (.Values.rustfs.host | default "rustfs") .Values.platformNamespace (.Values.rustfs.port | default 9000) | quote }}
+          value: {{ printf "https://%s.%s.svc.cluster.local:%v" (.Values.rustfs.host | default "rustfs") .Values.platformNamespace (.Values.rustfs.port | default 9000) | quote }}
+        # The AWS SDK for Go honours AWS_CA_BUNDLE and adds it to the system roots, so only the S3 client trusts it.
+        - name: AWS_CA_BUNDLE
+          value: /etc/rustfs-ca/ca.crt
         - name: AWS_ACCESS_KEY_ID
           valueFrom:
             secretKeyRef:
@@ -113,6 +119,9 @@ spec:
         volumeMounts:
         - name: objectstore-plugin
           mountPath: /run/objectstore-plugin
+        - name: rustfs-trust
+          mountPath: /etc/rustfs-ca
+          readOnly: true
       containers:
       - name: ateapi
         image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag | default .Values.global.image.tag | default $.Chart.AppVersion }}"
@@ -249,7 +258,13 @@ spec:
           configMap:
             name: {{ .Values.database.trustConfigMap | quote }}
             items:
-              - key: {{ .Values.database.trustKey | quote }}
+              - key: {{ .Values.database.trustKey | default (include "agent-substrate.caKey" .) | quote }}
+                path: ca.crt
+        - name: rustfs-trust
+          configMap:
+            name: {{ .Values.rustfs.trustConfigMap | quote }}
+            items:
+              - key: {{ .Values.rustfs.trustKey | default (include "agent-substrate.caKey" .) | quote }}
                 path: ca.crt
         - name: objectstore-plugin
           emptyDir:

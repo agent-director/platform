@@ -1,15 +1,18 @@
 """Independent rendered contracts; these tests never deploy or run containers."""
 
+import ast
 import base64
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+import threading
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import Any, TypedDict, Unpack, override
 from urllib.parse import urlparse
 
 import pytest
@@ -34,6 +37,11 @@ class HelmOptions(TypedDict, total=False):
     values_files: Sequence[Path]
     release: str
     namespace: str
+    without_recipients: bool
+    kubeconfig: Path
+
+
+RECIPIENT_VALUES = Path("ci") / "test-recipient-values.yaml"
 
 
 def helm_template(
@@ -49,6 +57,11 @@ def helm_template(
         "--namespace",
         options.get("namespace", NAMESPACE),
     ]
+    # The platform chart refuses to render without a backup recipient; its public test recipient comes first
+    # so every other values file and --set can still override it.
+    recipients = chart / RECIPIENT_VALUES
+    if recipients.is_file() and not options.get("without_recipients"):
+        command.extend(["--values", str(recipients)])
     for values_file in options.get("values_files", ()):
         command.extend(["--values", str(values_file)])
     for key, value in (settings or {}).items():
@@ -63,6 +76,10 @@ def helm_template(
         command.extend(["--set-string", f"{key}={text}"])
     for key, data in options.get("json_settings", {}).items():
         command.extend(["--set-json", f"{key}={json.dumps(data)}"])
+    # Only a server-side dry run answers the templates' lookup calls.
+    if kubeconfig := options.get("kubeconfig"):
+        command.extend(["--dry-run=server", "--disable-openapi-validation"])
+        command.extend(["--kubeconfig", str(kubeconfig)])
     return subprocess.run(command, text=True, capture_output=True, check=False)
 
 
@@ -257,7 +274,7 @@ def test_temporal_config_uses_sql_datastores_with_password_command(
     assert "driver: sql" not in rendered_config
 
 
-POD_KINDS = ("Deployment", "Job")
+POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod")
 TEMPORAL_ROLES = ("frontend", "history", "matching", "worker")
 TEMPORAL_LABELS = {
     "app.kubernetes.io/name": "temporal",
@@ -285,9 +302,20 @@ def workload(component: str) -> str:
 
 
 def pod_templates(documents: list[Manifest]) -> dict[str, Manifest]:
-    """Pod templates of every Deployment and Job, keyed by workload name."""
+    """Pod templates of every workload kind the chart can render, keyed by workload name.
+
+    A bare ``Pod`` is its own template and a ``CronJob``'s lives under ``jobTemplate``.
+    """
+
+    def template(document: Manifest) -> Manifest:
+        if document["kind"] == "Pod":
+            return {"metadata": document["metadata"], "spec": document["spec"]}
+        if document["kind"] == "CronJob":
+            return document["spec"]["jobTemplate"]["spec"]["template"]
+        return document["spec"]["template"]
+
     return {
-        document["metadata"]["name"]: document["spec"]["template"]
+        document["metadata"]["name"]: template(document)
         for document in documents
         if document["kind"] in POD_KINDS
     }
@@ -1308,6 +1336,7 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
         PLATFORM,
         {
             "rustfs.enabled": False,
+            "dbMigrator.enabled": False,
             "rustfs.snapshotBucket": "",
             "rustfs.bucketInit.region": "eu-west-1",
         },
@@ -1631,14 +1660,16 @@ def test_substrate_service_tls_database_and_policy_alignment(chart_dir: str) -> 
     )
     assert plugin_volume["emptyDir"] == {"medium": "Memory", "sizeLimit": "1Mi"}
     assert objectstore_plugin["volumeMounts"] == [
-        {"name": "objectstore-plugin", "mountPath": "/run/objectstore-plugin"}
+        {"name": "objectstore-plugin", "mountPath": "/run/objectstore-plugin"},
+        {"name": "rustfs-trust", "mountPath": "/etc/rustfs-ca", "readOnly": True},
     ]
     plugin_env = environment(objectstore_plugin)
     assert plugin_env["ATE_STORAGE_BACKEND"] == "s3"
     assert (
         plugin_env["AWS_ENDPOINT_URL_S3"]
-        == "http://raven-platform-rustfs.backing.svc.cluster.local:9195"
+        == "https://raven-platform-rustfs.backing.svc.cluster.local:9195"
     )
+    assert plugin_env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
     assert plugin_env["AWS_ACCESS_KEY_ID"] == {
         "secretKeyRef": {"name": "platform-rustfs-auth", "key": "accessKey"}
     }
@@ -1965,8 +1996,10 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
     assert env["AWS_EC2_METADATA_DISABLED"] == "true"
     assert env["AWS_REGION"] == "us-east-1"
     assert env["AWS_ENDPOINT_URL"] == (
-        f"http://{RELEASE}-platform-rustfs.{NAMESPACE}.svc.cluster.local:9000"
+        f"https://{RELEASE}-platform-rustfs.{NAMESPACE}.svc.cluster.local:9000"
     )
+    assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
+    assert env["DB_BACKUP_BUCKET"] == "platform-db-backups"
     assert env["HOME"] == "/tmp"
     assert env["AWS_ACCESS_KEY_ID"] == {
         "secretKeyRef": {
@@ -1994,7 +2027,7 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
     assert custom_env["BUCKET"] == "custom-snaps"
     assert (
         custom_env["AWS_ENDPOINT_URL"]
-        == f"http://custom-plat-rustfs.{NAMESPACE}.svc.cluster.local:9199"
+        == f"https://custom-plat-rustfs.{NAMESPACE}.svc.cluster.local:9199"
     )
     assert custom_env["AWS_ACCESS_KEY_ID"] == {
         "secretKeyRef": {"name": "custom-plat-rustfs-auth", "key": "accessKey"}
@@ -2021,7 +2054,9 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
 
 
 def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None:
-    documents = render(Path(chart_dir), {"rustfs.enabled": False})
+    documents = render(
+        Path(chart_dir), {"rustfs.enabled": False, "dbMigrator.enabled": False}
+    )
     jobs = [
         doc
         for doc in documents
@@ -2280,6 +2315,43 @@ def test_substrate_otel_guards_fail_fast(
     assert error in captured.value.stderr
 
 
+def substrate_trust_keys(documents: list[Manifest]) -> dict[str, str]:
+    """The ConfigMap key that each CA volume of ateapi mounts as ca.crt."""
+    pod = resource(documents, "Deployment", "raven-agent-substrate-ateapi")["spec"][
+        "template"
+    ]["spec"]
+    keys: dict[str, str] = {}
+    for volume in pod["volumes"]:
+        if volume["name"] in {"db-trust", "rustfs-trust"}:
+            (item,) = volume["configMap"]["items"]
+            assert item["path"] == "ca.crt"
+            keys[volume["name"]] = item["key"]
+    return keys
+
+
+@pytest.mark.parametrize("openshift", [False, True])
+def test_substrate_trust_keys_follow_the_tls_mode_unless_set(
+    chart_dir: str, openshift: bool
+) -> None:
+    substrate = chart_path(chart_dir, SUBSTRATE)
+    settings: dict[str, Setting] = {}
+    if openshift:
+        settings = {
+            "global.tls.useOcpServingCert": True,
+            "tls.existingBundleSecret": "custom-bundle",
+        }
+    derived = "service-ca.crt" if openshift else "ca.crt"
+    assert substrate_trust_keys(render(substrate, settings)) == {
+        "db-trust": derived,
+        "rustfs-trust": derived,
+    }
+    explicit = {**settings, "database.trustKey": "db.pem", "rustfs.trustKey": "s3.pem"}
+    assert substrate_trust_keys(render(substrate, explicit)) == {
+        "db-trust": "db.pem",
+        "rustfs-trust": "s3.pem",
+    }
+
+
 def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
     substrate = Path(chart_dir).parent / "agent-substrate"
     documents = render(
@@ -2336,6 +2408,10 @@ def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
             if vol["name"] == "tls"
         )
         assert tls_volume["secret"]["secretName"] == "custom-bundle"
+    assert substrate_trust_keys(documents) == {
+        "db-trust": "service-ca.crt",
+        "rustfs-trust": "service-ca.crt",
+    }
 
     api_annotations = resource(documents, "Deployment", "raven-agent-substrate-ateapi")[
         "spec"
@@ -2558,6 +2634,7 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
         ),
         ({"podAnnotations.checksum/config": "override"}, "/podAnnotations"),
         ({"podAnnotations.checksum/tls": "override"}, "/podAnnotations"),
+        ({"podAnnotations.checksum/rustfs": "override"}, "/podAnnotations"),
     ],
 )
 def test_substrate_validation_negative_guards(
@@ -2590,3 +2667,1409 @@ def test_substrate_validation_rejects_ate_system_namespace(chart_dir: str) -> No
     with pytest.raises(subprocess.CalledProcessError) as captured:
         render(substrate, namespace="ate-system")
     assert "DEPLOYMENT REJECTED (Security Constraint)" in captured.value.stderr
+
+
+# --- Schema migrator, database roles, backup bucket and RustFS TLS -------------------------------
+
+OWNER_CREDENTIAL = f"platform.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+APP_CREDENTIAL = f"platform-app.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+PROBE_CREDENTIAL = f"platform-probe.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+ROOT_SECRET = f"{FULLNAME}-rustfs-auth"
+WRITER_SECRET = f"{FULLNAME}-db-backup-writer"
+RUSTFS_TRUST = f"{FULLNAME}-rustfs-trust"
+BACKUP_POLICY = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": ["s3:PutObject"],
+            "Resource": ["arn:aws:s3:::platform-db-backups/*"],
+        }
+    ],
+}
+VALID_RECIPIENT = "age1t86j3wmmy2wg58mefkh9uewej0qd544edmkhnvr8h63m8t8hp90s6uelwt"
+
+
+def unified_api_pod(documents: list[Manifest]) -> Manifest:
+    return resource(documents, "Deployment", workload("unified-api"))["spec"]
+
+
+def secret_names_referenced(container: Manifest) -> set[str]:
+    names = {
+        entry["valueFrom"]["secretKeyRef"]["name"]
+        for entry in container.get("env", EMPTY_ITEMS)
+        if "secretKeyRef" in entry.get("valueFrom", {})
+    }
+    names |= {
+        entry["secretRef"]["name"] for entry in container.get("envFrom", EMPTY_ITEMS)
+    }
+    return names
+
+
+def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    assert users["platform_app"] == [] and users["platform_probe"] == []
+    # deploy.sh and the kind tests pick the substrate user by exclusion; render order must not matter.
+    known = {"platform", "langfuse", "temporal", "platform_app", "platform_probe"}
+    assert [user for user in users if user not in known] == ["agent_substrate"]
+    custom = render(
+        Path(chart_dir),
+        {"database.appUser": "svc_app", "database.probeUser": "svc_probe"},
+    )
+    custom_users = resource(custom, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    assert {"svc_app", "svc_probe"} <= set(custom_users)
+    assert "platform_app" not in custom_users
+
+
+def runtime_role_slots() -> list[tuple[str, str]]:
+    """``(env_key, default)`` of every ``RUNTIME_ROLES`` entry, read without importing."""
+    source = (
+        Path(__file__).absolute().parents[2]
+        / "libs/db/agent_director_db/migrations/helpers.py"
+    )
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    strings = {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+
+    def text(node: ast.expr) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        assert isinstance(node, ast.Name), ast.dump(node)
+        return strings[node.id]
+
+    entries = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "RUNTIME_ROLES"
+        and isinstance(node.value, ast.Tuple)
+    ]
+    assert len(entries) == 1
+    slots = []
+    for call in entries[0].elts:
+        assert isinstance(call, ast.Call) and len(call.args) == 3
+        slots.append((text(call.args[1]), text(call.args[2])))
+    return slots
+
+
+def test_every_runtime_role_is_rendered_on_the_migrator_and_is_a_database_user(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    pod = unified_api_pod(documents)["template"]["spec"]
+    env = environment(
+        next(item for item in pod["initContainers"] if item["name"] == "db-migrate")
+    )
+    slots = runtime_role_slots()
+    assert slots
+    for env_key, default in slots:
+        assert env[env_key] == default
+        assert default in users
+
+
+def test_unified_api_runs_the_migrator_as_a_recreate_initcontainer(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    deployment = resource(documents, "Deployment", workload("unified-api"))
+    assert deployment["spec"]["strategy"]["type"] == "Recreate"
+    pod = deployment["spec"]["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == ["db-migrate"]
+    migrator = pod["initContainers"][0]
+    main = pod["containers"][0]
+    assert migrator["image"].startswith("ghcr.io/agent-director/db-migrator:")
+    assert migrator["args"] == [
+        "upgrade",
+        "--lock-timeout",
+        "120",
+        "--dump-timeout",
+        "180",
+    ]
+    assert migrator["securityContext"] == main["securityContext"]
+    env = environment(migrator)
+    assert env["PGHOST"] == f"{RELEASE}-db.{NAMESPACE}.svc.cluster.local"
+    assert env["PGDATABASE"] == "platform"
+    assert env["PGSSLMODE"] == "verify-full"
+    assert env["PGCHANNELBINDING"] == "require"
+    assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
+    assert env["PGUSER"]["secretKeyRef"]["name"] == OWNER_CREDENTIAL
+    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == OWNER_CREDENTIAL
+    assert env["PLATFORM_APP_ROLE"] == "platform_app"
+    assert env["PLATFORM_PROBE_ROLE"] == "platform_probe"
+    assert env["DB_BACKUP_S3_ENDPOINT"] == (
+        f"https://{FULLNAME}-rustfs.{NAMESPACE}.svc.cluster.local:9000"
+    )
+    assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
+    assert env["DB_BACKUP_AGE_RECIPIENTS"] == VALID_RECIPIENT
+    assert env["DB_BACKUP_BUCKET"] == "platform-db-backups"
+    assert env["DB_BACKUP_SCRATCH_DIR"] == "/backup"
+    assert env["DB_BACKUP_SCRATCH_LIMIT_BYTES"] == str(2 * 1024**3)
+    assert env["DB_BACKUP_REUSE_POD_RECEIPT"] == "1"
+    assert env["AWS_REGION"] == "us-east-1"
+    # The migrator holds only the PutObject-only writer key, never the RustFS root key.
+    assert secret_names_referenced(migrator) == {OWNER_CREDENTIAL, WRITER_SECRET}
+    mounts = {mount["name"]: mount for mount in migrator["volumeMounts"]}
+    assert set(mounts) == {"db-trust", "rustfs-trust", "backup-scratch", "migrator-tmp"}
+    assert mounts["db-trust"]["readOnly"] and mounts["rustfs-trust"]["readOnly"]
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["backup-scratch"]["emptyDir"]["sizeLimit"] == "2Gi"
+    assert volumes["rustfs-trust"]["configMap"]["name"] == RUSTFS_TRUST
+    assert "db-trust" in volumes
+    assert not any("$(PGPASSWORD)" in str(value) for value in env.values())
+
+
+def test_unified_api_main_container_holds_no_database_or_rustfs_credential(
+    chart_dir: str,
+) -> None:
+    """1.2/1.3 adds the app credential here when the API opens sessions, and rewrites this test."""
+    documents = render(Path(chart_dir))
+    pod = unified_api_pod(documents)["template"]["spec"]
+    main = pod["containers"][0]
+    names = set(environment(main))
+    assert not [
+        name
+        for name in names
+        if name.startswith(("PG", "AWS_", "DB_BACKUP_")) or name == "DATABASE_URL"
+    ]
+    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL} & (
+        secret_names_referenced(main)
+    )
+    assert not {ROOT_SECRET, WRITER_SECRET} & secret_names_referenced(main)
+    assert {mount["name"] for mount in main["volumeMounts"]} == {
+        "tmp",
+        "admin-allowlist",
+        "litellm-config",
+    }
+    assert not pod.get("shareProcessNamespace")
+    assert not any("$(PGPASSWORD)" in str(entry) for entry in main.get("env", ()))
+
+
+def containers_referencing(documents: list[Manifest], secret: str) -> set[str]:
+    """``<workload>/<container>`` of every container that reads ``secret``.
+
+    A container reads it through ``env``, ``envFrom`` or any other field that
+    names it, or through a mount of a volume (a ``secret`` or a ``projected``
+    source) that names it. A volume that names it and that no container mounts
+    is reported as ``<workload>/volume:<name>``.
+    """
+    found: set[str] = set()
+    for name, template in pod_templates(documents).items():
+        spec = template["spec"]
+        volumes = {
+            volume["name"]
+            for volume in spec.get("volumes", EMPTY_ITEMS)
+            if secret in json.dumps(volume)
+        }
+        mounted: set[str] = set()
+        for container in pod_containers(template):
+            mounts = {mount["name"] for mount in container.get("volumeMounts", ())}
+            if secret in json.dumps(
+                {key: value for key, value in container.items() if key != "name"}
+            ) or (mounts & volumes):
+                found.add(f"{name}/{container['name']}")
+            mounted |= mounts
+        found |= {f"{name}/volume:{volume}" for volume in volumes - mounted}
+    return found
+
+
+def test_no_rendered_workload_references_the_app_credential(chart_dir: str) -> None:
+    profiles: tuple[dict[str, bool], ...] = (
+        dict[str, bool](),
+        {"global.tls.useOcpServingCert": True},
+    )
+    for profile in profiles:
+        documents = render(Path(chart_dir), profile)
+        assert containers_referencing(documents, APP_CREDENTIAL) == set()
+    # Operator-run export/import pods read the credential; the Secret itself is Zalando's.
+    assert f"{RELEASE}-db" in APP_CREDENTIAL
+    # Only the first-run restore, and only when it is switched on, holds it.
+    for kind_profile in (False, True):
+        restoring = render_restore(chart_dir, kind=kind_profile)
+        assert containers_referencing(restoring, APP_CREDENTIAL) == {
+            f"{workload('unified-api')}/db-first-run-restore"
+        }, kind_profile
+
+
+def test_the_credential_check_sees_secret_and_projected_volumes(
+    chart_dir: str,
+) -> None:
+    documents = render_restore(chart_dir)
+    pod = unified_api_pod(documents)["template"]["spec"]
+    main = pod["containers"][0]
+    expected = f"{workload('unified-api')}/db-first-run-restore"
+    projected = {
+        "name": "planted-projected",
+        "projected": {"sources": [{"secret": {"name": APP_CREDENTIAL}}]},
+    }
+    planted = {"name": "planted", "secret": {"secretName": APP_CREDENTIAL}}
+    pod["volumes"] += [planted, projected]
+    assert containers_referencing(documents, APP_CREDENTIAL) == {
+        expected,
+        f"{workload('unified-api')}/volume:planted",
+        f"{workload('unified-api')}/volume:planted-projected",
+    }
+    main["volumeMounts"] += [{"name": "planted", "mountPath": "/planted"}]
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+    main["volumeMounts"].pop()
+    main["volumeMounts"].append({"name": "planted-projected", "mountPath": "/p"})
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+    main["volumeMounts"].pop()
+    main["env"] = [
+        {
+            "name": "X",
+            "valueFrom": {"secretKeyRef": {"name": APP_CREDENTIAL, "key": "k"}},
+        }
+    ]
+    assert f"{workload('unified-api')}/unified-api" in containers_referencing(
+        documents, APP_CREDENTIAL
+    )
+
+
+def test_every_workload_kind_is_a_pod_template_source() -> None:
+    meta = {"name": "w"}
+    pod_spec = {"containers": [{"name": "c"}]}
+    documents: list[Manifest] = [
+        {
+            "kind": "StatefulSet",
+            "metadata": {"name": "s"},
+            "spec": {"template": {"spec": pod_spec}},
+        },
+        {
+            "kind": "DaemonSet",
+            "metadata": {"name": "d"},
+            "spec": {"template": {"spec": pod_spec}},
+        },
+        {
+            "kind": "CronJob",
+            "metadata": {"name": "c"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec": pod_spec}}}},
+        },
+        {"kind": "Pod", "metadata": meta, "spec": pod_spec},
+    ]
+    assert set(pod_templates(documents)) == {"s", "d", "c", "w"}
+
+
+# --- First-run records restore -------------------------------------------------------------------
+
+RESTORE_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl "
+    "signer@example"
+)
+OTHER_RESTORE_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGdxhPAbq2bKWxC5nqQ0xkwE9OZXhM6RiiYKvwZnLxhB"
+)
+RESTORE_TRUST = f"{FULLNAME}-db-restore-trust"
+RESTORE_CLAIM = "records-bundle"
+RESTORE_HASH = "0123456789abcdef" * 4
+RESTORE_MANIFEST_HASH = "fedcba9876543210" * 4
+RESTORE = "dbMigrator.firstRunRestore"
+
+
+def restore_settings(
+    extra: Mapping[str, Setting] | None = None,
+) -> dict[str, Setting]:
+    return {
+        f"{RESTORE}.enabled": True,
+        f"{RESTORE}.bundle.existingClaim": RESTORE_CLAIM,
+        **(extra or {}),
+    }
+
+
+def restore_strings(strings: Mapping[str, str] | None = None) -> dict[str, str]:
+    """String values of an enabled restore: the pinned manifest digest, then ``strings``."""
+    return {f"{RESTORE}.bundleManifestSha256": RESTORE_MANIFEST_HASH, **(strings or {})}
+
+
+def render_restore(
+    chart_dir: str,
+    extra: Mapping[str, Setting] | None = None,
+    keys: Sequence[str] | None = None,
+    strings: Mapping[str, str] | None = None,
+    kind: bool = False,
+) -> list[Manifest]:
+    chosen = [RESTORE_KEY] if keys is None else list(keys)
+    chart = Path(chart_dir)
+    return render(
+        chart,
+        restore_settings(extra),
+        string_settings_pos=restore_strings(strings),
+        json_settings={f"{RESTORE}.trustedKeys": chosen},
+        values_files=[chart / "values-kind.yaml"] if kind else [],
+    )
+
+
+def restore_container(documents: list[Manifest]) -> Manifest:
+    pod = unified_api_pod(documents)["template"]["spec"]
+    return next(
+        item for item in pod["initContainers"] if item["name"] == "db-first-run-restore"
+    )
+
+
+def test_the_default_render_has_no_first_run_restore(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == ["db-migrate"]
+    assert {volume["name"] for volume in pod["volumes"]}.isdisjoint(
+        {"restore-bundle", "restore-trust", "restore-tmp"}
+    )
+    assert RESTORE_TRUST not in names_of(documents, "ConfigMap")
+    assert "first-run-restore" not in yaml.safe_dump(documents)
+
+
+def test_an_enabled_first_run_restore_runs_after_the_migrator_with_the_app_credential(
+    chart_dir: str,
+) -> None:
+    documents = render_restore(chart_dir)
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == [
+        "db-migrate",
+        "db-first-run-restore",
+    ]
+    migrator, restore = pod["initContainers"]
+    main = pod["containers"][0]
+    assert restore["image"] == migrator["image"]
+    assert restore["imagePullPolicy"] == migrator["imagePullPolicy"]
+    assert restore["resources"] == migrator["resources"]
+    assert restore["args"] == [
+        "first-run-restore",
+        "--source",
+        "/restore/bundle.tar.gz",
+        "--trusted-keys",
+        "/etc/db-restore-trust/trusted_keys",
+        "--bundle-manifest-sha256",
+        RESTORE_MANIFEST_HASH,
+        "--source-root",
+        "/restore",
+    ]
+    assert restore["securityContext"] == {
+        "runAsNonRoot": True,
+        "readOnlyRootFilesystem": True,
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert not pod.get("shareProcessNamespace")
+
+    env = environment(restore)
+    assert set(env) == {
+        "PGHOST",
+        "PGPORT",
+        "PGDATABASE",
+        "PGSSLMODE",
+        "PGCHANNELBINDING",
+        "PGSSLROOTCERT",
+        "PGUSER",
+        "PGPASSWORD",
+        "HOME",
+        "TMPDIR",
+    }
+    for name in ("PGHOST", "PGPORT", "PGDATABASE", "PGSSLMODE", "PGCHANNELBINDING"):
+        assert env[name] == environment(migrator)[name]
+    assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
+    assert env["PGUSER"]["secretKeyRef"] == {"name": APP_CREDENTIAL, "key": "username"}
+    assert env["PGPASSWORD"]["secretKeyRef"] == {
+        "name": APP_CREDENTIAL,
+        "key": "password",
+    }
+    assert secret_names_referenced(restore) == {APP_CREDENTIAL}
+    assert "envFrom" not in restore
+    assert secret_names_referenced(migrator) == {OWNER_CREDENTIAL, WRITER_SECRET}
+    assert "firstRunRestore" not in str(environment(migrator))
+
+    mounts = {mount["name"]: mount for mount in restore["volumeMounts"]}
+    assert set(mounts) == {
+        "db-trust",
+        "restore-bundle",
+        "restore-trust",
+        "restore-tmp",
+    }
+    assert mounts["restore-bundle"]["mountPath"] == "/restore"
+    assert mounts["restore-trust"]["mountPath"] == "/etc/db-restore-trust"
+    for name in ("db-trust", "restore-bundle", "restore-trust"):
+        assert mounts[name]["readOnly"] is True, name
+    assert "readOnly" not in mounts["restore-tmp"]
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["restore-tmp"] == {
+        "name": "restore-tmp",
+        "emptyDir": {"sizeLimit": "16Mi"},
+    }
+    # No writable volume is shared with db-migrate: only the public CA is common to both.
+    shared = {mount["name"] for mount in restore["volumeMounts"]} & {
+        mount["name"] for mount in migrator["volumeMounts"]
+    }
+    assert shared == {"db-trust"}
+    assert volumes["restore-bundle"]["persistentVolumeClaim"] == {
+        "claimName": RESTORE_CLAIM,
+        "readOnly": True,
+    }
+    assert volumes["restore-trust"]["configMap"] == {
+        "name": RESTORE_TRUST,
+        "defaultMode": 0o444,
+    }
+
+    trust = resource(documents, "ConfigMap", RESTORE_TRUST)
+    assert trust["data"] == {"trusted_keys": f"{RESTORE_KEY}\n"}
+    # Nothing else in the pod changes: the main container still has no database or storage credential.
+    assert not [
+        name
+        for name in environment(main)
+        if name.startswith(("PG", "AWS_", "DB_BACKUP_"))
+    ]
+    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL, WRITER_SECRET} & (
+        secret_names_referenced(main)
+    )
+    assert {mount["name"] for mount in main["volumeMounts"]} == {
+        "tmp",
+        "admin-allowlist",
+        "litellm-config",
+    }
+    # The restore reaches only the database, which the pod's egress already allows.
+    defaults = render(Path(chart_dir))
+    assert [d for d in documents if d["kind"] == "NetworkPolicy"] == [
+        d for d in defaults if d["kind"] == "NetworkPolicy"
+    ]
+
+
+def test_the_trusted_keys_configmap_lists_every_key_in_order(chart_dir: str) -> None:
+    documents = render_restore(chart_dir, keys=[RESTORE_KEY, OTHER_RESTORE_KEY])
+    trust = resource(documents, "ConfigMap", RESTORE_TRUST)
+    assert trust["data"]["trusted_keys"] == f"{RESTORE_KEY}\n{OTHER_RESTORE_KEY}\n"
+
+
+def test_the_role_grants_hash_and_path_reach_the_args_only_when_set(
+    chart_dir: str,
+) -> None:
+    plain = restore_container(render_restore(chart_dir))
+    assert "--role-grants-sha256" not in plain["args"]
+    hashed = restore_container(
+        render_restore(
+            chart_dir,
+            {f"{RESTORE}.bundle.path": "signed/dir"},
+            strings={f"{RESTORE}.roleGrantsSha256": RESTORE_HASH},
+        )
+    )
+    assert hashed["args"] == [
+        "first-run-restore",
+        "--source",
+        "/restore/signed/dir",
+        "--trusted-keys",
+        "/etc/db-restore-trust/trusted_keys",
+        "--bundle-manifest-sha256",
+        RESTORE_MANIFEST_HASH,
+        "--source-root",
+        "/restore",
+        "--role-grants-sha256",
+        RESTORE_HASH,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra", "keys", "fragment"),
+    [
+        ({f"{RESTORE}.bundle.existingClaim": ""}, None, "existingClaim"),
+        ({}, [], "trustedKeys"),
+        ({}, ["ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB"], "trustedKeys"),
+        ({}, [RESTORE_KEY, RESTORE_KEY], "trustedKeys"),
+        ({}, [RESTORE_KEY + "\nssh-ed25519 AAAA"], "trustedKeys"),
+        ({f"{RESTORE}.bundle.path": "../bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "a/../b"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "./bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": "/bundle.tar.gz"}, None, "path"),
+        ({f"{RESTORE}.bundle.path": ""}, None, "path"),
+        ({f"{RESTORE}.bundle.existingClaim": "Records_Bundle"}, None, "existingClaim"),
+    ],
+    ids=[
+        "no-claim",
+        "no-keys",
+        "rsa-key",
+        "duplicate-key",
+        "multiline-key",
+        "parent-first",
+        "parent-middle",
+        "dot-segment",
+        "absolute-path",
+        "empty-path",
+        "bad-claim-name",
+    ],
+)
+def test_first_run_restore_values_are_schema_validated(
+    chart_dir: str,
+    extra: Mapping[str, Setting],
+    keys: Sequence[str] | None,
+    fragment: str,
+) -> None:
+    chosen = [RESTORE_KEY] if keys is None else list(keys)
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(extra),
+        json_settings={f"{RESTORE}.trustedKeys": chosen},
+        string_settings=restore_strings(),
+    )
+    assert SCHEMA_ERROR in error
+    assert fragment in error
+
+
+@pytest.mark.parametrize(
+    "digest", ["ABCDEF" * 10 + "abcd", "ab" * 31, "ab" * 33, "x" * 64]
+)
+def test_the_role_grants_hash_must_be_lowercase_hex_of_full_length(
+    chart_dir: str, digest: str
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(),
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings=restore_strings({f"{RESTORE}.roleGrantsSha256": digest}),
+    )
+    assert SCHEMA_ERROR in error
+    assert "roleGrantsSha256" in error
+
+
+@pytest.mark.parametrize(
+    "digest", ["", "ABCDEF" * 10 + "abcd", "ab" * 31, "ab" * 33, "x" * 64]
+)
+def test_an_enabled_restore_needs_a_full_lowercase_manifest_digest(
+    chart_dir: str, digest: str
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        restore_settings(),
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings={f"{RESTORE}.bundleManifestSha256": digest},
+    )
+    assert SCHEMA_ERROR in error
+    assert "bundleManifestSha256" in error
+
+
+def test_first_run_restore_needs_the_migrator(chart_dir: str) -> None:
+    error = render_error(
+        Path(chart_dir),
+        {**restore_settings(), "dbMigrator.enabled": False},
+        json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
+        string_settings=restore_strings(),
+        without_recipients=True,
+    )
+    assert (
+        "dbMigrator.firstRunRestore.enabled requires dbMigrator.enabled=true" in error
+    )
+
+
+def test_a_disabled_first_run_restore_accepts_empty_claim_and_keys(
+    chart_dir: str,
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        {f"{RESTORE}.enabled": False, f"{RESTORE}.bundle.existingClaim": ""},
+        json_settings={f"{RESTORE}.trustedKeys": []},
+    )
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert [item["name"] for item in pod["initContainers"]] == ["db-migrate"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"unifiedApi.replicaCount": 2},
+        {"unifiedApi.enabled": False},
+        {"rustfs.enabled": False},
+        {"dbMigrator.lockTimeoutSeconds": 300, "dbMigrator.dumpBudgetSeconds": 121},
+        {"rustfs.dbBackupBucket": "substrate-snapshots"},
+    ],
+    ids=["replicas", "no-api", "no-rustfs", "budget-421", "same-bucket"],
+)
+def test_migrator_validation_rules_fail_the_render(
+    chart_dir: str, settings: dict[str, Setting]
+) -> None:
+    result = helm_template(Path(chart_dir), settings)
+    assert result.returncode != 0, result.stdout[:200]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [("2Gi", 2 * 1024**3), ("512Mi", 512 * 1024**2), ("10Gi", 10 * 1024**3)],
+)
+def test_the_scratch_limit_reaches_the_backup_in_bytes(
+    chart_dir: str, limit: str, expected: int
+) -> None:
+    documents = render(Path(chart_dir), {"dbMigrator.scratchSizeLimit": limit})
+    pod = unified_api_pod(documents)["template"]["spec"]
+    migrator = pod["initContainers"][0]
+    assert environment(migrator)["DB_BACKUP_SCRATCH_LIMIT_BYTES"] == str(expected)
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["backup-scratch"]["emptyDir"]["sizeLimit"] == limit
+
+
+def test_the_scratch_and_reuse_variables_stay_on_the_migrator_only(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    for name, template in pod_templates(documents).items():
+        for container in pod_containers(template):
+            names = set(environment(container))
+            if container["name"] == "db-migrate":
+                assert {
+                    "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+                    "DB_BACKUP_REUSE_POD_RECEIPT",
+                } <= names
+            else:
+                assert (
+                    not {
+                        "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+                        "DB_BACKUP_REUSE_POD_RECEIPT",
+                    }
+                    & names
+                ), name
+
+
+@pytest.mark.parametrize("limit", ["2G", "2.5Gi", "0Gi", "0Mi", "2Ti", "Gi", "", "2gi"])
+def test_the_scratch_limit_pattern_rejects_other_quantity_forms(
+    chart_dir: str, limit: str
+) -> None:
+    assert SCHEMA_ERROR in render_error(
+        Path(chart_dir), {"dbMigrator.scratchSizeLimit": limit}
+    )
+
+
+def test_the_budget_error_says_the_dump_budget_covers_the_whole_backup(
+    chart_dir: str,
+) -> None:
+    error = render_error(
+        Path(chart_dir),
+        {"dbMigrator.lockTimeoutSeconds": 300, "dbMigrator.dumpBudgetSeconds": 121},
+    )
+    assert "must not exceed 420" in error
+    assert "whole backup" in error
+
+
+def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(
+    chart_dir: str,
+) -> None:
+    render(
+        Path(chart_dir),
+        {"dbMigrator.lockTimeoutSeconds": 300, "dbMigrator.dumpBudgetSeconds": 120},
+    )
+    documents = render(
+        Path(chart_dir),
+        {"dbMigrator.enabled": False, "unifiedApi.replicaCount": 2},
+        without_recipients=True,
+    )
+    pod = unified_api_pod(documents)["template"]["spec"]
+    assert "initContainers" not in pod
+    assert WRITER_SECRET not in names_of(documents, "Secret")
+
+
+def test_recipient_schema_rules(chart_dir: str) -> None:
+    chart = Path(chart_dir)
+    assert "recipients" in render_error(
+        chart, json_settings={"dbMigrator.backupEncryption.recipients": []}
+    )
+    assert "recipients" in render_error(chart, without_recipients=True)
+    for bad in ("age1pq1" + "q" * 60, "age1short", VALID_RECIPIENT.upper(), "x"):
+        error = render_error(
+            chart, json_settings={"dbMigrator.backupEncryption.recipients": [bad]}
+        )
+        assert SCHEMA_ERROR in error
+    assert SCHEMA_ERROR in render_error(chart, {"dbMigrator.lockTimeoutSeconds": "abc"})
+    render(
+        chart,
+        {"dbMigrator.enabled": False},
+        json_settings={"dbMigrator.backupEncryption.recipients": []},
+        without_recipients=True,
+    )
+    documents = render(
+        chart,
+        json_settings={
+            "dbMigrator.backupEncryption.recipients": [
+                VALID_RECIPIENT,
+                "age1" + "q" * 58,
+            ]
+        },
+    )
+    env = environment(
+        unified_api_pod(documents)["template"]["spec"]["initContainers"][0]
+    )
+    assert env["DB_BACKUP_AGE_RECIPIENTS"].splitlines()[0] == VALID_RECIPIENT
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("rustfs.secretKey", "short"),
+        ("rustfs.secretKey", "a" * 31 + "+"),
+        ("rustfs.accessKey", "root:key"),
+        ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client:latest"),
+        ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client@sha256:abc"),
+        (
+            "rustfs.bucketInit.adminImage",
+            "cgr.dev/chainguard/minio-client@sha256:" + "a" * 64,
+        ),
+        ("rustfs.dbBackupBucket", "Bad_Bucket"),
+        ("database.appUser", "postgres"),
+        ("database.probeUser", "Bad-Role"),
+    ],
+)
+def test_backup_and_role_values_are_schema_validated(
+    chart_dir: str, key: str, value: str
+) -> None:
+    assert SCHEMA_ERROR in render_error(Path(chart_dir), string_settings={key: value})
+
+
+def test_reused_rustfs_secrets_are_checked_for_url_safe_keys_without_printing_them(
+    chart_dir: str,
+) -> None:
+    # The guards are asserted in the template text, so that every one of them is covered.
+    text = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
+    assert text.count('regexMatch "^[A-Za-z0-9]+$"') >= 4
+    guards = re.findall(r"\{\{-? fail \(printf \"([^\"]*)\" ([^)]*)\) \}\}", text)
+    assert len(guards) == 2
+    for message, arguments in guards:
+        assert "^[A-Za-z0-9]+$" in message
+        assert "$secretName" in arguments or "$writerName" in arguments
+        assert "Key" not in arguments
+
+
+def test_database_roles_must_be_pairwise_distinct(chart_dir: str) -> None:
+    for settings in (
+        {"database.appUser": "agent_substrate"},
+        {"database.probeUser": "platform_app"},
+        {"database.probeUser": "agent_substrate"},
+    ):
+        error = render_error(Path(chart_dir), settings)
+        assert "pairwise distinct" in error
+
+
+def test_rustfs_generated_keys_are_alphanumeric(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    for name in (ROOT_SECRET, WRITER_SECRET):
+        data = resource(documents, "Secret", name)["stringData"]
+        assert re.fullmatch(r"[A-Za-z0-9]{32,}", data["secretKey"]), name
+    assert re.fullmatch(
+        r"[A-Za-z0-9]{32,}",
+        resource(documents, "Secret", WRITER_SECRET)["stringData"]["accessKey"],
+    )
+
+
+def bucket_init_job(documents: list[Manifest]) -> Manifest:
+    return resource(documents, "Job", f"{FULLNAME}-rustfs-bucket-init")["spec"][
+        "template"
+    ]["spec"]
+
+
+def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"dbMigrator.backupRetentionDays": 14})
+    pod = bucket_init_job(documents)
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    policy_map = resource(documents, "ConfigMap", f"{FULLNAME}-db-backup-policy")
+    policy = json.loads(policy_map["data"]["policy.json"])
+    assert policy == BACKUP_POLICY
+    granted = {
+        action for statement in policy["Statement"] for action in statement["Action"]
+    }
+    assert granted == {"s3:PutObject"}
+    assert not any(
+        word in action
+        for action in granted
+        for word in ("GetObject", "ListBucket", "DeleteObject", "Multipart")
+    )
+
+    aws = pod["containers"][0]
+    assert aws["name"] == "create-bucket"
+    assert aws["image"].startswith("docker.io/amazon/aws-cli:")
+    env = environment(aws)
+    assert env["BUCKET"] == "substrate-snapshots"
+    assert env["DB_BACKUP_BUCKET"] == "platform-db-backups"
+    assert json.loads(env["DB_BACKUP_LIFECYCLE"]) == {
+        "Rules": [
+            {
+                "ID": "expire-dumps",
+                "Status": "Enabled",
+                "Filter": {"Prefix": ""},
+                "Expiration": {"Days": 14},
+                "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+            }
+        ]
+    }
+    assert "put-bucket-lifecycle-configuration" in aws["args"][0]
+
+    steps = {step["name"]: step for step in pod["initContainers"]}
+    assert list(steps) == ["mc-user-add", "mc-policy-create", "mc-policy-attach"]
+    for step in steps.values():
+        assert step["image"].startswith(
+            "cgr.dev/chainguard/minio-client:latest@sha256:"
+        )
+        assert step["image"].endswith(
+            "42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
+        )
+        assert step["securityContext"]["readOnlyRootFilesystem"] is True
+        step_env = environment(step)
+        assert step_env["HOME"] == "/tmp" and step_env["MC_CONFIG_DIR"] == "/tmp/.mc"
+        assert step_env["SSL_CERT_FILE"] == "/etc/rustfs-ca/ca.crt"
+        # The root key reaches mc only through MC_HOST_*; no argument may reference it.
+        assert step_env["MC_HOST_rfs"] == (
+            "https://$(RUSTFS_ROOT_USER):$(RUSTFS_ROOT_SECRET)@"
+            f"{FULLNAME}-rustfs.{NAMESPACE}.svc.cluster.local:9000"
+        )
+        assert not any("RUSTFS_ROOT" in arg for arg in step["args"])
+        assert {mount["name"] for mount in step["volumeMounts"]} >= {
+            "tmp",
+            "rustfs-trust",
+        }
+    # The writer key in mc's argv is a documented exception; the policy name carries no secret.
+    assert steps["mc-user-add"]["args"][:4] == ["admin", "user", "add", "rfs"]
+    assert steps["mc-policy-create"]["args"][-1] == "/etc/db-backup-policy/policy.json"
+    assert steps["mc-policy-attach"]["args"][-2] == "--user"
+    assert not any("ROOT" in " ".join(step["args"]) for step in steps.values())
+
+
+def rustfs_root_consumers(documents: list[Manifest]) -> set[tuple[str, str]]:
+    return {
+        (name, container["name"])
+        for name, template in pod_templates(documents).items()
+        for container in pod_containers(template)
+        if any(
+            secret.endswith("rustfs-auth")
+            for secret in secret_names_referenced(container)
+        )
+    }
+
+
+def test_rustfs_root_key_consumers_are_an_exhaustive_allowlist(chart_dir: str) -> None:
+    charts = Path(chart_dir).parent
+    platform = render(charts / PLATFORM)
+    substrate = render(
+        charts / SUBSTRATE,
+        {"rustfs.secretName": ROOT_SECRET, "platformNamespace": NAMESPACE},
+        namespace="agent-substrate",
+    )
+    assert rustfs_root_consumers(platform) == {
+        (workload("rustfs"), "rustfs"),
+        (f"{FULLNAME}-rustfs-bucket-init", "create-bucket"),
+        (f"{FULLNAME}-rustfs-bucket-init", "mc-user-add"),
+        (f"{FULLNAME}-rustfs-bucket-init", "mc-policy-create"),
+        (f"{FULLNAME}-rustfs-bucket-init", "mc-policy-attach"),
+    }
+    plugin_consumers = rustfs_root_consumers(substrate)
+    assert {container for _, container in plugin_consumers} == {"objectstore-plugin"}
+    assert len(plugin_consumers) == 1
+    # Nothing else, in either chart, may reference the root Secret in any other way.
+    for documents in (platform, substrate):
+        for document in documents:
+            if document["kind"] in {"Deployment", "Job"}:
+                continue
+            assert (
+                ROOT_SECRET not in json.dumps(document) or document["kind"] == "Secret"
+            )
+
+
+def test_rustfs_serves_tls_only_and_clients_trust_the_ca(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    rustfs = resource(documents, "Deployment", workload("rustfs"))["spec"]["template"][
+        "spec"
+    ]
+    container = rustfs["containers"][0]
+    assert environment(container)["RUSTFS_TLS_PATH"] == "/opt/tls"
+    volume = next(item for item in rustfs["volumes"] if item["name"] == "tls")
+    assert volume["secret"]["secretName"] == f"{FULLNAME}-rustfs-tls"
+    assert volume["secret"]["defaultMode"] == 0o440
+    assert {item["path"] for item in volume["secret"]["items"]} == {
+        "rustfs_cert.pem",
+        "rustfs_key.pem",
+    }
+    assert rustfs["securityContext"]["fsGroup"] == 10001
+    for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
+        assert container[probe]["httpGet"]["scheme"] == "HTTPS"
+    tls_secret = resource(documents, "Secret", f"{FULLNAME}-rustfs-tls")
+    assert tls_secret["type"] == "kubernetes.io/tls"
+    trust = resource(documents, "ConfigMap", RUSTFS_TRUST)
+    assert set(trust["data"]) == {"ca.crt"}
+    assert "PRIVATE KEY" not in trust["data"]["ca.crt"]
+    cert = x509.load_pem_x509_certificate(
+        base64.b64decode(tls_secret["data"]["tls.crt"])
+    )
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    service = f"{FULLNAME}-rustfs"
+    assert set(san.value.get_values_for_type(x509.DNSName)) == {
+        service,
+        f"{service}.{NAMESPACE}",
+        f"{service}.{NAMESPACE}.svc",
+        f"{service}.{NAMESPACE}.svc.cluster.local",
+    }
+    # Every rendered RustFS endpoint is https, and every client mounts the CA and names its bundle variable.
+    for name, template in pod_templates(documents).items():
+        for client in pod_containers(template):
+            env = environment(client)
+            endpoints = [
+                value
+                for value in env.values()
+                if isinstance(value, str) and "-rustfs." in value
+            ]
+            assert all(
+                value.startswith("https://") or "@" in value for value in endpoints
+            )
+            if client["name"] in {"create-bucket", "db-migrate"}:
+                assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
+            if client["name"].startswith("mc-"):
+                assert env["SSL_CERT_FILE"] == "/etc/rustfs-ca/ca.crt"
+            if client["name"] in {"create-bucket", "db-migrate"} or client[
+                "name"
+            ].startswith("mc-"):
+                assert any(
+                    mount["mountPath"] == "/etc/rustfs-ca" and mount["readOnly"]
+                    for mount in client["volumeMounts"]
+                ), name
+
+
+def test_rustfs_tls_on_openshift_uses_the_service_ca(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"global.tls.useOcpServingCert": True})
+    service = resource(documents, "Service", f"{FULLNAME}-rustfs")
+    assert (
+        service["metadata"]["annotations"][
+            "service.beta.openshift.io/serving-cert-secret-name"
+        ]
+        == f"{FULLNAME}-rustfs-tls"
+    )
+    assert f"{FULLNAME}-rustfs-tls" not in names_of(documents, "Secret")
+    trust = resource(documents, "ConfigMap", RUSTFS_TRUST)
+    assert (
+        trust["metadata"]["annotations"]["service.beta.openshift.io/inject-cabundle"]
+        == "true"
+    )
+    pod = unified_api_pod(documents)["template"]["spec"]
+    volume = next(item for item in pod["volumes"] if item["name"] == "rustfs-trust")
+    assert volume["configMap"]["items"] == [{"key": "service-ca.crt", "path": "ca.crt"}]
+
+
+def test_substrate_reaches_rustfs_over_https_with_the_platform_ca(
+    chart_dir: str,
+) -> None:
+    substrate = Path(chart_dir).parent / SUBSTRATE
+    documents = render(substrate, namespace="agent-substrate")
+    api = resource(documents, "Deployment", "raven-agent-substrate-ateapi")["spec"][
+        "template"
+    ]["spec"]
+    plugin = api["initContainers"][0]
+    env = environment(plugin)
+    assert env["AWS_ENDPOINT_URL_S3"].startswith("https://")
+    assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
+    volume = next(item for item in api["volumes"] if item["name"] == "rustfs-trust")
+    assert volume["configMap"]["name"] == "platform-rustfs-trust"
+    custom = render(
+        substrate,
+        {"rustfs.trustConfigMap": "other-trust", "rustfs.trustKey": "service-ca.crt"},
+        namespace="agent-substrate",
+    )
+    custom_api = resource(custom, "Deployment", "raven-agent-substrate-ateapi")["spec"][
+        "template"
+    ]["spec"]
+    custom_volume = next(
+        item for item in custom_api["volumes"] if item["name"] == "rustfs-trust"
+    )
+    assert custom_volume["configMap"]["name"] == "other-trust"
+    assert custom_volume["configMap"]["items"][0]["key"] == "service-ca.crt"
+
+
+class FakeCluster:
+    """A loopback API server that holds Secrets and ConfigMaps for the templates' lookup calls."""
+
+    def __init__(self, directory: Path) -> None:
+        self.objects: dict[tuple[str, str], Manifest] = {}
+        # What lookup asks for; upgrade adds every kind that the chart renders.
+        self.kinds = {
+            ("v1", "Secret"),
+            ("v1", "ConfigMap"),
+            ("v1", "Service"),
+            ("v1", "Endpoints"),
+            ("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
+        }
+        cluster = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                status, body = cluster.answer(self.path.partition("?")[0])
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            @override
+            def log_message(self, format: str, *args: Any) -> None:
+                """Keeps requests out of the test output."""
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.kubeconfig = directory / "kubeconfig"
+        self.kubeconfig.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "current-context": "fake",
+                    "contexts": [
+                        {"name": "fake", "context": {"cluster": "fake", "user": ""}}
+                    ],
+                    "clusters": [
+                        {
+                            "name": "fake",
+                            "cluster": {
+                                "server": f"http://127.0.0.1:{self.server.server_port}"
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def answer(self, path: str) -> tuple[int, Manifest]:
+        def group(version: str) -> Manifest:
+            entry = {"groupVersion": version, "version": version.rpartition("/")[2]}
+            return {
+                "name": version.partition("/")[0],
+                "versions": [entry],
+                "preferredVersion": entry,
+            }
+
+        versions = sorted({version for version, _ in self.kinds})
+        discovery: dict[str, Manifest] = {
+            "/version": {"major": "1", "minor": "37", "gitVersion": "v1.37.0"},
+            "/api": {"kind": "APIVersions", "versions": ["v1"]},
+            "/apis": {
+                "kind": "APIGroupList",
+                "apiVersion": "v1",
+                "groups": [group(version) for version in versions if version != "v1"],
+            },
+        }
+        for version in versions:
+            root = "/api/v1" if version == "v1" else f"/apis/{version}"
+            discovery[root] = {
+                "kind": "APIResourceList",
+                "apiVersion": "v1",
+                "groupVersion": version,
+                "resources": [
+                    {
+                        "name": f"{kind.lower()}s",
+                        "singularName": kind.lower(),
+                        "kind": kind,
+                        "namespaced": True,
+                        "verbs": ["get"],
+                    }
+                    for group_version, kind in sorted(self.kinds)
+                    if group_version == version
+                ],
+            }
+        if path in discovery:
+            return 200, discovery[path]
+        kinds = {"secrets": "Secret", "configmaps": "ConfigMap"}
+        *_, plural, name = path.split("/")
+        found = self.objects.get((kinds.get(plural, plural), name))
+        if found is not None:
+            return 200, found
+        return 404, {
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": "NotFound",
+            "code": 404,
+        }
+
+    def store(self, documents: list[Manifest]) -> None:
+        for document in documents:
+            if document["kind"] not in {"Secret", "ConfigMap"}:
+                continue
+            stored = json.loads(json.dumps(document))
+            # Helm refuses to install over an object that it does not own.
+            stored["metadata"].setdefault("labels", {})[
+                "app.kubernetes.io/managed-by"
+            ] = "Helm"
+            stored["metadata"].setdefault("annotations", {}).update(
+                {
+                    "meta.helm.sh/release-name": RELEASE,
+                    "meta.helm.sh/release-namespace": NAMESPACE,
+                }
+            )
+            if text := stored.pop("stringData", None):
+                stored["data"] = {
+                    key: base64.b64encode(value.encode()).decode()
+                    for key, value in text.items()
+                }
+            self.objects[document["kind"], document["metadata"]["name"]] = stored
+
+    def upgrade(self, chart: Path, settings: Mapping[str, Setting]) -> list[Manifest]:
+        self.kinds |= {
+            (document["apiVersion"], document["kind"])
+            for document in render(chart, settings)
+        }
+        result = helm_template(chart, settings, kubeconfig=self.kubeconfig)
+        assert result.returncode == 0, result.stderr
+        documents = [item for item in yaml.safe_load_all(result.stdout) if item]
+        self.store(documents)
+        return documents
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+@pytest.fixture
+def cluster(tmp_path: Path) -> Iterator[FakeCluster]:
+    fake = FakeCluster(tmp_path)
+    yield fake
+    fake.close()
+
+
+def pod_template(documents: list[Manifest], name: str) -> Manifest:
+    return resource(documents, "Deployment", name)["spec"]["template"]
+
+
+RUSTFS_TLS = f"{FULLNAME}-rustfs-tls"
+
+
+@pytest.mark.parametrize("rotated", [ROOT_SECRET, RUSTFS_TLS])
+def test_rustfs_restarts_only_when_one_of_its_secrets_changes(
+    chart_dir: str, cluster: FakeCluster, rotated: str
+) -> None:
+    chart = Path(chart_dir)
+    rustfs = workload("rustfs")
+    installed = cluster.upgrade(chart, {})
+    unchanged = cluster.upgrade(chart, {})
+    assert pod_template(unchanged, rustfs) == pod_template(installed, rustfs)
+
+    before = cluster.objects.pop(("Secret", rotated))["data"]
+    regenerated = cluster.upgrade(chart, {})
+    assert cluster.objects["Secret", rotated]["data"] != before
+    assert pod_template(regenerated, rustfs) != pod_template(installed, rustfs)
+    settled = cluster.upgrade(chart, {})
+    assert pod_template(settled, rustfs) == pod_template(regenerated, rustfs)
+
+    certificate = resource(regenerated, "Secret", RUSTFS_TLS)["data"]["ca.crt"]
+    trust = resource(regenerated, "ConfigMap", RUSTFS_TRUST)["data"]["ca.crt"]
+    assert base64.b64decode(certificate).decode() == trust
+
+
+def test_the_openshift_certificate_does_not_restart_rustfs_on_an_unchanged_upgrade(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    settings: dict[str, Setting] = {"global.tls.useOcpServingCert": True}
+    rustfs = workload("rustfs")
+    installed = cluster.upgrade(Path(chart_dir), settings)
+    # The service CA creates the Secret only after the first install has rendered.
+    cluster.objects["Secret", RUSTFS_TLS] = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": RUSTFS_TLS},
+        "data": {"tls.crt": "Y2VydA==", "tls.key": "a2V5"},
+    }
+    upgraded = cluster.upgrade(Path(chart_dir), settings)
+    assert pod_template(upgraded, rustfs) == pod_template(installed, rustfs)
+
+
+@pytest.mark.parametrize("rotated", ["Secret", "ConfigMap"])
+def test_ateapi_restarts_only_when_the_copied_rustfs_key_or_ca_changes(
+    chart_dir: str, cluster: FakeCluster, rotated: str
+) -> None:
+    substrate = chart_path(chart_dir, SUBSTRATE)
+    api = "raven-agent-substrate-ateapi"
+
+    def copy(kind: str, name: str, data: Mapping[str, str], version: str) -> None:
+        cluster.objects[kind, name] = {
+            "apiVersion": "v1",
+            "kind": kind,
+            "metadata": {"name": name, "resourceVersion": version},
+            "data": dict(data),
+        }
+
+    key = {"accessKey": "cm9vdA==", "secretKey": "b2xk"}
+    copy("Secret", "platform-rustfs-auth", key, "1")
+    copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "old"}, "1")
+    installed = cluster.upgrade(substrate, {})
+    copy("Secret", "platform-rustfs-auth", key, "2")
+    copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "old"}, "2")
+    unchanged = cluster.upgrade(substrate, {})
+    assert pod_template(unchanged, api) == pod_template(installed, api)
+
+    if rotated == "Secret":
+        copy("Secret", "platform-rustfs-auth", {**key, "secretKey": "bmV3"}, "3")
+    else:
+        copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "new"}, "3")
+    changed = cluster.upgrade(substrate, {})
+    assert pod_template(changed, api) != pod_template(installed, api)
+    controller = "raven-agent-substrate-atecontroller"
+    assert pod_template(changed, controller) == pod_template(installed, controller)
+
+
+def test_a_rollout_checksum_is_not_a_fast_hash_of_the_rustfs_key(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    """Whoever reads a Deployment could otherwise test guesses of a weak key offline."""
+
+    def fast(value: object) -> str:
+        text = json.dumps(value, separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    keys = {"accessKey": "admin", "secretKey": "password" * 4}
+    settings: dict[str, Setting] = {
+        "global.tls.useOcpServingCert": True,
+        **{f"rustfs.{name}": value for name, value in keys.items()},
+    }
+    documents = cluster.upgrade(Path(chart_dir), settings)
+    platform = pod_template(documents, workload("rustfs"))["metadata"]["annotations"]
+    assert re.fullmatch("[0-9a-f]{64}", platform["checksum/secrets"])
+    assert platform["checksum/secrets"] != fast(keys)
+
+    auth = {
+        name: base64.b64encode(value.encode()).decode() for name, value in keys.items()
+    }
+    trust = {"ca.crt": "public"}
+    for kind, name, data in (
+        ("Secret", "platform-rustfs-auth", auth),
+        ("ConfigMap", "platform-rustfs-trust", trust),
+    ):
+        cluster.objects[kind, name] = {
+            "apiVersion": "v1",
+            "kind": kind,
+            "metadata": {"name": name},
+            "data": data,
+        }
+    documents = cluster.upgrade(chart_path(chart_dir, SUBSTRATE), {})
+    substrate = pod_template(documents, "raven-agent-substrate-ateapi")["metadata"]
+    checksum = substrate["annotations"]["checksum/rustfs"]
+    assert re.fullmatch("[0-9a-f]{64}", checksum)
+    assert checksum != fast({"auth": auth, "trust": trust})
+
+
+def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
+    chart_dir: str,
+) -> None:
+    name = f"{FULLNAME}-unified-api-ingress"
+    rustfs_labels = {"app": "rustfs", "app.kubernetes.io/instance": RELEASE}
+    enabled = resource(render(Path(chart_dir)), "NetworkPolicy", name)
+    assert egress_ports_to(enabled, rustfs_labels) == {9000}
+    disabled = resource(
+        render(Path(chart_dir), {"dbMigrator.enabled": False}), "NetworkPolicy", name
+    )
+    assert egress_ports_to(disabled, rustfs_labels) == set()
+
+
+def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
+        "spec"
+    ]
+    container = pod["containers"][0]
+    env = environment(container)
+    assert env["DB_SCHEMA_HEAD_FILE"] == "/app/db_schema_head"
+    assert env["PGHOST"] == f"{RELEASE}-db.{NAMESPACE}.svc.cluster.local"
+    assert env["PGDATABASE"] == "platform"
+    assert env["PGSSLMODE"] == "verify-full"
+    assert env["PGCHANNELBINDING"] == "require"
+    assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
+    assert env["PGUSER"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
+    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
+    assert secret_names_referenced(container) == {PROBE_CREDENTIAL}
+    assert "DATABASE_URL" not in env
+    assert not [name for name in env if name.startswith(("AWS_", "DB_BACKUP_"))]
+    assert any(
+        mount["mountPath"] == "/etc/db-trust" and mount["readOnly"]
+        for mount in container["volumeMounts"]
+    )
+    # /ready runs the Temporal check and an uncached database connect in turn, each bounded at 3 s.
+    assert container["readinessProbe"]["timeoutSeconds"] >= 6
+    policy = resource(documents, "NetworkPolicy", f"{FULLNAME}-workers-netpol")
+    assert egress_ports_to(policy, DATABASE_SELECTOR) == {5432}
+
+
+def test_workers_have_no_database_access_without_the_migrator(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"dbMigrator.enabled": False})
+    pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
+        "spec"
+    ]
+    container = pod["containers"][0]
+    env = environment(container)
+    assert "DB_SCHEMA_HEAD_FILE" not in env and "PGUSER" not in env
+    assert "timeoutSeconds" not in container["readinessProbe"]
+    policy = resource(documents, "NetworkPolicy", f"{FULLNAME}-workers-netpol")
+    assert egress_ports_to(policy, DATABASE_SELECTOR) == set()
+
+
+def i16_profiles(chart: Path) -> dict[str, list[Manifest]]:
+    kind = [chart / "values-kind.yaml"]
+    return {
+        "default": render(chart),
+        "kind": render(chart, values_files=kind),
+        "kind-full-temporal": render(
+            chart,
+            {"temporal.enabled": True, "temporalDev.enabled": False},
+            values_files=kind,
+        ),
+    }
+
+
+def test_i16_no_deployed_profile_sets_env_dev_on_unified_api(chart_dir: str) -> None:
+    for profile, documents in i16_profiles(Path(chart_dir)).items():
+        pod = unified_api_pod(documents)["template"]["spec"]
+        containers = [*pod.get("initContainers", EMPTY_ITEMS), *pod["containers"]]
+        assert [container["name"] for container in pod["containers"]] == [
+            "unified-api"
+        ], profile
+        for container in containers:
+            assert "ENV" not in environment(container), (profile, container["name"])
+            # A bulk source could carry ENV without naming it in `env`.
+            assert not container.get("envFrom"), (profile, container["name"])
+
+
+def test_i16_profiles_render_the_temporal_variants_they_claim(chart_dir: str) -> None:
+    profiles = i16_profiles(Path(chart_dir))
+    temporal = {
+        name: bool(temporal_deployments(documents))
+        for name, documents in profiles.items()
+    }
+    assert temporal == {"default": True, "kind": False, "kind-full-temporal": True}
+
+
+def test_i16_values_schema_offers_no_env_passthrough_for_unified_api(
+    chart_dir: str,
+) -> None:
+    schema = json.loads((Path(chart_dir) / "values.schema.json").read_text("utf-8"))
+    assert schema["additionalProperties"] is False
+    unified = schema["properties"]["unifiedApi"]
+    assert unified["additionalProperties"] is False
+    assert not {
+        name
+        for name in unified["properties"]
+        if "env" in name.lower() or name.lower() == "extraenvfrom"
+    }
+
+
+@pytest.mark.parametrize(
+    "key,rejected",
+    [
+        ("unifiedApi.env.ENV", "env"),
+        ("unifiedApi.extraEnv", "extraEnv"),
+        ("env", "env"),
+    ],
+)
+def test_i16_env_passthrough_values_are_rejected_by_the_schema(
+    chart_dir: str, key: str, rejected: str
+) -> None:
+    stderr = render_error(Path(chart_dir), {key: "dev"})
+    assert SCHEMA_ERROR in stderr
+    assert f"additional properties '{rejected}' not allowed" in stderr

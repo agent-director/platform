@@ -334,6 +334,22 @@ def test_mise_extract_version_uses_the_last_matching_rule(
     assert _mise_extract_version(rules, "github:temporalio/cli") == expected
 
 
+def test_postgresql_test_binaries_are_locked_and_capped_below_major_19() -> None:
+    entry = _assert_mise_tool_locked("github:theseus-rs/postgresql-binaries")
+    assert str(entry["version"]).split(".")[0] == "18"
+
+    rules = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))[
+        "packageRules"
+    ]
+    matching = [
+        rule
+        for rule in rules
+        if "theseus-rs/postgresql-binaries" in rule.get("matchPackageNames", [])
+    ]
+    assert matching, "renovate.json has no rule for theseus-rs/postgresql-binaries"
+    assert all(rule.get("allowedVersions") == "<19" for rule in matching)
+
+
 def test_dev_temporal_makefile_target_binds_loopback() -> None:
     _assert_mise_tool_locked("github:temporalio/cli")
     dev_temporal = subprocess.run(
@@ -552,6 +568,8 @@ def test_kube_linter_scans_enabled_kind_workload_not_only_defaults(
             "platform",
             "-f",
             str(ROOT / "charts/platform/values-kind.yaml"),
+            "-f",
+            str(ROOT / "charts/platform" / PLATFORM_RECIPIENTS),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -594,7 +612,7 @@ def test_kube_linter_scans_enabled_kind_workload_not_only_defaults(
 
 
 def _trivy_scan(
-    directory: Path,
+    directory: Path, *helm_values: str
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     executable = _tool_binary("trivy")
     assert not (ROOT / ".trivyignore.yaml").exists()
@@ -618,7 +636,15 @@ def _trivy_scan(
         "json",
     ]
     result = subprocess.run(
-        [*command, "."], cwd=directory, capture_output=True, text=True, check=False
+        [
+            *command,
+            *(arg for path in helm_values for arg in ("--helm-values", path)),
+            ".",
+        ],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode in {0, 1}, result.stdout + result.stderr
     assert result.stdout.strip().startswith("{"), result.stdout + result.stderr
@@ -633,6 +659,10 @@ def _trivy_failures(report: dict[str, Any]) -> set[tuple[str, str]]:
         for finding in (item.get("Misconfigurations") or ())
         if finding["Status"] == "FAIL"
     }
+
+
+PLATFORM_RECIPIENTS = "ci/test-recipient-values.yaml"
+CHECKOV_PLATFORM_VARS = ("--var-file", f"charts/platform/{PLATFORM_RECIPIENTS}")
 
 
 def _copy_chart(directory: Path, name: str) -> Path:
@@ -697,13 +727,50 @@ def test_trivy_platform_workloads_scanned(tmp_path: Path) -> None:
             "allowPrivilegeEscalation: false\n            privileged: true",
         )
     )
-    result, report = _trivy_scan(tmp_path)
+    result, report = _trivy_scan(tmp_path, f"charts/platform/{PLATFORM_RECIPIENTS}")
     assert result.returncode == 1, result.stdout + result.stderr
     assert any(
         item["Target"] == target and item["MisconfSummary"]["Successes"] > 0
         for item in report["Results"]
     )
     assert _trivy_failures(report) == {(target, "KSV-0017")}
+
+
+def test_scan_iac_substrate_pass_scans_substrate_templates_the_first_pass_skips(
+    tmp_path: Path,
+) -> None:
+    _copy_chart(tmp_path, "platform")
+    _copy_chart(tmp_path, "agent-substrate")
+    _, first = _trivy_scan(tmp_path, f"charts/platform/{PLATFORM_RECIPIENTS}")
+    substrate_templates = "charts/agent-substrate/templates/"
+    assert not any(
+        item["Target"].startswith(substrate_templates) for item in first["Results"]
+    )
+    separate = tmp_path / "substrate-only"
+    separate.mkdir()
+    _copy_chart(separate, "agent-substrate")
+    _, second = _trivy_scan(separate)
+    assert any(
+        item["Target"].startswith(substrate_templates)
+        and item["MisconfSummary"]["Successes"] > 0
+        for item in second["Results"]
+    )
+
+
+def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> None:
+    lines = [
+        line.strip()
+        for line in (ROOT / "Makefile").read_text().splitlines()
+        if "trivy fs" in line and "--scanners misconfig,secret" in line
+    ]
+    assert len(lines) == 2
+    assert any(
+        f"--helm-values charts/platform/{PLATFORM_RECIPIENTS}" in line for line in lines
+    )
+    assert any(
+        line.endswith("charts/agent-substrate") and "--helm-values" not in line
+        for line in lines
+    )
 
 
 def _makefile_var(name: str) -> str:
@@ -717,7 +784,7 @@ def _makefile_var(name: str) -> str:
 
 
 def _run_checkov(
-    directory: Path, framework: str, *extra_args: str
+    directory: Path, framework: str, *extra_args: str, quiet: bool = True
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     proxy_vars = {
         "http_proxy",
@@ -739,7 +806,7 @@ def _run_checkov(
             framework,
             "--config-file",
             ".checkov.yaml",
-            "--quiet",
+            *(("--quiet",) if quiet else ()),
             "--compact",
             "-o",
             "json",
@@ -764,22 +831,33 @@ def _prepare_checkov_workspace(tmp_path: Path, charts: tuple[str, ...]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("charts", "args"),
+    ("chart", "args"),
     [
         pytest.param(
-            ("platform", "agent-substrate"), ("-d", "charts"), id="default-charts"
+            "platform",
+            ("-d", "charts/platform", *CHECKOV_PLATFORM_VARS),
+            id="platform-default",
         ),
         pytest.param(
-            ("platform",),
-            ("-d", "charts/platform", "--var-file", "charts/platform/values-kind.yaml"),
+            "agent-substrate", ("-d", "charts/agent-substrate"), id="substrate"
+        ),
+        pytest.param(
+            "platform",
+            (
+                "-d",
+                "charts/platform",
+                "--var-file",
+                "charts/platform/values-kind.yaml",
+                *CHECKOV_PLATFORM_VARS,
+            ),
             id="platform-kind",
         ),
     ],
 )
 def test_checkov_helm_charts_pass_cleanly(
-    tmp_path: Path, charts: tuple[str, ...], args: tuple[str, ...]
+    tmp_path: Path, chart: str, args: tuple[str, ...]
 ) -> None:
-    _prepare_checkov_workspace(tmp_path, charts)
+    _prepare_checkov_workspace(tmp_path, (chart,))
     result, reports = _run_checkov(tmp_path, "helm", *args)
     assert result.returncode == 0, result.stdout + result.stderr
     passed = sum(report["summary"]["passed"] for report in reports)
@@ -788,6 +866,27 @@ def test_checkov_helm_charts_pass_cleanly(
     assert passed > 0
     assert failed == 0
     assert parsing_errors == 0
+    # A silently failed render would pass with nothing scanned, so the scan must name this chart's resources.
+    _, verbose = _run_checkov(tmp_path, "helm", *args, quiet=False)
+    scanned = {
+        check["resource"]
+        for report in verbose
+        for check in report.get("results", {}).get("passed_checks", ())
+    }
+    if chart == "platform":
+        assert any(
+            resource.startswith("Deployment.") and resource.endswith("-unified-api")
+            for resource in scanned
+        )
+        assert any(
+            resource.startswith("Job.") and "rustfs-bucket-init" in resource
+            for resource in scanned
+        )
+    else:
+        assert any(
+            resource.startswith("Deployment.") and resource.endswith("-ateapi")
+            for resource in scanned
+        )
 
 
 def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
@@ -797,7 +896,7 @@ def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:
     assert "runAsUser: 65532" in original
     frontend_tpl.write_text(original.replace("runAsUser: 65532", "runAsUser: 1000", 1))
     violating_result, violating_reports = _run_checkov(
-        tmp_path, "helm", "-d", "charts/platform"
+        tmp_path, "helm", "-d", "charts/platform", *CHECKOV_PLATFORM_VARS
     )
     assert violating_result.returncode != 0, (
         violating_result.stdout + violating_result.stderr
@@ -1030,6 +1129,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
 
     project_paths = {
         "contracts": "libs/contracts",
+        "db": "libs/db",
         "core": "apps/core",
         "sandbox-exec": "apps/sandbox-exec",
         "ui": "apps/ui",
@@ -1046,7 +1146,14 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert {"lint", "format-check", "typecheck", "test", "build"} <= set(
         make_var("NX_CI_TARGETS")
     )
-    python_projects = ("core", "sandbox-exec", "contracts", "scripts", "repo-tests")
+    python_projects = (
+        "core",
+        "sandbox-exec",
+        "contracts",
+        "db",
+        "scripts",
+        "repo-tests",
+    )
     for name in python_projects:
         assert "ruff check" in targets[name]["lint"]["command"], name
         assert "ruff format --check" in targets[name]["format-check"]["command"], name
@@ -1069,11 +1176,13 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "apps/core/tests/unit",
         "apps/sandbox-exec/tests/unit",
         "libs/contracts/tests/unit",
+        "libs/db/tests/unit",
     }
     assert set(make_var("NX_PYTEST_PROJECTS")) == {
         "core",
         "sandbox-exec",
         "contracts",
+        "db",
         "repo-tests",
     }
     for name in make_var("NX_PYTEST_PROJECTS"):

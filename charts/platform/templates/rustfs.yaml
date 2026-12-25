@@ -14,6 +14,9 @@ spec:
       {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        # RustFS reads its root key and certificate only at start, so new values must restart it.
+        checksum/secrets: {{ include "platform.rustfsSecretChecksum" . }}
       labels:
         {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs") | nindent 8 }}
     spec:
@@ -51,6 +54,8 @@ spec:
               value: ""
             - name: RUSTFS_VOLUMES
               value: /data
+            - name: RUSTFS_TLS_PATH
+              value: /opt/tls
             - name: RUSTFS_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -68,14 +73,17 @@ spec:
             httpGet:
               path: /health
               port: api
+              scheme: HTTPS
           livenessProbe:
             httpGet:
               path: /health
               port: api
+              scheme: HTTPS
           startupProbe:
             httpGet:
               path: /health
               port: api
+              scheme: HTTPS
             failureThreshold: 60
             periodSeconds: 2
           volumeMounts:
@@ -83,10 +91,23 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: tls
+              mountPath: /opt/tls
+              readOnly: true
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-data") }}
+        # 0440 with fsGroup 10001: RustFS exits with "Permission denied" on 0400.
+        - name: tls
+          secret:
+            secretName: {{ include "platform.rustfsTLSSecret" . }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: rustfs_cert.pem
+              - key: tls.key
+                path: rustfs_key.pem
         - name: tmp
           emptyDir: {}
 ---
@@ -104,6 +125,10 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "platform.serviceName" (dict "root" . "component" "rustfs") }}
+  {{- if .Values.global.tls.useOcpServingCert }}
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: {{ include "platform.rustfsTLSSecret" . | quote }}
+  {{- end }}
 spec:
   ports:
     - port: {{ include "platform.port" (dict "root" . "component" "rustfs") }}
