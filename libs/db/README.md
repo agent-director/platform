@@ -198,7 +198,7 @@ spec:
 
 The database host must be the Service name above: `verify-full` checks the server certificate against the host name, so a `kubectl port-forward` to `127.0.0.1` does not match the certificate and is not supported for these commands. The trust ConfigMap key is `ca.crt` (`service-ca.crt` with `global.tls.useOcpServingCert`). `PGPORT` is `database.port` (5432 by default).
 
-For the RustFS root key (fetching a dump, see "Restore") add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `<fullname>-rustfs-auth` Secret (keys `accessKey` and `secretKey`), `AWS_CA_BUNDLE=/etc/rustfs-ca/ca.crt`, and a read-only mount of the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, path `ca.crt`) at `/etc/rustfs-ca`. The endpoint is the `DB_BACKUP_S3_ENDPOINT` value on the `db-migrate` initContainer.
+For the RustFS root key (fetching a dump, see "Restore") add `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the `<fullname>-rustfs-auth` Secret (keys `accessKey` and `secretKey`), `AWS_CA_BUNDLE=/etc/rustfs-ca/ca.crt`, and a read-only mount of the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, or `service-ca.crt` with `global.tls.useOcpServingCert`; path `ca.crt`) at `/etc/rustfs-ca`. The endpoint is the `DB_BACKUP_S3_ENDPOINT` value on the `db-migrate` initContainer.
 
 The examples name the pod `db-oneoff`; the restore steps use one pod per credential (`db-rustfs`, `db-super`, `db-owner`), so change `metadata.name` to match. Create the pod with `kubectl apply -n <ns> -f -`, wait for it to be Ready, and delete it when done (`kubectl delete pod -n <ns> db-oneoff`): it holds a credential. Move files with `kubectl exec`, which needs nothing but `sh` and `cat` in the image:
 
