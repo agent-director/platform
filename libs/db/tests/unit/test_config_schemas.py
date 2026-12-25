@@ -2,6 +2,7 @@
 
 from collections import deque
 from collections.abc import Iterator
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -467,7 +468,23 @@ def test_a_free_form_column_refuses_what_json_cannot_carry() -> None:
     nan, url = float("nan"), "https://" + SENTINEL + ":p@h/"
     refused = (
         *(nan, float("inf"), {nan}, deque([nan]), object()),
-        *(b"\xff", b"text", url.encode(), bytearray(url.encode()), {url}, deque([url])),
+        *(
+            b"\xff",
+            b"text",
+            url.encode(),
+            bytearray(url.encode()),
+            {url},
+            deque([url]),
+            MappingProxyType({"a": 1}),
+            {("api_key",): 1},
+            {b"api_key": 1},
+            {1: 1},
+            {None: 1},
+            {1.5: 1},
+            f"{SENTINEL}{chr(0xD800)}",
+            {f"{SENTINEL}{chr(0xD800)}": 1},
+            f"a{chr(0)}",
+        ),
     )
     checked: set[tuple[str, str]] = set()
     for model_cls, columns in config_schemas._JSON_COLUMNS.items():

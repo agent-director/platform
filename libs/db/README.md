@@ -119,7 +119,7 @@ Every revision is forward-only: `downgrade()` raises. The only rollback is resto
 
 Role names default to `platform_app` and `platform_probe` and can be set with `PLATFORM_APP_ROLE` and `PLATFORM_PROBE_ROLE`. The runtime roles are the `RUNTIME_ROLES` list in `migrations/helpers.py` (today only the app role). Every listed role receives what the app role receives, every `REVOKE` names every listed role, and the runner waits for each of them, re-asserts their database, schema and `alembic_version` grants and revokes `TEMPORARY` and schema `CREATE` from them on every run (which also covers a database restored from a dump) and refuses a role whose other privileges differ from the baseline's (see "A recreated runtime role"). It also refuses an append-only or delete-guarded table whose triggers are missing or disabled (see "A missing append-only trigger").
 
-**The baseline.** The schema is one revision, `0001_baseline`, built from one function per section (roles and privileges, identity, catalogue, spec, runs and audit, risk, OpenAPPA and the purge functions); the section headings below follow it. Until the first release the baseline is edited in place, and a database built from an earlier edit must be recreated. From the first release every revision is forward-only (see `CONTRIBUTING.md`).
+**The baseline.** The schema is one revision, `0001_baseline`, built from one function per section (roles and privileges, identity, catalogue, spec, runs and audit, risk, OpenAPPA, the limits of every timestamp and the purge functions); the section headings below follow it. Until the first release the baseline is edited in place, and a database built from an earlier edit must be recreated. From the first release every revision is forward-only (see `CONTRIBUTING.md`).
 
 **Failed migration.** Each revision commits on its own, so a revision that fails halfway leaves the earlier ones applied and the failed one rolled back, and the `db-migrate` initContainer exits non-zero. The kubelet restarts it with backoff, and every restart retries the same revision. To recover:
 
@@ -329,7 +329,7 @@ The baseline's identity section creates five tables. Every id is a TEXT `<prefix
 
 **A login holds no slash.** `<owner login>/<slug>` names a project on the command line and in a bundle's manifest. The CHECK `ck_users_login_format`, the ORM rule (`register_login`) and the bundle model refuse the same values.
 
-**Text rules do not depend on the locale.** "Whitespace" is what Python's `str.isspace` accepts, listed character by character in the CHECK, and "lowercase" uses the built-in `pg_unicode_fast` collation, so the database and Python give the same verdict on every server. A text that must not be blank needs a character that is not whitespace.
+**Text rules do not depend on the locale.** "Whitespace" is what Python's `str.isspace` accepts, listed character by character in the CHECK, and "lowercase" uses the built-in `pg_unicode_fast` collation, so the database and Python give the same verdict on every server. A text that must not be blank needs a character that is not whitespace. The catalogue and OpenAPPA tables follow the contracts rule instead, where only space, tab, CR and LF count as blank.
 
 **`repo_bindings.clone_url`** must start with `https://` or `ssh://`, may not carry an `https` userinfo or an `ssh` userinfo password, and may not contain `?`, `#`, a backslash, whitespace or a control character. Host and address checks (SSRF) are application validation.
 
@@ -364,7 +364,7 @@ The baseline's catalogue section creates the catalogue definitions and the per-e
 - **Text rule.** A text column of a catalogue table, and `blocks.command`, that is wholly a URL with userinfo is refused, so an exported bundle never fails to import. A URL inside longer text and `git@host:path` are accepted. The error names the column, never the value.
 - `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
 - A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
-- A JSONB value may hold only mappings, lists, tuples, text, finite numbers, booleans and null. Anything else (`nan`, an infinity, bytes, a set, any other object) is refused, because Pydantic would convert it after the guard has looked at it.
+- A JSONB value may hold only dicts with text keys, lists, tuples, text, finite numbers, booleans and null. Anything else (`nan`, an infinity, bytes, a set, a key that is not text, any other object) is refused, because Pydantic would convert it after the guard has looked at it. Text with a NUL or a lone surrogate is refused too, because PostgreSQL cannot store it.
 
 ### Rules for writers
 

@@ -32,17 +32,29 @@ REFUSED = (
 )
 
 # The date, time and interval columns of every table, also those inside an array, a
-# range, a multirange or a domain.
+# range, a multirange, a domain or a composite type, however they are nested.
 _TEMPORAL_COLUMNS = """
-SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
-FROM pg_attribute a
-JOIN pg_class c ON c.oid = a.attrelid
-JOIN pg_type t ON t.oid = a.atttypid
-LEFT JOIN pg_range r ON t.oid IN (r.rngtypid, r.rngmultitypid)
-JOIN pg_type e ON e.oid = coalesce(
-  r.rngsubtype, CASE WHEN t.typcategory = 'A' THEN t.typelem END, t.oid)
-WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
-  AND a.attnum > 0 AND NOT a.attisdropped AND e.typcategory IN ('D', 'T')
+WITH RECURSIVE part AS (
+  SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) AS kind,
+         a.atttypid AS oid
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+  WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+    AND a.attnum > 0 AND NOT a.attisdropped
+  UNION
+  SELECT part.relname, part.attname, part.kind, inner_type.oid
+  FROM part JOIN pg_type t ON t.oid = part.oid
+  CROSS JOIN LATERAL (
+    SELECT t.typbasetype WHERE t.typtype = 'd'
+    UNION ALL SELECT t.typelem WHERE t.typcategory = 'A'
+    UNION ALL SELECT r.rngsubtype FROM pg_range r
+      WHERE t.oid IN (r.rngtypid, r.rngmultitypid)
+    UNION ALL SELECT f.atttypid FROM pg_attribute f
+      WHERE t.typtype = 'c' AND f.attrelid = t.typrelid AND f.attnum > 0
+  ) AS inner_type(oid)
+)
+SELECT DISTINCT part.relname, part.attname, part.kind
+FROM part JOIN pg_type t ON t.oid = part.oid
+WHERE t.typtype = 'b' AND t.typcategory IN ('D', 'T')
 ORDER BY 1, 2
 """
 
@@ -107,6 +119,11 @@ def test_a_time_column_added_without_the_rule_is_reported(migrated_db: DbEnv) ->
             "ALTER TABLE users ADD COLUMN away tstzrange",
             "ALTER TABLE users ADD COLUMN visits timestamptz[]",
             "ALTER TABLE users ADD COLUMN naive timestamp",
+            "ALTER TABLE users ADD COLUMN absences tstzrange[]",
+            "CREATE DOMAIN stay AS daterange",
+            "ALTER TABLE users ADD COLUMN stayed stay",
+            "CREATE TYPE visit AS (place text, at timestamptz)",
+            "ALTER TABLE users ADD COLUMN last_visit visit",
             "ALTER TABLE users ADD COLUMN pause interval",
             "CREATE TABLE late (at timestamptz)",
         ):
@@ -117,6 +134,9 @@ def test_a_time_column_added_without_the_rule_is_reported(migrated_db: DbEnv) ->
         "users.away: tstzrange",
         "users.visits: timestamp with time zone[]",
         "users.naive: timestamp without time zone",
+        "users.absences: tstzrange[]",
+        "users.stayed: stay",
+        "users.last_visit: visit",
         "users.pause: interval",
         "users.seen_at: wrong verdict on infinity",
         "late: no times_representable CHECK",

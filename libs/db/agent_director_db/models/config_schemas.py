@@ -238,9 +238,8 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _CLONE_URL_SCHEME = re.compile(r"(?:https|ssh)://")
 _CLONE_URL_HTTPS_USERINFO = re.compile(r"https://[^/?#]*@")
 _CLONE_URL_SSH_PASSWORD = re.compile(r"ssh://[^/?#]*:[^/?#]*@")
-# Query, fragment, backslash, whitespace and control characters. Python's
-# classes are a superset of PostgreSQL's POSIX classes, so every value the
-# database refuses is refused here too.
+# Query, fragment, backslash, whitespace and control characters: the characters
+# that the ``clone_url`` CHECK lists.
 _CLONE_URL_FORBIDDEN = re.compile(r"[?#\\\s\x00-\x1f\x7f-\x9f]")
 
 
@@ -513,26 +512,41 @@ def json_depth_exceeds(value: object, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
+def _is_storable_text(value: str) -> bool:
+    """Return whether PostgreSQL can store ``value``: no NUL and no lone surrogate."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return chr(0) not in value
+
+
 def _is_json_data(value: object) -> bool:
     """Return whether ``value`` is made only of what JSON can carry.
 
     A free-form field accepts any object, and Pydantic then converts it: ``nan``
-    becomes ``null``, bytes become text and a set or a deque a list. The guard of
-    the schema sees the object and not the text, so a URL with userinfo could
-    pass it. The value must not be nested too deep (``json_depth_exceeds``).
+    becomes ``null``, bytes and a key that is a tuple become text and a set or a
+    deque a list. The guard of the schema sees the object and not the text, so a
+    secret-like key or a URL with userinfo could pass it. The value must not be
+    nested too deep (``json_depth_exceeds``).
     """
     stack: list[object] = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, Mapping):
+        if isinstance(item, dict):
+            if not all(isinstance(key, str) for key in item):
+                return False
             stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
+        elif isinstance(item, str):
+            if not _is_storable_text(item):
+                return False
         elif isinstance(item, float):
             if not math.isfinite(item):
                 return False
-        elif item is not None and not isinstance(item, (str, int)):
+        elif item is not None and not isinstance(item, int):
             return False
     return True
 
@@ -607,6 +621,9 @@ def _validate_group(
         )
     except ValidationError as error:
         failure = _describe(label, registration.known_names, error)
+    except ValueError:
+        # Pydantic's serialisation errors can hold the input too.
+        failure = RowValidationError(label, "", "the value is not JSON data")
     # Raised after the handler ends, so neither ``__cause__`` nor ``__context__``
     # keeps the original error, which still holds the input.
     if failure is not None:
