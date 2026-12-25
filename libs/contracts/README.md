@@ -161,7 +161,7 @@ A `Route` is a frozen dataclass with keyword-only fields:
 | `domain` | `health`, `identity`, `projects`, `catalog`, `admin_jobs` or `usage`; it becomes the operation's tag and the folder of its examples |
 | `summary` | One line for API readers |
 | `auth` | `public`, or `human` for a caller the platform has authenticated |
-| `permissions` | The permission values of which the caller needs any one. Empty exactly when `auth` is `public`. There is no list of permission values yet, and no test checks them |
+| `permissions` | The `Permission` values of which the caller needs any one. Empty exactly when `auth` is `public`. `test_manifest.py` refuses any other value |
 | `constraints` | Conditions the handler enforces beyond the permissions, as sentences |
 | `path_params`, `query`, `request` | Models whose fields become the path parameters, the query parameters and the request body |
 | `request_media_type` | `application/json` (default) or `multipart/form-data` |
@@ -188,13 +188,46 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
 - An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
 - A model used as both a request and a response must have the same schema in both modes and must not refer to itself, directly or through another model. Pydantic otherwise names it `Model-Input` and `Model-Output`, which raises `ContractError`. A `Decimal` field also differs between the modes.
-- A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
+- A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. A list that is short by nature, such as the identities of one user, has only `items` and takes no `PageQuery`. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
 - A response model declares no defaults, so a generated client sees every field as present. Shared definitions embedded in a response are the exception.
-- A query field is never null. Write `owner: UUID | None = None` to make it optional; the document lists it as an optional parameter of type string. Do not put `None` inside a `Literal` or a named type alias: the assembler removes only the null of the field's own union.
+- An id is typed with its alias from `contracts.uids`, such as `UserId`, in models and path parameters alike. Never write its pattern again, and never use a UUID. A malformed id, or an id of another kind, is a 422; a well-formed id that is unknown is a 404. So is an id that exists below another parent: an `identity_id` of another user is a 404.
+- A slug is typed `contracts.definitions.Slug`, which refuses the form of a platform id. JSON Schema does not show that rule, so every route that takes a slug in its path, query or body lists `contracts.manifest.SLUG_CONSTRAINT` in `constraints`. `test_manifest.py` finds the slugs and checks this. Every route below `/api/projects/{project_id}` lists `NON_MEMBER_CONSTRAINT` in the same way.
+- A request normalises and restricts what it takes; a response takes what the database holds. A request types a login as `Login`, for example, and a response types it as `str`, because an import can store a login that the API would refuse. Ids and slugs keep their types in both, because the database checks the same rules.
+- In a partial update (`PATCH`), a field that is left out keeps its value, and the handler reads `model_fields_set` to tell. Null is refused, except for a field whose stored value can be null, where it removes the value. `UserUpdate` and `ProjectUpdate` show how to write both.
+- A query field is never null. Write `owner: UserId | None = None` to make it optional; the document lists it as an optional parameter of type string. Do not put `None` inside a `Literal` or a named type alias: the assembler removes only the null of the field's own union.
 - A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats. A subclass that sets its own `json_schema_extra` replaces the `x-constraints` of its parent: repeat them, or use `Route.constraints`. A rule across query fields goes in the `description` of each field it concerns as well as in `x-constraints`, so a reader of one parameter sees it.
 - Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
 - A validator message must never contain a submitted value. The message goes into the `detail` of a 422 response.
+- `hide_input_in_errors` only affects the text of a `ValidationError`. Its `errors()` still hold the submitted value, so a handler never logs them without `include_input=False`.
+
+### Identity and permissions
+
+`contracts.identity` holds the models for users, their identities, the session, projects and memberships, and the permission matrix. The API enforces the matrix and the web interface hides controls with the same data.
+
+| Platform role | Permissions |
+|---------------|-------------|
+| `viewer` | `session.view`, `platform.catalog.view` |
+| `operator` | those of `viewer`, and `platform.users.view`, `platform.catalog.manage`, `platform.usage.view` |
+| `admin` | those of `operator`, and `platform.users.manage`, `platform.memberships.manage`, `platform.projects.list_all`, `platform.projects.create`, `platform.admin_jobs.view`, `platform.admin_jobs.manage`, `platform.legacy_config.manage` |
+
+| Project role | Permissions in that project |
+|--------------|-----------------------------|
+| `observer` | `project.view` |
+| `member` | those of `observer`, and `project.operate`, `project.usage.view` |
+| `admin` | those of `member`, and `project.members.manage`, `project.manage`, `approvals.decide` |
+
+**A membership is always required.** A platform role grants nothing inside a project, not even to an `admin`. An `admin` can list every project and manage its members, which includes adding themselves.
+
+`effective_permissions` is the only place that turns roles into permissions. It also applies these limits:
+
+- A Tailscale identity has a capability ceiling, and a role above it counts as the ceiling. A caller whose tailnet grants no capability gets `NO_CAPABILITY`, which allows a viewer and observer at most. Other identities have no ceiling.
+- An unverified identity counts as a viewer and observer at most. Verification is an administrator's attestation that an account belongs to the user, not cryptographic proof of control.
+- A break-glass session loses every permission in `BREAK_GLASS_STRIPPED` and cannot decide approvals.
+
+It does not know whether the user is active: the caller refuses an inactive user first. The roles in a response (`platform_role`, `role`, `my_role`) are the stored ones, for display. A client decides with `permissions` and `project_permissions` of `GET /api/me`.
+
+`Login` trims and lowercases a login and refuses whitespace, control and invisible characters and `/`. It accepts the form of a platform id, because `POST /api/users` answers that with an error code of its own, 422 `login_reserved`. The handler makes that check on the normalised login: `USER-…` has the form of an id only once it is lowercased.
 
 ### Validation detail
 
@@ -209,4 +242,19 @@ make contracts-export
 python -m contracts.export_api [--check]
 ```
 
-This writes `libs/contracts/openapi/unified-api.openapi.json` and one self-contained `schemas/<Name>.schema.json` per component, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is never touched. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest or a contract model, and commit the result. Example payloads go in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`.
+This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, and the index of the examples, `examples.index.json`, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest or a contract model, and commit the result.
+
+### Examples
+
+Every documented response with a JSON body has one primary example. A 204 and a `Binary` response need none. The files are in `libs/contracts/openapi/examples`:
+
+| File | Use |
+|------|-----|
+| `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when it differs from the shared one |
+| `_errors/<status>.json` | The shared primary example of an error status |
+| `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
+| `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |
+
+`contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route, so a shared error file can be added only once a route documents its status.
+
+`test_examples.py` validates every example against its response model. A primary example of a list has a `next_cursor` of null, and only a `.paged` variant has a cursor. Ids are a prefix, `aexample` and 16 digits, as in `user-aexample0000000000000001`, and timestamps are fixed.

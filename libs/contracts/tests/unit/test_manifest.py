@@ -5,6 +5,7 @@ import importlib
 import inspect
 import pkgutil
 import re
+import typing
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
@@ -13,11 +14,13 @@ from uuid import UUID
 
 import pytest
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ByteSize,
     ConfigDict,
     Field,
     ImportString,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     create_model,
@@ -41,10 +44,14 @@ from contracts.definitions import (
     DefinitionModel,
     IntegrationTransport,
     JsonPassthrough,
+    Slug,
 )
+from contracts.identity import Permission
 from contracts.manifest import (
     LEGACY_UNMANIFESTED,
+    NON_MEMBER_CONSTRAINT,
     ROUTES,
+    SLUG_CONSTRAINT,
     Binary,
     Route,
     is_unsafe,
@@ -466,6 +473,291 @@ def test_routes_by_domain_groups_in_order() -> None:
     assert routes_by_domain([]) == {}
 
 
+# Permissions and constraints
+
+
+def test_permissions_are_known() -> None:
+    known = set(Permission)
+    unknown = [
+        (route.operation_id, permission)
+        for route in ROUTES
+        for permission in route.permissions
+        if permission not in known
+    ]
+    assert unknown == []
+
+
+# Operation id: method, path, permissions, statuses besides 401, 403 and 429, and
+# the roadmap entry.
+IDENTITY = "/api/users/{user_id}/identities"
+MEMBERS = "/api/projects/{project_id}/members"
+USERS_VIEW = ("platform.users.view",)
+USERS_MANAGE = ("platform.users.manage",)
+MEMBERS_MANAGE = ("project.members.manage", "platform.memberships.manage")
+IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
+    "getMe": ("GET", "/api/me", ("session.view",), {200}, "1.2"),
+    "listUsers": ("GET", "/api/users", USERS_VIEW, {200, 422}, "1.2"),
+    "createUser": ("POST", "/api/users", USERS_MANAGE, {201, 409, 422}, "1.2"),
+    "updateUser": (
+        "PATCH",
+        "/api/users/{user_id}",
+        USERS_MANAGE,
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "listUserIdentities": ("GET", IDENTITY, USERS_VIEW, {200, 404, 422}, "1.2"),
+    "linkUserIdentity": ("POST", IDENTITY, USERS_MANAGE, {201, 404, 409, 422}, "1.2"),
+    "verifyUserIdentity": (
+        "POST",
+        IDENTITY + "/{identity_id}/verify",
+        USERS_MANAGE,
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "deleteUserIdentity": (
+        "DELETE",
+        IDENTITY + "/{identity_id}",
+        USERS_MANAGE,
+        {204, 404, 409, 422},
+        "1.2",
+    ),
+    "listProjects": ("GET", "/api/projects", ("session.view",), {200, 422}, "1.2"),
+    "getProject": (
+        "GET",
+        "/api/projects/{project_id}",
+        ("project.view", "platform.projects.list_all"),
+        {200, 404, 422},
+        "1.2",
+    ),
+    "createProject": (
+        "POST",
+        "/api/projects",
+        ("platform.projects.create",),
+        {201, 409, 422},
+        "1.1b",
+    ),
+    "updateProject": (
+        "PATCH",
+        "/api/projects/{project_id}",
+        ("project.manage",),
+        {200, 404, 422},
+        "1.1b",
+    ),
+    "archiveProject": (
+        "POST",
+        "/api/projects/{project_id}/archive",
+        ("project.manage",),
+        {200, 404, 422},
+        "1.1b",
+    ),
+    "listMembers": (
+        "GET",
+        MEMBERS,
+        ("project.view", "platform.memberships.manage"),
+        {200, 404, 422},
+        "1.2",
+    ),
+    "putMember": (
+        "PUT",
+        MEMBERS + "/{user_id}",
+        MEMBERS_MANAGE,
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "deleteMember": (
+        "DELETE",
+        MEMBERS + "/{user_id}",
+        MEMBERS_MANAGE,
+        {204, 404, 409, 422},
+        "1.2",
+    ),
+}
+
+
+def test_the_identity_and_project_routes_are_exactly_these() -> None:
+    assert {
+        route.operation_id: (
+            route.method,
+            route.path,
+            route.permissions,
+            set(route.responses) - {401, 403, 429},
+            route.roadmap_entry,
+        )
+        for route in ROUTES
+        if route.domain in ("identity", "projects")
+    } == IDENTITY_ROUTES
+
+
+ARCHIVED_PROJECT = "the members of an archived project cannot be changed"
+BREAK_GLASS_USER = (
+    "the break-glass user cannot be changed, linked or added to a project"
+)
+STATED_RULES = {
+    "createUser": (
+        "login must not have the form of a platform id",
+        "tailnet must be the tailnet this server is configured for",
+        "the login of the break-glass user is reserved",
+    ),
+    "updateUser": (
+        "the last active admin cannot be demoted or deactivated",
+        "a caller cannot change their own platform_role or is_active",
+        BREAK_GLASS_USER,
+    ),
+    "linkUserIdentity": ("a user has at most 50 identities", BREAK_GLASS_USER),
+    "verifyUserIdentity": (BREAK_GLASS_USER,),
+    "deleteUserIdentity": ("a tailscale identity cannot be deleted", BREAK_GLASS_USER),
+    "listProjects": (
+        (
+            "with platform.projects.list_all, every project is returned, with my_role "
+            "and goals null where the caller is not a member"
+        ),
+    ),
+    "getProject": (
+        (
+            "with platform.projects.list_all, a caller who is not a member gets the "
+            "project with my_role and goals null"
+        ),
+    ),
+    "putMember": (
+        "a project keeps at least one admin",
+        "an inactive user cannot be added or given another role",
+        ARCHIVED_PROJECT,
+        BREAK_GLASS_USER,
+    ),
+    "deleteMember": ("a project keeps at least one admin", ARCHIVED_PROJECT),
+}
+
+
+def test_the_identity_and_project_routes_state_their_rules() -> None:
+    shared = {NON_MEMBER_CONSTRAINT, SLUG_CONSTRAINT}
+    stated = {
+        route.operation_id: tuple(c for c in route.constraints if c not in shared)
+        for route in ROUTES
+        if route.domain in ("identity", "projects")
+    }
+    assert {name: rules for name, rules in stated.items() if rules} == STATED_RULES
+
+
+def test_project_routes_state_the_non_member_rule() -> None:
+    assert NON_MEMBER_CONSTRAINT == (
+        "a caller who is not a member and holds none of the platform permissions of "
+        "this route gets 404, as for an unknown project"
+    )
+    below_a_project = {r.operation_id for r in ROUTES if "{project_id}" in r.path}
+    assert "getProject" in below_a_project
+    stating = {r.operation_id for r in ROUTES if NON_MEMBER_CONSTRAINT in r.constraints}
+    assert stating == below_a_project
+
+
+# `Slug` is recognised by its validator, because `Annotated[Slug, ...]` is flattened
+# and no longer equals `Slug`.
+SLUG_MARKER = next(
+    item for item in cast(Any, Slug).__metadata__ if isinstance(item, AfterValidator)
+)
+
+
+def uses_slug(tp: Any, seen: set[object]) -> bool:
+    """Return whether a value of type `tp` can hold a `Slug`."""
+    if isinstance(tp, typing.TypeAliasType):
+        if tp in seen:
+            return False
+        seen.add(tp)
+        return uses_slug(tp.__value__, seen)
+    if typing.get_origin(tp) is Annotated and SLUG_MARKER in tp.__metadata__:
+        return True
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if tp in seen:
+            return False
+        seen.add(tp)
+        # `model_fields` gives a plain `str` for a `Slug` field.
+        hints = typing.get_type_hints(tp, include_extras=True)
+        return any(uses_slug(hints[name], seen) for name in tp.model_fields)
+    return any(uses_slug(arg, seen) for arg in typing.get_args(tp))
+
+
+def takes_slug(route: Route) -> bool:
+    models = (route.path_params, route.query, route.request)
+    return any(uses_slug(model, set()) for model in models if model is not None)
+
+
+def test_slug_routes_state_the_id_rule() -> None:
+    assert SLUG_CONSTRAINT == "a slug must not have the form of a platform id"
+    taking = {route.operation_id for route in ROUTES if takes_slug(route)}
+    assert "createProject" in taking
+    stating = {r.operation_id for r in ROUTES if SLUG_CONSTRAINT in r.constraints}
+    assert stating == taking
+
+
+class DirectSlug(BaseModel):
+    slug: Slug
+
+
+class InheritedSlug(DirectSlug):
+    other: int
+
+
+class DescribedSlug(BaseModel):
+    slug: Annotated[Slug, Field(description="x")]
+
+
+class DefaultedSlug(BaseModel):
+    slug: Slug = Field(default="a", description="x")
+
+
+class OptionalSlug(BaseModel):
+    slug: Slug | None = None
+
+
+class SlugItems(BaseModel):
+    slugs: list[Slug]
+
+
+class SlugKeys(BaseModel):
+    counts: dict[Slug, int]
+
+
+class NestedSlug(BaseModel):
+    items: list[DirectSlug]
+
+
+class RecursiveSlug(BaseModel):
+    children: list["RecursiveSlug"]
+    slug: Slug
+
+
+class NoSlug(BaseModel):
+    limits: typing.ClassVar[Slug] = "a"
+
+    children: list["NoSlug"]
+    payload: JsonValue
+    kind: Literal["slug"]
+    name: str
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        DirectSlug,
+        InheritedSlug,
+        DescribedSlug,
+        DefaultedSlug,
+        OptionalSlug,
+        SlugItems,
+        SlugKeys,
+        NestedSlug,
+        RecursiveSlug,
+    ],
+)
+@pytest.mark.parametrize("slot", ["path_params", "query", "request"])
+def test_every_way_of_taking_a_slug_is_found(slot: str, model: type[BaseModel]) -> None:
+    assert takes_slug(make_route(**{slot: model}))
+
+
+def test_a_route_that_takes_no_slug_is_not_reported() -> None:
+    assert not takes_slug(make_route(request=NoSlug))
+    assert not takes_slug(make_route(responses={200: DirectSlug}))
+
+
 # Names
 
 
@@ -529,6 +821,7 @@ def test_error_status_mapping_total() -> None:
         "payload_too_large": 413,
         "unsupported_media_type": 415,
         "validation_failed": 422,
+        "login_reserved": 422,
         "rate_limited": 429,
         "not_implemented": 501,
         "unavailable": 503,
@@ -541,6 +834,7 @@ def test_status_fallback_inverse() -> None:
         assert ERROR_STATUS[code] == status
     assert STATUS_FALLBACK_CODE[403] is ErrorCode.forbidden
     assert STATUS_FALLBACK_CODE[400] is ErrorCode.bad_request
+    assert STATUS_FALLBACK_CODE[422] is ErrorCode.validation_failed
 
 
 def test_status_mappings_are_read_only() -> None:

@@ -1,0 +1,109 @@
+{
+  "$defs": {
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    },
+    "ProjectState": {
+      "description": "Whether a project is in use.",
+      "enum": [
+        "active",
+        "archived"
+      ],
+      "title": "ProjectState",
+      "type": "string"
+    },
+    "ProjectSummary": {
+      "additionalProperties": false,
+      "description": "A project.",
+      "properties": {
+        "goals": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null when none are set, and always when `my_role` is null.",
+          "title": "Goals"
+        },
+        "id": {
+          "pattern": "^project-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "my_role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The caller's stored role, for display; null when they are not a member. `project_permissions` of the session decides what they may do."
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "slug": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Slug",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ProjectState"
+        }
+      },
+      "required": [
+        "id",
+        "slug",
+        "name",
+        "state",
+        "goals",
+        "my_role"
+      ],
+      "title": "ProjectSummary",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One page of projects.",
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/ProjectSummary"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Next Cursor",
+      "x-cursor": true
+    }
+  },
+  "required": [
+    "items",
+    "next_cursor"
+  ],
+  "title": "ProjectList",
+  "type": "object"
+}

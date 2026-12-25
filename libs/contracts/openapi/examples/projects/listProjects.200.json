@@ -1,0 +1,21 @@
+{
+  "items": [
+    {
+      "id": "project-aexample0000000000000001",
+      "slug": "payments",
+      "name": "Payments",
+      "state": "active",
+      "goals": "Move invoicing to the new ledger.",
+      "my_role": "admin"
+    },
+    {
+      "id": "project-aexample0000000000000002",
+      "slug": "website",
+      "name": "Website",
+      "state": "active",
+      "goals": "Relaunch the public website.",
+      "my_role": "member"
+    }
+  ],
+  "next_cursor": null
+}

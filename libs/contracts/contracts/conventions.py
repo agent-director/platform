@@ -41,6 +41,7 @@ class ErrorCode(StrEnum):
     payload_too_large = "payload_too_large"
     unsupported_media_type = "unsupported_media_type"
     validation_failed = "validation_failed"
+    login_reserved = "login_reserved"
     rate_limited = "rate_limited"
     not_implemented = "not_implemented"
     unavailable = "unavailable"
@@ -59,6 +60,7 @@ ERROR_STATUS: Mapping[ErrorCode, int] = MappingProxyType(
         ErrorCode.payload_too_large: 413,
         ErrorCode.unsupported_media_type: 415,
         ErrorCode.validation_failed: 422,
+        ErrorCode.login_reserved: 422,
         ErrorCode.rate_limited: 429,
         ErrorCode.not_implemented: 501,
         ErrorCode.unavailable: 503,

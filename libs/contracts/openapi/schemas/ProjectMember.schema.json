@@ -1,0 +1,80 @@
+{
+  "$defs": {
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    },
+    "UserSummary": {
+      "additionalProperties": false,
+      "description": "A user as other resources refer to them.",
+      "properties": {
+        "display_name": {
+          "description": "The name to show. It can be empty.",
+          "title": "Display Name",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^user-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "login": {
+          "title": "Login",
+          "type": "string"
+        },
+        "platform_role": {
+          "$ref": "#/$defs/PlatformRole",
+          "description": "The stored platform role, for display. It is not what decides what the user may do; for the caller, `permissions` is."
+        }
+      },
+      "required": [
+        "id",
+        "login",
+        "display_name",
+        "platform_role"
+      ],
+      "title": "UserSummary",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A user's membership of a project.",
+  "properties": {
+    "added_at": {
+      "format": "date-time",
+      "title": "Added At",
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/$defs/ProjectRole",
+      "description": "The stored role in the project, for display."
+    },
+    "user": {
+      "$ref": "#/$defs/UserSummary"
+    }
+  },
+  "required": [
+    "user",
+    "role",
+    "added_at"
+  ],
+  "title": "ProjectMember",
+  "type": "object"
+}

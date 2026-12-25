@@ -1,0 +1,276 @@
+{
+  "$defs": {
+    "CapabilityCeiling": {
+      "additionalProperties": false,
+      "description": "The highest roles that the caller's Tailscale capability lets them use.\n\nA role above the ceiling counts as the ceiling for as long as the request\ncomes from that device. The stored role does not change.",
+      "properties": {
+        "max_platform_role": {
+          "$ref": "#/$defs/PlatformRole"
+        },
+        "max_project_role": {
+          "$ref": "#/$defs/ProjectRole"
+        }
+      },
+      "required": [
+        "max_platform_role",
+        "max_project_role"
+      ],
+      "title": "CapabilityCeiling",
+      "type": "object"
+    },
+    "IdentityContext": {
+      "additionalProperties": false,
+      "description": "The identity that a request was made with.",
+      "properties": {
+        "capability_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapabilityCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set for a Tailscale identity; null on any other surface."
+        },
+        "external_id": {
+          "description": "The id of the account on its surface. Never read it as a platform id, even when it looks like one.",
+          "title": "External Id",
+          "type": "string"
+        },
+        "surface": {
+          "$ref": "#/$defs/IdentitySurface"
+        },
+        "tailnet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tailnet of a Tailscale identity; null on any other surface.",
+          "title": "Tailnet"
+        },
+        "verified": {
+          "description": "An unverified identity can only observe.",
+          "title": "Verified",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "surface",
+        "tailnet",
+        "external_id",
+        "verified",
+        "capability_ceiling"
+      ],
+      "title": "IdentityContext",
+      "type": "object"
+    },
+    "IdentitySurface": {
+      "description": "Where an identity comes from.",
+      "enum": [
+        "tailscale",
+        "cli",
+        "acp",
+        "slack",
+        "break_glass"
+      ],
+      "title": "IdentitySurface",
+      "type": "string"
+    },
+    "Permission": {
+      "description": "One thing a caller may do.\n\n`platform.*` and `session.view` come from the platform role. `project.*` and\n`approvals.decide` come from the role in that project, so holding a platform\nrole never grants them.",
+      "enum": [
+        "session.view",
+        "platform.users.view",
+        "platform.users.manage",
+        "platform.memberships.manage",
+        "platform.projects.list_all",
+        "platform.projects.create",
+        "platform.catalog.view",
+        "platform.catalog.manage",
+        "platform.usage.view",
+        "platform.admin_jobs.view",
+        "platform.admin_jobs.manage",
+        "platform.legacy_config.manage",
+        "project.view",
+        "project.operate",
+        "project.usage.view",
+        "project.members.manage",
+        "project.manage",
+        "approvals.decide"
+      ],
+      "title": "Permission",
+      "type": "string"
+    },
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    },
+    "ProjectMembership": {
+      "additionalProperties": false,
+      "description": "A project the caller is a member of.",
+      "properties": {
+        "project_id": {
+          "pattern": "^project-[a-z][a-z0-9]{23}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "project_name": {
+          "title": "Project Name",
+          "type": "string"
+        },
+        "project_slug": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Project Slug",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/ProjectRole",
+          "description": "The stored role in the project, for display. `project_permissions` decides what the caller may do."
+        }
+      },
+      "required": [
+        "project_id",
+        "project_slug",
+        "project_name",
+        "role"
+      ],
+      "title": "ProjectMembership",
+      "type": "object"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    },
+    "SessionInfo": {
+      "additionalProperties": false,
+      "description": "The session that a request belongs to.",
+      "properties": {
+        "break_glass": {
+          "description": "True for an emergency session, which cannot change who has access.",
+          "title": "Break Glass",
+          "type": "boolean"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the session ends; null when it has no end of its own.",
+          "title": "Expires At"
+        }
+      },
+      "required": [
+        "break_glass",
+        "expires_at"
+      ],
+      "title": "SessionInfo",
+      "type": "object"
+    },
+    "UserSummary": {
+      "additionalProperties": false,
+      "description": "A user as other resources refer to them.",
+      "properties": {
+        "display_name": {
+          "description": "The name to show. It can be empty.",
+          "title": "Display Name",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^user-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "login": {
+          "title": "Login",
+          "type": "string"
+        },
+        "platform_role": {
+          "$ref": "#/$defs/PlatformRole",
+          "description": "The stored platform role, for display. It is not what decides what the user may do; for the caller, `permissions` is."
+        }
+      },
+      "required": [
+        "id",
+        "login",
+        "display_name",
+        "platform_role"
+      ],
+      "title": "UserSummary",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The caller: who they are, how they signed in and what they may do.\n\n`permissions` and `project_permissions` take the capability ceiling, the\nverification and the kind of session into account. The roles in `user` and\n`memberships` are the stored ones and do not.",
+  "properties": {
+    "identity": {
+      "$ref": "#/$defs/IdentityContext"
+    },
+    "memberships": {
+      "items": {
+        "$ref": "#/$defs/ProjectMembership"
+      },
+      "title": "Memberships",
+      "type": "array"
+    },
+    "permissions": {
+      "description": "What the caller may do outside projects, sorted.",
+      "items": {
+        "$ref": "#/$defs/Permission"
+      },
+      "title": "Permissions",
+      "type": "array"
+    },
+    "project_permissions": {
+      "description": "What the caller may do inside each project they are a member of, by project id. Each list is sorted and does not repeat `permissions`.",
+      "patternProperties": {
+        "^project-[a-z][a-z0-9]{23}$": {
+          "items": {
+            "$ref": "#/$defs/Permission"
+          },
+          "type": "array"
+        }
+      },
+      "title": "Project Permissions",
+      "type": "object"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionInfo"
+    },
+    "user": {
+      "$ref": "#/$defs/UserSummary"
+    }
+  },
+  "required": [
+    "user",
+    "identity",
+    "session",
+    "memberships",
+    "permissions",
+    "project_permissions"
+  ],
+  "title": "MeResponse",
+  "type": "object"
+}

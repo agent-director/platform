@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One thing a caller may do.\n\n`platform.*` and `session.view` come from the platform role. `project.*` and\n`approvals.decide` come from the role in that project, so holding a platform\nrole never grants them.",
+  "enum": [
+    "session.view",
+    "platform.users.view",
+    "platform.users.manage",
+    "platform.memberships.manage",
+    "platform.projects.list_all",
+    "platform.projects.create",
+    "platform.catalog.view",
+    "platform.catalog.manage",
+    "platform.usage.view",
+    "platform.admin_jobs.view",
+    "platform.admin_jobs.manage",
+    "platform.legacy_config.manage",
+    "project.view",
+    "project.operate",
+    "project.usage.view",
+    "project.members.manage",
+    "project.manage",
+    "approvals.decide"
+  ],
+  "title": "Permission",
+  "type": "string"
+}

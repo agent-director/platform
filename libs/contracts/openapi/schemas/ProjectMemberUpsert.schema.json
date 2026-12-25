@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The role to give a user in a project, whether or not they are a member.",
+  "properties": {
+    "role": {
+      "$ref": "#/$defs/ProjectRole"
+    }
+  },
+  "required": [
+    "role"
+  ],
+  "title": "ProjectMemberUpsert",
+  "type": "object"
+}

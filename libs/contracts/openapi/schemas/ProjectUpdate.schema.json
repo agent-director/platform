@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Changes to a project. A field that is left out keeps its value.",
+  "properties": {
+    "goals": {
+      "anyOf": [
+        {
+          "maxLength": 10000,
+          "pattern": "^[^\\x00]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The goals of the project. Null removes them.",
+      "title": "Goals"
+    },
+    "name": {
+      "description": "The name to show.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "title": "Name",
+      "type": "string"
+    }
+  },
+  "title": "ProjectUpdate",
+  "type": "object"
+}

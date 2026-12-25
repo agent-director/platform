@@ -1,0 +1,4 @@
+{
+  "detail": "this identity belongs to no user; an administrator has to create one",
+  "code": "identity_not_registered"
+}

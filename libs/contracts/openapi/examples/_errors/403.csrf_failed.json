@@ -1,0 +1,4 @@
+{
+  "detail": "the X-Platform-CSRF header is missing or wrong",
+  "code": "csrf_failed"
+}

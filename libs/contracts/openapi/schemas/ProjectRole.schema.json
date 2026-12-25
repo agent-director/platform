@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A user's role in one project.",
+  "enum": [
+    "admin",
+    "member",
+    "observer"
+  ],
+  "title": "ProjectRole",
+  "type": "string"
+}

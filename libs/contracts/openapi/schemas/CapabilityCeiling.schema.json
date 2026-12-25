@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The highest roles that the caller's Tailscale capability lets them use.\n\nA role above the ceiling counts as the ceiling for as long as the request\ncomes from that device. The stored role does not change.",
+  "properties": {
+    "max_platform_role": {
+      "$ref": "#/$defs/PlatformRole"
+    },
+    "max_project_role": {
+      "$ref": "#/$defs/ProjectRole"
+    }
+  },
+  "required": [
+    "max_platform_role",
+    "max_project_role"
+  ],
+  "title": "CapabilityCeiling",
+  "type": "object"
+}

@@ -1,0 +1,4 @@
+{
+  "detail": "the last active admin cannot be demoted or deactivated",
+  "code": "conflict"
+}

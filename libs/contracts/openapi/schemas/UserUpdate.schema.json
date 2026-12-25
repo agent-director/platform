@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Changes to a user. A field that is left out keeps its value.",
+  "properties": {
+    "display_name": {
+      "description": "The name to show.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "title": "Display Name",
+      "type": "string"
+    },
+    "is_active": {
+      "description": "Whether the user may use the platform.",
+      "title": "Is Active",
+      "type": "boolean"
+    },
+    "platform_role": {
+      "$ref": "#/$defs/PlatformRole",
+      "description": "The new platform role."
+    }
+  },
+  "title": "UserUpdate",
+  "type": "object"
+}

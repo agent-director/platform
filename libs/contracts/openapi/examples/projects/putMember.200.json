@@ -1,0 +1,10 @@
+{
+  "user": {
+    "id": "user-aexample0000000000000002",
+    "login": "bob@example.com",
+    "display_name": "Bob Example",
+    "platform_role": "operator"
+  },
+  "role": "admin",
+  "added_at": "2026-01-11T09:00:00Z"
+}

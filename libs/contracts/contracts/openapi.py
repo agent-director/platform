@@ -8,7 +8,7 @@ refer to, become components.
 """
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -21,6 +21,9 @@ SCHEMA_REF_PREFIX = "#/components/schemas/"
 
 _COMPONENT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
+_VARIANT_FILE = re.compile(
+    r"(?P<stem>[^/.]+/[^/.]+\.[0-9]{3})\.(?P<variant>[a-z][a-z0-9_]*)\.json"
+)
 
 _DESCRIPTION = """\
 The API behind the Agent Director web interface.
@@ -60,7 +63,7 @@ RESPONSE_DESCRIPTIONS = {
 
 
 class ContractError(Exception):
-    """Raised when the manifest cannot be assembled into a valid document."""
+    """Raised when the manifest and its examples do not form a valid contract."""
 
 
 def map_references(node: Any, change: Callable[[str], str]) -> Any:
@@ -343,3 +346,64 @@ def build_openapi(routes: Sequence[Route] = ROUTES) -> dict[str, Any]:
         "paths": paths,
         "components": {"schemas": _reachable(paths, schemas.components)},
     }
+
+
+def example_is_exempt(response: type[BaseModel] | type[Binary] | None) -> bool:
+    """Return True when a response has no JSON body, so it needs no example."""
+    return response is None or response is Binary
+
+
+def _shared_error(route: Route, status: int) -> str:
+    if status == 403 and is_unsafe(route):
+        return "_errors/403.csrf_failed.json"
+    return f"_errors/{status}.json"
+
+
+def resolve_examples(
+    routes: Sequence[Route], files: Iterable[str]
+) -> dict[str, dict[str, str]]:
+    """Return the example files of every operation, by operation id and scenario.
+
+    `files` are paths relative to `openapi/examples`; the returned paths are
+    relative to `openapi`. A scenario is `<status>` for the primary example of a
+    status and `<status>.<variant>` for a further one. The primary example is
+    `<domain>/<operationId>.<status>.json`. An error status without that file
+    uses the shared `_errors/<status>.json`, or `_errors/403.csrf_failed.json`
+    for the 403 of an unsafe route.
+
+    Raises `ContractError` naming every status with a JSON body that has no
+    example, and every file that no route uses.
+    """
+    available = set(files)
+    variants: dict[str, dict[str, str]] = {}
+    for name in sorted(available):
+        match = _VARIANT_FILE.fullmatch(name)
+        if match is not None:
+            variants.setdefault(match["stem"], {})[match["variant"]] = name
+
+    index: dict[str, dict[str, str]] = {}
+    used: set[str] = set()
+    problems: list[str] = []
+    for route in routes:
+        found: dict[str, str] = {}
+        for status, response in route.responses.items():
+            if example_is_exempt(response):
+                continue
+            stem = f"{route.domain}/{route.operation_id}.{status}"
+            primary = f"{stem}.json"
+            if primary not in available and not 200 <= status < 300:
+                primary = _shared_error(route, status)
+            if primary in available:
+                found[str(status)] = primary
+            else:
+                problems.append(f"missing example: {route.operation_id} {status}")
+            for variant, name in variants.get(stem, {}).items():
+                found[f"{status}.{variant}"] = name
+        used.update(found.values())
+        index[route.operation_id] = {
+            scenario: f"examples/{name}" for scenario, name in found.items()
+        }
+    problems += [f"orphan example: {name}" for name in available - used]
+    if problems:
+        raise ContractError("\n".join(sorted(problems)))
+    return index

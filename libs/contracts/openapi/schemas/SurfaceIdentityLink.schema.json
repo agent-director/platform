@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An account to link to a user.\n\nOnly an administrator links identities. The new identity is unverified.",
+  "properties": {
+    "external_id": {
+      "description": "The id of the account on its surface. Whitespace at the ends is removed, and for `cli` the id is lowercased. It holds no control or invisible character.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u212a]+$",
+      "title": "External Id",
+      "type": "string"
+    },
+    "surface": {
+      "enum": [
+        "cli",
+        "acp",
+        "slack"
+      ],
+      "title": "Surface",
+      "type": "string"
+    }
+  },
+  "required": [
+    "surface",
+    "external_id"
+  ],
+  "title": "SurfaceIdentityLink",
+  "type": "object"
+}

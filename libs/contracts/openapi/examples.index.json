@@ -1,0 +1,141 @@
+{
+  "archiveProject": {
+    "200": "examples/projects/archiveProject.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "createProject": {
+    "201": "examples/projects/createProject.201.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "createUser": {
+    "201": "examples/identity/createUser.201.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "403.forbidden": "examples/identity/createUser.403.forbidden.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "422.login_reserved": "examples/identity/createUser.422.login_reserved.json",
+    "429": "examples/_errors/429.json"
+  },
+  "deleteMember": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "deleteUserIdentity": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getHealth": {
+    "200": "examples/health/getHealth.200.json"
+  },
+  "getMe": {
+    "200": "examples/identity/getMe.200.json",
+    "200.break_glass": "examples/identity/getMe.200.break_glass.json",
+    "200.ceiling": "examples/identity/getMe.200.ceiling.json",
+    "200.observer": "examples/identity/getMe.200.observer.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "403.identity_not_registered": "examples/identity/getMe.403.identity_not_registered.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getProject": {
+    "200": "examples/projects/getProject.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "linkUserIdentity": {
+    "201": "examples/identity/linkUserIdentity.201.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listMembers": {
+    "200": "examples/projects/listMembers.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listProjects": {
+    "200": "examples/projects/listProjects.200.json",
+    "200.admin_all": "examples/projects/listProjects.200.admin_all.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listUserIdentities": {
+    "200": "examples/identity/listUserIdentities.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listUsers": {
+    "200": "examples/identity/listUsers.200.json",
+    "200.paged": "examples/identity/listUsers.200.paged.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "putMember": {
+    "200": "examples/projects/putMember.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "updateProject": {
+    "200": "examples/projects/updateProject.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "updateUser": {
+    "200": "examples/identity/updateUser.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/identity/updateUser.409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "verifyUserIdentity": {
+    "200": "examples/identity/verifyUserIdentity.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  }
+}

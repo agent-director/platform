@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "id": "user-aexample0000000000000001",
+      "login": "alice@example.com",
+      "display_name": "Alice Example",
+      "platform_role": "admin",
+      "is_active": true,
+      "created_at": "2026-01-05T09:00:00Z",
+      "identities": [
+        {
+          "id": "ident-aexample0000000000000001",
+          "surface": "tailscale",
+          "tailnet": "example.com",
+          "external_id": "alice@example.com",
+          "verified_at": "2026-01-05T09:00:00Z"
+        }
+      ]
+    }
+  ],
+  "next_cursor": "example-cursor"
+}
