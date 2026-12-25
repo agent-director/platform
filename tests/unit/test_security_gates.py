@@ -763,12 +763,16 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         for line in (ROOT / "Makefile").read_text().splitlines()
         if "trivy fs" in line and "--scanners misconfig,secret" in line
     ]
-    assert len(lines) == 2
+    assert len(lines) == 3
     assert any(
         f"--helm-values charts/platform/{PLATFORM_RECIPIENTS}" in line for line in lines
     )
     assert any(
         line.endswith("charts/agent-substrate") and "--helm-values" not in line
+        for line in lines
+    )
+    assert any(
+        line.endswith("charts/postgres-operator-rbac") and "--helm-values" not in line
         for line in lines
     )
 
@@ -842,6 +846,11 @@ def _prepare_checkov_workspace(tmp_path: Path, charts: tuple[str, ...]) -> None:
             "agent-substrate", ("-d", "charts/agent-substrate"), id="substrate"
         ),
         pytest.param(
+            "postgres-operator-rbac",
+            ("-d", "charts/postgres-operator-rbac"),
+            id="postgres-operator-rbac",
+        ),
+        pytest.param(
             "platform",
             (
                 "-d",
@@ -881,6 +890,11 @@ def test_checkov_helm_charts_pass_cleanly(
         assert any(
             resource.startswith("Job.") and "rustfs-bucket-init" in resource
             for resource in scanned
+        )
+    elif chart == "postgres-operator-rbac":
+        assert "Role.platform.platform-postgres-operator" in scanned, scanned
+        assert "ClusterRole.default.platform-postgres-operator-cluster" in scanned, (
+            scanned
         )
     else:
         assert any(

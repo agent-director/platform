@@ -611,16 +611,25 @@ deploy() {
         INGRESS_IMAGE=$(check_mock_render)
     fi
 
+    kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
+    helm_context upgrade --install "${PROVIDER_RELEASE_NAME}-rbac" charts/postgres-operator-rbac \
+        --namespace "$PROVIDER_NAMESPACE" --create-namespace \
+        --set-string "watchedNamespace=$NAMESPACE" \
+        --wait --timeout "$WAIT_TIMEOUT"
+    run helm show crds postgres-operator \
+        --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
+        --version "$POSTGRES_OPERATOR_VERSION" | \
+        kube apply --server-side --force-conflicts -f -
     helm_context upgrade --install "$PROVIDER_RELEASE_NAME" postgres-operator \
         --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
         --version "$POSTGRES_OPERATOR_VERSION" \
         --namespace "$PROVIDER_NAMESPACE" --create-namespace \
         -f charts/postgres-operator-values.yaml \
+        --set-string "configKubernetes.watched_namespace=$NAMESPACE" \
         --wait --timeout "$WAIT_TIMEOUT"
     wait_deployments "$PROVIDER_NAMESPACE" "$PROVIDER_RELEASE_NAME"
     kube wait --for=condition=Established crd/postgresqls.acid.zalan.do --timeout "$WAIT_TIMEOUT"
 
-    kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
     if run jq -e '.GH_PAT | length > 0' > /dev/null <<< "$APPLICATION_SETTINGS"; then
         run jq --arg namespace "$NAMESPACE" \
             'if (.GH_USER | length) == 0 then error("GH_USER is required with GH_PAT") else {apiVersion:"v1",kind:"Secret",metadata:{name:"ghcr-secret",namespace:$namespace},type:"kubernetes.io/dockerconfigjson",data:{".dockerconfigjson":({auths:{"ghcr.io":{username:.GH_USER,password:.GH_PAT,auth:((.GH_USER+":"+.GH_PAT)|@base64)}}}|tojson|@base64)}} end' <<< "$APPLICATION_SETTINGS" | kube apply -f - # betterleaks:allow

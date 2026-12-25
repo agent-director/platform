@@ -2054,3 +2054,150 @@ def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
             "--ignore-not-found",
             check=False,
         )
+
+
+def _ready_master_pod(
+    contract: ClusterContract, namespace: str, db_service: str
+) -> dict[str, Any] | None:
+    result = contract.kubectl(
+        "get",
+        "pods",
+        "--namespace",
+        namespace,
+        "--selector",
+        f"cluster-name={db_service},spilo-role=master",
+        "-o",
+        "json",
+    )
+    items = json.loads(result.stdout).get("items", [])
+    for pod in items:
+        if pod["metadata"].get("deletionTimestamp"):
+            continue
+        status = pod.get("status", {})
+        if status.get("phase") != "Running":
+            continue
+        conditions = status.get("conditions", [])
+        if any(
+            cond.get("type") == "Ready" and cond.get("status") == "True"
+            for cond in conditions
+        ):
+            return pod
+    return None
+
+
+# Intentionally deletes the master pod; keep it after earlier tests that rely on
+# per-test database_endpoint forwards.
+def test_postgres_operator_has_narrowed_rights_and_recovers_database_pod(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    contract = integration_env.contract
+    provider_manifest = contract.manifest(
+        contract.provider_release, contract.provider_namespace
+    )
+    operator_deployments = [
+        item for item in provider_manifest if item["kind"] == "Deployment"
+    ]
+    assert len(operator_deployments) == 1, operator_deployments
+    deployment = operator_deployments[0]
+    pod_spec = deployment["spec"]["template"]["spec"]
+    service_account = pod_spec.get("serviceAccountName") or pod_spec.get(
+        "serviceAccount"
+    )
+    assert service_account, deployment
+
+    subject = f"system:serviceaccount:{contract.provider_namespace}:{service_account}"
+    for target_namespace in ("kube-system", "default"):
+        for verb, resource, subresource in (
+            ("create", "statefulsets.apps", None),
+            ("get", "secrets", None),
+            ("list", "secrets", None),
+            ("create", "pods", "exec"),
+        ):
+            args = ["auth", "can-i", verb, resource]
+            if subresource is not None:
+                args.append(f"--subresource={subresource}")
+            args.extend(("--namespace", target_namespace, "--as", subject))
+            result = contract.kubectl(*args, check=False)
+            assert result.returncode == 1, (
+                target_namespace,
+                verb,
+                resource,
+                subresource,
+                result.stdout,
+                result.stderr,
+            )
+            assert result.stdout.strip() == "no", (
+                target_namespace,
+                verb,
+                resource,
+                subresource,
+                result.stdout,
+                result.stderr,
+            )
+
+    exec_allowed = contract.kubectl(
+        "auth",
+        "can-i",
+        "create",
+        "pods",
+        "--subresource=exec",
+        "--namespace",
+        contract.namespace,
+        "--as",
+        subject,
+        check=False,
+    )
+    assert exec_allowed.returncode == 0, (
+        contract.namespace,
+        exec_allowed.stdout,
+        exec_allowed.stderr,
+    )
+    assert exec_allowed.stdout.strip() == "yes", (
+        contract.namespace,
+        exec_allowed.stdout,
+        exec_allowed.stderr,
+    )
+
+    db_service = required_value(integration_env.lifecycle, "databaseService")
+    original = _ready_master_pod(contract, contract.namespace, db_service)
+    assert original is not None, f"no Running Ready master pod for {db_service}"
+    original_name = original["metadata"]["name"]
+    original_uid = original["metadata"]["uid"]
+
+    contract.kubectl(
+        "delete",
+        "pod",
+        original_name,
+        "--namespace",
+        contract.namespace,
+        "--wait=false",
+    )
+
+    deadline = time.monotonic() + 240.0
+    recovered = None
+    while time.monotonic() < deadline:
+        candidate = _ready_master_pod(contract, contract.namespace, db_service)
+        if candidate is not None and candidate["metadata"]["uid"] != original_uid:
+            recovered = candidate
+            break
+        time.sleep(2.0)
+    assert recovered is not None, (
+        f"master pod for {db_service} did not recover with a new UID"
+    )
+
+    match_labels = deployment["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in match_labels.items())
+    logs = contract.kubectl(
+        "logs",
+        "--namespace",
+        contract.provider_namespace,
+        "--selector",
+        selector,
+        "--all-containers=true",
+        "--tail=-1",
+    ).stdout
+    assert logs.strip(), "postgres-operator produced no logs"
+    forbidden_lines = [
+        line for line in logs.splitlines() if "forbidden" in line.lower()
+    ]
+    assert not forbidden_lines, forbidden_lines

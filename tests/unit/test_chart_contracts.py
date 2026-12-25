@@ -1854,11 +1854,249 @@ def test_provider_spilo_identity_can_read_group_owned_tls(chart_dir: str) -> Non
     values = yaml.safe_load(
         (Path(chart_dir).parent / "postgres-operator-values.yaml").read_text()
     )
+    assert values["rbac"]["create"] is False
+    assert values["serviceAccount"] == {
+        "create": False,
+        "name": "platform-postgres-operator",
+    }
+    assert values["podServiceAccount"] == {"name": "platform-postgres-pod"}
+    assert values["configGeneral"]["enable_crd_registration"] is False
     configuration = values["configKubernetes"]
+    assert configuration["watched_namespace"] == "platform"
     assert configuration["enable_readiness_probe"] is True
     assert configuration["spilo_runasuser"] == 101
     assert configuration["spilo_runasgroup"] == 103
     assert configuration["spilo_fsgroup"] == 103
+
+
+def test_postgres_operator_rbac_same_namespace_renders_six_scoped_objects(
+    chart_dir: str,
+) -> None:
+    rbac_chart = chart_path(chart_dir, "postgres-operator-rbac")
+    documents = render(rbac_chart, namespace="platform")
+    objects = {
+        (doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace"))
+        for doc in documents
+    }
+    assert len(documents) == 6
+    assert objects == {
+        ("ServiceAccount", "platform-postgres-operator", "platform"),
+        ("ClusterRole", "platform-postgres-pod", None),
+        ("ClusterRole", "platform-postgres-operator-cluster", None),
+        ("ClusterRoleBinding", "platform-postgres-operator-cluster", None),
+        ("Role", "platform-postgres-operator", "platform"),
+        ("RoleBinding", "platform-postgres-operator", "platform"),
+    }
+
+    pod_role = resource(documents, "ClusterRole", "platform-postgres-pod")
+    assert pod_role["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["configmaps", "endpoints"],
+            "verbs": [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["pods"],
+            "verbs": ["get", "list", "patch", "update", "watch"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["services"],
+            "verbs": ["create"],
+        },
+    ]
+
+    cluster_role = resource(
+        documents, "ClusterRole", "platform-postgres-operator-cluster"
+    )
+    assert cluster_role["rules"] == [
+        {
+            "apiGroups": ["apiextensions.k8s.io"],
+            "resources": ["customresourcedefinitions"],
+            "verbs": ["get"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["nodes"],
+            "verbs": ["get", "list", "watch"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["persistentvolumes"],
+            "verbs": ["get", "list"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["namespaces"],
+            "verbs": ["get"],
+        },
+    ]
+
+    cluster_binding = resource(
+        documents, "ClusterRoleBinding", "platform-postgres-operator-cluster"
+    )
+    assert cluster_binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "platform-postgres-operator-cluster",
+    }
+    assert cluster_binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "platform-postgres-operator",
+            "namespace": "platform",
+        }
+    ]
+
+    for doc in documents:
+        if doc["kind"] in {"Role", "ClusterRole"}:
+            for rule in doc["rules"]:
+                for field in ("apiGroups", "resources", "verbs"):
+                    assert "*" not in rule[field], (doc["metadata"]["name"], field)
+        if doc["kind"] == "ClusterRoleBinding":
+            assert doc["roleRef"]["name"] != "platform-postgres-pod"
+
+    operator_role = resource(documents, "Role", "platform-postgres-operator")
+    config_rules = [
+        rule
+        for rule in operator_role["rules"]
+        if "operatorconfigurations" in rule["resources"]
+    ]
+    assert config_rules == [
+        {
+            "apiGroups": ["acid.zalan.do"],
+            "resources": ["operatorconfigurations"],
+            "verbs": ["get", "list", "watch"],
+        }
+    ]
+
+    sa = resource(documents, "ServiceAccount", "platform-postgres-operator")
+    assert sa.get("automountServiceAccountToken") is not False
+
+
+def test_postgres_operator_rbac_separate_namespace_adds_config_role(
+    chart_dir: str,
+) -> None:
+    rbac_chart = chart_path(chart_dir, "postgres-operator-rbac")
+    documents = render(
+        rbac_chart,
+        namespace="postgres-op",
+        string_settings={"watchedNamespace": "platform"},
+    )
+    objects = {
+        (doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace"))
+        for doc in documents
+    }
+    assert len(documents) == 8
+    assert objects == {
+        ("ServiceAccount", "platform-postgres-operator", "postgres-op"),
+        ("ClusterRole", "platform-postgres-pod", None),
+        ("ClusterRole", "platform-postgres-operator-cluster", None),
+        ("ClusterRoleBinding", "platform-postgres-operator-cluster", None),
+        ("Role", "platform-postgres-operator", "platform"),
+        ("RoleBinding", "platform-postgres-operator", "platform"),
+        ("Role", "platform-postgres-operator-config", "postgres-op"),
+        ("RoleBinding", "platform-postgres-operator-config", "postgres-op"),
+    }
+
+    operator_role = resource(documents, "Role", "platform-postgres-operator")
+    for rule in operator_role["rules"]:
+        assert "operatorconfigurations" not in rule["resources"]
+
+    config_role = resource(documents, "Role", "platform-postgres-operator-config")
+    assert config_role["rules"] == [
+        {
+            "apiGroups": ["acid.zalan.do"],
+            "resources": ["operatorconfigurations"],
+            "verbs": ["get", "list", "watch"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "verbs": ["get", "list", "watch"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["events"],
+            "verbs": ["create", "get", "list", "patch", "update", "watch"],
+        },
+    ]
+
+    config_binding = resource(
+        documents, "RoleBinding", "platform-postgres-operator-config"
+    )
+    assert config_binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "platform-postgres-operator",
+            "namespace": "postgres-op",
+        }
+    ]
+    operator_binding = resource(documents, "RoleBinding", "platform-postgres-operator")
+    assert operator_binding["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "platform-postgres-operator",
+            "namespace": "postgres-op",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "invalid_namespace",
+    [
+        "UPPER",
+        "",
+        "a" * 64,
+        'bad namespace"',
+    ],
+)
+def test_postgres_operator_rbac_rejects_invalid_watched_namespace(
+    chart_dir: str, invalid_namespace: str
+) -> None:
+    rbac_chart = chart_path(chart_dir, "postgres-operator-rbac")
+    schema_stderr = render_error(
+        rbac_chart,
+        namespace="platform",
+        string_settings={"watchedNamespace": invalid_namespace},
+    )
+    assert SCHEMA_ERROR in schema_stderr
+
+    bypass = subprocess.run(
+        [
+            "helm",
+            "template",
+            RELEASE,
+            str(rbac_chart),
+            "--namespace",
+            "platform",
+            "--skip-schema-validation",
+            "--set-string",
+            f"watchedNamespace={invalid_namespace}",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bypass.returncode != 0
+    assert "watchedNamespace" in bypass.stderr
+
+
+def test_postgres_operator_rbac_schema_rejects_unknown_keys(chart_dir: str) -> None:
+    rbac_chart = chart_path(chart_dir, "postgres-operator-rbac")
+    stderr = render_error(rbac_chart, {"unexpectedKey": "value"}, namespace="platform")
+    assert SCHEMA_ERROR in stderr
+    assert "additional properties 'unexpectedKey' not allowed" in stderr
 
 
 def test_chart_values_use_renovate_compatible_image_mappings(chart_dir: str) -> None:
