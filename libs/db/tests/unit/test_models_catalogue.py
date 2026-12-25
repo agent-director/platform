@@ -791,7 +791,8 @@ def test_a_concurrent_rename_waits_for_an_uncommitted_override(world: World) -> 
         Builder(holder, world.owner).variant(slug="o", name="same", overrides_id=target)
         thread = threading.Thread(target=rename)
         thread.start()
-        assert wait_until(lambda: lock_waiters(world.env) > 0), (
+        holder_pid = holder.info.backend_pid
+        assert wait_until(lambda: lock_waiters(world.env, holder_pid) > 0), (
             "the rename did not wait for the override"
         )
         holder.commit()
@@ -1299,7 +1300,7 @@ def test_two_removers_of_the_last_two_nodes_serialize_at_commit(world: World) ->
                 outcomes[node] = error
 
     with connect(world.env, autocommit=False) as gate:
-        # The gate holds the workflow row, so both commits queue behind it.
+        # The gate holds the workflow row, so neither commit finishes before it does.
         run_sql(
             gate,
             "SELECT 1 FROM workflows WHERE id = %s FOR NO KEY UPDATE",
@@ -1314,7 +1315,13 @@ def test_two_removers_of_the_last_two_nodes_serialize_at_commit(world: World) ->
             thread.start()
         for event in events:
             assert event.wait(20)
-        assert wait_until(lambda: lock_waiters(world.env) == 2)
+        # The first remover waits on the gate; the second queues on the tuple lock the
+        # first holds while it waits, so only the total count names both.
+        gate_pid = gate.info.backend_pid
+        assert wait_until(lambda: lock_waiters(world.env) == 2), (
+            "both removers did not wait for the workflow row"
+        )
+        assert lock_waiters(world.env, gate_pid) >= 1, "no remover waited on the gate"
         gate.commit()
     for thread in threads:
         thread.join(30)

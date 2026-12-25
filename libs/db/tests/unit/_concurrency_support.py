@@ -23,13 +23,20 @@ def wait_until(condition: Callable[[], bool], timeout: float = 20) -> bool:
         time.sleep(0.05)
 
 
-def lock_waiters(env: Mapping[str, str]) -> int:
-    """How many sessions on ``env``'s database are waiting on a lock."""
+def lock_waiters(env: Mapping[str, str], holder_pid: int | None = None) -> int:
+    """How many sessions on ``env``'s database wait on a lock.
+
+    With ``holder_pid``, only sessions that backend blocks directly are counted.
+    """
+    blocked_by_holder = (
+        "" if holder_pid is None else f" AND {holder_pid} = ANY (pg_blocking_pids(pid))"
+    )
     return int(
         scalar(
             env,
             "SELECT count(*) FROM pg_stat_activity "
-            "WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            + blocked_by_holder,
         )
     )
 
@@ -148,14 +155,4 @@ def pause(
 
 def blocked_by(env: DbEnv, holder_pid: int, timeout: float = 20) -> bool:
     """Whether a session on ``env``'s database waits on a lock ``holder_pid`` holds."""
-    return wait_until(
-        lambda: bool(
-            scalar(
-                env.superuser,
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                f"'{env.database}' AND wait_event_type = 'Lock' "
-                f"AND {holder_pid} = ANY (pg_blocking_pids(pid))",
-            )
-        ),
-        timeout,
-    )
+    return wait_until(lambda: lock_waiters(env.superuser, holder_pid) > 0, timeout)
