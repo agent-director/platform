@@ -278,7 +278,7 @@ Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every ve
 
 ### Pinned tools
 
-The build, release, image scan and toolkit template workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
+The build, release, image scan, image exceptions and toolkit template workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
 
 The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
 

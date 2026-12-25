@@ -4005,7 +4005,12 @@ def test_image_exceptions_runs_weekly_on_main_with_the_tools_of_the_daily_scan()
 
 
 def _run_exceptions_issue(
-    tmp_path: Path, count: str, number: str, *, body: bool = True
+    tmp_path: Path,
+    count: str,
+    number: str,
+    *,
+    body: bool = True,
+    symlink_body: bool = False,
 ) -> tuple[int, list[str]]:
     """Run the issue step with a fake gh; returns its exit code and the gh commands."""
     log = tmp_path / "gh.log"
@@ -4019,7 +4024,12 @@ def _run_exceptions_issue(
         f'[[ "$4 $5" != "issue list" ]] || echo "{number}"\n'
     )
     mise.chmod(0o755)
-    if body:
+    if symlink_body:
+        (tmp_path / "report").mkdir()
+        target = tmp_path / "real-issue.md"
+        target.write_text("text")
+        (tmp_path / "report/issue.md").symlink_to(target)
+    elif body:
         (tmp_path / "report").mkdir()
         (tmp_path / "report/issue.md").write_text("text")
     result = _run_step(
@@ -4058,13 +4068,21 @@ def test_image_exceptions_keeps_one_issue(
 
 
 @pytest.mark.parametrize(
-    ("count", "number", "body"),
-    [("", "7", True), ("x", "7", True), ("0", "7", False), ("0", "seven", True)],
+    ("count", "number", "body", "symlink_body"),
+    [
+        ("", "7", True, False),
+        ("x", "7", True, False),
+        ("0", "7", False, False),
+        ("0", "7", False, True),
+        ("0", "seven", True, False),
+    ],
 )
 def test_image_exceptions_changes_no_issue_without_a_full_report(
-    tmp_path: Path, count: str, number: str, body: bool
+    tmp_path: Path, count: str, number: str, body: bool, symlink_body: bool
 ) -> None:
-    code, commands = _run_exceptions_issue(tmp_path, count, number, body=body)
+    code, commands = _run_exceptions_issue(
+        tmp_path, count, number, body=body, symlink_body=symlink_body
+    )
     assert code == 1
     assert not [
         c for c in commands if c.startswith("issue") and not c.startswith("issue list")

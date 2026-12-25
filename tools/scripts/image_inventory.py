@@ -63,6 +63,7 @@ MAX_REFERRER_PAGES = 50
 # How Renovate reads a tag by default: a version of dotted numbers and a variant.
 DOCKER_VERSION = re.compile(r"v?([0-9]+(?:\.[0-9]+)*)(-.+)?")
 DETAIL_LIMIT = 400
+TOOL_TIMEOUT = 300
 
 SIGNS = "upstream now signs"
 REVIEW_DUE = "review due"
@@ -427,15 +428,23 @@ def one_line(text: str) -> str:
     )
 
 
-def run_tool(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def run_tool(
+    argv: Sequence[str], *, timeout: float = TOOL_TIMEOUT
+) -> subprocess.CompletedProcess[str]:
     """Run a mise-pinned tool from the repository root without raising on failure."""
-    return subprocess.run(
-        ["mise", "exec", "--", *argv],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["mise", "exec", "--", *argv],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 124, "", f"timed out after {timeout:g}s"
+        )
 
 
 def output(runner: Runner, argv: Sequence[str], what: str) -> str:
@@ -625,10 +634,29 @@ def existing_digest(runner: Runner, reference: str) -> str:
     return digest
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: requests may carry an Authorization header."""
+
+    @override
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+HTTP_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_get(url: str, headers: Mapping[str, str]) -> Response:
     request = urllib.request.Request(url, headers=dict(headers))
     try:
-        with urllib.request.urlopen(request, timeout=30) as reply:
+        with HTTP_OPENER.open(request, timeout=30) as reply:
             names = {key.lower(): value for key, value in reply.headers.items()}
             return Response(reply.status, names, reply.read())
     except urllib.error.HTTPError as error:
@@ -705,12 +733,14 @@ def has_bundle_referrer(repository: str, digest: str, fetch: Fetch) -> bool:
         reply = fetch(url, headers)
     if reply.status in NO_REFERRERS_API:
         return False
-    for _ in range(MAX_REFERRER_PAGES):
+    for page in range(MAX_REFERRER_PAGES):
         if lists_bundle(reply, url):
             return True
         following = next_page(reply, url)
         if following is None:
             return False
+        if page == MAX_REFERRER_PAGES - 1:
+            break
         url = following
         reply = fetch(url, headers)
     raise InventoryError(f"{url}: the list has more than {MAX_REFERRER_PAGES} pages")
@@ -744,14 +774,17 @@ def version_key(
         key = tuple(int(part) for part in match[1].split("."))
         same = len(key) == form[1].count(".") + 1 and match[2] == form[2]
         return key if same else None
+    if not versioning.startswith("regex:"):
+        raise InventoryError(f"{RENOVATE.name}: cannot order tags by {versioning}")
     # Python writes a named group as (?P<name>...).
     text = re.sub(r"\(\?<(?=[a-z])", "(?P<", versioning.removeprefix("regex:"))
-    pattern = re.compile(text)
-    if not versioning.startswith("regex:") or set(pattern.groupindex) != {
-        "major",
-        "minor",
-        "patch",
-    }:
+    try:
+        pattern = re.compile(text)
+    except re.error as error:
+        raise InventoryError(
+            f"{RENOVATE.name}: cannot order tags by {versioning}"
+        ) from error
+    if set(pattern.groupindex) != {"major", "minor", "patch"}:
         raise InventoryError(f"{RENOVATE.name}: cannot order tags by {versioning}")
     match = pattern.search(tag)
     if match is None:
@@ -905,8 +938,8 @@ def scan_counts(image: Image, runner: Runner) -> dict[str, int]:
     """The number of fixable CRITICAL and HIGH vulnerabilities of the pinned digest."""
     what = f"{image.name}: trivy image"
     command = (
-        "trivy image --config trivy.yaml --skip-db-update --scanners vuln "
-        "--severity HIGH,CRITICAL --exit-code 0 --format json"
+        "trivy image --config trivy.yaml --skip-db-update --skip-java-db-update "
+        "--scanners vuln --severity HIGH,CRITICAL --exit-code 0 --format json"
     )
     report = parse_json(
         output(runner, [*command.split(), image.name], what), f"{what}: the report"
@@ -966,19 +999,20 @@ def review(
     fetch: Fetch,
 ) -> int:
     """Print what a person should look at; findings are the answer, not a failure."""
-    database = runner(
-        ["trivy", "image", "--config", "trivy.yaml", "--download-db-only"]
-    )
+    db_error: str | None = None
+    for flag in ("--download-db-only", "--download-java-db-only"):
+        database = runner(["trivy", "image", "--config", "trivy.yaml", flag])
+        if database.returncode != 0:
+            db_error = f"the Trivy database download failed: {database.stderr.strip()}"
+            break
     findings: list[Finding] = []
     scanned: list[dict[str, object]] = []
     for image in images:
         findings += review_image(image, today, runner, fetch)
         counts: Mapping[str, int | None] = {"critical": None, "high": None}
         try:
-            if database.returncode != 0:
-                raise InventoryError(
-                    f"the Trivy database download failed: {database.stderr.strip()}"
-                )
+            if db_error is not None:
+                raise InventoryError(db_error)
             counts = scan_counts(image, runner)
         except InventoryError as error:
             findings.append(Finding(image.reference, COULD_NOT_CHECK, str(error)))
