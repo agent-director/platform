@@ -72,7 +72,7 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `update-kubernetes-schemas.py`, `mock_tailnet.py`).
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 

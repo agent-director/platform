@@ -45,7 +45,7 @@ Some of these paths cannot run until the workflows are on `main`: the attested p
 
 This change preserves the current chart layout. The upstream Zalando `postgres-operator` (`2.0.3`) is installed directly from its Helm repository using `charts/postgres-operator-values.yaml`. The platform chart owns PostgreSQL/RustFS, application workloads, Langfuse, and the selected Temporal profile. Planned infrastructure extraction is not performed here.
 
-Provider versions, packaged CRDs and cached validation schemas must agree (`make update-schemas`). Dependency updates are deliberate maintenance operations, not automatic setup side effects.
+Provider versions, packaged CRDs and the validation schemas in `.schemas/` must agree (`make update-schemas`). The schemas of built-in kinds have the Kubernetes version of `KIND_NODE_IMAGE` in `deploy.sh`. Lint reads only `.schemas/` and downloads nothing, so a kind without a schema there is an error. Dependency updates are deliberate maintenance operations, not automatic setup side effects.
 
 Both `PROFILE=kind` and `PROFILE=full` converge in a single Helm pass:
 
