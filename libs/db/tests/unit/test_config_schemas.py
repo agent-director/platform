@@ -1,5 +1,6 @@
 """``config_schemas``: the guard, canonical JSONB, error hygiene and nesting."""
 
+from collections import deque
 from collections.abc import Iterator
 from typing import Any
 
@@ -462,14 +463,20 @@ def test_the_error_is_not_raised_inside_a_handler() -> None:
 
 
 def test_a_free_form_column_refuses_what_json_cannot_carry() -> None:
-    """Pydantic writes ``nan`` as ``null``, which the same schema can refuse later."""
-    checked = 0
+    """Pydantic converts such a value, after the guard has looked at it."""
+    nan, url = float("nan"), "https://" + SENTINEL + ":p@h/"
+    refused = (
+        *(nan, float("inf"), {nan}, deque([nan]), object()),
+        *(b"\xff", b"text", url.encode(), bytearray(url.encode()), {url}, deque([url])),
+    )
+    checked: set[tuple[str, str]] = set()
     for model_cls, columns in config_schemas._JSON_COLUMNS.items():
         for column, registration in columns.items():
-            for value in (float("nan"), float("inf"), b"\xff", object()):
+            for value in refused:
                 for payload in (
                     {"stage0": {"x": value}},
                     {"settings": {"x": [1, value]}},
+                    {"fan_in": {"x": value}},
                     {"x": value},
                 ):
                     try:
@@ -480,9 +487,15 @@ def test_a_free_form_column_refuses_what_json_cannot_carry() -> None:
                     assert failure is not None, (model_cls.__name__, column, value)
                     _assert_clean(failure)
                     assert failure.column == column
-                    checked += 1
-    # Stage facts, run events, audit details, error budgets and calibration state.
-    assert checked >= 5 * 4
+                    checked.add((model_cls.__name__, column))
+    assert checked >= {
+        ("AuditEvent", "details"),
+        ("PrRiskEvaluation", "stage_facts"),
+        ("ProjectRiskProfile", "error_budget_policy"),
+        ("ProjectRiskProfile", "prescan_facts"),
+        ("RunEvent", "payload"),
+        ("StratumCalibrationState", "e_process_state"),
+    }
 
 
 # --- Nesting -------------------------------------------------------------------

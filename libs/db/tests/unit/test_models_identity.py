@@ -1,6 +1,6 @@
 """Identity tables: users, surface identities, projects, members, repo bindings."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, cast
@@ -773,8 +773,9 @@ def test_the_login_rule_gives_the_database_verdict(
     assert accepted == python_accepts == bundle_accepts, repr(value)
 
 
-# Every character but NUL, which PostgreSQL text cannot hold, and the surrogates.
-_CHARACTERS = [chr(code) for code in range(1, 0x110000) if not 0xD800 <= code <= 0xDFFF]
+def _every_character() -> Iterator[str]:
+    """Every character but NUL, which PostgreSQL cannot store, and the surrogates."""
+    return (chr(code) for code in range(1, 0x110000) if not 0xD800 <= code <= 0xDFFF)
 
 
 def _is_lowercase(value: str) -> bool:
@@ -836,7 +837,7 @@ def test_the_database_and_python_agree_on_every_character(
 
     The predicate is read from the migrated database, whose locale is ``C``.
     """
-    values = [text.format(character) for character in _CHARACTERS]
+    values = [text.format(character) for character in _every_character()]
     with connect(migrated_db.owner) as connection:
         predicate = run_sql(
             connection,

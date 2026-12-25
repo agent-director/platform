@@ -364,7 +364,7 @@ The baseline's catalogue section creates the catalogue definitions and the per-e
 - **Text rule.** A text column of a catalogue table, and `blocks.command`, that is wholly a URL with userinfo is refused, so an exported bundle never fails to import. A URL inside longer text and `git@host:path` are accepted. The error names the column, never the value.
 - `RowValidationError` carries the column, a location of indices and declared field names (`*` for any other key), and a fixed message. It never holds a value or an undeclared key, and its `__cause__` and `__context__` are `None`.
 - A JSONB value nested deeper than 48 levels is refused before Pydantic sees it, so a saved row always fits the export's 64-level cap. The check is iterative. PostgreSQL has no counterpart: a writer that skips `validate_row` can store a deeper value, and the export then refuses it at its own cap.
-- A JSONB value that JSON cannot carry (`nan`, an infinity, bytes, any other object) is refused.
+- A JSONB value may hold only mappings, lists, tuples, text, finite numbers, booleans and null. Anything else (`nan`, an infinity, bytes, a set, any other object) is refused, because Pydantic would convert it after the guard has looked at it.
 
 ### Rules for writers
 

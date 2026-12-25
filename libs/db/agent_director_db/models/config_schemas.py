@@ -513,22 +513,28 @@ def json_depth_exceeds(value: object, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
-def _holds_non_finite(value: object) -> bool:
-    """Return whether ``value`` holds a float that JSON cannot carry.
+def _is_json_data(value: object) -> bool:
+    """Return whether ``value`` is made only of what JSON can carry.
 
-    Pydantic writes one as ``null``, which is a different fact and one that the
-    column's schema can refuse when the row is imported again.
+    A free-form field accepts any object, and Pydantic then converts it: ``nan``
+    becomes ``null``, bytes become text and a set or a deque a list. The guard of
+    the schema sees the object and not the text, so a URL with userinfo could
+    pass it. The value must not be nested too deep (``json_depth_exceeds``).
     """
     stack: list[object] = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, float) and not math.isfinite(item):
-            return True
         if isinstance(item, Mapping):
+            stack.extend(item.keys())
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
-    return False
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                return False
+        elif item is not None and not isinstance(item, (str, int)):
+            return False
+    return True
 
 
 _MESSAGES: Final[Mapping[str, str]] = {
@@ -590,8 +596,8 @@ def _validate_group(
                 column, "", f"the value is nested deeper than {MAX_JSON_DEPTH} levels"
             )
     label = ", ".join(columns)
-    if _holds_non_finite(list(present.values())):
-        raise RowValidationError(label, "", "a number is not finite")
+    if not _is_json_data(list(present.values())):
+        raise RowValidationError(label, "", "the value is not JSON data")
     failure: RowValidationError | None = None
     canonical: object = None
     try:
@@ -601,9 +607,6 @@ def _validate_group(
         )
     except ValidationError as error:
         failure = _describe(label, registration.known_names, error)
-    except ValueError:
-        # A free-form field took an object, or bytes, that JSON cannot carry.
-        failure = RowValidationError(label, "", "the value is not JSON data")
     # Raised after the handler ends, so neither ``__cause__`` nor ``__context__``
     # keeps the original error, which still holds the input.
     if failure is not None:

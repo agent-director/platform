@@ -1698,9 +1698,14 @@ _PROJECT_LOCK_SHARED = """
   END IF;
 """
 
-# The reason needs a character that ``str.isspace`` does not call whitespace.
-_REASON_GUARD = r"""
-  IF p_reason IS NULL OR p_reason !~ '[^\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]' THEN
+# The characters ``str.isspace`` calls whitespace, for a bracket expression.
+_WHITESPACE = (
+    r"\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A"
+    r"\u2028\u2029\u202F\u205F\u3000"
+)
+
+_REASON_GUARD = f"""
+  IF p_reason IS NULL OR p_reason !~ '[^{_WHITESPACE}]' THEN
     RAISE EXCEPTION 'a purge reason is required';
   END IF;
 """
