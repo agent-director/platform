@@ -1663,7 +1663,10 @@ def test_a_bundle_with_too_many_files_is_refused_naming_pg_dump(
 
 
 def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> None:
-    payload = "x" * 600
+    # A record file is limited in bytes, but the YAML reader steps one character at a
+    # time, which tracemalloc makes slow. Long rows of four-byte characters fill a
+    # file with few steps.
+    payload = "\N{GRINNING FACE}" * 1175
     rows = [
         {
             "id": make_id("event"),
@@ -1711,8 +1714,8 @@ def test_peak_memory_does_not_grow_with_the_number_of_files(
         empty_large,
     ):
         for name, env, count, into in (
-            ("small", small, 220, empty_small),
-            ("large", large, 2200, empty_large),
+            ("small", small, 40, empty_small),
+            ("large", large, 400, empty_large),
         ):
             info = seed_records(owner_engine(env.owner), 0)
             alpha = info.projects["alpha"]
