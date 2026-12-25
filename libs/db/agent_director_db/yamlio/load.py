@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import IO, Any, Final, Protocol
 
 from ruamel.yaml import YAML
+from ruamel.yaml.constructor import SafeConstructor
 from ruamel.yaml.error import MarkedYAMLError, YAMLError
 from ruamel.yaml.events import (
     AliasEvent,
@@ -174,13 +175,31 @@ def _check_events(data: bytes, caps: Caps) -> None:
             expecting.append(True if isinstance(event, MappingStartEvent) else None)
     except YAMLError as error:
         raise ImportRejected(f"yaml: malformed document{_position(error)}") from None
+    except (ValueError, OverflowError):
+        # An escape such as "\U00110000" that names no character.
+        raise ImportRejected("yaml: malformed document") from None
     except AssertionError:
         # The parser asserts on a %YAML version it does not support.
         raise ImportRejected("yaml: only YAML 1.2 is accepted") from None
 
 
+_UNSUPPORTED_TYPE = "yaml: a value of an unsupported type"
+
+
+class _Constructor(SafeConstructor):
+    """The safe constructor, without dates: a bundle writes a time as text."""
+
+
+def _refuse_date(_constructor: SafeConstructor, _node: object) -> object:
+    # Refused before it is built, so a date that does not exist is refused alike.
+    raise ImportRejected(_UNSUPPORTED_TYPE)
+
+
+_Constructor.add_constructor("tag:yaml.org,2002:timestamp", _refuse_date)
+
+
 def _require_plain_data(root: object) -> None:
-    """Refuse a value a bundle never holds: a non-text key, a date, a non-finite number."""
+    """Refuse a value a bundle never holds: a non-text key, a non-finite number."""
     stack: list[object] = [root]
     while stack:
         item = stack.pop()
@@ -201,7 +220,7 @@ def _require_plain_data(root: object) -> None:
                 # Longer than the interpreter's decimal conversion limit.
                 raise ImportRejected("yaml: a number is too large") from None
         elif item is not None and not isinstance(item, (str, bool)):
-            raise ImportRejected("yaml: a value of an unsupported type")
+            raise ImportRejected(_UNSUPPORTED_TYPE)
 
 
 def load_document(data: bytes, caps: Caps = DEFINITIONS_CAPS) -> Any:
@@ -213,8 +232,10 @@ def load_document(data: bytes, caps: Caps = DEFINITIONS_CAPS) -> Any:
     if len(data) > caps.max_file_bytes:
         raise ImportRejected(f"yaml: a file larger than {caps.max_file_bytes} bytes")
     _check_events(data, caps)
+    yaml = YAML(typ="safe", pure=True)
+    yaml.Constructor = _Constructor
     try:
-        root = YAML(typ="safe", pure=True).load(data)
+        root = yaml.load(data)
     except MarkedYAMLError as error:
         raise ImportRejected(f"yaml: malformed document{_position(error)}") from None
     except YAMLError:
@@ -394,12 +415,22 @@ class _DirectorySource:
         return data
 
     def _listing(self) -> list[str]:
+        """The sorted names of the entries, each one checked.
+
+        No bundle, signed or not, holds more than the records limit, and the scope
+        is not known yet when the manifest is read, so the listing stops there.
+        The members that are read count against the caller's own cap.
+        """
         if self._names is None:
+            limit = max(self._caps.max_members, RECORDS_CAPS.max_members)
+            names: list[str] = []
             with os.scandir(self._fd) as entries:
-                names = sorted(entry.name for entry in entries)
-            for name in names:
-                _check_name(name)
-            self._names = names
+                for entry in entries:
+                    if len(names) == limit:
+                        raise ImportRejected(f"bundle: more than {limit} members")
+                    _check_name(entry.name)
+                    names.append(entry.name)
+            self._names = sorted(names)
         return self._names
 
     def head(self) -> tuple[bytes, bytes | None]:

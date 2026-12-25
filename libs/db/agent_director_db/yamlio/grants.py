@@ -4,8 +4,8 @@ An import is insert-only, so a grant is any row it would add that gives someone
 access they did not have: a privileged or break-glass user, a project admin, a
 login attached to a person who already exists (or a verified one on a privileged
 new user, or a break-glass one), and every row that adds or uses a credential
-(the credential itself, and each model deployment or integration binding that
-sends it somewhere). Applying a bundle with any grant needs an explicit flag, and
+(the credential itself, each model deployment or integration binding that sends it
+somewhere, and each binding of a model with such a deployment to a project). Applying a bundle with any grant needs an explicit flag, and
 the CLI also needs the SHA-256 of the grant list, so a signature alone never
 grants access.
 
@@ -34,6 +34,7 @@ __all__ = [
     "audit_view",
     "compute_role_grants",
     "lock_targets",
+    "role_grants_by_owner",
     "role_grants_sha256",
 ]
 
@@ -193,35 +194,70 @@ class _CredentialUse:
     """One inserted row that sends a credential somewhere.
 
     The grant entry and the rows to lock are both built from these, so a kind
-    that is granted is also locked.
+    that is granted is also locked. The row, the credential and the integration
+    have one owner (composite foreign keys).
     """
 
+    owner: str
     credential_id: str
     used_by: str
     target: dict[str, Any]
     integration_id: str | None = None
+    deployment_id: str | None = None
+
+
+def _planned_deployments(row: PlannedRow) -> list[dict[str, Any]]:
+    return next(rows for child, rows in row.children if child.field == "deployments")
+
+
+def _deployments_of(world: _World, model_id: str) -> list[dict[str, Any]]:
+    """The deployments of a model of the bundle or the target, in list order."""
+    for row in world.plan.rows.get("logical_models", []):
+        if row.id == model_id:
+            return _planned_deployments(row)
+    stored = world.target.children.get("model_deployments", {}).get(model_id, [])
+    return sorted(stored, key=lambda deployment: deployment["position"])
+
+
+def _uses_of_deployments(
+    owner: object, used_by: str, deployments: Sequence[Mapping[str, Any]]
+) -> Iterator[_CredentialUse]:
+    """One use for each deployment that has a credential; ``used_by`` gets its index."""
+    for index, deployment in enumerate(deployments):
+        if deployment["credential_id"] is None:
+            continue
+        yield _CredentialUse(
+            str(owner),
+            deployment["credential_id"],
+            f"{used_by}/{index}",
+            {
+                "provider": deployment["provider"],
+                "upstream_model": deployment["upstream_model"],
+                "api_base": deployment["api_base"],
+                "query_params": deployment["query_params"],
+                "extra_body": deployment["extra_body"],
+            },
+            deployment_id=deployment["id"],
+        )
 
 
 def _deployment_uses(world: _World) -> Iterator[_CredentialUse]:
     for row in world.rows("logical_models"):
         owner, slug = row.key
-        deployments = next(
-            rows for child, rows in row.children if child.field == "deployments"
+        yield from _uses_of_deployments(
+            owner, f"model_deployments:{owner}/{slug}", _planned_deployments(row)
         )
-        for index, deployment in enumerate(deployments):
-            if deployment["credential_id"] is None:
-                continue
-            yield _CredentialUse(
-                deployment["credential_id"],
-                f"model_deployments:{owner}/{slug}/{index}",
-                {
-                    "provider": deployment["provider"],
-                    "upstream_model": deployment["upstream_model"],
-                    "api_base": deployment["api_base"],
-                    "query_params": deployment["query_params"],
-                    "extra_body": deployment["extra_body"],
-                },
-            )
+
+
+def _model_binding_uses(world: _World) -> Iterator[_CredentialUse]:
+    """A model bound to a project lets the project use its deployments' credentials."""
+    for row in world.rows("project_logical_model_bindings"):
+        owner, project, model = row.key
+        yield from _uses_of_deployments(
+            owner,
+            f"project_logical_model_bindings:{owner}/{project}/{model}",
+            _deployments_of(world, row.values["logical_model_id"]),
+        )
 
 
 def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
@@ -230,6 +266,7 @@ def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
         if row.values["credential_id"] is None:
             continue
         yield _CredentialUse(
+            str(owner),
             row.values["credential_id"],
             f"project_integration_bindings:{owner}/{project}/{integration}",
             {
@@ -240,8 +277,10 @@ def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
         )
 
 
-# One extractor per kind that carries a credential or an integration reference.
-_USE_EXTRACTORS: Final = (_deployment_uses, _binding_uses)
+# One extractor per kind that sends a credential somewhere, itself or through the
+# model it binds. A binding of an agent or a workflow, which reaches a model only
+# through other definitions, is not a use.
+_USE_EXTRACTORS: Final = (_deployment_uses, _binding_uses, _model_binding_uses)
 
 
 def _credential_uses(world: _World) -> Iterator[_CredentialUse]:
@@ -258,28 +297,63 @@ def compute_role_grants(
     has: a bundle row with such a key would fail the import, not insert, so it is
     not a grant.
     """
+    entries = [entry for _owner, entry in _owned_grants(plan, target, existing)]
+    return cast("list[RoleGrantEntry]", sorted(entries, key=_dumps))
+
+
+def role_grants_by_owner(
+    plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
+) -> dict[str, list[dict[str, Any]]]:
+    """The entries of ``compute_role_grants`` by the login of the row's owner.
+
+    The owner is the one whose tenant the granting row belongs to: the project's,
+    the credential's or the identity row's. A platform role belongs to no tenant,
+    so it goes to the user who receives it. An identity's memberships of other
+    owners' projects are replaced by their number, ``other_memberships``.
+    """
+    owned: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for owner, entry in _owned_grants(plan, target, existing):
+        shown = dict(entry)
+        if shown["memberships"] is not None:
+            own = [
+                item for item in shown["memberships"] if item.startswith(f"{owner}/")
+            ]
+            shown["other_memberships"] = len(shown["memberships"]) - len(own)
+            shown["memberships"] = own
+        owned[owner].append(shown)
+    return {owner: sorted(entries, key=_dumps) for owner, entries in owned.items()}
+
+
+def _owned_grants(
+    plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Each grant entry with the login of the owner it belongs to."""
     world = _world(plan, target, existing)
-    entries: list[dict[str, Any]] = []
+    entries: list[tuple[str, dict[str, Any]]] = []
 
     for row in world.rows("users"):
         role = row.values["platform_role"]
         broken = bool(row.values["is_break_glass"])
         if role != _VIEWER or broken:
+            login = str(row.key[0])
             entries.append(
-                _entry("platform", login=row.key[0], role=role, break_glass=broken)
+                (login, _entry("platform", login=login, role=role, break_glass=broken))
             )
 
     for row in world.rows("project_members"):
         owner, project, user = row.key
         if row.values["role"] == _ADMIN:
             entries.append(
-                _entry(
-                    "project",
-                    login=user,
-                    role=_ADMIN,
-                    project_owner=owner,
-                    project_slug=project,
-                    break_glass=bool(world.user_state(str(user))["is_break_glass"]),
+                (
+                    str(owner),
+                    _entry(
+                        "project",
+                        login=user,
+                        role=_ADMIN,
+                        project_owner=owner,
+                        project_slug=project,
+                        break_glass=bool(world.user_state(str(user))["is_break_glass"]),
+                    ),
                 )
             )
 
@@ -300,16 +374,19 @@ def compute_role_grants(
         ):
             state = world.user_state(login)
             entries.append(
-                _entry(
-                    "identity",
-                    login=login,
-                    role=state["platform_role"],
-                    identity=f"{surface}:{row.values['external_id']}",
-                    tailnet=row.values["tailnet"],
-                    verified=verified,
-                    memberships=sorted(held),
-                    break_glass=surface == "break_glass"
-                    or bool(state["is_break_glass"]),
+                (
+                    str(row.owner),
+                    _entry(
+                        "identity",
+                        login=login,
+                        role=state["platform_role"],
+                        identity=f"{surface}:{row.values['external_id']}",
+                        tailnet=row.values["tailnet"],
+                        verified=verified,
+                        memberships=sorted(held),
+                        break_glass=surface == "break_glass"
+                        or bool(state["is_break_glass"]),
+                    ),
                 )
             )
 
@@ -317,25 +394,31 @@ def compute_role_grants(
     for row in world.rows("credentials"):
         owner, project, slug = row.key
         entries.append(
-            _entry(
-                "credential",
-                credential_ref=_reference(str(owner), project, str(slug)),
-                credential_id=row.id,
+            (
+                str(owner),
+                _entry(
+                    "credential",
+                    credential_ref=_reference(str(owner), project, str(slug)),
+                    credential_id=row.id,
+                ),
             )
         )
 
     for use in _credential_uses(world):
         reference, identifier = names[use.credential_id]
         entries.append(
-            _entry(
-                "credential",
-                credential_ref=reference,
-                credential_id=identifier,
-                used_by=use.used_by,
-                target=use.target,
+            (
+                use.owner,
+                _entry(
+                    "credential",
+                    credential_ref=reference,
+                    credential_id=identifier,
+                    used_by=use.used_by,
+                    target=use.target,
+                ),
             )
         )
-    return cast("list[RoleGrantEntry]", sorted(entries, key=_dumps))
+    return entries
 
 
 _CLEAR_TARGET_FIELDS: Final = frozenset({"provider", "upstream_model", "api_base"})
@@ -396,17 +479,18 @@ class LockTargets:
     users: tuple[str, ...]
     credentials: tuple[str, ...]
     integrations: tuple[str, ...]
+    deployments: tuple[str, ...]
 
 
 def lock_targets(
     plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
 ) -> LockTargets:
-    """The target users, credentials and integrations a grant entry names.
+    """The target users, credentials, integrations and deployments a grant entry names.
 
     Users are those that receive an inserted identity (their role and
-    memberships feed the entry). Credentials and integrations are the target rows
-    that an inserted deployment or binding uses; a bundle's own rows are not
-    locked, because nothing else can reach them.
+    memberships feed the entry). The others are the target rows that an inserted
+    deployment or binding uses; a bundle's own rows are not locked, because
+    nothing else can reach them.
     """
     world = _world(plan, target, existing)
     logins = {
@@ -418,8 +502,10 @@ def lock_targets(
 
     bundle_credentials = {row.id for row in plan.rows.get("credentials", [])}
     bundle_integrations = {row.id for row in plan.rows.get("integrations", [])}
+    target_deployments = target.by_id.get("model_deployments", {})
     credentials: set[str] = set()
     integrations: set[str] = set()
+    deployments: set[str] = set()
     for use in _credential_uses(world):
         if use.credential_id not in bundle_credentials:
             credentials.add(use.credential_id)
@@ -428,6 +514,11 @@ def lock_targets(
             and use.integration_id not in bundle_integrations
         ):
             integrations.add(use.integration_id)
+        if use.deployment_id is not None and use.deployment_id in target_deployments:
+            deployments.add(use.deployment_id)
     return LockTargets(
-        tuple(users), tuple(sorted(credentials)), tuple(sorted(integrations))
+        tuple(users),
+        tuple(sorted(credentials)),
+        tuple(sorted(integrations)),
+        tuple(sorted(deployments)),
     )

@@ -475,11 +475,11 @@ class PgDumpBackup:
 
     def _check_cipher_fits(self, dump_bytes: int) -> None:
         """The plain dump and its ciphertext are on disk together."""
+        needed = backup_crypto.max_cipher_bytes(dump_bytes, self._config.recipients)
+        limit = self._scratch_limit()
         if self._environ.get(SCRATCH_LIMIT_VARIABLE):
-            needed, limit = 2 * dump_bytes, self._scratch_limit()
-        else:
-            # Free space already excludes the dump, so only the ciphertext is added.
-            needed, limit = dump_bytes, self._scratch_limit()
+            # The free space already excludes the dump; the volume's limit does not.
+            needed += dump_bytes
         if needed > limit:
             raise BackupPreflightError(
                 f"the dump is {dump_bytes} bytes and needs {needed} bytes of scratch "
@@ -549,13 +549,15 @@ class PgDumpBackup:
         if not _DATABASE_PATTERN.fullmatch(database) or ".." in database:
             raise BackupNotConfigured("PGDATABASE")
         self._deadline = _monotonic() + self._timeout
+        # First of all: a killed run leaves its plaintext dump, which must not stay
+        # when this run is refused, nor count against the space it may use.
+        self._clear_stale_runs()
         earlier = self._earlier_receipt(database, to_rev)
         if earlier is not None:
             return earlier
         pg_dump = _resolve_tool("pg_dump", self._environ.get("PATH"))
         pg_restore = _resolve_tool("pg_restore", self._environ.get("PATH"))
         self._preflight(pg_dump)
-        self._clear_stale_runs()
 
         run_dir = self._config.scratch_dir / f"backup-{uuid.uuid4().hex}"
         run_dir.mkdir(mode=0o700)
@@ -735,9 +737,14 @@ def run_backup_selftest(
 ) -> BackupReceipt:
     """One dump and upload labelled ``<current>_to_<current>``; no DDL.
 
-    Used by the chart's integration test to prove the whole path end to end.
+    Used by the chart's integration test to prove the whole path end to end, so it
+    always takes a new dump, whatever ``DB_BACKUP_REUSE_POD_RECEIPT`` says.
     """
-    source = os.environ if environ is None else environ
+    source = {
+        name: value
+        for name, value in (os.environ if environ is None else environ).items()
+        if name != REUSE_RECEIPT_VARIABLE
+    }
     hook, _ = build_hook(source, writer=writer, dump_timeout_s=dump_timeout_s)
     engine = create_sync(source)
     try:

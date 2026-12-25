@@ -720,7 +720,7 @@ def test_kinds_narrows_the_export_and_the_manifest_records_it(
     assert sorted(manifest["kinds"]) == ["agents", "users"]
 
 
-def test_a_users_only_bundle_imports_and_writes_one_audit_row(
+def test_a_users_only_bundle_writes_an_audit_row_for_each_user_with_a_grant(
     pair: Any, tmp_path: Path
 ) -> None:
     source, target = pair
@@ -740,9 +740,41 @@ def test_a_users_only_bundle_imports_and_writes_one_audit_row(
     assert report.applied is True
     with owner_engine(target.owner).connect() as connection:
         rows = connection.execute(
-            text("SELECT count(*) FROM audit_events WHERE event_type = 'db.import'")
-        ).scalar_one()
-    assert rows == 1
+            text(
+                "SELECT u.login FROM audit_events a JOIN users u ON u.id = a.owner_id "
+                "WHERE a.event_type = 'db.import' ORDER BY u.login"
+            )
+        ).scalars()
+        assert list(rows) == ["alice", "carol", "glass"]
+
+
+def test_a_bundle_of_plain_users_writes_one_audit_row(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    with owner_engine(source.owner).begin() as connection:
+        for login in ("yan", "zoe"):
+            connection.execute(
+                text("INSERT INTO users (id, login, display_name) VALUES (:i, :l, :l)"),
+                {"i": make_id("user"), "l": login},
+            )
+    signer = Signer(tmp_path)
+    bundle = export_signed(app_engine(source), signer, tmp_path / "out")
+    import_bundle(
+        app_engine(target),
+        bundle,
+        apply=True,
+        actor=ACTOR,
+        trusted_keys=signer.trusted,
+    )
+    with owner_engine(target.owner).connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT u.login FROM audit_events a JOIN users u ON u.id = a.owner_id "
+                "WHERE a.event_type = 'db.import'"
+            )
+        ).scalars()
+        assert list(rows) == ["yan"]
 
 
 def test_the_dry_run_reports_counts_and_changes_nothing(

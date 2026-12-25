@@ -4,8 +4,15 @@ Export renders a snapshot into files; import renders the target's snapshot to fi
 existing natural keys, ids and the state a role grant depends on. Both go through
 the same rendering, so what the importer calls an existing key is exactly what the
 exporter would write for it.
+
+JSON numbers. PostgreSQL stores a JSONB number as an exact decimal, while a bundle
+number is an integer or a float, as it is in the models that validate it. JSONB is
+therefore read as text, and a number that a float cannot hold is marked while it is
+parsed (``InexactNumber``). A snapshot read for an export (``exact_numbers``)
+refuses to render such a value, so a bundle never holds a rounded one.
 """
 
+import json
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,9 +20,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Table, Text, cast, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 from agent_director_db.yamlio.emit import Fields
+from agent_director_db.yamlio.errors import ExportRefused
 from agent_director_db.yamlio.registry import (
     DEFINITION_KINDS,
     DEFINITIONS_SCOPE,
@@ -29,11 +38,15 @@ from agent_director_db.yamlio.registry import (
 )
 
 __all__ = [
+    "IncompleteSnapshot",
+    "InexactNumber",
     "KeyedRow",
     "Snapshot",
     "format_time",
+    "json_columns",
     "key_text",
     "natural_key",
+    "parse_json",
     "read_snapshot",
     "render_kind",
     "render_record",
@@ -49,6 +62,68 @@ def format_time(value: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+class IncompleteSnapshot(Exception):
+    """A row names a row the snapshot does not hold.
+
+    Under ``READ COMMITTED`` each table is read by a statement of its own, so a
+    transaction that commits between two reads can leave a reference whose target
+    was read too early. Reading again sees both.
+    """
+
+
+class InexactNumber(float):
+    """A stored JSON number whose value a float, or a bundle, cannot hold."""
+
+
+def _float(literal: str) -> float:
+    value = float(literal)
+    # ``repr`` is what a bundle and the importing database get.
+    if Decimal(repr(value)) == Decimal(literal):
+        return value
+    return InexactNumber(value)
+
+
+def _int(literal: str) -> int | float:
+    try:
+        return int(literal)
+    except ValueError:
+        # Longer than the interpreter's decimal conversion limit.
+        return InexactNumber(literal)
+
+
+def json_columns(table: Table) -> list[Any]:
+    """``table``'s columns to select, each JSONB column as its stored text."""
+    return [
+        cast(column, Text).label(column.name)
+        if isinstance(column.type, JSONB)
+        else column
+        for column in table.c
+    ]
+
+
+def parse_json(table: Table, row: Row) -> Row:
+    """``row``, selected with ``json_columns``, with its JSONB values parsed."""
+    for column in table.c:
+        if isinstance(column.type, JSONB) and row[column.name] is not None:
+            row[column.name] = json.loads(
+                row[column.name], parse_float=_float, parse_int=_int
+            )
+    return row
+
+
+def _holds_inexact_number(value: object) -> bool:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, InexactNumber):
+            return True
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 @dataclass
 class Snapshot:
     """Every row of every registered table, with the indexes rendering needs."""
@@ -56,17 +131,28 @@ class Snapshot:
     rows: dict[str, list[Row]] = field(default_factory=dict)
     by_id: dict[str, dict[str, Row]] = field(default_factory=dict)
     children: dict[str, dict[str, list[Row]]] = field(default_factory=dict)
+    exact_numbers: bool = False
 
     def table(self, name: str) -> list[Row]:
         return self.rows.get(name, [])
 
     def row(self, table: str, identifier: str) -> Row:
-        return self.by_id[table][identifier]
+        """The row with that id, or ``IncompleteSnapshot`` when it was not read."""
+        try:
+            return self.by_id[table][identifier]
+        except KeyError:
+            raise IncompleteSnapshot(
+                f"a row names a row of {table} that is absent"
+            ) from None
 
 
-def read_snapshot(connection: Connection) -> Snapshot:
-    """Read every registered table inside the caller's transaction."""
-    snapshot = Snapshot()
+def read_snapshot(connection: Connection, *, exact_numbers: bool = False) -> Snapshot:
+    """Read every registered table inside the caller's transaction.
+
+    With ``exact_numbers`` (an export) rendering a JSON number that a bundle cannot
+    hold raises ``ExportRefused``.
+    """
+    snapshot = Snapshot(exact_numbers=exact_numbers)
     for kind in DEFINITION_KINDS:
         _read(connection, snapshot, kind.model.__table__, None)
         for child in kind.children:
@@ -78,8 +164,8 @@ def _read(
     connection: Connection, snapshot: Snapshot, table: Any, parent_column: str | None
 ) -> None:
     rows: list[Row] = [
-        {str(name): value for name, value in row.items()}
-        for row in connection.execute(select(table)).mappings()
+        parse_json(table, {str(name): value for name, value in row.items()})
+        for row in connection.execute(select(*json_columns(table))).mappings()
     ]
     snapshot.rows[table.name] = rows
     if "id" in table.c:
@@ -141,8 +227,15 @@ def _render_value(col: Col, value: object, snapshot: Snapshot) -> object:
 
 
 def _render_cols(
-    cols: Sequence[Col], row: Row, snapshot: Snapshot
+    table: str, cols: Sequence[Col], row: Row, snapshot: Snapshot
 ) -> dict[str, object]:
+    if snapshot.exact_numbers:
+        for col in cols:
+            if col.render == "json" and _holds_inexact_number(row[col.column]):
+                raise ExportRefused(
+                    f"{table}.{col.column} holds a number that a bundle cannot carry "
+                    "without rounding it; use pg_dump to copy this database"
+                )
     return {col.bundle: _render_value(col, row[col.column], snapshot) for col in cols}
 
 
@@ -169,7 +262,7 @@ def _render_children(
         cols = allowlist(child, scope)
         items = []
         for child_row in group:
-            rendered = _render_cols(cols, child_row, snapshot)
+            rendered = _render_cols(child.table, cols, child_row, snapshot)
             items.append((_order_key(child, rendered, child_row), rendered))
         items.sort(key=lambda item: item[0])
         if child.scalar:
@@ -187,12 +280,14 @@ def render_record(
     ``children`` are the rows of the kind's one nested table that belong to
     ``row``. References to definitions resolve against ``snapshot``.
     """
-    fields = Fields(_render_cols(allowlist(kind, RECORDS_SCOPE), row, snapshot))
+    fields = Fields(
+        _render_cols(kind.table, allowlist(kind, RECORDS_SCOPE), row, snapshot)
+    )
     for child in kind.children:
         cols = allowlist(child, RECORDS_SCOPE)
         items = []
         for child_row in children:
-            rendered = _render_cols(cols, child_row, snapshot)
+            rendered = _render_cols(child.table, cols, child_row, snapshot)
             items.append((_order_key(child, rendered, child_row), rendered))
         items.sort(key=lambda item: item[0])
         fields[child.field] = [Fields(item) for _, item in items]
@@ -215,7 +310,7 @@ def render_kind(
     cols = allowlist(kind, scope)
     keyed: list[KeyedRow] = []
     for row in snapshot.table(kind.table):
-        fields = Fields(_render_cols(cols, row, snapshot))
+        fields = Fields(_render_cols(kind.table, cols, row, snapshot))
         fields.update(_render_children(kind, row, snapshot, scope))
         keyed.append(KeyedRow(natural_key(kind, fields), row.get("id", ""), fields))
     keyed.sort(key=_row_sort_key)

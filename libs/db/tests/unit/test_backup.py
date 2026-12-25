@@ -998,6 +998,15 @@ def test_run_backup_selftest_uploads_one_dump_labelled_current_to_current(
     assert _decrypt(put.data, identity).startswith(b"PGDMP")
 
 
+def test_run_backup_selftest_takes_a_new_dump_even_when_receipts_are_reused(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter()
+    first = backup.run_backup_selftest(_reusing(environ), writer=writer)
+    second = backup.run_backup_selftest(_reusing(environ), writer=writer)
+    assert [put.key for put in writer.puts] == [first.key, second.key]
+
+
 def test_run_backup_selftest_refuses_an_unmigrated_database(
     tmp_path: Path, fresh_db: DbEnv, pg_server: PgServer, identity: Identity
 ) -> None:
@@ -1416,6 +1425,28 @@ def test_a_dump_whose_ciphertext_cannot_fit_is_refused_before_encryption(
     assert list(_scratch(environ).iterdir()) == []
 
 
+@pytest.mark.parametrize("room_for_overhead", [False, True])
+def test_the_ciphertext_check_counts_what_encryption_adds(
+    room_for_overhead: bool, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = 1024 * 1024
+    _spy(monkeypatch, override=_fake_large_dump(dump))
+    recipients = backup_config(environ).recipients
+    needed = dump + backup_crypto.max_cipher_bytes(dump, recipients)
+    assert needed > 2 * dump
+    limit = needed if room_for_overhead else needed - 1
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": str(limit)}
+    writer = MemoryWriter()
+    hook = _hook(limited, writer)
+    if room_for_overhead:
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+        assert dump + len(writer.puts[0].data) <= limit
+        return
+    with pytest.raises(BackupPreflightError, match=f"needs {needed} bytes"):
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+
+
 class _Usage:
     def __init__(self, free: int) -> None:
         self.free = free
@@ -1442,7 +1473,9 @@ def test_without_a_limit_variable_the_free_scratch_space_is_the_limit(
 
     monkeypatch.setattr(backup.shutil, "disk_usage", shrinking)
     _spy(monkeypatch, override=_fake_large_dump(4096))
-    with pytest.raises(BackupPreflightError, match="needs 4096 bytes"):
+    # The free space already excludes the dump, so only the ciphertext must fit.
+    cipher = backup_crypto.max_cipher_bytes(4096, backup_config(environ).recipients)
+    with pytest.raises(BackupPreflightError, match=f"needs {cipher} bytes"):
         _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
 
 
@@ -1524,6 +1557,22 @@ def test_without_the_flag_or_for_another_target_the_backup_runs_again(
     assert len(reusing_writer.puts) == 2
 
 
+def test_a_receipt_of_another_database_is_not_reused(environ: dict[str, str]) -> None:
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    path = _scratch(environ) / "receipt.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    database, rest = stored["key"].split("/", 1)
+    stored["key"] = f"{database}_other/{rest}"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    receipt = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    assert len(writer.puts) == 2
+    assert receipt.key.startswith(f"{database}/")
+
+
 def test_an_unreadable_receipt_is_ignored(environ: dict[str, str]) -> None:
     (_scratch(environ) / "receipt.json").write_text("{not json", encoding="utf-8")
     writer = MemoryWriter()
@@ -1538,6 +1587,44 @@ def test_stale_run_cleanup_keeps_the_receipt(environ: dict[str, str]) -> None:
     stale.mkdir(mode=0o700)
     _hook(environ)._clear_stale_runs()
     assert [p.name for p in scratch.iterdir()] == ["receipt.json"]
+
+
+def _killed_run(environ: Mapping[str, str]) -> Path:
+    """The directory a killed run leaves behind, with its plaintext dump."""
+    stale = _scratch(environ) / ("backup-" + "c" * 32)
+    stale.mkdir(mode=0o700)
+    (stale / "platform.dump").write_bytes(b"PGDMP plaintext")
+    return stale
+
+
+def test_a_killed_runs_dump_is_removed_even_when_the_preflight_refuses(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = _killed_run(environ)
+    present: list[bool] = []
+
+    def tiny(path: Path) -> _Usage:
+        present.append(stale.exists())
+        return _Usage(1)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", tiny)
+    with pytest.raises(BackupPreflightError, match="scratch limit"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+    # It is gone before the free space is measured, so it does not count against it.
+    assert present == [False]
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_killed_runs_dump_is_removed_when_an_earlier_receipt_is_reused(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    stale = _killed_run(environ)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(writer.puts) == 1
+    assert not stale.exists()
 
 
 def test_the_summary_line_is_printed_and_recorded_right_after_the_upload(

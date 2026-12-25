@@ -48,6 +48,7 @@ from agent_director_db.yamlio.load import (
     DEFINITIONS_CAPS,
     MANIFEST_NAME,
     RECORDS_CAPS,
+    SIGNATURE_MAX_BYTES,
     SIGNATURE_NAME,
     Caps,
     open_bundle,
@@ -64,6 +65,7 @@ from agent_director_db.yamlio.manifest import (
     record_files,
 )
 from agent_director_db.yamlio.records import (
+    PG_DUMP,
     ArchiveLineage,
     archive_stream_size,
     export_records,
@@ -183,9 +185,11 @@ class _Directory:
     A file is created with ``O_EXCL | O_NOFOLLOW`` relative to the directory's own
     descriptor, so a pre-planted symlink can never redirect a write. ``discard``
     removes what this export created, so a refused export leaves nothing behind.
+    ``size`` is the number of bytes written.
     """
 
     def __init__(self, path: Path, existed: bool) -> None:
+        self.size = 0
         self._path = path
         self._made = not existed
         if self._made:
@@ -201,6 +205,7 @@ class _Directory:
         self._created.append(name)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+        self.size += len(data)
 
     def close(self) -> None:
         os.close(self._fd)
@@ -255,6 +260,7 @@ def export_definitions(
     chosen = _check_options(references_only_users, kinds, include_records)
     existed = _check_empty_directory(out_dir)
     scope: Scope = RECORDS_SCOPE if include_records else DEFINITIONS_SCOPE
+    caps = RECORDS_CAPS if include_records else DEFINITIONS_CAPS
     with _shared_migration_lock(engine, lock_timeout_s), engine.connect() as raw:
         connection = raw.execution_options(
             isolation_level="REPEATABLE READ", postgresql_readonly=True
@@ -265,14 +271,14 @@ def export_definitions(
         revision = read_revision(connection)
         if revision is None or revision != migrate.schema_head():
             raise ExportRefused("the database is not at the schema head")
-        snapshot = read_snapshot(connection)
+        snapshot = read_snapshot(connection, exact_numbers=True)
         selection = RecordSelection()
         named: ProjectRef | None = None
         if project is not None:
             named = resolve_project(snapshot, project)
             extra: Mapping[str, set[str]] = {}
             if include_records:
-                selection, extra = record_references(connection, named.id)
+                selection, extra = record_references(connection, named)
             snapshot = restrict(snapshot, compute_closure(snapshot, named.id, extra))
         files = _render_files(
             snapshot, chosen, references_only_users, DEFINITIONS_CAPS, scope
@@ -289,7 +295,7 @@ def export_definitions(
                         snapshot,
                         selection,
                         directory,
-                        RECORDS_CAPS,
+                        caps,
                         written_members=len(files),
                         written_bytes=sum(len(data) for data in files.values()),
                     )
@@ -306,6 +312,12 @@ def export_definitions(
                 )
             )
             directory.write(MANIFEST_NAME, manifest)
+            # An importer counts the manifest and the signature too. The signature
+            # is made later, so the most a reader accepts is set aside for it.
+            if directory.size + SIGNATURE_MAX_BYTES > caps.max_total_bytes:
+                raise ExportRefused(
+                    f"the export is larger than one bundle can hold; {PG_DUMP}"
+                )
         except BaseException:
             directory.discard()
             raise
@@ -364,18 +376,20 @@ def _write_tar(
         sizes[name] = len(data)
         if lineage is not None:
             lineage.add(name, data)
+    # What an importer counts: every member with its header and padding, and the end
+    # of the archive.
+    head = [len(manifest_bytes), *([] if signature is None else [len(signature)])]
+    stream = archive_stream_size([*head, *sizes.values()])
+    if stream > caps.max_total_bytes:
+        raise ExportRefused(
+            f"the archive would hold more than {caps.max_total_bytes} bytes "
+            "uncompressed, which an import refuses; import the directory instead, or "
+            f"{PG_DUMP}"
+        )
     if lineage is not None:
         # An importer re-reads an archive from its start for each extra read of
         # tasks or runs, so refuse here the lineage it would refuse there.
-        lineage.check(
-            archive_stream_size(
-                [
-                    len(manifest_bytes),
-                    *([] if signature is None else [len(signature)]),
-                    *sizes.values(),
-                ]
-            )
-        )
+        lineage.check(stream)
     try:
         descriptor = os.open(target, _NEW_FILE, 0o600)
     except OSError:
@@ -395,7 +409,8 @@ def _write_tar(
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 info.mtime = 0
-                info.mode = 0o644
+                # As private as an export's own files once it is unpacked.
+                info.mode = 0o600
                 info.uid = info.gid = 0
                 info.uname = info.gname = ""
                 archive.addfile(info, io.BytesIO(data))
@@ -435,8 +450,8 @@ def pack_bundle(directory: Path, tar_path: Path) -> str:
     a bundle whose signature verified.
 
     Every refusal (the source is not a directory, an unlisted file, a hash that
-    does not match, an output that exists, a lineage an importer would refuse) is
-    an ``ExportRefused``; ``ImportRejected`` is reserved for a bundle offered to
+    does not match, an output that exists, an archive or a lineage an importer
+    would refuse) is an ``ExportRefused``; ``ImportRejected`` is reserved for a bundle offered to
     an import.
     """
     _check_new_file(tar_path)

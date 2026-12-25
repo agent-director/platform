@@ -3,20 +3,43 @@
 The runner holds a session-level ``pg_try_advisory_lock`` on the connection that
 runs its DDL, so the lock spans every transaction it opens and ends with the
 session. The importer holds a transaction-level ``pg_try_advisory_xact_lock``
-inside its apply transaction. Both use one key. This module imports neither
-Alembic nor any operational dependency.
+inside its apply transaction. Both use one key. Every session that takes the
+lock asks the server to probe its client, so the lock of a node that is gone ends
+with the probes (``SERVER_KEEPALIVES``).
+
+The module also holds the retryable errors and ``transient_error``, which says
+whether a database error is one of them. It imports neither Alembic nor any
+operational dependency.
 """
 
 import logging
 import time
 from dataclasses import dataclass
+from typing import Final
 
+import psycopg
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import DBAPIError
 
 # int.from_bytes(sha256(b"agent-director:schema-migrations")[:8], "big", signed=True)
 MIGRATION_LOCK_KEY = -5596775485050641786
 
 DEFAULT_POLL_INTERVAL_S = 2.0
+
+SERVER_KEEPALIVES: Final = {
+    "tcp_keepalives_idle": "30",
+    "tcp_keepalives_interval": "10",
+    "tcp_keepalives_count": "5",
+}
+"""The server's own probes of a client that holds the lock.
+
+A node that loses power or its network sends nothing, and the operating system's
+default lets the server keep the session, and the lock, for about two hours. With
+these the server ends it after about 80 seconds. A Unix-socket connection ignores
+them."""
+
+_LOCK_STATES: Final = frozenset({"55P03", "40P01"})
+_TRANSIENT_CLASSES: Final = frozenset({"08", "40", "53", "57", "58"})
 
 _logger = logging.getLogger("agent_director_db.locks")
 
@@ -33,13 +56,46 @@ class LockConflict(LockTimeout):
 
 
 class DatabaseUnavailable(LockTimeout):
-    """The database dropped the connection, shut down, ran out of a resource or
-    timed the statement out; the work was rolled back or never started.
+    """The database could not be reached, dropped the connection, shut down, ran
+    out of a resource or timed the statement out; the work was rolled back or
+    never started.
 
     It is retryable and maps to the same exit code as the lock timeout. A
     connection error during ``COMMIT`` is ambiguous: the work may have committed,
     so a caller checks with a dry run before it retries.
     """
+
+
+def transient_error(error: DBAPIError, action: str) -> LockTimeout | None:
+    """The retryable error that ``error`` stands for, or ``None`` when it is not one.
+
+    ``action`` completes the message "retry the ...". A lock timeout or a deadlock
+    is a ``LockConflict``. SQLSTATE classes 08, 40, 53, 57 and 58 are
+    ``DatabaseUnavailable``, and so is an ``OperationalError`` without a SQLSTATE:
+    the driver raises that when a connection is refused, cannot be opened or
+    breaks, a wrong password included, so its message carries the driver's first
+    line, which names the cause and never a password. Any other error, a
+    programming error above all, is not retryable.
+    """
+    state = getattr(error.orig, "sqlstate", None)
+    if state in _LOCK_STATES:
+        return LockConflict(
+            "a lock timed out or a deadlock was detected, and the open transaction "
+            f"was rolled back; retry the {action}"
+        )
+    if isinstance(state, str) and state[:2] in _TRANSIENT_CLASSES:
+        return DatabaseUnavailable(
+            "the database was unavailable or interrupted the work (SQLSTATE class "
+            f"{state[:2]}); retry the {action}"
+        )
+    if state is None and isinstance(error.orig, psycopg.OperationalError):
+        lines = str(error.orig).strip().splitlines()
+        cause = lines[0] if lines else "no reason given"
+        return DatabaseUnavailable(
+            "the database could not be reached, refused the connection or dropped "
+            f"it: {cause}; retry the {action}"
+        )
+    return None
 
 
 def lock_halves(key: int = MIGRATION_LOCK_KEY) -> tuple[int, int]:
@@ -54,22 +110,33 @@ def lock_halves(key: int = MIGRATION_LOCK_KEY) -> tuple[int, int]:
 
 @dataclass(frozen=True)
 class LockHolder:
+    """A session that holds the lock, as the connected role may see it.
+
+    ``client_addr`` is an address, ``local`` for a Unix-socket session, or
+    ``hidden`` when PostgreSQL does not show this role the address of another
+    role's session (``unknown`` when the session ended meanwhile).
+    """
+
     pid: int
     usename: str | None
     application_name: str | None
-    client_addr: str | None
+    client_addr: str
 
     def describe(self) -> str:
         return (
             f"pid {self.pid} (usename={self.usename or 'unknown'}, "
             f"application_name={self.application_name or 'unknown'}, "
-            f"client_addr={self.client_addr or 'local'})"
+            f"client_addr={self.client_addr})"
         )
 
 
+# A Unix-socket session has the port -1. A null port means the role may not see it.
 _HOLDER_SQL = text(
     """
-    SELECT l.pid, a.usename, a.application_name, host(a.client_addr)
+    SELECT l.pid, a.usename, a.application_name,
+           CASE WHEN a.pid IS NULL THEN 'unknown'
+                WHEN a.client_port IS NULL THEN 'hidden'
+                ELSE coalesce(host(a.client_addr), 'local') END
     FROM pg_locks AS l
     LEFT JOIN pg_stat_activity AS a ON a.pid = l.pid
     WHERE l.locktype = 'advisory'
@@ -156,6 +223,7 @@ def acquire_migration_xact_lock(
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
         deadline=deadline,
+        transaction=True,
     )
 
 
@@ -198,9 +266,16 @@ def _poll_for_lock(
     timeout_s: float,
     poll_interval_s: float,
     deadline: float | None,
+    transaction: bool = False,
 ) -> None:
     if deadline is None:
         deadline = time.monotonic() + timeout_s
+    # For the transaction that will hold the lock, or for the session when it will.
+    for name, value in SERVER_KEEPALIVES.items():
+        conn.execute(
+            text("SELECT set_config(:name, :value, :local)"),
+            {"name": name, "value": value, "local": transaction},
+        )
     last_logged: tuple[LockHolder, ...] | None = None
     while True:
         acquired = conn.execute(

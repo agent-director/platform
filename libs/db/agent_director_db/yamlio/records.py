@@ -92,7 +92,13 @@ from agent_director_db.yamlio.registry import (
     allowlist,
 )
 from agent_director_db.yamlio.schemas import validate_rows
-from agent_director_db.yamlio.snapshot import Row, Snapshot, render_record
+from agent_director_db.yamlio.snapshot import (
+    Row,
+    Snapshot,
+    json_columns,
+    parse_json,
+    render_record,
+)
 
 __all__ = [
     "RECORD_FILE_BYTES",
@@ -178,6 +184,20 @@ def _lineage(
                     1 if file_of[parent] > file_of[identifier] else 0
                 )
     return levels, reads
+
+
+def _reads_of(
+    kind: RecordKind, parents: Mapping[str, str | None], file_of: Mapping[str, int]
+) -> dict[str, int]:
+    """The read each row of an export or a pack is inserted in; a cycle is refused."""
+    try:
+        _levels, reads = _lineage(parents, file_of, strict=False)
+    except ValueError:
+        raise ExportRefused(
+            f"the parents of some rows of {kind.name} form a cycle, so an import "
+            "could not insert them; repair the rows first"
+        ) from None
+    return reads
 
 
 def _read_files(
@@ -270,9 +290,7 @@ class ArchiveLineage:
         for kind in RECORD_KINDS:
             if kind.self_reference is None or kind.name not in self._parents:
                 continue
-            _levels, reads = _lineage(
-                self._parents[kind.name], self._file_of[kind.name], strict=False
-            )
+            reads = _reads_of(kind, self._parents[kind.name], self._file_of[kind.name])
             if _rereads_too_much(
                 _read_files(reads, self._file_of[kind.name]),
                 self._sizes[kind.name],
@@ -281,13 +299,13 @@ class ArchiveLineage:
                 raise ExportRefused(
                     f"the lineage of {kind.name} would need too much re-reading to "
                     "import from an archive; import the directory instead, or "
-                    f"{_PG_DUMP}"
+                    f"{PG_DUMP}"
                 )
 
 
 INSERT_BATCH: Final = 2000
 _STREAM_ROWS: Final = 1000
-_PG_DUMP = "use pg_dump to copy a database of this size"
+PG_DUMP = "use pg_dump to copy a database of this size"
 
 
 def _between_passes() -> None:
@@ -320,7 +338,7 @@ class _Totals:
             or self.total_bytes > self.caps.max_total_bytes
         ):
             raise ExportRefused(
-                f"the records are larger than one bundle can hold; {_PG_DUMP}"
+                f"the records are larger than one bundle can hold; {PG_DUMP}"
             )
 
 
@@ -361,7 +379,7 @@ class _Splitter:
         ):
             raise ExportRefused(
                 f"a row of {self.kind.name} is larger than one bundle file can "
-                f"hold; {_PG_DUMP}"
+                f"hold; {PG_DUMP}"
             )
         row_nodes = stats.nodes - 1
         if self.parts and (
@@ -395,12 +413,11 @@ class _Splitter:
             self.flush()
         if self.kind.self_reference is not None:
             # The importer's own check: refuse here what it would refuse there.
-            levels, reads = _lineage(self.parents, self.file_of, strict=False)
-            del levels
+            reads = _reads_of(self.kind, self.parents, self.file_of)
             if _rereads_too_much(_read_files(reads, self.file_of), self.sizes):
                 raise ExportRefused(
                     f"the lineage of {self.kind.name} would need too much "
-                    f"re-reading to import; {_PG_DUMP}"
+                    f"re-reading to import; {PG_DUMP}"
                 )
 
 
@@ -414,7 +431,7 @@ def _stream(
 ) -> Iterator[tuple[Row, list[Row]]]:
     """Each row of ``kind`` in file order, with its nested rows, through a server-side cursor."""
     table = cast("Table", kind.model.__table__)
-    columns: list[Any] = list(table.c)
+    columns = json_columns(table)
     order = [_collated(table, name) for name in kind.order_by]
     statement: Any
     labels: dict[str, str] = {}
@@ -448,7 +465,9 @@ def _stream(
         if current is None or current["id"] != identifier:
             if current is not None:
                 yield current, nested
-            current = {column.name: mapping[column.name] for column in table.c}
+            current = parse_json(
+                table, {column.name: mapping[column.name] for column in table.c}
+            )
             nested = []
         if present and mapping[present] is not None:
             nested.append({name: mapping[label] for name, label in labels.items()})
@@ -597,6 +616,8 @@ class RecordImport:
         self._slug = ""
         # The latest time of each column the database refuses to see in its future.
         self.latest: dict[str, datetime] = {}
+        # The login of every user who owns a record.
+        self.owners: set[str] = set()
         self._global_decisions: set[str] = set()
         self._pointed_decisions: set[str] = set()
         if manifest.project is not None:
@@ -638,6 +659,7 @@ class RecordImport:
             latest = self.latest.get(kind.name)
             if latest is None or dumped[column] > latest:
                 self.latest[kind.name] = dumped[column]
+        self.owners.add(dumped["owner"])
         if kind.name == "audit_events" and dumped["event_type"] == IMPORT_EVENT_TYPE:
             raise ImportRejected(
                 f"{label}: a bundle never carries the audit row of an import"
@@ -649,6 +671,10 @@ class RecordImport:
         self, kind: RecordKind, dumped: Mapping[str, Any], label: str
     ) -> None:
         outside = ImportRejected(f"{kind.name}: a row is outside the named project")
+        # No foreign key ties the owner of an audit row or of a project-less decision
+        # to the project, so the owner is compared for every kind.
+        if dumped["owner"] != self._owner:
+            raise outside
         if kind.name == "audit_events":
             if dumped["project_id"] != self._project_id:
                 raise outside
@@ -659,7 +685,7 @@ class RecordImport:
             # project points at it; what it points at does not widen the set.
             self._global_decisions.add(dumped["id"])
             return
-        elif dumped["project"] != self._slug or dumped["owner"] != self._owner:
+        elif dumped["project"] != self._slug:
             raise outside
         if kind.pointer is not None and dumped[kind.pointer[0]] == "decisions":
             pointed = dumped[kind.pointer[1]]

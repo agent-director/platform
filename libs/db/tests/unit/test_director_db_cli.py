@@ -68,13 +68,13 @@ def test_current_and_check_on_an_unmigrated_database(fresh_db: DbEnv) -> None:
     assert "expected" in check.stderr
 
 
-def test_connection_failures_exit_one_without_leaking_the_password(
+def test_connection_failures_exit_75_without_leaking_the_password(
     fresh_db: DbEnv,
 ) -> None:
     env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1"}
     for args in (["current"], ["check"]):
         result = _run(args, env)
-        assert result.returncode == 1, args
+        assert result.returncode == 75, args
         assert SENTINEL not in result.stdout + result.stderr
 
 

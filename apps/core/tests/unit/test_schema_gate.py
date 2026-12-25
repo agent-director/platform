@@ -110,6 +110,31 @@ async def test_mismatch_is_false(
 
 
 @pytest.mark.asyncio
+async def test_a_mismatch_is_logged_once_per_change(
+    monkeypatch: pytest.MonkeyPatch,
+    head_file: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def poll(rows: list[tuple[str]], times: int = 2) -> list[str]:
+        caplog.clear()
+        install(monkeypatch, rows)
+        for _ in range(times):
+            await schema_at_head(ENVIRON, head_file=head_file)
+        return [record.getMessage() for record in caplog.records]
+
+    behind = f"schema revision mismatch: the database is at 0000_old, expected {HEAD}"
+    assert await poll([("0000_old",)]) == [behind]
+    assert await poll([("0000_old",)]) == []
+    assert await poll([]) == [
+        f"schema revision mismatch: the database is at none, expected {HEAD}"
+    ]
+    # A match ends it, so the same mismatch later is a change again.
+    assert await poll([(HEAD,)]) == []
+    schema_gate.clear_cache()
+    assert await poll([("0000_old",)]) == [behind]
+
+
+@pytest.mark.asyncio
 async def test_connect_error_is_false_and_logs_no_parameters(
     monkeypatch: pytest.MonkeyPatch,
     head_file: Path,

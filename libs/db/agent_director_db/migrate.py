@@ -91,8 +91,13 @@ class ReadinessTimeout(LockTimeout):
 def create_migration_engine(environ: Mapping[str, str]) -> Engine:
     """An engine whose connections fail fast on lock waits but never time out DDL.
 
-    Its connections resolve unqualified names in ``public`` only and notice a
-    vanished client within ``client_connection_check_interval``.
+    Its connections resolve unqualified names in ``public`` only. While a statement
+    runs, the server checks every ``client_connection_check_interval`` whether the
+    client has closed the connection. That does not notice a node that is gone
+    without closing it, and nothing is checked while the session is idle, as it is
+    during the backup: the server's keepalive probes, set when the migration lock
+    is taken (``locks.SERVER_KEEPALIVES``), cover both. The client's own
+    keepalives below tell this process that the server is gone.
     """
     return create_engine(
         database_url(environ),

@@ -31,6 +31,7 @@ from agent_director_db.ids import make_id
 from agent_director_db.locks import LockConflict, LockTimeout
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected, SignatureRejected
 from agent_director_db.yamlio import import_ as importer
+from agent_director_db.yamlio import snapshot as snapshot_module
 from agent_director_db.yamlio.grants import ENTRY_KEYS, role_grants_sha256
 from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
 from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
@@ -425,6 +426,12 @@ def test_a_dry_run_lists_every_grant_with_every_key(pair: Any, tmp_path: Path) -
     assert any(str(item).startswith("model_deployments:") for item in uses)
     assert any(str(item).startswith("project_integration_bindings:") for item in uses)
     assert None in uses
+    # Only alice becomes a project admin; bob's membership is not a grant.
+    assert [
+        (entry["login"], entry["role"], entry["project_owner"], entry["project_slug"])
+        for entry in report.role_grants
+        if entry["scope"] == "project"
+    ] == [("alice", "admin", "alice", "alpha")]
     expected = hashlib.sha256(
         json.dumps(
             sorted(
@@ -661,15 +668,12 @@ def test_the_audit_row_names_the_batch_signer_and_grants(
     rows = _rows(
         target.owner,
         "SELECT details->>'actor', details->>'session_user', "
-        "jsonb_array_length(details->'role_grants'), details->>'signer', "
+        "(details->>'role_grants_total')::int, details->>'signer', "
         "details->>'manifest_sha256' FROM audit_events WHERE event_type = 'db.import'",
     )
-    owners = _rows(
-        target.owner,
-        "SELECT count(DISTINCT owner_id) FROM projects WHERE origin = 'import'",
-    )
-    assert len(rows) == owners[0][0] == 2
-    assert len(set(rows)) == 1, "every owner's row carries the same details"
+    # Alice and bob own the imported projects; carol and glass hold a platform grant.
+    assert len(rows) == 4
+    assert len(set(rows)) == 1, "every owner's row describes the same batch"
     actor, session_user, grants, fingerprint, manifest_sha = rows[0]
     assert actor == ACTOR
     assert session_user == "platform_app"
@@ -769,6 +773,134 @@ def test_a_concurrent_new_membership_waits_for_the_import(
     waiter.join()
     assert waiter.blocked is True
     assert waiter.error is None
+
+
+def _integration_binding(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["integration"] == "gh-http"]
+
+
+def _credentialed_model(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "code-writer"]
+    rows[0]["slug"] += "-n"
+
+
+def _keep_all(rows: list[Any]) -> None:
+    del rows
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit", "update"),
+    [
+        (
+            "project_integration_bindings",
+            _integration_binding,
+            # The lock of a non-key update, which the new foreign key alone lets through.
+            "SELECT 1 FROM credentials WHERE slug = 'gh-token' FOR NO KEY UPDATE",
+        ),
+        (
+            "project_integration_bindings",
+            _integration_binding,
+            "UPDATE integrations SET description = 'changed' WHERE slug = 'gh-http'",
+        ),
+        (
+            "logical_models",
+            _credentialed_model,
+            "SELECT id FROM credentials WHERE slug = 'model-key' FOR NO KEY UPDATE",
+        ),
+        (
+            "project_logical_model_bindings",
+            _keep_all,
+            "UPDATE credentials SET rotated_at = now() WHERE slug = 'model-key'",
+        ),
+        (
+            "project_logical_model_bindings",
+            _keep_all,
+            "UPDATE model_deployments SET version = 2 WHERE credential_id IS NOT NULL",
+        ),
+    ],
+)
+def test_a_concurrent_change_of_what_a_credential_grant_uses_waits_for_the_import(
+    kind: str,
+    edit: Callable[[list[Any]], None],
+    update: str,
+    pair: Any,
+    tmp_path: Path,
+) -> None:
+    source, target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, "DELETE FROM project_integration_bindings")
+        run_sql(connection, "DELETE FROM project_logical_model_bindings")
+    signer = Signer(tmp_path)
+    bundle = export_signed(app_engine(source), signer, tmp_path / "b", kinds=[kind])
+    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
+    waiter = Waiter(target.owner, lambda other: run_sql(other, update))
+    _apply(
+        target,
+        bundle,
+        signer,
+        merge=True,
+        allow_role_grants=True,
+        before_commit=pause(waiter),
+    )
+    waiter.join()
+    assert waiter.blocked is True
+    assert waiter.error is None
+
+
+def _commit_a_project_between_two_reads(
+    target: DbEnv, monkeypatch: pytest.MonkeyPatch, times: int
+) -> list[str]:
+    """Commit a new user with a project after each of the first ``times`` reads of
+    ``users``, so the read of ``projects`` that follows sees an owner it does not know."""
+    real = snapshot_module._read
+    committed: list[str] = []
+
+    def read(connection: Any, snapshot: Any, table: Any, parent: str | None) -> None:
+        real(connection, snapshot, table, parent)
+        if table.name == "users" and len(committed) < times:
+            login = f"late{len(committed)}"
+            committed.append(login)
+            user = make_id("user")
+            with connect(target.owner) as other:
+                run_sql(
+                    other,
+                    "INSERT INTO users (id, login, display_name) VALUES (%s, %s, 'L')",
+                    (user, login),
+                )
+                run_sql(
+                    other,
+                    "INSERT INTO projects (id, owner_id, slug, name) "
+                    "VALUES (%s, %s, 'late', 'Late')",
+                    (make_id("project"), user),
+                )
+
+    monkeypatch.setattr(snapshot_module, "_read", read)
+    return committed
+
+
+def test_a_commit_between_two_table_reads_makes_the_apply_read_again(
+    pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, target = pair
+    bundle, signer = _blocks_only(source, target, tmp_path)
+    committed = _commit_a_project_between_two_reads(target, monkeypatch, 1)
+    assert _apply(target, bundle, signer, merge=True).applied is True
+    assert committed == ["late0"]
+
+
+def test_commits_that_never_stop_end_in_a_lock_conflict(
+    pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, target = pair
+    bundle, signer = _blocks_only(source, target, tmp_path)
+    _commit_a_project_between_two_reads(target, monkeypatch, 100)
+    with pytest.raises(LockConflict, match="kept changing; nothing was written, retry"):
+        _apply(target, bundle, signer, merge=True)
+    assert _rows(
+        target.owner, "SELECT count(*) FROM blocks WHERE origin = 'import'"
+    ) == [(0,)]
 
 
 def test_an_audit_insert_for_an_owner_only_user_does_not_wait(

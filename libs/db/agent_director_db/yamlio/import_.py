@@ -29,7 +29,9 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 4. target ``credentials`` rows that an inserted deployment or binding uses,
    ``FOR SHARE``, in id order;
 5. target ``integrations`` rows that an inserted binding with a credential uses,
-   ``FOR SHARE``, in id order.
+   ``FOR SHARE``, in id order;
+6. target ``model_deployments`` rows with a credential whose model an inserted
+   binding gives to a project, ``FOR SHARE``, in id order.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -70,6 +72,7 @@ from agent_director_db.yamlio.grants import (
     audit_view,
     compute_role_grants,
     lock_targets,
+    role_grants_by_owner,
     role_grants_sha256,
 )
 from agent_director_db.yamlio.guards import (
@@ -117,7 +120,11 @@ from agent_director_db.yamlio.signing import (
     load_trusted_keys,
     verify_manifest_signature,
 )
-from agent_director_db.yamlio.snapshot import Snapshot, read_snapshot
+from agent_director_db.yamlio.snapshot import (
+    IncompleteSnapshot,
+    Snapshot,
+    read_snapshot,
+)
 
 __all__ = [
     "LOCK_TIMEOUT_S",
@@ -224,11 +231,11 @@ def import_bundle(
     What can escape: ``ImportRejected`` (and its ``SignatureRejected``) carries a
     typed code and means the bundle or the target was refused. A wait for the
     migration lock that runs out raises ``locks.LockTimeout``; a row-lock timeout
-    or a deadlock raises ``locks.LockConflict``; a lost connection, a shutdown, a
-    resource shortage or a statement timeout (SQLSTATE classes 08, 40, 53, 57 and
-    58) raises ``locks.DatabaseUnavailable``. All three are retryable and nothing
-    was written, with one exception: a class 08 error during ``COMMIT`` is
-    ambiguous because the import may already have committed, so run a dry run
+    or a deadlock raises ``locks.LockConflict``; a refused or lost connection, a
+    shutdown, a resource shortage or a statement timeout (no SQLSTATE, or class
+    08, 40, 53, 57 or 58) raises ``locks.DatabaseUnavailable``. All three are
+    retryable and nothing was written, with one exception: a connection lost
+    during ``COMMIT`` is ambiguous because the import may already have committed, so run a dry run
     before retrying. A database error of any other kind is re-raised as
     ``DBAPIError`` unchanged.
 
@@ -646,6 +653,7 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
     users = [item for item in targets.users if item not in held]
     credentials = [item for item in targets.credentials if item not in held]
     integrations = [item for item in targets.integrations if item not in held]
+    deployments = [item for item in targets.deployments if item not in held]
     if users:
         connection.execute(
             text(
@@ -677,8 +685,16 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
             ),
             {"ids": integrations},
         )
-    held.update(users, credentials, integrations)
-    return bool(users or credentials or integrations)
+    if deployments:
+        connection.execute(
+            text(
+                "SELECT id FROM model_deployments WHERE id = ANY(:ids) "
+                'ORDER BY id COLLATE "C" FOR SHARE'
+            ),
+            {"ids": deployments},
+        )
+    held.update(users, credentials, integrations, deployments)
+    return bool(users or credentials or integrations or deployments)
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:
@@ -707,15 +723,21 @@ def _apply_locked(
 
     if bundle.records is not None:
         plan, grants, _counts = _records_plan(bundle)
+        snapshot, existing = Snapshot(), frozenset[Any]()
         conflicts = _lock_empty_target(connection)
     else:
         held: set[str] = set()
         for _ in range(_LOCK_PASSES):
-            snapshot = read_snapshot(connection)
-            plan, conflicts, grants, existing = _plan_and_grants(
-                bundle, options, snapshot
-            )
-            if not _lock_rows(connection, lock_targets(plan, snapshot, existing), held):
+            try:
+                snapshot = read_snapshot(connection)
+                plan, conflicts, grants, existing = _plan_and_grants(
+                    bundle, options, snapshot
+                )
+                targets = lock_targets(plan, snapshot, existing)
+            except IncompleteSnapshot:
+                # Another session committed between two of the reads: read again.
+                continue
+            if not _lock_rows(connection, targets, held):
                 break
         else:
             raise LockConflict(
@@ -748,7 +770,15 @@ def _apply_locked(
     if bundle.records is not None:
         bundle.records.insert(connection, provenance)
         counts = {**counts, **bundle.records.counts}
-    _write_audit(connection, plan, bundle, options, batch, grants)
+    _write_audit(
+        connection,
+        plan,
+        bundle,
+        options,
+        batch,
+        role_grants_by_owner(plan, snapshot, existing),
+        digest,
+    )
     connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     report = ImportReport(counts, [], grants, digest, bundle.signature, True)
     if options.before_commit is not None:
@@ -800,31 +830,47 @@ def _write_audit(
     bundle: _Bundle,
     options: _Options,
     batch: str,
-    grants: Sequence[Mapping[str, Any]],
+    grants: Mapping[str, Sequence[Mapping[str, Any]]],
+    grants_sha256: str,
 ) -> None:
-    """One ``db.import`` row per owner that received rows (the first inserted user,
-    when only users were inserted, which have no owner)."""
+    """One ``db.import`` row per owner that received definitions, records or a grant.
+
+    ``grants`` holds the batch's grants by owner login, and a row lists only its own
+    owner's: the row is permanent and belongs to that tenant. The number and the
+    hash of the whole batch's grants are in every row, so a reader sees that there
+    are others. A user is no one's row; when only users without a grant were
+    inserted, the first of them gets the row.
+    """
+    users = {
+        str(row.key[0]): row.id
+        for row in sorted(plan.rows.get("users", []), key=lambda row: str(row.key[0]))
+    }
     owners: dict[str, str] = {}
     for kind in DEFINITION_KINDS:
         for row in plan.rows.get(kind.name, []):
             if row.owner is not None and "owner_id" in row.values:
                 owners[row.owner] = row.values["owner_id"]
+    # Every other grant's owner owns a planned row; a platform role's is its user.
+    owners.update({login: users[login] for login in grants if login not in owners})
+    if bundle.records is not None:
+        owners.update({login: users[login] for login in bundle.records.owners})
     if not owners:
-        users = sorted(plan.rows.get("users", []), key=lambda row: str(row.key[0]))
         if not users:
             return
-        owners = {str(users[0].key[0]): users[0].id}
+        owners = dict([next(iter(users.items()))])
     session_user = connection.execute(text("SELECT session_user")).scalar_one()
-    details: dict[str, Any] = {
-        "batch_id": batch,
-        "manifest_sha256": bundle.manifest_sha256,
-        "scope": bundle.manifest.scope,
-        "signer": bundle.signer.fingerprint if bundle.signer else None,
-        "role_grants": audit_view(grants),
-        "session_user": session_user,
-        "actor": options.actor,
-    }
     for login in sorted(owners):
+        details: dict[str, Any] = {
+            "batch_id": batch,
+            "manifest_sha256": bundle.manifest_sha256,
+            "scope": bundle.manifest.scope,
+            "signer": bundle.signer.fingerprint if bundle.signer else None,
+            "role_grants": audit_view(grants.get(login, ())),
+            "role_grants_total": sum(len(entries) for entries in grants.values()),
+            "role_grants_sha256": grants_sha256,
+            "session_user": session_user,
+            "actor": options.actor,
+        }
         values: dict[str, Any] = {
             "id": make_id("audit"),
             "owner_id": owners[login],

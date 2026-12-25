@@ -30,7 +30,7 @@ from agent_director_db.backup_types import (
     LazyBackupHook,
 )
 from agent_director_db.engine import create_sync
-from agent_director_db.locks import LockTimeout
+from agent_director_db.locks import LockTimeout, transient_error
 from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
@@ -525,6 +525,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except LockTimeout as exc:
         _logger.error("%s", exc)
         return EXIT_TEMPFAIL
+    except DBAPIError as exc:
+        transient = transient_error(exc, args.command)
+        _logger.error("%s", _describe(exc) if transient is None else transient)
+        return EXIT_ERROR if transient is None else EXIT_TEMPFAIL
     except Exception as exc:  # noqa: BLE001 - every failure maps to exit code 1
         _logger.error("%s", _describe(exc))
         return EXIT_ERROR

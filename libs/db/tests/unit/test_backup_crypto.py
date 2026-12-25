@@ -92,6 +92,23 @@ def test_round_trip_for_every_recipient_and_reports_the_plain_digest(
     assert decrypt(data, second) == payload
 
 
+@pytest.mark.parametrize("size", [0, 1, 65536, 65537, 3 * 65536, 1_000_000])
+@pytest.mark.parametrize("recipients", [1, 5])
+def test_the_ciphertext_never_exceeds_its_announced_bound(
+    size: int, recipients: int, tmp_path: Path
+) -> None:
+    plain = tmp_path / "plain.bin"
+    plain.write_bytes(b"\0" * size)
+    keys = [str(new_identity().to_public()) for _ in range(recipients)]
+    bound = backup_crypto.max_cipher_bytes(size, keys)
+    for attempt in range(5):
+        cipher = tmp_path / f"{attempt}.age"
+        backup_crypto.encrypt_file(plain, cipher, keys)
+        assert size < cipher.stat().st_size <= bound
+    # The bound stays close: a header and 16 bytes for each 64 KiB.
+    assert bound - size <= 4096 + 256 * recipients + 16 * (size // 65536 + 2)
+
+
 def test_a_different_identity_cannot_decrypt(tmp_path: Path) -> None:
     plain = tmp_path / "plain.bin"
     plain.write_bytes(b"secret rows")

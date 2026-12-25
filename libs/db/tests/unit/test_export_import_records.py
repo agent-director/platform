@@ -31,6 +31,7 @@ from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from agent_director_db.locks import LockConflict
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected, load, records
+from agent_director_db.yamlio import export as exporter
 from agent_director_db.yamlio import import_ as importer
 from agent_director_db.yamlio.emit import tree_stats
 from agent_director_db.yamlio.errors import ExportRefused
@@ -425,6 +426,29 @@ def test_phases_keep_their_positions(pair: Any, tmp_path: Path) -> None:
     query = "SELECT artifact_id, position FROM spec_artifact_phases ORDER BY 1, 2"
     assert _rows(target.owner, query) == _rows(source.owner, query)
     assert {row[1] for row in _rows(target.owner, query)} == {0, 3}
+
+
+def test_a_records_apply_without_permission_for_its_grants_leaves_the_target_empty(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+    grants = _dry(target, bundle, signer).role_grants
+    assert [
+        (entry["login"], entry["project_owner"], entry["project_slug"])
+        for entry in grants
+        if entry["scope"] == "project"
+    ] == [("alice", "alice", "alpha")]
+    with pytest.raises(ImportRejected) as error:
+        _apply(target, bundle, signer, allow_role_grants=False)
+    assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
+    assert str(error.value) == (
+        f"role grants: the bundle holds {len(grants)} grant(s) and "
+        "--allow-role-grants was not given"
+    )
+    for name in sorted(registered_tables()):
+        assert scalar(target.owner, f"SELECT count(*) FROM {name}") == 0, name
 
 
 def test_a_dry_run_reports_the_records_and_writes_nothing(
@@ -979,6 +1003,65 @@ def test_an_unsigned_bundle_exactly_at_the_cap_passes_and_one_byte_less_is_refus
         assert error.value.code is ImportRejectCode.INVALID
 
 
+def test_pack_refuses_an_archive_its_own_importer_would_refuse(
+    pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+    probe = tmp_path / "probe.tar.gz"
+    pack_bundle(bundle, probe)
+    stream = _stream_size(probe)
+    assert _size(bundle) < stream - 1
+    archive = tmp_path / "one.tar.gz"
+    # The files alone fit; with their headers and padding they are a byte too many.
+    monkeypatch.setattr(exporter, "RECORDS_CAPS", Caps(2000, stream - 1))
+    with pytest.raises(ExportRefused) as error:
+        pack_bundle(bundle, archive)
+    assert str(error.value) == (
+        f"the archive would hold more than {stream - 1} bytes uncompressed, which an "
+        "import refuses; import the directory instead, or use pg_dump to copy a "
+        "database of this size"
+    )
+    assert not archive.exists()
+    monkeypatch.setattr(exporter, "RECORDS_CAPS", Caps(2000, stream))
+    pack_bundle(bundle, archive)
+    monkeypatch.setattr(importer, "RECORDS_CAPS", Caps(2000, stream))
+    assert _dry(target, archive, signer).conflicts == []
+
+
+@pytest.mark.parametrize("include_records", [True, False])
+def test_an_export_counts_its_manifest_and_leaves_room_for_the_signature(
+    include_records: bool, pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, _target = pair
+    seed_records(owner_engine(source.owner), 0)
+    engine = app_engine(source)
+    export_definitions(engine, tmp_path / "probe", include_records=include_records)
+    whole = _size(tmp_path / "probe") + load.SIGNATURE_MAX_BYTES
+    caps = "RECORDS_CAPS" if include_records else "DEFINITIONS_CAPS"
+    monkeypatch.setattr(exporter, caps, Caps(2000, whole - 1))
+    out = tmp_path / "out"
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(engine, out, include_records=include_records)
+    assert str(error.value) == (
+        "the export is larger than one bundle can hold; use pg_dump to copy a "
+        "database of this size"
+    )
+    assert not out.exists()
+    monkeypatch.setattr(exporter, caps, Caps(2000, whole))
+    export_definitions(engine, out, include_records=include_records)
+    assert read_tree(out) == read_tree(tmp_path / "probe")
+
+
+def test_packed_members_are_private(pair: Any, tmp_path: Path) -> None:
+    source, _target = pair
+    bundle = _bundle(source, tmp_path, Signer(tmp_path))
+    pack_bundle(bundle, tmp_path / "one.tar.gz")
+    with tarfile.open(tmp_path / "one.tar.gz") as archive:
+        assert {member.mode for member in archive.getmembers()} == {0o600}
+
+
 def test_the_member_cap_of_an_unsigned_bundle_counts_every_read(
     pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1329,6 +1412,58 @@ def test_an_archive_member_larger_than_the_remaining_budget_is_refused_at_its_he
     assert budget.total <= 16 * 1024 < 4 * 1024 * 1024
 
 
+def _tie_two_rows(env: Any, table: str, column: str) -> None:
+    """Make two rows of ``table`` each other's parent, past the triggers that refuse it."""
+    with connect(env.superuser) as connection:
+        run_sql(connection, "SET session_replication_role = replica")
+        ids = [
+            row[0]
+            for row in run_sql(
+                connection, f"SELECT id FROM {table} ORDER BY id LIMIT 2"
+            ).fetchall()
+        ]
+        for identifier, parent in (ids, reversed(ids)):
+            run_sql(
+                connection,
+                f"UPDATE {table} SET {column} = %s WHERE id = %s",
+                (parent, identifier),
+            )
+
+
+@pytest.mark.parametrize(
+    ("table", "column"), [("runs", "parent_run_id"), ("tasks", "parent_task_id")]
+)
+def test_a_parent_cycle_is_a_readable_export_refusal(
+    table: str, column: str, pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    seed_records(owner_engine(source.owner), 0)
+    _tie_two_rows(source, table, column)
+    out = tmp_path / "out"
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(app_engine(source), out, include_records=True)
+    assert str(error.value) == (
+        f"the parents of some rows of {table} form a cycle, so an import could not "
+        "insert them; repair the rows first"
+    )
+    assert not out.exists()
+
+
+def test_pack_refuses_a_parent_cycle(pair: Any, tmp_path: Path) -> None:
+    source, _target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+
+    def tie(rows: list[Any]) -> None:
+        rows[0]["parent_run_id"] = rows[1]["id"]
+        rows[1]["parent_run_id"] = rows[0]["id"]
+
+    rewrite_rows(bundle, signer, "runs.0001.yaml", tie)
+    with pytest.raises(ExportRefused, match="the parents of some rows of runs form"):
+        pack_bundle(bundle, tmp_path / "one.tar.gz")
+    assert not (tmp_path / "one.tar.gz").exists()
+
+
 def test_a_deep_fork_chain_over_several_files_round_trips(
     pair: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1474,8 +1609,6 @@ def test_a_row_larger_than_a_bundle_file_can_hold_is_refused_naming_pg_dump(
 ) -> None:
     source, _target = pair
     seed_records(owner_engine(source.owner), 0)
-    from agent_director_db.yamlio import export as exporter
-
     monkeypatch.setattr(
         exporter, "RECORDS_CAPS", Caps(2000, 1 << 30, max_file_bytes=300)
     )
@@ -1494,8 +1627,6 @@ def test_a_bundle_with_too_many_files_is_refused_naming_pg_dump(
 ) -> None:
     source, _target = pair
     seed_records(owner_engine(source.owner), 0)
-    from agent_director_db.yamlio import export as exporter
-
     monkeypatch.setattr(exporter, "RECORDS_CAPS", Caps(60, 1 << 30))
     monkeypatch.setattr(records, "RECORD_FILE_BYTES", 10)
     out = tmp_path / "out"

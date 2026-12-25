@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 from _bundle_support import MANIFEST, tar_header, tar_member, write_archive
 
-from agent_director_db.yamlio import ImportRejected
-from agent_director_db.yamlio.load import load_document, open_bundle
+from agent_director_db.yamlio import ImportRejected, load
+from agent_director_db.yamlio.load import RECORDS_CAPS, load_document, open_bundle
 
 
 def _with_field(block: bytes, start: int, end: int, value: bytes) -> bytes:
@@ -39,6 +39,41 @@ def test_an_integer_too_large_to_convert_is_a_typed_refusal(scalar: str) -> None
 def test_a_decimal_integer_over_the_limit_is_refused_and_one_under_it_loads() -> None:
     _rejects(("- " + "9" * 4400 + "\n").encode(), "yaml: a number is too large")
     assert load_document(("- " + "9" * 4000 + "\n").encode()) == [int("9" * 4000)]
+
+
+@pytest.mark.parametrize("escape", [r"\U00110000", r"\UFFFFFFFF"])
+def test_an_escape_that_names_no_character_is_a_typed_refusal(escape: str) -> None:
+    _rejects(f'value: "{escape}"\n'.encode(), "yaml: malformed document")
+
+
+@pytest.mark.parametrize(
+    "date", ["2026-13-45", "2026-02-30", "2026-01-01T99:00:00Z", "2026-01-01"]
+)
+def test_a_date_is_refused_as_a_type_whether_or_not_it_exists(date: str) -> None:
+    _rejects(f"- {date}\n".encode(), "yaml: a value of an unsupported type")
+
+
+def test_a_directory_listing_stops_at_the_most_members_a_bundle_can_have(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = RECORDS_CAPS.max_members
+    for index in range(limit + 50):
+        (tmp_path / f"k{index}.yaml").touch()
+    (tmp_path / "manifest.yaml").write_bytes(MANIFEST)
+    looked_at: list[str] = []
+    real = load._check_name
+
+    def counting(name: str) -> None:
+        looked_at.append(name)
+        real(name)
+
+    monkeypatch.setattr(load, "_check_name", counting)
+    reader = open_bundle(tmp_path)
+    with pytest.raises(ImportRejected) as caught:
+        reader.head()
+    reader.close()
+    assert str(caught.value) == f"bundle: more than {limit} members"
+    assert len(looked_at) <= limit
 
 
 def test_only_a_yaml_1_2_directive_is_accepted() -> None:

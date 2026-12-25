@@ -20,8 +20,9 @@ from sqlalchemy import insert
 from sqlalchemy.orm import Session
 
 from agent_director_db.base import Base
+from agent_director_db.ids import make_id
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
-from agent_director_db.models.catalogue import Block
+from agent_director_db.models.catalogue import Agent, Block
 from agent_director_db.models.identity import Project, User
 from agent_director_db.yamlio import ImportRejected
 from agent_director_db.yamlio.errors import ExportRefused
@@ -31,6 +32,7 @@ from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
 from agent_director_db.yamlio.registry import DEFINITION_KINDS, RECORD_KINDS
 
 ACTOR = "tests@host"
+FOREIGN = "text-of-another-owner"
 
 
 def _load(bundle: Path, name: str) -> list[Any]:
@@ -50,7 +52,8 @@ def _record_rows(bundle: Path, kind: str) -> list[Any]:
 
 
 def _seed(env: DbEnv) -> RecordsInfo:
-    """The records seed, and a block that only ``beta`` binds next to an agent both bind."""
+    """The records seed, plus bindings: ``beta`` alone binds a block and an agent, both
+    projects bind ``reviewer``, and ``alpha`` binds an override of a global agent."""
     info = seed_records(owner_engine(env.owner), 0)
     owner = info.definitions.users["alice"]
     beta = info.definitions.projects["beta"]
@@ -63,16 +66,26 @@ def _seed(env: DbEnv) -> RecordsInfo:
             contract={"inputs": {}, "outputs": {}},
             command=["make"],
         )
-        session.add(block)
+        agent = Agent(
+            owner_id=owner,
+            slug="beta-agent",
+            name="Beta agent",
+            logical_model_id=info.definitions.definitions["code-writer"],
+            default_tool_scope={"tools": ["read"]},
+        )
+        session.add_all([block, agent])
         session.flush()
-        for entity, subject in (
-            ("blocks", block.id),
-            ("agents", info.definitions.definitions["reviewer"]),
+        override = session.query(Agent).filter_by(slug="custom-agent").one()
+        for project, entity, subject in (
+            (beta, "blocks", block.id),
+            (beta, "agents", info.definitions.definitions["reviewer"]),
+            (beta, "agents", agent.id),
+            (info.definitions.projects["alpha"], "agents", override.id),
         ):
             binding = BINDING_ENTITIES[entity]
             values: dict[str, Any] = {
                 "owner_id": owner,
-                "project_id": beta,
+                "project_id": project,
                 "auto_created": False,
                 entity_column(binding.__tablename__): subject,
             }
@@ -148,8 +161,10 @@ def test_a_project_bundle_follows_nested_workflows_and_overrides(
     workflows = _slugs(bundle, "workflows")
     assert {"a-parent", "z-child"} <= set(workflows)
     # The override of a global agent brings its global target.
-    agents = _slugs(bundle, "agents")
-    assert ("custom-agent" in agents) == ("base-agent" in agents)
+    assert {"custom-agent", "base-agent"} <= set(_slugs(bundle, "agents"))
+    # Without the binding of the override, neither of the two is carried.
+    beta = _export(source, signer, tmp_path / "beta", "beta")
+    assert _slugs(beta, "agents") == ["beta-agent", "reviewer"]
 
 
 def test_the_closure_ends_when_workflows_nest_each_other(
@@ -230,6 +245,84 @@ def test_a_project_bundle_with_records_holds_only_that_projects_records(
     assert "carol" in _slugs(bundle, "users", "login")
 
 
+def _foreign_rows(env: DbEnv, info: RecordsInfo) -> str:
+    """Rows of ``bob`` that name ``alice``'s project, and a row of ``alice`` that
+    points at a decision of ``bob``. Returns the id of the last one."""
+    alice, bob = (info.definitions.users[login] for login in ("alice", "bob"))
+    alpha = info.projects["alpha"].project
+    decision, pointer = make_id("decision"), make_id("audit")
+    common = {"actor_kind": "system", "surface": "api"}
+    with owner_engine(env.owner).begin() as connection:
+        connection.execute(
+            insert(Base.metadata.tables["decisions"]).values(
+                id=decision,
+                owner_id=bob,
+                decision_kind="definition_proposal",
+                subject_type="agents",
+                subject_id=info.definitions.definitions["reviewer"],
+                outcome="accept",
+                reason=FOREIGN,
+                reasoning=FOREIGN,
+                **common,
+            )
+        )
+        for identifier, owner, details, subject in (
+            (make_id("audit"), bob, {"note": FOREIGN}, info.projects["alpha"].tasks[0]),
+            (pointer, alice, {"note": "own row"}, decision),
+        ):
+            connection.execute(
+                insert(Base.metadata.tables["audit_events"]).values(
+                    id=identifier,
+                    owner_id=owner,
+                    project_id=alpha,
+                    event_type="test.foreign",
+                    subject_type="decisions" if subject == decision else "tasks",
+                    subject_id=subject,
+                    details=details,
+                    **common,
+                )
+            )
+    return pointer
+
+
+def test_rows_of_another_owner_that_name_the_project_stay_out_of_its_bundle(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = _seed(source)
+    pointer = _foreign_rows(source, info)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha", include_records=True)
+    assert FOREIGN.encode() not in b"".join(read_tree(bundle).values())
+    audit = _record_rows(bundle, "audit_events")
+    assert {row["owner"] for row in audit} == {"alice"}
+    # The project's own row is carried although the decision it names is not.
+    assert pointer in {row["id"] for row in audit}
+    assert {row["owner"] for row in _record_rows(bundle, "decisions")} == {"alice"}
+    assert _dry(target, bundle, signer).conflicts == []
+
+
+def test_a_row_of_another_owner_is_refused_by_the_import_of_a_project_bundle(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    _seed(source)
+    for kind, project in (("audit_events", "project_id"), ("decisions", "project")):
+        bundle = _export(source, signer, tmp_path / kind, "alpha", include_records=True)
+
+        def edit(rows: list[Any], kind: str = kind, project: str = project) -> None:
+            row = next(
+                row for row in rows if kind == "audit_events" or row[project] is None
+            )
+            row["owner"] = "bob"
+
+        rewrite_rows(bundle, signer, f"{kind}.0001.yaml", edit)
+        with pytest.raises(ImportRejected) as error:
+            _dry(target, bundle, signer)
+        _claim(error, f"{kind}: a row is outside the named project")
+
+
 def test_a_project_records_bundle_round_trips_byte_identically(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -293,8 +386,7 @@ def test_a_project_with_kinds_writes_only_those_kinds_of_the_closure(
         app_engine(source), out, project="alpha", kinds=["agents", "projects"]
     )
     assert _slugs(out, "projects") == ["alpha"]
-    assert "reviewer" in _slugs(out, "agents")
-    assert "beta-only" not in _slugs(out, "agents")
+    assert _slugs(out, "agents") == ["base-agent", "custom-agent", "reviewer"]
     for kind in DEFINITION_KINDS:
         if kind.name not in ("agents", "projects"):
             assert _load(out, f"{kind.name}.yaml") == [], kind.name

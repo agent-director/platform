@@ -7,7 +7,8 @@ worker image); once core takes that dependency, this module is replaced by
 
 The connection is built from libpq ``PG*`` variables as keyword arguments, never a DSN
 string, and runs as the probe role, which can only read ``alembic_version``. Every
-failure reports ``False`` (fail closed) and is logged without connection parameters.
+failure reports ``False`` (fail closed) and is logged without connection parameters. A
+revision other than the expected one is logged once for each change.
 """
 
 import asyncio
@@ -28,11 +29,24 @@ TRUE_CACHE_SECONDS = 10.0
 HEAD_FILE_ENV = "DB_SCHEMA_HEAD_FILE"
 
 _true_until = 0.0
+_reported_mismatch: tuple[str, str] | None = None
 
 
 def clear_cache() -> None:
-    global _true_until
+    global _true_until, _reported_mismatch
     _true_until = 0.0
+    _reported_mismatch = None
+
+
+def _report_mismatch(versions: list[str], expected: str) -> None:
+    """Log the stored and the expected revision, once until either of them changes."""
+    global _reported_mismatch
+    mismatch = (", ".join(sorted(versions)) or "none", expected)
+    if mismatch != _reported_mismatch:
+        logger.warning(
+            "schema revision mismatch: the database is at %s, expected %s", *mismatch
+        )
+        _reported_mismatch = mismatch
 
 
 def _is_local_entry(entry: str) -> bool:
@@ -102,7 +116,7 @@ async def schema_at_head(
     ``True`` result is cached for ``TRUE_CACHE_SECONDS`` so readiness probes do not
     open a connection each time.
     """
-    global _true_until
+    global _true_until, _reported_mismatch
     if time.monotonic() < _true_until:
         return True
     try:
@@ -116,6 +130,8 @@ async def schema_at_head(
         logger.warning("schema head check failed: %s", type(exc).__name__)
         return False
     if versions != [expected]:
+        _report_mismatch(versions, expected)
         return False
+    _reported_mismatch = None
     _true_until = time.monotonic() + TRUE_CACHE_SECONDS
     return True

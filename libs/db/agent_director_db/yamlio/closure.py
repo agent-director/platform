@@ -16,7 +16,10 @@ so on until nothing is added (a visited set ends cycles such as a workflow that
 nests another). With records, the users, workflows and identities that the
 project's records name, and the global decisions that an included record points
 at, are added the same way; the records of other projects, other global
-decisions and other audit rows are not.
+decisions and other audit rows are not. A record counts as the project's only when
+the project's owner owns it too: an audit row names a project without a foreign key,
+so a row of another owner can point at it, and that owner's text must not travel in
+this bundle. A pointer to a row that is left out stays as the id it is.
 """
 
 from collections import defaultdict
@@ -68,6 +71,7 @@ class ProjectRef:
     """A project named on the command line, in the qualified form the manifest records."""
 
     id: str
+    owner_id: str
     owner: str
     slug: str
 
@@ -98,7 +102,7 @@ def resolve_project(snapshot: Snapshot, argument: str) -> ProjectRef:
         login = snapshot.row("users", row["owner_id"])["login"]
         if owner_login and login != owner_login:
             continue
-        matches.append(ProjectRef(row["id"], login, row["slug"]))
+        matches.append(ProjectRef(row["id"], row["owner_id"], login, row["slug"]))
     if not matches:
         raise ExportRefused("no project matches --project")
     if len(matches) > 1:
@@ -200,7 +204,11 @@ def compute_closure(
 
 def restrict(snapshot: Snapshot, closure: Closure) -> Snapshot:
     """A snapshot holding only the included rows (lookups still see every row)."""
-    restricted = Snapshot(by_id=snapshot.by_id, children=snapshot.children)
+    restricted = Snapshot(
+        by_id=snapshot.by_id,
+        children=snapshot.children,
+        exact_numbers=snapshot.exact_numbers,
+    )
     for table, rows in snapshot.rows.items():
         kind = _TOP_TABLES.get(table)
         if kind is None:
@@ -222,12 +230,13 @@ def restrict(snapshot: Snapshot, closure: Closure) -> Snapshot:
 class RecordSelection:
     """Which record rows an export writes.
 
-    ``project_id`` limits every kind to that project; ``global_decisions`` are the
-    ids of the project-less decisions an included record points at. Without a
-    project every row is written, apart from each kind's omitted rows.
+    ``project`` limits every kind to that project's rows of its own owner;
+    ``global_decisions`` are the ids of the owner's project-less decisions an
+    included record points at. Without a project every row is written, apart from
+    each kind's omitted rows.
     """
 
-    project_id: str | None = None
+    project: ProjectRef | None = None
     global_decisions: tuple[str, ...] = ()
 
 
@@ -237,30 +246,35 @@ def record_filter(kind: RecordKind, selection: RecordSelection) -> ColumnElement
     clauses: list[ColumnElement[bool]] = [
         table.c[column] != value for column, value in kind.omitted
     ]
-    if selection.project_id is not None:
-        inside = table.c.project_id == selection.project_id
+    if selection.project is not None:
+        inside = table.c.project_id == selection.project.id
         if kind.name == "decisions" and selection.global_decisions:
             inside = or_(inside, table.c.id.in_(selection.global_decisions))
-        clauses.append(inside)
+        clauses.extend([table.c.owner_id == selection.project.owner_id, inside])
     return and_(*clauses) if clauses else true()
 
 
-def _global_decisions(connection: Connection, project_id: str) -> tuple[str, ...]:
-    """Project-less decisions that an included audit row or decision points at."""
+def _global_decisions(connection: Connection, project: ProjectRef) -> tuple[str, ...]:
+    """The owner's project-less decisions that an included audit row or decision
+    points at."""
     decisions = _table("decisions")
-    audit = _table("audit_events")
     pointed = union(
-        select(audit.c.subject_id).where(
-            audit.c.project_id == project_id, audit.c.subject_type == "decisions"
-        ),
-        select(decisions.c.subject_id).where(
-            decisions.c.project_id == project_id,
-            decisions.c.subject_type == "decisions",
-        ),
+        *(
+            select(table.c.subject_id).where(
+                table.c.owner_id == project.owner_id,
+                table.c.project_id == project.id,
+                table.c.subject_type == "decisions",
+            )
+            for table in (_table("audit_events"), decisions)
+        )
     )
     found = connection.execute(
         select(decisions.c.id)
-        .where(decisions.c.project_id.is_(None), decisions.c.id.in_(pointed))
+        .where(
+            decisions.c.owner_id == project.owner_id,
+            decisions.c.project_id.is_(None),
+            decisions.c.id.in_(pointed),
+        )
         .order_by(decisions.c.id)
     )
     return tuple(row[0] for row in found)
@@ -278,7 +292,7 @@ def _table(name: str) -> Table:
 
 
 def record_references(
-    connection: Connection, project_id: str
+    connection: Connection, project: ProjectRef
 ) -> tuple[RecordSelection, dict[str, set[str]]]:
     """The selection of the project's records and the definitions they refer to.
 
@@ -286,7 +300,7 @@ def record_references(
     for the values of every column that names a definition, so no record is
     loaded. The result feeds ``compute_closure`` as its ``extra`` argument.
     """
-    selection = RecordSelection(project_id, _global_decisions(connection, project_id))
+    selection = RecordSelection(project, _global_decisions(connection, project))
     found: dict[str, set[str]] = defaultdict(set)
     for kind in RECORD_KINDS:
         table = kind.model.__table__

@@ -849,14 +849,21 @@ def test_a_transient_error_inside_the_apply_transaction_rolls_back_and_is_retrya
     exported: Any, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     full, signer, _source, target = exported
+    real = importer._insert_plan
+    inserted: list[int] = []
 
     def broken(connection: Connection, plan: Any, provenance: Any) -> None:
+        real(connection, plan, provenance)
+        inserted.append(
+            connection.execute(text("SELECT count(*) FROM users")).scalar_one()
+        )
         raise _db_error(state)
 
     monkeypatch.setattr(importer, "_insert_plan", broken)
     with pytest.raises(DatabaseUnavailable) as error:
         _dry(target, full, signer, apply=True, allow_role_grants=True)
     assert str(error.value) == _UNAVAILABLE.format(state[:2])
+    assert inserted == [4]
     assert _count(target.owner, "SELECT count(*) FROM users") == 0
 
 
@@ -1049,6 +1056,7 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
     seed_definitions(owner_engine(target.owner), 2)
     with connect(target.owner) as connection:
         run_sql(connection, "DELETE FROM project_integration_bindings")
+        run_sql(connection, "DELETE FROM project_logical_model_bindings")
     uses: set[str] = set()
 
     def rename(rows: list[Any]) -> None:
@@ -1061,6 +1069,7 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
     for kind, edit in (
         ("logical_models", rename),
         ("project_integration_bindings", keep),
+        ("project_logical_model_bindings", keep),
     ):
         bundle = export_signed(
             app_engine(source), signer, tmp_path / kind, kinds=[kind]
@@ -1074,7 +1083,13 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
             assert grant["credential_id"] in targets.credentials, grant["used_by"]
             if str(grant["used_by"]).startswith("project_integration_bindings:"):
                 assert targets.integrations
-    assert uses == {"model_deployments", "project_integration_bindings"}
+            if str(grant["used_by"]).startswith("project_logical_model_bindings:"):
+                assert len(targets.deployments) == 1
+    assert uses == {
+        "model_deployments",
+        "project_integration_bindings",
+        "project_logical_model_bindings",
+    }
 
 
 def test_render_all_is_gone_because_export_renders_through_render_kind() -> None:
@@ -1233,6 +1248,102 @@ def test_a_deployment_that_uses_an_existing_credential_is_a_grant(
         == "https://llm.example.com/v1"
     )
     _refused_then_nothing_written(target, bundle, signer, "logical_models", merge=True)
+
+
+def _model_binding(
+    exported: Any, tmp_path: Path, model: str
+) -> tuple[Path, Signer, DbEnv]:
+    """A bundle that only binds ``model``, which the target has, to alice's ``beta``."""
+    _full, signer, source, target = exported
+    seed_definitions(owner_engine(target.owner), 2)
+    bundle = export_signed(
+        app_engine(source),
+        signer,
+        tmp_path / "m",
+        kinds=["project_logical_model_bindings"],
+    )
+
+    def bind(rows: list[Any]) -> None:
+        rows[0].update(project="beta", logical_model=model)
+
+    rewrite_rows(bundle, signer, "project_logical_model_bindings.yaml", bind)
+    return bundle, signer, target
+
+
+def test_binding_a_model_that_uses_a_credential_is_a_grant(
+    exported: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _model_binding(exported, tmp_path, "code-writer")
+    report = _dry(target, bundle, signer, merge=True)
+    (entry,) = report.role_grants
+    assert entry["scope"] == "credential"
+    assert entry["credential_ref"] == "alice/model-key"
+    # The second of the model's three deployments is the one with a credential.
+    assert entry["used_by"] == "project_logical_model_bindings:alice/beta/code-writer/1"
+    assert entry["target"] == {
+        "provider": "provider-b",
+        "upstream_model": "model-2",
+        "api_base": "https://llm.example.com/v1",
+        "query_params": {"api-version": "2024-01", "b": "on"},
+        "extra_body": {"zeta": 1, "alpha": {"y": [3, 2], "x": None}},
+    }
+    _refused_then_nothing_written(
+        target, bundle, signer, "project_logical_model_bindings", merge=True
+    )
+
+    # The endpoint of the target's model is part of what the operator approves.
+    with connect(target.owner) as connection:
+        run_sql(
+            connection,
+            "UPDATE model_deployments SET api_base = 'https://other.example.com/v1' "
+            "WHERE credential_id IS NOT NULL",
+        )
+    changed = _dry(target, bundle, signer, merge=True)
+    assert changed.role_grants_sha256 != report.role_grants_sha256
+    with pytest.raises(ImportRejected, match="the grant list changed"):
+        run_import(
+            app_engine(target),
+            bundle,
+            apply=True,
+            merge=True,
+            allow_role_grants=True,
+            role_grants_sha256=report.role_grants_sha256,
+            actor=ACTOR,
+            trusted_keys=signer.trusted,
+        )
+    applied = _dry(
+        target, bundle, signer, merge=True, apply=True, allow_role_grants=True
+    )
+    assert applied.role_grants_sha256 == changed.role_grants_sha256
+
+
+def test_binding_a_model_without_a_credential_needs_no_flag(
+    exported: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _model_binding(exported, tmp_path, "base-model")
+    report = _dry(target, bundle, signer, merge=True, apply=True)
+    assert report.applied is True
+    assert report.role_grants == []
+
+
+def test_binding_a_model_of_the_same_bundle_is_a_grant_and_other_bindings_are_not(
+    exported: Any,
+) -> None:
+    full, signer, _source, target = exported
+    report = _dry(target, full, signer)
+    uses = {str(entry["used_by"]).split(":")[0] for entry in report.role_grants}
+    # The bundle also binds an agent, a block and a workflow that reach the model.
+    assert uses == {
+        "None",
+        "model_deployments",
+        "project_integration_bindings",
+        "project_logical_model_bindings",
+    }
+    assert [
+        entry["used_by"]
+        for entry in report.role_grants
+        if str(entry["used_by"]).startswith("project_logical_model_bindings:")
+    ] == ["project_logical_model_bindings:alice/alpha/code-writer/1"]
 
 
 def test_a_credential_without_an_api_base_is_refused_as_a_deployment(

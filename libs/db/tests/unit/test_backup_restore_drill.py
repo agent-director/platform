@@ -32,10 +32,12 @@ from _migration_support import (
     scalar,
     write_test_revision,
 )
+from fixtures.seed_records import seed_records
 from psycopg import sql
 from test_db_privileges import privilege_violations
 
 from agent_director_db import backup, migrate
+from agent_director_db.engine import create_sync
 
 _EXTENSIONS = ("pg_stat_statements", "citext", "hstore")
 _ARCHIVE_ENTRIES_TO_SKIP = re.compile(
@@ -81,17 +83,16 @@ def _tables(env: Mapping[str, str]) -> list[str]:
         return [row[0] for row in run_sql(connection, query).fetchall()]
 
 
-def _row_counts(env: Mapping[str, str]) -> dict[str, int]:
-    counts: dict[str, int] = {}
+def _contents(env: Mapping[str, str]) -> dict[str, list[str]]:
+    """Every row of every table as PostgreSQL's own text, sorted."""
+    contents: dict[str, list[str]] = {}
     with connect(env) as connection:
         for table in _tables(env):
-            query = sql.SQL("SELECT count(*) FROM public.{}").format(
+            query = sql.SQL("SELECT t::text FROM public.{} AS t").format(
                 sql.Identifier(table)
             )
-            row = connection.execute(query).fetchone()
-            assert row is not None
-            counts[table] = int(row[0])
-    return counts
+            contents[table] = sorted(row[0] for row in connection.execute(query))
+    return contents
 
 
 def _app_grants(env: Mapping[str, str]) -> dict[str, bool]:
@@ -166,7 +167,13 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
             connection,
             "INSERT INTO public.drill_rows VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         )
-    counts_at_dump = _row_counts(owner)
+    engine = create_sync(owner)
+    seed_records(engine, 0)
+    engine.dispose()
+    rows_at_dump = _contents(owner)
+    empty = [table for table, rows in rows_at_dump.items() if not rows]
+    assert empty == [], "every platform table holds a row to restore"
+    assert scalar(owner, "SELECT count(*) FROM blocks WHERE command IS NOT NULL") > 0
     grants_at_dump = _app_grants(owner)
     extensions_before = scalar(
         owner, "SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql'"
@@ -251,7 +258,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     )
     assert done.returncode == 0, done.stderr
 
-    assert _row_counts(owner) == counts_at_dump
+    assert _contents(owner) == rows_at_dump
     assert "after_dump" not in _tables(owner)
     assert scalar(owner, "SELECT version_num FROM alembic_version") == head
     assert _app_grants(owner) == grants_at_dump

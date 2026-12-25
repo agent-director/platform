@@ -485,6 +485,46 @@ def test_the_migration_lock_lives_on_the_session_that_runs_the_ddl(
     )
 
 
+def test_a_revision_that_releases_the_migration_lock_is_an_error(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    write_test_revision(
+        tmp_path,
+        "9005_unlocks",
+        packaged_head(),
+        [f"SELECT pg_advisory_unlock({MIGRATION_LOCK_KEY})"],
+    )
+    with pytest.raises(RuntimeError, match="the migration lock was lost"):
+        _run(fresh_db, version_locations=[str(tmp_path)])
+
+
+def test_a_stored_revision_that_is_not_the_head_after_the_upgrade_is_an_error(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    write_test_revision(
+        tmp_path,
+        "9006_rewritten",
+        packaged_head(),
+        [
+            (
+                "CREATE FUNCTION public.rewrite_version() RETURNS trigger "
+                "LANGUAGE plpgsql AS $$ BEGIN NEW.version_num := 'elsewhere'; "
+                "RETURN NEW; END $$"
+            ),
+            (
+                "CREATE TRIGGER rewrite_version BEFORE UPDATE ON "
+                "public.alembic_version FOR EACH ROW "
+                "EXECUTE FUNCTION public.rewrite_version()"
+            ),
+        ],
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="expected revision 9006_rewritten after upgrade, found elsewhere",
+    ):
+        _run(fresh_db, version_locations=[str(tmp_path)])
+
+
 def test_losing_the_lock_session_rolls_the_ddl_back_before_a_second_runner_starts(
     migrated_db: DbEnv, tmp_path: Path
 ) -> None:

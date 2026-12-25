@@ -24,6 +24,10 @@ _RECIPIENT_PATTERN = re.compile(r"^age1[0-9a-z]{58}$")
 _RECIPIENT_SEPARATORS = re.compile(r"[,\n]")
 _CHUNK = 1024 * 1024
 _PRIVATE_FILE_MODE = 0o600
+_AGE_CHUNK = 64 * 1024
+_AGE_TAG = 16  # the authentication tag of a chunk, and also the size of the nonce
+_AGE_STANZA_ALLOWANCE = 128
+_AGE_HEADER_ALLOWANCE = 2048
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,18 @@ class _HashingReader:
         chunk = self._source.read(size)
         self.sha256.update(chunk)
         return chunk
+
+
+def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
+    """The most bytes ``encrypt_file`` writes for a file of ``plain_bytes``.
+
+    An age file is a header (a stanza of about 100 bytes per recipient, a random
+    filler stanza that the library may add, and a MAC), a 16-byte nonce, and the
+    data in 64 KiB chunks with a 16-byte tag each; an empty file has one chunk.
+    """
+    chunks = max(1, -(-plain_bytes // _AGE_CHUNK))
+    header = _AGE_HEADER_ALLOWANCE + _AGE_STANZA_ALLOWANCE * len(recipients)
+    return plain_bytes + header + _AGE_TAG * (chunks + 1)
 
 
 def encrypt_file(plain: Path, cipher: Path, recipients: Sequence[str]) -> str:
