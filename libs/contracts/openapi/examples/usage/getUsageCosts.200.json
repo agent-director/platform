@@ -1,0 +1,574 @@
+{
+  "query": {
+    "range_start": "2026-01-01T00:00:00Z",
+    "range_end": "2026-01-31T00:00:00Z",
+    "granularity": "day",
+    "group_by": [
+      "project",
+      "logical_model"
+    ],
+    "logical_model": null,
+    "project_id": null
+  },
+  "currency": "USD",
+  "source": "gateway",
+  "as_of": "2026-01-31T00:05:00Z",
+  "series": [
+    {
+      "group": {
+        "project": "project-aexample0000000000000001",
+        "logical_model": "platform-default"
+      },
+      "points": [
+        {
+          "bucket_start": "2026-01-01T00:00:00Z",
+          "cost": "0.036",
+          "input_tokens": 48000,
+          "output_tokens": 12000,
+          "requests": 40,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-02T00:00:00Z",
+          "cost": "0.0423",
+          "input_tokens": 56400,
+          "output_tokens": 14100,
+          "requests": 47,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-03T00:00:00Z",
+          "cost": "0.0486",
+          "input_tokens": 64800,
+          "output_tokens": 16200,
+          "requests": 54,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-04T00:00:00Z",
+          "cost": "0.0549",
+          "input_tokens": 73200,
+          "output_tokens": 18300,
+          "requests": 61,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-05T00:00:00Z",
+          "cost": "0.0612",
+          "input_tokens": 81600,
+          "output_tokens": 20400,
+          "requests": 68,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-06T00:00:00Z",
+          "cost": "0.0675",
+          "input_tokens": 90000,
+          "output_tokens": 22500,
+          "requests": 75,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-07T00:00:00Z",
+          "cost": "0.0378",
+          "input_tokens": 50400,
+          "output_tokens": 12600,
+          "requests": 42,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-08T00:00:00Z",
+          "cost": "0.0441",
+          "input_tokens": 58800,
+          "output_tokens": 14700,
+          "requests": 49,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-09T00:00:00Z",
+          "cost": "0.0504",
+          "input_tokens": 67200,
+          "output_tokens": 16800,
+          "requests": 56,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-10T00:00:00Z",
+          "cost": "0.0567",
+          "input_tokens": 75600,
+          "output_tokens": 18900,
+          "requests": 63,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-11T00:00:00Z",
+          "cost": "0.063",
+          "input_tokens": 84000,
+          "output_tokens": 21000,
+          "requests": 70,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-12T00:00:00Z",
+          "cost": "0.0693",
+          "input_tokens": 92400,
+          "output_tokens": 23100,
+          "requests": 77,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-13T00:00:00Z",
+          "cost": "0.0396",
+          "input_tokens": 52800,
+          "output_tokens": 13200,
+          "requests": 44,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-14T00:00:00Z",
+          "cost": "0.0459",
+          "input_tokens": 61200,
+          "output_tokens": 15300,
+          "requests": 51,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-15T00:00:00Z",
+          "cost": "0.0522",
+          "input_tokens": 69600,
+          "output_tokens": 17400,
+          "requests": 58,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-16T00:00:00Z",
+          "cost": "0.0585",
+          "input_tokens": 78000,
+          "output_tokens": 19500,
+          "requests": 65,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-17T00:00:00Z",
+          "cost": "0.0648",
+          "input_tokens": 86400,
+          "output_tokens": 21600,
+          "requests": 72,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-18T00:00:00Z",
+          "cost": "0.0711",
+          "input_tokens": 94800,
+          "output_tokens": 23700,
+          "requests": 79,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-19T00:00:00Z",
+          "cost": "0.0414",
+          "input_tokens": 55200,
+          "output_tokens": 13800,
+          "requests": 46,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-20T00:00:00Z",
+          "cost": "0.0477",
+          "input_tokens": 63600,
+          "output_tokens": 15900,
+          "requests": 53,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-21T00:00:00Z",
+          "cost": "0.054",
+          "input_tokens": 72000,
+          "output_tokens": 18000,
+          "requests": 60,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-22T00:00:00Z",
+          "cost": "0.0603",
+          "input_tokens": 80400,
+          "output_tokens": 20100,
+          "requests": 67,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-23T00:00:00Z",
+          "cost": "0.0666",
+          "input_tokens": 88800,
+          "output_tokens": 22200,
+          "requests": 74,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-24T00:00:00Z",
+          "cost": "0.0369",
+          "input_tokens": 49200,
+          "output_tokens": 12300,
+          "requests": 41,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-25T00:00:00Z",
+          "cost": "0.0432",
+          "input_tokens": 57600,
+          "output_tokens": 14400,
+          "requests": 48,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-26T00:00:00Z",
+          "cost": "0.0495",
+          "input_tokens": 66000,
+          "output_tokens": 16500,
+          "requests": 55,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-27T00:00:00Z",
+          "cost": "0.0558",
+          "input_tokens": 74400,
+          "output_tokens": 18600,
+          "requests": 62,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-28T00:00:00Z",
+          "cost": "0.0621",
+          "input_tokens": 82800,
+          "output_tokens": 20700,
+          "requests": 69,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-29T00:00:00Z",
+          "cost": "0.0684",
+          "input_tokens": 91200,
+          "output_tokens": 22800,
+          "requests": 76,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-30T00:00:00Z",
+          "cost": "0.0387",
+          "input_tokens": 51600,
+          "output_tokens": 12900,
+          "requests": 43,
+          "errors": 2,
+          "fallbacks": 1
+        }
+      ]
+    },
+    {
+      "group": {
+        "project": "project-aexample0000000000000002",
+        "logical_model": "platform-default"
+      },
+      "points": [
+        {
+          "bucket_start": "2026-01-01T00:00:00Z",
+          "cost": "0.0135",
+          "input_tokens": 18000,
+          "output_tokens": 4500,
+          "requests": 15,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-02T00:00:00Z",
+          "cost": "0.0198",
+          "input_tokens": 26400,
+          "output_tokens": 6600,
+          "requests": 22,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-03T00:00:00Z",
+          "cost": "0.0261",
+          "input_tokens": 34800,
+          "output_tokens": 8700,
+          "requests": 29,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-04T00:00:00Z",
+          "cost": "0.0324",
+          "input_tokens": 43200,
+          "output_tokens": 10800,
+          "requests": 36,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-05T00:00:00Z",
+          "cost": "0.0387",
+          "input_tokens": 51600,
+          "output_tokens": 12900,
+          "requests": 43,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-06T00:00:00Z",
+          "cost": "0.045",
+          "input_tokens": 60000,
+          "output_tokens": 15000,
+          "requests": 50,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-07T00:00:00Z",
+          "cost": "0.0153",
+          "input_tokens": 20400,
+          "output_tokens": 5100,
+          "requests": 17,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-08T00:00:00Z",
+          "cost": "0.0216",
+          "input_tokens": 28800,
+          "output_tokens": 7200,
+          "requests": 24,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-09T00:00:00Z",
+          "cost": "0.0279",
+          "input_tokens": 37200,
+          "output_tokens": 9300,
+          "requests": 31,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-10T00:00:00Z",
+          "cost": "0.0342",
+          "input_tokens": 45600,
+          "output_tokens": 11400,
+          "requests": 38,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-11T00:00:00Z",
+          "cost": "0.0405",
+          "input_tokens": 54000,
+          "output_tokens": 13500,
+          "requests": 45,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-12T00:00:00Z",
+          "cost": "0.0468",
+          "input_tokens": 62400,
+          "output_tokens": 15600,
+          "requests": 52,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-13T00:00:00Z",
+          "cost": "0.0171",
+          "input_tokens": 22800,
+          "output_tokens": 5700,
+          "requests": 19,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-14T00:00:00Z",
+          "cost": "0.0234",
+          "input_tokens": 31200,
+          "output_tokens": 7800,
+          "requests": 26,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-15T00:00:00Z",
+          "cost": "0.0297",
+          "input_tokens": 39600,
+          "output_tokens": 9900,
+          "requests": 33,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-16T00:00:00Z",
+          "cost": "0.036",
+          "input_tokens": 48000,
+          "output_tokens": 12000,
+          "requests": 40,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-17T00:00:00Z",
+          "cost": "0.0423",
+          "input_tokens": 56400,
+          "output_tokens": 14100,
+          "requests": 47,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-18T00:00:00Z",
+          "cost": "0.0486",
+          "input_tokens": 64800,
+          "output_tokens": 16200,
+          "requests": 54,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-19T00:00:00Z",
+          "cost": "0.0189",
+          "input_tokens": 25200,
+          "output_tokens": 6300,
+          "requests": 21,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-20T00:00:00Z",
+          "cost": "0.0252",
+          "input_tokens": 33600,
+          "output_tokens": 8400,
+          "requests": 28,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-21T00:00:00Z",
+          "cost": "0.0315",
+          "input_tokens": 42000,
+          "output_tokens": 10500,
+          "requests": 35,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-22T00:00:00Z",
+          "cost": "0.0378",
+          "input_tokens": 50400,
+          "output_tokens": 12600,
+          "requests": 42,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-23T00:00:00Z",
+          "cost": "0.0441",
+          "input_tokens": 58800,
+          "output_tokens": 14700,
+          "requests": 49,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-24T00:00:00Z",
+          "cost": "0.0144",
+          "input_tokens": 19200,
+          "output_tokens": 4800,
+          "requests": 16,
+          "errors": 2,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-25T00:00:00Z",
+          "cost": "0.0207",
+          "input_tokens": 27600,
+          "output_tokens": 6900,
+          "requests": 23,
+          "errors": 0,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-26T00:00:00Z",
+          "cost": "0.027",
+          "input_tokens": 36000,
+          "output_tokens": 9000,
+          "requests": 30,
+          "errors": 1,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-27T00:00:00Z",
+          "cost": "0.0333",
+          "input_tokens": 44400,
+          "output_tokens": 11100,
+          "requests": 37,
+          "errors": 2,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-28T00:00:00Z",
+          "cost": "0.0396",
+          "input_tokens": 52800,
+          "output_tokens": 13200,
+          "requests": 44,
+          "errors": 0,
+          "fallbacks": 1
+        },
+        {
+          "bucket_start": "2026-01-29T00:00:00Z",
+          "cost": "0.0459",
+          "input_tokens": 61200,
+          "output_tokens": 15300,
+          "requests": 51,
+          "errors": 1,
+          "fallbacks": 0
+        },
+        {
+          "bucket_start": "2026-01-30T00:00:00Z",
+          "cost": "0.0162",
+          "input_tokens": 21600,
+          "output_tokens": 5400,
+          "requests": 18,
+          "errors": 2,
+          "fallbacks": 1
+        }
+      ]
+    }
+  ]
+}

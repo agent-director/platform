@@ -106,12 +106,48 @@
     "403.identity_not_registered": "examples/identity/getMe.403.identity_not_registered.json",
     "429": "examples/_errors/429.json"
   },
+  "getModelBudget": {
+    "200": "examples/usage/getModelBudget.200.json",
+    "200.diverting": "examples/usage/getModelBudget.200.diverting.json",
+    "200.pressure": "examples/usage/getModelBudget.200.pressure.json",
+    "200.stopped": "examples/usage/getModelBudget.200.stopped.json",
+    "200.unbudgeted": "examples/usage/getModelBudget.200.unbudgeted.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getModelQuota": {
+    "200": "examples/usage/getModelQuota.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "getProject": {
     "200": "examples/projects/getProject.200.json",
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
     "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getProjectUsageCosts": {
+    "200": "examples/usage/getProjectUsageCosts.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getUsageCosts": {
+    "200": "examples/usage/getUsageCosts.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "422.range_too_long": "examples/usage/getUsageCosts.422.range_too_long.json",
     "429": "examples/_errors/429.json"
   },
   "linkUserIdentity": {
@@ -125,6 +161,13 @@
   },
   "listAdminJobs": {
     "200": "examples/admin_jobs/listAdminJobs.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listBudgets": {
+    "200": "examples/usage/listBudgets.200.json",
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "422": "examples/_errors/422.json",

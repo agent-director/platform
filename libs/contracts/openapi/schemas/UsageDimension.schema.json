@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What costs can be grouped by.\n\nADR 006 lists what the gateway records for a request. `project` and `user`\ncome from requests that people make, and `run` from requests of workloads. A\ngroup leaves out a dimension that its requests do not carry, so grouping by\n`project` does not assign the cost of a workload to a project. `deployment`\nis a label made of the provider and the model, not an id.",
+  "enum": [
+    "project",
+    "logical_model",
+    "deployment",
+    "user",
+    "run"
+  ],
+  "title": "UsageDimension",
+  "type": "string"
+}

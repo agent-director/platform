@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The length of time that one point of a series covers.",
+  "enum": [
+    "hour",
+    "day",
+    "week",
+    "month"
+  ],
+  "title": "Granularity",
+  "type": "string"
+}

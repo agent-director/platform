@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "What happens when spending reaches a share of the limit.",
+  "properties": {
+    "action": {
+      "enum": [
+        "deprioritize",
+        "divert",
+        "hard_stop"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "crossed_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When spending reached it in this period; null if it has not.",
+      "title": "Crossed At"
+    },
+    "percent": {
+      "description": "The share of the limit.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Percent",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "percent",
+    "action",
+    "crossed_at"
+  ],
+  "title": "BudgetThreshold",
+  "type": "object"
+}

@@ -3,6 +3,8 @@
 import hashlib
 import json
 from collections.abc import Iterator
+from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -19,6 +21,7 @@ from contracts.identity import MeResponse, UserCreate, effective_permissions
 from contracts.manifest import ROUTES, Route, is_unsafe
 from contracts.openapi import ContractError, resolve_examples
 from contracts.uids import is_registered_id
+from contracts.usage import UsageQuery, UsageResponse
 
 EXAMPLES = OPENAPI_DIR / "examples"
 FILES = sorted(p.relative_to(EXAMPLES).as_posix() for p in EXAMPLES.rglob("*.json"))
@@ -257,6 +260,70 @@ def test_the_conflict_example_shows_every_format_of_the_importer() -> None:
         "repo_bindings: alice@example.com/payments#position=0",
         "project_risk_profiles: a record time is later than this database's clock",
     ]
+
+
+def test_the_cost_example_covers_30_days_for_each_group() -> None:
+    usage = UsageResponse.model_validate(load(INDEX["getUsageCosts"]["200"]))
+    assert usage.query.group_by == ["project", "logical_model"]
+    assert usage.query.range_end - usage.query.range_start == timedelta(days=30)
+    days = [usage.query.range_start + timedelta(days=day) for day in range(30)]
+    assert len(usage.series) == 2
+    for series in usage.series:
+        assert list(series.group) == usage.query.group_by
+        assert [point.bucket_start for point in series.points] == days
+
+
+def test_a_range_that_is_too_long_gives_the_documented_error() -> None:
+    payload = {
+        "range_start": "2026-01-01T00:00:00Z",
+        "range_end": "2027-05-16T00:00:00Z",
+        "granularity": "day",
+    }
+    with pytest.raises(ValidationError) as caught:
+        UsageQuery.model_validate(payload)
+    assert load(INDEX["getUsageCosts"]["422.range_too_long"]) == {
+        "detail": format_validation_detail(caught.value.errors()),
+        "code": ErrorCode.validation_failed,
+    }
+
+
+def test_the_budget_examples_show_every_state() -> None:
+    reached = {None: "ok", "deprioritize": "pressure"}
+    reached |= {"divert": "diverting", "hard_stop": "stopped"}
+    states = {}
+    for scenario, name in INDEX["getModelBudget"].items():
+        if not scenario.startswith("200"):
+            continue
+        budget = load(name)
+        states[scenario] = budget["state"]
+        if budget["limit"] is None:
+            continue
+        share = Decimal(budget["spent"]) / Decimal(budget["limit"]) * 100
+        crossed = [None]
+        for threshold in budget["thresholds"]:
+            assert (threshold["crossed_at"] is not None) is (
+                share >= threshold["percent"]
+            )
+            if threshold["crossed_at"] is not None:
+                crossed.append(threshold["action"])
+        assert budget["state"] == reached[crossed[-1]]
+    assert states == {
+        "200": "ok",
+        "200.unbudgeted": "unbudgeted",
+        "200.pressure": "pressure",
+        "200.diverting": "diverting",
+        "200.stopped": "stopped",
+    }
+
+
+def test_the_quota_example_shows_a_provider_that_reports_nothing() -> None:
+    items = load(INDEX["getModelQuota"]["200"])["items"]
+    unknown = [item for item in items if item["source"] == "unknown"]
+    assert [
+        (item["remaining_requests"], item["remaining_tokens"], item["resets_at"])
+        for item in unknown
+    ] == [(None, None, None)]
+    assert len(items) == 2
 
 
 def test_the_shared_validation_error_is_what_the_formatter_writes() -> None:

@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "BudgetStatus": {
+      "additionalProperties": false,
+      "description": "How much of its budget a logical model has spent.",
+      "properties": {
+        "currency": {
+          "const": "USD",
+          "title": "Currency",
+          "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null when the model has no budget.",
+          "title": "Limit"
+        },
+        "logical_model": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Logical Model",
+          "type": "string"
+        },
+        "period": {
+          "const": "month",
+          "title": "Period",
+          "type": "string"
+        },
+        "reconciled_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When `spent` was last compared with the provider's billing; null if never.",
+          "title": "Reconciled At"
+        },
+        "source": {
+          "description": "Whether the gateway or the provider's billing counted `spent`.",
+          "enum": [
+            "gateway",
+            "external"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "spent": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "title": "Spent",
+          "type": "string"
+        },
+        "state": {
+          "description": "`unbudgeted` exactly when `limit` is null.",
+          "enum": [
+            "unbudgeted",
+            "ok",
+            "pressure",
+            "diverting",
+            "stopped"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "thresholds": {
+          "description": "Empty when the model has no budget.",
+          "items": {
+            "$ref": "#/$defs/BudgetThreshold"
+          },
+          "title": "Thresholds",
+          "type": "array"
+        }
+      },
+      "required": [
+        "logical_model",
+        "period",
+        "currency",
+        "limit",
+        "spent",
+        "source",
+        "reconciled_at",
+        "thresholds",
+        "state"
+      ],
+      "title": "BudgetStatus",
+      "type": "object"
+    },
+    "BudgetThreshold": {
+      "additionalProperties": false,
+      "description": "What happens when spending reaches a share of the limit.",
+      "properties": {
+        "action": {
+          "enum": [
+            "deprioritize",
+            "divert",
+            "hard_stop"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "crossed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When spending reached it in this period; null if it has not.",
+          "title": "Crossed At"
+        },
+        "percent": {
+          "description": "The share of the limit.",
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Percent",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "percent",
+        "action",
+        "crossed_at"
+      ],
+      "title": "BudgetThreshold",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One page of budgets.",
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/BudgetStatus"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Next Cursor",
+      "x-cursor": true
+    }
+  },
+  "required": [
+    "items",
+    "next_cursor"
+  ],
+  "title": "BudgetStatusList",
+  "type": "object"
+}

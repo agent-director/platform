@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "How much a provider still allows for one deployment of a logical model.",
+  "properties": {
+    "deployment_position": {
+      "description": "The place of the deployment in the model's list, from 0.",
+      "minimum": 0,
+      "title": "Deployment Position",
+      "type": "integer"
+    },
+    "logical_model": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Logical Model",
+      "type": "string"
+    },
+    "provider": {
+      "title": "Provider",
+      "type": "string"
+    },
+    "remaining_requests": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null if unknown.",
+      "title": "Remaining Requests"
+    },
+    "remaining_tokens": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null if unknown.",
+      "title": "Remaining Tokens"
+    },
+    "resets_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When the provider's quota starts anew; null if unknown.",
+      "title": "Resets At"
+    },
+    "source": {
+      "enum": [
+        "provider_headers",
+        "external_api",
+        "unknown"
+      ],
+      "title": "Source",
+      "type": "string"
+    }
+  },
+  "required": [
+    "logical_model",
+    "deployment_position",
+    "provider",
+    "remaining_requests",
+    "remaining_tokens",
+    "resets_at",
+    "source"
+  ],
+  "title": "QuotaHeadroom",
+  "type": "object"
+}

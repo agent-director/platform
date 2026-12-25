@@ -226,6 +226,173 @@
         "title": "ApiHealthResponse",
         "type": "object"
       },
+      "BudgetStatus": {
+        "additionalProperties": false,
+        "description": "How much of its budget a logical model has spent.",
+        "properties": {
+          "currency": {
+            "const": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the model has no budget.",
+            "title": "Limit"
+          },
+          "logical_model": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Logical Model",
+            "type": "string"
+          },
+          "period": {
+            "const": "month",
+            "title": "Period",
+            "type": "string"
+          },
+          "reconciled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When `spent` was last compared with the provider's billing; null if never.",
+            "title": "Reconciled At"
+          },
+          "source": {
+            "description": "Whether the gateway or the provider's billing counted `spent`.",
+            "enum": [
+              "gateway",
+              "external"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "spent": {
+            "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+            "title": "Spent",
+            "type": "string"
+          },
+          "state": {
+            "description": "`unbudgeted` exactly when `limit` is null.",
+            "enum": [
+              "unbudgeted",
+              "ok",
+              "pressure",
+              "diverting",
+              "stopped"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "thresholds": {
+            "description": "Empty when the model has no budget.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetThreshold"
+            },
+            "title": "Thresholds",
+            "type": "array"
+          }
+        },
+        "required": [
+          "logical_model",
+          "period",
+          "currency",
+          "limit",
+          "spent",
+          "source",
+          "reconciled_at",
+          "thresholds",
+          "state"
+        ],
+        "title": "BudgetStatus",
+        "type": "object"
+      },
+      "BudgetStatusList": {
+        "additionalProperties": false,
+        "description": "One page of budgets.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetStatus"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BudgetStatusList",
+        "type": "object"
+      },
+      "BudgetThreshold": {
+        "additionalProperties": false,
+        "description": "What happens when spending reaches a share of the limit.",
+        "properties": {
+          "action": {
+            "enum": [
+              "deprioritize",
+              "divert",
+              "hard_stop"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "crossed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When spending reached it in this period; null if it has not.",
+            "title": "Crossed At"
+          },
+          "percent": {
+            "description": "The share of the limit.",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Percent",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "percent",
+          "action",
+          "crossed_at"
+        ],
+        "title": "BudgetThreshold",
+        "type": "object"
+      },
       "CapabilityCeiling": {
         "additionalProperties": false,
         "description": "The highest roles that the caller's Tailscale capability lets them use.\n\nA role above the ceiling counts as the ceiling for as long as the request\ncomes from that device. The stored role does not change.",
@@ -242,6 +409,89 @@
           "max_project_role"
         ],
         "title": "CapabilityCeiling",
+        "type": "object"
+      },
+      "CostPoint": {
+        "additionalProperties": false,
+        "description": "The requests of one stretch of time.",
+        "properties": {
+          "bucket_start": {
+            "format": "date-time",
+            "title": "Bucket Start",
+            "type": "string"
+          },
+          "cost": {
+            "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+            "title": "Cost",
+            "type": "string"
+          },
+          "errors": {
+            "minimum": 0,
+            "title": "Errors",
+            "type": "integer"
+          },
+          "fallbacks": {
+            "description": "How often another deployment took over after a failure.",
+            "minimum": 0,
+            "title": "Fallbacks",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "minimum": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "minimum": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "minimum": 0,
+            "title": "Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bucket_start",
+          "cost",
+          "input_tokens",
+          "output_tokens",
+          "requests",
+          "errors",
+          "fallbacks"
+        ],
+        "title": "CostPoint",
+        "type": "object"
+      },
+      "CostSeries": {
+        "additionalProperties": false,
+        "description": "The costs of one group over time.",
+        "properties": {
+          "group": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The value of each `group_by` dimension: an id for `project`, `user` and `run`, a slug for `logical_model`, a label for `deployment`. A dimension that the requests do not carry is left out.",
+            "propertyNames": {
+              "$ref": "#/components/schemas/UsageDimension"
+            },
+            "title": "Group",
+            "type": "object"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/CostPoint"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "group",
+          "points"
+        ],
+        "title": "CostSeries",
         "type": "object"
       },
       "ErrorCode": {
@@ -363,6 +613,17 @@
         ],
         "title": "ExportResult",
         "type": "object"
+      },
+      "Granularity": {
+        "description": "The length of time that one point of a series covers.",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month"
+        ],
+        "title": "Granularity",
+        "type": "string"
       },
       "IdentityContext": {
         "additionalProperties": false,
@@ -999,6 +1260,104 @@
         "title": "ProjectUpdate",
         "type": "object"
       },
+      "QuotaHeadroom": {
+        "additionalProperties": false,
+        "description": "How much a provider still allows for one deployment of a logical model.",
+        "properties": {
+          "deployment_position": {
+            "description": "The place of the deployment in the model's list, from 0.",
+            "minimum": 0,
+            "title": "Deployment Position",
+            "type": "integer"
+          },
+          "logical_model": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Logical Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "remaining_requests": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null if unknown.",
+            "title": "Remaining Requests"
+          },
+          "remaining_tokens": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null if unknown.",
+            "title": "Remaining Tokens"
+          },
+          "resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the provider's quota starts anew; null if unknown.",
+            "title": "Resets At"
+          },
+          "source": {
+            "enum": [
+              "provider_headers",
+              "external_api",
+              "unknown"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logical_model",
+          "deployment_position",
+          "provider",
+          "remaining_requests",
+          "remaining_tokens",
+          "resets_at",
+          "source"
+        ],
+        "title": "QuotaHeadroom",
+        "type": "object"
+      },
+      "QuotaHeadroomList": {
+        "additionalProperties": false,
+        "description": "The quota of every deployment of one logical model. The list is not paged.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaHeadroom"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "QuotaHeadroomList",
+        "type": "object"
+      },
       "RoleGrant": {
         "additionalProperties": false,
         "description": "One row of a bundle that gives someone a role or access to a credential.\n\n`scope` tells which fields apply. A field that does not apply is null.",
@@ -1320,6 +1679,125 @@
           "items"
         ],
         "title": "SurfaceIdentityList",
+        "type": "object"
+      },
+      "UsageDimension": {
+        "description": "What costs can be grouped by.\n\nADR 006 lists what the gateway records for a request. `project` and `user`\ncome from requests that people make, and `run` from requests of workloads. A\ngroup leaves out a dimension that its requests do not carry, so grouping by\n`project` does not assign the cost of a workload to a project. `deployment`\nis a label made of the provider and the model, not an id.",
+        "enum": [
+          "project",
+          "logical_model",
+          "deployment",
+          "user",
+          "run"
+        ],
+        "title": "UsageDimension",
+        "type": "string"
+      },
+      "UsageQueryEcho": {
+        "additionalProperties": false,
+        "description": "The query that a response answers.",
+        "properties": {
+          "granularity": {
+            "$ref": "#/components/schemas/Granularity"
+          },
+          "group_by": {
+            "items": {
+              "$ref": "#/components/schemas/UsageDimension"
+            },
+            "title": "Group By",
+            "type": "array"
+          },
+          "logical_model": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logical Model"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "pattern": "^project-[a-z][a-z0-9]{23}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project the costs are limited to; null for every project.",
+            "title": "Project Id"
+          },
+          "range_end": {
+            "format": "date-time",
+            "title": "Range End",
+            "type": "string"
+          },
+          "range_start": {
+            "format": "date-time",
+            "title": "Range Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "range_start",
+          "range_end",
+          "granularity",
+          "group_by",
+          "logical_model",
+          "project_id"
+        ],
+        "title": "UsageQueryEcho",
+        "type": "object"
+      },
+      "UsageResponse": {
+        "additionalProperties": false,
+        "description": "What model calls cost in a range of time.",
+        "properties": {
+          "as_of": {
+            "description": "The time up to which costs are counted.",
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "currency": {
+            "const": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "query": {
+            "$ref": "#/components/schemas/UsageQueryEcho"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/CostSeries"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "source": {
+            "description": "Where the costs come from: the gateway's own count, the provider's billing, or some of each.",
+            "enum": [
+              "gateway",
+              "external_reconciled",
+              "mixed"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "currency",
+          "source",
+          "as_of",
+          "series"
+        ],
+        "title": "UsageResponse",
         "type": "object"
       },
       "UserAdminView": {
@@ -2315,6 +2793,279 @@
         "x-status": "planned"
       }
     },
+    "/api/budgets": {
+      "get": {
+        "operationId": "listBudgets",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatusList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the budgets of the logical models",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}/budget": {
+      "get": {
+        "operationId": "getModelBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatus"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get the budget of a logical model",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}/quota": {
+      "get": {
+        "operationId": "getModelQuota",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaHeadroomList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get the provider quotas left for a logical model",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
     "/api/me": {
       "get": {
         "operationId": "getMe",
@@ -3237,6 +3988,300 @@
           "platform.memberships.manage"
         ],
         "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/usage/costs": {
+      "get": {
+        "operationId": "getProjectUsageCosts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The start of the range, which is included. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The end of the range, which is not included. It is after `range_start` by at most 400 days. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The length of time that one point covers. `hour` allows a range of at most 2,000 hours.",
+            "in": "query",
+            "name": "granularity",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Granularity"
+            }
+          },
+          {
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything.",
+            "explode": true,
+            "in": "query",
+            "name": "group_by",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/UsageDimension"
+              },
+              "maxItems": 3,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
+          },
+          {
+            "description": "Count only requests to this logical model.",
+            "in": "query",
+            "name": "logical_model",
+            "required": false,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get what the model calls of a project cost",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
+          "range_end must be after range_start",
+          "range_end must be at most 400 days after range_start",
+          "granularity hour allows a range of at most 2,000 hours",
+          "a time needs an offset, and its + is written as %2B, or use Z",
+          "group_by repeats its key for each value"
+        ],
+        "x-permissions": [
+          "project.usage.view"
+        ],
+        "x-roadmap-entry": "1.5",
+        "x-status": "planned"
+      }
+    },
+    "/api/usage/costs": {
+      "get": {
+        "operationId": "getUsageCosts",
+        "parameters": [
+          {
+            "description": "The start of the range, which is included. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The end of the range, which is not included. It is after `range_start` by at most 400 days. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The length of time that one point covers. `hour` allows a range of at most 2,000 hours.",
+            "in": "query",
+            "name": "granularity",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Granularity"
+            }
+          },
+          {
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything.",
+            "explode": true,
+            "in": "query",
+            "name": "group_by",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/UsageDimension"
+              },
+              "maxItems": 3,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
+          },
+          {
+            "description": "Count only requests to this logical model.",
+            "in": "query",
+            "name": "logical_model",
+            "required": false,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Count only requests of this project.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get what model calls cost",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "range_end must be after range_start",
+          "range_end must be at most 400 days after range_start",
+          "granularity hour allows a range of at most 2,000 hours",
+          "a time needs an offset, and its + is written as %2B, or use Z",
+          "group_by repeats its key for each value"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.5",
         "x-status": "planned"
       }
     },

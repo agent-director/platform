@@ -252,6 +252,16 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 | `EXPORT_TTL` | 24 hours | An export is deleted this long after its request. Its job becomes `expired`, loses its `result` and keeps `finished_at` |
 | `PENDING_TIMEOUT` | 15 minutes | A job that has not started by then fails with `timeout` |
 
+### Usage, budgets and quotas
+
+`contracts.usage` holds what model calls cost, the monthly budget of each logical model and what is left of the providers' quotas.
+
+- **`Money` is decimal text**, such as `"3.0864175"`, with at most 12 decimals (`MONEY_DECIMALS`), always in US dollars. It is never a JSON number, and a client never passes it to `parseFloat` or `Number`, because both lose digits. Show it as it is, or calculate with a decimal library. `to_money` turns a cost of the gateway, a 64-bit float, into `Money` and rounds half-even.
+- A cost query spans at most 400 days, or 2,000 hours when `granularity` is `hour`. Times need an offset, and a `+` in a query string is written `%2B`. `group_by` repeats its key: `group_by=project&group_by=logical_model`.
+- A group leaves out a dimension that its requests do not carry. A workload's request carries `run` but no confirmed project or user, so grouping by `project` does not show what workloads of that project cost (ADR 006, [Request path](../../docs/adr/006-bifrost-model-gateway.md#request-path)).
+- The budget and quota routes need `platform.usage.view`, although their paths are below `/api/catalog`. Spending is more sensitive than the catalog: a `viewer` sees the models but not what they cost.
+- These responses only grow. A change can add an optional field without a new major version, so a client ignores fields it does not know. Removing or renaming a field needs a new major `CONTRACT_VERSION`.
+
 ### Validation detail
 
 `format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag, a size unit, an import path) and the keys that the toolkit guards append to their messages. Unknown field names and other names that are not plain identifiers show as `<unknown field>` and `<field>`. A mapping key shows as `<key>` only when the key itself fails validation. Control characters become spaces.
@@ -280,4 +290,4 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 
 `contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route, so a shared error file can be added only once a route documents its status.
 
-`test_examples.py` validates every example against its response model. A primary example of a list has a `next_cursor` of null, and only a `.paged` variant has a cursor. Ids are a prefix, `aexample` and 16 digits, as in `user-aexample0000000000000001`, and timestamps are fixed.
+`test_examples.py` validates every example against its response model. The primary example of a paged list has a `next_cursor` of null, and only a `.paged` variant has a cursor. Ids are a prefix, `aexample` and 16 digits, as in `user-aexample0000000000000001`, and timestamps are fixed.

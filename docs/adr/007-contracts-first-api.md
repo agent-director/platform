@@ -19,7 +19,7 @@ Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compat
 ## Decision: Contract Rules
 
 ### Source of the document
-The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component, to `libs/contracts/openapi`. The files are committed.
+The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component and an index of the examples, to `libs/contracts/openapi`. The files are committed.
 
 The document is assembled for three reasons:
 
@@ -83,10 +83,10 @@ Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document
 "Writing models" in [`libs/contracts/README.md`](../../libs/contracts/README.md#writing-models) holds the rules for contract models, including the two cases in which `build_openapi` raises `ContractError`. The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
 
 ### Cursor marker
-The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every list response uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
+The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every paged list uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
 
 ### Examples
-Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a list has a `next_cursor` of null.
+Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a paged list has a `next_cursor` of null.
 
 Most errors look the same on every route, so a route needs its own file only for a success and for an error that says something specific. Every other error uses the shared `examples/_errors/<status>.json`. The 403 has two shared files: a failed CSRF check for a route with an unsafe method, and a missing permission for a `GET` route.
 

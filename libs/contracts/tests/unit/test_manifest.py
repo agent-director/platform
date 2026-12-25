@@ -712,6 +712,57 @@ def test_the_upload_is_multipart_and_the_download_is_binary() -> None:
         assert f"`{header}`" in download.summary
 
 
+# A viewer sees the model catalog but not what it costs, so the budget and quota
+# routes need more than `platform.catalog.view`.
+USAGE_VIEW = ("platform.usage.view",)
+USAGE_ROUTES: dict[str, tuple[str, tuple[str, ...], set[int], tuple[str, ...], str]] = {
+    "getUsageCosts": (
+        "/api/usage/costs",
+        USAGE_VIEW,
+        {200, 422},
+        (SLUG_CONSTRAINT,),
+        "1.5",
+    ),
+    "getProjectUsageCosts": (
+        "/api/projects/{project_id}/usage/costs",
+        ("project.usage.view",),
+        {200, 404, 422},
+        (SLUG_CONSTRAINT, NON_MEMBER_CONSTRAINT),
+        "1.5",
+    ),
+    "listBudgets": ("/api/budgets", USAGE_VIEW, {200, 422}, (), "1.4"),
+    "getModelBudget": (
+        "/api/catalog/models/{slug}/budget",
+        USAGE_VIEW,
+        {200, 404, 422},
+        (SLUG_CONSTRAINT,),
+        "1.4",
+    ),
+    "getModelQuota": (
+        "/api/catalog/models/{slug}/quota",
+        USAGE_VIEW,
+        {200, 404, 422},
+        (SLUG_CONSTRAINT,),
+        "1.4",
+    ),
+}
+
+
+def test_the_usage_routes_are_exactly_these() -> None:
+    routes = [route for route in ROUTES if route.domain == "usage"]
+    assert {
+        route.operation_id: (
+            route.path,
+            route.permissions,
+            set(route.responses) - {401, 403, 429},
+            route.constraints,
+            route.roadmap_entry,
+        )
+        for route in routes
+    } == USAGE_ROUTES
+    assert {route.method for route in routes} == {"GET"}
+
+
 def test_project_routes_state_the_non_member_rule() -> None:
     assert NON_MEMBER_CONSTRAINT == (
         "a caller who is not a member and holds none of the platform permissions of "
