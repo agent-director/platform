@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    DateTime,
     ForeignKey,
     MetaData,
     String,
@@ -214,6 +215,32 @@ def test_timestamps_are_timestamptz_with_now_defaults() -> None:
         assert column.nullable is False
         assert cast(Any, column.type).timezone is True
         assert "now()" in str(cast(Any, column.server_default).arg)
+
+
+def test_the_base_limits_the_years_of_every_timestamptz_column() -> None:
+    class _TimedBase(Base):
+        __abstract__ = True
+        metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+    class _Timed(PrefixedIdPrimaryKey, Timestamps, _TimedBase):
+        __tablename__ = "runs"
+
+        ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+        naive: Mapped[datetime | None] = mapped_column(DateTime())
+
+    class _Untimed(PrefixedIdPrimaryKey, _TimedBase):
+        __tablename__ = "blocks"
+
+    checks = {
+        str(c.name): str(c.sqltext)
+        for c in _table(_Timed).constraints
+        if isinstance(c, CheckConstraint)
+    }
+    assert checks["ck_runs_times_representable"] == " AND ".join(
+        f"EXTRACT(year FROM {column} AT TIME ZONE 'UTC') BETWEEN 2 AND 9998"
+        for column in ("created_at", "ended_at", "updated_at")
+    )
+    assert "times_representable" not in _ddl(_table(_Untimed))
 
 
 def test_versioned_uses_version_column_for_optimistic_locking() -> None:

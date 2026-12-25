@@ -1,7 +1,7 @@
 """Declarative base, naming convention, and shared column mixins."""
 
-from datetime import datetime
-from typing import ClassVar
+from datetime import UTC, datetime
+from typing import Any, ClassVar
 
 from sqlalchemy import (
     CheckConstraint,
@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     MetaData,
+    Table,
     Text,
     func,
     text,
@@ -33,8 +34,67 @@ NAMING_CONVENTION = {
 }
 
 
+# The times a row may hold. PostgreSQL also stores ``infinity`` and years that a
+# Python ``datetime`` cannot, and one such value makes every read of its row fail.
+# The first and last year Python has are left out too, because a session time zone
+# can move a time at the edge out of its range.
+EARLIEST_TIME = datetime(2, 1, 1, tzinfo=UTC)
+END_OF_TIME = datetime(9999, 1, 1, tzinfo=UTC)
+
+# The characters ``str.isspace`` calls whitespace, for a PostgreSQL bracket
+# expression. ``[:space:]`` depends on the locale of the database, so the two would
+# disagree on some of them.
+WHITESPACE_SQL = (
+    r"\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A"
+    r"\u2028\u2029\u202F\u205F\u3000"
+)
+
+
+def not_blank_sql(column: str) -> str:
+    """The predicate that holds when ``column`` has a character that is not whitespace."""
+    return f"{column} ~ '[^{WHITESPACE_SQL}]'"
+
+
+def is_lowercase_sql(column: str) -> str:
+    """The predicate that holds when ``column`` equals its ``str.lower``.
+
+    The collation is built into PostgreSQL. The database's own would fold only
+    ASCII letters under the ``C`` locale.
+    """
+    return f"{column} = lower({column} COLLATE pg_unicode_fast)"
+
+
+def _representable_times(table: Table) -> CheckConstraint | None:
+    """The CHECK that keeps every timestamp of ``table`` in the allowed years."""
+    columns = sorted(
+        column.name
+        for column in table.c
+        if isinstance(column.type, DateTime) and column.type.timezone
+    )
+    if not columns:
+        return None
+    first, last = EARLIEST_TIME.year, END_OF_TIME.year - 1
+    return CheckConstraint(
+        " AND ".join(
+            f"EXTRACT(year FROM {column} AT TIME ZONE 'UTC') BETWEEN {first} AND {last}"
+            for column in columns
+        ),
+        name="times_representable",
+    )
+
+
 class Base(DeclarativeBase):
+    """The declarative base. It adds ``times_representable`` to every table."""
+
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        table = cls.__dict__.get("__table__")
+        if isinstance(table, Table):
+            check = _representable_times(table)
+            if check is not None:
+                table.append_constraint(check)
 
 
 # The column type of every first-party id and of every column that holds one.

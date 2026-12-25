@@ -205,6 +205,8 @@ def assert_immutable(
             )
         except psycopg.Error as error:
             assert error.sqlstate == "P0001", error.sqlstate
+            # Another trigger of the table can refuse the same update.
+            assert "immutable column" in str(error), str(error)
         else:
             raise AssertionError(f"{table}.{column} was changed")
 

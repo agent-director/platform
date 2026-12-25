@@ -24,6 +24,7 @@ import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from datetime import datetime
 from decimal import Decimal
 from functools import cache
 from typing import Annotated, Any, ClassVar, Final, TypeVar
@@ -41,6 +42,7 @@ from pydantic import (
     model_validator,
 )
 
+from agent_director_db.base import EARLIEST_TIME, END_OF_TIME
 from agent_director_db.enums import (
     ACTOR_KIND,
     APPROVAL_ACTION,
@@ -144,7 +146,16 @@ __all__ = [
     "validate_rows",
 ]
 
-Timestamp = Annotated[AwareDatetime, Field(strict=False)]
+
+def _in_the_allowed_years(value: datetime) -> datetime:
+    if not EARLIEST_TIME <= value < END_OF_TIME:
+        raise ValueError("a time outside the years the database accepts")
+    return value
+
+
+Timestamp = Annotated[
+    AwareDatetime, Field(strict=False), AfterValidator(_in_the_allowed_years)
+]
 """A timestamp with a zone. YAML gives text, so this one is lax."""
 
 JsonObject = dict[str, JsonValue]

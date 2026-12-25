@@ -1013,7 +1013,7 @@ def test_the_override_columns_are_all_set_or_all_empty(world: World) -> None:
 
 
 def test_a_blank_override_justification_is_rejected(world: World) -> None:
-    for blank in ("", "   "):
+    for blank in ("", "   ", "\t\n", "\u00a0\u3000"):
         _rejected_by(
             world,
             lambda r, b=blank: r.profile(
@@ -1112,6 +1112,12 @@ def test_profiles_are_append_only(world: World) -> None:
     with connect(world.env) as connection:
         Rows(connection, world).profile(world.project)
     assert_append_only(world.env, world.app, "project_risk_profiles", "audience")
+
+
+def test_zones_are_append_only(world: World) -> None:
+    with connect(world.env) as connection:
+        Rows(connection, world).zoned(world.project, world.repo)
+    assert_append_only(world.env, world.app, "path_zone_overrides", "path_glob")
 
 
 def test_the_app_role_can_record_a_profile_and_its_zones(world: World) -> None:
@@ -1260,7 +1266,7 @@ def test_a_zone_needs_a_tier_a_glob_and_a_position(world: World) -> None:
         lambda r: r.zoned(world.project, world.repo, position=-1),
         "ck_path_zone_overrides_position_nonnegative",
     )
-    for blank in ("", "  "):
+    for blank in ("", "   ", "\t\n", "\u00a0\u3000"):
         _rejected_by(
             world,
             lambda r, b=blank: r.zoned(world.project, world.repo, path_glob=b),
@@ -3239,6 +3245,7 @@ def test_the_autonomy_unit_and_identity_of_a_stratum_are_immutable(
         ("author_family", "agent-z"),
         ("repo_binding_id", world.second_repo),
         ("project_id", world.other_project),
+        ("owner_id", make_id("user")),
         ("id", make_id("stratum")),
     ):
         assert_immutable(

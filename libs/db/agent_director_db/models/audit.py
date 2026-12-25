@@ -32,6 +32,7 @@ from agent_director_db.base import (
     OwnerScoped,
     PrefixedIdPrimaryKey,
     mixin_table_args,
+    not_blank_sql,
 )
 from agent_director_db.enums import ACTOR_KIND, CLIENT_SURFACE, DECISION_KIND
 from agent_director_db.ids import first_party_id_sql, id_check_sql
@@ -98,7 +99,7 @@ class Decision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
             ACTOR_KIND.check("actor_kind", name="actor_kind_values"),
             CLIENT_SURFACE.check("surface", name="surface_values"),
             CheckConstraint(first_party_id_sql("subject_id"), name="subject_id_format"),
-            CheckConstraint("btrim(reason) <> ''", name="reason_not_blank"),
+            CheckConstraint(not_blank_sql("reason"), name="reason_not_blank"),
             CheckConstraint(
                 "((actor_kind = 'human') = (actor_user_id IS NOT NULL))",
                 name="human_actor_has_user",

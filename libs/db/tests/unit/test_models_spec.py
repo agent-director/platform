@@ -423,14 +423,17 @@ def test_append_only_tables_are_registered_by_the_revision(
 
 
 def test_only_an_operator_task_may_take_a_lighter_profile(world: World) -> None:
+    lighter = [value for value in enums.WORKFLOW_PROFILE.values if value != "full"]
+    assert len(lighter) == 3
     for origin in ("github_event", "supervisor", "agent"):
-        error = _fails(
-            world,
-            lambda r, origin=origin: r.task(
-                world.project, task_origin=origin, workflow_profile="oneshot"
-            ),
-        )
-        assert check_name(error) == "ck_tasks_light_profile_needs_operator"
+        for profile in lighter:
+            error = _fails(
+                world,
+                lambda r, o=origin, p=profile: r.task(
+                    world.project, task_origin=o, workflow_profile=p
+                ),
+            )
+            assert check_name(error) == "ck_tasks_light_profile_needs_operator"
     with connect(world.env) as connection:
         Rows(connection, world.owner).task(world.project, workflow_profile="oneshot")
         Rows(connection, world.owner).task(world.project, task_origin="agent")
@@ -615,11 +618,15 @@ def test_the_lineage_columns_and_origin_are_immutable(world: World) -> None:
 
 
 def test_an_auto_advance_override_needs_its_attribution(world: World) -> None:
-    error = _fails(
-        world,
-        lambda r: r.task(world.project, auto_advance_design_to_outline_override=True),
-    )
-    assert check_name(error) == "ck_tasks_override_has_attribution"
+    for step in (
+        "questions_to_research",
+        "research_to_design",
+        "design_to_outline",
+        "outline_to_implement",
+    ):
+        column = f"auto_advance_{step}_override"
+        error = _fails(world, lambda r, c=column: r.task(world.project, **{c: True}))
+        assert check_name(error) == "ck_tasks_override_has_attribution", column
     error = _fails(
         world,
         lambda r: r.task(world.project, auto_advance_overridden_by_user_id=world.human),
@@ -978,11 +985,17 @@ def test_artifacts_are_append_only_for_both_roles(world: World) -> None:
     assert error_of_sql(world.app, "DELETE FROM spec_artifacts").sqlstate == "42501"
     assert error_of_sql(world.env, "DELETE FROM spec_artifacts").sqlstate == "P0001"
     # TRUNCATE of a table that other tables reference is refused (0A000) before
-    # the append-only trigger runs, so the owner never reaches P0001 here; the app
-    # role has no privilege. The leaf tables cover the trigger in assert_append_only.
-    for role in (world.app, world.env):
-        error = error_of_sql(role, "TRUNCATE spec_artifacts")
-        assert error.sqlstate in {"42501", "0A000"}
+    # the append-only trigger runs; with CASCADE it reaches the trigger. The app role
+    # has no privilege.
+    for role, suffix, sqlstate in (
+        (world.app, "", "42501"),
+        (world.app, " CASCADE", "42501"),
+        (world.env, "", "0A000"),
+        (world.env, " CASCADE", "P0001"),
+    ):
+        error = error_of_sql(role, f"TRUNCATE spec_artifacts{suffix}")
+        assert error.sqlstate == sqlstate
+    assert "table spec_artifacts is append-only" in str(error)
     assert scalar(world.env, "SELECT count(*) FROM spec_artifacts") == 1
 
 
@@ -1224,21 +1237,28 @@ def test_a_revoke_withdraws_the_approvals_of_the_same_approver(world: World) -> 
                 world.project, world.artifact, decided_at=_ago(minutes), **columns
             )
 
+        elsewhere = rows.approval(
+            world.project,
+            rows.artifact(world.project, world.task, seq=2, slug="second"),
+            decided_at=_ago(60),
+            **human,
+        )
         record(60, **human)
         record(50, **human)
         by_other = record(55, **other)
         virtual = record(55)
-        assert len(_effective(world)) == 4
+        assert len(_effective(world)) == 5
         record(40, action="revoke", **human)
-        # The other person's and the virtual developer's approvals stand.
-        assert _effective(world) == {by_other, virtual}
+        # The other person's and the virtual developer's approvals stand, and so does
+        # the same person's approval of another artifact.
+        assert _effective(world) == {elsewhere, by_other, virtual}
         record(30, action="revoke")
-        assert _effective(world) == {by_other}
+        assert _effective(world) == {elsewhere, by_other}
         # Approving again after a revoke counts, and a second revoke ends that.
         again = record(20, **human)
-        assert _effective(world) == {by_other, again}
+        assert _effective(world) == {elsewhere, by_other, again}
         record(10, action="revoke", **human)
-        assert _effective(world) == {by_other}
+        assert _effective(world) == {elsewhere, by_other}
 
 
 def test_a_revoke_at_the_time_of_the_approval_wins(world: World) -> None:
@@ -1519,6 +1539,10 @@ def test_the_lineage_helper_rejects_an_unsafe_table() -> None:
 
     recorder = Recorder()
     before = set(helpers.REGISTERED_TRIGGERS)
+    for unsafe in ("things; DROP TABLE users", 'th"ings', "public.things", ""):
+        with pytest.raises(ValueError):
+            helpers.create_lineage_parent_trigger(recorder, unsafe)
+    assert recorder.statements == []
     try:
         helpers.create_lineage_parent_trigger(recorder, "things")
         assert ("things", "things_lineage_parent") in helpers.REGISTERED_TRIGGERS
