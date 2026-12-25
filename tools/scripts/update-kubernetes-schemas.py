@@ -9,14 +9,18 @@ The Kubernetes version is that of KIND_NODE_IMAGE in deploy.sh. Lint reads only 
 .schemas/, so a kind that the charts start to use must be added to KINDS first.
 """
 
+import argparse
 import json
 import re
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# A commit of yannh/kubernetes-json-schema that has the schemas of the Kubernetes version.
+REPOSITORY = "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/"
+# A commit of that repository that has the schemas of the Kubernetes version. For a version
+# that was published later, set a newer commit.
 REVISION = "d1c4696e4196b30341bd6831f1eaead0585ce936"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 KINDS = {
     "v1": (
         "ConfigMap",
@@ -49,7 +53,10 @@ KIND_NODE_VERSION = re.compile(
 
 def read_url(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as response:
-        return response.read()
+        payload = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(payload) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"Response exceeds size limit: {url}")
+    return payload
 
 
 def kubernetes_version(root: Path) -> str:
@@ -62,10 +69,7 @@ def kubernetes_version(root: Path) -> str:
 
 def sources(root: Path) -> dict[Path, str]:
     """`schema file -> URL`, with the file names that kubeconform looks up in .schemas/."""
-    base = (
-        f"https://raw.githubusercontent.com/yannh/kubernetes-json-schema/{REVISION}/"
-        f"{kubernetes_version(root)}-standalone-strict"
-    )
+    base = f"{REPOSITORY}{REVISION}/{kubernetes_version(root)}-standalone-strict"
     result: dict[Path, str] = {}
     for api_version, kinds in KINDS.items():
         group, _, version = api_version.rpartition("/")
@@ -79,6 +83,16 @@ def sources(root: Path) -> dict[Path, str]:
     return result
 
 
+def current(root: Path) -> dict[Path, str]:
+    """`schema file -> URL` of the files in .schemas/ that this script wrote."""
+    result: dict[Path, str] = {}
+    for path in (root / ".schemas").glob("*/*.json"):
+        comment = json.loads(path.read_text()).get("$comment", "")
+        if comment.startswith(f"Source: {REPOSITORY}"):
+            result[path] = comment.removeprefix("Source: ")
+    return result
+
+
 def update(root: Path) -> list[Path]:
     outputs: dict[Path, str] = {}
     for path, url in sources(root).items():
@@ -89,9 +103,12 @@ def update(root: Path) -> list[Path]:
     for path, content in outputs.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content + "\n")
+    for obsolete in current(root).keys() - outputs.keys():
+        obsolete.unlink()
     return sorted(outputs)
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     for updated in update(ROOT):
         print(updated.relative_to(ROOT))

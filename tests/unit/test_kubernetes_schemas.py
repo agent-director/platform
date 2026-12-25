@@ -89,33 +89,67 @@ def test_kube_linter_and_kubeconform_use_the_same_schema_rules() -> None:
 
 
 def test_the_schemas_are_those_of_the_kind_node_version() -> None:
-    """After a new KIND_NODE_IMAGE or an entry in KINDS, run `make update-schemas`."""
-    for path, url in SCHEMAS.sources(ROOT).items():
-        assert path.is_file(), f"run make update-schemas: {path} is missing"
-        assert json.loads(path.read_text())["$comment"] == f"Source: {url}", (
-            f"run make update-schemas: {path} is from another version"
-        )
+    assert SCHEMAS.current(ROOT) == SCHEMAS.sources(ROOT), (
+        "run make update-schemas; if a download fails, REVISION in "
+        "update-kubernetes-schemas.py is older than the Kubernetes version"
+    )
 
 
-def test_update_downloads_everything_before_it_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
     script = tmp_path / "tools/scripts/deploy.sh"
     script.parent.mkdir(parents=True)
     script.write_text(f'KIND_NODE_IMAGE="kindest/node:v9.8.7@sha256:{"0" * 64}"\n')
-    requested: list[str] = []
+    return tmp_path
+
+
+def test_update_replaces_only_its_own_schemas(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(name: str, source: str) -> Path:
+        path = root / ".schemas" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"$comment": f"Source: {source}"}))
+        return path
+
+    obsolete = write("old.k8s.io/kind_v1.json", f"{SCHEMAS.REPOSITORY}abc/kind.json")
+    other = write("example.com/kind_v1.json", "https://example.com/kind.json")
+
+    def read_url(_url: str) -> bytes:
+        return b'{"properties": {}}'
+
+    monkeypatch.setattr(SCHEMAS, "read_url", read_url)
+    paths = SCHEMAS.update(root)
+
+    assert SCHEMAS.current(root) == SCHEMAS.sources(root)
+    assert not obsolete.exists() and other.exists()
+    names = {path.relative_to(root / ".schemas").as_posix() for path in paths}
+    assert {"v1/service_v1.json", "networking.k8s.io/networkpolicy_v1.json"} <= names
+    prefix = f"{SCHEMAS.REPOSITORY}{SCHEMAS.REVISION}/v9.8.7-standalone-strict/"
+    urls = set(SCHEMAS.current(root).values())
+    assert {
+        f"{prefix}service-v1.json",
+        f"{prefix}networkpolicy-networking-v1.json",
+    } <= urls
+
+
+def test_update_writes_nothing_after_a_bad_download(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    last = list(SCHEMAS.sources(root).values())[-1]
 
     def read_url(url: str) -> bytes:
-        requested.append(url)
-        # The last one is not a schema.
-        done = len(requested) == len(SCHEMAS.sources(tmp_path))
-        return b"[]" if done else b'{"properties": {}}'
+        return b"[]" if url == last else b'{"properties": {}}'
 
     monkeypatch.setattr(SCHEMAS, "read_url", read_url)
     with pytest.raises(ValueError, match="Not an object schema"):
-        SCHEMAS.update(tmp_path)
-    assert not (tmp_path / ".schemas").exists()
-    prefix = f"/{SCHEMAS.REVISION}/v9.8.7-standalone-strict/"
-    assert all(prefix in url for url in requested)
-    names = {url.rpartition("/")[2] for url in requested}
-    assert {"service-v1.json", "networkpolicy-networking-v1.json"} <= names
+        SCHEMAS.update(root)
+    assert not (root / ".schemas").exists()
+
+
+def test_update_requires_an_exact_kind_node_version(root: Path) -> None:
+    (root / "tools/scripts/deploy.sh").write_text(
+        'KIND_NODE_IMAGE="kindest/node:latest"\n'
+    )
+    with pytest.raises(ValueError, match="KIND_NODE_IMAGE"):
+        SCHEMAS.update(root)
