@@ -149,9 +149,41 @@ jobs:
         env:
           IMAGE_REF: ${{ inputs.image }}@${{ steps.build.outputs.digest }}
           TRIVY_IMAGE_FLAGS: --skip-db-update --skip-java-db-update
+          SCAN_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+          SCAN_EVIDENCE_COMMIT: ${{ inputs.commit }}
         run: make scan-image
 
-  # No checkout: no repository code runs with the OIDC token.
+      - name: Name the scan evidence
+        id: evidence
+        env:
+          COMMIT: ${{ inputs.commit }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "commit is not a 40-character lowercase hex SHA" >&2
+            exit 1
+          fi
+          if ! [[ $IMAGE =~ ^ghcr\.io/[a-z0-9-]+/([a-z0-9][a-z0-9._-]*)$ ]]; then
+            echo "image is not a ghcr.io/<owner>/<name> reference without a tag" >&2
+            exit 1
+          fi
+          echo "name=evidence-${BASH_REMATCH[1]}-$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the scan evidence
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.evidence.outputs.name }}
+          path: |
+            ${{ runner.temp }}/evidence/sbom.spdx.json
+            ${{ runner.temp }}/evidence/scan.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # No checkout: no repository code runs with the OIDC token. A half-finished job can be
+  # re-run for 7 days, while the evidence is kept. After that only "Re-run all jobs"
+  # works, which builds a new digest.
   attest:
     needs: push-scan
     if: github.ref == 'refs/heads/main'
@@ -171,6 +203,84 @@ jobs:
             exit 1
           fi
 
+      # Computed again from the inputs: push-scan ran repository code, so its outputs do
+      # not choose which artifact is signed.
+      - name: Name the scan evidence
+        id: evidence
+        env:
+          COMMIT: ${{ inputs.commit }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if ! [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "commit is not a 40-character lowercase hex SHA" >&2
+            exit 1
+          fi
+          if ! [[ $IMAGE =~ ^ghcr\.io/[a-z0-9-]+/([a-z0-9][a-z0-9._-]*)$ ]]; then
+            echo "image is not a ghcr.io/<owner>/<name> reference without a tag" >&2
+            exit 1
+          fi
+          echo "name=evidence-${BASH_REMATCH[1]}-$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Download the scan evidence
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ steps.evidence.outputs.name }}
+          path: ${{ runner.temp }}/evidence
+
+      # 16 MB is the limit of the attest action, which also takes the predicate type of
+      # the SBOM, https://spdx.dev/Document/v2.3, from spdxVersion.
+      - name: Check the scan evidence
+        env:
+          COMMIT: ${{ inputs.commit }}
+          IMAGE_REF: ${{ inputs.image }}@${{ needs.push-scan.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/evidence/sbom.spdx.json" || -L "$RUNNER_TEMP/evidence/sbom.spdx.json" ]]; then
+            echo "sbom.spdx.json is not a regular file" >&2
+            exit 1
+          fi
+          size=$(wc -c < "$RUNNER_TEMP/evidence/sbom.spdx.json")
+          if (( size > 16 * 1024 * 1024 )); then
+            echo "sbom.spdx.json is larger than 16 MB" >&2
+            exit 1
+          fi
+          if [[ ! -f "$RUNNER_TEMP/evidence/scan.json" || -L "$RUNNER_TEMP/evidence/scan.json" ]]; then
+            echo "scan.json is not a regular file" >&2
+            exit 1
+          fi
+          size=$(wc -c < "$RUNNER_TEMP/evidence/scan.json")
+          if (( size > 16 * 1024 * 1024 )); then
+            echo "scan.json is larger than 16 MB" >&2
+            exit 1
+          fi
+          # jq also accepts NaN, 01 and invalid UTF-8, so a strict parser reads the files first.
+          strict_json='
+            const bytes = require("fs").readFileSync(0);
+            const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+            try { JSON.parse(utf8.decode(bytes)); } catch { process.exit(1); }
+          '
+          if ! node -e "$strict_json" < "$RUNNER_TEMP/evidence/sbom.spdx.json"; then
+            echo "sbom.spdx.json is not valid JSON" >&2
+            exit 1
+          fi
+          if ! node -e "$strict_json" < "$RUNNER_TEMP/evidence/scan.json"; then
+            echo "scan.json is not valid JSON" >&2
+            exit 1
+          fi
+          if ! jq -es --arg image "$IMAGE_REF" \
+            'length == 1 and (.[0] | .spdxVersion == "SPDX-2.3" and .SPDXID == "SPDXRef-DOCUMENT" and .name == $image)' \
+            "$RUNNER_TEMP/evidence/sbom.spdx.json" > /dev/null; then
+            echo "sbom.spdx.json is not one SPDX 2.3 document for $IMAGE_REF" >&2
+            exit 1
+          fi
+          if ! jq -es --arg image "$IMAGE_REF" --arg commit "$COMMIT" \
+            'length == 1 and (.[0].invocation | .image == $image and .commit == $commit)' \
+            "$RUNNER_TEMP/evidence/scan.json" > /dev/null; then
+            echo "scan.json is not one scan result for $IMAGE_REF at $COMMIT" >&2
+            exit 1
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@v4.8.0
         with:
@@ -178,7 +288,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Attest the image digest
+      - name: Attest the SBOM
+        uses: actions/attest@v4.2.2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ needs.push-scan.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/evidence/sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the scan result
+        uses: actions/attest@v4.2.2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ needs.push-scan.outputs.digest }}
+          predicate-type: https://cosign.sigstore.dev/attestation/vuln/v1
+          predicate-path: ${{ runner.temp }}/evidence/scan.json
+          push-to-registry: true
+          create-storage-record: false
+
+      # Last, so an image that has provenance also has the other two attestations.
+      - name: Attest the build provenance
         uses: actions/attest@v4.2.2
         with:
           subject-name: ${{ inputs.image }}

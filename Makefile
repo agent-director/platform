@@ -7,12 +7,14 @@ RUN := $(MISE) exec --
 NX := $(RUN) pnpm exec nx
 NX_PARALLEL ?= 3
 NX_CI_TARGETS := lint,format-check,typecheck,test,build
-NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,repo-tests
+NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,db,repo-tests
 # Prek hooks whose checks are owned by cached Nx targets; `lint-residual` skips them in CI.
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).
 NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform kube-linter checkov
 # renovate: datasource=pypi depName=checkov
 CHECKOV_VERSION ?= 3.4.14
+# Public test recipient: dbMigrator.backupEncryption.recipients needs at least one entry, so every charts/platform render passes it.
+PLATFORM_CI := -f charts/platform/ci/test-recipient-values.yaml
 KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location default -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 # The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
 # pods in another file. config.yaml and values.yaml in the directory are not manifests.
@@ -151,11 +153,11 @@ pytest-integration: check-cluster
 	$(RUN) uv run --locked pytest tests/integration/ -n 0 --basetemp=.cache/pytest/tmp-integration $(PYTEST_ARGS)
 
 lint-helm:
-	@for chart in charts/*/Chart.yaml; do \
-	  $(RUN) helm lint "$${chart%/Chart.yaml}"; \
-	done
-	@$(RUN) helm template platform charts/platform --namespace platform > /dev/null
-	@$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml > /dev/null
+	@$(RUN) helm lint charts/platform $(PLATFORM_CI)
+	@$(RUN) helm lint charts/platform -f charts/platform/values-kind.yaml $(PLATFORM_CI)
+	@$(RUN) helm lint charts/agent-substrate
+	@$(RUN) helm template platform charts/platform --namespace platform $(PLATFORM_CI) > /dev/null
+	@$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) > /dev/null
 	@$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate > /dev/null
 
 update-schemas:
@@ -163,28 +165,33 @@ update-schemas:
 
 lint-checkov:
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts --config-file .checkov.yaml --quiet --compact
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/ci/test-recipient-values.yaml --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/values-kind.yaml --config-file .checkov.yaml --quiet --compact
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/agent-substrate --config-file .checkov.yaml --quiet --compact
+	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/values-kind.yaml --var-file charts/platform/ci/test-recipient-values.yaml --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework kubernetes $(addprefix -f ,$(MOCK_TAILNET_MANIFESTS)) --config-file .checkov.yaml --quiet --compact
 
 lint-kube: lint-kubernetes
 
 lint-kubernetes:
-	$(RUN) helm template platform charts/platform --namespace platform | $(RUN) kube-linter lint - --config .kube-linter.yaml
-	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template platform charts/platform --namespace platform $(PLATFORM_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) kube-linter lint $(MOCK_TAILNET_MANIFESTS) --config .kube-linter.yaml
 
 check-schema:
-	$(RUN) helm template platform charts/platform --namespace platform | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
-	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template platform charts/platform --namespace platform $(PLATFORM_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) kubeconform $(KUBECONFORM_FLAGS) $(MOCK_TAILNET_MANIFESTS)
 
+# Trivy applies --helm-values to every chart, and agent-substrate's schema rejects the platform's keys, so the
+# substrate chart is scanned on its own (the first run skips its templates with a warning).
 scan-iac:
-	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret .
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/platform/ci/test-recipient-values.yaml .
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/agent-substrate
 
 scan-secrets:
 	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml

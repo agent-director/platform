@@ -125,6 +125,67 @@ def parse_resources(text: str) -> list[Resource]:
     return resources
 
 
+def _env_by_name(container: Resource) -> dict[str, Resource]:
+    return {item["name"]: item for item in container.get("env", [])}
+
+
+def migrator_values(
+    resources: Sequence[Resource], database: str, workers: Resource
+) -> dict[str, str]:
+    """Names the schema-migration proof needs, read from the rendered manifest.
+
+    Empty when the release renders no migrator, so tests that need a key fail
+    loudly through ``required_value`` rather than silently skipping.
+    """
+    owners = [
+        resource
+        for resource in resources
+        if resource["kind"] == "Deployment"
+        and any(
+            init.get("name") == "db-migrate"
+            for init in resource["spec"]["template"]["spec"].get("initContainers", [])
+        )
+    ]
+    if len(owners) != 1:
+        return {}
+    pod = owners[0]["spec"]["template"]["spec"]
+    migrator = next(i for i in pod["initContainers"] if i["name"] == "db-migrate")
+    env = _env_by_name(migrator)
+
+    def credential(role: str) -> str:
+        return (
+            f"{role.replace('_', '-')}.{database}.credentials.postgresql.acid.zalan.do"
+        )
+
+    worker_env = _env_by_name(workers["spec"]["template"]["spec"]["containers"][0])
+    trust = next(v for v in pod["volumes"] if v["name"] == "rustfs-trust")
+    return {
+        "unifiedApiDeployment": owners[0]["metadata"]["name"],
+        "unifiedApiSelector": ",".join(
+            f"{k}={v}"
+            for k, v in sorted(owners[0]["spec"]["selector"]["matchLabels"].items())
+        ),
+        "workersDeployment": workers["metadata"]["name"],
+        "workersSelector": ",".join(
+            f"{k}={v}"
+            for k, v in sorted(workers["spec"]["selector"]["matchLabels"].items())
+        ),
+        "databaseAppRole": env["PLATFORM_APP_ROLE"]["value"],
+        "databaseAppCredentialSecret": credential(env["PLATFORM_APP_ROLE"]["value"]),
+        "databaseProbeRole": env["PLATFORM_PROBE_ROLE"]["value"],
+        "databaseProbeCredentialSecret": worker_env["PGUSER"]["valueFrom"][
+            "secretKeyRef"
+        ]["name"],
+        "dbBackupWriterSecret": env["AWS_ACCESS_KEY_ID"]["valueFrom"]["secretKeyRef"][
+            "name"
+        ],
+        "dbBackupBucket": env["DB_BACKUP_BUCKET"]["value"],
+        "dbBackupEndpoint": env["DB_BACKUP_S3_ENDPOINT"]["value"],
+        "rustfsTrustConfigMap": trust["configMap"]["name"],
+        "migratorImage": migrator["image"],
+    }
+
+
 def lifecycle_values(resources: Sequence[Resource], release: str) -> dict[str, str]:
     contracts = [
         resource
@@ -184,6 +245,7 @@ def lifecycle_values(resources: Sequence[Resource], release: str) -> dict[str, s
         for r in resources
     )
     return {
+        **migrator_values(resources, db_name, workers[0]),
         "temporalProfile": "kind" if is_dev else "full",
         "workersEnabled": "true",
         "databaseResource": db_name,
@@ -693,6 +755,151 @@ def database_endpoint(
         source = integration_env.database
         yield DatabaseEndpoint(
             source.host, port, source.user, source.password, source.database
+        )
+
+
+def role_endpoint(
+    integration_env: IntegrationEnvironment,
+    source: DatabaseEndpoint,
+    secret_key: str,
+) -> DatabaseEndpoint:
+    """The forwarded endpoint authenticated as the role whose credential Secret the contract names."""
+    contract = integration_env.contract
+    credentials = secret_data(
+        contract,
+        contract.namespace,
+        required_value(integration_env.lifecycle, secret_key),
+    )
+    return DatabaseEndpoint(
+        source.host,
+        source.port,
+        credentials["username"],
+        credentials["password"],
+        source.database,
+    )
+
+
+def connect_role(
+    endpoint: DatabaseEndpoint, timeout: float = 60
+) -> psycopg.Connection[tuple[Any, ...]]:
+    """An autocommit session as a Zalando-managed role, absorbing its asynchronous creation."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            connection = endpoint.connect()
+            connection.autocommit = True
+            return connection
+        except RuntimeError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(1)
+
+
+def wait_pod_phase(
+    contract: ClusterContract, namespace: str, name: str, timeout: int
+) -> str:
+    """Return the terminal phase of a pod, or ``Timeout``.
+
+    One ``kubectl wait`` per terminal phase runs concurrently; the loop only
+    inspects those two children and never spawns anything itself.
+    """
+    waiters = {
+        phase: subprocess.Popen(
+            [
+                "mise",
+                "exec",
+                "--",
+                "kubectl",
+                "--context",
+                contract.context,
+                "--kubeconfig",
+                contract.kubeconfig,
+                "wait",
+                f"--for=jsonpath={{.status.phase}}={phase}",
+                f"pod/{name}",
+                "--namespace",
+                namespace,
+                f"--timeout={timeout}s",
+            ],
+            cwd=REPO_ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for phase in ("Succeeded", "Failed")
+    }
+    try:
+        deadline = time.monotonic() + timeout + 30
+        while time.monotonic() < deadline:
+            for phase, process in waiters.items():
+                if process.poll() == 0:
+                    return phase
+            if all(process.poll() is not None for process in waiters.values()):
+                break
+            time.sleep(0.5)
+        return "Timeout"
+    finally:
+        for process in waiters.values():
+            if process.poll() is None:
+                process.terminate()
+            process.wait()
+
+
+def run_one_off_pod(
+    integration_env: IntegrationEnvironment,
+    directory: Path,
+    name: str,
+    spec: Mapping[str, Any],
+    timeout: int = 120,
+) -> str:
+    """Run a one-off pod to completion and return its logs.
+
+    The pod carries the release instance label, because the RustFS NetworkPolicy
+    admits only release pods. It is always deleted afterwards.
+    """
+    import json
+    import secrets
+
+    contract = integration_env.contract
+    name = f"{name}-{secrets.token_hex(3)}"
+    manifest = directory / f"{name}.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": name,
+                    "labels": {"app.kubernetes.io/instance": contract.release},
+                },
+                "spec": {"restartPolicy": "Never", **spec},
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        contract.kubectl(
+            "create", "--namespace", contract.namespace, "--filename", str(manifest)
+        )
+        phase = wait_pod_phase(contract, contract.namespace, name, timeout)
+        logs = contract.kubectl(
+            "logs", name, "--namespace", contract.namespace, check=False
+        )
+        if phase != "Succeeded":
+            raise RuntimeError(
+                f"One-off pod {name} ended {phase}: "
+                f"{(logs.stdout + logs.stderr).strip()[-2000:]}"
+            )
+        return logs.stdout
+    finally:
+        contract.kubectl(
+            "delete",
+            "pod",
+            name,
+            "--namespace",
+            contract.namespace,
+            "--ignore-not-found",
+            "--wait=false",
+            check=False,
         )
 
 

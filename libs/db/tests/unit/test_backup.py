@@ -1,0 +1,1671 @@
+"""The pre-migration backup: configuration, dump, verification, upload, and CLI wiring."""
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import stat
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _backup_support import (
+    AGE_HEADER,
+    SENTINEL,
+    DecryptError,
+    Identity,
+    MemoryWriter,
+    RejectingWriter,
+    backup_config,
+    backup_environment,
+    decrypt,
+    new_identity,
+)
+from _migration_support import (
+    DbEnv,
+    PgServer,
+    connect,
+    packaged_head,
+    run_sql,
+    scalar,
+    write_test_revision,
+)
+from botocore.exceptions import EndpointConnectionError
+from botocore.stub import ANY, Stubber
+
+from agent_director_db import (
+    backup,
+    backup_crypto,
+    backup_types,
+    cli,
+    migrate,
+    termination,
+)
+from agent_director_db.backup_types import (
+    BackupConfigError,
+    BackupNotConfigured,
+    BackupPreflightError,
+    BackupTimeoutError,
+    BackupUploadError,
+    BackupVerificationError,
+    LazyBackupHook,
+)
+
+_BACKUP_VARIABLES = (
+    "DB_BACKUP_S3_ENDPOINT",
+    "AWS_CA_BUNDLE",
+    "DB_BACKUP_AGE_RECIPIENTS",
+    "DB_BACKUP_BUCKET",
+    "DB_BACKUP_SCRATCH_DIR",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+)
+_NEXT_REVISION = "9001_backup_probe"
+
+
+@pytest.fixture
+def identity() -> Identity:
+    return new_identity()
+
+
+@pytest.fixture
+def environ(
+    tmp_path: Path,
+    migrated_db: DbEnv,
+    pg_server: PgServer,
+    identity: Identity,
+) -> dict[str, str]:
+    return backup_environment(
+        tmp_path, [str(identity.to_public())], migrated_db.owner, pg_server.bin_dir
+    )
+
+
+def _scratch(environ: Mapping[str, str]) -> Path:
+    return Path(environ["DB_BACKUP_SCRATCH_DIR"])
+
+
+class RunSpy:
+    """Delegates to the real ``subprocess.run`` and records every call."""
+
+    def __init__(
+        self,
+        override: Callable[[list[str]], "subprocess.CompletedProcess[str] | None"]
+        | None = None,
+    ) -> None:
+        self._real = subprocess.run
+        self._override = override
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+        self.dump_modes: list[int] = []
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        self.calls.append((list(argv), kwargs))
+        if self._override is not None:
+            replaced = self._override(list(argv))
+            if replaced is not None:
+                return replaced
+        result = self._real(argv, **kwargs)
+        for arg in argv:
+            if arg.startswith("--file="):
+                self.dump_modes.append(stat.S_IMODE(Path(arg[7:]).stat().st_mode))
+        return result
+
+    def tool_calls(self, name: str) -> list[list[str]]:
+        return [argv for argv, _ in self.calls if Path(argv[0]).name == name]
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> RunSpy:
+    spy = RunSpy(**kwargs)
+    monkeypatch.setattr(backup.subprocess, "run", spy)
+    return spy
+
+
+def _completed(
+    argv: list[str], returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> "subprocess.CompletedProcess[str]":
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def _hook(
+    environ: Mapping[str, str], writer: MemoryWriter | RejectingWriter | None = None
+) -> backup.PgDumpBackup:
+    return backup.PgDumpBackup(
+        backup_config(environ),
+        writer=writer if writer is not None else MemoryWriter(),
+        environ=environ,
+    )
+
+
+def _stored_revision(env: Mapping[str, str]) -> str:
+    return str(scalar(env, "SELECT version_num FROM alembic_version"))
+
+
+def _apply_environment(
+    monkeypatch: pytest.MonkeyPatch, environ: Mapping[str, str]
+) -> None:
+    for name in list(os.environ):
+        if name.startswith(("PG", "DB_BACKUP_", "AWS_")):
+            monkeypatch.delenv(name)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+
+def _use_writer(
+    monkeypatch: pytest.MonkeyPatch, writer: MemoryWriter | RejectingWriter
+) -> None:
+    """Make the CLI factory build ``writer`` instead of a real S3 client."""
+
+    def build(_config: backup.BackupConfig) -> MemoryWriter | RejectingWriter:
+        return writer
+
+    monkeypatch.setattr(backup, "S3ObjectWriter", build)
+
+
+def _pending_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    write_test_revision(versions, _NEXT_REVISION, packaged_head(), [statement])
+    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(versions)])
+
+
+# --- configuration -----------------------------------------------------------
+
+
+def test_missing_recipients_refuses(environ: dict[str, str]) -> None:
+    for blank in ("", "  \n "):
+        with pytest.raises(BackupNotConfigured) as caught:
+            backup.BackupConfig.from_environment(
+                {**environ, "DB_BACKUP_AGE_RECIPIENTS": blank}
+            )
+        assert caught.value.variable == "DB_BACKUP_AGE_RECIPIENTS"
+    without = {k: v for k, v in environ.items() if k != "DB_BACKUP_AGE_RECIPIENTS"}
+    with pytest.raises(BackupNotConfigured, match="DB_BACKUP_AGE_RECIPIENTS"):
+        backup.BackupConfig.from_environment(without)
+
+
+@pytest.mark.parametrize("variable", _BACKUP_VARIABLES)
+def test_each_missing_variable_is_named_and_its_value_never_is(
+    environ: dict[str, str], variable: str
+) -> None:
+    without = {k: v for k, v in environ.items() if k != variable}
+    with pytest.raises(BackupNotConfigured) as caught:
+        backup.BackupConfig.from_environment(without)
+    assert caught.value.variable == variable
+    assert "writer-secret" not in str(caught.value)
+
+
+def test_a_valid_environment_builds_a_config_with_the_default_region(
+    environ: dict[str, str],
+) -> None:
+    config = backup.BackupConfig.from_environment(environ)
+    assert config.region == "us-east-1"
+    assert config.bucket == "platform-db-backups"
+    assert config.endpoint == "https://rustfs.test:9000"
+    assert "writer-secret" not in repr(config)
+    region = backup.BackupConfig.from_environment(
+        {**environ, "AWS_REGION": "eu-west-1"}
+    )
+    assert region.region == "eu-west-1"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://rustfs.test:9000",
+        "rustfs.test:9000",
+        "https://" + "user:pw@rustfs.test:9000",
+        "https://rustfs.test:9000/prefix",
+        "https://rustfs.test:9000?x=1",
+        "https://rustfs.test:9000#frag",
+        "https://",
+        "https://rustfs.test:99999",
+        "https://rustfs.test:9000/?",
+        "https://rustfs .test:9000",
+        "https://rustfs.test:9000\n",
+    ],
+)
+def test_unsafe_endpoints_are_rejected(environ: dict[str, str], endpoint: str) -> None:
+    with pytest.raises(BackupConfigError) as caught:
+        backup.BackupConfig.from_environment(
+            {**environ, "DB_BACKUP_S3_ENDPOINT": endpoint}
+        )
+    assert "pw" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    ["ab", "UPPER-case", "has_underscore", "a..b", "10.0.0.1", "-lead", "x" * 64],
+)
+def test_invalid_bucket_names_are_rejected(
+    environ: dict[str, str], bucket: str
+) -> None:
+    with pytest.raises(BackupConfigError, match="DB_BACKUP_BUCKET"):
+        backup.BackupConfig.from_environment({**environ, "DB_BACKUP_BUCKET": bucket})
+
+
+def test_scratch_and_ca_bundle_paths_are_validated(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    for name, value in (
+        ("DB_BACKUP_SCRATCH_DIR", "relative/dir"),
+        ("DB_BACKUP_SCRATCH_DIR", str(tmp_path / "absent")),
+        ("DB_BACKUP_SCRATCH_DIR", str(tmp_path / "ca.pem")),
+        ("AWS_CA_BUNDLE", "relative.pem"),
+        ("AWS_CA_BUNDLE", str(tmp_path / "absent.pem")),
+    ):
+        with pytest.raises(BackupConfigError, match=name):
+            backup.BackupConfig.from_environment({**environ, name: value})
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_read_only_scratch_directory_is_rejected(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+    with pytest.raises(BackupConfigError, match="writable"):
+        backup.BackupConfig.from_environment(
+            {**environ, "DB_BACKUP_SCRATCH_DIR": str(locked)}
+        )
+
+
+def test_missing_config_refuses(
+    migrated_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pending_revision(tmp_path, monkeypatch, "CREATE TABLE public.never_made (id int)")
+    _apply_environment(monkeypatch, migrated_db.owner)
+    before = _stored_revision(migrated_db.owner)
+
+    assert cli.main(["upgrade", "--lock-timeout", "30"]) == 1
+
+    assert _stored_revision(migrated_db.owner) == before
+    assert scalar(migrated_db.owner, "SELECT to_regclass('public.never_made')") is None
+    assert "DB_BACKUP_S3_ENDPOINT" in capsys.readouterr().err
+
+
+def test_no_backup_env_needed_when_not_pending(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _apply_environment(monkeypatch, fresh_db.owner)
+
+    assert cli.main(["upgrade", "--lock-timeout", "60"]) == 0
+    assert "fresh install; no backup" in capsys.readouterr().out
+    assert cli.main(["upgrade", "--lock-timeout", "60"]) == 0
+    assert "up to date" in capsys.readouterr().out
+
+
+def test_the_lazy_hook_builds_nothing_until_a_backup_is_needed() -> None:
+    built: list[str] = []
+
+    class Inner:
+        def before_upgrade(self, from_rev: str, to_rev: str) -> None:
+            built.append(f"{from_rev}>{to_rev}")
+
+    def factory() -> Inner:
+        built.append("factory")
+        return Inner()
+
+    hook = LazyBackupHook(factory)
+    assert built == []
+    hook.before_upgrade("a", "b")
+    assert built == ["factory", "a>b"]
+
+
+# --- the S3 writer -----------------------------------------------------------
+
+
+def test_the_s3_client_is_path_style_with_explicit_credentials_and_verified_tls(
+    environ: dict[str, str],
+) -> None:
+    config = backup_config(environ)
+    client = backup.build_s3_client(config)
+    meta = client.meta
+    assert meta.endpoint_url == "https://rustfs.test:9000"
+    assert meta.config.s3["addressing_style"] == "path"
+    assert meta.config.request_checksum_calculation == "when_required"
+    assert meta.config.response_checksum_validation == "when_required"
+    assert client._request_signer._credentials.access_key == "writer-key"
+    assert client._endpoint.http_session._verify == environ["AWS_CA_BUNDLE"]
+
+
+def _plain_and_digests(tmp_path: Path) -> tuple[Path, str, str, str]:
+    path = tmp_path / "x.dump.age"
+    path.write_bytes(b"ciphertext bytes")
+    digests = backup_crypto.digest_file(path)
+    expected = base64.b64encode(bytes.fromhex(digests.sha256_hex)).decode()
+    return path, digests.sha256_hex, digests.md5_b64, expected
+
+
+def test_put_sends_one_put_object_with_both_digests_and_accepts_the_echo(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(backup_config(environ), client=client)
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "put_object",
+            {"ChecksumSHA256": expected, "ETag": '"abc"'},
+            {
+                "Bucket": "platform-db-backups",
+                "Key": "db/a_to_b/k.dump.age",
+                "Body": ANY,
+                "ContentLength": path.stat().st_size,
+                "ContentMD5": md5_b64,
+                "ChecksumSHA256": expected,
+            },
+        )
+        writer.put(path, "db/a_to_b/k.dump.age", sha_hex, md5_b64)
+        stubber.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("echo", [None, "AAAA", ""])
+def test_a_missing_or_different_echoed_checksum_is_an_upload_error(
+    environ: dict[str, str], tmp_path: Path, echo: str | None
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(backup_config(environ), client=client)
+    response: dict[str, Any] = {"ETag": '"abc"'}
+    if echo is not None:
+        response["ChecksumSHA256"] = echo
+    with Stubber(client) as stubber:
+        stubber.add_response("put_object", response)
+        with pytest.raises(BackupUploadError, match="not confirmed"):
+            writer.put(path, "k.dump.age", sha_hex, md5_b64)
+
+
+def test_a_server_refusal_and_a_network_failure_are_upload_errors(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(backup_config(environ), client=client)
+    with Stubber(client) as stubber:
+        stubber.add_client_error("put_object", "BadDigest", http_status_code=400)
+        with pytest.raises(BackupUploadError, match="BadDigest"):
+            writer.put(path, "k.dump.age", sha_hex, md5_b64)
+
+    class Broken:
+        def put_object(self, **_: Any) -> None:
+            raise EndpointConnectionError(endpoint_url="https://rustfs.test:9000")
+
+    with pytest.raises(BackupUploadError, match="EndpointConnectionError"):
+        backup.S3ObjectWriter(backup_config(environ), client=Broken()).put(
+            path, "k.dump.age", sha_hex, md5_b64
+        )
+
+
+def test_the_writer_only_ever_calls_put_object(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
+    calls: list[str] = []
+
+    class Recording:
+        def put_object(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append("put_object")
+            assert kwargs["Body"].read() == b"ciphertext bytes"
+            return {
+                "ResponseMetadata": {"HTTPStatusCode": 200},
+                "ChecksumSHA256": expected,
+            }
+
+        def __getattr__(self, name: str) -> Any:
+            calls.append(name)
+            raise AssertionError(f"unexpected client call {name}")
+
+    backup.S3ObjectWriter(backup_config(environ), client=Recording()).put(
+        path, "k.dump.age", sha_hex, md5_b64
+    )
+    assert calls == ["put_object"]
+
+
+def test_dumps_above_the_single_request_limit_are_refused(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    monkeypatch.setattr(backup, "MAX_SINGLE_PUT_BYTES", 4)
+
+    class Never:
+        def put_object(self, **_: Any) -> None:
+            raise AssertionError("must not upload")
+
+    with pytest.raises(BackupUploadError, match="single-request"):
+        backup.S3ObjectWriter(backup_config(environ), client=Never()).put(
+            path, "k.dump.age", sha_hex, md5_b64
+        )
+
+
+def test_the_backup_module_never_uses_managed_transfers_or_listing() -> None:
+    source = Path(backup.__file__).read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("#")
+    )
+    for forbidden in (
+        "upload_file",
+        "upload_fileobj",
+        "head_bucket",
+        "list_objects",
+        "get_object",
+        "verify=False",
+        "set_stream_logger",
+        "os.environ[",
+    ):
+        assert forbidden not in code, forbidden
+
+
+# --- client/server preflight -------------------------------------------------
+
+
+def test_an_older_pg_dump_than_the_server_is_refused(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def older(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if argv[1:] == ["--version"]:
+            return _completed(argv, stdout="pg_dump (PostgreSQL) 17.6\n")
+        return None
+
+    spy = _spy(monkeypatch, override=older)
+    writer = MemoryWriter()
+    with pytest.raises(BackupPreflightError, match="older than server 18"):
+        _hook(environ, writer).before_upgrade("a", "b")
+    assert spy.tool_calls("pg_dump") == [[spy.calls[0][0][0], "--version"]]
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+@pytest.mark.parametrize("database", ["a/b", "..", "a..b", "-x", "", "x" * 64])
+def test_a_database_name_that_is_not_key_safe_is_refused(
+    environ: dict[str, str], database: str
+) -> None:
+    writer = MemoryWriter()
+    with pytest.raises(BackupNotConfigured) as caught:
+        _hook({**environ, "PGDATABASE": database}, writer).before_upgrade("a", "b")
+    assert caught.value.variable == "PGDATABASE"
+    assert database not in str(caught.value) or database == ""
+    assert writer.puts == []
+
+
+def test_a_plain_database_name_is_accepted(environ: dict[str, str]) -> None:
+    writer = MemoryWriter()
+    env = {**environ, "PGDATABASE": environ["PGDATABASE"]}
+    _hook(env, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts[0].key.startswith(f"{environ['PGDATABASE']}/")
+
+
+def test_a_missing_pg_dump_is_a_preflight_error(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    broken = {**environ, "PATH": str(tmp_path / "nowhere")}
+    with pytest.raises(BackupPreflightError, match="pg_dump was not found"):
+        _hook(broken).before_upgrade("a", "b")
+
+
+# --- dump, verification, encryption, upload ----------------------------------
+
+
+def _seed(env: Mapping[str, str]) -> None:
+    with connect(env) as connection:
+        run_sql(connection, "CREATE TABLE public.seed_rows (id int, note text)")
+        run_sql(
+            connection, "INSERT INTO public.seed_rows VALUES (1, 'one'), (2, 'two')"
+        )
+
+
+def _decrypt(data: bytes, identity: Identity) -> bytes:
+    return decrypt(data, identity)
+
+
+def test_the_dump_is_verified_encrypted_and_uploaded(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    identity: Identity,
+    pg_server: PgServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed(migrated_db.owner)
+    spy = _spy(monkeypatch)
+    writer = MemoryWriter()
+    head = packaged_head()
+
+    receipt = _hook(environ, writer).before_upgrade(head, _NEXT_REVISION)
+
+    (put,) = writer.puts
+    assert put.key.startswith(f"{migrated_db.database}/{head}_to_{_NEXT_REVISION}/")
+    assert put.key.endswith(".dump.age")
+    assert re.search(r"/\d{8}T\d{6}Z-[0-9a-f]{12}\.dump\.age$", put.key)
+    assert put.data.startswith(AGE_HEADER)
+    assert b"PGDMP" not in put.data
+
+    plain = _decrypt(put.data, identity)
+    assert plain.startswith(b"PGDMP")
+    assert hashlib.sha256(plain).hexdigest() == receipt.plain_sha256
+    assert (
+        hashlib.sha256(put.data).hexdigest() == receipt.cipher_sha256 == put.sha256_hex
+    )
+    assert receipt.key == put.key
+    assert receipt.recipient_fingerprints == (
+        backup_crypto.recipient_fingerprint(str(identity.to_public())),
+    )
+    with pytest.raises(DecryptError):
+        _decrypt(put.data, new_identity())
+
+    dump_path = tmp_path / "check.dump"
+    dump_path.write_bytes(plain)
+    listing = subprocess.run(
+        [str(pg_server.bin_dir / "pg_restore"), "--list", str(dump_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "TABLE public alembic_version" in listing.stdout
+    assert "TABLE public seed_rows" in listing.stdout
+
+    assert spy.dump_modes == [0o600]
+    assert [p.name for p in _scratch(environ).iterdir()] == ["receipt.json"]
+
+
+def test_subprocess_calls_use_an_absolute_tool_a_list_argv_and_a_clean_environment(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = _spy(monkeypatch)
+    noisy = {**environ, "AWS_SECRET_ACCESS_KEY": "writer-secret", "HOME": "/home/x"}
+    _hook(noisy).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    assert len(spy.tool_calls("pg_dump")) == 2  # --version, then the dump
+    assert len(spy.tool_calls("pg_restore")) == 1
+    for argv, kwargs in spy.calls:
+        assert isinstance(argv, list)
+        assert Path(argv[0]).is_absolute()
+        assert SENTINEL not in " ".join(argv)
+        assert not kwargs.get("shell", False)
+        assert kwargs["umask"] == 0o077
+        env = kwargs["env"]
+        assert all(name == "PATH" or name.startswith("PG") for name in env)
+        assert env["PGPASSWORD"] == SENTINEL
+        assert "AWS_SECRET_ACCESS_KEY" not in env
+        assert "DB_BACKUP_BUCKET" not in env
+    (dump_argv,) = [a for a in spy.tool_calls("pg_dump") if a[1:2] != ["--version"]]
+    assert "--format=custom" in dump_argv
+    assert "--schema=public" in dump_argv
+    assert "--compress=zstd:3" in dump_argv
+    assert dump_argv.count("--schema=public") == 1
+    assert not any(arg.startswith(("--exclude", "--dbname", "-d")) for arg in dump_argv)
+
+
+def test_a_non_local_host_defaults_to_verify_full_for_the_child_processes() -> None:
+    env = backup.child_environment(
+        {"PATH": "/bin", "PGHOST": "db.internal", "PGUSER": "platform", "HOME": "/x"}
+    )
+    assert env == {
+        "PATH": "/bin",
+        "PGHOST": "db.internal",
+        "PGUSER": "platform",
+        "PGSSLMODE": "verify-full",
+    }
+    local = backup.child_environment({"PGHOST": "127.0.0.1"})
+    assert "PGSSLMODE" not in local
+    explicit = backup.child_environment(
+        {"PGHOST": "db.internal", "PGSSLMODE": "require"}
+    )
+    assert explicit["PGSSLMODE"] == "require"
+
+
+def test_two_consecutive_backups_use_distinct_keys(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter()
+    hook = _hook(environ, writer)
+    first = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    second = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert first.key != second.key
+    assert [put.key for put in writer.puts] == [first.key, second.key]
+    assert first.cipher_sha256 != second.cipher_sha256
+
+
+def test_content_md5_matches_the_uploaded_bytes(environ: dict[str, str]) -> None:
+    writer = MemoryWriter()
+    _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    (put,) = writer.puts
+    expected = hashlib.md5(put.data, usedforsecurity=False).digest()
+    assert put.md5_b64 == base64.b64encode(expected).decode()
+
+
+def test_stale_run_directories_are_removed_before_dumping(
+    environ: dict[str, str],
+) -> None:
+    scratch = _scratch(environ)
+    stale = scratch / ("backup-" + "a" * 32)
+    stale.mkdir(mode=0o700)
+    (stale / "platform.dump").write_bytes(b"PGDMP leftover plaintext")
+    bystander = scratch / "keep.txt"
+    bystander.write_text("not ours", encoding="utf-8")
+
+    _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    assert not stale.exists()
+    assert bystander.read_text(encoding="utf-8") == "not ours"
+    assert sorted(p.name for p in scratch.iterdir()) == ["keep.txt", "receipt.json"]
+
+
+def test_a_failed_listing_encrypts_and_uploads_nothing(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def bad_listing(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if "--list" in argv:
+            return _completed(argv, returncode=1, stderr="pg_restore: error: corrupt")
+        return None
+
+    _spy(monkeypatch, override=bad_listing)
+
+    def never(*_: object, **__: object) -> str:
+        raise AssertionError("a dump that failed --list must never be encrypted")
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", never)
+    writer = MemoryWriter()
+    with pytest.raises(BackupVerificationError, match="corrupt"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_toc_without_alembic_version_is_refused(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def empty_toc(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if "--list" in argv:
+            return _completed(argv, stdout=";\n; Archive created\n")
+        return None
+
+    _spy(monkeypatch, override=empty_toc)
+    writer = MemoryWriter()
+    with pytest.raises(BackupVerificationError, match="alembic_version"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_failed_pg_dump_reports_one_line_and_leaves_no_files(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if any(a.startswith("--file=") for a in argv):
+            return _completed(argv, returncode=1, stderr="pg_dump: error: boom\nmore\n")
+        return None
+
+    _spy(monkeypatch, override=failing)
+    with pytest.raises(BackupVerificationError, match="exited 1: pg_dump: error: boom"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_client_without_zstd_falls_back_to_default_compression(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[list[str]] = []
+
+    def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if "--compress=zstd:3" in argv:
+            attempts.append(argv)
+            return _completed(
+                argv,
+                returncode=1,
+                stderr="pg_dump: error: compression ZSTD unsupported",
+            )
+        return None
+
+    spy = _spy(monkeypatch, override=no_zstd)
+    writer = MemoryWriter()
+    _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(attempts) == 1
+    assert len(writer.puts) == 1
+    final = [a for a in spy.tool_calls("pg_dump") if a[1:2] != ["--version"]][-1]
+    assert not any(arg.startswith("--compress") for arg in final)
+    assert "--schema=public" in final
+
+
+def test_an_expired_dump_budget_is_a_timeout_error_before_any_upload(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if any(a.startswith("--file=") for a in argv):
+            raise subprocess.TimeoutExpired(argv, 1)
+        return None
+
+    spy = _spy(monkeypatch, override=slow)
+    writer = MemoryWriter()
+    hook = backup.PgDumpBackup(
+        backup_config(environ), writer=writer, environ=environ, dump_timeout_s=7
+    )
+    with pytest.raises(BackupTimeoutError, match="7 second"):
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+    assert all(0 < kwargs["timeout"] <= 7 for _, kwargs in spy.calls)
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_writer_that_raises_leaves_the_scratch_directory_empty(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter(raises=BackupUploadError("refused"))
+    with pytest.raises(BackupUploadError, match="refused"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_the_stock_age_cli_decrypts_the_upload(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    age = shutil.which("age")
+    if age is None:
+        pytest.skip("the stock age CLI is not installed")
+    identity_file = tmp_path / "key.txt"
+    identity = new_identity()
+    identity_file.write_text(str(identity) + "\n", encoding="utf-8")
+    writer = MemoryWriter()
+    env = {**environ, "DB_BACKUP_AGE_RECIPIENTS": str(identity.to_public())}
+    receipt = _hook(env, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    cipher = tmp_path / "x.dump.age"
+    cipher.write_bytes(writer.puts[0].data)
+    out = tmp_path / "restore.dump"
+    subprocess.run(
+        [age, "-d", "-i", str(identity_file), "-o", str(out), str(cipher)], check=True
+    )
+    assert hashlib.sha256(out.read_bytes()).hexdigest() == receipt.plain_sha256
+
+
+# --- dump scope guard ---------------------------------------------------------
+
+_OUTSIDE_PUBLIC_SQL = """
+SELECT kind, name FROM (
+  SELECT 'relation' AS kind, n.nspname || '.' || c.relname AS name, c.oid AS oid,
+         'pg_class' AS cat
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relowner = 'platform'::regrole
+  UNION ALL
+  SELECT 'function', n.nspname || '.' || p.proname, p.oid, 'pg_proc'
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE p.proowner = 'platform'::regrole
+  UNION ALL
+  SELECT 'type', n.nspname || '.' || t.typname, t.oid, 'pg_type'
+  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+  WHERE t.typowner = 'platform'::regrole
+) AS owned
+WHERE split_part(name, '.', 1) <> 'public'
+  AND left(split_part(name, '.', 1), 3) <> 'pg_'
+  AND split_part(name, '.', 1) <> 'information_schema'
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_depend d
+    WHERE d.classid = owned.cat::regclass AND d.objid = owned.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'schema', nspname FROM pg_namespace
+WHERE nspowner = 'platform'::regrole AND nspname <> 'public'
+  AND left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
+ORDER BY 1, 2
+"""
+
+
+def _outside_public(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    with connect(env) as connection:
+        return [
+            (r[0], r[1]) for r in run_sql(connection, _OUTSIDE_PUBLIC_SQL).fetchall()
+        ]
+
+
+def test_the_head_schema_keeps_every_platform_object_inside_public(
+    migrated_db: DbEnv,
+) -> None:
+    assert _outside_public(migrated_db.owner) == []
+    assert (
+        scalar(migrated_db.owner, "SELECT count(*) FROM pg_largeobject_metadata") == 0
+    )
+
+
+def test_the_outside_public_guard_detects_a_stray_schema_object(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        run_sql(connection, "CREATE SCHEMA stray")
+        run_sql(connection, "CREATE TABLE stray.leak (id int)")
+    found = _outside_public(migrated_db.owner)
+    assert ("relation", "stray.leak") in found
+    assert ("schema", "stray") in found
+
+
+# --- through the CLI -----------------------------------------------------------
+
+
+def test_upgrade_through_the_cli_backs_up_before_applying_the_revision(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    identity: Identity,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pending_revision(tmp_path, monkeypatch, "CREATE TABLE public.after_dump (id int)")
+    _apply_environment(monkeypatch, environ)
+    writer = MemoryWriter()
+    _use_writer(monkeypatch, writer)
+    head = packaged_head()
+
+    assert cli.main(["upgrade", "--lock-timeout", "60"]) == 0
+
+    assert _stored_revision(migrated_db.owner) == _NEXT_REVISION
+    (put,) = writer.puts
+    plain = _decrypt(put.data, identity)
+    assert b"after_dump" not in plain
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        f"backup s3://platform-db-backups/{put.key} "
+        f"sha256(cipher)={put.sha256_hex} "
+        f"sha256(plain)={hashlib.sha256(plain).hexdigest()}"
+    )
+    assert lines[1] == f"outcome=UPGRADED from={head} to={_NEXT_REVISION}"
+    assert lines[2] == (
+        f"migrated {head} -> {_NEXT_REVISION}; "
+        f"backup s3://platform-db-backups/{put.key} "
+        f"sha256(cipher)={put.sha256_hex} "
+        f"sha256(plain)={hashlib.sha256(plain).hexdigest()}"
+    )
+    assert SENTINEL not in "\n".join(lines)
+
+
+def test_a_checksum_mismatch_aborts_the_migration_with_exit_one(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pending_revision(tmp_path, monkeypatch, "CREATE TABLE public.never_made (id int)")
+    _apply_environment(monkeypatch, environ)
+    _use_writer(monkeypatch, RejectingWriter())
+    before = _stored_revision(migrated_db.owner)
+
+    assert cli.main(["upgrade", "--lock-timeout", "60"]) == 1
+
+    assert _stored_revision(migrated_db.owner) == before
+    assert scalar(migrated_db.owner, "SELECT to_regclass('public.never_made')") is None
+    assert "BackupUploadError" in capsys.readouterr().err
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_real_s3_writer_with_a_mismatched_echo_aborts_the_migration(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pending_revision(tmp_path, monkeypatch, "CREATE TABLE public.never_made (id int)")
+    _apply_environment(monkeypatch, environ)
+    client = backup.build_s3_client(backup_config(environ))
+    stubber = Stubber(client)
+    for _ in range(backup.UPLOAD_ATTEMPTS):
+        stubber.add_response("put_object", {"ChecksumSHA256": "AAAA", "ETag": '"abc"'})
+    stubber.activate()
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+
+    def stubbed_client(
+        _config: backup.BackupConfig, *, timeout_s: float | None = None
+    ) -> Any:
+        return client
+
+    monkeypatch.setattr(backup, "build_s3_client", stubbed_client)
+    before = _stored_revision(migrated_db.owner)
+
+    assert cli.main(["upgrade", "--lock-timeout", "60"]) == 1
+
+    stubber.assert_no_pending_responses()
+    assert _stored_revision(migrated_db.owner) == before
+    assert scalar(migrated_db.owner, "SELECT to_regclass('public.never_made')") is None
+    assert "not confirmed" in capsys.readouterr().err
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_relative_tool_path_is_refused(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    def relative(*_args: object, **_kwargs: object) -> str:
+        return "bin/pg_dump"
+
+    monkeypatch.setattr(backup.shutil, "which", relative)
+    with pytest.raises(BackupPreflightError, match="relative path"):
+        _hook(environ).before_upgrade("a", "b")
+
+
+def test_the_dump_timeout_flag_reaches_pg_dump_and_aborts_before_ddl(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pending_revision(tmp_path, monkeypatch, "CREATE TABLE public.never_made (id int)")
+    _apply_environment(monkeypatch, environ)
+    _use_writer(monkeypatch, MemoryWriter())
+
+    def slow(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if any(a.startswith("--file=") for a in argv):
+            raise subprocess.TimeoutExpired(argv, 3)
+        return None
+
+    spy = _spy(monkeypatch, override=slow)
+    before = _stored_revision(migrated_db.owner)
+
+    code = cli.main(["upgrade", "--lock-timeout", "60", "--dump-timeout", "3"])
+
+    assert code == 1
+    assert _stored_revision(migrated_db.owner) == before
+    assert "BackupTimeoutError" in capsys.readouterr().err
+    assert all(0 < kwargs["timeout"] <= 3.0 for _, kwargs in spy.calls)
+
+
+def test_run_backup_selftest_uploads_one_dump_labelled_current_to_current(
+    environ: dict[str, str],
+    migrated_db: DbEnv,
+    identity: Identity,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    writer = MemoryWriter()
+    head = packaged_head()
+
+    receipt = backup.run_backup_selftest(environ, writer=writer)
+
+    (put,) = writer.puts
+    assert put.key == receipt.key
+    assert f"/{head}_to_{head}/" in put.key
+    out = capsys.readouterr().out
+    assert receipt.key in out
+    assert receipt.cipher_sha256 in out
+    assert receipt.plain_sha256 in out
+    assert _decrypt(put.data, identity).startswith(b"PGDMP")
+
+
+def test_run_backup_selftest_takes_a_new_dump_even_when_receipts_are_reused(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter()
+    first = backup.run_backup_selftest(_reusing(environ), writer=writer)
+    second = backup.run_backup_selftest(_reusing(environ), writer=writer)
+    assert [put.key for put in writer.puts] == [first.key, second.key]
+
+
+def test_run_backup_selftest_refuses_an_unmigrated_database(
+    tmp_path: Path, fresh_db: DbEnv, pg_server: PgServer, identity: Identity
+) -> None:
+    env = backup_environment(
+        tmp_path, [str(identity.to_public())], fresh_db.owner, pg_server.bin_dir
+    )
+    with pytest.raises(BackupPreflightError, match="alembic_version"):
+        backup.run_backup_selftest(env, writer=MemoryWriter())
+
+
+# --- plaintext lifetime, key shape, limits, summary lines ---------------------
+
+
+def test_the_plaintext_is_gone_before_the_upload_begins(
+    environ: dict[str, str],
+) -> None:
+    seen: list[list[str]] = []
+
+    writer = MemoryWriter()
+
+    class Inspecting:
+        def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+            seen.append(sorted(entry.name for entry in path.parent.iterdir()))
+            writer.put(path, key, sha256_hex, md5_b64)
+
+    hook = backup.PgDumpBackup(
+        backup_config(environ), writer=Inspecting(), environ=environ
+    )
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    assert seen == [["platform.dump.age"]]
+    assert len(writer.puts) == 1
+
+
+def test_the_plaintext_is_removed_when_encryption_raises(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dirs: list[Path] = []
+
+    def failing(plain: Path, cipher: Path, recipients: tuple[str, ...]) -> str:
+        assert plain.read_bytes().startswith(b"PGDMP")
+        run_dirs.append(plain.parent)
+        cipher.write_bytes(b"partial")
+        raise RuntimeError("encryption failed")
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", failing)
+    writer = MemoryWriter()
+
+    with pytest.raises(RuntimeError, match="encryption failed"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    (run_dir,) = run_dirs
+    assert not run_dir.exists()
+    assert list(_scratch(environ).iterdir()) == []
+    assert writer.puts == []
+
+
+def test_the_upload_key_has_the_documented_shape(
+    environ: dict[str, str], migrated_db: DbEnv
+) -> None:
+    writer = MemoryWriter()
+    head = packaged_head()
+    moment = datetime(2026, 12, 22, 15, 4, 5, tzinfo=UTC)
+    hook = backup.PgDumpBackup(
+        backup_config(environ),
+        writer=writer,
+        environ=environ,
+        clock=lambda: moment,
+    )
+
+    receipt = hook.before_upgrade(head, _NEXT_REVISION)
+
+    pattern = (
+        rf"{re.escape(migrated_db.database)}/{re.escape(head)}_to_"
+        rf"{re.escape(_NEXT_REVISION)}/20261222T150405Z-"
+        rf"{receipt.cipher_sha256[:12]}\.dump\.age"
+    )
+    assert re.fullmatch(pattern, receipt.key)
+    assert ".." not in receipt.key.split("/")
+    assert receipt.key.count("/") == 2
+
+
+def test_a_dump_exactly_at_the_single_request_limit_is_uploaded(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
+    monkeypatch.setattr(backup, "MAX_SINGLE_PUT_BYTES", path.stat().st_size)
+    sent: list[int] = []
+
+    class Accepting:
+        def put_object(self, **kwargs: Any) -> dict[str, Any]:
+            sent.append(kwargs["ContentLength"])
+            return {"ChecksumSHA256": expected}
+
+    backup.S3ObjectWriter(backup_config(environ), client=Accepting()).put(
+        path, "k.dump.age", sha_hex, md5_b64
+    )
+    assert sent == [path.stat().st_size]
+
+
+def test_the_single_request_limit_is_five_gibibytes() -> None:
+    assert backup.MAX_SINGLE_PUT_BYTES == 5 * 1024**3
+
+
+def test_an_empty_region_falls_back_to_the_default(environ: dict[str, str]) -> None:
+    config = backup.BackupConfig.from_environment({**environ, "AWS_REGION": ""})
+    assert config.region == "us-east-1"
+
+
+def _receipt() -> backup_types.BackupReceipt:
+    return backup_types.BackupReceipt(
+        key="db/a_to_b/stamp-abc.dump.age",
+        cipher_sha256="c" * 64,
+        plain_sha256="p" * 64,
+        recipient_fingerprints=("fp",),
+    )
+
+
+def test_the_summary_line_for_each_upgrade_outcome() -> None:
+    fresh = migrate.UpgradeResult(migrate.UpgradeOutcome.FRESH_INSTALL, None, "b")
+    current = migrate.UpgradeResult(migrate.UpgradeOutcome.UP_TO_DATE, "b", "b")
+    upgraded = migrate.UpgradeResult(
+        migrate.UpgradeOutcome.UPGRADED, "a", "b", _receipt()
+    )
+    unreceipted = migrate.UpgradeResult(migrate.UpgradeOutcome.UPGRADED, "a", "b")
+
+    assert cli._summary(fresh, None) == "fresh install; no backup"
+    assert cli._summary(current, None) == "up to date"
+    assert cli._summary(upgraded, "bkt") == (
+        "migrated a -> b; backup s3://bkt/db/a_to_b/stamp-abc.dump.age "
+        f"sha256(cipher)={'c' * 64} sha256(plain)={'p' * 64}"
+    )
+    assert cli._summary(unreceipted, None) == "migrated a -> b; no backup receipt"
+    assert cli._summary(upgraded, None) == "migrated a -> b; no backup receipt"
+
+
+# --- one budget, scratch preflight, pod receipt ------------------------------
+
+
+def _no_sleep(seconds: float) -> None:
+    return None
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _timeouts(spy: RunSpy) -> list[float]:
+    return [kwargs["timeout"] for _, kwargs in spy.calls]
+
+
+def _budget_hook(
+    environ: Mapping[str, str], writer: Any, budget: float
+) -> backup.PgDumpBackup:
+    return backup.PgDumpBackup(
+        backup_config(environ), writer=writer, environ=environ, dump_timeout_s=budget
+    )
+
+
+def test_one_deadline_covers_every_step_and_each_process_gets_the_remainder(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+
+    def slow(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if any(a.startswith("--file=") for a in argv) or "--list" in argv:
+            clock.advance(100)
+        return None
+
+    spy = _spy(monkeypatch, override=slow)
+    writer = MemoryWriter()
+    with pytest.raises(BackupTimeoutError, match="budget exhausted"):
+        _budget_hook(environ, writer, 150).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert _timeouts(spy) == [150, 150, 50]
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+class _TimedWriter:
+    """Each attempt spends ``cost`` seconds of the shared clock and then fails.
+
+    With ``stall_bounded`` an attempt never spends more than its stall bound, as
+    a client whose socket timeout is that bound. The first ``succeed_after``
+    attempts fail; later ones store the object.
+    """
+
+    def __init__(
+        self,
+        clock: _Clock,
+        cost: float,
+        *,
+        stall_bounded: bool = False,
+        succeed_after: int | None = None,
+    ) -> None:
+        self.clock = clock
+        self.cost = cost
+        self.stall_bounded = stall_bounded
+        self.succeed_after = succeed_after
+        self.timeouts: list[float] = []
+        self.stalls: list[float] = []
+
+    def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        raise AssertionError("a budgeted writer must be called through put_within")
+
+    def put_within(
+        self,
+        path: Path,
+        key: str,
+        sha256_hex: str,
+        md5_b64: str,
+        *,
+        timeout_s: float,
+        stall_s: float,
+    ) -> None:
+        self.timeouts.append(timeout_s)
+        self.stalls.append(stall_s)
+        if self.succeed_after is not None and len(self.timeouts) > self.succeed_after:
+            return
+        self.clock.advance(min(self.cost, stall_s) if self.stall_bounded else self.cost)
+        raise BackupUploadError("refused")
+
+
+def test_upload_attempts_share_the_remaining_budget_and_stop_when_it_is_spent(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    writer = _TimedWriter(clock, cost=6)
+    with pytest.raises(BackupTimeoutError, match="budget exhausted"):
+        _budget_hook(environ, writer, 10).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert writer.timeouts == [10, 4]
+    assert writer.stalls == [10 / 3, 2]
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_stalled_attempt_gives_up_early_and_leaves_room_for_the_retries(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    # Each failing attempt would stall for 1000 s, but gives up at its stall bound.
+    writer = _TimedWriter(clock, cost=1000, stall_bounded=True, succeed_after=2)
+    receipt = _budget_hook(environ, writer, 30).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert receipt.key.endswith(".dump.age")
+    assert writer.timeouts == [30, 20, 10]
+    assert writer.stalls == [10, 10, 10]
+    assert [entry.name for entry in _scratch(environ).iterdir()] == ["receipt.json"]
+
+
+def test_the_s3_writer_abandons_an_attempt_that_outlasts_the_budget(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    reading = threading.Event()
+    stopped = threading.Event()
+
+    class Trickling:
+        """Accepts the body one byte at a time and never finishes."""
+
+        def put_object(self, **kwargs: Any) -> None:
+            body = kwargs["Body"]
+            try:
+                while True:
+                    body.read(1)
+                    reading.set()
+                    time.sleep(0.01)
+            finally:
+                stopped.set()
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=Trickling())
+    with pytest.raises(BackupTimeoutError, match="did not finish"):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=0.3, stall_s=0.1
+        )
+    assert reading.is_set()
+    # The abandoned attempt stops at its next read of the file.
+    assert stopped.wait(timeout=10)
+
+
+def test_a_failure_inside_the_budget_reaches_the_caller_unchanged(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+
+    class Refusing:
+        def put_object(self, **_: Any) -> None:
+            raise EndpointConnectionError(endpoint_url="https://rustfs.test:9000")
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=Refusing())
+    with pytest.raises(BackupUploadError, match="EndpointConnectionError"):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=30, stall_s=10
+        )
+
+
+class _FlakyWriter:
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+        self.inner = MemoryWriter()
+
+    def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise BackupUploadError("refused")
+        self.inner.put(path, key, sha256_hex, md5_b64)
+
+
+def test_the_upload_is_retried_at_most_three_times(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(backup, "_sleep", sleeps.append)
+    recovering = _FlakyWriter(failures=2)
+    receipt = _budget_hook(environ, recovering, 60).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert recovering.calls == 3
+    assert [put.key for put in recovering.inner.puts] == [receipt.key]
+    assert sleeps == [1.0, 2.0]
+
+    failing = _FlakyWriter(failures=99)
+    with pytest.raises(BackupUploadError, match="refused"):
+        _budget_hook(environ, failing, 60).before_upgrade(
+            packaged_head(), _NEXT_REVISION
+        )
+    assert failing.calls == backup.UPLOAD_ATTEMPTS == 3
+
+
+def test_the_s3_writer_builds_its_client_with_the_stall_bound(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, expected = _plain_and_digests(tmp_path)
+    requested: list[float | None] = []
+
+    class Accepting:
+        def put_object(self, **_: Any) -> dict[str, Any]:
+            return {"ChecksumSHA256": expected}
+
+    def build(_config: backup.BackupConfig, *, timeout_s: float | None = None) -> Any:
+        requested.append(timeout_s)
+        return Accepting()
+
+    monkeypatch.setattr(backup, "build_s3_client", build)
+    backup.S3ObjectWriter(backup_config(environ)).put_within(
+        path, "k.dump.age", sha_hex, md5_b64, timeout_s=12.5, stall_s=4.0
+    )
+    assert requested == [4.0]
+
+    monkeypatch.undo()
+    bounded = backup.build_s3_client(backup_config(environ), timeout_s=5).meta.config
+    assert bounded.read_timeout == 5
+    assert bounded.connect_timeout == 5
+    assert bounded.retries["total_max_attempts"] == 1
+    generous = backup.build_s3_client(backup_config(environ)).meta.config
+    assert generous.read_timeout == 600
+
+
+def test_relations_over_the_scratch_limit_are_refused_before_pg_dump(
+    environ: dict[str, str], migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(migrated_db.owner)
+    spy = _spy(monkeypatch)
+    writer = MemoryWriter()
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": "1"}
+    with pytest.raises(BackupPreflightError, match="dbMigrator.scratchSizeLimit"):
+        _hook(limited, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert [argv[1:] for argv in spy.tool_calls("pg_dump")] == [["--version"]]
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def _fake_large_dump(size: int) -> Callable[[list[str]], Any]:
+    def respond(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        for arg in argv:
+            if arg.startswith("--file="):
+                Path(arg[7:]).write_bytes(b"\0" * size)
+                return _completed(argv)
+        if "--list" in argv:
+            return _completed(argv, stdout="1; 1 1 TABLE public alembic_version x\n")
+        return None
+
+    return respond
+
+
+def test_a_dump_whose_ciphertext_cannot_fit_is_refused_before_encryption(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _spy(monkeypatch, override=_fake_large_dump(1024 * 1024))
+
+    def never(*_: object, **__: object) -> str:
+        raise AssertionError("nothing may be encrypted when it cannot fit")
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", never)
+    writer = MemoryWriter()
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": str(1536 * 1024)}
+    with pytest.raises(BackupPreflightError, match="dbMigrator.scratchSizeLimit"):
+        _hook(limited, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+@pytest.mark.parametrize("room_for_overhead", [False, True])
+def test_the_ciphertext_check_counts_what_encryption_adds(
+    room_for_overhead: bool, environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = 1024 * 1024
+    _spy(monkeypatch, override=_fake_large_dump(dump))
+    recipients = backup_config(environ).recipients
+    needed = dump + backup_crypto.max_cipher_bytes(dump, recipients)
+    assert needed > 2 * dump
+    limit = needed if room_for_overhead else needed - 1
+    limited = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": str(limit)}
+    writer = MemoryWriter()
+    hook = _hook(limited, writer)
+    if room_for_overhead:
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+        assert dump + len(writer.puts[0].data) <= limit
+        return
+    with pytest.raises(BackupPreflightError, match=f"needs {needed} bytes"):
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert writer.puts == []
+
+
+class _Usage:
+    def __init__(self, free: int) -> None:
+        self.free = free
+
+
+def test_without_a_limit_variable_the_free_scratch_space_is_the_limit(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: list[Path] = []
+
+    def tiny(path: Path) -> _Usage:
+        probed.append(Path(path))
+        return _Usage(1)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", tiny)
+    with pytest.raises(BackupPreflightError, match="scratch limit"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert probed == [_scratch(environ)]
+
+    free = iter([10**9, 100])
+
+    def shrinking(path: Path) -> _Usage:
+        return _Usage(next(free))
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", shrinking)
+    _spy(monkeypatch, override=_fake_large_dump(4096))
+    # The free space already excludes the dump, so only the ciphertext must fit.
+    cipher = backup_crypto.max_cipher_bytes(4096, backup_config(environ).recipients)
+    with pytest.raises(BackupPreflightError, match=f"needs {cipher} bytes"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5"])
+def test_an_invalid_scratch_limit_is_a_configuration_error(
+    environ: dict[str, str], value: str
+) -> None:
+    broken = {**environ, "DB_BACKUP_SCRATCH_LIMIT_BYTES": value}
+    with pytest.raises(BackupConfigError, match="DB_BACKUP_SCRATCH_LIMIT_BYTES"):
+        _hook(broken).before_upgrade(packaged_head(), _NEXT_REVISION)
+
+
+def _reusing(environ: Mapping[str, str]) -> dict[str, str]:
+    return {**environ, "DB_BACKUP_REUSE_POD_RECEIPT": "1"}
+
+
+def test_a_receipt_is_kept_in_scratch_with_private_permissions(
+    environ: dict[str, str],
+) -> None:
+    moment = datetime(2026, 12, 22, 15, 4, 5, tzinfo=UTC)
+    hook = backup.PgDumpBackup(
+        backup_config(environ),
+        writer=MemoryWriter(),
+        environ=environ,
+        clock=lambda: moment,
+    )
+    receipt = hook.before_upgrade("a", _NEXT_REVISION)
+    stored_path = _scratch(environ) / "receipt.json"
+    assert stat.S_IMODE(stored_path.stat().st_mode) == 0o600
+    stored = json.loads(stored_path.read_text(encoding="utf-8"))
+    assert stored == {
+        "from_rev": "a",
+        "to_rev": _NEXT_REVISION,
+        "key": receipt.key,
+        "cipher_sha256": receipt.cipher_sha256,
+        "plain_sha256": receipt.plain_sha256,
+        "recipient_fingerprints": list(receipt.recipient_fingerprints),
+        "taken_at": moment.isoformat(),
+    }
+
+
+def test_the_flag_reuses_the_pods_first_backup_for_the_same_target(
+    environ: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    spy = _spy(monkeypatch)
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    first = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    dumps = len(spy.tool_calls("pg_dump"))
+    capsys.readouterr()
+
+    with caplog.at_level(logging.INFO, logger="agent_director_db.backup"):
+        again = hook.before_upgrade("0099_partly_applied", _NEXT_REVISION)
+
+    assert again == first
+    assert len(writer.puts) == 1
+    assert len(spy.tool_calls("pg_dump")) == dumps
+    assert "reusing backup taken at" in caplog.text
+    assert first.key in caplog.text
+    assert first.key in capsys.readouterr().out
+
+
+def test_without_the_flag_or_for_another_target_the_backup_runs_again(
+    environ: dict[str, str],
+) -> None:
+    plain_writer = MemoryWriter()
+    plain = _hook(environ, plain_writer)
+    plain.before_upgrade(packaged_head(), _NEXT_REVISION)
+    plain.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(plain_writer.puts) == 2
+
+    reusing_writer = MemoryWriter()
+    reusing = _hook(_reusing(environ), reusing_writer)
+    reusing.before_upgrade(packaged_head(), "9003_first_target")
+    reusing.before_upgrade(packaged_head(), "9002_other_target")
+    assert len(reusing_writer.puts) == 2
+
+
+def test_a_receipt_of_another_database_is_not_reused(environ: dict[str, str]) -> None:
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    path = _scratch(environ) / "receipt.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    database, rest = stored["key"].split("/", 1)
+    stored["key"] = f"{database}_other/{rest}"
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    receipt = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+
+    assert len(writer.puts) == 2
+    assert receipt.key.startswith(f"{database}/")
+
+
+def test_an_unreadable_receipt_is_ignored(environ: dict[str, str]) -> None:
+    (_scratch(environ) / "receipt.json").write_text("{not json", encoding="utf-8")
+    writer = MemoryWriter()
+    _hook(_reusing(environ), writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(writer.puts) == 1
+
+
+def test_stale_run_cleanup_keeps_the_receipt(environ: dict[str, str]) -> None:
+    scratch = _scratch(environ)
+    (scratch / "receipt.json").write_text("{}", encoding="utf-8")
+    stale = scratch / ("backup-" + "b" * 32)
+    stale.mkdir(mode=0o700)
+    _hook(environ)._clear_stale_runs()
+    assert [p.name for p in scratch.iterdir()] == ["receipt.json"]
+
+
+def _killed_run(environ: Mapping[str, str]) -> Path:
+    """The directory a killed run leaves behind, with its plaintext dump."""
+    stale = _scratch(environ) / ("backup-" + "c" * 32)
+    stale.mkdir(mode=0o700)
+    (stale / "platform.dump").write_bytes(b"PGDMP plaintext")
+    return stale
+
+
+def test_a_killed_runs_dump_is_removed_even_when_the_preflight_refuses(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = _killed_run(environ)
+    present: list[bool] = []
+
+    def tiny(path: Path) -> _Usage:
+        present.append(stale.exists())
+        return _Usage(1)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", tiny)
+    with pytest.raises(BackupPreflightError, match="scratch limit"):
+        _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
+    # It is gone before the free space is measured, so it does not count against it.
+    assert present == [False]
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_killed_runs_dump_is_removed_when_an_earlier_receipt_is_reused(
+    environ: dict[str, str],
+) -> None:
+    writer = MemoryWriter()
+    hook = _hook(_reusing(environ), writer)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    stale = _killed_run(environ)
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(writer.puts) == 1
+    assert not stale.exists()
+
+
+def test_the_summary_line_is_printed_and_recorded_right_after_the_upload(
+    environ: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recorded: list[str] = []
+    monkeypatch.setattr(backup, "write_termination_message", recorded.append)
+
+    def fail(*_: object, **__: object) -> None:
+        raise RuntimeError("later step failed")
+
+    monkeypatch.setattr(backup.PgDumpBackup, "_remember", fail)
+    writer = MemoryWriter()
+    with pytest.raises(RuntimeError, match="later step failed"):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    (put,) = writer.puts
+    expected = (
+        f"backup s3://platform-db-backups/{put.key} "
+        f"sha256(cipher)={put.sha256_hex} sha256(plain)="
+    )
+    assert capsys.readouterr().out.startswith(expected)
+    assert len(recorded) == 1
+    assert recorded[0].startswith(expected)
+
+
+def test_a_failed_upload_prints_no_summary_line(
+    environ: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    writer = MemoryWriter(raises=BackupUploadError("refused"))
+    with pytest.raises(BackupUploadError):
+        _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert "backup s3://" not in capsys.readouterr().out
+
+
+def test_the_termination_message_is_appended_and_an_unwritable_path_is_ignored(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "termination-log"
+    termination.write_termination_message("first", log)
+    termination.write_termination_message("second\n", log)
+    assert log.read_text(encoding="utf-8") == "first\nsecond\n"
+    termination.write_termination_message("lost", tmp_path / "missing" / "log")

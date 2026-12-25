@@ -1,4 +1,9 @@
+import json
+import os
 import re
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -117,6 +122,7 @@ def test_repository_inventory_exports_substrate_and_frontend_correctly() -> None
         "path": "images/agent-substrate/Dockerfile",
         "target": "objectstore-plugin",
     }
+    assert images["db-migrator"]["path"] == "images/db-migrator/Dockerfile"
     assert images["frontend"]["path"] == "images/frontend/Dockerfile"
     assert images["frontend"]["target"] in {"runner", "runtime"}
     assert "agent-substrate" not in images
@@ -322,3 +328,247 @@ def test_vikunja_ships_the_licence_it_is_built_under() -> None:
         "COPY --from=builder /build/LICENSE /licenses/vikunja/LICENSE"
         in instructions(final, "COPY")
     )
+
+
+def test_uv_dockerfiles_copy_every_workspace_member() -> None:
+    root = Path(__file__).resolve().parents[2]
+    members = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["uv"]["workspace"]["members"]
+    assert members
+
+    dockerfiles = [
+        path
+        for path in sorted((root / "images").glob("*/Dockerfile"))
+        if "uv sync" in path.read_text(encoding="utf-8")
+    ]
+    assert dockerfiles
+    for dockerfile in dockerfiles:
+        text = dockerfile.read_text(encoding="utf-8")
+        for member in members:
+            copied = re.search(
+                rf"^COPY\s.*\b{re.escape(member)}/pyproject\.toml\b", text, re.MULTILINE
+            )
+            assert copied, f"{dockerfile.relative_to(root)} does not copy {member}"
+
+
+def test_images_never_reference_the_mise_postgresql_test_binaries() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for dockerfile in sorted((root / "images").glob("*/Dockerfile")):
+        text = dockerfile.read_text(encoding="utf-8")
+        assert "postgresql-binaries" not in text, dockerfile
+        assert "theseus-rs" not in text, dockerfile
+
+
+def dockerfile_stages(path: Path) -> list[list[str]]:
+    """Logical instructions of each stage, comments dropped and continuations joined."""
+    stages: list[list[str]] = []
+    pending = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not pending and (not raw.strip() or raw.lstrip().startswith("#")):
+            continue
+        if raw.rstrip().endswith("\\"):
+            pending += raw.rstrip()[:-1] + " "
+            continue
+        line = (pending + raw).strip()
+        pending = ""
+        if line.upper().startswith("FROM "):
+            stages.append([])
+        if stages:
+            stages[-1].append(line)
+    return stages
+
+
+def copy_sources(stage: list[str], *, from_stage: bool) -> set[str]:
+    sources: set[str] = set()
+    for line in stage:
+        if not line.upper().startswith("COPY "):
+            continue
+        args = line.split()[1:]
+        is_from = any(arg.startswith("--from=") for arg in args)
+        if is_from == from_stage:
+            sources.update(arg for arg in args[:-1] if not arg.startswith("--"))
+    return sources
+
+
+def test_db_migrator_image_ships_db_and_contracts_sources_only() -> None:
+    root = Path(__file__).resolve().parents[2]
+    members = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["uv"]["workspace"]["members"]
+    stages = dockerfile_stages(root / "images/db-migrator/Dockerfile")
+    builder, final = stages[0], stages[-1]
+    text = "\n".join(line for stage in stages for line in stage)
+
+    context_sources = {
+        source for stage in stages for source in copy_sources(stage, from_stage=False)
+    }
+    assert context_sources == {
+        "pyproject.toml",
+        "uv.lock",
+        *(f"{member}/pyproject.toml" for member in members),
+        "libs/db/agent_director_db/",
+        "libs/contracts/contracts/",
+        "images/db-migrator/director-db",
+    }
+    assert copy_sources(final, from_stage=True) == {
+        "/pgdg.gpg",
+        "/opt/python",
+        "/app/.venv",
+        "/app/agent_director_db",
+        "/app/contracts",
+    }
+
+    assert any("--package agent-director-db --extra ops" in line for line in builder)
+    assert "agent-director-core" not in text
+    installs = [
+        command.strip()
+        for line in final
+        for command in line.split("&&")
+        if command.strip().startswith("apt-get install")
+    ]
+    assert any('"postgresql-client-18=${PG_CLIENT_VERSION}"' in i for i in installs)
+    assert any('"libpq5=${LIBPQ_VERSION}"' in i for i in installs)
+    assert any('"ca-certificates=${CA_CERTIFICATES_VERSION}"' in i for i in installs)
+    for command in installs:
+        assert not re.search(r"\b(curl|gpg|gnupg)\b", command)
+    assert any("rm -rf /var/lib/apt/lists/*" in line for line in final)
+
+    assert "USER 65532:65532" in final
+    assert 'ENTRYPOINT ["python", "-P", "-m", "agent_director_db.cli"]' in final
+    assert 'CMD ["upgrade"]' in final
+
+    unified_builder = dockerfile_stages(root / "images/unified-api/Dockerfile")[0][0]
+    assert builder[0] == unified_builder
+    assert final[0] == (
+        "FROM debian:trixie-slim@sha256:"
+        "faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979"
+    )
+
+
+DB_MIGRATOR_DOCKERFILE = "images/db-migrator/Dockerfile"
+
+
+def renovate_dependencies(relative: str) -> list[dict[str, str]]:
+    """What the repository's custom regex managers extract from one file."""
+    root = Path(__file__).resolve().parents[2]
+    config = json.loads((root / "renovate.json").read_text(encoding="utf-8"))
+    text = (root / relative).read_text(encoding="utf-8")
+    found: list[dict[str, str]] = []
+    for manager in config["customManagers"]:
+        patterns = [pattern[1:-1] for pattern in manager["managerFilePatterns"]]
+        if not any(re.search(pattern, relative) for pattern in patterns):
+            continue
+        for match_string in manager["matchStrings"]:
+            compiled = re.compile(match_string.replace("(?<", "(?P<"))
+            found.extend(
+                {k: v for k, v in match.groupdict().items() if v is not None}
+                for match in compiled.finditer(text)
+            )
+    return found
+
+
+def test_every_db_migrator_apt_pin_comes_from_an_annotated_arg() -> None:
+    root = Path(__file__).resolve().parents[2]
+    final = dockerfile_stages(root / DB_MIGRATOR_DOCKERFILE)[-1]
+    pinned: dict[str, str] = {}
+    for line in final:
+        for command in line.split("&&"):
+            command = command.strip()
+            if not command.startswith("apt-get install"):
+                continue
+            for token in command.split():
+                token = token.strip('"')
+                if "=" in token and not token.startswith("-"):
+                    package, _, version = token.partition("=")
+                    match = re.fullmatch(r"\$\{([A-Z0-9_]+)\}", version)
+                    assert match, f"{package} is pinned to a literal, not an ARG"
+                    pinned[package] = match.group(1)
+    assert set(pinned) >= {"postgresql-client-18", "libpq5", "ca-certificates"}
+
+    arg_defaults = dict(
+        re.findall(r"^ARG ([A-Z0-9_]+)=(\S+)$", "\n".join(final), re.MULTILINE)
+    )
+    extracted = {
+        dependency["depName"]: dependency
+        for dependency in renovate_dependencies(DB_MIGRATOR_DOCKERFILE)
+        if dependency.get("datasource") == "deb"
+    }
+    for package, arg in pinned.items():
+        assert arg in arg_defaults, f"{package}: no ARG {arg}"
+        assert package in extracted, f"{package}: ARG {arg} has no deb annotation"
+        assert extracted[package]["currentValue"] == arg_defaults[arg]
+        assert extracted[package]["versioning"] == "deb"
+
+
+def test_db_migrator_apt_pins_have_registries_in_renovate() -> None:
+    root = Path(__file__).resolve().parents[2]
+    rules = json.loads((root / "renovate.json").read_text(encoding="utf-8"))[
+        "packageRules"
+    ]
+    for package in ("postgresql-client-18", "libpq5", "ca-certificates"):
+        assert any(
+            "deb" in rule.get("matchDatasources", [])
+            and DB_MIGRATOR_DOCKERFILE in rule.get("matchFileNames", [])
+            and package in rule.get("matchPackageNames", [])
+            and rule.get("registryUrls")
+            for rule in rules
+        ), package
+    pgdg = next(
+        rule
+        for rule in rules
+        if "libpq5" in rule.get("matchPackageNames", [])
+        and DB_MIGRATOR_DOCKERFILE in rule.get("matchFileNames", [])
+    )
+    assert "postgresql-client-18" in pgdg["matchPackageNames"]
+    assert pgdg["groupName"]
+    assert pgdg["allowedVersions"] == "/^18\\./"
+    assert re.search(pgdg["allowedVersions"][1:-1], "18.7-1.pgdg13+5")
+    assert not re.search(pgdg["allowedVersions"][1:-1], "19.0-1.pgdg13+1")
+
+
+def test_db_migrator_ships_a_director_db_wrapper() -> None:
+    root = Path(__file__).resolve().parents[2]
+    wrapper = root / "images/db-migrator/director-db"
+    lines = wrapper.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#!/bin/sh"
+    assert lines[-1] == 'exec /app/.venv/bin/python -P -m agent_director_db.cli "$@"'
+    assert wrapper.stat().st_mode & 0o111 == 0o111
+
+    final = dockerfile_stages(root / DB_MIGRATOR_DOCKERFILE)[-1]
+    assert (
+        "COPY --chmod=0755 images/db-migrator/director-db /usr/local/bin/director-db"
+        in final
+    )
+    assert 'ENTRYPOINT ["python", "-P", "-m", "agent_director_db.cli"]' in final
+    # -P drops the current directory from sys.path, so the packages in /app need PYTHONPATH.
+    assert any(re.search(r"^ENV .*\bPYTHONPATH=/app\b", line) for line in final)
+
+
+def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "images/db-migrator/director-db").read_text(encoding="utf-8")
+    # The image's interpreter lives at a fixed path; run the same line with this one.
+    wrapper = tmp_path / "director-db"
+    wrapper.write_text(
+        text.replace("/app/.venv/bin/python", sys.executable), encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+    shadow = tmp_path / "bundle"
+    shadow.mkdir()
+    (shadow / "argparse.py").write_text(
+        "raise SystemExit('imported from the current directory')\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [str(wrapper), "--help"],
+        cwd=shadow,
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "upgrade" in result.stdout
+    assert "current directory" not in result.stderr

@@ -34,6 +34,7 @@ COPY pyproject.toml uv.lock ./
 COPY apps/core/pyproject.toml ./apps/core/pyproject.toml
 COPY apps/sandbox-exec/pyproject.toml ./apps/sandbox-exec/pyproject.toml
 COPY libs/contracts/pyproject.toml ./libs/contracts/pyproject.toml
+COPY libs/db/pyproject.toml ./libs/db/pyproject.toml
 RUN if [ "$(uname -m)" = "aarch64" ]; then \
       uv sync --locked --python "${PYTHON_VERSION}" --package agent-director-sandbox-exec --no-install-workspace --no-dev --no-install-package robyn && \
       uv pip install --python /app/.venv/bin/python --no-deps /wheels/robyn-*.whl; \

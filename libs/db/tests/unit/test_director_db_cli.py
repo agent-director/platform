@@ -1,0 +1,359 @@
+"""The ``director-db`` console script: exit codes, redaction, and revision creation."""
+
+import os
+import subprocess
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+from _migration_support import DbEnv, connect, packaged_head
+
+from agent_director_db import cli, migrate
+from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
+
+SENTINEL = "s3cr3t@:/%pw"
+DIRECTOR_DB = Path(sys.executable).parent / "director-db"
+
+
+def _run(
+    args: list[str], env: Mapping[str, str] | None, *, timeout: float = 90
+) -> subprocess.CompletedProcess[str]:
+    process_env = {"PATH": os.environ.get("PATH", "")}
+    process_env.update(env or {})
+    return subprocess.run(
+        [str(DIRECTOR_DB), *args],
+        env=process_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _with_sentinel(env: Mapping[str, str]) -> dict[str, str]:
+    return {**env, "PGPASSWORD": SENTINEL}
+
+
+def test_upgrade_current_check_succeed_and_never_print_the_password(
+    fresh_db: DbEnv,
+) -> None:
+    env = _with_sentinel(fresh_db.owner)
+    results = [
+        _run(["upgrade", "--lock-timeout", "30"], env),
+        _run(["current"], env),
+        _run(["check"], env),
+    ]
+    assert [r.returncode for r in results] == [0, 0, 0]
+    assert "outcome=FRESH_INSTALL" in results[0].stdout
+    assert results[1].stdout.strip() == packaged_head()
+    for result in results:
+        assert SENTINEL not in result.stdout + result.stderr
+
+
+def test_second_upgrade_reports_up_to_date(fresh_db: DbEnv) -> None:
+    env = _with_sentinel(fresh_db.owner)
+    assert _run(["upgrade"], env).returncode == 0
+    second = _run(["upgrade"], env)
+    assert second.returncode == 0
+    assert "outcome=UP_TO_DATE" in second.stdout
+
+
+def test_current_and_check_on_an_unmigrated_database(fresh_db: DbEnv) -> None:
+    env = _with_sentinel(fresh_db.owner)
+    current = _run(["current"], env)
+    assert (current.returncode, current.stdout.strip()) == (0, "none")
+    check = _run(["check"], env)
+    assert check.returncode == 1
+    assert "expected" in check.stderr
+
+
+def test_connection_failures_exit_75_without_leaking_the_password(
+    fresh_db: DbEnv,
+) -> None:
+    env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1"}
+    for args in (["current"], ["check"]):
+        result = _run(args, env)
+        assert result.returncode == 75, args
+        assert SENTINEL not in result.stdout + result.stderr
+
+
+def test_an_unreachable_database_exits_75_when_upgrading(fresh_db: DbEnv) -> None:
+    env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1"}
+    result = _run(["upgrade", "--lock-timeout", "1"], env)
+    assert result.returncode == 75
+    assert "database not reachable" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr
+
+
+def test_a_held_migration_lock_exits_75_without_ddl(fresh_db: DbEnv) -> None:
+    with connect(fresh_db.owner) as holder:
+        holder.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        result = _run(
+            ["upgrade", "--lock-timeout", "3"], _with_sentinel(fresh_db.owner)
+        )
+    assert result.returncode == 75
+    assert "waiting for migration lock" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr
+    with connect(fresh_db.owner) as connection:
+        row = connection.execute(
+            "SELECT to_regclass('public.alembic_version')"
+        ).fetchone()
+    assert row == (None,)
+
+
+def test_an_unmanaged_schema_exits_one(fresh_db: DbEnv) -> None:
+    with connect(fresh_db.owner) as connection:
+        connection.execute("CREATE TABLE public.stray (id int)")
+    result = _run(["upgrade", "--lock-timeout", "5"], _with_sentinel(fresh_db.owner))
+    assert result.returncode == 1
+    assert "UnmanagedSchemaError" in result.stderr
+
+
+def test_heads_and_help_open_no_database_connection() -> None:
+    heads = _run(["heads"], {})
+    assert heads.returncode == 0
+    assert heads.stdout.split() == [packaged_head()]
+    helped = _run(["--help"], {})
+    assert helped.returncode == 0
+    assert "usage: director-db" in helped.stdout
+    for command in ("upgrade", "current", "check", "heads", "revision"):
+        assert _run([command, "--help"], {}).returncode == 0
+
+
+def test_the_module_entrypoint_matches_the_console_script() -> None:
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "agent_director_db.cli", "heads"],
+        env={"PATH": os.environ.get("PATH", "")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == packaged_head()
+
+
+# --- revision --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "existing", "expected"),
+    [
+        ("Add users table", ["0001_baseline"], "0002_add_users_table"),
+        ("x", [], "0001_x"),
+        ("!!!", ["0009_a"], "0010_revision"),
+        ("a" * 80, ["0001_a"], "0002_" + "a" * 27),
+    ],
+)
+def test_revision_ids_are_sequential_and_fit_the_version_column(
+    message: str, existing: list[str], expected: str
+) -> None:
+    rev_id = cli.next_revision_id(message, existing)
+    assert rev_id == expected
+    assert len(rev_id) <= 32
+
+
+def test_revision_writes_the_new_head_without_touching_the_package(
+    migrated_db: DbEnv, tmp_path: Path
+) -> None:
+    schema_head = tmp_path / "SCHEMA_HEAD"
+    schema_head.write_text(f"{packaged_head()}\n", encoding="utf-8")
+    package_head_before = migrate.SCHEMA_HEAD_FILE.read_text(encoding="utf-8")
+    versions_before = sorted(p.name for p in migrate.VERSIONS_DIR.iterdir())
+
+    rev_id = cli.create_revision(
+        "add widgets",
+        autogenerate=False,
+        environ=migrated_db.owner,
+        version_path=tmp_path,
+        schema_head_file=schema_head,
+    )
+
+    expected = f"{int(package_head_before.split('_', 1)[0]) + 1:04d}_add_widgets"
+    assert rev_id == expected
+    assert schema_head.read_text(encoding="utf-8") == f"{expected}\n"
+    written = (tmp_path / f"{expected}.py").read_text(encoding="utf-8")
+    assert f"down_revision: str | Sequence[str] | None = {packaged_head()!r}" in written
+    assert (
+        'raise RuntimeError("forward-only: restore from the pre-migration dump")'
+        in written
+    )
+    assert migrate.SCHEMA_HEAD_FILE.read_text(encoding="utf-8") == package_head_before
+    assert sorted(p.name for p in migrate.VERSIONS_DIR.iterdir()) == versions_before
+
+
+def test_autogenerate_at_head_writes_an_empty_revision(
+    migrated_db: DbEnv, tmp_path: Path
+) -> None:
+    schema_head = tmp_path / "SCHEMA_HEAD"
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    rev_id = cli.create_revision(
+        "drift check",
+        autogenerate=True,
+        environ=migrated_db.owner,
+        version_path=versions,
+        schema_head_file=schema_head,
+    )
+    written = (versions / f"{rev_id}.py").read_text(encoding="utf-8")
+    body = written.split("def upgrade() -> None:", 1)[1].split("def downgrade", 1)[0]
+    assert "op." not in body
+    assert "pass" in body
+    assert schema_head.read_text(encoding="utf-8") == f"{rev_id}\n"
+
+
+def test_autogenerate_refuses_a_database_that_is_not_at_head(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    with pytest.raises(RuntimeError, match="refusing to create a revision"):
+        cli.create_revision(
+            "nope",
+            autogenerate=True,
+            environ=fresh_db.owner,
+            version_path=tmp_path,
+            schema_head_file=tmp_path / "SCHEMA_HEAD",
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_check_exits_nonzero_when_the_schema_is_behind_head(
+    migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    assert cli.main(["check"]) == 0
+    monkeypatch.setattr(migrate, "schema_head", lambda config=None: "9999_ahead")
+    assert cli.main(["check"]) == 1
+
+
+def test_check_reports_a_database_ahead_of_the_image_with_the_typed_message(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "UPDATE public.alembic_version SET version_num = '0007_openappa'"
+        )
+
+    assert cli.main(["check"]) == cli.EXIT_ERROR == 1
+
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[-1] == (
+        "SchemaAheadError: the database is at 0007_openappa, which this image does "
+        f"not know (its head is {packaged_head()}): the image is older than the "
+        "schema; roll forward to the release that wrote 0007_openappa, or restore"
+    )
+    assert not any(line.startswith("schema is at") for line in lines)
+
+
+def test_check_reports_a_known_revision_behind_head_with_the_plain_message(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    stored = packaged_head()
+    monkeypatch.setattr(migrate, "schema_head", lambda config=None: "9999_ahead")
+
+    assert cli.main(["check"]) == cli.EXIT_ERROR
+
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[-1] == f"schema is at {stored}, expected 9999_ahead"
+
+
+def test_the_dump_timeout_help_says_it_covers_the_whole_backup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["upgrade", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert (
+        "one time budget for the whole backup: the version check, pg_dump, "
+        "pg_restore --list, encryption and the upload" in help_text
+    )
+
+
+def test_upgrade_refuses_a_database_ahead_of_the_image_with_exit_1(
+    migrated_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for key, value in migrated_db.owner.items():
+        monkeypatch.setenv(key, value)
+    with connect(migrated_db.owner) as connection:
+        connection.execute(
+            "UPDATE public.alembic_version SET version_num = '0007_openappa'"
+        )
+
+    assert cli.main(["upgrade"]) == cli.EXIT_ERROR == 1
+
+    err = capsys.readouterr().err
+    assert (
+        "SchemaAheadError: the database is at 0007_openappa, which this image does not know"
+        in err
+    )
+    assert f"(its head is {packaged_head()})" in err
+    assert "ResolutionError" not in err
+
+
+def _no_connections(*_: object, **__: object) -> None:
+    raise AssertionError("a database connection was opened")
+
+
+def test_heads_and_help_never_create_an_engine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "create_sync", _no_connections)
+    monkeypatch.setattr(migrate, "create_sync", _no_connections)
+    monkeypatch.setattr(migrate, "create_migration_engine", _no_connections)
+    assert cli.main(["heads"]) == 0
+    assert capsys.readouterr().out.split() == [packaged_head()]
+    for argv in (
+        ["--help"],
+        *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main(argv)
+        assert excinfo.value.code == 0
+
+
+def test_lock_timeout_maps_to_exit_75(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def timed_out(*_: object, **__: object) -> None:
+        raise LockTimeout("waiting for migration lock")
+
+    monkeypatch.setattr(migrate, "upgrade", timed_out)
+    assert cli.main(["upgrade"]) == cli.EXIT_TEMPFAIL == 75
+    assert "waiting for migration lock" in capsys.readouterr().err
+
+
+def test_other_failures_map_to_exit_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(migrate, "upgrade", broken)
+    assert cli.main(["upgrade"]) == 1
+    assert "RuntimeError: boom" in capsys.readouterr().err
+
+
+def test_revision_refuses_a_database_that_is_not_at_head(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    schema_head = tmp_path / "SCHEMA_HEAD"
+    with pytest.raises(RuntimeError, match="refusing to create a revision"):
+        cli.create_revision(
+            "nope",
+            autogenerate=False,
+            environ=fresh_db.owner,
+            version_path=tmp_path,
+            schema_head_file=schema_head,
+        )
+    assert not schema_head.exists()
+    assert list(tmp_path.iterdir()) == []

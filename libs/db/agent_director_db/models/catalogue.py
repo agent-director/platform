@@ -1,0 +1,637 @@
+"""Catalogue definitions: integrations, models, profiles, agents, blocks, workflows.
+
+A definition is owned by a user and never carries a ``project_id``: it becomes
+available to a project through a binding row (``models/bindings.py``). Every
+reference between owner-scoped rows is a composite foreign key on
+``(owner_id, ...)``, so no row can point at another tenant's row.
+
+Every contracts limit has a database counterpart here, so a row the database
+accepts can be exported and imported again. The endpoint URL rule is built from
+the contracts constants; the other limits are literals, and the boundary test
+that runs each value through the database and the contracts model is their drift
+guard.
+"""
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import ConfigDict, TypeAdapter
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, declared_attr, mapped_column
+from sqlalchemy.sql.schema import SchemaItem
+
+from agent_director_db.base import (
+    Base,
+    IdText,
+    ImportProvenance,
+    OwnerScoped,
+    PrefixedIdPrimaryKey,
+    Seeded,
+    Timestamps,
+    Versioned,
+    mixin_table_args,
+)
+from agent_director_db.enums import (
+    CREDENTIAL_SCOPE,
+    CREDENTIAL_TYPE,
+    BlockKind,
+    InstructionCategory,
+    IntegrationKind,
+    WorkflowNodeKind,
+    enum_check,
+)
+from agent_director_db.ids import not_an_id_sql
+from agent_director_db.models.config_schemas import (
+    DeploymentRow,
+    register_config_schema,
+    register_row_schema,
+    register_slug,
+    register_text_guard,
+    register_text_list_guard,
+)
+from contracts.definitions import (
+    ENDPOINT_IP_HOST_PATTERN,
+    ENDPOINT_URL_PATTERN,
+    BlockContract,
+    IntegrationTransport,
+    JsonPassthrough,
+    ToolScope,
+)
+
+_NON_BLANK_SQL = r"[^ \t\r\n]"
+_SLUG_FORMAT_SQL = "^[a-z0-9][a-z0-9-]{0,62}$"
+# One-line limits of the contracts text types.
+NAME_MAX = 256
+DESCRIPTION_MAX = 2048
+CONDITION_MAX = 4096
+LONG_TEXT_MAX = 65536
+
+COMMAND_FUNCTION = "agent_director_command_ok"
+"""The CHECK function of ``blocks.command``; the baseline revision creates it."""
+
+
+def _checked_pattern(pattern: str) -> str:
+    if "'" in pattern:
+        raise ValueError("a pattern cannot be embedded in a SQL literal")
+    return pattern
+
+
+def endpoint_check_sql(expression: str) -> str:
+    """Return the predicate that holds when ``expression`` is NULL or an endpoint URL.
+
+    The URL must fully match ``ENDPOINT_URL_PATTERN`` and must not begin with a
+    host whose last label is a number (``ENDPOINT_IP_HOST_PATTERN``).
+    """
+    url = _checked_pattern(ENDPOINT_URL_PATTERN)
+    host = _checked_pattern(ENDPOINT_IP_HOST_PATTERN)
+    return (
+        f"({expression} IS NULL OR ({expression} ~ '^{url}$' "
+        f"AND {expression} !~ '^{host}'))"
+    )
+
+
+def _non_blank(column: str) -> CheckConstraint:
+    return CheckConstraint(f"{column} ~ '{_NON_BLANK_SQL}'", name=f"{column}_non_blank")
+
+
+def _max_length(column: str, limit: int) -> CheckConstraint:
+    return CheckConstraint(f"length({column}) <= {limit}", name=f"{column}_max_length")
+
+
+def _slug_checks(column: str = "slug") -> tuple[CheckConstraint, CheckConstraint]:
+    return (
+        CheckConstraint(f"{column} ~ '{_SLUG_FORMAT_SQL}'", name=f"{column}_format"),
+        CheckConstraint(not_an_id_sql(column), name=f"{column}_not_an_id"),
+    )
+
+
+def _is_object(column: str) -> CheckConstraint:
+    return CheckConstraint(
+        f"jsonb_typeof({column}) = 'object'", name=f"{column}_is_object"
+    )
+
+
+def _owner_fk(column: str, target: str) -> ForeignKeyConstraint:
+    """``(owner_id, <column>)`` references ``<target> (owner_id, id)``."""
+    return ForeignKeyConstraint(
+        ["owner_id", column],
+        [f"{target}.owner_id", f"{target}.id"],
+        ondelete="RESTRICT",
+    )
+
+
+class CatalogueDefinition(
+    PrefixedIdPrimaryKey, OwnerScoped, Timestamps, Versioned, Seeded, ImportProvenance
+):
+    """Columns and constraints shared by every catalogue definition.
+
+    ``overrides_id`` lets a project-bound definition shadow a global one of the
+    same name. The target rule is a trigger (``create_override_triggers``); the
+    constraints here are the structure around it.
+    """
+
+    __tablename__: str
+
+    slug: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_global: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    overrides_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+
+    @classmethod
+    def _mixin_constraints(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        table = cls.__tablename__
+        return (
+            UniqueConstraint("owner_id", "id"),
+            UniqueConstraint("owner_id", "slug"),
+            *_slug_checks(),
+            _non_blank("name"),
+            _max_length("name", NAME_MAX),
+            _max_length("description", DESCRIPTION_MAX),
+            CheckConstraint(
+                "overrides_id IS NULL OR NOT is_global", name="override_not_global"
+            ),
+            CheckConstraint(
+                "overrides_id IS NULL OR overrides_id <> id", name="override_not_self"
+            ),
+            ForeignKeyConstraint(
+                ["owner_id", "overrides_id"],
+                [f"{table}.owner_id", f"{table}.id"],
+                ondelete="RESTRICT",
+            ),
+        )
+
+
+class Integration(CatalogueDefinition, Base):
+    """A tool server that blocks can require, and how to reach it."""
+
+    __tablename__ = "integrations"
+
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    transport: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            enum_check(IntegrationKind, "kind", name="kind_values"),
+            _is_object("transport"),
+            CheckConstraint(
+                endpoint_check_sql("(transport ->> 'url')"), name="transport_url"
+            ),
+        )
+
+
+class Credential(
+    PrefixedIdPrimaryKey, OwnerScoped, Timestamps, Versioned, ImportProvenance, Base
+):
+    """Metadata about a credential. No column holds secret bytes.
+
+    ``secret_name`` is the id, which is already a valid Kubernetes Secret name; it
+    is generated, so it cannot be written. A credential keeps its id across export
+    and import, so ``secret_name`` still names the existing Secret after a restore.
+    """
+
+    __tablename__ = "credentials"
+
+    slug: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    credential_type: Mapped[str] = mapped_column(Text, nullable=False)
+    integration_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    secret_name: Mapped[str] = mapped_column(
+        IdText, Computed("id", persisted=True), nullable=False
+    )
+    rotated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            UniqueConstraint("owner_id", "id"),
+            UniqueConstraint("secret_name"),
+            UniqueConstraint(
+                "owner_id", "project_id", "slug", postgresql_nulls_not_distinct=True
+            ),
+            *_slug_checks(),
+            CREDENTIAL_SCOPE.check("scope", name="scope_values"),
+            CREDENTIAL_TYPE.check("credential_type", name="credential_type_values"),
+            CheckConstraint(
+                "((scope = 'project') = (project_id IS NOT NULL))",
+                name="scope_matches_project",
+            ),
+            _owner_fk("project_id", "projects"),
+            _owner_fk("integration_id", "integrations"),
+        )
+
+
+class LogicalModel(CatalogueDefinition, Base):
+    """A named model that agents use, backed by ordered upstream deployments."""
+
+    __tablename__ = "logical_models"
+
+    cache_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return mixin_table_args(cls)
+
+
+class ModelDeployment(
+    PrefixedIdPrimaryKey, OwnerScoped, Timestamps, Versioned, ImportProvenance, Base
+):
+    """One upstream deployment that serves a logical model, in fallback order."""
+
+    __tablename__ = "model_deployments"
+
+    logical_model_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    upstream_model: Mapped[str] = mapped_column(Text, nullable=False)
+    api_base: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cache_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    extra_body: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
+    )
+    query_params: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
+    )
+    credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            UniqueConstraint("owner_id", "id"),
+            UniqueConstraint(
+                "logical_model_id", "position", deferrable=True, initially="DEFERRED"
+            ),
+            _owner_fk("logical_model_id", "logical_models"),
+            _owner_fk("credential_id", "credentials"),
+            _non_blank("provider"),
+            _non_blank("upstream_model"),
+            _max_length("provider", NAME_MAX),
+            _max_length("upstream_model", NAME_MAX),
+            _is_object("extra_body"),
+            _is_object("query_params"),
+            CheckConstraint(
+                "query_params = '{}'::jsonb OR api_base IS NOT NULL",
+                name="query_params_need_api_base",
+            ),
+            CheckConstraint(endpoint_check_sql("api_base"), name="api_base_endpoint"),
+        )
+
+
+class InstructionProfile(CatalogueDefinition, Base):
+    """A reusable block of instruction text for one prompt category."""
+
+    __tablename__ = "instruction_profiles"
+
+    category: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            enum_check(InstructionCategory, "category", name="category_values"),
+            _non_blank("body"),
+            _max_length("body", LONG_TEXT_MAX),
+        )
+
+
+class Variant(CatalogueDefinition, Base):
+    """A prompt prefix that changes how an agent behaves."""
+
+    __tablename__ = "variants"
+
+    prompt_prefix: Mapped[str] = mapped_column(Text, nullable=False)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            _non_blank("prompt_prefix"),
+            _max_length("prompt_prefix", LONG_TEXT_MAX),
+        )
+
+
+class Agent(CatalogueDefinition, Base):
+    """A model with a tool scope, instruction profiles and variants."""
+
+    __tablename__ = "agents"
+
+    logical_model_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    default_tool_scope: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            _owner_fk("logical_model_id", "logical_models"),
+            _is_object("default_tool_scope"),
+        )
+
+
+class AgentInstructionProfile(OwnerScoped, Base):
+    """An instruction profile attached to an agent. A join table, so no id."""
+
+    __tablename__ = "agent_instruction_profiles"
+
+    agent_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    instruction_profile_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            UniqueConstraint(
+                "agent_id", "position", deferrable=True, initially="DEFERRED"
+            ),
+            _owner_fk("agent_id", "agents"),
+            _owner_fk("instruction_profile_id", "instruction_profiles"),
+            Index("ix_agent_instruction_profiles_owner_id", "owner_id"),
+        )
+
+
+class AgentVariant(OwnerScoped, Base):
+    """A variant an agent offers. A join table, so no id."""
+
+    __tablename__ = "agent_variants"
+
+    agent_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    variant_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            _owner_fk("agent_id", "agents"),
+            _owner_fk("variant_id", "variants"),
+            Index("ix_agent_variants_owner_id", "owner_id"),
+        )
+
+
+class Block(CatalogueDefinition, Base):
+    """A unit of work in a workflow: an LLM call, a command, or a decision."""
+
+    __tablename__ = "blocks"
+
+    block_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    contract: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False
+    )
+    workspace_mode: Mapped[str | None] = mapped_column(Text, nullable=True)
+    command: Mapped[list[str] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    inline_script: Mapped[str | None] = mapped_column(Text, nullable=True)
+    override_logical_model_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    override_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            enum_check(BlockKind, "block_kind", name="block_kind_values"),
+            _owner_fk("agent_id", "agents"),
+            _owner_fk("override_logical_model_id", "logical_models"),
+            # An llm block needs an agent (implication, written as a disjunction).
+            CheckConstraint(
+                "(block_kind <> 'llm' OR agent_id IS NOT NULL)",
+                name="llm_needs_agent",
+            ),
+            CheckConstraint(
+                "((block_kind = 'deterministic') = (command IS NOT NULL))",
+                name="command_iff_deterministic",
+            ),
+            CheckConstraint("jsonb_typeof(command) = 'array'", name="command_is_array"),
+            CheckConstraint(
+                f"public.{COMMAND_FUNCTION}(command)", name="command_valid"
+            ),
+            _is_object("contract"),
+            _max_length("workspace_mode", NAME_MAX),
+            _max_length("inline_script", LONG_TEXT_MAX),
+            _max_length("override_instructions", LONG_TEXT_MAX),
+        )
+
+
+class BlockIntegrationRequirement(OwnerScoped, Base):
+    """An integration a block requires. A join table, so no id."""
+
+    __tablename__ = "block_integration_requirements"
+
+    block_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    integration_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            _owner_fk("block_id", "blocks"),
+            _owner_fk("integration_id", "integrations"),
+            Index("ix_block_integration_requirements_owner_id", "owner_id"),
+        )
+
+
+class Workflow(CatalogueDefinition, Base):
+    """A graph of nodes joined by edges."""
+
+    __tablename__ = "workflows"
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return mixin_table_args(cls)
+
+
+class WorkflowNode(PrefixedIdPrimaryKey, OwnerScoped, Base):
+    """A step in a workflow that runs a block or another workflow."""
+
+    __tablename__ = "workflow_nodes"
+
+    workflow_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    node_key: Mapped[str] = mapped_column(Text, nullable=False)
+    node_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    block_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    child_workflow_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    parameter_overrides: Mapped[dict[str, Any]] = mapped_column(
+        JSONB(none_as_null=True), nullable=False, server_default=text("'{}'::jsonb")
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            UniqueConstraint("owner_id", "id"),
+            UniqueConstraint("workflow_id", "id"),
+            UniqueConstraint("workflow_id", "node_key"),
+            _owner_fk("workflow_id", "workflows"),
+            _owner_fk("block_id", "blocks"),
+            _owner_fk("child_workflow_id", "workflows"),
+            *_slug_checks("node_key"),
+            enum_check(WorkflowNodeKind, "node_kind", name="node_kind_values"),
+            CheckConstraint(
+                "((node_kind = 'block') = (block_id IS NOT NULL))"
+                " AND ((node_kind = 'workflow') = (child_workflow_id IS NOT NULL))",
+                name="exactly_one_target",
+            ),
+            CheckConstraint("child_workflow_id <> workflow_id", name="no_self_nesting"),
+            _is_object("parameter_overrides"),
+        )
+
+
+class WorkflowEdge(PrefixedIdPrimaryKey, OwnerScoped, Base):
+    """A directed edge between two nodes of one workflow, in evaluation order."""
+
+    __tablename__ = "workflow_edges"
+
+    workflow_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    from_node_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    to_node_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    condition: Mapped[str | None] = mapped_column(Text, nullable=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            UniqueConstraint("owner_id", "id"),
+            UniqueConstraint(
+                "from_node_id", "position", deferrable=True, initially="DEFERRED"
+            ),
+            _owner_fk("workflow_id", "workflows"),
+            ForeignKeyConstraint(
+                ["workflow_id", "from_node_id"],
+                ["workflow_nodes.workflow_id", "workflow_nodes.id"],
+                ondelete="RESTRICT",
+            ),
+            ForeignKeyConstraint(
+                ["workflow_id", "to_node_id"],
+                ["workflow_nodes.workflow_id", "workflow_nodes.id"],
+                ondelete="RESTRICT",
+            ),
+            _max_length("condition", CONDITION_MAX),
+        )
+
+
+# --- Write-time validation -------------------------------------------------
+
+_HIDE_INPUT = ConfigDict(hide_input_in_errors=True)
+
+register_config_schema(Integration, "transport", IntegrationTransport)
+register_config_schema(Block, "contract", BlockContract)
+register_config_schema(Agent, "default_tool_scope", ToolScope)
+register_config_schema(
+    WorkflowNode,
+    "parameter_overrides",
+    TypeAdapter(JsonPassthrough, config=_HIDE_INPUT),
+)
+register_row_schema(
+    ModelDeployment,
+    ("extra_body", "query_params"),
+    DeploymentRow,
+    inputs=("provider", "upstream_model", "api_base", "cache_enabled"),
+)
+
+for _model in (
+    Integration,
+    Credential,
+    LogicalModel,
+    InstructionProfile,
+    Variant,
+    Agent,
+    Block,
+    Workflow,
+):
+    register_slug(_model, "slug")
+register_slug(WorkflowNode, "node_key")
+
+# The text rule: a column that is wholly a URL with userinfo is refused on write,
+# so the exported bundle never fails to import later. A URL inside longer text,
+# and ``git@host:path``, are accepted.
+for _model in (
+    Integration,
+    LogicalModel,
+    InstructionProfile,
+    Variant,
+    Agent,
+    Block,
+    Workflow,
+):
+    register_text_guard(_model, "name", "description")
+register_text_guard(InstructionProfile, "body")
+register_text_guard(Variant, "prompt_prefix")
+register_text_guard(Block, "workspace_mode", "inline_script", "override_instructions")
+register_text_list_guard(Block, "command")
+register_text_guard(ModelDeployment, "provider", "upstream_model", "api_base")
+register_text_guard(WorkflowNode, "node_key")
+register_text_guard(WorkflowEdge, "condition")

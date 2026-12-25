@@ -108,12 +108,15 @@ database:
   name: agent_substrate
   credentialSecret: "" # Defaults to the scoped operator-generated role secret.
   trustConfigMap: platform-db-trust
-  trustKey: ca.crt
+  trustKey: "" # Defaults to ca.crt, or service-ca.crt with global.tls.useOcpServingCert.
 
 rustfs:
   secretName: "platform-rustfs-auth"
   host: "platform-rustfs"
   port: 9000
+  # RustFS serves TLS only. The public CA is copied from the platform release's RustFS trust ConfigMap.
+  trustConfigMap: platform-rustfs-trust
+  trustKey: "" # Defaults to ca.crt, or service-ca.crt with global.tls.useOcpServingCert.
 
 tls:
   secretName: "" # Defaults to the release-derived serving TLS Secret.

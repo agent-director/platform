@@ -1,4 +1,18 @@
 {{- if .Values.rustfs.enabled }}
+{{- $migrator := .Values.dbMigrator.enabled }}
+{{- $policyName := "db-backup-put-only" }}
+{{- if $migrator }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "db-backup-policy") }}
+  labels:
+    {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs-bucket-init") | nindent 4 }}
+data:
+  # Exactly s3:PutObject on the backup bucket's objects: no read, list, delete or multipart abort.
+  policy.json: {{ printf `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::%s/*"]}]}` .Values.rustfs.dbBackupBucket | quote }}
+---
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -30,6 +44,78 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- if $migrator }}
+      # The mc image is distroless (no shell), so each provisioning step is one initContainer. The root key
+      # reaches mc only through MC_HOST_rfs. The writer key is in argv (mc admin user add takes the secret as
+      # an argument); it is a PutObject-only key, so that exposure is accepted.
+      initContainers:
+        {{- range $step := list (dict "name" "mc-user-add" "user" true) (dict "name" "mc-policy-create") (dict "name" "mc-policy-attach" "user" true) }}
+        - name: {{ $step.name }}
+          image: {{ $.Values.rustfs.bucketInit.adminImage | quote }}
+          imagePullPolicy: {{ $.Values.rustfs.bucketInit.image.pullPolicy }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          {{- if eq $step.name "mc-user-add" }}
+          args: [admin, user, add, rfs, "$(WRITER_ACCESS_KEY)", "$(WRITER_SECRET_KEY)"]
+          {{- else if eq $step.name "mc-policy-create" }}
+          args: [admin, policy, create, rfs, {{ $policyName }}, /etc/db-backup-policy/policy.json]
+          {{- else }}
+          args: [admin, policy, attach, rfs, {{ $policyName }}, --user, "$(WRITER_ACCESS_KEY)"]
+          {{- end }}
+          env:
+            - name: RUSTFS_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.resourceName" (dict "root" $ "component" "rustfs-auth") }}
+                  key: accessKey
+            - name: RUSTFS_ROOT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.resourceName" (dict "root" $ "component" "rustfs-auth") }}
+                  key: secretKey
+            - name: MC_HOST_rfs
+              value: {{ printf "https://$(RUSTFS_ROOT_USER):$(RUSTFS_ROOT_SECRET)@%s:%s" (include "platform.serviceDNS" (dict "root" $ "component" "rustfs")) (include "platform.port" (dict "root" $ "component" "rustfs")) | quote }}
+            {{- if $step.user }}
+            - name: WRITER_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.dbBackupWriterSecret" $ }}
+                  key: accessKey
+            {{- end }}
+            {{- if eq $step.name "mc-user-add" }}
+            - name: WRITER_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "platform.dbBackupWriterSecret" $ }}
+                  key: secretKey
+            {{- end }}
+            - name: SSL_CERT_FILE
+              value: /etc/rustfs-ca/ca.crt
+            - name: HOME
+              value: /tmp
+            - name: MC_CONFIG_DIR
+              value: /tmp/.mc
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rustfs-trust
+              mountPath: /etc/rustfs-ca
+              readOnly: true
+            - name: db-backup-policy
+              mountPath: /etc/db-backup-policy
+              readOnly: true
+        {{- end }}
+      {{- end }}
       containers:
         - name: create-bucket
           image: "{{ .Values.rustfs.bucketInit.image.repository }}:{{ .Values.rustfs.bucketInit.image.tag }}"
@@ -50,14 +136,21 @@ spec:
           args:
             - |
               set -e
-              err=""
-              for i in $(seq 1 60); do
-                aws s3api head-bucket --bucket="$BUCKET" --cli-connect-timeout 5 --cli-read-timeout 10 2>/dev/null && exit 0
-                err=$(aws s3api create-bucket --bucket="$BUCKET" --cli-connect-timeout 5 --cli-read-timeout 10 2>&1) && exit 0
-                sleep 2
-              done
-              printf '%s\n' "$err" >&2
-              exit 1
+              ensure_bucket() {
+                err=""
+                for i in $(seq 1 60); do
+                  aws s3api head-bucket --bucket="$1" --cli-connect-timeout 5 --cli-read-timeout 10 2>/dev/null && return 0
+                  err=$(aws s3api create-bucket --bucket="$1" --cli-connect-timeout 5 --cli-read-timeout 10 2>&1) && return 0
+                  sleep 2
+                done
+                printf '%s\n' "$err" >&2
+                return 1
+              }
+              ensure_bucket "$BUCKET"
+              {{- if $migrator }}
+              ensure_bucket "$DB_BACKUP_BUCKET"
+              aws s3api put-bucket-lifecycle-configuration --bucket="$DB_BACKUP_BUCKET" --lifecycle-configuration "$DB_BACKUP_LIFECYCLE" --cli-connect-timeout 5 --cli-read-timeout 10
+              {{- end }}
           env:
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
@@ -72,20 +165,38 @@ spec:
             - name: AWS_REGION
               value: {{ .Values.rustfs.bucketInit.region | quote }}
             - name: AWS_ENDPOINT_URL
-              value: {{ include "platform.httpURL" (dict "root" . "component" "rustfs") | quote }}
+              value: {{ include "platform.rustfsURL" . | quote }}
+            - name: AWS_CA_BUNDLE
+              value: /etc/rustfs-ca/ca.crt
             - name: AWS_EC2_METADATA_DISABLED
               value: "true"
             - name: HOME
               value: "/tmp"
             - name: BUCKET
               value: {{ .Values.rustfs.snapshotBucket | quote }}
+            {{- if $migrator }}
+            - name: DB_BACKUP_BUCKET
+              value: {{ .Values.rustfs.dbBackupBucket | quote }}
+            # Expiry is evaluated by RustFS's background scanner; only the read-back of this rule was verified.
+            - name: DB_BACKUP_LIFECYCLE
+              value: {{ printf `{"Rules":[{"ID":"expire-dumps","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":%d},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}` (int .Values.dbMigrator.backupRetentionDays) | quote }}
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: rustfs-trust
+              mountPath: /etc/rustfs-ca
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        {{- include "platform.rustfsTrustVolume" . | nindent 8 }}
+        {{- if $migrator }}
+        - name: db-backup-policy
+          configMap:
+            name: {{ include "platform.resourceName" (dict "root" . "component" "db-backup-policy") }}
+        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

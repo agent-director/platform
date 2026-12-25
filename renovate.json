@@ -276,6 +276,7 @@
         "The version and digest of each of these images are written in the chart values and in charts/image-policy/files/third-party-images.yaml. A unit test fails unless both match, so they must move in one pull request, which a person merges."
       ],
       "matchPackageNames": [
+        "cgr.dev/chainguard/minio-client",
         "docker.io/rustfs/rustfs",
         "docker.io/amazon/aws-cli",
         "docker.io/langfuse/langfuse",
@@ -303,6 +304,15 @@
       ],
       "matchPackageNames": [
         "ghcr.io/berriai/litellm"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "Chainguard reports no release dates for its registry tags, so a new digest of the minio-client image would stay pending forever."
+      ],
+      "matchPackageNames": [
+        "cgr.dev/chainguard/minio-client"
       ],
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
@@ -383,6 +393,55 @@
       ],
       "groupName": "caddy",
       "minimumGroupSize": 2
+    },
+    {
+      "description": [
+        "Keep the PostgreSQL test binaries on major 18, matching the PostgreSQL 18 database the chart deploys."
+      ],
+      "matchPackageNames": [
+        "theseus-rs/postgresql-binaries"
+      ],
+      "allowedVersions": "<19"
+    },
+    {
+      "description": [
+        "The db-migrator image pins the PostgreSQL client and libpq5 to exact PGDG revisions. PGDG also carries libpq5 19, so stay on major 18, and move both packages in one pull request so the client and its library stay together. The deb datasource reports no release dates, so with the default 'timestamp-required' these updates would stay pending."
+      ],
+      "matchDatasources": [
+        "deb"
+      ],
+      "matchFileNames": [
+        "images/db-migrator/Dockerfile"
+      ],
+      "matchPackageNames": [
+        "postgresql-client-18",
+        "libpq5"
+      ],
+      "registryUrls": [
+        "https://apt.postgresql.org/pub/repos/apt?suite=trixie-pgdg&components=main&binaryArch=amd64"
+      ],
+      "allowedVersions": "/^18\\./",
+      "groupName": "db-migrator-postgresql-client",
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "The db-migrator image pins ca-certificates to an exact Debian revision. The deb datasource reports no release dates, so with the default 'timestamp-required' its updates would stay pending."
+      ],
+      "matchDatasources": [
+        "deb"
+      ],
+      "matchFileNames": [
+        "images/db-migrator/Dockerfile"
+      ],
+      "matchPackageNames": [
+        "ca-certificates"
+      ],
+      "registryUrls": [
+        "https://deb.debian.org/debian?suite=trixie&components=main&binaryArch=amd64",
+        "https://deb.debian.org/debian-security?suite=trixie-security&components=main&binaryArch=amd64"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
     }
   ],
   "customManagers": [

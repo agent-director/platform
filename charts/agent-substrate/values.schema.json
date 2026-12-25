@@ -121,7 +121,8 @@
       "not": {
         "anyOf": [
           { "required": ["checksum/config"] },
-          { "required": ["checksum/tls"] }
+          { "required": ["checksum/tls"] },
+          { "required": ["checksum/rustfs"] }
         ]
       }
     },
@@ -356,17 +357,19 @@
         "name": { "type": "string", "minLength": 1 },
         "credentialSecret": { "type": "string" },
         "trustConfigMap": { "type": "string", "minLength": 1 },
-        "trustKey": { "type": "string", "minLength": 1 }
+        "trustKey": { "type": "string" }
       }
     },
     "rustfs": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["secretName", "host", "port"],
+      "required": ["secretName", "host", "port", "trustConfigMap", "trustKey"],
       "properties": {
         "secretName": { "type": "string", "minLength": 1 },
         "host": { "type": "string", "minLength": 1 },
-        "port": { "$ref": "#/definitions/port" }
+        "port": { "$ref": "#/definitions/port" },
+        "trustConfigMap": { "type": "string", "minLength": 1 },
+        "trustKey": { "type": "string" }
       }
     },
     "tls": {

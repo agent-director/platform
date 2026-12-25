@@ -474,13 +474,22 @@ UNWRAPPED_TOOL = re.compile(
     r"|jq (?:-[a-z]+|length))\b"
 )
 UNWRAPPED_SCRIPT = re.compile(rf"(?<!{re.escape(SCRIPT_PREFIX)})release\.py")
+# The signing job checks out nothing, so it has no mise.toml and uses the runner's jq.
+RUNNER_JQ_JOB = ("_build-scan-push.yml", "attest")
 
 
 @pytest.mark.parametrize("path", discover(IMAGE_WORKFLOWS), ids=lambda p: p.name)
 def test_pinned_tools_and_the_release_script_run_through_mise(path: Path) -> None:
     """gh and crane come from mise.toml, and release.py runs from the checked-out ref."""
     runs = [code_lines(s["run"]) for s in workflow_steps(path) if "run" in s]
-    assert [run for run in runs if UNWRAPPED_TOOL.search(run)] == []
+    unwrapped = [
+        (name, tool)
+        for name, job in workflow_jobs(path).items()
+        for step in job.get("steps", ())
+        for tool in UNWRAPPED_TOOL.findall(code_lines(step.get("run", "")))
+        if not ((path.name, name) == RUNNER_JQ_JOB and tool.startswith("jq "))
+    ]
+    assert unwrapped == []
     assert [run for run in runs if UNWRAPPED_SCRIPT.search(run)] == []
 
 
@@ -1750,10 +1759,16 @@ def test_integration_local_source_runs_the_same_commands_as_build_images_false(
         if image_source is not None:
             harness.env["IMAGE_SOURCE"] = image_source
         assert harness.run("test-integration.sh", "owned-unit").returncode != 0
-        # The root and the random suffix of mktemp names differ per run, and
-        # commands in pipelines are logged in either order.
+        # The root, the random suffix of mktemp names and the throwaway backup
+        # recipient differ per run, and commands in pipelines are logged in either order.
         return sorted(
-            re.sub(r"\.[A-Za-z0-9]{8}\b", ".X", c.replace(str(directory), "<root>"))
+            re.sub(
+                r"age1[0-9a-z]{58}",
+                "age1X",
+                re.sub(
+                    r"\.[A-Za-z0-9]{8}\b", ".X", c.replace(str(directory), "<root>")
+                ),
+            )
             for c in harness.commands
         )
 

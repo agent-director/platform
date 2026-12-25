@@ -19,6 +19,9 @@ spec:
     platform: []
     langfuse: []
     temporal: []
+    # No flags: LOGIN only, no superuser/createdb/memberships. Privileges come from the migrator's role baseline.
+    {{ .Values.database.appUser }}: []
+    {{ .Values.database.probeUser }}: []
     {{ .Values.database.substrateUser }}: []
   databases:
     platform: platform
