@@ -20,5 +20,24 @@ checks:
     - required-annotation-email
     - required-label-owner
     - restart-policy
+    # It downloads schemas and accepts a kind without one. pinned-schema-validation replaces it.
+    - schema-validation
     - sorted-keys
     - use-namespace
+customChecks:
+  - name: pinned-schema-validation
+    description: Validate every resource against the schemas in .schemas/
+    remediation: >-
+      Fix the resource. If its kind has no schema, add the kind to update-kubernetes-schemas.py
+      or update-crds.py in tools/scripts and run make update-schemas.
+    template: kubeconform
+    scope:
+      objectKinds:
+        - Any
+    # The same rules as KUBECONFORM_FLAGS in the Makefile.
+    params:
+      strict: true
+      skipKinds:
+        - KataConfig
+      schemaLocations:
+        - .schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json

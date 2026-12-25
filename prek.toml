@@ -34,7 +34,7 @@ hooks = [
   { id = "actionlint", name = "Lint GitHub Actions workflow files", entry = "mise exec -- actionlint", language = "system", files = "^\\.github/workflows/.*\\.ya?ml$", priority = 1 },
   { id = "hadolint", name = "Lint Dockerfiles", entry = "mise exec -- hadolint", language = "system", files = "Dockerfile", priority = 1 },
   { id = "checkov", name = "Checkov", entry = "make lint-checkov", language = "system", files = "^(charts/|tests/integration/tailnet/|\\.checkov\\.yaml$)", pass_filenames = false, priority = 1 },
-  { id = "kube-linter", name = "KubeLinter", entry = "make lint-kubernetes", language = "system", files = "^(charts/|tests/integration/tailnet/|\\.kube-linter\\.yaml$)", pass_filenames = false, priority = 1 },
+  { id = "kube-linter", name = "KubeLinter", entry = "make lint-kubernetes", language = "system", files = "^(charts/|tests/integration/tailnet/|\\.schemas/|\\.kube-linter\\.yaml$)", pass_filenames = false, priority = 1 },
   { id = "typecheck", name = "Whole-project Pyrefly", entry = "make typecheck", language = "system", types = ["python"], pass_filenames = false, always_run = true, priority = 1 },
   { id = "helm-lint", name = "Helm Lint", entry = "make lint-helm", language = "system", files = "^charts/", pass_filenames = false, priority = 1 },
   { id = "kubeconform", name = "Kubeconform", entry = "make check-schema", language = "system", files = "^(charts/|tests/integration/tailnet/|\\.schemas/)", pass_filenames = false, priority = 1 },

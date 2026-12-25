@@ -3735,6 +3735,7 @@ def test_kube_linter_needs_the_dangling_policy_annotation_of_the_peer_policy(
     tmp_path: Path, kube_linter_binary: str
 ) -> None:
     manifests = _copy_mock_manifests(tmp_path)
+    (tmp_path / ".schemas").symlink_to(ROOT / ".schemas")
     command = [
         kube_linter_binary,
         "lint",

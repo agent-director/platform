@@ -15,7 +15,8 @@ NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform 
 CHECKOV_VERSION ?= 3.4.14
 # Public test recipient: dbMigrator.backupEncryption.recipients needs at least one entry, so every charts/platform render passes it.
 PLATFORM_CI := -f charts/platform/ci/test-recipient-values.yaml
-KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location default -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+# Every schema is in .schemas/, so lint needs no network and a kind without a schema is an error.
+KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 # The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
 # pods in another file. config.yaml and values.yaml in the directory are not manifests.
 MOCK_TAILNET_MANIFESTS := tests/integration/tailnet/headscale.yaml tests/integration/tailnet/client.yaml tests/integration/tailnet/peer-policy.yaml
@@ -162,6 +163,7 @@ lint-helm:
 
 update-schemas:
 	$(RUN) uv run --locked tools/scripts/update-crds.py all
+	$(RUN) uv run --no-project tools/scripts/update-kubernetes-schemas.py
 
 lint-checkov:
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
