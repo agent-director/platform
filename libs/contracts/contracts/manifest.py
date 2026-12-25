@@ -28,10 +28,13 @@ from contracts.identity import (
     MeResponse,
     Permission,
     ProjectCreate,
+    ProjectInvitationCreate,
+    ProjectInvitationList,
     ProjectList,
     ProjectMember,
     ProjectMemberList,
     ProjectMemberPath,
+    ProjectMembership,
     ProjectMemberUpsert,
     ProjectPath,
     ProjectSummary,
@@ -70,6 +73,15 @@ _ACTIVE_PROJECT_CONSTRAINT = "the members of an archived project cannot be chang
 
 _LAST_PROJECT_ADMIN_CONSTRAINT = (
     "the last admin of a project cannot be removed or given another role"
+)
+
+_INVITATION_CLOSES_CONSTRAINT = (
+    "an invitation closes when the person becomes a member or "
+    "when the inviter may no longer invite to the project"
+)
+
+_VERIFIED_CONSTRAINT = (
+    "an unverified identity cannot accept or decline an invitation (403)"
 )
 
 _WORKLOAD_COST_CONSTRAINT = (
@@ -395,6 +407,10 @@ ROUTES: tuple[Route, ...] = (
         constraints=(
             _LAST_PROJECT_ADMIN_CONSTRAINT,
             "an inactive user cannot be added or given another role",
+            (
+                "a caller who does not know the user_id uses an invitation; looking "
+                "one up needs platform.users.view"
+            ),
             _ACTIVE_PROJECT_CONSTRAINT,
             NON_MEMBER_CONSTRAINT,
             _BREAK_GLASS_USER_CONSTRAINT,
@@ -423,6 +439,94 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=ProjectMemberPath,
         responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects/{project_id}/invitations",
+        operation_id="inviteMember",
+        domain="projects",
+        summary="Invite a person to a project by login",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            (
+                "the response is the same (204) whether or not the login belongs to a "
+                "user, and also for an inactive user, the break-glass user, an "
+                "existing member and a login with the form of a platform id"
+            ),
+            (
+                "neither the response time nor rate limiting (429) depends on whether "
+                "the login belongs to a user"
+            ),
+            (
+                "an invitation of anyone but an active user who is not yet "
+                "a member and is not the break-glass user is discarded and has no effect later"
+            ),
+            _INVITATION_CLOSES_CONSTRAINT,
+            (
+                "a new invitation of the same user to the same project replaces the "
+                "earlier one"
+            ),
+            "nobody can be invited to an archived project (409)",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        request=ProjectInvitationCreate,
+        responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/me/invitations",
+        operation_id="listMyInvitations",
+        domain="projects",
+        summary="List the caller's open invitations",
+        auth="human",
+        permissions=(Permission.session_view,),
+        query=PageQuery,
+        responses={200: ProjectInvitationList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/me/invitations/{project_id}/accept",
+        operation_id="acceptInvitation",
+        domain="projects",
+        summary="Accept an invitation and become a member of the project",
+        auth="human",
+        permissions=(Permission.session_view,),
+        constraints=(
+            _VERIFIED_CONSTRAINT,
+            "a project without an open invitation of the caller is a 404",
+            _INVITATION_CLOSES_CONSTRAINT,
+            "an invitation to an archived project cannot be accepted (409)",
+        ),
+        path_params=ProjectPath,
+        responses={200: ProjectMembership, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/me/invitations/{project_id}/decline",
+        operation_id="declineInvitation",
+        domain="projects",
+        summary="Decline an invitation without telling the person who sent it",
+        auth="human",
+        permissions=(Permission.session_view,),
+        constraints=(
+            _VERIFIED_CONSTRAINT,
+            "a project without an open invitation of the caller is a 404",
+        ),
+        path_params=ProjectPath,
+        responses={204: None, **_errors(404, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),

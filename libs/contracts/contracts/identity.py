@@ -11,6 +11,7 @@ the database holds, which can be older or wider than what a request may send.
 
 import re
 from collections.abc import Mapping
+from datetime import timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, cast
@@ -725,6 +726,59 @@ class MemberQuery(PageQuery):
     role: ProjectRole | None = Field(
         default=None, description="Return only members with this stored role."
     )
+
+
+# Invitations
+
+INVITATION_TTL = timedelta(days=7)
+"""How long an invitation can be accepted."""
+
+
+class ProjectInvitationCreate(BaseModel):
+    """A person to invite to a project.
+
+    The response never tells whether the login belongs to a user.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    login: Login = Field(
+        description=(
+            "The login of the person. It is trimmed and lowercased, and holds no "
+            "whitespace, control or invisible character and no `/`."
+        )
+    )
+    role: ProjectRole = Field(
+        description="The role the person gets if they accept the invitation."
+    )
+
+
+class ProjectInvitation(BaseModel):
+    """An open invitation of the caller to a project.
+
+    The project and the caller identify it, so it has no id of its own.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: ProjectId
+    project_slug: Slug
+    project_name: str
+    role: ProjectRole = Field(description="The role the caller gets by accepting.")
+    invited_by: str = Field(description="The login of the person who invited.")
+    invited_at: AwareDatetime
+    expires_at: AwareDatetime = Field(
+        description="When the invitation can no longer be accepted, after 7 days."
+    )
+
+
+class ProjectInvitationList(BaseModel):
+    """One page of the caller's open invitations."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    items: list[ProjectInvitation]
+    next_cursor: str | None
 
 
 # Path parameters

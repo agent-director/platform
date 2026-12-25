@@ -1025,6 +1025,113 @@
         "title": "ProjectCreate",
         "type": "object"
       },
+      "ProjectInvitation": {
+        "additionalProperties": false,
+        "description": "An open invitation of the caller to a project.\n\nThe project and the caller identify it, so it has no id of its own.",
+        "properties": {
+          "expires_at": {
+            "description": "When the invitation can no longer be accepted, after 7 days.",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "invited_at": {
+            "format": "date-time",
+            "title": "Invited At",
+            "type": "string"
+          },
+          "invited_by": {
+            "description": "The login of the person who invited.",
+            "title": "Invited By",
+            "type": "string"
+          },
+          "project_id": {
+            "pattern": "^project-[a-z][a-z0-9]{23}$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "project_slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The role the caller gets by accepting."
+          }
+        },
+        "required": [
+          "project_id",
+          "project_slug",
+          "project_name",
+          "role",
+          "invited_by",
+          "invited_at",
+          "expires_at"
+        ],
+        "title": "ProjectInvitation",
+        "type": "object"
+      },
+      "ProjectInvitationCreate": {
+        "additionalProperties": false,
+        "description": "A person to invite to a project.\n\nThe response never tells whether the login belongs to a user.",
+        "properties": {
+          "login": {
+            "description": "The login of the person. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+            "maxLength": 320,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "title": "Login",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The role the person gets if they accept the invitation."
+          }
+        },
+        "required": [
+          "login",
+          "role"
+        ],
+        "title": "ProjectInvitationCreate",
+        "type": "object"
+      },
+      "ProjectInvitationList": {
+        "additionalProperties": false,
+        "description": "One page of the caller's open invitations.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectInvitation"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ProjectInvitationList",
+        "type": "object"
+      },
       "ProjectList": {
         "additionalProperties": false,
         "description": "One page of projects.",
@@ -3139,6 +3246,306 @@
         "x-status": "planned"
       }
     },
+    "/api/me/invitations": {
+      "get": {
+        "operationId": "listMyInvitations",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectInvitationList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the caller's open invitations",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/me/invitations/{project_id}/accept": {
+      "post": {
+        "operationId": "acceptInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMembership"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Accept an invitation and become a member of the project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "an unverified identity cannot accept or decline an invitation (403)",
+          "a project without an open invitation of the caller is a 404",
+          "an invitation closes when the person becomes a member or when the inviter may no longer invite to the project",
+          "an invitation to an archived project cannot be accepted (409)"
+        ],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/me/invitations/{project_id}/decline": {
+      "post": {
+        "operationId": "declineInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Decline an invitation without telling the person who sent it",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "an unverified identity cannot accept or decline an invitation (403)",
+          "a project without an open invitation of the caller is a 404"
+        ],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
     "/api/projects": {
       "get": {
         "operationId": "listProjects",
@@ -3649,6 +4056,127 @@
         "x-status": "planned"
       }
     },
+    "/api/projects/{project_id}/invitations": {
+      "post": {
+        "operationId": "inviteMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectInvitationCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Invite a person to a project by login",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the response is the same (204) whether or not the login belongs to a user, and also for an inactive user, the break-glass user, an existing member and a login with the form of a platform id",
+          "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
+          "an invitation of anyone but an active user who is not yet a member and is not the break-glass user is discarded and has no effect later",
+          "an invitation closes when the person becomes a member or when the inviter may no longer invite to the project",
+          "a new invitation of the same user to the same project replaces the earlier one",
+          "nobody can be invited to an archived project (409)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
     "/api/projects/{project_id}/members": {
       "get": {
         "operationId": "listMembers",
@@ -4008,6 +4536,7 @@
         "x-constraints": [
           "the last admin of a project cannot be removed or given another role",
           "an inactive user cannot be added or given another role",
+          "a caller who does not know the user_id uses an invitation; looking one up needs platform.users.view",
           "the members of an archived project cannot be changed",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
           "the break-glass user cannot be changed, linked or added to a project"

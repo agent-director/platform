@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "project_id": "project-aexample0000000000000003",
+      "project_slug": "mobile-app",
+      "project_name": "Mobile app",
+      "role": "member",
+      "invited_by": "alice@example.com",
+      "invited_at": "2026-01-13T09:00:00Z",
+      "expires_at": "2026-01-20T09:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}

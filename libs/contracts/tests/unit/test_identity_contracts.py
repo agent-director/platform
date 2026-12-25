@@ -3,6 +3,7 @@
 import itertools
 import sys
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
@@ -12,6 +13,7 @@ from contracts import identity
 from contracts.conventions import format_validation_detail
 from contracts.identity import (
     BREAK_GLASS_STRIPPED,
+    INVITATION_TTL,
     NO_CAPABILITY,
     PLATFORM_ROLE_PERMISSIONS,
     PLATFORM_ROLE_RANK,
@@ -26,6 +28,8 @@ from contracts.identity import (
     Permission,
     PlatformRole,
     ProjectCreate,
+    ProjectInvitation,
+    ProjectInvitationCreate,
     ProjectList,
     ProjectMember,
     ProjectMemberUpsert,
@@ -769,6 +773,41 @@ def test_a_time_needs_an_offset() -> None:
     ProjectMember.model_validate({**member, "added_at": TIME})
 
 
+# Invitations
+
+
+def test_an_invitation_lasts_seven_days() -> None:
+    assert INVITATION_TTL == timedelta(days=7)
+
+
+def test_an_invitation_names_a_person_by_login() -> None:
+    sent = ProjectInvitationCreate.model_validate(
+        {"login": " Bob@Example.com ", "role": "member"}
+    )
+    assert sent.model_dump() == {"login": "bob@example.com", "role": "member"}
+    assert error_types(
+        lambda: ProjectInvitationCreate.model_validate({"login": "bob"})
+    ) == ["missing"]
+    # Refusing it would answer differently for a login that cannot have a user.
+    reserved = ProjectInvitationCreate.model_validate({"login": USER, "role": "admin"})
+    assert reserved.login == USER
+
+
+def test_an_open_invitation_round_trip() -> None:
+    invitation = {
+        "project_id": PROJECT,
+        "project_slug": "payments",
+        "project_name": "Payments",
+        "role": "member",
+        # A stored login can be one that a request may not send.
+        "invited_by": "a b",
+        "invited_at": TIME,
+        "expires_at": "2026-01-12T09:00:00Z",
+    }
+    parsed = ProjectInvitation.model_validate(invitation)
+    assert parsed.model_dump(mode="json") == invitation
+
+
 # Every model
 
 MODELS = [
@@ -785,6 +824,7 @@ REQUEST_MODELS = {
     "ProjectCreate",
     "ProjectUpdate",
     "ProjectMemberUpsert",
+    "ProjectInvitationCreate",
     "UserQuery",
     "MemberQuery",
 }

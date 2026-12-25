@@ -1,4 +1,13 @@
 {
+  "acceptInvitation": {
+    "200": "examples/projects/acceptInvitation.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "archiveProject": {
     "200": "examples/projects/archiveProject.200.json",
     "401": "examples/_errors/401.json",
@@ -52,6 +61,13 @@
     "409": "examples/_errors/409.json",
     "422": "examples/_errors/422.json",
     "422.login_reserved": "examples/identity/createUser.422.login_reserved.json",
+    "429": "examples/_errors/429.json"
+  },
+  "declineInvitation": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
   "deleteMember": {
@@ -150,6 +166,14 @@
     "422.range_too_long": "examples/usage/getUsageCosts.422.range_too_long.json",
     "429": "examples/_errors/429.json"
   },
+  "inviteMember": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "linkUserIdentity": {
     "201": "examples/identity/linkUserIdentity.201.json",
     "401": "examples/_errors/401.json",
@@ -178,6 +202,13 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listMyInvitations": {
+    "200": "examples/projects/listMyInvitations.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },

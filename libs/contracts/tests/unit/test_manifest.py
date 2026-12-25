@@ -573,6 +573,34 @@ IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
         {204, 404, 409, 422},
         "1.2",
     ),
+    "inviteMember": (
+        "POST",
+        "/api/projects/{project_id}/invitations",
+        MEMBERS_MANAGE,
+        {204, 404, 409, 422},
+        "1.2",
+    ),
+    "listMyInvitations": (
+        "GET",
+        "/api/me/invitations",
+        ("session.view",),
+        {200, 422},
+        "1.2",
+    ),
+    "acceptInvitation": (
+        "POST",
+        "/api/me/invitations/{project_id}/accept",
+        ("session.view",),
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "declineInvitation": (
+        "POST",
+        "/api/me/invitations/{project_id}/decline",
+        ("session.view",),
+        {204, 404, 422},
+        "1.2",
+    ),
 }
 
 
@@ -597,6 +625,11 @@ BREAK_GLASS_USER = (
 LAST_PROJECT_ADMIN = (
     "the last admin of a project cannot be removed or given another role"
 )
+INVITATION_CLOSES = (
+    "an invitation closes when the person becomes a member or "
+    "when the inviter may no longer invite to the project"
+)
+VERIFIED_ONLY = "an unverified identity cannot accept or decline an invitation (403)"
 STATED_RULES = {
     "createUser": (
         "login must not have the form of a platform id",
@@ -640,10 +673,46 @@ STATED_RULES = {
     "putMember": (
         LAST_PROJECT_ADMIN,
         "an inactive user cannot be added or given another role",
+        (
+            "a caller who does not know the user_id uses an invitation; looking one up "
+            "needs platform.users.view"
+        ),
         ARCHIVED_PROJECT,
         BREAK_GLASS_USER,
     ),
     "deleteMember": (LAST_PROJECT_ADMIN, ARCHIVED_PROJECT),
+    # None of these may let the inviter find out who has an account.
+    "inviteMember": (
+        (
+            "the response is the same (204) whether or not the login belongs to a "
+            "user, and also for an inactive user, the break-glass user, an existing "
+            "member and a login with the form of a platform id"
+        ),
+        (
+            "neither the response time nor rate limiting (429) depends on whether the "
+            "login belongs to a user"
+        ),
+        (
+            "an invitation of anyone but an active user who is not yet "
+            "a member and is not the break-glass user is discarded and has no effect later"
+        ),
+        INVITATION_CLOSES,
+        (
+            "a new invitation of the same user to the same project replaces the "
+            "earlier one"
+        ),
+        "nobody can be invited to an archived project (409)",
+    ),
+    "acceptInvitation": (
+        VERIFIED_ONLY,
+        "a project without an open invitation of the caller is a 404",
+        INVITATION_CLOSES,
+        "an invitation to an archived project cannot be accepted (409)",
+    ),
+    "declineInvitation": (
+        VERIFIED_ONLY,
+        "a project without an open invitation of the caller is a 404",
+    ),
 }
 
 
@@ -655,6 +724,12 @@ def test_the_identity_and_project_routes_state_their_rules() -> None:
         if route.domain in ("identity", "projects")
     }
     assert {name: rules for name, rules in stated.items() if rules} == STATED_RULES
+
+
+def test_the_response_to_an_invitation_is_empty() -> None:
+    (invite,) = [route for route in ROUTES if route.operation_id == "inviteMember"]
+    assert [s for s in invite.responses if s < 300] == [204]
+    assert invite.responses[204] is None
 
 
 # Every admin job route, reading included, is for platform admins: a job result
@@ -806,8 +881,10 @@ def test_project_routes_state_the_non_member_rule() -> None:
         "a caller who is not a member and holds none of the platform permissions of "
         "this route gets 404, as for an unknown project"
     )
-    below_a_project = {r.operation_id for r in ROUTES if "{project_id}" in r.path}
-    assert "getProject" in below_a_project
+    # The caller's own invitations are named by a project, but are not below it.
+    prefix = "/api/projects/{project_id}"
+    below_a_project = {r.operation_id for r in ROUTES if r.path.startswith(prefix)}
+    assert {"getProject", "inviteMember"} <= below_a_project
     stating = {r.operation_id for r in ROUTES if NON_MEMBER_CONSTRAINT in r.constraints}
     assert stating == below_a_project
 

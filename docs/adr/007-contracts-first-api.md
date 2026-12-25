@@ -52,7 +52,7 @@ The document has no `securitySchemes`, no `security` entries and no `servers`. T
 
 On a `planned` operation these describe intent. The server enforces every rule, and the document grants nothing.
 
-A caller who is not a member of a project receives 404 from that project's routes, not 403, unless the caller holds one of the route's platform-level permissions. A caller who cannot see a project cannot tell that it exists. A member who lacks a permission receives 403.
+A caller who is not a member of a project receives 404 from that project's routes, not 403, unless the caller holds one of the route's platform-level permissions. A caller who cannot see a project cannot tell that it exists, unless they are invited to it: an open invitation shows its name and slug. A member who lacks a permission receives 403.
 
 ### Errors and status codes
 Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fixes the status:

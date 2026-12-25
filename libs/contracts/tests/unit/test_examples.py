@@ -17,7 +17,13 @@ from contracts.conventions import (
     format_validation_detail,
 )
 from contracts.export_api import OPENAPI_DIR, example_files
-from contracts.identity import MeResponse, UserCreate, effective_permissions
+from contracts.identity import (
+    INVITATION_TTL,
+    MeResponse,
+    ProjectInvitationList,
+    UserCreate,
+    effective_permissions,
+)
 from contracts.manifest import ROUTES, Route, is_unsafe
 from contracts.openapi import ContractError, resolve_examples
 from contracts.uids import is_registered_id
@@ -266,6 +272,15 @@ def test_the_conflict_example_shows_every_format_of_the_importer() -> None:
     assert [item["credential_ref"] for item in result["role_grants"]] == [
         "alice@example.com/gateway-2"
     ]
+
+
+def test_the_invitation_examples_belong_together() -> None:
+    listed = load(INDEX["listMyInvitations"]["200"])
+    (invitation,) = ProjectInvitationList.model_validate(listed).items
+    assert invitation.expires_at - invitation.invited_at == INVITATION_TTL
+    fields = ("project_id", "project_slug", "project_name", "role")
+    accepted = load(INDEX["acceptInvitation"]["200"])
+    assert accepted == {field: listed["items"][0][field] for field in fields}
 
 
 def test_a_new_project_has_no_members() -> None:

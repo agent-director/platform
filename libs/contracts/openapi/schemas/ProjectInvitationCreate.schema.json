@@ -1,0 +1,37 @@
+{
+  "$defs": {
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A person to invite to a project.\n\nThe response never tells whether the login belongs to a user.",
+  "properties": {
+    "login": {
+      "description": "The login of the person. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+      "maxLength": 320,
+      "minLength": 1,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+      "title": "Login",
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/$defs/ProjectRole",
+      "description": "The role the person gets if they accept the invitation."
+    }
+  },
+  "required": [
+    "login",
+    "role"
+  ],
+  "title": "ProjectInvitationCreate",
+  "type": "object"
+}
