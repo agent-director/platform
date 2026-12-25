@@ -620,6 +620,11 @@ deploy() {
         --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
         --version "$POSTGRES_OPERATOR_VERSION" | \
         kube apply --server-side --force-conflicts -f -
+    kube wait --for=condition=Established \
+        crd/operatorconfigurations.acid.zalan.do \
+        crd/postgresqls.acid.zalan.do \
+        crd/postgresteams.acid.zalan.do \
+        --timeout "$WAIT_TIMEOUT"
     helm_context upgrade --install "$PROVIDER_RELEASE_NAME" postgres-operator \
         --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
         --version "$POSTGRES_OPERATOR_VERSION" \
@@ -628,7 +633,6 @@ deploy() {
         --set-string "configKubernetes.watched_namespace=$NAMESPACE" \
         --wait --timeout "$WAIT_TIMEOUT"
     wait_deployments "$PROVIDER_NAMESPACE" "$PROVIDER_RELEASE_NAME"
-    kube wait --for=condition=Established crd/postgresqls.acid.zalan.do --timeout "$WAIT_TIMEOUT"
 
     if run jq -e '.GH_PAT | length > 0' > /dev/null <<< "$APPLICATION_SETTINGS"; then
         run jq --arg namespace "$NAMESPACE" \

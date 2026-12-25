@@ -693,13 +693,20 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         for index, command in enumerate(commands)
         if "apply --server-side --force-conflicts -f -" in command
     )
+    crd_wait = next(
+        index
+        for index, command in enumerate(commands)
+        if "wait --for=condition=Established crd/operatorconfigurations.acid.zalan.do"
+        in command
+    )
     # `helm show crds | kube apply` runs both stages concurrently in a shell pipeline,
-    # so either side may log first, while both complete between RBAC and operator install.
+    # so either side may log first, while both complete before CRD wait and operator install.
     assert (
         platform_ns
         < rbac
         < min(crds, crd_apply)
         < max(crds, crd_apply)
+        < crd_wait
         < operator
         < platform
         < min(sql)
@@ -1428,7 +1435,12 @@ def normal_deploy_commands() -> list[str]:
                 " -f charts/postgres-operator-values.yaml"
                 f" --set-string configKubernetes.watched_namespace=platform-unit --wait {cluster}"
             ),
-            "kubectl wait --for=condition=Established crd/postgresqls.acid.zalan.do --timeout 600s",
+            (
+                "kubectl wait --for=condition=Established"
+                " crd/operatorconfigurations.acid.zalan.do"
+                " crd/postgresqls.acid.zalan.do"
+                " crd/postgresteams.acid.zalan.do --timeout 600s"
+            ),
             "kubectl create namespace platform-unit --dry-run=client -o json",
             # The two namespaces and the Secret tailscale-auth.
             *["kubectl apply -f -"] * 3,
