@@ -3536,11 +3536,15 @@ def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
     certificates = re.search(
         r"^ARG SMALLSTEP_CERTIFICATES_VERSION=(\S+)$", dockerfile, re.MULTILINE
     )
-    assert builder is not None and plugin is not None and certificates is not None
+    assert builder is not None and plugin is not None
     versions = go_suite_versions()
     assert versions[CADDY_MODULE] == f"v{builder.group(1)}"
     assert versions[CADDY_PLUGIN_MODULE] == plugin.group(1)
-    assert versions["github.com/smallstep/certificates"] == certificates.group(1)
+    if certificates is not None:
+        assert versions["github.com/smallstep/certificates"] == certificates.group(1), (
+            "if Caddy selects a newer smallstep/certificates than the Dockerfile sets, "
+            "remove the replacement from the Dockerfile"
+        )
 
 
 BUILD_INFO = (

@@ -23,7 +23,7 @@ Unit tests are organized across four workspace test roots configured in root `py
 
 It checks the exact headers that reach the upstream: a person's login and tailnet arrive, forged `Tailscale-*` headers are replaced, and a tagged node gets 401. The suite does not test network access rules or the WAF. The [mock tailnet](#mock-tailnet) does.
 
-`make test` and `make nx-ci` run it as the Nx project `caddy-plugin`. `make pytest-unit` does not. The plugin and Caddy versions in its `go.mod` must equal those in `images/caddy-tailscale/Dockerfile`: a unit test compares the files, and an integration test compares them with the built image. See [CONTRIBUTING.md](../CONTRIBUTING.md#ingress-plugin-suite) for the commands and the Go toolchain.
+`make test` and `make nx-ci` run it as the Nx project `caddy-plugin`. `make pytest-unit` does not. The plugin and Caddy versions in its `go.mod` must equal those in `images/caddy-tailscale/Dockerfile`: a unit test compares the files, and an integration test compares them with the built image. While the Dockerfile replaces `smallstep/certificates`, the unit test compares that version too. See [CONTRIBUTING.md](../CONTRIBUTING.md#ingress-plugin-suite) for the commands and the Go toolchain.
 
 ### Regenerating Replayer history fixtures
 
