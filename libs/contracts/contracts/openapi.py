@@ -37,7 +37,16 @@ and is either `public` or `human`.
 holding any one of them is enough. `x-constraints` adds conditions on top. On \
 an operation with `x-status: planned` they describe intent, not behaviour.
 
-The server enforces every rule. This document grants nothing."""
+The server enforces every rule. This document grants nothing.
+
+A response can gain optional fields within a major version, so a client ignores \
+fields that it does not know. `additionalProperties: false` on a response \
+describes this version only."""
+
+_NEXT_CURSOR_DESCRIPTION = (
+    "Pass it as `cursor`, with the same filters, to read the next page. Null on the "
+    "last page."
+)
 
 RESPONSE_DESCRIPTIONS = {
     200: "The request succeeded.",
@@ -331,6 +340,7 @@ def build_openapi(routes: Sequence[Route] = ROUTES) -> dict[str, Any]:
         cursor = schema.get("properties", {}).get("next_cursor")
         if cursor is not None:
             cursor["x-cursor"] = True
+            cursor["description"] = _NEXT_CURSOR_DESCRIPTION
     paths: dict[str, Any] = {}
     for route in routes:
         paths.setdefault(route.path, {})[route.method.lower()] = _operation(

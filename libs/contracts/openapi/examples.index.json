@@ -219,6 +219,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },

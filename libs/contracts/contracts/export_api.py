@@ -61,9 +61,17 @@ def _schema_file(name: str, components: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def _example_files() -> list[str]:
-    examples = OPENAPI_DIR / "examples"
-    return [path.relative_to(examples).as_posix() for path in examples.rglob("*.json")]
+def example_files(directory: Path = OPENAPI_DIR / "examples") -> list[str]:
+    """Return every file below `directory`, relative to it, except hidden files.
+
+    A file with another suffix than `.json` is listed too, so that a misnamed
+    example is reported and not overlooked.
+    """
+    return sorted(
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if path.is_file() and not path.name.startswith(".")
+    )
 
 
 def render() -> dict[str, bytes]:
@@ -76,7 +84,7 @@ def render() -> dict[str, bytes]:
     files = {DOCUMENT_NAME: _dump(document)}
     for name in components:
         files[f"schemas/{name}{_SCHEMA_SUFFIX}"] = _dump(_schema_file(name, components))
-    files[EXAMPLES_INDEX_NAME] = _dump(resolve_examples(ROUTES, _example_files()))
+    files[EXAMPLES_INDEX_NAME] = _dump(resolve_examples(ROUTES, example_files()))
     return files
 
 

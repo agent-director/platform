@@ -19,31 +19,134 @@
     "applied": false,
     "counts": [
       {
+        "kind": "agents",
+        "count": 0
+      },
+      {
+        "kind": "blocks",
+        "count": 0
+      },
+      {
         "kind": "credentials",
         "count": 2
+      },
+      {
+        "kind": "instruction_profiles",
+        "count": 0
+      },
+      {
+        "kind": "integrations",
+        "count": 0
+      },
+      {
+        "kind": "logical_models",
+        "count": 0
+      },
+      {
+        "kind": "openappa_batteries",
+        "count": 0
+      },
+      {
+        "kind": "openappa_policies",
+        "count": 0
+      },
+      {
+        "kind": "project_agent_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_block_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_instruction_profile_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_integration_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_logical_model_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_members",
+        "count": 0
+      },
+      {
+        "kind": "project_openappa_battery_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_openappa_policy_bindings",
+        "count": 0
       },
       {
         "kind": "project_risk_profiles",
         "count": 1
       },
       {
+        "kind": "project_variant_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_workflow_bindings",
+        "count": 0
+      },
+      {
+        "kind": "projects",
+        "count": 0
+      },
+      {
         "kind": "repo_bindings",
         "count": 1
       },
       {
+        "kind": "user_identities",
+        "count": 0
+      },
+      {
         "kind": "users",
         "count": 1
+      },
+      {
+        "kind": "variants",
+        "count": 0
+      },
+      {
+        "kind": "workflows",
+        "count": 0
       }
     ],
     "conflicts": [
       "credentials: alice@example.com/-/gateway",
-      "users: target not empty",
       "credentials: id=cred-aexample0000000000000001",
+      "credentials: target not empty",
       "repo_bindings: alice@example.com/payments#position=0",
+      "repo_bindings: target not empty",
+      "users: target not empty",
       "project_risk_profiles: a record time is later than this database's clock"
     ],
-    "conflicts_total": 5,
-    "role_grants": [],
-    "role_grants_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    "conflicts_total": 7,
+    "role_grants": [
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway-2",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": null,
+        "target": null
+      }
+    ],
+    "role_grants_sha256": "9a1697e7a3de0e9146d8159cd7f41083269d101d51e0076a9412fde27a9883e3"
   }
 }

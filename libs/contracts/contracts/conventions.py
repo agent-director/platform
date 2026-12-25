@@ -117,7 +117,10 @@ class PageQuery(BaseModel):
 
     cursor: str | None = Field(
         default=None,
-        description="The `next_cursor` of the previous page. Omit it for the first page.",
+        description=(
+            "The `next_cursor` of the previous page. Omit it for the first page. It is "
+            "valid only with the same path and filters, and refused with 422 otherwise."
+        ),
     )
     limit: int = Field(
         default=50,

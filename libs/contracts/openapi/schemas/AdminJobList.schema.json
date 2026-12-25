@@ -247,7 +247,7 @@
           "type": "boolean"
         },
         "conflicts": {
-          "description": "Why the bundle cannot be applied as it is, as text to show. The entries have no fixed format or order. At most 200 are listed.",
+          "description": "Where the bundle collides with the database, as text to show. The entries have no fixed format or order. At most 200 are listed. An empty list does not mean that the bundle can be applied: see `signature`.",
           "items": {
             "type": "string"
           },
@@ -289,6 +289,7 @@
           "type": "string"
         },
         "signature": {
+          "description": "Only a bundle with a `valid` signature can be applied. A dry run reports the other two values without failing.",
           "enum": [
             "valid",
             "absent",
@@ -568,6 +569,7 @@
           "type": "null"
         }
       ],
+      "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
       "title": "Next Cursor",
       "x-cursor": true
     }

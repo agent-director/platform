@@ -147,6 +147,7 @@
           "type": "null"
         }
       ],
+      "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
       "title": "Next Cursor",
       "x-cursor": true
     }

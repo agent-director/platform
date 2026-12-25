@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A project to create.",
+  "description": "A project to create. It starts without members.",
   "properties": {
     "goals": {
       "anyOf": [

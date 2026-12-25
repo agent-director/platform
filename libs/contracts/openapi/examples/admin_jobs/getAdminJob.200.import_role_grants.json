@@ -19,8 +19,52 @@
     "applied": false,
     "counts": [
       {
+        "kind": "agents",
+        "count": 0
+      },
+      {
+        "kind": "blocks",
+        "count": 0
+      },
+      {
         "kind": "credentials",
         "count": 1
+      },
+      {
+        "kind": "instruction_profiles",
+        "count": 0
+      },
+      {
+        "kind": "integrations",
+        "count": 0
+      },
+      {
+        "kind": "logical_models",
+        "count": 1
+      },
+      {
+        "kind": "openappa_batteries",
+        "count": 0
+      },
+      {
+        "kind": "openappa_policies",
+        "count": 0
+      },
+      {
+        "kind": "project_agent_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_block_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_instruction_profile_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_integration_bindings",
+        "count": 0
       },
       {
         "kind": "project_logical_model_bindings",
@@ -31,12 +75,48 @@
         "count": 1
       },
       {
+        "kind": "project_openappa_battery_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_openappa_policy_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_risk_profiles",
+        "count": 0
+      },
+      {
+        "kind": "project_variant_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_workflow_bindings",
+        "count": 0
+      },
+      {
+        "kind": "projects",
+        "count": 0
+      },
+      {
+        "kind": "repo_bindings",
+        "count": 0
+      },
+      {
         "kind": "user_identities",
         "count": 1
       },
       {
         "kind": "users",
         "count": 1
+      },
+      {
+        "kind": "variants",
+        "count": 0
+      },
+      {
+        "kind": "workflows",
+        "count": 0
       }
     ],
     "conflicts": [],
@@ -57,6 +137,30 @@
         "credential_id": "cred-aexample0000000000000001",
         "used_by": null,
         "target": null
+      },
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": "model_deployments:alice@example.com/platform-default/0",
+        "target": {
+          "provider": "openai",
+          "upstream_model": "example-large",
+          "api_base": "https://llm.example.com/api",
+          "query_params": {},
+          "extra_body": {
+            "temperature": 0.2
+          }
+        }
       },
       {
         "scope": "credential",
@@ -133,6 +237,6 @@
         "target": null
       }
     ],
-    "role_grants_sha256": "2e8476c431f2280a24b84915afcc1a1edb92f091f38702c2e05fca8d384f2813"
+    "role_grants_sha256": "a99c049c51f632e6da494df4725ed33073b0ed3b05ffdf2dcf6f5e054b78eab4"
   }
 }

@@ -188,7 +188,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
 - An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
 - A model used as both a request and a response must have the same schema in both modes and must not refer to itself, directly or through another model. Pydantic otherwise names it `Model-Input` and `Model-Output`, which raises `ContractError`. A `Decimal` field also differs between the modes.
-- A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. A list that is short by nature, such as the identities of one user, has only `items` and takes no `PageQuery`. The assembler marks every property named `next_cursor` with `x-cursor: true`, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
+- A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. A list that is short by nature, such as the identities of one user, has only `items` and takes no `PageQuery`. The assembler marks every property named `next_cursor` with `x-cursor: true`, gives it a description, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
 - A response model declares no defaults, so a generated client sees every field as present. Shared definitions embedded in a response are the exception.
 - An id is typed with its alias from `contracts.uids`, such as `UserId`, in models and path parameters alike. Never write its pattern again, and never use a UUID. A malformed id, or an id of another kind, is a 422; a well-formed id that is unknown is a 404. So is an id that exists below another parent: an `identity_id` of another user is a 404.
@@ -203,7 +203,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 ### Identity and permissions
 
-`contracts.identity` holds the models for users, their identities, the session, projects and memberships, and the permission matrix. The API enforces the matrix and the web interface hides controls with the same data.
+`contracts.identity` holds the models for users, their identities, the session, projects and memberships, and the permission matrix. The matrix is meant to be the one source for the API, to enforce it, and for the web interface, to hide controls by it. Nothing uses it yet: every route in this section and the next two is `planned`.
 
 | Platform role | Permissions |
 |---------------|-------------|
@@ -219,6 +219,8 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 **A membership is always required.** A platform role grants nothing inside a project, not even to an `admin`. An `admin` can list every project and manage its members, which includes adding themselves.
 
+**A new project has no members.** Its creator is not added, so nobody has a role in it until a caller with `platform.memberships.manage` adds the first member. Once a project has an admin, the last one cannot be removed or given another role.
+
 `effective_permissions` is the only place that turns roles into permissions. It also applies these limits:
 
 - A Tailscale identity has a capability ceiling, and a role above it counts as the ceiling. A caller whose tailnet grants no capability gets `NO_CAPABILITY`, which allows a viewer and observer at most. Other identities have no ceiling.
@@ -227,7 +229,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 It does not know whether the user is active: the caller refuses an inactive user first. The roles in a response (`platform_role`, `role`, `my_role`) are the stored ones, for display. A client decides with `permissions` and `project_permissions` of `GET /api/me`.
 
-`Login` trims and lowercases a login and refuses whitespace, control and invisible characters and `/`. It accepts the form of a platform id, because `POST /api/users` answers that with an error code of its own, 422 `login_reserved`. The handler makes that check on the normalised login: `USER-…` has the form of an id only once it is lowercased.
+`Login` trims and lowercases a login and refuses whitespace, control and invisible characters and `/`. Different letters that look alike still pass. It accepts the form of a platform id, because `POST /api/users` answers that with an error code of its own, 422 `login_reserved`. The handler makes that check on the normalised login: `USER-…` has the form of an id only once it is lowercased.
 
 ### Admin jobs
 
@@ -257,10 +259,10 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 `contracts.usage` holds what model calls cost, the monthly budget of each logical model and what is left of the providers' quotas.
 
 - **`Money` is decimal text**, such as `"3.0864175"`, with at most 12 decimals (`MONEY_DECIMALS`), always in US dollars. It is never a JSON number, and a client never passes it to `parseFloat` or `Number`, because both lose digits. Show it as it is, or calculate with a decimal library. `to_money` turns a cost of the gateway, a 64-bit float, into `Money` and rounds half-even.
-- A cost query spans at most 400 days, or 2,000 hours when `granularity` is `hour`. Times need an offset, and a `+` in a query string is written `%2B`. `group_by` repeats its key: `group_by=project&group_by=logical_model`.
+- A cost query spans at most 400 days, or 2,000 hours when `granularity` is `hour`. Times are RFC 3339 text with an offset, never a number, and a `+` in a query string is written `%2B`. `group_by` repeats its key: `group_by=project&group_by=logical_model`.
 - A group leaves out a dimension that its requests do not carry. A workload's request carries `run` but no confirmed project or user, so grouping by `project` does not show what workloads of that project cost (ADR 006, [Request path](../../docs/adr/006-bifrost-model-gateway.md#request-path)).
 - The budget and quota routes need `platform.usage.view`, although their paths are below `/api/catalog`. Spending is more sensitive than the catalog: a `viewer` sees the models but not what they cost.
-- These responses only grow. A change can add an optional field without a new major version, so a client ignores fields it does not know. Removing or renaming a field needs a new major `CONTRACT_VERSION`.
+- These responses only grow. A change can add an optional field without a new major version, so a client ignores fields it does not know, although a response schema says `additionalProperties: false` for the current version. The description of the document says so too. Removing or renaming a field needs a new major `CONTRACT_VERSION`.
 
 ### Validation detail
 
@@ -288,6 +290,6 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 | `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
 | `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |
 
-`contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route, so a shared error file can be added only once a route documents its status.
+`contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route (whatever its suffix; hidden files are ignored), so a shared error file can be added only once a route documents its status.
 
 `test_examples.py` validates every example against its response model. The primary example of a paged list has a `next_cursor` of null, and only a `.paged` variant has a cursor. Ids are a prefix, `aexample` and 16 digits, as in `user-aexample0000000000000001`, and timestamps are fixed.

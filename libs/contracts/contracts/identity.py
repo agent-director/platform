@@ -1,7 +1,7 @@
 """Users, identities, sessions, projects and memberships, and who may do what.
 
-The permission matrix lives here so that the API that enforces it and the web
-interface that hides controls read the same data. `effective_permissions` is the
+The permission matrix is meant to be the one source for the API, to enforce it,
+and for the web interface, to hide controls by it. `effective_permissions` is the
 only implementation of the rules that combine a role, an identity and a
 capability ceiling.
 
@@ -9,6 +9,7 @@ Request models trim and normalise what they accept. Response models take what
 the database holds, which can be older or wider than what a request may send.
 """
 
+import re
 from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
@@ -261,12 +262,32 @@ def effective_permissions(
 _NO_CONTROL = r"^[^\x00-\x1f\x7f-\x9f]+$"
 
 
-def _require_printable(value: str) -> str:
-    """Refuse characters that cannot be seen, so that two names never look alike."""
-    if not value.isprintable():
+# Characters that show nothing although `str.isprintable` accepts them: the
+# default-ignorable code points of Unicode, and U+2800 BRAILLE PATTERN BLANK.
+_BLANK = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+
+
+def _require_visible(value: str) -> str:
+    """Refuse characters that show nothing, which make two names look the same.
+
+    Different letters that look alike still pass.
+    """
+    if not value.isprintable() or _BLANK.search(value):
         raise ValueError("must not contain invisible characters")
     return value
 
+
+def _require_length(value: str, limit: int) -> str:
+    """Check the length again, because lowercasing can make a text longer."""
+    if len(value) > limit:
+        raise ValueError(f"must be at most {limit} characters once lowercased")
+    return value
+
+
+_LOGIN_LENGTH = 320
+_EXTERNAL_ID_LENGTH = 256
 
 # Both patterns refuse U+212A KELVIN SIGN, which lowercases to an ASCII `k`. A
 # pattern is matched before the text is lowercased.
@@ -276,15 +297,17 @@ Login = Annotated[
         strip_whitespace=True,
         to_lower=True,
         min_length=1,
-        max_length=320,
+        max_length=_LOGIN_LENGTH,
         pattern=r"^[^\s\x00-\x1f\x7f-\x9f/\u212a]+$",
     ),
-    AfterValidator(_require_printable),
+    AfterValidator(_require_visible),
+    AfterValidator(lambda value: _require_length(value, _LOGIN_LENGTH)),
 ]
 """A login, trimmed and lowercased.
 
-It holds no whitespace, control or invisible character and no `/`. A login with the form of a
-platform id passes here, because the API refuses it with an error code of its own.
+It holds no whitespace, control or invisible character and no `/`. A login with
+the form of a platform id passes here, because the API refuses it with an error
+code of its own.
 """
 
 Tailnet = Annotated[
@@ -304,10 +327,10 @@ ExternalId = Annotated[
     StringConstraints(
         strip_whitespace=True,
         min_length=1,
-        max_length=256,
+        max_length=_EXTERNAL_ID_LENGTH,
         pattern=r"^[^\x00-\x1f\x7f-\x9f\u212a]+$",
     ),
-    AfterValidator(_require_printable),
+    AfterValidator(_require_visible),
 ]
 """The trimmed id of an account on another surface.
 
@@ -420,7 +443,9 @@ class SurfaceIdentityLink(BaseModel):
     @field_validator("external_id")
     @classmethod
     def _lowercase_cli(cls, value: str, info: ValidationInfo) -> str:
-        return value.lower() if info.data.get("surface") == "cli" else value
+        if info.data.get("surface") != "cli":
+            return value
+        return _require_length(value.lower(), _EXTERNAL_ID_LENGTH)
 
 
 class UserAdminView(BaseModel):
@@ -637,7 +662,7 @@ class ProjectList(BaseModel):
 
 
 class ProjectCreate(BaseModel):
-    """A project to create."""
+    """A project to create. It starts without members."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

@@ -25,6 +25,7 @@ from contracts.export_api import (
     EXAMPLES_INDEX_NAME,
     OPENAPI_DIR,
     SCHEMA_DIALECT,
+    example_files,
     main,
     render,
 )
@@ -340,6 +341,15 @@ def test_there_is_no_security_or_server_entry(throwaway: dict[str, Any]) -> None
     assert "servers" not in throwaway
     assert "securitySchemes" not in throwaway["components"]
     assert not any("security" in op for _, _, op in operations(throwaway))
+
+
+def test_the_description_says_that_responses_can_grow() -> None:
+    text = build_openapi([])["info"]["description"]
+    assert text.endswith(
+        "A response can gain optional fields within a major version, so a client "
+        "ignores fields that it does not know. `additionalProperties: false` on a "
+        "response describes this version only."
+    )
 
 
 def test_the_description_states_the_ingress_model(throwaway: dict[str, Any]) -> None:
@@ -676,6 +686,10 @@ def test_next_cursor_is_marked_and_nothing_else_is(throwaway: dict[str, Any]) ->
     assert marked == [("ItemPage", "next_cursor")]
     cursor = throwaway["components"]["schemas"]["ItemPage"]["properties"]["next_cursor"]
     assert cursor["x-cursor"] is True
+    assert cursor["description"] == (
+        "Pass it as `cursor`, with the same filters, to read the next page. Null on "
+        "the last page."
+    )
     assert "next_cursor" in throwaway["components"]["schemas"]["ItemPage"]["required"]
 
 
@@ -1075,10 +1089,28 @@ def test_check_mode_reports_a_changed_example_index(
     assert DOCUMENT_NAME not in out
 
 
+def test_every_file_below_the_examples_is_listed_except_hidden_ones(
+    tmp_path: Path,
+) -> None:
+    listed = ["a.yaml", "identity/a.json", "identity/a.json.bak", "identity/b.JSON"]
+    for name in [*listed, ".DS_Store", "identity/.a.json.swp"]:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("{}\n")
+    assert example_files(tmp_path) == listed
+
+
+@pytest.mark.parametrize("suffix", [".yaml", ".JSON", ".json.bak"])
+def test_a_misnamed_example_is_an_orphan(suffix: str) -> None:
+    stray = f"catalog/listThings.200.old{suffix}"
+    with pytest.raises(ContractError) as caught:
+        resolve_examples(RESOLVED_ROUTES, [*RESOLVED_FILES, stray])
+    assert str(caught.value) == f"orphan example: {stray}"
+
+
 def test_an_example_problem_stops_the_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(export_api, "_example_files", lambda: ["health/stray.json"])
+    monkeypatch.setattr(export_api, "example_files", lambda: ["health/stray.json"])
     with pytest.raises(ContractError, match="orphan example: health/stray.json"):
         main([], out_dir=tmp_path)
     assert _listing(tmp_path) == {}

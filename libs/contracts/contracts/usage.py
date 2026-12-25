@@ -5,14 +5,16 @@ contract, because clients ignore fields they do not know. Removing or renaming a
 field needs a new major `CONTRACT_VERSION`.
 """
 
-from datetime import timedelta
-from decimal import ROUND_HALF_EVEN, Context, Decimal
+import re
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StringConstraints,
@@ -40,19 +42,23 @@ Money = Annotated[
 """An amount that is not negative, as decimal text. It is never a JSON number."""
 
 # Enough digits for the largest float and for every decimal of `Money`.
-_MONEY_CONTEXT = Context(prec=400, rounding=ROUND_HALF_EVEN)
+_MONEY_CONTEXT = Context(prec=400, rounding=ROUND_HALF_EVEN, traps=[InvalidOperation])
 _MONEY_STEP = Decimal(1).scaleb(-MONEY_DECIMALS)
 
 
 def to_money(value: float | Decimal) -> str:
     """Return a cost as `Money`, rounded half-even to `MONEY_DECIMALS` decimals.
 
-    Raises `ValueError` for a cost that is negative or not finite.
+    Raises `ValueError` for a cost that is negative, not finite or far larger than
+    any float.
     """
     amount = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
     if not amount.is_finite() or amount < 0:
         raise ValueError("a cost must be finite and not negative")
-    rounded = amount.copy_abs().quantize(_MONEY_STEP, context=_MONEY_CONTEXT)
+    try:
+        rounded = amount.copy_abs().quantize(_MONEY_STEP, context=_MONEY_CONTEXT)
+    except InvalidOperation:
+        raise ValueError("a cost is too large") from None
     return format(rounded, "f").rstrip("0").rstrip(".")
 
 
@@ -68,14 +74,14 @@ class Granularity(StrEnum):
     month = "month"
 
 
+# ADR 006, "Request path", lists what the gateway records for a request.
 class UsageDimension(StrEnum):
     """What costs can be grouped by.
 
-    ADR 006 lists what the gateway records for a request. `project` and `user`
-    come from requests that people make, and `run` from requests of workloads. A
-    group leaves out a dimension that its requests do not carry, so grouping by
-    `project` does not assign the cost of a workload to a project. `deployment`
-    is a label made of the provider and the model, not an id.
+    `project` and `user` come from requests that people make, and `run` from
+    requests of workloads. A group leaves out a dimension that its requests do not
+    carry, so grouping by `project` does not assign the cost of a workload to a
+    project. `deployment` is a label made of the provider and the model, not an id.
     """
 
     project = "project"
@@ -89,6 +95,24 @@ _MAX_RANGE = timedelta(days=400)
 # Keeps a series at 2,000 points or fewer. The longest range has fewer points than
 # that for every other granularity.
 _MAX_HOURLY_RANGE = timedelta(hours=2000)
+_RFC_3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
+def _require_rfc_3339(value: object) -> object:
+    """Refuse a number, which Pydantic would read as seconds since 1970."""
+    if isinstance(value, datetime) or (
+        isinstance(value, str) and _RFC_3339.fullmatch(value)
+    ):
+        return value
+    raise ValueError(
+        "must be an RFC 3339 time with an offset, such as 2026-01-01T00:00:00Z"
+    )
+
+
+_QueryTime = Annotated[AwareDatetime, BeforeValidator(_require_rfc_3339)]
 _OFFSET_NOTE = "Give the time an offset, and write `+` as `%2B` or use `Z`."
 
 
@@ -110,10 +134,10 @@ class UsageQueryBase(BaseModel):
     )
 
     # Validators read the fields declared before their own.
-    range_start: AwareDatetime = Field(
+    range_start: _QueryTime = Field(
         description=f"The start of the range, which is included. {_OFFSET_NOTE}"
     )
-    range_end: AwareDatetime = Field(
+    range_end: _QueryTime = Field(
         description=(
             "The end of the range, which is not included. It is after `range_start` "
             f"by at most 400 days. {_OFFSET_NOTE}"
@@ -174,7 +198,11 @@ class UsageQuery(UsageQueryBase):
     """Query parameters of the costs of the whole platform."""
 
     project_id: ProjectId | None = Field(
-        default=None, description="Count only requests of this project."
+        default=None,
+        description=(
+            "Count only requests that people made in this project. Requests of "
+            "workloads, such as agent runs, are left out."
+        ),
     )
 
 

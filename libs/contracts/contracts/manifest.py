@@ -68,6 +68,14 @@ NON_MEMBER_CONSTRAINT = (
 
 _ACTIVE_PROJECT_CONSTRAINT = "the members of an archived project cannot be changed"
 
+_LAST_PROJECT_ADMIN_CONSTRAINT = (
+    "the last admin of a project cannot be removed or given another role"
+)
+
+_WORKLOAD_COST_CONSTRAINT = (
+    "the costs of a project leave out requests of workloads, such as agent runs"
+)
+
 _ONE_ACTIVE_JOB_CONSTRAINT = "a user has at most one pending or running job"
 
 _BREAK_GLASS_USER_CONSTRAINT = (
@@ -167,7 +175,8 @@ ROUTES: tuple[Route, ...] = (
         constraints=(
             "login must not have the form of a platform id",
             "tailnet must be the tailnet this server is configured for",
-            "the login of the break-glass user is reserved",
+            "the login must not be in use (409)",
+            "the login of the break-glass user counts as taken (409)",
         ),
         request=UserCreate,
         responses={201: UserAdminView, **_errors(409, 422)},
@@ -216,6 +225,7 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.platform_users_manage,),
         constraints=(
             "a user has at most 50 identities",
+            "the account must not be linked to any user yet (409)",
             _BREAK_GLASS_USER_CONSTRAINT,
         ),
         path_params=UserPath,
@@ -305,7 +315,14 @@ ROUTES: tuple[Route, ...] = (
         summary="Create a project",
         auth="human",
         permissions=(Permission.platform_projects_create,),
-        constraints=(SLUG_CONSTRAINT,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "the slug must not be in use by another project of the same owner (409)",
+            (
+                "a new project has no members, so my_role and goals are null; a caller "
+                "with platform.memberships.manage adds the first member"
+            ),
+        ),
         request=ProjectCreate,
         responses={201: ProjectSummary, **_errors(409, 422)},
         status="planned",
@@ -319,10 +336,13 @@ ROUTES: tuple[Route, ...] = (
         summary="Change a project",
         auth="human",
         permissions=(Permission.project_manage,),
-        constraints=(NON_MEMBER_CONSTRAINT,),
+        constraints=(
+            "an archived project cannot be changed (409)",
+            NON_MEMBER_CONSTRAINT,
+        ),
         path_params=ProjectPath,
         request=ProjectUpdate,
-        responses={200: ProjectSummary, **_errors(404, 422)},
+        responses={200: ProjectSummary, **_errors(404, 409, 422)},
         status="planned",
         roadmap_entry="1.1b",
     ),
@@ -334,7 +354,10 @@ ROUTES: tuple[Route, ...] = (
         summary="Archive a project",
         auth="human",
         permissions=(Permission.project_manage,),
-        constraints=(NON_MEMBER_CONSTRAINT,),
+        constraints=(
+            "archiving an archived project returns it unchanged (200)",
+            NON_MEMBER_CONSTRAINT,
+        ),
         path_params=ProjectPath,
         responses={200: ProjectSummary, **_errors(404, 422)},
         status="planned",
@@ -370,7 +393,7 @@ ROUTES: tuple[Route, ...] = (
             Permission.platform_memberships_manage,
         ),
         constraints=(
-            "a project keeps at least one admin",
+            _LAST_PROJECT_ADMIN_CONSTRAINT,
             "an inactive user cannot be added or given another role",
             _ACTIVE_PROJECT_CONSTRAINT,
             NON_MEMBER_CONSTRAINT,
@@ -394,7 +417,7 @@ ROUTES: tuple[Route, ...] = (
             Permission.platform_memberships_manage,
         ),
         constraints=(
-            "a project keeps at least one admin",
+            _LAST_PROJECT_ADMIN_CONSTRAINT,
             _ACTIVE_PROJECT_CONSTRAINT,
             NON_MEMBER_CONSTRAINT,
         ),
@@ -414,6 +437,7 @@ ROUTES: tuple[Route, ...] = (
         constraints=(
             SLUG_CONSTRAINT,
             "project_slug must name an existing project",
+            "a project_slug that projects of several owners share is refused (409)",
             _ONE_ACTIVE_JOB_CONSTRAINT,
         ),
         request=ExportRequestCreate,
@@ -454,6 +478,13 @@ ROUTES: tuple[Route, ...] = (
                 "platform.catalog.manage"
             ),
             _ONE_ACTIVE_JOB_CONSTRAINT,
+            "a bundle that is unknown, or that the caller may not use, is a 404",
+            "expected_sha256 must equal the sha256 of the bundle (409)",
+            (
+                "expected_role_grants_sha256 must equal the role_grants_sha256 of a "
+                "succeeded dry run of the same bundle (409)"
+            ),
+            "an expired bundle is a 410",
         ),
         request=ImportRequestCreate,
         responses={202: AdminJob, **_errors(404, 409, 410, 422, 503)},
@@ -512,6 +543,11 @@ ROUTES: tuple[Route, ...] = (
         ),
         auth="human",
         permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "a job that is not an export is a 404",
+            "an export that is pending, running, failed or cancelled is a 409",
+            "an expired export is a 410",
+        ),
         path_params=AdminJobPath,
         responses={200: Binary, **_errors(404, 409, 410, 422)},
         status="planned",
@@ -525,7 +561,7 @@ ROUTES: tuple[Route, ...] = (
         summary="Get what model calls cost",
         auth="human",
         permissions=(Permission.platform_usage_view,),
-        constraints=(SLUG_CONSTRAINT,),
+        constraints=(SLUG_CONSTRAINT, _WORKLOAD_COST_CONSTRAINT),
         query=UsageQuery,
         responses={200: UsageResponse, **_errors(422)},
         status="planned",
@@ -541,6 +577,7 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.project_usage_view,),
         constraints=(
             SLUG_CONSTRAINT,
+            _WORKLOAD_COST_CONSTRAINT,
             NON_MEMBER_CONSTRAINT,
         ),
         path_params=ProjectPath,

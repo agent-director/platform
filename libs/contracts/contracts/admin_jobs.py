@@ -432,7 +432,12 @@ class ImportResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: Literal["import"]
-    signature: Literal["valid", "absent", "invalid"]
+    signature: Literal["valid", "absent", "invalid"] = Field(
+        description=(
+            "Only a bundle with a `valid` signature can be applied. A dry run reports "
+            "the other two values without failing."
+        )
+    )
     applied: bool = Field(description="False for a dry run, which writes nothing.")
     counts: list[ImportCount] = Field(
         description="The number of rows in the bundle for each kind, sorted by `kind`."
@@ -440,8 +445,9 @@ class ImportResult(BaseModel):
     conflicts: list[str] = Field(
         max_length=200,
         description=(
-            "Why the bundle cannot be applied as it is, as text to show. The "
-            "entries have no fixed format or order. At most 200 are listed."
+            "Where the bundle collides with the database, as text to show. The "
+            "entries have no fixed format or order. At most 200 are listed. An empty "
+            "list does not mean that the bundle can be applied: see `signature`."
         ),
     )
     conflicts_total: int = Field(

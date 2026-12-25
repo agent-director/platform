@@ -9,7 +9,7 @@ import typing
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, NewType, TypeVar, cast
 from uuid import UUID
 
 import pytest
@@ -21,10 +21,12 @@ from pydantic import (
     Field,
     ImportString,
     JsonValue,
+    RootModel,
     TypeAdapter,
     ValidationError,
     create_model,
 )
+from typing_extensions import TypeAliasType, TypedDict
 
 import contracts
 import contracts.definitions
@@ -540,7 +542,7 @@ IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
         "PATCH",
         "/api/projects/{project_id}",
         ("project.manage",),
-        {200, 404, 422},
+        {200, 404, 409, 422},
         "1.1b",
     ),
     "archiveProject": (
@@ -592,18 +594,26 @@ ARCHIVED_PROJECT = "the members of an archived project cannot be changed"
 BREAK_GLASS_USER = (
     "the break-glass user cannot be changed, linked or added to a project"
 )
+LAST_PROJECT_ADMIN = (
+    "the last admin of a project cannot be removed or given another role"
+)
 STATED_RULES = {
     "createUser": (
         "login must not have the form of a platform id",
         "tailnet must be the tailnet this server is configured for",
-        "the login of the break-glass user is reserved",
+        "the login must not be in use (409)",
+        "the login of the break-glass user counts as taken (409)",
     ),
     "updateUser": (
         "the last active admin cannot be demoted or deactivated",
         "a caller cannot change their own platform_role or is_active",
         BREAK_GLASS_USER,
     ),
-    "linkUserIdentity": ("a user has at most 50 identities", BREAK_GLASS_USER),
+    "linkUserIdentity": (
+        "a user has at most 50 identities",
+        "the account must not be linked to any user yet (409)",
+        BREAK_GLASS_USER,
+    ),
     "verifyUserIdentity": (BREAK_GLASS_USER,),
     "deleteUserIdentity": ("a tailscale identity cannot be deleted", BREAK_GLASS_USER),
     "listProjects": (
@@ -618,13 +628,22 @@ STATED_RULES = {
             "project with my_role and goals null"
         ),
     ),
+    "createProject": (
+        "the slug must not be in use by another project of the same owner (409)",
+        (
+            "a new project has no members, so my_role and goals are null; a caller with "
+            "platform.memberships.manage adds the first member"
+        ),
+    ),
+    "updateProject": ("an archived project cannot be changed (409)",),
+    "archiveProject": ("archiving an archived project returns it unchanged (200)",),
     "putMember": (
-        "a project keeps at least one admin",
+        LAST_PROJECT_ADMIN,
         "an inactive user cannot be added or given another role",
         ARCHIVED_PROJECT,
         BREAK_GLASS_USER,
     ),
-    "deleteMember": ("a project keeps at least one admin", ARCHIVED_PROJECT),
+    "deleteMember": (LAST_PROJECT_ADMIN, ARCHIVED_PROJECT),
 }
 
 
@@ -646,7 +665,12 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         "POST",
         "/api/admin/exports",
         {202, 409, 422, 503},
-        (SLUG_CONSTRAINT, "project_slug must name an existing project", ONE_JOB),
+        (
+            SLUG_CONSTRAINT,
+            "project_slug must name an existing project",
+            "a project_slug that projects of several owners share is refused (409)",
+            ONE_JOB,
+        ),
     ),
     "uploadImportBundle": (
         "POST",
@@ -665,6 +689,13 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
             "allow_role_grants=true additionally requires platform.users.manage",
             "applying a credential grant additionally requires platform.catalog.manage",
             ONE_JOB,
+            "a bundle that is unknown, or that the caller may not use, is a 404",
+            "expected_sha256 must equal the sha256 of the bundle (409)",
+            (
+                "expected_role_grants_sha256 must equal the role_grants_sha256 of a "
+                "succeeded dry run of the same bundle (409)"
+            ),
+            "an expired bundle is a 410",
         ),
     ),
     "listAdminJobs": ("GET", "/api/admin/jobs", {200, 422}, ()),
@@ -679,7 +710,11 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         "GET",
         "/api/admin/jobs/{job_id}/download",
         {200, 404, 409, 410, 422},
-        (),
+        (
+            "a job that is not an export is a 404",
+            "an export that is pending, running, failed or cancelled is a 409",
+            "an expired export is a 410",
+        ),
     ),
 }
 
@@ -715,19 +750,22 @@ def test_the_upload_is_multipart_and_the_download_is_binary() -> None:
 # A viewer sees the model catalog but not what it costs, so the budget and quota
 # routes need more than `platform.catalog.view`.
 USAGE_VIEW = ("platform.usage.view",)
+NO_WORKLOADS = (
+    "the costs of a project leave out requests of workloads, such as agent runs"
+)
 USAGE_ROUTES: dict[str, tuple[str, tuple[str, ...], set[int], tuple[str, ...], str]] = {
     "getUsageCosts": (
         "/api/usage/costs",
         USAGE_VIEW,
         {200, 422},
-        (SLUG_CONSTRAINT,),
+        (SLUG_CONSTRAINT, NO_WORKLOADS),
         "1.5",
     ),
     "getProjectUsageCosts": (
         "/api/projects/{project_id}/usage/costs",
         ("project.usage.view",),
         {200, 404, 422},
-        (SLUG_CONSTRAINT, NON_MEMBER_CONSTRAINT),
+        (SLUG_CONSTRAINT, NO_WORKLOADS, NON_MEMBER_CONSTRAINT),
         "1.5",
     ),
     "listBudgets": ("/api/budgets", USAGE_VIEW, {200, 422}, (), "1.4"),
@@ -774,35 +812,27 @@ def test_project_routes_state_the_non_member_rule() -> None:
     assert stating == below_a_project
 
 
-# `Slug` is recognised by its validator, because `Annotated[Slug, ...]` is flattened
-# and no longer equals `Slug`.
-SLUG_MARKER = next(
-    item for item in cast(Any, Slug).__metadata__ if isinstance(item, AfterValidator)
+# The validator of `Slug`. Pydantic keeps it in the core schema of every type that
+# can hold a slug, whatever way the type is built.
+SLUG_CHECK = next(
+    item.func
+    for item in cast(Any, Slug).__metadata__
+    if isinstance(item, AfterValidator)
 )
 
 
-def uses_slug(tp: Any, seen: set[object]) -> bool:
-    """Return whether a value of type `tp` can hold a `Slug`."""
-    if isinstance(tp, typing.TypeAliasType):
-        if tp in seen:
-            return False
-        seen.add(tp)
-        return uses_slug(tp.__value__, seen)
-    if typing.get_origin(tp) is Annotated and SLUG_MARKER in tp.__metadata__:
-        return True
-    if isinstance(tp, type) and issubclass(tp, BaseModel):
-        if tp in seen:
-            return False
-        seen.add(tp)
-        # `model_fields` gives a plain `str` for a `Slug` field.
-        hints = typing.get_type_hints(tp, include_extras=True)
-        return any(uses_slug(hints[name], seen) for name in tp.model_fields)
-    return any(uses_slug(arg, seen) for arg in typing.get_args(tp))
+def uses_slug(schema: object) -> bool:
+    """Return whether a part of a Pydantic core schema holds the check of a slug."""
+    if isinstance(schema, dict):
+        return any(uses_slug(value) for value in schema.values())
+    if isinstance(schema, (list, tuple)):
+        return any(uses_slug(item) for item in schema)
+    return schema is SLUG_CHECK
 
 
 def takes_slug(route: Route) -> bool:
     models = (route.path_params, route.query, route.request)
-    return any(uses_slug(model, set()) for model in models if model is not None)
+    return any(uses_slug(TypeAdapter(m).core_schema) for m in models if m is not None)
 
 
 def test_slug_routes_state_the_id_rule() -> None:
@@ -850,6 +880,42 @@ class RecursiveSlug(BaseModel):
     slug: Slug
 
 
+class RootSlug(RootModel[Slug]):
+    pass
+
+
+class SlugDict(TypedDict):
+    slug: Slug
+
+
+class TypedDictSlug(BaseModel):
+    item: SlugDict
+
+
+@dataclasses.dataclass
+class SlugData:
+    slug: Slug
+
+
+class DataclassSlug(BaseModel):
+    item: SlugData
+
+
+NewSlug = NewType("NewSlug", Slug)
+
+
+class NewTypeSlug(BaseModel):
+    slug: NewSlug
+
+
+Item = TypeVar("Item")
+BySlug = TypeAliasType("BySlug", dict[Slug, Item], type_params=(Item,))
+
+
+class AliasSlug(BaseModel):
+    counts: BySlug[int]
+
+
 class NoSlug(BaseModel):
     limits: typing.ClassVar[Slug] = "a"
 
@@ -871,6 +937,11 @@ class NoSlug(BaseModel):
         SlugKeys,
         NestedSlug,
         RecursiveSlug,
+        RootSlug,
+        TypedDictSlug,
+        DataclassSlug,
+        NewTypeSlug,
+        AliasSlug,
     ],
 )
 @pytest.mark.parametrize("slot", ["path_params", "query", "request"])

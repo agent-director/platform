@@ -310,6 +310,29 @@ INVISIBLE = {
     "byte-order-mark": "a\N{ZERO WIDTH NO-BREAK SPACE}b",
 }
 KELVIN = "mi\N{KELVIN SIGN}e"
+# The Default_Ignorable_Code_Point property of Unicode, and the empty braille cell.
+SHOWS_NOTHING = [
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+]
+# Lowercases to two characters.
+DOTTED_I = "\N{LATIN CAPITAL LETTER I WITH DOT ABOVE}"
 
 
 def error_types(validate: Callable[[], object]) -> list[str]:
@@ -368,6 +391,45 @@ def test_login_refuses_every_whitespace_character() -> None:
             continue
         accepted.append(char)
     assert accepted == []
+
+
+@pytest.mark.parametrize(
+    ("adapter", "also_refused"),
+    [(LOGIN, " /\N{KELVIN SIGN}"), (EXTERNAL_ID, "\N{KELVIN SIGN}")],
+)
+def test_only_characters_that_show_something_are_accepted(
+    adapter: TypeAdapter[str], also_refused: str
+) -> None:
+    blank = {chr(code) for low, high in SHOWS_NOTHING for code in range(low, high + 1)}
+    printable = set(filter(str.isprintable, map(chr, range(sys.maxunicode + 1))))
+    refused = set()
+    for char in blank | printable:
+        try:
+            adapter.validate_python(f"a{char}b")
+        except ValidationError:
+            refused.add(char)
+    assert refused == blank | set(also_refused)
+
+
+def test_the_length_is_checked_again_after_lowercasing() -> None:
+    assert LOGIN.validate_python(DOTTED_I * 160) == (DOTTED_I * 160).lower()
+    with pytest.raises(ValidationError) as caught:
+        LOGIN.validate_python(DOTTED_I * 161)
+    assert format_validation_detail(caught.value.errors()) == (
+        "Value error, must be at most 320 characters once lowercased"
+    )
+
+    def link(surface: str, count: int) -> str:
+        payload = {"surface": surface, "external_id": DOTTED_I * count}
+        return SurfaceIdentityLink.model_validate(payload).external_id
+
+    assert len(link("cli", 128)) == 256
+    assert link("slack", 256) == DOTTED_I * 256
+    with pytest.raises(ValidationError) as caught:
+        link("cli", 129)
+    assert format_validation_detail(caught.value.errors()) == (
+        "external_id: Value error, must be at most 256 characters once lowercased"
+    )
 
 
 @pytest.mark.parametrize(

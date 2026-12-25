@@ -2,6 +2,7 @@
 
 import math
 import sys
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -127,6 +128,13 @@ def test_a_cost_that_is_negative_or_not_finite_is_refused(
     assert str(caught.value) == "a cost must be finite and not negative"
 
 
+@pytest.mark.parametrize("value", [Decimal("1e500"), Decimal(10) ** 388])
+def test_a_cost_that_is_too_large_is_refused(value: Decimal) -> None:
+    with pytest.raises(ValueError) as caught:
+        to_money(value)
+    assert str(caught.value) == "a cost is too large"
+
+
 def test_money_is_string_in_openapi() -> None:
     components = build_openapi()["components"]["schemas"]
     assert "Money" not in components
@@ -207,10 +215,54 @@ def test_the_range_of_a_query(
         assert refused(model, query(**changes)) == expected
 
 
+RFC_3339 = "must be an RFC 3339 time with an offset, such as 2026-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("granularity", ["hour", "day"])
 @pytest.mark.parametrize("field", ["range_start", "range_end"])
-def test_a_time_needs_an_offset(field: str) -> None:
-    detail = refused(UsageQuery, query(**{field: "2026-01-02T00:00:00"}))
-    assert detail == f"{field}: Input should have timezone info"
+@pytest.mark.parametrize(
+    "value",
+    [
+        20260101,
+        20260101.5,
+        True,
+        None,
+        "20260101",
+        "20260101.5",
+        "2026-01-02",
+        "2026-01-02T00:00:00",
+        "2026-01-02T00:00Z",
+        # A `+` that was not percent-encoded.
+        "2026-01-02T00:00:00 02:00",
+        "2026-01-02T00:00:00Z\n",
+        "bad",
+    ],
+)
+def test_a_time_is_rfc_3339_text_with_an_offset(
+    field: str, granularity: str, value: object
+) -> None:
+    detail = refused(UsageQuery, query(granularity=granularity, **{field: value}))
+    assert detail == f"{field}: Value error, {RFC_3339}"
+
+
+def test_a_time_can_be_a_datetime_or_have_a_fraction() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    parsed = UsageQuery.model_validate(query(range_start=start))
+    assert parsed.range_start == start
+    fraction = UsageQuery.model_validate(
+        query(range_start="2026-01-01T02:00:00.5+02:00")
+    )
+    assert fraction.range_start == start + timedelta(milliseconds=500)
+    assert refused(UsageQuery, query(range_start=start.replace(tzinfo=None))) == (
+        "range_start: Input should have timezone info"
+    )
+    schema = UsageQuery.model_json_schema()["properties"]["range_start"]
+    assert (schema["type"], schema["format"]) == ("string", "date-time")
+
+
+def test_an_impossible_time_is_refused() -> None:
+    detail = refused(UsageQuery, query(range_start="2026-13-01T00:00:00Z"))
+    assert detail.startswith("range_start: Input should be a valid datetime")
 
 
 def test_group_by_is_unique_and_short() -> None:

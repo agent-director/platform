@@ -16,15 +16,14 @@ from contracts.conventions import (
     ErrorResponse,
     format_validation_detail,
 )
-from contracts.export_api import OPENAPI_DIR
+from contracts.export_api import OPENAPI_DIR, example_files
 from contracts.identity import MeResponse, UserCreate, effective_permissions
 from contracts.manifest import ROUTES, Route, is_unsafe
 from contracts.openapi import ContractError, resolve_examples
 from contracts.uids import is_registered_id
 from contracts.usage import UsageQuery, UsageResponse
 
-EXAMPLES = OPENAPI_DIR / "examples"
-FILES = sorted(p.relative_to(EXAMPLES).as_posix() for p in EXAMPLES.rglob("*.json"))
+FILES = example_files()
 INDEX = resolve_examples(ROUTES, FILES)
 SCENARIOS = [
     pytest.param(route, scenario, name, id=f"{route.operation_id}-{scenario}")
@@ -247,7 +246,8 @@ def test_the_grant_example_shows_every_scope_and_a_model_binding() -> None:
     }
     uses = [item["used_by"] for item in grants if item["used_by"] is not None]
     assert uses == [
-        "project_logical_model_bindings:alice@example.com/payments/platform-default/0"
+        "model_deployments:alice@example.com/platform-default/0",
+        "project_logical_model_bindings:alice@example.com/payments/platform-default/0",
     ]
 
 
@@ -255,11 +255,28 @@ def test_the_conflict_example_shows_every_format_of_the_importer() -> None:
     result = load(INDEX["getAdminJob"]["200.import_conflicts"])["result"]
     assert result["conflicts"] == [
         "credentials: alice@example.com/-/gateway",
-        "users: target not empty",
         "credentials: id=cred-aexample0000000000000001",
+        "credentials: target not empty",
         "repo_bindings: alice@example.com/payments#position=0",
+        "repo_bindings: target not empty",
+        "users: target not empty",
         "project_risk_profiles: a record time is later than this database's clock",
     ]
+    # The bundle has two credentials. The one whose name is free is still a grant.
+    assert [item["credential_ref"] for item in result["role_grants"]] == [
+        "alice@example.com/gateway-2"
+    ]
+
+
+def test_a_new_project_has_no_members() -> None:
+    project = load(INDEX["createProject"]["201"])
+    assert (project["my_role"], project["goals"]) == (None, None)
+
+
+def test_the_user_list_holds_every_member_of_the_example_project() -> None:
+    users = [item["id"] for item in load(INDEX["listUsers"]["200"])["items"]]
+    members = load(INDEX["listMembers"]["200"])["items"]
+    assert users == [item["user"]["id"] for item in members]
 
 
 def test_the_cost_example_covers_30_days_for_each_group() -> None:

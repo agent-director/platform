@@ -186,6 +186,7 @@
                 "type": "null"
               }
             ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
             "title": "Next Cursor",
             "x-cursor": true
           }
@@ -340,6 +341,7 @@
                 "type": "null"
               }
             ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
             "title": "Next Cursor",
             "x-cursor": true
           }
@@ -831,7 +833,7 @@
             "type": "boolean"
           },
           "conflicts": {
-            "description": "Why the bundle cannot be applied as it is, as text to show. The entries have no fixed format or order. At most 200 are listed.",
+            "description": "Where the bundle collides with the database, as text to show. The entries have no fixed format or order. At most 200 are listed. An empty list does not mean that the bundle can be applied: see `signature`.",
             "items": {
               "type": "string"
             },
@@ -873,6 +875,7 @@
             "type": "string"
           },
           "signature": {
+            "description": "Only a bundle with a `valid` signature can be applied. A dry run reports the other two values without failing.",
             "enum": [
               "valid",
               "absent",
@@ -986,7 +989,7 @@
       },
       "ProjectCreate": {
         "additionalProperties": false,
-        "description": "A project to create.",
+        "description": "A project to create. It starts without members.",
         "properties": {
           "goals": {
             "anyOf": [
@@ -1042,6 +1045,7 @@
                 "type": "null"
               }
             ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
             "title": "Next Cursor",
             "x-cursor": true
           }
@@ -1098,6 +1102,7 @@
                 "type": "null"
               }
             ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
             "title": "Next Cursor",
             "x-cursor": true
           }
@@ -1682,7 +1687,7 @@
         "type": "object"
       },
       "UsageDimension": {
-        "description": "What costs can be grouped by.\n\nADR 006 lists what the gateway records for a request. `project` and `user`\ncome from requests that people make, and `run` from requests of workloads. A\ngroup leaves out a dimension that its requests do not carry, so grouping by\n`project` does not assign the cost of a workload to a project. `deployment`\nis a label made of the provider and the model, not an id.",
+        "description": "What costs can be grouped by.\n\n`project` and `user` come from requests that people make, and `run` from\nrequests of workloads. A group leaves out a dimension that its requests do not\ncarry, so grouping by `project` does not assign the cost of a workload to a\nproject. `deployment` is a label made of the provider and the model, not an id.",
         "enum": [
           "project",
           "logical_model",
@@ -1925,6 +1930,7 @@
                 "type": "null"
               }
             ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
             "title": "Next Cursor",
             "x-cursor": true
           }
@@ -1996,7 +2002,7 @@
     }
   },
   "info": {
-    "description": "The API behind the Agent Director web interface.\n\nIdentity is ambient. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential. An operation without a `security` entry is not necessarily public: `x-auth` is authoritative and is either `public` or `human`.\n\n`x-permissions` lists the permissions that grant access to an operation, and holding any one of them is enough. `x-constraints` adds conditions on top. On an operation with `x-status: planned` they describe intent, not behaviour.\n\nThe server enforces every rule. This document grants nothing.",
+    "description": "The API behind the Agent Director web interface.\n\nIdentity is ambient. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential. An operation without a `security` entry is not necessarily public: `x-auth` is authoritative and is either `public` or `human`.\n\n`x-permissions` lists the permissions that grant access to an operation, and holding any one of them is enough. `x-constraints` adds conditions on top. On an operation with `x-status: planned` they describe intent, not behaviour.\n\nThe server enforces every rule. This document grants nothing.\n\nA response can gain optional fields within a major version, so a client ignores fields that it does not know. `additionalProperties: false` on a response describes this version only.",
     "title": "Agent Director API",
     "version": "1.0.0"
   },
@@ -2107,6 +2113,7 @@
         "x-constraints": [
           "a slug must not have the form of a platform id",
           "project_slug must name an existing project",
+          "a project_slug that projects of several owners share is refused (409)",
           "a user has at most one pending or running job"
         ],
         "x-permissions": [
@@ -2365,6 +2372,10 @@
           "allow_role_grants=true additionally requires platform.users.manage",
           "applying a credential grant additionally requires platform.catalog.manage",
           "a user has at most one pending or running job",
+          "a bundle that is unknown, or that the caller may not use, is a 404",
+          "expected_sha256 must equal the sha256 of the bundle (409)",
+          "expected_role_grants_sha256 must equal the role_grants_sha256 of a succeeded dry run of the same bundle (409)",
+          "an expired bundle is a 410",
           "expected_role_grants_sha256 is required when apply and allow_role_grants are both true"
         ],
         "x-permissions": [
@@ -2379,7 +2390,7 @@
         "operationId": "listAdminJobs",
         "parameters": [
           {
-            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -2785,7 +2796,11 @@
           "admin_jobs"
         ],
         "x-auth": "human",
-        "x-constraints": [],
+        "x-constraints": [
+          "a job that is not an export is a 404",
+          "an export that is pending, running, failed or cancelled is a 409",
+          "an expired export is a 410"
+        ],
         "x-permissions": [
           "platform.admin_jobs.manage"
         ],
@@ -2798,7 +2813,7 @@
         "operationId": "listBudgets",
         "parameters": [
           {
-            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -3129,7 +3144,7 @@
         "operationId": "listProjects",
         "parameters": [
           {
-            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -3308,7 +3323,9 @@
         ],
         "x-auth": "human",
         "x-constraints": [
-          "a slug must not have the form of a platform id"
+          "a slug must not have the form of a platform id",
+          "the slug must not be in use by another project of the same owner (409)",
+          "a new project has no members, so my_role and goals are null; a caller with platform.memberships.manage adds the first member"
         ],
         "x-permissions": [
           "platform.projects.create"
@@ -3483,6 +3500,16 @@
             },
             "description": "The resource does not exist or is not visible to the caller."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3510,6 +3537,7 @@
         ],
         "x-auth": "human",
         "x-constraints": [
+          "an archived project cannot be changed (409)",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],
         "x-permissions": [
@@ -3611,6 +3639,7 @@
         ],
         "x-auth": "human",
         "x-constraints": [
+          "archiving an archived project returns it unchanged (200)",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],
         "x-permissions": [
@@ -3634,7 +3663,7 @@
             }
           },
           {
-            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -3846,7 +3875,7 @@
         ],
         "x-auth": "human",
         "x-constraints": [
-          "a project keeps at least one admin",
+          "the last admin of a project cannot be removed or given another role",
           "the members of an archived project cannot be changed",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],
@@ -3977,7 +4006,7 @@
         ],
         "x-auth": "human",
         "x-constraints": [
-          "a project keeps at least one admin",
+          "the last admin of a project cannot be removed or given another role",
           "an inactive user cannot be added or given another role",
           "the members of an archived project cannot be changed",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
@@ -4129,6 +4158,7 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
+          "the costs of a project leave out requests of workloads, such as agent runs",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
           "range_end must be after range_start",
           "range_end must be at most 400 days after range_start",
@@ -4203,7 +4233,7 @@
             }
           },
           {
-            "description": "Count only requests of this project.",
+            "description": "Count only requests that people made in this project. Requests of workloads, such as agent runs, are left out.",
             "in": "query",
             "name": "project_id",
             "required": false,
@@ -4272,6 +4302,7 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
+          "the costs of a project leave out requests of workloads, such as agent runs",
           "range_end must be after range_start",
           "range_end must be at most 400 days after range_start",
           "granularity hour allows a range of at most 2,000 hours",
@@ -4290,7 +4321,7 @@
         "operationId": "listUsers",
         "parameters": [
           {
-            "description": "The `next_cursor` of the previous page. Omit it for the first page.",
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -4498,7 +4529,8 @@
         "x-constraints": [
           "login must not have the form of a platform id",
           "tailnet must be the tailnet this server is configured for",
-          "the login of the break-glass user is reserved"
+          "the login must not be in use (409)",
+          "the login of the break-glass user counts as taken (409)"
         ],
         "x-permissions": [
           "platform.users.manage"
@@ -4830,6 +4862,7 @@
         "x-auth": "human",
         "x-constraints": [
           "a user has at most 50 identities",
+          "the account must not be linked to any user yet (409)",
           "the break-glass user cannot be changed, linked or added to a project"
         ],
         "x-permissions": [
