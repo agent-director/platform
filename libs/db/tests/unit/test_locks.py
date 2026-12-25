@@ -44,6 +44,7 @@ def test_base_modules_import_with_ops_packages_blocked() -> None:
         import agent_director_db.migrate
         import agent_director_db.backup_types
         import agent_director_db.cli
+        import agent_director_db.vikunja
         """
     )
     result = subprocess.run(

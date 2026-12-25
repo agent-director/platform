@@ -711,10 +711,10 @@ Reads and validates the managed API token files, verifies the Vikunja schema, an
 
 **Locking and schema preflight.** After readiness, `provision` opens one transaction, runs `SET LOCAL search_path = public`, and takes a transaction-level exclusive advisory lock on `VIKUNJA_PROVISION_LOCK_KEY` (derived from `agent-director:vikunja-provision`, separate from `MIGRATION_LOCK_KEY`). Any failure rolls back the entire transaction. Before writing, it queries `information_schema.columns` for `public.users` and `public.api_tokens` and refuses with `VikunjaSchemaError` (exit `1`, naming the columns and stating that Vikunja's schema changed) if any required column is missing or if either table has any other `NOT NULL` column without a default, identity, or generated expression:
 
-- `public.users`: `id`, `username`, `password`, `status`, `issuer`, `bot_owner_id`, `created`, `updated`
+- `public.users`: `id`, `username`, `password`, `status`, `issuer`, `bot_owner_id`, `is_admin`, `created`, `updated`
 - `public.api_tokens`: `id`, `title`, `owner_id`, `token_sha256`, `token_salt`, `token_hash`, `token_last_eight`, `permissions`, `expires_at`, `created`
 
-**Managed accounts and permissions.** All three accounts have `issuer = 'local'`, `status = 0` (active), and an empty password (`''`). Managed tokens expire at `2099-01-01 00:00:00` (naive UTC). Neither bot has delete permission on `projects` or `tasks`.
+**Managed accounts and permissions.** All three accounts have `issuer = 'local'`, `status = 0` (active), `is_admin = FALSE`, and an empty password (`''`). Managed tokens expire at `2099-01-01 00:00:00` (naive UTC). Neither bot has delete permission on `projects` or `tasks`.
 
 | Account | Role / owner | Token file / title | Permissions |
 |---|---|---|---|
@@ -722,7 +722,7 @@ Reads and validates the managed API token files, verifies the Vikunja schema, an
 | `bot-orchestrator` | Bot owned by `platform-owner` | `orchestrator` / `platform-managed:orchestrator` | `projects`: `read_all`, `read_one`, `create`, `update`; `projects_users`: `read_all`, `create`; `tasks`: `read_all`, `read_one`, `create`, `update`; `tasks_relations`: `create`, `delete`; `tasks_comments`: `read_all`, `create` |
 | `bot-dashboard` | Bot owned by `platform-owner` | `dashboard` / `platform-managed:dashboard` | `projects`: `read_all`, `read_one`; `tasks`: `read_all`, `read_one`; `tasks_comments`: `read_all` |
 
-An existing `platform-owner` with a non-null `bot_owner_id`, an existing bot whose `bot_owner_id` does not match `platform-owner`, or any managed account with an `issuer` other than `'local'` is refused with exit `1`. A managed account with a non-zero `status` or a non-empty `password` is reset to `status = 0` and `password = ''`.
+An existing `platform-owner` with a non-null `bot_owner_id`, an existing bot whose `bot_owner_id` does not match `platform-owner`, or any managed account with an `issuer` other than `'local'` is refused with exit `1`. A managed account with a non-zero `status`, `is_admin = TRUE`, or a non-empty `password` is reset to `status = 0`, `is_admin = FALSE`, and `password = ''`.
 
 **Token ownership, legacy columns, and idempotency.** `provision` owns every token of `platform-owner`, `bot-orchestrator`, and `bot-dashboard`:
 

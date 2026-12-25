@@ -538,6 +538,7 @@ def test_prepare_mid_run_dbapi_error_exits_75_with_retry_message(
         ["--expected-head", "2026121712482a", "--expected-count", "2"],
         ["--expected-head", _EXPECTED_HEAD, "--expected-count", "0"],
         ["--expected-head", _EXPECTED_HEAD, "--expected-count", "-1"],
+        ["--expected-head", _EXPECTED_HEAD, "--expected-count", "abc"],
         [
             "--expected-head",
             _EXPECTED_HEAD,
@@ -567,6 +568,14 @@ def test_prepare_mid_run_dbapi_error_exits_75_with_retry_message(
             _EXPECTED_HEAD,
             "--expected-count",
             "2",
+            "--lock-timeout",
+            "inf",
+        ],
+        [
+            "--expected-head",
+            _EXPECTED_HEAD,
+            "--expected-count",
+            "2",
             "--dump-timeout",
             "0",
         ],
@@ -585,6 +594,14 @@ def test_prepare_mid_run_dbapi_error_exits_75_with_retry_message(
             "2",
             "--dump-timeout",
             "nan",
+        ],
+        [
+            "--expected-head",
+            _EXPECTED_HEAD,
+            "--expected-count",
+            "2",
+            "--dump-timeout",
+            "inf",
         ],
     ],
 )
@@ -811,6 +828,7 @@ class _UserRow(TypedDict):
     status: int
     issuer: object
     bot_owner_id: int | None
+    is_admin: bool
     xmin: str
 
 
@@ -832,7 +850,8 @@ def _fetch_users(env: Mapping[str, str]) -> dict[str, _UserRow]:
         rows = run_sql(
             connection,
             """
-            SELECT id, username, password, status, issuer, bot_owner_id, xmin::text
+            SELECT id, username, password, status, issuer, bot_owner_id, is_admin,
+                   xmin::text
             FROM public.users
             ORDER BY id ASC
             """,
@@ -845,7 +864,8 @@ def _fetch_users(env: Mapping[str, str]) -> dict[str, _UserRow]:
             "status": int(row[3]),
             "issuer": row[4],
             "bot_owner_id": None if row[5] is None else int(row[5]),
-            "xmin": str(row[6]),
+            "is_admin": bool(row[6]),
+            "xmin": str(row[7]),
         }
         for row in rows
     }
@@ -1120,10 +1140,7 @@ def test_provision_validates_tokens_before_database_readiness_wait(
     token_dir.mkdir()
     _apply_env(monkeypatch, {**fresh_db.owner, "PGPORT": "1"})
 
-    def fail_if_called(*_: object, **__: object) -> object:
-        raise AssertionError("database readiness wait should not run")
-
-    monkeypatch.setattr(migrate, "wait_for_readiness", fail_if_called)
+    monkeypatch.setattr(migrate, "wait_for_readiness", _fail_wait_for_readiness)
 
     code = cli.main(
         [
@@ -1396,6 +1413,87 @@ def test_provision_resets_nonzero_status_and_clears_owner_password(
     for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
         assert users[username]["status"] == 0
         assert users[username]["password"] == ""
+
+
+def test_provision_resets_is_admin_on_managed_accounts(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            """
+            UPDATE public.users
+            SET is_admin = TRUE
+            WHERE username IN ('platform-owner', 'bot-orchestrator', 'bot-dashboard')
+            """
+        )
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result == vikunja.ProvisionResult(
+        users_created=0,
+        users_updated=3,
+        tokens_created=0,
+        tokens_updated=0,
+        tokens_deleted=0,
+    )
+    users_after_reset = _fetch_users(fresh_db.owner)
+    for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
+        assert users_after_reset[username]["is_admin"] is False
+
+    rerun = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert rerun == vikunja.ProvisionResult(
+        users_created=0,
+        users_updated=0,
+        tokens_created=0,
+        tokens_updated=0,
+        tokens_deleted=0,
+    )
+    users_after_rerun = _fetch_users(fresh_db.owner)
+    for username in ("platform-owner", "bot-orchestrator", "bot-dashboard"):
+        assert (
+            users_after_rerun[username]["xmin"] == users_after_reset[username]["xmin"]
+        )
+
+
+def test_provision_reconciles_non_ascii_token_sha256(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    _load_fixture(fresh_db.owner)
+    token_dir = tmp_path / "tokens"
+    orch, _ = _write_valid_tokens(token_dir)
+    vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+    with connect(fresh_db.owner) as connection:
+        connection.execute(
+            """
+            UPDATE public.api_tokens
+            SET token_sha256 = 'café'
+            WHERE title = 'platform-managed:orchestrator'
+            """
+        )
+    # Rotate dashboard alongside so changing_hashes has both bots and
+    # exercises the clear_ids comparison path against the non-ASCII value.
+    rotated_dash = _new_token()
+    (token_dir / "dashboard").write_text(f"{rotated_dash}\n", encoding="utf-8")
+
+    result = vikunja.provision(fresh_db.owner, token_dir=token_dir, lock_timeout_s=30)
+
+    assert result == vikunja.ProvisionResult(
+        users_created=0,
+        users_updated=0,
+        tokens_created=0,
+        tokens_updated=2,
+        tokens_deleted=0,
+    )
+    tokens = {row["title"]: row for row in _fetch_tokens(fresh_db.owner)}
+    assert tokens["platform-managed:orchestrator"]["token_sha256"] == _sha256_hex(orch)
+    assert tokens["platform-managed:dashboard"]["token_sha256"] == _sha256_hex(
+        rotated_dash
+    )
 
 
 @pytest.mark.parametrize(

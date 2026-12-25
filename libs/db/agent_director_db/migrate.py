@@ -51,7 +51,7 @@ MIGRATION_OPTIONS = (
     "-c lock_timeout=10s -c statement_timeout=0 "
     "-c client_connection_check_interval=10s -c search_path=public"
 )
-_KEEPALIVES: dict[str, str | int] = {
+KEEPALIVES: dict[str, str | int] = {
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,
@@ -102,7 +102,7 @@ def create_migration_engine(environ: Mapping[str, str]) -> Engine:
     return create_engine(
         database_url(environ),
         hide_parameters=True,
-        connect_args={"options": MIGRATION_OPTIONS, **_KEEPALIVES},
+        connect_args={"options": MIGRATION_OPTIONS, **KEEPALIVES},
     )
 
 

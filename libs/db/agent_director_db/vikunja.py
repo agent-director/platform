@@ -14,6 +14,7 @@ single locked transaction. It never logs token values or hashes and never import
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -92,6 +93,7 @@ _REQUIRED_COLUMNS: Final[dict[str, frozenset[str]]] = {
             "status",
             "issuer",
             "bot_owner_id",
+            "is_admin",
             "created",
             "updated",
         }
@@ -199,13 +201,19 @@ def classify(
     return MigrationStatus.BEHIND
 
 
+def _digest_equal(stored: object, expected: str) -> bool:
+    return isinstance(stored, str) and hmac.compare_digest(
+        stored.encode("utf-8"), expected.encode("utf-8")
+    )
+
+
 def _create_vikunja_engine(environ: Mapping[str, str]) -> Engine:
     """Create a sync engine with client TCP keepalives matching ``migrate``."""
     return create_engine(
         database_url(environ),
         pool_pre_ping=True,
         hide_parameters=True,
-        connect_args=dict(migrate._KEEPALIVES),
+        connect_args=dict(migrate.KEEPALIVES),
     )
 
 
@@ -352,7 +360,10 @@ def read_tokens(token_dir: Path) -> dict[str, str]:
         spec.token_file: _read_single_token(token_dir / spec.token_file)
         for spec in BOT_SPECS
     }
-    if hmac.compare_digest(raw["orchestrator"], raw["dashboard"]):
+    if any(
+        hmac.compare_digest(first, second)
+        for first, second in itertools.combinations(raw.values(), 2)
+    ):
         raise VikunjaProvisionError(
             f"token files in {token_dir} must hold distinct tokens"
         )
@@ -418,7 +429,7 @@ def _ensure_owner(conn: Connection, *, now: datetime) -> tuple[int, bool, bool]:
     row = conn.execute(
         text(
             """
-            SELECT id, status, password, issuer, bot_owner_id
+            SELECT id, status, password, issuer, bot_owner_id, is_admin
             FROM public.users
             WHERE username = :username
             """
@@ -448,12 +459,12 @@ def _ensure_owner(conn: Connection, *, now: datetime) -> tuple[int, bool, bool]:
         raise VikunjaProvisionError(
             f"account {OWNER_USERNAME!r} has issuer {row.issuer!r}, expected 'local'"
         )
-    if row.status != 0 or (row.password or "") != "":
+    if row.status != 0 or (row.password or "") != "" or bool(row.is_admin):
         conn.execute(
             text(
                 """
                 UPDATE public.users
-                SET status = 0, password = '', updated = :now
+                SET status = 0, password = '', is_admin = FALSE, updated = :now
                 WHERE id = :id
                 """
             ),
@@ -469,7 +480,7 @@ def _ensure_bot(
     row = conn.execute(
         text(
             """
-            SELECT id, status, password, issuer, bot_owner_id
+            SELECT id, status, password, issuer, bot_owner_id, is_admin
             FROM public.users
             WHERE username = :username
             """
@@ -499,12 +510,12 @@ def _ensure_bot(
         raise VikunjaProvisionError(
             f"account {spec.username!r} has issuer {row.issuer!r}, expected 'local'"
         )
-    if row.status != 0 or (row.password or "") != "":
+    if row.status != 0 or (row.password or "") != "" or bool(row.is_admin):
         conn.execute(
             text(
                 """
                 UPDATE public.users
-                SET status = 0, password = '', updated = :now
+                SET status = 0, password = '', is_admin = FALSE, updated = :now
                 WHERE id = :id
                 """
             ),
@@ -586,10 +597,7 @@ def _ensure_token(
         return token_id, True, False
 
     row = existing_row
-    stored_sha = row.token_sha256
-    same_hash = isinstance(stored_sha, str) and hmac.compare_digest(
-        stored_sha, token_sha256
-    )
+    same_hash = _digest_equal(row.token_sha256, token_sha256)
     legacy_clean = (
         row.token_salt is None
         and row.token_hash is None
@@ -724,21 +732,16 @@ def provision(
                 if existing is None:
                     changing_hashes[bot_id] = desired_sha
                     continue
-                stored_sha = existing.token_sha256
-                if not (
-                    isinstance(stored_sha, str)
-                    and hmac.compare_digest(stored_sha, desired_sha)
-                ):
+                if not _digest_equal(existing.token_sha256, desired_sha):
                     changing_hashes[bot_id] = desired_sha
 
             clear_ids = [
                 int(existing.id)
                 for bot_id, existing in kept_rows.items()
                 if bot_id in changing_hashes
-                and isinstance(existing.token_sha256, str)
                 and any(
                     other_bot_id != bot_id
-                    and hmac.compare_digest(existing.token_sha256, other_desired)
+                    and _digest_equal(existing.token_sha256, other_desired)
                     for other_bot_id, other_desired in changing_hashes.items()
                 )
             ]
