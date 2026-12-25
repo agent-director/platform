@@ -1,0 +1,119 @@
+# This workflow is managed by gh actions-lock.
+
+# Reviews the third-party image inventory every week. One issue lists the entries that a
+# person should look at, such as an exception for an image that its publisher now signs.
+# Scheduled workflows are disabled after 60 days without repository activity.
+name: Image Exceptions
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: image-exceptions
+  cancel-in-progress: false
+
+jobs:
+  # Reads registries and scans images, and can change nothing.
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      count: ${{ steps.review.outputs.count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      - name: Review the third-party images
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mise exec -- uv run --locked tools/scripts/image_inventory.py review-exceptions --issue "$RUNNER_TEMP/issue.md" > "$RUNNER_TEMP/report.json"
+          cat "$RUNNER_TEMP/report.json"
+          count=$(mise exec -- jq -e '.findings | length' "$RUNNER_TEMP/report.json")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the issue text
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: image-exceptions
+          path: ${{ runner.temp }}/issue.md
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Runs no registry or scan command. If the report failed, this job is skipped and the
+  # issue stays as it is.
+  issue:
+    needs: report
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.0
+        with:
+          version: 2026.12.8
+          cache: false
+
+      - name: Download the issue text
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: image-exceptions
+          path: ${{ runner.temp }}/report
+
+      - name: Update the exceptions issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COUNT: ${{ needs.report.outputs.count }}
+        run: |
+          set -euo pipefail
+          if ! [[ $COUNT =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "the number of findings is not a number" >&2
+            exit 1
+          fi
+          body="$RUNNER_TEMP/report/issue.md"
+          if [[ ! -f $body || -L $body ]]; then
+            echo "the downloaded issue text is not a regular file" >&2
+            exit 1
+          fi
+          mise exec -- gh label create image-exceptions --repo "$GITHUB_REPOSITORY" --force
+          number=$(mise exec -- gh issue list --repo "$GITHUB_REPOSITORY" --label image-exceptions --state open --json number --jq '.[0].number // empty')
+          if ! [[ -z $number || $number =~ ^[0-9]+$ ]]; then
+            echo "gh printed an unexpected issue number" >&2
+            exit 1
+          fi
+          title="Third-party image exceptions to review"
+          if [[ $COUNT != 0 ]]; then
+            if [[ -n $number ]]; then
+              mise exec -- gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+            else
+              mise exec -- gh issue create --repo "$GITHUB_REPOSITORY" --label image-exceptions --title "$title" --body-file "$body"
+            fi
+          elif [[ -n $number ]]; then
+            mise exec -- gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "The weekly review found nothing that needs a person."
+          fi

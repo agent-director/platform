@@ -16,7 +16,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import pytest
 import yaml
@@ -3934,3 +3934,138 @@ def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
     # A rebuilt builder image changes only its digest and has no counterpart in go.mod.
     assert set(caddy["matchUpdateTypes"]) == {"major", "minor", "patch"}
     assert caddy["groupName"] != plugin["groupName"]
+
+
+def test_infra_ci_checks_changed_third_party_images_on_pull_requests_only() -> None:
+    workflow = _workflow("infra-ci.yml")
+    step = _step_named(workflow, "scan-and-lint", "Check changed third-party images")
+    assert step == {
+        "name": "Check changed third-party images",
+        "if": "github.event_name == 'pull_request'",
+        "env": {"GH_TOKEN": "${{ github.token }}"},
+        "run": "mise exec -- uv run --locked tools/scripts/image_inventory.py "
+        "check --changed-since 'HEAD^1'",
+    }
+    # The base is the first parent of the merge commit, which a depth of 1 leaves out.
+    (checkout,) = _uses(_steps(workflow, "scan-and-lint"), "actions/checkout")
+    assert checkout["with"] == {"fetch-depth": 2, "persist-credentials": False}
+
+
+EXCEPTIONS = "image-exceptions.yml"
+EXCEPTIONS_STEP = "Update the exceptions issue"
+
+
+def test_image_exceptions_separates_registry_access_from_issue_access() -> None:
+    workflow = _workflow(EXCEPTIONS)
+    assert workflow["permissions"] == {}
+    jobs = workflow["jobs"]
+    assert {name: job["permissions"] for name, job in jobs.items()} == {
+        "report": {"contents": "read"},
+        "issue": {"contents": "read", "issues": "write"},
+    }
+    for step in _steps(workflow, "issue"):
+        assert re.search(r"crane|trivy|uv run|attestation", str(step)) is None, step
+    assert re.search(r"gh (issue|label)", str(_steps(workflow, "report"))) is None
+    holders = {
+        (name, step["name"])
+        for name in jobs
+        for step in _steps(workflow, name)
+        if "github.token" in str(step)
+    }
+    assert holders == {
+        ("report", "Review the third-party images"),
+        ("issue", EXCEPTIONS_STEP),
+    }
+
+
+def test_image_exceptions_runs_weekly_on_main_with_the_tools_of_the_daily_scan() -> (
+    None
+):
+    workflow = _workflow(EXCEPTIONS)
+    # YAML reads the key `on` as true.
+    triggers = cast("dict[object, Any]", workflow)[True]
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    ((minute, hour, *days, weekday),) = [
+        entry["cron"].split() for entry in triggers["schedule"]
+    ]
+    assert all(value.isdecimal() for value in (minute, hour, weekday))
+    assert days == ["*", "*"]
+    (mise, *_) = _uses(
+        _steps(_workflow("image-security-scan.yml"), "issue"), "jdx/mise-action"
+    )
+    for name, job in workflow["jobs"].items():
+        assert job["if"] == "github.ref == 'refs/heads/main'"
+        assert isinstance(job["timeout-minutes"], int)
+        steps = _steps(workflow, name)
+        assert _uses(steps, "jdx/mise-action") == [mise]
+        (checkout,) = _uses(steps, "actions/checkout")
+        assert checkout["with"] == {"persist-credentials": False}
+    # Without a status function, a failed report skips the job that edits the issue.
+    assert workflow["jobs"]["issue"]["needs"] == "report"
+
+
+def _run_exceptions_issue(
+    tmp_path: Path, count: str, number: str, *, body: bool = True
+) -> tuple[int, list[str]]:
+    """Run the issue step with a fake gh; returns its exit code and the gh commands."""
+    log = tmp_path / "gh.log"
+    log.touch()
+    mise = tmp_path / "bin/mise"
+    mise.parent.mkdir()
+    mise.write_text(
+        "#!/bin/bash\n"
+        '[[ "$1 $2 $3" == "exec -- gh" ]] || exit 9\n'
+        f'echo "${{*:4}}" >> "{log}"\n'
+        f'[[ "$4 $5" != "issue list" ]] || echo "{number}"\n'
+    )
+    mise.chmod(0o755)
+    if body:
+        (tmp_path / "report").mkdir()
+        (tmp_path / "report/issue.md").write_text("text")
+    result = _run_step(
+        _step_named(_workflow(EXCEPTIONS), "issue", EXCEPTIONS_STEP),
+        tmp_path,
+        {"GH_TOKEN": "x", "COUNT": count},
+        runner_env={"RUNNER_TEMP": str(tmp_path), "GITHUB_REPOSITORY": "o/r"},
+        bin_dir=mise.parent,
+    )
+    return result.returncode, log.read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("count", "number", "command"),
+    [
+        pytest.param("2", "", "issue create", id="create"),
+        pytest.param("2", "7", "issue edit 7", id="edit"),
+        pytest.param("0", "7", "issue close 7", id="close"),
+        pytest.param("0", "", None, id="nothing"),
+    ],
+)
+def test_image_exceptions_keeps_one_issue(
+    tmp_path: Path, count: str, number: str, command: str | None
+) -> None:
+    code, commands = _run_exceptions_issue(tmp_path, count, number)
+    assert code == 0
+    label, listing, *changes = commands
+    assert label.startswith("label create image-exceptions ")
+    assert listing.startswith("issue list ")
+    assert "--label image-exceptions --state open" in listing
+    if command is None:
+        assert changes == []
+    else:
+        (change,) = changes
+        assert change.startswith(f"{command} --repo o/r")
+
+
+@pytest.mark.parametrize(
+    ("count", "number", "body"),
+    [("", "7", True), ("x", "7", True), ("0", "7", False), ("0", "seven", True)],
+)
+def test_image_exceptions_changes_no_issue_without_a_full_report(
+    tmp_path: Path, count: str, number: str, body: bool
+) -> None:
+    code, commands = _run_exceptions_issue(tmp_path, count, number, body=body)
+    assert code == 1
+    assert not [
+        c for c in commands if c.startswith("issue") and not c.startswith("issue list")
+    ]
