@@ -1,0 +1,4 @@
+{
+  "detail": "the media type of the request body is not supported",
+  "code": "unsupported_media_type"
+}

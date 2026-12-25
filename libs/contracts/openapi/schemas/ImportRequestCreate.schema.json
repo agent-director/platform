@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An import to start.\n\nRun a dry run first, review its result, then send the request again with\n`apply`.",
+  "properties": {
+    "allow_role_grants": {
+      "default": false,
+      "description": "Accept a bundle that grants roles or access to credentials. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
+      "title": "Allow Role Grants",
+      "type": "boolean"
+    },
+    "apply": {
+      "default": false,
+      "description": "Write the changes. False: a dry run, which only reports them.",
+      "title": "Apply",
+      "type": "boolean"
+    },
+    "bundle_id": {
+      "pattern": "^bundle-[a-z][a-z0-9]{23}$",
+      "title": "Bundle Id",
+      "type": "string"
+    },
+    "expected_role_grants_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The `role_grants_sha256` of a dry run of the same bundle, so that only reviewed grants are applied. Required when `apply` and `allow_role_grants` are both true.",
+      "title": "Expected Role Grants Sha256"
+    },
+    "expected_sha256": {
+      "description": "The SHA-256 of the bundle to import. It must equal the one of the upload, which binds the request to that exact content.",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Expected Sha256",
+      "type": "string"
+    },
+    "merge": {
+      "description": "Add to a database that already holds data. False is meant for an empty database; any other refuses it.",
+      "title": "Merge",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "bundle_id",
+    "expected_sha256",
+    "merge"
+  ],
+  "title": "ImportRequestCreate",
+  "type": "object",
+  "x-constraints": [
+    "expected_role_grants_sha256 is required when apply and allow_role_grants are both true"
+  ]
+}

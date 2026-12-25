@@ -11,6 +11,17 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from contracts.admin_jobs import (
+    MAX_BUNDLE_BYTES,
+    AdminJob,
+    AdminJobList,
+    AdminJobPath,
+    AdminJobQuery,
+    ExportRequestCreate,
+    ImportBundleUpload,
+    ImportBundleUploaded,
+    ImportRequestCreate,
+)
 from contracts.conventions import ApiHealthResponse, ErrorResponse, PageQuery
 from contracts.identity import (
     MemberQuery,
@@ -47,6 +58,8 @@ NON_MEMBER_CONSTRAINT = (
 """Stated by every route below `/api/projects/{project_id}`."""
 
 _ACTIVE_PROJECT_CONSTRAINT = "the members of an archived project cannot be changed"
+
+_ONE_ACTIVE_JOB_CONSTRAINT = "a user has at most one pending or running job"
 
 _BREAK_GLASS_USER_CONSTRAINT = (
     "the break-glass user cannot be changed, linked or added to a project"
@@ -378,6 +391,120 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=ProjectMemberPath,
         responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/exports",
+        operation_id="createExport",
+        domain="admin_jobs",
+        summary="Start an export of the definitions to an encrypted bundle",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "project_slug must name an existing project",
+            _ONE_ACTIVE_JOB_CONSTRAINT,
+        ),
+        request=ExportRequestCreate,
+        responses={202: AdminJob, **_errors(409, 422, 503)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/import-bundles",
+        operation_id="uploadImportBundle",
+        domain="admin_jobs",
+        summary="Upload a signed bundle to import",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "a user has at most 2 unexpired uploads",
+            f"the bundle is at most {MAX_BUNDLE_BYTES} bytes",
+        ),
+        request=ImportBundleUpload,
+        request_media_type="multipart/form-data",
+        responses={201: ImportBundleUploaded, **_errors(409, 413, 415, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/imports",
+        operation_id="createImport",
+        domain="admin_jobs",
+        summary="Start an import, or a dry run of one",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "allow_role_grants=true additionally requires platform.users.manage",
+            (
+                "applying a credential grant additionally requires "
+                "platform.catalog.manage"
+            ),
+            _ONE_ACTIVE_JOB_CONSTRAINT,
+        ),
+        request=ImportRequestCreate,
+        responses={202: AdminJob, **_errors(404, 409, 410, 422, 503)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs",
+        operation_id="listAdminJobs",
+        domain="admin_jobs",
+        summary="List export and import jobs",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        query=AdminJobQuery,
+        responses={200: AdminJobList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs/{job_id}",
+        operation_id="getAdminJob",
+        domain="admin_jobs",
+        summary="Get an export or import job",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        path_params=AdminJobPath,
+        responses={200: AdminJob, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/jobs/{job_id}/cancel",
+        operation_id="cancelAdminJob",
+        domain="admin_jobs",
+        summary="Cancel a job that has not started",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=("only a pending job can be cancelled",),
+        path_params=AdminJobPath,
+        responses={200: AdminJob, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs/{job_id}/download",
+        operation_id="downloadExport",
+        domain="admin_jobs",
+        summary=(
+            "Download the encrypted file of an export, with the headers "
+            '`Content-Disposition: attachment; filename="export-<id>.tar.age"`, '
+            "`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`"
+        ),
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        path_params=AdminJobPath,
+        responses={200: Binary, **_errors(404, 409, 410, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),

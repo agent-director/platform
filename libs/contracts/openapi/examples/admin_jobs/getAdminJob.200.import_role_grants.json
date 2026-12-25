@@ -1,0 +1,138 @@
+{
+  "id": "job-aexample0000000000000002",
+  "kind": "import",
+  "state": "succeeded",
+  "requested_by": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "created_at": "2026-01-20T10:00:00Z",
+  "started_at": "2026-01-20T10:00:05Z",
+  "finished_at": "2026-01-20T10:01:00Z",
+  "expires_at": null,
+  "error": null,
+  "result": {
+    "kind": "import",
+    "signature": "valid",
+    "applied": false,
+    "counts": [
+      {
+        "kind": "credentials",
+        "count": 1
+      },
+      {
+        "kind": "project_logical_model_bindings",
+        "count": 1
+      },
+      {
+        "kind": "project_members",
+        "count": 1
+      },
+      {
+        "kind": "user_identities",
+        "count": 1
+      },
+      {
+        "kind": "users",
+        "count": 1
+      }
+    ],
+    "conflicts": [],
+    "conflicts_total": 0,
+    "role_grants": [
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": "project_logical_model_bindings:alice@example.com/payments/platform-default/0",
+        "target": {
+          "provider": "openai",
+          "upstream_model": "example-large",
+          "api_base": "https://llm.example.com/api",
+          "query_params": {},
+          "extra_body": {
+            "temperature": 0.2
+          }
+        }
+      },
+      {
+        "scope": "identity",
+        "login": "bob@example.com",
+        "role": "operator",
+        "project_owner": null,
+        "project_slug": null,
+        "identity": "slack:U000EXAMPLE",
+        "tailnet": null,
+        "verified": false,
+        "memberships": [
+          "alice@example.com/payments:member"
+        ],
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "project",
+        "login": "dave@example.com",
+        "role": "admin",
+        "project_owner": "alice@example.com",
+        "project_slug": "payments",
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "platform",
+        "login": "dave@example.com",
+        "role": "operator",
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      }
+    ],
+    "role_grants_sha256": "2e8476c431f2280a24b84915afcc1a1edb92f091f38702c2e05fca8d384f2813"
+  }
+}

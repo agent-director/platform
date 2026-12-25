@@ -229,6 +229,29 @@ It does not know whether the user is active: the caller refuses an inactive user
 
 `Login` trims and lowercases a login and refuses whitespace, control and invisible characters and `/`. It accepts the form of a platform id, because `POST /api/users` answers that with an error code of its own, 422 `login_reserved`. The handler makes that check on the normalised login: `USER-…` has the form of an id only once it is lowercased.
 
+### Admin jobs
+
+`contracts.admin_jobs` holds an administrator's export and import jobs. A request starts a job and returns 202; the client then reads the job until its state is final. `ADMIN_JOB_TRANSITIONS` lists the states that can follow each state.
+
+Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships and the configuration of integrations.
+
+**An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
+
+**An import is reviewed before it is applied:**
+
+1. Upload the signed bundle. `POST /api/admin/import-bundles` returns its `bundle_id` and `sha256`.
+2. Start an import with both and with `apply` false, the default. This dry run writes nothing. It reports the row counts, the conflicts and every grant of a role or of access to a credential.
+3. Send the request again with `apply` true. If the dry run listed grants, set `allow_role_grants` to true and `expected_role_grants_sha256` to the `role_grants_sha256` of the dry run. The import is refused when its grants are not exactly those. With `allow_role_grants` false, the importer refuses a bundle that holds any grant and writes nothing.
+
+`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
+
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `MAX_BUNDLE_BYTES` | 64 MiB | The limit for an upload and for an encrypted export |
+| `BUNDLE_TTL` | 1 hour | An upload is deleted after this time |
+| `EXPORT_TTL` | 24 hours | An export is deleted this long after its request. Its job becomes `expired`, loses its `result` and keeps `finished_at` |
+| `PENDING_TIMEOUT` | 15 minutes | A job that has not started by then fails with `timeout` |
+
 ### Validation detail
 
 `format_validation_detail(errors)` turns Pydantic's `ValidationError.errors()` into the `detail` of a 422 `ErrorResponse`: up to 5 errors as `<location>: <message>`, joined by `; ` and cut to 500 characters. A leading `path`, `query`, `header` or `body` is dropped from the location, so FastAPI's errors and those of a bare validator read the same. It reads only the type, location and message of an error, never the submitted value. It replaces the messages that echo input (an invalid UUID, an unknown union tag, a size unit, an import path) and the keys that the toolkit guards append to their messages. Unknown field names and other names that are not plain identifiers show as `<unknown field>` and `<field>`. A mapping key shows as `<key>` only when the key itself fails validation. Control characters become spaces.

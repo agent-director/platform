@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What a job does.",
+  "enum": [
+    "export",
+    "import"
+  ],
+  "title": "AdminJobKind",
+  "type": "string"
+}

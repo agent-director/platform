@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "What an export produced.",
+  "properties": {
+    "download_path": {
+      "description": "The path of this API that returns the encrypted file.",
+      "pattern": "^/api/admin/jobs/job-[a-z][a-z0-9]{23}/download$",
+      "title": "Download Path",
+      "type": "string"
+    },
+    "kind": {
+      "const": "export",
+      "title": "Kind",
+      "type": "string"
+    },
+    "sha256": {
+      "description": "The SHA-256 of the encrypted file.",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    },
+    "size_bytes": {
+      "description": "The size of the encrypted file.",
+      "maximum": 67108864,
+      "minimum": 1,
+      "title": "Size Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "kind",
+    "sha256",
+    "size_bytes",
+    "download_path"
+  ],
+  "title": "ExportResult",
+  "type": "object"
+}

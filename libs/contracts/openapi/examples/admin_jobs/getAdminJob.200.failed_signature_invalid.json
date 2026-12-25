@@ -1,0 +1,20 @@
+{
+  "id": "job-aexample0000000000000002",
+  "kind": "import",
+  "state": "failed",
+  "requested_by": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "created_at": "2026-01-20T10:00:00Z",
+  "started_at": "2026-01-20T10:00:05Z",
+  "finished_at": "2026-01-20T10:01:00Z",
+  "expires_at": null,
+  "error": {
+    "code": "signature_invalid",
+    "message": "the signature of the bundle is not valid"
+  },
+  "result": null
+}

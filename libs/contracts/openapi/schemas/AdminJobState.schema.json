@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "How far a job is.\n\n`expired` is an export whose file can no longer be downloaded.",
+  "enum": [
+    "pending",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "expired"
+  ],
+  "title": "AdminJobState",
+  "type": "string"
+}

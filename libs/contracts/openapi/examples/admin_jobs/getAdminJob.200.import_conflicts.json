@@ -1,0 +1,49 @@
+{
+  "id": "job-aexample0000000000000002",
+  "kind": "import",
+  "state": "succeeded",
+  "requested_by": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "created_at": "2026-01-20T10:00:00Z",
+  "started_at": "2026-01-20T10:00:05Z",
+  "finished_at": "2026-01-20T10:01:00Z",
+  "expires_at": null,
+  "error": null,
+  "result": {
+    "kind": "import",
+    "signature": "valid",
+    "applied": false,
+    "counts": [
+      {
+        "kind": "credentials",
+        "count": 2
+      },
+      {
+        "kind": "project_risk_profiles",
+        "count": 1
+      },
+      {
+        "kind": "repo_bindings",
+        "count": 1
+      },
+      {
+        "kind": "users",
+        "count": 1
+      }
+    ],
+    "conflicts": [
+      "credentials: alice@example.com/-/gateway",
+      "users: target not empty",
+      "credentials: id=cred-aexample0000000000000001",
+      "repo_bindings: alice@example.com/payments#position=0",
+      "project_risk_profiles: a record time is later than this database's clock"
+    ],
+    "conflicts_total": 5,
+    "role_grants": [],
+    "role_grants_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  }
+}

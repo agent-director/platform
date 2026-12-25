@@ -1,5 +1,6 @@
 """Tests for the committed example payloads."""
 
+import hashlib
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -187,6 +188,75 @@ def test_an_admin_sees_other_projects_without_role_and_goals() -> None:
     assert foreign
     assert all(item["goals"] is None for item in foreign)
     assert len(foreign) < len(items)
+
+
+IMPORT_RESULTS = [
+    pytest.param(payload["result"], id=f"{operation}-{scenario}")
+    for operation, scenarios in INDEX.items()
+    for scenario, name in scenarios.items()
+    if ((payload := load(name)).get("result") or {}).get("kind") == "import"
+]
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+@pytest.mark.parametrize("result", IMPORT_RESULTS)
+def test_an_import_result_is_what_the_importer_reports(result: dict[str, Any]) -> None:
+    grants = result["role_grants"]
+    assert grants == sorted(grants, key=_canonical)
+    digest = hashlib.sha256(_canonical(grants).encode("utf-8")).hexdigest()
+    assert result["role_grants_sha256"] == digest
+    kinds = [item["kind"] for item in result["counts"]]
+    assert kinds == sorted(kinds)
+    assert result["conflicts_total"] == len(result["conflicts"])
+
+
+def test_the_job_examples_cover_every_outcome() -> None:
+    jobs = {key: load(name) for key, name in INDEX["getAdminJob"].items()}
+    assert jobs["200.failed_signature_invalid"]["error"]["code"] == "signature_invalid"
+    assert jobs["200.failed_bundle_invalid"]["error"] == {
+        "code": "bundle_invalid",
+        "message": "the importer refused the bundle; see the Job log",
+    }
+    assert jobs["200.cancelled"]["state"] == "cancelled"
+    assert (jobs["200.expired"]["state"], jobs["200.expired"]["result"]) == (
+        "expired",
+        None,
+    )
+    exported = jobs["200"]
+    assert exported["result"]["download_path"] == (
+        f"/api/admin/jobs/{exported['id']}/download"
+    )
+    assert load(INDEX["createExport"]["202"])["state"] == "pending"
+
+
+def test_the_grant_example_shows_every_scope_and_a_model_binding() -> None:
+    result = load(INDEX["getAdminJob"]["200.import_role_grants"])["result"]
+    assert result["applied"] is False
+    grants = result["role_grants"]
+    assert {item["scope"] for item in grants} == {
+        "platform",
+        "project",
+        "identity",
+        "credential",
+    }
+    uses = [item["used_by"] for item in grants if item["used_by"] is not None]
+    assert uses == [
+        "project_logical_model_bindings:alice@example.com/payments/platform-default/0"
+    ]
+
+
+def test_the_conflict_example_shows_every_format_of_the_importer() -> None:
+    result = load(INDEX["getAdminJob"]["200.import_conflicts"])["result"]
+    assert result["conflicts"] == [
+        "credentials: alice@example.com/-/gateway",
+        "users: target not empty",
+        "credentials: id=cred-aexample0000000000000001",
+        "repo_bindings: alice@example.com/payments#position=0",
+        "project_risk_profiles: a record time is later than this database's clock",
+    ]
 
 
 def test_the_shared_validation_error_is_what_the_formatter_writes() -> None:

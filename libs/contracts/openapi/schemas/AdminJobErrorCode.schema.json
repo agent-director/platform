@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reason a job failed.\n\n`bundle_invalid` covers every refusal of the importer that has no code of its\nown. Some of them depend on the database, so a dry run cannot foresee them.",
+  "enum": [
+    "signature_invalid",
+    "signature_absent",
+    "revision_mismatch",
+    "role_grants_refused",
+    "role_grants_changed",
+    "conflict",
+    "bundle_missing",
+    "bundle_invalid",
+    "bundle_hash_mismatch",
+    "bundle_too_large",
+    "timeout",
+    "internal"
+  ],
+  "title": "AdminJobErrorCode",
+  "type": "string"
+}

@@ -7,6 +7,35 @@
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
+  "cancelAdminJob": {
+    "200": "examples/admin_jobs/cancelAdminJob.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "createExport": {
+    "202": "examples/admin_jobs/createExport.202.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json",
+    "503": "examples/_errors/503.json"
+  },
+  "createImport": {
+    "202": "examples/admin_jobs/createImport.202.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "410": "examples/_errors/410.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json",
+    "503": "examples/_errors/503.json"
+  },
   "createProject": {
     "201": "examples/projects/createProject.201.json",
     "401": "examples/_errors/401.json",
@@ -41,6 +70,29 @@
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
+  "downloadExport": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "410": "examples/_errors/410.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getAdminJob": {
+    "200": "examples/admin_jobs/getAdminJob.200.json",
+    "200.cancelled": "examples/admin_jobs/getAdminJob.200.cancelled.json",
+    "200.expired": "examples/admin_jobs/getAdminJob.200.expired.json",
+    "200.failed_bundle_invalid": "examples/admin_jobs/getAdminJob.200.failed_bundle_invalid.json",
+    "200.failed_signature_invalid": "examples/admin_jobs/getAdminJob.200.failed_signature_invalid.json",
+    "200.import_conflicts": "examples/admin_jobs/getAdminJob.200.import_conflicts.json",
+    "200.import_role_grants": "examples/admin_jobs/getAdminJob.200.import_role_grants.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "getHealth": {
     "200": "examples/health/getHealth.200.json"
   },
@@ -68,6 +120,13 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listAdminJobs": {
+    "200": "examples/admin_jobs/listAdminJobs.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
@@ -126,6 +185,16 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/identity/updateUser.409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "uploadImportBundle": {
+    "201": "examples/admin_jobs/uploadImportBundle.201.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "409": "examples/_errors/409.json",
+    "413": "examples/_errors/413.json",
+    "415": "examples/_errors/415.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },

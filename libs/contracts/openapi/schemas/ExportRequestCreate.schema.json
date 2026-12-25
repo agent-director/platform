@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An export to start.\n\nThe result is encrypted to `recipient`, so only the holder of the matching\nprivate key can read it. Generate the key pair on the client and never send\nthe private key.",
+  "properties": {
+    "project_slug": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Export only this project. Left out or null: every project.",
+      "title": "Project Slug"
+    },
+    "recipient": {
+      "description": "The age X25519 public key to encrypt to, as `age-keygen -pq=false` writes it. Its checksum is checked. Post-quantum keys are not supported.",
+      "pattern": "^age1[02-9ac-hj-np-z]{58}$",
+      "title": "Recipient",
+      "type": "string"
+    },
+    "scope": {
+      "const": "definitions",
+      "default": "definitions",
+      "description": "What to export. Records, such as runs, cannot be exported here.",
+      "title": "Scope",
+      "type": "string"
+    }
+  },
+  "required": [
+    "recipient"
+  ],
+  "title": "ExportRequestCreate",
+  "type": "object"
+}

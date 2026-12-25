@@ -638,6 +638,80 @@ def test_the_identity_and_project_routes_state_their_rules() -> None:
     assert {name: rules for name, rules in stated.items() if rules} == STATED_RULES
 
 
+# Every admin job route, reading included, is for platform admins: a job result
+# shows project names, memberships and the configuration of integrations.
+ONE_JOB = "a user has at most one pending or running job"
+ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
+    "createExport": (
+        "POST",
+        "/api/admin/exports",
+        {202, 409, 422, 503},
+        (SLUG_CONSTRAINT, "project_slug must name an existing project", ONE_JOB),
+    ),
+    "uploadImportBundle": (
+        "POST",
+        "/api/admin/import-bundles",
+        {201, 409, 413, 415, 422},
+        (
+            "a user has at most 2 unexpired uploads",
+            "the bundle is at most 67108864 bytes",
+        ),
+    ),
+    "createImport": (
+        "POST",
+        "/api/admin/imports",
+        {202, 404, 409, 410, 422, 503},
+        (
+            "allow_role_grants=true additionally requires platform.users.manage",
+            "applying a credential grant additionally requires platform.catalog.manage",
+            ONE_JOB,
+        ),
+    ),
+    "listAdminJobs": ("GET", "/api/admin/jobs", {200, 422}, ()),
+    "getAdminJob": ("GET", "/api/admin/jobs/{job_id}", {200, 404, 422}, ()),
+    "cancelAdminJob": (
+        "POST",
+        "/api/admin/jobs/{job_id}/cancel",
+        {200, 404, 409, 422},
+        ("only a pending job can be cancelled",),
+    ),
+    "downloadExport": (
+        "GET",
+        "/api/admin/jobs/{job_id}/download",
+        {200, 404, 409, 410, 422},
+        (),
+    ),
+}
+
+
+def test_the_admin_job_routes_are_exactly_these() -> None:
+    routes = [route for route in ROUTES if route.domain == "admin_jobs"]
+    assert {
+        route.operation_id: (
+            route.method,
+            route.path,
+            set(route.responses) - {401, 403, 429},
+            route.constraints,
+        )
+        for route in routes
+    } == ADMIN_JOB_ROUTES
+    assert {route.permissions for route in routes} == {("platform.admin_jobs.manage",)}
+    assert {route.roadmap_entry for route in routes} == {"1.2"}
+
+
+def test_the_upload_is_multipart_and_the_download_is_binary() -> None:
+    routes = {route.operation_id: route for route in ROUTES}
+    assert routes["uploadImportBundle"].request_media_type == "multipart/form-data"
+    download = routes["downloadExport"]
+    assert download.responses[200] is Binary
+    for header in (
+        'Content-Disposition: attachment; filename="export-<id>.tar.age"',
+        "Cache-Control: no-store",
+        "X-Content-Type-Options: nosniff",
+    ):
+        assert f"`{header}`" in download.summary
+
+
 def test_project_routes_state_the_non_member_rule() -> None:
     assert NON_MEMBER_CONSTRAINT == (
         "a caller who is not a member and holds none of the platform permissions of "
