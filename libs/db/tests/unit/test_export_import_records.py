@@ -1664,8 +1664,8 @@ def test_a_bundle_with_too_many_files_is_refused_naming_pg_dump(
 
 def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> None:
     # A record file is limited in bytes, but the YAML reader steps one character at a
-    # time, which tracemalloc makes slow. Long rows of four-byte characters fill a
-    # file with few steps.
+    # time, which tracemalloc makes slow. A long text of characters that take four
+    # bytes in UTF-8 fills a file with few steps: 4,700 bytes, about 19 rows to 96 KiB.
     payload = "\N{GRINNING FACE}" * 1175
     rows = [
         {
