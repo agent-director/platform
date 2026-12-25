@@ -3533,10 +3533,14 @@ def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
     dockerfile = (ROOT / "images/caddy-tailscale/Dockerfile").read_text()
     builder = re.search(r"^FROM caddy:(\S+)-builder@sha256:", dockerfile, re.MULTILINE)
     plugin = re.search(r"^ARG CADDY_TAILSCALE_VERSION=(\S+)$", dockerfile, re.MULTILINE)
-    assert builder is not None and plugin is not None
+    certificates = re.search(
+        r"^ARG SMALLSTEP_CERTIFICATES_VERSION=(\S+)$", dockerfile, re.MULTILINE
+    )
+    assert builder is not None and plugin is not None and certificates is not None
     versions = go_suite_versions()
     assert versions[CADDY_MODULE] == f"v{builder.group(1)}"
     assert versions[CADDY_PLUGIN_MODULE] == plugin.group(1)
+    assert versions["github.com/smallstep/certificates"] == certificates.group(1)
 
 
 BUILD_INFO = (
