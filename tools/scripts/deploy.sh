@@ -401,7 +401,7 @@ catch_up_substrate() {
         run jq -e '[.spec.template.spec.containers[].env[]? | select(.name == "RUSTFS_TLS_PATH")] | length > 0' > /dev/null || return 0
     kube get configmap "$rustfs_trust" --namespace "$NAMESPACE" -o json 2>/dev/null | \
         run jq -e --arg key "$trust_key" '.data[$key] | type == "string" and length > 0' > /dev/null || return 0
-    printf 'Platform release failed after RustFS moved to TLS; upgrading substrate so snapshots keep working.\n' >&2
+    printf 'The deploy failed after RustFS moved to TLS; upgrading substrate so snapshots keep working.\n' >&2
     upgrade_substrate
 }
 
@@ -532,13 +532,12 @@ temporal_url = worker_env["TEMPORAL_URL"]
 temporal_svc = temporal_url.split(".")[0]
 temporal_port = temporal_url.rsplit(":", 1)[1]
 trust_cm = [c for c in by_kind("ConfigMap") if c["metadata"]["name"] == f"{db_name}-trust"][0]
-trust_key = list(trust_cm.get("data", {}).keys())[0] if trust_cm.get("data") else "ca.crt"
 rustfs_trust_cm = [c for c in by_kind("ConfigMap") if c["metadata"]["name"].endswith("-rustfs-trust")][0]
-rustfs_trust_data = rustfs_trust_cm.get("data") or {}
-if "service.beta.openshift.io/inject-cabundle" in (rustfs_trust_cm["metadata"].get("annotations") or {}):
-    rustfs_trust_key = "service-ca.crt"
-else:
-    rustfs_trust_key = list(rustfs_trust_data.keys())[0] if rustfs_trust_data else "ca.crt"
+def ca_key(config_map):
+    # The OpenShift service CA fills an annotated ConfigMap in the cluster, so the render shows no key.
+    if "service.beta.openshift.io/inject-cabundle" in (config_map["metadata"].get("annotations") or {}):
+        return "service-ca.crt"
+    return next(iter(config_map.get("data") or {}), "ca.crt")
 substrate_secret_user = substrate_user.replace("_", "-")
 json.dump({
     "databaseResource": db_name,
@@ -555,12 +554,12 @@ json.dump({
     "substrateDatabaseName": substrate_db,
     "substrateDatabaseCredentialSecret": f"{substrate_secret_user}.{db_name}.credentials.postgresql.acid.zalan.do",
     "databaseTrustConfigMap": trust_cm["metadata"]["name"],
-    "databaseTrustKey": trust_key,
+    "databaseTrustKey": ca_key(trust_cm),
     "rustfsService": rustfs_svc["metadata"]["name"],
     "rustfsPort": str(rustfs_svc["spec"]["ports"][0]["port"]),
     "rustfsSecret": rustfs_secret,
     "rustfsTrustConfigMap": rustfs_trust_cm["metadata"]["name"],
-    "rustfsTrustKey": rustfs_trust_key,
+    "rustfsTrustKey": ca_key(rustfs_trust_cm),
     "rustfsSnapshotBucket": rustfs_snapshot_bucket,
     "apiService": api_svc["metadata"]["name"],
     "apiPort": str(api_svc["spec"]["ports"][0]["port"]),
@@ -660,9 +659,9 @@ deploy() {
     wait_deployments "$NAMESPACE" "$RELEASE_NAME" "$MIGRATION_WAIT_TIMEOUT" \
         || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform rollout'; }
 
+    if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
     # The normal flow owns the substrate step from here, so the EXIT trap must not repeat it.
     SUBSTRATE_CATCHUP_ARMED=false
-    if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
     upgrade_substrate
     wait_deployments "$SUBSTRATE_NAMESPACE" "$SUBSTRATE_RELEASE_NAME"
     printf 'Deployed %s profile to context %s; namespace=%s release=%s.\n' "$PROFILE" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE_NAME"

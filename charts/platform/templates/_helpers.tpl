@@ -67,6 +67,39 @@ app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- define "platform.rustfsTLSSecret" -}}
 {{- include "platform.resourceName" (dict "root" . "component" "rustfs-tls") -}}
 {{- end -}}
+{{/*
+The RustFS root key and, without the OpenShift service CA, its certificate: the values of the existing Secrets, or new
+ones. Resolved once per render and cached in the root context that Helm shares across this chart's templates, because
+the Secrets, the trust ConfigMap and the rollout checksum must all see the same generated values. Returns JSON.
+Arg: root context.
+*/}}
+{{- define "platform.rustfsSecretData" -}}
+{{- if not (hasKey . "_platformRustfsSecretData") -}}
+{{- $data := dict "accessKey" (.Values.rustfs.accessKey | default "rustfsadmin") "secretKey" (.Values.rustfs.secretKey | default (randAlphaNum 32)) -}}
+{{- $auth := lookup "v1" "Secret" .Release.Namespace (include "platform.resourceName" (dict "root" . "component" "rustfs-auth")) -}}
+{{- if $auth -}}
+{{- $_ := set $data "accessKey" (index $auth.data "accessKey" | b64dec) -}}
+{{- $_ := set $data "secretKey" (index $auth.data "secretKey" | b64dec) -}}
+{{- end -}}
+{{- if not .Values.global.tls.useOcpServingCert -}}
+{{- $tls := lookup "v1" "Secret" .Release.Namespace (include "platform.rustfsTLSSecret" .) -}}
+{{- if $tls -}}
+{{- $_ := set $data "caCert" (index $tls.data "ca.crt" | b64dec) -}}
+{{- $_ := set $data "tlsCert" (index $tls.data "tls.crt" | b64dec) -}}
+{{- $_ := set $data "tlsKey" (index $tls.data "tls.key" | b64dec) -}}
+{{- else -}}
+{{- $service := include "platform.serviceName" (dict "root" . "component" "rustfs") -}}
+{{- $ca := genCA (printf "%s-ca" $service) 3650 -}}
+{{- $cert := genSignedCert $service nil (list $service (printf "%s.%s" $service .Release.Namespace) (printf "%s.%s.svc" $service .Release.Namespace) (include "platform.serviceDNS" (dict "root" . "component" "rustfs"))) 3650 $ca -}}
+{{- $_ := set $data "caCert" $ca.Cert -}}
+{{- $_ := set $data "tlsCert" $cert.Cert -}}
+{{- $_ := set $data "tlsKey" $cert.Key -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set . "_platformRustfsSecretData" $data -}}
+{{- end -}}
+{{- get . "_platformRustfsSecretData" | toJson -}}
+{{- end -}}
 {{- define "platform.rustfsTrust" -}}
 {{- include "platform.resourceName" (dict "root" . "component" "rustfs-trust") -}}
 {{- end -}}

@@ -181,6 +181,21 @@ The Secret and both rollout checksums must consume the same issued credentials.
 {{- define "agent-substrate.databaseCredential" -}}
 {{- default (printf "%s.%s.credentials.postgresql.acid.zalan.do" (.Values.database.user | replace "_" "-") .Values.database.host) .Values.database.credentialSecret -}}
 {{- end -}}
+{{/* Key of the CA in both trust ConfigMaps: the OpenShift service CA writes its own. Arg: root context. */}}
+{{- define "agent-substrate.caKey" -}}
+{{- ternary "service-ca.crt" "ca.crt" .Values.global.tls.useOcpServingCert -}}
+{{- end -}}
+{{/*
+Checksum of the RustFS key and CA that were copied into this namespace, or nothing when neither is visible to lookup.
+objectstore-plugin reads both only at start. Arg: root context.
+*/}}
+{{- define "agent-substrate.rustfsChecksum" -}}
+{{- $auth := lookup "v1" "Secret" .Release.Namespace .Values.rustfs.secretName | default dict -}}
+{{- $trust := lookup "v1" "ConfigMap" .Release.Namespace .Values.rustfs.trustConfigMap | default dict -}}
+{{- if or $auth.data $trust.data -}}
+{{- dict "auth" $auth.data "trust" $trust.data | toJson | sha256sum -}}
+{{- end -}}
+{{- end -}}
 {{- define "agent-substrate.databaseDNS" -}}
 {{- printf "%s.%s.svc.cluster.local" .Values.database.host .Values.platformNamespace -}}
 {{- end -}}

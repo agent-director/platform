@@ -54,8 +54,8 @@ For local self-signed mode, the chart generates/reuses `<fullname>-tls` (or
 certificates (`bundle.pem`). Pod-template checksum annotations (`checksum/config` and
 `checksum/tls`) roll `ateapi` and `atecontroller` when chart-managed TLS material
 changes or when a `tls.existingBundleSecret` Secret visible to Helm `lookup` changes;
-`podAnnotations` must not override the reserved `checksum/config` or `checksum/tls`
-keys, and `ateapi` passes `--pod-identity-ca-certs=/etc/tls/ca.crt`.
+`podAnnotations` must not override the reserved `checksum/config`, `checksum/tls` or
+`checksum/rustfs` keys, and `ateapi` passes `--pod-identity-ca-certs=/etc/tls/ca.crt`.
 
 Under chart-managed TLS, SPIFFE URI SANs are absent, so `atecontroller` logs a
 `ListWorkers` retry warning about every 30s and does not sync `WorkerPool`s. Real
@@ -85,7 +85,10 @@ cluster just to force `v1beta1` `ClusterTrustBundle` APIs.
 `charts/agent-substrate/values.schema.json` strictly validates all chart inputs, types,
 port bounds, and DNS labels before rendering. `database.host`, `port`, `name`, `user`,
 `credentialSecret`, `trustConfigMap`, and `trustKey` are explicit inputs. Defaults use
-the `agent_substrate` role and database. Connections verify the server against
+the `agent_substrate` role and database. `database.trustKey` and `rustfs.trustKey` name
+the CA's key in their trust ConfigMap. Empty, the default, means `ca.crt`, or
+`service-ca.crt` with `global.tls.useOcpServingCert`, the key that the OpenShift service
+CA fills. Connections verify the server against
 `/etc/db-trust/ca.crt` with `sslmode=verify-full` and pass `--postgres-read-write-connection-string`,
 `--postgres-owner-connection-string`, `--postgres-read-write-role`, and
 `--postgres-owner-role`. The URI excludes its password; `pgx` reads the Secret-backed
@@ -94,6 +97,15 @@ the `agent_substrate` role and database. Connections verify the server against
 `ateapi.postgres.poolMaxConns` (default `8`, minimum `4`) caps `ateapi`'s shared
 read/write pool (also used by embedded OpenFGA). `ateapi` holds `poolMaxConns + 6`
 fixed connections (owner 2 + watch 3 + probe 1) against Spilo's `max_connections`.
+
+## RustFS key and CA
+
+`objectstore-plugin` reads the RustFS key (`rustfs.secretName`) and CA
+(`rustfs.trustConfigMap`) only at start. Both are copies of the platform release's
+objects. The `checksum/rustfs` annotation restarts `ateapi` on the first `helm upgrade`
+after a copy changed, so refresh the copies before the upgrade; `deploy.sh` does both.
+A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot
+see the copies and omits the annotation: restart `ateapi` yourself there.
 
 ## Snapshot bucket and admission policy
 

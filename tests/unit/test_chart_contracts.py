@@ -7,10 +7,12 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import Any, TypedDict, Unpack, override
 from urllib.parse import urlparse
 
 import pytest
@@ -36,6 +38,7 @@ class HelmOptions(TypedDict, total=False):
     release: str
     namespace: str
     without_recipients: bool
+    kubeconfig: Path
 
 
 RECIPIENT_VALUES = Path("ci") / "test-recipient-values.yaml"
@@ -73,6 +76,10 @@ def helm_template(
         command.extend(["--set-string", f"{key}={text}"])
     for key, data in options.get("json_settings", {}).items():
         command.extend(["--set-json", f"{key}={json.dumps(data)}"])
+    # Only a server-side dry run answers the templates' lookup calls.
+    if kubeconfig := options.get("kubeconfig"):
+        command.extend(["--dry-run=server", "--disable-openapi-validation"])
+        command.extend(["--kubeconfig", str(kubeconfig)])
     return subprocess.run(command, text=True, capture_output=True, check=False)
 
 
@@ -2308,6 +2315,43 @@ def test_substrate_otel_guards_fail_fast(
     assert error in captured.value.stderr
 
 
+def substrate_trust_keys(documents: list[Manifest]) -> dict[str, str]:
+    """The ConfigMap key that each CA volume of ateapi mounts as ca.crt."""
+    pod = resource(documents, "Deployment", "raven-agent-substrate-ateapi")["spec"][
+        "template"
+    ]["spec"]
+    keys: dict[str, str] = {}
+    for volume in pod["volumes"]:
+        if volume["name"] in {"db-trust", "rustfs-trust"}:
+            (item,) = volume["configMap"]["items"]
+            assert item["path"] == "ca.crt"
+            keys[volume["name"]] = item["key"]
+    return keys
+
+
+@pytest.mark.parametrize("openshift", [False, True])
+def test_substrate_trust_keys_follow_the_tls_mode_unless_set(
+    chart_dir: str, openshift: bool
+) -> None:
+    substrate = chart_path(chart_dir, SUBSTRATE)
+    settings: dict[str, Setting] = {}
+    if openshift:
+        settings = {
+            "global.tls.useOcpServingCert": True,
+            "tls.existingBundleSecret": "custom-bundle",
+        }
+    derived = "service-ca.crt" if openshift else "ca.crt"
+    assert substrate_trust_keys(render(substrate, settings)) == {
+        "db-trust": derived,
+        "rustfs-trust": derived,
+    }
+    explicit = {**settings, "database.trustKey": "db.pem", "rustfs.trustKey": "s3.pem"}
+    assert substrate_trust_keys(render(substrate, explicit)) == {
+        "db-trust": "db.pem",
+        "rustfs-trust": "s3.pem",
+    }
+
+
 def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
     substrate = Path(chart_dir).parent / "agent-substrate"
     documents = render(
@@ -2364,6 +2408,10 @@ def test_substrate_ocp_sno_portability_and_dns_egress(chart_dir: str) -> None:
             if vol["name"] == "tls"
         )
         assert tls_volume["secret"]["secretName"] == "custom-bundle"
+    assert substrate_trust_keys(documents) == {
+        "db-trust": "service-ca.crt",
+        "rustfs-trust": "service-ca.crt",
+    }
 
     api_annotations = resource(documents, "Deployment", "raven-agent-substrate-ateapi")[
         "spec"
@@ -2586,6 +2634,7 @@ def test_substrate_snapshot_location_allows_atespaces_in_bucket_name(
         ),
         ({"podAnnotations.checksum/config": "override"}, "/podAnnotations"),
         ({"podAnnotations.checksum/tls": "override"}, "/podAnnotations"),
+        ({"podAnnotations.checksum/rustfs": "override"}, "/podAnnotations"),
     ],
 )
 def test_substrate_validation_negative_guards(
@@ -3382,7 +3431,7 @@ def test_backup_and_role_values_are_schema_validated(
 def test_reused_rustfs_secrets_are_checked_for_url_safe_keys_without_printing_them(
     chart_dir: str,
 ) -> None:
-    # helm template cannot fake lookup, so the guards are asserted in the template text.
+    # The guards are asserted in the template text, so that every one of them is covered.
     text = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
     assert text.count('regexMatch "^[A-Za-z0-9]+$"') >= 4
     guards = re.findall(r"\{\{-? fail \(printf \"([^\"]*)\" ([^)]*)\) \}\}", text)
@@ -3632,6 +3681,239 @@ def test_substrate_reaches_rustfs_over_https_with_the_platform_ca(
     )
     assert custom_volume["configMap"]["name"] == "other-trust"
     assert custom_volume["configMap"]["items"][0]["key"] == "service-ca.crt"
+
+
+class FakeCluster:
+    """A loopback API server that holds Secrets and ConfigMaps for the templates' lookup calls."""
+
+    def __init__(self, directory: Path) -> None:
+        self.objects: dict[tuple[str, str], Manifest] = {}
+        # What lookup asks for; upgrade adds every kind that the chart renders.
+        self.kinds = {
+            ("v1", "Secret"),
+            ("v1", "ConfigMap"),
+            ("v1", "Service"),
+            ("v1", "Endpoints"),
+            ("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
+        }
+        cluster = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                status, body = cluster.answer(self.path.partition("?")[0])
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            @override
+            def log_message(self, format: str, *args: Any) -> None:
+                """Keeps requests out of the test output."""
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.kubeconfig = directory / "kubeconfig"
+        self.kubeconfig.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "current-context": "fake",
+                    "contexts": [
+                        {"name": "fake", "context": {"cluster": "fake", "user": ""}}
+                    ],
+                    "clusters": [
+                        {
+                            "name": "fake",
+                            "cluster": {
+                                "server": f"http://127.0.0.1:{self.server.server_port}"
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def answer(self, path: str) -> tuple[int, Manifest]:
+        def group(version: str) -> Manifest:
+            entry = {"groupVersion": version, "version": version.rpartition("/")[2]}
+            return {
+                "name": version.partition("/")[0],
+                "versions": [entry],
+                "preferredVersion": entry,
+            }
+
+        versions = sorted({version for version, _ in self.kinds})
+        discovery: dict[str, Manifest] = {
+            "/version": {"major": "1", "minor": "37", "gitVersion": "v1.37.0"},
+            "/api": {"kind": "APIVersions", "versions": ["v1"]},
+            "/apis": {
+                "kind": "APIGroupList",
+                "apiVersion": "v1",
+                "groups": [group(version) for version in versions if version != "v1"],
+            },
+        }
+        for version in versions:
+            root = "/api/v1" if version == "v1" else f"/apis/{version}"
+            discovery[root] = {
+                "kind": "APIResourceList",
+                "apiVersion": "v1",
+                "groupVersion": version,
+                "resources": [
+                    {
+                        "name": f"{kind.lower()}s",
+                        "singularName": kind.lower(),
+                        "kind": kind,
+                        "namespaced": True,
+                        "verbs": ["get"],
+                    }
+                    for group_version, kind in sorted(self.kinds)
+                    if group_version == version
+                ],
+            }
+        if path in discovery:
+            return 200, discovery[path]
+        kinds = {"secrets": "Secret", "configmaps": "ConfigMap"}
+        *_, plural, name = path.split("/")
+        found = self.objects.get((kinds.get(plural, plural), name))
+        if found is not None:
+            return 200, found
+        return 404, {
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": "NotFound",
+            "code": 404,
+        }
+
+    def store(self, documents: list[Manifest]) -> None:
+        for document in documents:
+            if document["kind"] not in {"Secret", "ConfigMap"}:
+                continue
+            stored = json.loads(json.dumps(document))
+            # Helm refuses to install over an object that it does not own.
+            stored["metadata"].setdefault("labels", {})[
+                "app.kubernetes.io/managed-by"
+            ] = "Helm"
+            stored["metadata"].setdefault("annotations", {}).update(
+                {
+                    "meta.helm.sh/release-name": RELEASE,
+                    "meta.helm.sh/release-namespace": NAMESPACE,
+                }
+            )
+            if text := stored.pop("stringData", None):
+                stored["data"] = {
+                    key: base64.b64encode(value.encode()).decode()
+                    for key, value in text.items()
+                }
+            self.objects[document["kind"], document["metadata"]["name"]] = stored
+
+    def upgrade(self, chart: Path, settings: Mapping[str, Setting]) -> list[Manifest]:
+        self.kinds |= {
+            (document["apiVersion"], document["kind"])
+            for document in render(chart, settings)
+        }
+        result = helm_template(chart, settings, kubeconfig=self.kubeconfig)
+        assert result.returncode == 0, result.stderr
+        documents = [item for item in yaml.safe_load_all(result.stdout) if item]
+        self.store(documents)
+        return documents
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+@pytest.fixture
+def cluster(tmp_path: Path) -> Iterator[FakeCluster]:
+    fake = FakeCluster(tmp_path)
+    yield fake
+    fake.close()
+
+
+def pod_template(documents: list[Manifest], name: str) -> Manifest:
+    return resource(documents, "Deployment", name)["spec"]["template"]
+
+
+RUSTFS_TLS = f"{FULLNAME}-rustfs-tls"
+
+
+@pytest.mark.parametrize("rotated", [ROOT_SECRET, RUSTFS_TLS])
+def test_rustfs_restarts_only_when_one_of_its_secrets_changes(
+    chart_dir: str, cluster: FakeCluster, rotated: str
+) -> None:
+    chart = Path(chart_dir)
+    rustfs = workload("rustfs")
+    installed = cluster.upgrade(chart, {})
+    unchanged = cluster.upgrade(chart, {})
+    assert pod_template(unchanged, rustfs) == pod_template(installed, rustfs)
+
+    before = cluster.objects.pop(("Secret", rotated))["data"]
+    regenerated = cluster.upgrade(chart, {})
+    assert cluster.objects["Secret", rotated]["data"] != before
+    assert pod_template(regenerated, rustfs) != pod_template(installed, rustfs)
+    settled = cluster.upgrade(chart, {})
+    assert pod_template(settled, rustfs) == pod_template(regenerated, rustfs)
+
+    certificate = resource(regenerated, "Secret", RUSTFS_TLS)["data"]["ca.crt"]
+    trust = resource(regenerated, "ConfigMap", RUSTFS_TRUST)["data"]["ca.crt"]
+    assert base64.b64decode(certificate).decode() == trust
+
+
+def test_the_openshift_certificate_does_not_restart_rustfs_on_an_unchanged_upgrade(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    settings: dict[str, Setting] = {"global.tls.useOcpServingCert": True}
+    rustfs = workload("rustfs")
+    installed = cluster.upgrade(Path(chart_dir), settings)
+    # The service CA creates the Secret only after the first install has rendered.
+    cluster.objects["Secret", RUSTFS_TLS] = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": RUSTFS_TLS},
+        "data": {"tls.crt": "Y2VydA==", "tls.key": "a2V5"},
+    }
+    upgraded = cluster.upgrade(Path(chart_dir), settings)
+    assert pod_template(upgraded, rustfs) == pod_template(installed, rustfs)
+
+
+@pytest.mark.parametrize("rotated", ["Secret", "ConfigMap"])
+def test_ateapi_restarts_only_when_the_copied_rustfs_key_or_ca_changes(
+    chart_dir: str, cluster: FakeCluster, rotated: str
+) -> None:
+    substrate = chart_path(chart_dir, SUBSTRATE)
+    api = "raven-agent-substrate-ateapi"
+
+    def copy(kind: str, name: str, data: Mapping[str, str], version: str) -> None:
+        cluster.objects[kind, name] = {
+            "apiVersion": "v1",
+            "kind": kind,
+            "metadata": {"name": name, "resourceVersion": version},
+            "data": dict(data),
+        }
+
+    key = {"accessKey": "cm9vdA==", "secretKey": "b2xk"}
+    copy("Secret", "platform-rustfs-auth", key, "1")
+    copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "old"}, "1")
+    installed = cluster.upgrade(substrate, {})
+    copy("Secret", "platform-rustfs-auth", key, "2")
+    copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "old"}, "2")
+    unchanged = cluster.upgrade(substrate, {})
+    assert pod_template(unchanged, api) == pod_template(installed, api)
+
+    if rotated == "Secret":
+        copy("Secret", "platform-rustfs-auth", {**key, "secretKey": "bmV3"}, "3")
+    else:
+        copy("ConfigMap", "platform-rustfs-trust", {"ca.crt": "new"}, "3")
+    changed = cluster.upgrade(substrate, {})
+    assert pod_template(changed, api) != pod_template(installed, api)
+    controller = "raven-agent-substrate-atecontroller"
+    assert pod_template(changed, controller) == pod_template(installed, controller)
 
 
 def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(

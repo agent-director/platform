@@ -34,7 +34,8 @@ FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
 shift 2
-printf '%s\n' "$*" >> "$FAKE_LOG"
+# One write per entry: bash splits a long line, and the other side of a pipe would land in the middle of it.
+/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$*" >> "$FAKE_LOG"
 command=$1
 shift
 if [[ "$command" == jq ]]; then exec "$FAKE_JQ" "$@"; fi
@@ -83,6 +84,7 @@ case "$command" in
         ;;
       *' get configmap '*)
         if [[ "${FAIL_STAGE:-}" == ca ]]; then printf '%s' '{"data":{}}';
+        elif [[ -n "${FAKE_SERVICE_CA:-}" && "$args" != *' kube-root-ca.crt '* ]]; then printf '%s' '{"data":{"service-ca.crt":"public-ca"}}';
         else printf '%s' '{"data":{"ca.crt":"public-ca"}}'; fi
         ;;
       *' get secret '*)
@@ -143,6 +145,7 @@ case "$command" in
           exec sleep 30
         fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
+        if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
         ;;
       *) exit 93 ;;
     esac
@@ -264,6 +267,7 @@ class ScriptHarness:
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
             "FAKE_PLATFORM_PID_FILE",
             "FAKE_RUSTFS_TLS",
+            "FAKE_SERVICE_CA",
             "MIGRATION_WAIT_TIMEOUT",
         ):
             self.env.pop(key, None)
@@ -843,6 +847,29 @@ def test_substrate_receives_the_rustfs_trust_and_the_right_database_user(
     assert deploy_leftovers(harness) == []
 
 
+def test_openshift_trust_bundles_are_read_from_the_service_ca_key(
+    harness: ScriptHarness,
+) -> None:
+    capture = harness.root / "captured-substrate-values.json"
+    harness.env["FAKE_SUBSTRATE_VALUES_CAPTURE"] = str(capture)
+    harness.env["FAKE_SERVICE_CA"] = "true"
+    manifest = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    documents = list(yaml.safe_load_all(manifest.read_text(encoding="utf-8")))
+    for document in documents:
+        if document["metadata"]["name"].endswith("-trust"):
+            # The service CA fills the bundle in the cluster; the chart renders it empty.
+            document["data"] = {}
+            document["metadata"]["annotations"] = {
+                "service.beta.openshift.io/inject-cabundle": "true"
+            }
+    manifest.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(capture.read_text(encoding="utf-8"))
+    assert captured["database"]["trustKey"] == "service-ca.crt"
+    assert captured["rustfs"]["trustKey"] == "service-ca.crt"
+
+
 @pytest.mark.parametrize("stage", ["platform", "sql"])
 def test_failure_after_the_tls_rollout_still_upgrades_substrate_once(
     harness: ScriptHarness, stage: str
@@ -850,6 +877,28 @@ def test_failure_after_the_tls_rollout_still_upgrades_substrate_once(
     harness.env["FAIL_STAGE"] = stage
     harness.env["FAKE_RUSTFS_TLS"] = "true"
     assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert len(substrate_upgrades(harness)) == 1
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize("stage", ["mock-clients", "mock-probe"])
+def test_a_failed_tailnet_step_after_the_tls_rollout_still_upgrades_substrate_once(
+    mock_harness: ScriptHarness, stage: str
+) -> None:
+    mock_harness.env["FAIL_STAGE"] = stage
+    mock_harness.env["FAKE_RUSTFS_TLS"] = "true"
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 49
+    assert len(substrate_upgrades(mock_harness)) == 1
+    assert deploy_leftovers(mock_harness) == []
+
+
+def test_a_failed_substrate_upgrade_is_not_repeated_by_the_catch_up(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "substrate"
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    assert harness.run("deploy.sh", "deploy").returncode == 52
     assert len(substrate_upgrades(harness)) == 1
     assert deploy_leftovers(harness) == []
 

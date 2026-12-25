@@ -20,6 +20,9 @@ spec:
         {{- if $tlsChecksum }}
         checksum/tls: {{ $tlsChecksum }}
         {{- end }}
+        {{- with include "agent-substrate.rustfsChecksum" . }}
+        checksum/rustfs: {{ . }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -255,13 +258,13 @@ spec:
           configMap:
             name: {{ .Values.database.trustConfigMap | quote }}
             items:
-              - key: {{ .Values.database.trustKey | quote }}
+              - key: {{ .Values.database.trustKey | default (include "agent-substrate.caKey" .) | quote }}
                 path: ca.crt
         - name: rustfs-trust
           configMap:
             name: {{ .Values.rustfs.trustConfigMap | quote }}
             items:
-              - key: {{ .Values.rustfs.trustKey | quote }}
+              - key: {{ .Values.rustfs.trustKey | default (include "agent-substrate.caKey" .) | quote }}
                 path: ca.crt
         - name: objectstore-plugin
           emptyDir:
