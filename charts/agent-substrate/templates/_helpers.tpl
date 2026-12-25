@@ -187,13 +187,15 @@ The Secret and both rollout checksums must consume the same issued credentials.
 {{- end -}}
 {{/*
 Checksum of the RustFS key and CA that were copied into this namespace, or nothing when neither is visible to lookup.
-objectstore-plugin reads both only at start. Arg: root context.
+objectstore-plugin reads both only at start. Anyone who may read the Deployment sees the checksum, so the key goes
+through scrypt (derivePassword) first: a plain hash would let them test guesses of a weak key quickly. Arg: root context.
 */}}
 {{- define "agent-substrate.rustfsChecksum" -}}
 {{- $auth := lookup "v1" "Secret" .Release.Namespace .Values.rustfs.secretName | default dict -}}
 {{- $trust := lookup "v1" "ConfigMap" .Release.Namespace .Values.rustfs.trustConfigMap | default dict -}}
 {{- if or $auth.data $trust.data -}}
-{{- dict "auth" $auth.data "trust" $trust.data | toJson | sha256sum -}}
+{{- $slowKey := derivePassword 1 "maximum" (toJson $auth.data) "rustfs" "rustfs-rollout-checksum" -}}
+{{- dict "auth" $slowKey "trust" $trust.data | toJson | sha256sum -}}
 {{- end -}}
 {{- end -}}
 {{- define "agent-substrate.databaseDNS" -}}

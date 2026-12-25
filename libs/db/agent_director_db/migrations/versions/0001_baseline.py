@@ -77,6 +77,14 @@ def _roles_and_privileges() -> None:
     op.execute(sa.text(helpers.reject_mutation_function_sql(owner)))
 
 
+# The characters that Python's ``str.isspace`` calls whitespace, whatever the
+# locale of the database.
+_WHITESPACE = (
+    "\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A"
+    "\\u2028\\u2029\\u202F\\u205F\\u3000"
+)
+
+
 def _identity() -> None:
     # The id, slug and login CHECKs are frozen literals: a prefix registered
     # later needs them rewritten.
@@ -144,7 +152,7 @@ def _identity() -> None:
             "login = lower(login)", name=op.f("ck_users_login_lowercase")
         ),
         sa.CheckConstraint(
-            "login ~ '^[^[:space:]/]([^/]*[^[:space:]/])?$'",
+            f"login ~ '^[^{_WHITESPACE}/]([^/]*[^{_WHITESPACE}/])?$'",
             name=op.f("ck_users_login_format"),
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_users")),

@@ -30,8 +30,9 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
    ``FOR SHARE``, in id order;
 5. target ``integrations`` rows that an inserted binding with a credential uses,
    ``FOR SHARE``, in id order;
-6. target ``model_deployments`` rows with a credential whose model an inserted
-   binding gives to a project, ``FOR SHARE``, in id order.
+6. target ``logical_models`` rows that an inserted binding gives to a project,
+   ``FOR UPDATE``, in id order, so that no deployment can be added to them;
+7. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -661,7 +662,7 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
     users = [item for item in targets.users if item not in held]
     credentials = [item for item in targets.credentials if item not in held]
     integrations = [item for item in targets.integrations if item not in held]
-    deployments = [item for item in targets.deployments if item not in held]
+    models = [item for item in targets.models if item not in held]
     if users:
         connection.execute(
             text(
@@ -693,16 +694,23 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
             ),
             {"ids": integrations},
         )
-    if deployments:
+    if models:
         connection.execute(
             text(
-                "SELECT id FROM model_deployments WHERE id = ANY(:ids) "
+                "SELECT id FROM logical_models WHERE id = ANY(:ids) "
+                'ORDER BY id COLLATE "C" FOR UPDATE'
+            ),
+            {"ids": models},
+        )
+        connection.execute(
+            text(
+                "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
                 'ORDER BY id COLLATE "C" FOR SHARE'
             ),
-            {"ids": deployments},
+            {"ids": models},
         )
-    held.update(users, credentials, integrations, deployments)
-    return bool(users or credentials or integrations or deployments)
+    held.update(users, credentials, integrations, models)
+    return bool(users or credentials or integrations or models)
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:

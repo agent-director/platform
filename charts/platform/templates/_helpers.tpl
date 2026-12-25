@@ -100,6 +100,15 @@ Arg: root context.
 {{- end -}}
 {{- get . "_platformRustfsSecretData" | toJson -}}
 {{- end -}}
+{{/*
+Rollout checksum of those values. Anyone who may read the Deployment sees it, so the root key goes through scrypt
+(derivePassword) first: a plain hash would let them test guesses of a weak key quickly. Arg: root context.
+*/}}
+{{- define "platform.rustfsSecretChecksum" -}}
+{{- $data := include "platform.rustfsSecretData" . | fromJson -}}
+{{- $slowKey := derivePassword 1 "maximum" $data.secretKey $data.accessKey "rustfs-rollout-checksum" -}}
+{{- set $data "secretKey" $slowKey | toJson | sha256sum -}}
+{{- end -}}
 {{- define "platform.rustfsTrust" -}}
 {{- include "platform.resourceName" (dict "root" . "component" "rustfs-trust") -}}
 {{- end -}}

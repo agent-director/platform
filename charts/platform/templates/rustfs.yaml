@@ -16,7 +16,7 @@ spec:
     metadata:
       annotations:
         # RustFS reads its root key and certificate only at start, so new values must restart it.
-        checksum/secrets: {{ include "platform.rustfsSecretData" . | sha256sum }}
+        checksum/secrets: {{ include "platform.rustfsSecretChecksum" . }}
       labels:
         {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs") | nindent 8 }}
     spec:

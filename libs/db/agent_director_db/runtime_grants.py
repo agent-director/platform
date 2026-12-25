@@ -177,7 +177,7 @@ _COLUMNS = text(
     CROSS JOIN LATERAL aclexplode(a.attacl) AS x
     WHERE c.relnamespace = 'public'::regnamespace
       AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)
-      AND c.relkind IN ('r', 'p')
+      AND c.relkind IN ('r', 'p', 'v')
       AND x.grantee = (SELECT oid FROM pg_roles WHERE rolname = :role)
     """
     + _NOT_AN_EXTENSION_MEMBER.format(catalog="pg_class", alias="c")
@@ -218,17 +218,19 @@ def _qualified(name: str) -> str:
 
 @dataclass(frozen=True)
 class _Role:
-    """A checked role: ``runtime`` tells a runtime role from the probe role."""
+    """A checked role. ``runtime`` is false for the probe role and for a runtime
+    role that no applied revision has introduced (``pending``)."""
 
     name: str
     runtime: bool
+    pending: bool = False
 
     @property
     def quoted(self) -> str:
         return helpers.quote_identifier(self.name, "runtime or probe role name")
 
     def expects(self, runtime_privileges: Iterable[str]) -> frozenset[str]:
-        """``runtime_privileges`` for a runtime role, nothing for the probe role."""
+        """``runtime_privileges`` for a runtime role, nothing for another one."""
         return frozenset(runtime_privileges) if self.runtime else frozenset()
 
 
@@ -329,6 +331,9 @@ def _relation_gaps(
             tables.add(name)
         if name == "alembic_version":
             expected = frozenset(helpers.ALEMBIC_VERSION_PRIVILEGES)
+            if role.pending:
+                # The next upgrade grants it before the check; nothing else is owed.
+                expected &= set(held)
         else:
             expected = role.expects(
                 helpers.expected_relation_privileges(
@@ -441,13 +446,13 @@ def _trigger_statement(
     trigger_q = _PREPARER.quote(trigger)
     if state == "disabled":
         return f"ALTER TABLE {table_q} ENABLE TRIGGER {trigger_q}"
-    row, _truncate = helpers.protection_triggers(table)
+    row, _truncate = helpers.protection_triggers(table, revisions)
     if trigger != row:
         return (
             f"CREATE TRIGGER {trigger_q} BEFORE TRUNCATE ON {table_q} "
             f"FOR EACH STATEMENT EXECUTE FUNCTION public.{helpers.REJECT_MUTATION_FUNCTION}()"
         )
-    if table in helpers.DELETE_GUARDED_TABLES:
+    if table not in helpers.append_only_tables(revisions):
         event, function = "DELETE", helpers.REJECT_MUTATION_FUNCTION
     elif helpers.update_columns(table, revisions):
         event = "UPDATE OR DELETE"
@@ -474,13 +479,16 @@ def find_trigger_problems(
         (table, trigger): flag for table, trigger, flag in conn.execute(_TRIGGERS).all()
     }
     problems: list[TriggerProblem] = []
-    for table in (
-        *helpers.append_only_tables(revisions),
-        *helpers.delete_guarded_tables(revisions),
+    # A table on both lists is checked once, as append-only.
+    for table in dict.fromkeys(
+        (
+            *helpers.append_only_tables(revisions),
+            *helpers.delete_guarded_tables(revisions),
+        )
     ):
         if table not in present:
             continue
-        for trigger in helpers.protection_triggers(table):
+        for trigger in helpers.protection_triggers(table, revisions):
             flag = enabled.get((table, trigger))
             if flag is None:
                 state = "missing"
@@ -503,14 +511,24 @@ def find_gaps(conn: Connection, revisions: Revisions = None) -> list[GrantGap]:
     """Every difference between a runtime role or the probe role and the baseline.
 
     ``conn`` is the owner's connection. ``revisions`` limits the roles, protected
-    tables and updatable columns to what those revisions introduced. Raises
-    ``RuntimeGrantsError`` when one of the roles does not exist.
+    tables and updatable columns to what those revisions introduced. A runtime
+    role that a later revision introduces may exist already; it is held to what
+    the probe role gets, because only its own revision gives it more. Raises
+    ``RuntimeGrantsError`` when one of the other roles does not exist.
     """
     owner = conn.execute(text("SELECT current_user")).scalar_one()
     gaps: list[GrantGap] = []
-    roles = [_Role(name, runtime=True) for name in helpers.runtime_roles(revisions)]
-    for role in (*roles, _Role(helpers.probe_role(), runtime=False)):
+    introduced = helpers.runtime_roles(revisions)
+    pending = [name for name in helpers.runtime_roles() if name not in introduced]
+    roles = [
+        *(_Role(name, runtime=True) for name in introduced),
+        _Role(helpers.probe_role(), runtime=False),
+        *(_Role(name, runtime=False, pending=True) for name in pending),
+    ]
+    for role in roles:
         if conn.execute(_ROLE_EXISTS, {"role": role.name}).first() is None:
+            if role.pending:
+                continue
             kind = "runtime" if role.runtime else "probe"
             raise RuntimeGrantsError(f"{kind} role {role.name!r} does not exist")
         gaps.extend(_default_gaps(conn, owner, role))
@@ -575,9 +593,11 @@ def repair_statements(conn: Connection, revisions: Revisions = None) -> list[str
 
     The trigger statements come first, then the ``GRANT`` and ``REVOKE``
     statements. They name each object that differs and no other, so an
-    append-only table never gives a privilege it was not meant to give. Run once,
-    in order, they leave no difference. A privilege that a role passed on through
-    a grant option goes with that option (``CASCADE``). Nothing is executed.
+    append-only table never gives a privilege it was not meant to give. Run
+    in order, they leave no difference, with one exception: a privilege that a
+    role passed on through a grant option goes with that option (``CASCADE``), and
+    if another checked role is owed it, the next call prints its ``GRANT``.
+    Nothing is executed.
 
     ``revisions`` defaults to the revisions the database holds, so an image that
     is newer than the database prints nothing a pending revision will do itself.

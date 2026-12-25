@@ -389,6 +389,13 @@ def test_a_privilege_passed_on_through_a_grant_option_goes_with_it(
         ),
         (
             (
+                "GRANT SELECT (effective_tier) ON public.effective_project_risk_tier "
+                "TO platform_probe"
+            ),
+            runtime_grants.COLUMNS,
+        ),
+        (
+            (
                 "GRANT EXECUTE ON FUNCTION public.agent_director_command_ok(jsonb) "
                 "TO platform_probe"
             ),
@@ -766,7 +773,9 @@ class Release:
     holds: str
 
 
-@pytest.fixture(params=["role", "append-only table", "updatable column"])
+@pytest.fixture(
+    params=["role", "append-only table", "guarded table", "updatable column"]
+)
 def release(
     request: pytest.FixtureRequest, migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Release]:
@@ -786,6 +795,24 @@ def release(
             ),
             "SELECT NOT has_table_privilege('platform_app', 'public.project_members',"
             " 'DELETE')",
+        )
+        return
+    if request.param == "guarded table":
+        table = "stratum_calibration_state"
+        monkeypatch.setattr(
+            helpers, "APPEND_ONLY_TABLES", {**helpers.APPEND_ONLY_TABLES, table: NEXT}
+        )
+        op = RecordingOp()
+        helpers.make_append_only(op, table)
+        yield Release(
+            op.statements,
+            (
+                f"ALTER TABLE public.{table} DISABLE TRIGGER {table}_delete_guard",
+                f"DROP TRIGGER {table}_delete_guard ON public.{table}",
+                f"GRANT DELETE ON public.{table} TO platform_app",
+            ),
+            f"SELECT NOT has_table_privilege('platform_app', 'public.{table}',"
+            " 'UPDATE')",
         )
         return
     if request.param == "updatable column":
@@ -839,6 +866,9 @@ def release(
             (
                 "REVOKE SELECT ON public.users FROM platform_app",
                 "GRANT SELECT ON public.users TO platform_probe",
+                # The role exists before its revision, which alone gives it access.
+                f'GRANT UPDATE ON public.alembic_version TO "{extra}"',
+                f'GRANT SELECT ON public.users TO "{extra}"',
             ),
             f"SELECT has_table_privilege('{extra}', 'public.users', 'SELECT')",
         )

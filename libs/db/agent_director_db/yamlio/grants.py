@@ -203,7 +203,6 @@ class _CredentialUse:
     used_by: str
     target: dict[str, Any]
     integration_id: str | None = None
-    deployment_id: str | None = None
 
 
 def _planned_deployments(row: PlannedRow) -> list[dict[str, Any]]:
@@ -237,7 +236,6 @@ def _uses_of_deployments(
                 "query_params": deployment["query_params"],
                 "extra_body": deployment["extra_body"],
             },
-            deployment_id=deployment["id"],
         )
 
 
@@ -479,18 +477,20 @@ class LockTargets:
     users: tuple[str, ...]
     credentials: tuple[str, ...]
     integrations: tuple[str, ...]
-    deployments: tuple[str, ...]
+    models: tuple[str, ...]
 
 
 def lock_targets(
     plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
 ) -> LockTargets:
-    """The target users, credentials, integrations and deployments a grant entry names.
+    """The target users, credentials, integrations and models the grants depend on.
 
     Users are those that receive an inserted identity (their role and
-    memberships feed the entry). The others are the target rows that an inserted
-    deployment or binding uses; a bundle's own rows are not locked, because
-    nothing else can reach them.
+    memberships feed the entry). Credentials and integrations are those that an
+    inserted deployment or binding uses. Models are those that an inserted binding
+    gives to a project, also one without a credential: a deployment that got one
+    before the commit would make the binding a grant that nobody approved. A
+    bundle's own rows are not locked, because nothing else can reach them.
     """
     world = _world(plan, target, existing)
     logins = {
@@ -502,10 +502,9 @@ def lock_targets(
 
     bundle_credentials = {row.id for row in plan.rows.get("credentials", [])}
     bundle_integrations = {row.id for row in plan.rows.get("integrations", [])}
-    target_deployments = target.by_id.get("model_deployments", {})
+    bundle_models = {row.id for row in plan.rows.get("logical_models", [])}
     credentials: set[str] = set()
     integrations: set[str] = set()
-    deployments: set[str] = set()
     for use in _credential_uses(world):
         if use.credential_id not in bundle_credentials:
             credentials.add(use.credential_id)
@@ -514,11 +513,13 @@ def lock_targets(
             and use.integration_id not in bundle_integrations
         ):
             integrations.add(use.integration_id)
-        if use.deployment_id is not None and use.deployment_id in target_deployments:
-            deployments.add(use.deployment_id)
+    models = {
+        str(row.values["logical_model_id"])
+        for row in world.rows("project_logical_model_bindings")
+    } - bundle_models
     return LockTargets(
         tuple(users),
         tuple(sorted(credentials)),
         tuple(sorted(integrations)),
-        tuple(sorted(deployments)),
+        tuple(sorted(models)),
     )

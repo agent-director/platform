@@ -3916,6 +3916,46 @@ def test_ateapi_restarts_only_when_the_copied_rustfs_key_or_ca_changes(
     assert pod_template(changed, controller) == pod_template(installed, controller)
 
 
+def test_a_rollout_checksum_is_not_a_fast_hash_of_the_rustfs_key(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    """Whoever reads a Deployment could otherwise test guesses of a weak key offline."""
+
+    def fast(value: object) -> str:
+        text = json.dumps(value, separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    keys = {"accessKey": "admin", "secretKey": "password" * 4}
+    settings: dict[str, Setting] = {
+        "global.tls.useOcpServingCert": True,
+        **{f"rustfs.{name}": value for name, value in keys.items()},
+    }
+    documents = cluster.upgrade(Path(chart_dir), settings)
+    platform = pod_template(documents, workload("rustfs"))["metadata"]["annotations"]
+    assert re.fullmatch("[0-9a-f]{64}", platform["checksum/secrets"])
+    assert platform["checksum/secrets"] != fast(keys)
+
+    auth = {
+        name: base64.b64encode(value.encode()).decode() for name, value in keys.items()
+    }
+    trust = {"ca.crt": "public"}
+    for kind, name, data in (
+        ("Secret", "platform-rustfs-auth", auth),
+        ("ConfigMap", "platform-rustfs-trust", trust),
+    ):
+        cluster.objects[kind, name] = {
+            "apiVersion": "v1",
+            "kind": kind,
+            "metadata": {"name": name},
+            "data": data,
+        }
+    documents = cluster.upgrade(chart_path(chart_dir, SUBSTRATE), {})
+    substrate = pod_template(documents, "raven-agent-substrate-ateapi")["metadata"]
+    checksum = substrate["annotations"]["checksum/rustfs"]
+    assert re.fullmatch("[0-9a-f]{64}", checksum)
+    assert checksum != fast({"auth": auth, "trust": trust})
+
+
 def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     chart_dir: str,
 ) -> None:

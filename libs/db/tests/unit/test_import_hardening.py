@@ -788,6 +788,10 @@ def _keep_all(rows: list[Any]) -> None:
     del rows
 
 
+def _bind_a_model_without_a_credential(rows: list[Any]) -> None:
+    rows[0]["logical_model"] = "base-model"
+
+
 @pytest.mark.parametrize(
     ("kind", "edit", "update"),
     [
@@ -816,6 +820,27 @@ def _keep_all(rows: list[Any]) -> None:
             "project_logical_model_bindings",
             _keep_all,
             "UPDATE model_deployments SET version = 2 WHERE credential_id IS NOT NULL",
+        ),
+        (
+            "project_logical_model_bindings",
+            _bind_a_model_without_a_credential,
+            # Any deployment that gets a credential would make the binding a grant.
+            (
+                "UPDATE model_deployments AS d SET credential_id = c.id "
+                "FROM credentials AS c, logical_models AS m WHERE c.slug = 'model-key' "
+                "AND m.id = d.logical_model_id AND m.slug = 'base-model'"
+            ),
+        ),
+        (
+            "project_logical_model_bindings",
+            _bind_a_model_without_a_credential,
+            (
+                "INSERT INTO model_deployments (id, owner_id, logical_model_id, position, "
+                "provider, upstream_model, credential_id) "
+                "SELECT 'deploy-' || repeat('z', 24), m.owner_id, m.id, 99, 'provider-z', "
+                "'model-z', c.id FROM logical_models AS m, credentials AS c "
+                "WHERE m.slug = 'base-model' AND c.slug = 'model-key'"
+            ),
         ),
     ],
 )

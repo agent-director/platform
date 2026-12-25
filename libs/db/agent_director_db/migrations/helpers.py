@@ -336,15 +336,18 @@ def delete_guard_truncate_trigger(table: str) -> str:
     return _derived_name(table, "", "_delete_guard_truncate")
 
 
-def protection_triggers(table: str) -> tuple[str, str]:
+def protection_triggers(
+    table: str, revisions: Collection[str] | None = None
+) -> tuple[str, str]:
     """The row and the ``TRUNCATE`` trigger that keep ``table`` protected.
 
-    Raises ``ValueError`` for a table that is in neither ``APPEND_ONLY_TABLES``
-    nor ``DELETE_GUARDED_TABLES``.
+    With ``revisions``, as those revisions protected it: a later one may make a
+    delete-guarded table append-only. Raises ``ValueError`` for a table that is
+    neither append-only nor delete-guarded.
     """
-    if table in APPEND_ONLY_TABLES:
+    if table in append_only_tables(revisions):
         return append_only_trigger(table), append_only_truncate_trigger(table)
-    if table in DELETE_GUARDED_TABLES:
+    if table in delete_guarded_tables(revisions):
         return delete_guard_trigger(table), delete_guard_truncate_trigger(table)
     raise ValueError("table is neither append-only nor delete-guarded")
 
@@ -850,11 +853,14 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     ``integration_id``) or ``"global_only"`` (only a global credential, for a row
     that is shared across projects). A credential made for a definition is not
     accepted for an override of it, nor the other way round: an override has a
-    transport of its own, so the secret would go to another address. A missing credential raises ``23503`` here rather than passing: the
-    foreign key is checked at the end of the statement, so a data-modifying CTE
-    that wrote the row before the credential would otherwise skip the rule. The
-    compared columns and the id of a credential never change
-    (``make_immutable_columns``), so the read takes no row lock.
+    transport of its own, so the secret would go to another address. A missing
+    credential raises ``23503`` here rather than passing: the foreign key is
+    checked at the end of the statement, so a data-modifying CTE that wrote the
+    row before the credential would otherwise skip the rule. The compared columns
+    and the id of a credential never change (``make_immutable_columns``), and the
+    read takes ``FOR KEY SHARE``, the lock of the foreign key check, so another
+    session cannot delete the credential and store a different one under its id
+    before that check.
     """
     conditions = {
         "integration_binding": (
@@ -889,7 +895,7 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
   END IF;
   SELECT c.scope, c.project_id, c.integration_id
     INTO c_scope, c_project, c_integration
-    FROM public.credentials AS c WHERE c.id = NEW.credential_id;
+    FROM public.credentials AS c WHERE c.id = NEW.credential_id FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'the credential named by % must exist first', TG_TABLE_NAME
       USING ERRCODE = '23503';
@@ -1017,9 +1023,10 @@ def create_run_task_trigger(op: Any, table: str) -> None:
     may have no task (an interactive run), and such a run may be named by a row
     of any task of its project, which no foreign key can express. The task, the
     project and the id of a run are immutable, so the check on ``INSERT`` holds
-    for good. The run is read without a lock: the foreign key check takes it. A
-    run that is not visible yet raises that key's ``23503``, a run of another
-    task ``P0001``.
+    for good. The run is read ``FOR KEY SHARE``, the lock of the foreign key check,
+    so another session cannot delete it and store a run of another task under its
+    id before that check. A run that is not visible yet raises that key's
+    ``23503``, a run of another task ``P0001``.
     """
     constraint = _constraint_literal(f"fk_{table}_project_id_run_id_runs")
     function = _create_trigger_function(
@@ -1031,7 +1038,8 @@ def create_run_task_trigger(op: Any, table: str) -> None:
     RETURN NEW;
   END IF;
   SELECT r.task_id INTO run_task FROM public.runs AS r
-    WHERE r.project_id = NEW.project_id AND r.id = NEW.run_id;
+    WHERE r.project_id = NEW.project_id AND r.id = NEW.run_id
+    FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'the run named by % must exist first', TG_TABLE_NAME
       USING ERRCODE = '23503', CONSTRAINT = {constraint};
@@ -1096,8 +1104,9 @@ def create_zone_sign_off_trigger(op: Any) -> None:
       its savepoints: any other transaction's row is visible only once that
       transaction has committed. ``xmin`` holds the low 32 bits of the
       transaction id, which are extended to the full id nearest the current one.
-      A row too old for that maps to another id, which is not in progress (or not
-      assigned yet, an error), so it is refused as well.
+      A row too old for that maps to a recent id that shares those bits. It is
+      refused as well unless that very transaction is running at this moment, one
+      id in four billion.
     * A tier below ``inferred_floor_tier`` needs the sign-off (``attested_at``;
       a ``CHECK`` keeps its columns together). The floor is what the project's
       own override is measured against. It is stored with the profile and never

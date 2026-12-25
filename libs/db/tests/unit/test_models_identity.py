@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, LiteralString, cast
 
 import psycopg
 import psycopg.errors
@@ -53,9 +53,11 @@ from agent_director_db.base import Base
 from agent_director_db.engine import create_sync
 from agent_director_db.ids import make_id
 from agent_director_db.migrations import helpers
+from agent_director_db.models import identity
 from agent_director_db.models.config_schemas import (
     RowValidationError,
     clone_url_is_valid,
+    is_login,
     is_not_an_id,
     validate_row,
 )
@@ -756,8 +758,23 @@ def test_the_login_rule_gives_the_database_verdict(
     assert accepted == python_accepts == bundle_accepts, repr(value)
 
 
+def test_the_database_and_python_agree_on_whitespace_around_a_login(
+    migrated_db: DbEnv,
+) -> None:
+    """A login that only one of them accepts could be exported but not imported."""
+    logins = [chr(code) + "x" for code in [*range(1, 0x3100), 0xFEFF, 0x1F600]]
+    with connect(migrated_db.owner) as connection:
+        rows = connection.execute(
+            cast(LiteralString, f"SELECT login, {identity._LOGIN_FORMAT} ")
+            + "FROM unnest(%s::text[]) AS t(login)",
+            (logins,),
+        ).fetchall()
+    assert len(rows) == len(logins)
+    assert [login for login, accepted in rows if accepted is not is_login(login)] == []
+
+
 @pytest.mark.parametrize(
-    "login", ["", " ", " alice", "alice ", "alice\n", "two/parts", "/"]
+    "login", ["", " ", " alice", "alice ", "alice\n", "two/parts", "/", "\u00a0alice"]
 )
 def test_a_login_is_not_blank_padded_or_split_by_a_slash(
     migrated_db: DbEnv, login: str

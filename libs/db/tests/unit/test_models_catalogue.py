@@ -1969,6 +1969,65 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
     assert scalar(world.env, "SELECT count(*) FROM credentials") == 0
 
 
+def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_key(
+    world: World, migrated_db: DbEnv
+) -> None:
+    """The scope check holds the credential, so its id cannot pass to another one.
+
+    A last trigger stops the binding's ``INSERT`` after the scope check and before
+    the foreign key check, the only moment in which the row is not yet referenced.
+    """
+    pause = 7311
+    credential, binding = make_id("cred"), make_id("binding")
+    with connect(migrated_db.owner) as owner:
+        run_sql(
+            owner,
+            f"""
+            CREATE FUNCTION zz_pause() RETURNS trigger LANGUAGE plpgsql AS
+              $$ BEGIN PERFORM pg_advisory_xact_lock({pause}); RETURN NEW; END $$;
+            CREATE TRIGGER zz_pause BEFORE INSERT ON project_integration_bindings
+              FOR EACH ROW EXECUTE FUNCTION zz_pause();
+            GRANT EXECUTE ON FUNCTION zz_pause() TO platform_app;
+            INSERT INTO credentials
+              (id, owner_id, slug, scope, project_id, credential_type)
+              VALUES ('{credential}', '{world.owner}', 'swapped', 'project',
+                      '{world.project}', 'generic')
+            """,
+        )
+
+    def bind() -> None:
+        with connect(migrated_db.app) as binder:
+            run_sql(
+                binder,
+                "INSERT INTO project_integration_bindings "
+                "(id, owner_id, project_id, integration_id, credential_id) VALUES "
+                f"('{binding}', '{world.owner}', '{world.project}', "
+                f"'{world.integration}', '{credential}')",
+            )
+
+    thread = threading.Thread(target=bind)
+    with connect(migrated_db.owner) as gate, connect(migrated_db.app) as thief:
+        run_sql(gate, f"SELECT pg_advisory_lock({pause})")
+        thread.start()
+        assert wait_until(lambda: lock_waiters(migrated_db.superuser) == 1)
+        run_sql(thief, "SET lock_timeout = '300ms'")
+        try:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                run_sql(thief, f"DELETE FROM credentials WHERE id = '{credential}'")
+        finally:
+            run_sql(gate, f"SELECT pg_advisory_unlock({pause})")
+            thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert (
+        scalar(
+            migrated_db.owner,
+            "SELECT count(*) FROM project_integration_bindings "
+            f"WHERE credential_id = '{credential}'",
+        )
+        == 1
+    )
+
+
 def test_a_binding_written_before_its_definition_is_refused(world: World) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)

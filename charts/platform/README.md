@@ -127,7 +127,7 @@ RustFS serves TLS only (`RUSTFS_TLS_PATH=/opt/tls`; probes use `scheme: HTTPS`; 
 
 RustFS reads both only at start. The `checksum/secrets` annotation on its Deployment covers the two Secrets, so an upgrade that generates new values restarts RustFS, and an unchanged upgrade does not. The first upgrade to a chart version with this annotation restarts it once.
 
-1. Delete `<fullname>-rustfs-auth` (root key), `<fullname>-rustfs-tls` (CA and certificate) or both.
+1. Delete `<fullname>-rustfs-auth` (root key), `<fullname>-rustfs-tls` (CA and certificate) or both. With `global.tls.useOcpServingCert` the service CA owns `<fullname>-rustfs-tls` and Helm does not see its content: after deleting it, wait until it exists again and restart RustFS yourself as described below.
 2. Upgrade the platform release. The chart generates new values and the bucket-init Job uses them. RustFS keeps its buckets, the backup writer and its policy, because the chart sets no `RUSTFS_IAM_MASTER_KEY` and RustFS then stores them unencrypted.
 3. Upgrade the substrate release, after copying the new Secret and the trust ConfigMap into its namespace. `deploy.sh` does both. Snapshots fail between the two upgrades.
 

@@ -1084,7 +1084,7 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
             if str(grant["used_by"]).startswith("project_integration_bindings:"):
                 assert targets.integrations
             if str(grant["used_by"]).startswith("project_logical_model_bindings:"):
-                assert len(targets.deployments) == 1
+                assert len(targets.models) == 1
     assert uses == {
         "model_deployments",
         "project_integration_bindings",

@@ -52,9 +52,15 @@ from agent_director_db.models.config_schemas import (
 )
 
 _SLUG_FORMAT = "slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'"
+# Every character that ``str.isspace`` calls whitespace. ``[:space:]`` depends on
+# the locale of the database, so the two would disagree on some of them.
+_WHITESPACE = (
+    r"\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A"
+    r"\u2028\u2029\u202F\u205F\u3000"
+)
 # Not empty, no whitespace at either end, and no ``/``: ``<owner login>/<slug>``
 # names a project.
-_LOGIN_FORMAT = "login ~ '^[^[:space:]/]([^/]*[^[:space:]/])?$'"
+_LOGIN_FORMAT = f"login ~ '^[^{_WHITESPACE}/]([^/]*[^{_WHITESPACE}/])?$'"
 _EXTERNAL_ID_TRIMMED = r"external_id ~ '^[^[:space:]](.*[^[:space:]])?$'"
 _TAILNET_NORMAL_FORM = (
     r"tailnet = lower(tailnet) AND tailnet ~ '^[^[:space:]]+$' AND tailnet !~ '\.$'"
