@@ -4227,7 +4227,8 @@ def test_verify_attestations_command_line_pins_the_signer_and_the_source(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     gh = FakeGh({"relay": [attestation("relay", chain[1])]})
-    run_verify(repo, capsys, chain[1], [image_entry("relay")], gh)
+    code, err = run_verify(repo, capsys, chain[1], [image_entry("relay")], gh)
+    assert (code, err) == (0, "")
     assert gh.calls == [
         [
             "gh",
@@ -4360,12 +4361,22 @@ def test_verify_attestations_names_a_missing_field_and_the_gh_version(
     assert err.count("\n") == 1
 
 
+@pytest.mark.parametrize(("label", "predicate_type"), release.STATEMENTS)
 @pytest.mark.parametrize("output", ["", "not json", "{}", '"x"', "[1]"])
 def test_verify_attestations_rejects_output_that_is_not_a_result_list(
-    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], output: str
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    predicate_type: str,
+    output: str,
 ) -> None:
-    gh = FakeGh({"relay": output})
-    assert run_verify(repo, capsys, chain[1], [image_entry("relay")], gh)[0] == 1
+    bundle = evidence_bundle("relay", chain[1])
+    bundle[predicate_type] = output
+    gh = FakeGh({"relay": bundle})
+    code, err = run_verify(repo, capsys, chain[1], [image_entry("relay")], gh)
+    assert code == 1
+    assert err.startswith(f"release: relay: {label}: ")
 
 
 def test_verify_attestations_rejects_a_sha_that_is_not_on_the_chain(
@@ -4497,6 +4508,7 @@ def test_verify_attestations_refuses_missing_statement(
         ({"passed": False}, "scanner.result.passed"),
         ({"passed": "true"}, "scanner.result.passed"),
         ({"passed": 1}, "scanner.result.passed"),
+        ({"passed": None}, "scanner.result.passed"),
         (
             {
                 "counts": {
@@ -4604,6 +4616,13 @@ def test_verify_attestations_refuses_missing_statement(
             "metadata.scanStartedOn is after metadata.scanFinishedOn",
         ),
         (
+            {
+                "started": "2026-01-01T00:00:00.123456999Z",
+                "finished": "2026-01-01T00:00:00.123456001Z",
+            },
+            "metadata.scanStartedOn is after metadata.scanFinishedOn",
+        ),
+        (
             {"db_updated": "not-a-date"},
             "scanner.db.lastUpdate is not a valid RFC 3339 timestamp",
         ),
@@ -4627,6 +4646,7 @@ def test_verify_attestations_refuses_missing_statement(
         "passed-false",
         "passed-str-true",
         "passed-int-1",
+        "passed-none",
         "library-high",
         "library-critical",
         "os-critical",
@@ -4643,6 +4663,7 @@ def test_verify_attestations_refuses_missing_statement(
         "naive-finished-timestamp",
         "non-ascii-digits-timestamp",
         "started-after-finished",
+        "started-after-finished-submicrosecond",
         "invalid-db-updated",
         "wrong-scanner-uri",
         "empty-scanner-version",
@@ -4682,6 +4703,26 @@ def test_verify_attestations_rejects_invalid_scan_predicate(
     assert code == 1
     assert err.startswith("release: relay: scan: ")
     assert expected in err
+
+
+def test_verify_attestations_accepts_scan_started_equal_to_finished(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    ts = "2026-01-01T00:00:00.123456789Z"
+    bundle = evidence_bundle(
+        "relay",
+        chain[2],
+        scan=[
+            attestation(
+                "relay",
+                chain[2],
+                predicate_type=release.SCAN_PREDICATE,
+                predicate=scan_predicate("relay", chain[2], started=ts, finished=ts),
+            )
+        ],
+    )
+    gh = FakeGh({"relay": bundle})
+    assert run_verify(repo, capsys, chain[2], [image_entry("relay")], gh) == (0, "")
 
 
 def test_verify_attestations_rejects_scan_naming_batch_head_instead_of_release_commit(
@@ -4747,6 +4788,14 @@ def test_verify_attestations_rejects_non_finite_json_constants(
             sbom_predicate("relay", packages=[{"name": "   "}]),
             "non-empty string name",
         ),
+        (
+            sbom_predicate("relay", packages=[{}]),
+            "non-empty string name",
+        ),
+        (
+            sbom_predicate("relay", packages=[{"name": 123}]),
+            "non-empty string name",
+        ),
         (sbom_predicate("relay", spdx_version="SPDX-2.2"), "spdxVersion"),
         (sbom_predicate("relay", spdx_id="SPDXRef-OTHER"), "SPDXID"),
         (
@@ -4773,6 +4822,8 @@ def test_verify_attestations_rejects_non_finite_json_constants(
         "non-dict-package",
         "empty-pkg-name",
         "blank-pkg-name",
+        "missing-pkg-name",
+        "non-string-pkg-name",
         "wrong-spdx-version",
         "wrong-spdx-id",
         "wrong-image",
@@ -4918,16 +4969,20 @@ def test_verify_attestations_accepts_custom_ref_on_fork_style_clone(
 
 
 @pytest.mark.parametrize(
-    "bad_ref",
+    ("bad_ref", "expected"),
     [
-        "--all",
-        "upstream/main",
-        "refs/remotes/origin/main..HEAD",
-        "refs/remotes/origin/missing",
+        ("--all", "invalid git ref"),
+        ("upstream/main", "fully-qualified"),
+        ("refs/remotes/origin/main..HEAD", "fully-qualified"),
+        ("refs/remotes/origin/missing", "git rev-parse failed"),
     ],
 )
 def test_verify_attestations_rejects_unsafe_ref_values(
-    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], bad_ref: str
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    bad_ref: str,
+    expected: str,
 ) -> None:
     gh = FakeGh({"relay": evidence_bundle("relay", chain[2])})
     code, err = run_verify(
@@ -4935,6 +4990,7 @@ def test_verify_attestations_rejects_unsafe_ref_values(
     )
     assert code == 1
     assert err.startswith("release: ")
+    assert expected in err
     assert gh.calls == []
 
 
@@ -5947,6 +6003,16 @@ def test_released_commit_happy_path_without_github_repository(
             "is named",
         ),
         (
+            lambda: release_api(release_obj={"draft": False, "prerelease": False}),
+            "is named",
+        ),
+        (
+            lambda: release_api(
+                release_obj={"tag_name": 123, "draft": False, "prerelease": False}
+            ),
+            "is named",
+        ),
+        (
             lambda: release_api(release_obj=["not", "an", "object"]),
             "not a JSON object",
         ),
@@ -5994,6 +6060,8 @@ def test_released_commit_happy_path_without_github_repository(
         "prerelease-empty-str",
         "prerelease-none",
         "tag-name-mismatch",
+        "missing-tag-name",
+        "non-string-tag-name",
         "non-object-json",
         "non-sha-commit",
         "missing-commit",
@@ -6045,7 +6113,7 @@ def test_released_commit_rejects_invalid_version_and_repository(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-    with pytest.raises(ValueError, match="not a strict X.Y.Z version"):
+    with pytest.raises(release.ReleaseError, match="not a strict X.Y.Z version"):
         release.released_commit("v0.0.1", FakeApi())
     with pytest.raises(release.ReleaseError, match="invalid repository"):
         release.released_commit("0.0.1", FakeApi(), repository="../evil")

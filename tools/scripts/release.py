@@ -999,24 +999,22 @@ def is_non_negative_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def parse_rfc3339(value: object) -> datetime | None:
-    """Parse an RFC 3339 timestamp with up to 9 fractional digits into an aware datetime."""
+def parse_rfc3339(value: object) -> tuple[datetime, int] | None:
+    """Parse an RFC 3339 timestamp with up to 9 fractional digits for ordering."""
     if not isinstance(value, str):
         return None
     match = RFC3339.fullmatch(value)
     if match is None:
         return None
     base, fraction, offset = match.groups()
-    normalized = (
-        f"{base}.{fraction[:6]}{offset}" if fraction is not None else f"{base}{offset}"
-    )
     try:
-        parsed = datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(f"{base}{offset}")
     except ValueError:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return parsed
+    nanos = int(fraction.ljust(9, "0")) if fraction is not None else 0
+    return (parsed, nanos)
 
 
 def attestation_argv(
@@ -1774,7 +1772,10 @@ def released_commit(
     Requires both ``refs/tags/vVERSION`` and the GitHub Release, and resolves the
     commit only through ``commits/tags/vVERSION``. Never reads ``GITHUB_REPOSITORY``.
     """
-    parse_version(version)
+    try:
+        parse_version(version)
+    except ValueError as error:
+        raise ReleaseError(str(error)) from error
     repo = validate_repository(repository)
     tag = f"v{version}"
     ref = gh_get(runner, f"repos/{repo}/git/ref/tags/{tag}", "--jq", ".ref")

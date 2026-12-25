@@ -4732,7 +4732,9 @@ def test_release_predicate_types_match_build_scan_push_workflow() -> None:
     workflow_path = WORKFLOWS / "_build-scan-push.yml"
     steps = workflow_jobs(workflow_path)["attest"]["steps"]
     (sbom_step,) = (step for step in steps if step["name"] == "Attest the SBOM")
-    assert "sbom-path" in sbom_step["with"]
+    assert (
+        sbom_step["with"]["sbom-path"] == "${{ runner.temp }}/evidence/sbom.spdx.json"
+    )
     (scan_step,) = (step for step in steps if step["name"] == "Attest the scan result")
     assert scan_step["with"]["predicate-type"] == release.SCAN_PREDICATE
     (provenance_step,) = (
@@ -4740,6 +4742,7 @@ def test_release_predicate_types_match_build_scan_push_workflow() -> None:
     )
     assert "sbom-path" not in provenance_step["with"]
     assert "predicate-type" not in provenance_step["with"]
+    assert release.PROVENANCE_PREDICATE == "https://slsa.dev/provenance/v1"
     (check_step,) = (
         step for step in steps if step["name"] == "Check the scan evidence"
     )
