@@ -19,8 +19,11 @@ jobs:
   scan-and-lint:
     runs-on: ubuntu-latest
     steps:
+      # Two commits: a pull request is checked out as a merge commit, and its first
+      # parent is the base that the third-party image check compares with.
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up mise
@@ -78,6 +81,14 @@ jobs:
 
       - name: Smoke-test locked PEP 723 script execution
         run: mise exec -- uv run --locked tools/scripts/update-crds.py --help
+
+      # Only entries that the pull request changes are looked up, so a tag that a
+      # publisher pushes again cannot fail an unrelated pull request.
+      - name: Check changed third-party images
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: mise exec -- uv run --locked tools/scripts/image_inventory.py check --changed-since 'HEAD^1'
 
       - name: Run remaining commit gates
         env:

@@ -278,7 +278,7 @@ Never edit a version file by hand. Run `release.py bump X.Y.Z`. It sets every ve
 
 ### Pinned tools
 
-The build, release, image scan and toolkit template workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
+The build, release, image scan, image exceptions and toolkit template workflows pin the mise version in the `version` input of `jdx/mise-action`. Renovate's github-actions manager supports that input, so it should open the updates. If none appear, set the same new version in each of them by hand. A test fails if they differ. The other workflows use the newest mise release.
 
 The BuildKit image of the builder is pinned by tag and digest in `_build-scan-push.yml` (the build that `main` signs) and in `_build-scan.yml` (the pull request build), so a pull request tests the builder that `main` uses. Nothing updates this pin automatically. To bump it:
 
@@ -377,9 +377,9 @@ The browser-facing API is described by the route manifest in `libs/contracts`, a
 Every image that the platform runs and does not build has an entry in [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml). Images built here (`ghcr.io/agent-director/`) have none. The pull request that first uses an image adds its entry, and the one that stops using it removes the entry. `tests/unit/test_image_inventory.py` compares the entries with the images that the charts render and with the operator values, and it names each image that differs.
 1. Write the entry with the registry host, repository, version and digest exactly as the chart writes them. Read the digest with `mise exec -- crane digest <repository>:<version>`. A floating tag such as `latest` is allowed when the digest is pinned. Keep `repository`, `version` and `digest` next to each other, in this order, with only the version in quotes: Renovate reads them with a regular expression. Elsewhere in the entry, put text such as `1e3` in quotes, because Helm would read it as a number.
 2. Choose the scope. `platform` is for an image that a chart or the operator values start. `runtime` is for an image that a controller starts and no chart renders, such as a substrate worker image, and it needs a `note` that names the controller. `test` is for an image that only the integration tests start, and its reference must appear in a file below `tests/integration`.
-3. Choose the trust. Use `exception` unless the publisher attests the image on GitHub, so that `gh attestation verify` accepts it. An image that has only a cosign signature stays an `exception`; say so in its `reason`. Name the `upstream` issue or pull request if there is one, or write `null`. `probe_tag` is a tag that follows the newest release, such as `latest`, where a new signature shows up first. Write `null` if no tag does; then the newest release has to be looked up in the tag list. `review_by` is a date without quotes. Use `verified` only after you have run `gh attestation verify` with the values of the entry, for example `gh attestation verify oci://<repository>@<digest> --repo <repository of the trust block> --signer-workflow <signer_workflow> --source-ref <source_ref> --deny-self-hosted-runners --format json --jq '.[].verificationResult.signature.certificate.githubWorkflowTrigger'`. The command prints the `trigger`. For an entry with `source_ref_pattern`, pass the tag of the pinned version, for example `refs/tags/v1.2.3`, and check that it matches the pattern.
+3. Choose the trust. Use `exception` unless the publisher attests the image on GitHub, so that `gh attestation verify` accepts it. An image that has only a cosign signature stays an `exception`; say so in its `reason`. Name the `upstream` issue or pull request if there is one, or write `null`. `probe_tag` is a tag that follows the newest release, such as `latest`, where a new signature shows up first. Write `null` if no tag does; then the weekly review takes the newest release from the tag list, by the version form that `renovate.json` uses for the image. `review_by` is a date without quotes. Use `verified` only after you have run `gh attestation verify` with the values of the entry, for example `gh attestation verify oci://<repository>@<digest> --repo <repository of the trust block> --signer-workflow <signer_workflow> --source-ref <source_ref> --deny-self-hosted-runners --format json --jq '.[].verificationResult.signature.certificate.githubWorkflowTrigger'`. The command prints the `trigger`. For an entry with `source_ref_pattern`, pass the tag of the pinned version, for example `refs/tags/v1.2.3`, and check that it matches the pattern.
 4. Add the repository to the `third-party-images` rule in `renovate.json`, unless a rule there already names it. The rule makes Renovate change the chart and the entry in one pull request, which a person merges. Read the `trust` block of each image in that pull request: replace an `exception` with `verified` when `gh attestation verify` accepts the new version, and check that its `reason` is still true. Only Docker Hub reports release dates, and only for version tags, so an image from another registry or with a tag such as `latest` also needs a rule with `minimumReleaseAgeBehaviour: timestamp-optional`; without it, its updates stay pending. An image with scope `test` needs a rule with its own `groupName` and `automerge: false`: Renovate reads files below `tests/` only where `kubernetes.managerFilePatterns` in `renovate.json` lists them, today the manifests in `tests/integration/tailnet/`, and the rule must match the package for both files. For any other file below `tests/`, change the reference by hand in the same pull request.
-5. Run `make image-inventory-check`. It proves the format only: it makes no network call and checks no signature. Also run `make pytest-unit PYTEST_ARGS=tests/unit/test_image_inventory.py` to compare the entries with the charts.
+5. Run `make image-inventory-check`. It proves the format only: it makes no network call and checks no signature. CI also runs `check --changed-since` on a pull request: the version of each entry that is new, or whose version or digest changed, must have the pinned digest, and a `verified` entry must verify if it is new or its version, digest or `trust` changed. It looks up no other entry. Also run `make pytest-unit PYTEST_ARGS=tests/unit/test_image_inventory.py` to compare the entries with the charts.
 
 An exception for an image that nobody signs:
 
@@ -412,6 +412,53 @@ images:
         source_ref_pattern: ^refs/tags/v[0-9]+[.][0-9]+[.][0-9]+$
         trigger: push
 ```
+
+### Verifying an image against an approved publisher
+`verify-publisher` checks that an approved publisher built an image. The publishers file holds the `trust` block of the inventory and the exact image repositories that it covers, without wildcards:
+
+```yaml
+publishers:
+  - repositories:
+      - ghcr.io/example/signed
+    trust:
+      verified:
+        repository: example/signed
+        signer_workflow: example/signed/.github/workflows/release.yml
+        source_ref: refs/heads/main
+        trigger: push
+```
+
+```sh
+mise exec -- uv run --locked tools/scripts/image_inventory.py verify-publisher \
+    --image ghcr.io/example/signed@sha256:<digest> --publishers publishers.yaml --scan
+```
+
+`--scan` also runs the scan gate of `make scan-image`. Call the script directly where the exit code matters, because `make` turns every failure into 2:
+
+- 0: the publisher is `verified` and one attestation passes every check. The command prints one JSON line with `status: verified`.
+- 3: the publisher has an `exception`. The JSON line has `status: exception` and the reason. Stop until a person approves the image and that approval is stored.
+- 1: refused. The image has no digest, no publisher lists it, its evidence is missing or wrong, or the scan found something.
+
+Accept only 0. Any other code, such as 2 for a wrong argument, is a refusal too.
+
+A private repository on the GitHub Free plan cannot create attestations, so its images need an `exception`.
+
+### Reviewing image exceptions
+`Image Exceptions` runs every week and keeps one open issue with the label `image-exceptions`. It closes the issue when nothing is left. An expired `review_by` date never fails a pull request; only this issue shows it. The issue also gives the number of fixable CRITICAL and HIGH vulnerabilities of each pinned image, for information. To print the same report, run `mise exec -- uv run --locked tools/scripts/image_inventory.py review-exceptions`. Each line means:
+
+- `upstream now signs`: the newest image has a Sigstore bundle, a referrers tag or a cosign `.sig` tag. A referrers tag can also hold something else, such as an SBOM. Try to turn the exception into `verified`, as described below.
+- `review due`: `review_by` has passed. Check that the reason is still true, then set a new date.
+- `version was retagged`: the tag of the pinned version now has another digest. Find out why before you change the digest.
+- `verification failed`: `gh attestation verify` no longer accepts a `verified` entry. Read the message: an outage of GitHub looks the same. If it fails again, do not update the image until you know why.
+- `could not check`: a registry or the scan gave an error. It says nothing about signatures. Run the workflow again.
+
+To turn an exception into `verified`:
+
+1. Find the first release that `gh attestation verify` accepts, and update the chart and the inventory entry to it.
+2. Replace the `exception` block with a `verified` block that names the repository, workflow, ref and trigger of the attestation. Step 3 of [Adding or updating a third-party image](#adding-or-updating-a-third-party-image) has the command.
+3. Open a pull request. CI verifies the entry.
+
+If the publisher signs with cosign only, `gh attestation verify` does not accept the image. Keep the `exception`, say so in its `reason`, and set `probe_tag` and `review_by` as before; the line stays in the issue.
 
 ### Adding a workload or image
 Everything that a chart deploys by default, and every image under `images/`, must run in the integration cluster. The [coverage guard](tests/README.md#coverage-guard) fails otherwise.

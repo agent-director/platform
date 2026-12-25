@@ -1,22 +1,34 @@
-"""The third-party image inventory: its format, and its parity with what the charts run."""
+"""The third-party image inventory: its format, its parity with the charts, its evidence."""
 
+import http.server
+import json
+import os
 import re
+import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 import yaml
 
 from scripts.image_inventory import (
+    MAX_REFERRER_PAGES,
     Exemption,
     Image,
     InventoryError,
+    Response,
     Verified,
+    has_bundle_referrer,
+    http_get,
     load_inventory,
     main,
+    newest_version,
     parse_inventory,
+    run_tool,
+    version_key,
 )
 from tests.unit.test_chart_contracts import (
     FIRST_PARTY_IMAGES,
@@ -918,3 +930,983 @@ def test_chart_templates_take_every_image_from_the_values(chart_dir: str) -> Non
         if literal_image(line)
     ]
     assert literals == []
+
+
+# verify-publisher, check --changed-since and review-exceptions. gh, crane and Trivy
+# are fakes, and so is the registry's HTTP API.
+
+SIGNED = "ghcr.io/example/signed"
+PLAIN = "docker.io/example/plain"
+PROVENANCE = "https://slsa.dev/provenance/v1"
+TODAY = date(2026, 12, 24)
+SIG_TAG = f"sha256-{'b' * 64}.sig"
+REFERRERS_TAG = f"sha256-{'b' * 64}"
+Reply = tuple[int, str, str]
+
+
+def attestation(
+    *,
+    name: str = SIGNED,
+    digest: str = DIGEST,
+    predicate: str = PROVENANCE,
+    **certificate: str,
+) -> dict[str, Any]:
+    """One result of `gh attestation verify --format json`."""
+    return {
+        "verificationResult": {
+            "statement": {
+                "predicateType": predicate,
+                "subject": [
+                    {"name": name, "digest": {"sha256": digest.removeprefix("sha256:")}}
+                ],
+            },
+            "signature": {
+                "certificate": {
+                    "sourceRepositoryURI": "https://github.com/example/signed",
+                    "sourceRepositoryRef": "refs/heads/main",
+                    "githubWorkflowTrigger": "push",
+                    "buildSignerURI": "https://github.com/example/signed/"
+                    ".github/workflows/release.yml@refs/heads/main",
+                    **certificate,
+                }
+            },
+        }
+    }
+
+
+class FakeTools:
+    """gh, crane, Trivy and the scan script; `digests` holds the registry's tags."""
+
+    def __init__(
+        self,
+        *results: dict[str, Any],
+        gh: Reply | None = None,
+        digests: Mapping[str, str] | None = None,
+        tags: Sequence[str] = (),
+        broken: str | None = None,
+        scan: Reply = (0, "", ""),
+        trivy: Reply = (0, '{"SchemaVersion": 2}', ""),
+        database: Reply = (0, "", ""),
+    ) -> None:
+        self.gh = gh or (0, json.dumps(results), "")
+        self.digests = digests or {}
+        self.tags = tags
+        self.broken = broken
+        self.scan = scan
+        self.trivy = trivy
+        self.database = database
+        self.calls: list[list[str]] = []
+
+    def reply(self, argv: list[str]) -> Reply:
+        if argv[0] == "gh":
+            return self.gh
+        if argv[0] == "env":
+            return self.scan
+        if argv[0] == "trivy":
+            if "--download-db-only" in argv or "--download-java-db-only" in argv:
+                return self.database
+            return self.trivy
+        assert argv[0] == "crane"
+        if argv[-1] == self.broken:
+            return 1, "", "TOOMANYREQUESTS: slow down"
+        if argv[1] == "ls":
+            return 0, "".join(f"{tag}\n" for tag in self.tags), ""
+        assert argv[1] == "digest"
+        if argv[2] in self.digests:
+            return 0, f"{self.digests[argv[2]]}\n", ""
+        return 1, "", "MANIFEST_UNKNOWN: manifest unknown"
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, *self.reply(list(argv)))
+
+    def named(self, tool: str) -> list[list[str]]:
+        return [call for call in self.calls if call[0] == tool]
+
+
+def publishers(trust: str, *repositories: str) -> str:
+    names = "".join(f"      - {name}\n" for name in repositories or (SIGNED,))
+    return f"publishers:\n  - repositories:\n{names}    trust:\n{trust}"
+
+
+def run_verify(
+    tmp_path: Path,
+    tools: FakeTools,
+    text: str | None = None,
+    image: str = f"{SIGNED}@{DIGEST}",
+    *flags: str,
+) -> int:
+    file = tmp_path / "publishers.yaml"
+    file.write_text(publishers(verified()) if text is None else text)
+    argv = ["verify-publisher", "--image", image, "--publishers", str(file), *flags]
+    return main(argv, runner=tools)
+
+
+def test_verify_publisher_accepts_good_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools = FakeTools(attestation())
+    assert run_verify(tmp_path, tools) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert json.loads(out) == {
+        "image": f"{SIGNED}@{DIGEST}",
+        "status": "verified",
+        "publisher": "example/signed",
+        "source_ref": "refs/heads/main",
+    }
+    assert tools.calls == [
+        [
+            *("gh", "attestation", "verify", f"oci://{SIGNED}@{DIGEST}"),
+            *("--repo", "example/signed"),
+            *("--signer-workflow", "example/signed/.github/workflows/release.yml"),
+            *("--source-ref", "refs/heads/main"),
+            "--deny-self-hosted-runners",
+            *("--predicate-type", PROVENANCE),
+            *("--format", "json"),
+        ]
+    ]
+
+
+def test_verify_publisher_checks_a_ref_pattern_on_the_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = publishers(verified(source_ref=None, source_ref_pattern=TAG_PATTERN))
+    good = FakeTools(attestation(sourceRepositoryRef="refs/tags/v1.2.3"))
+    assert run_verify(tmp_path, good, text) == 0
+    assert "--source-ref" not in good.calls[0]
+    capsys.readouterr()
+    for ref in ("refs/heads/main", "refs/tags/v1.2.3-rc1", "refs/tags/v1.2.3\n"):
+        bad = FakeTools(attestation(sourceRepositoryRef=ref))
+        assert run_verify(tmp_path, bad, text) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert "source ref" in err
+
+
+def test_verify_publisher_knows_the_other_name_of_docker_hub(tmp_path: Path) -> None:
+    tools = FakeTools(attestation(name="index.docker.io/example/plain"))
+    text = publishers(verified(), PLAIN)
+    assert run_verify(tmp_path, tools, text, f"{PLAIN}@{DIGEST}") == 0
+
+
+BAD_RESULTS = [
+    pytest.param(attestation(name=f"{SIGNED}-other"), "subject", id="subject-name"),
+    pytest.param(attestation(digest=OTHER_DIGEST), "subject", id="subject-digest"),
+    pytest.param(
+        attestation(sourceRepositoryURI="https://github.com/example/fork"),
+        "source repository",
+        id="source-repository",
+    ),
+    pytest.param(
+        attestation(sourceRepositoryRef="refs/heads/dev"), "source ref", id="source-ref"
+    ),
+    pytest.param(
+        attestation(githubWorkflowTrigger="workflow_dispatch"), "trigger", id="trigger"
+    ),
+    pytest.param(
+        attestation(predicate="https://spdx.dev/Document"),
+        "predicate type",
+        id="predicate-type",
+    ),
+    pytest.param(
+        attestation(
+            buildSignerURI="https://github.com/example/signed/"
+            ".github/workflows/release.yml.yml@refs/heads/main"
+        ),
+        "signer workflow",
+        id="signer-workflow",
+    ),
+    pytest.param(
+        {
+            "verificationResult": {
+                "statement": {
+                    "predicateType": PROVENANCE,
+                    "subject": [
+                        {
+                            "name": SIGNED,
+                            "digest": {"sha256": OTHER_DIGEST.removeprefix("sha256:")},
+                        },
+                        {
+                            "name": f"{SIGNED}-other",
+                            "digest": {"sha256": DIGEST.removeprefix("sha256:")},
+                        },
+                    ],
+                },
+                "signature": attestation()["verificationResult"]["signature"],
+            }
+        },
+        "subject",
+        id="split-subject",
+    ),
+    pytest.param({}, "subject", id="no-fields"),
+]
+
+
+@pytest.mark.parametrize(("result", "problem"), BAD_RESULTS)
+def test_verify_publisher_refuses_a_result_that_fails_one_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    result: dict[str, Any],
+    problem: str,
+) -> None:
+    assert run_verify(tmp_path, FakeTools(result)) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert problem in err
+    assert err.count("\n") == 1
+
+
+def test_verify_publisher_applies_every_check_to_the_same_result(
+    tmp_path: Path,
+) -> None:
+    bad = attestation(name="ghcr.io/example/other")
+    also_bad = attestation(githubWorkflowTrigger="schedule")
+    assert run_verify(tmp_path, FakeTools(bad, also_bad)) == 1
+    assert run_verify(tmp_path, FakeTools(bad, attestation())) == 0
+
+
+@pytest.mark.parametrize(
+    ("reply", "problem"),
+    [
+        pytest.param(
+            (1, json.dumps([attestation()]), "no attestation\n"), "failed", id="failed"
+        ),
+        pytest.param((0, "[]", ""), "no attestation", id="empty-list"),
+        pytest.param((0, "", ""), "is not JSON", id="no-output"),
+        pytest.param((0, "{}", ""), "no attestation", id="not-a-list"),
+    ],
+)
+def test_verify_publisher_refuses_a_failed_or_empty_result(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    reply: Reply,
+    problem: str,
+) -> None:
+    assert run_verify(tmp_path, FakeTools(gh=reply)) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert problem in err
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        SIGNED,
+        f"{SIGNED}:1.2.3",
+        f"{SIGNED}:1.2.3@{DIGEST}",
+        f"{SIGNED}@sha256:abc",
+        f"{SIGNED}-other@{DIGEST}",
+        f"{SIGNED}/nested@{DIGEST}",
+    ],
+)
+def test_verify_publisher_refuses_an_unpinned_or_unlisted_image(
+    tmp_path: Path, image: str
+) -> None:
+    tools = FakeTools(attestation())
+    assert run_verify(tmp_path, tools, None, image, "--scan") == 1
+    assert tools.calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(publishers(verified(), "ghcr.io/example/*"), id="wildcard"),
+        pytest.param(publishers(verified(), SIGNED, SIGNED), id="listed-twice"),
+        pytest.param(
+            f"publishers:\n  - repositories: []\n    trust:\n{verified()}",
+            id="no-repository",
+        ),
+        pytest.param("publishers: []\n", id="no-publisher"),
+        pytest.param(publishers(verified(trigger="any")), id="bad-trust"),
+        pytest.param(publishers(verified()) + "    extra: x\n", id="unknown-key"),
+    ],
+)
+def test_verify_publisher_refuses_a_malformed_publishers_file(
+    tmp_path: Path, text: str
+) -> None:
+    tools = FakeTools(attestation())
+    assert run_verify(tmp_path, tools, text) == 1
+    assert tools.calls == []
+
+
+def test_verify_publisher_stops_at_an_exception(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools = FakeTools()
+    assert run_verify(tmp_path, tools, publishers(exception())) == 3
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert json.loads(out) == {
+        "image": f"{SIGNED}@{DIGEST}",
+        "status": "exception",
+        "reason": "The publisher does not sign this image.",
+    }
+    assert tools.calls == []
+
+
+@pytest.mark.parametrize(("trust", "code"), [(verified(), 0), (exception(), 3)])
+def test_verify_publisher_scans_with_the_existing_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], trust: str, code: int
+) -> None:
+    image = f"{SIGNED}@{DIGEST}"
+    clean = FakeTools(attestation(), scan=(0, "a table\n", ""))
+    assert run_verify(tmp_path, clean, publishers(trust), image, "--scan") == code
+    out, err = capsys.readouterr()
+    assert out.count("\n") == 1
+    assert "a table" in err
+    script = str(ROOT / "tools/scripts/scan-images.sh")
+    assert clean.named("env") == [["env", f"IMAGE_REF={image}", script, "scan-image"]]
+
+    finding = FakeTools(attestation(), scan=(1, "CVE-1\n", ""))
+    assert run_verify(tmp_path, finding, publishers(trust), image, "--scan") == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "CVE-1" in err
+
+
+def test_verify_publisher_does_not_scan_when_attestation_fails(
+    tmp_path: Path,
+) -> None:
+    image = f"{SIGNED}@{DIGEST}"
+    tools = FakeTools(gh=(1, "", "no attestation"), scan=(0, "", ""))
+    assert run_verify(tmp_path, tools, publishers(verified()), image, "--scan") == 1
+    assert tools.named("env") == []
+
+
+def git(repository: Path, *args: str) -> None:
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    subprocess.run(
+        ["git", *identity, "-c", "commit.gpgsign=false", *args],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+        },
+    )
+
+
+def run_changed(
+    tmp_path: Path, tools: FakeTools, before: str | None, after: str, ref: str = "HEAD"
+) -> int:
+    """`check --changed-since` in a repository whose only commit holds `before`."""
+    file = tmp_path / "repository/charts/images.yaml"
+    file.parent.mkdir(parents=True)
+    git(tmp_path, "init", "repository")
+    if before is not None:
+        file.write_text(before)
+        git(file.parent, "add", ".")
+    git(file.parent, "commit", "--allow-empty", "-m", "base")
+    file.write_text(after)
+    return main(["check", "--changed-since", ref], inventory=file, runner=tools)
+
+
+def test_check_without_a_ref_looks_nothing_up(tmp_path: Path) -> None:
+    file = tmp_path / "images.yaml"
+    file.write_text(inventory(entry()))
+    tools = FakeTools()
+    assert main(["check"], inventory=file, runner=tools) == 0
+    assert tools.calls == []
+
+
+def test_changed_since_looks_up_only_changed_entries(tmp_path: Path) -> None:
+    """Neither a retag of an unchanged image nor a later review date is looked up."""
+    old = entry(repository="docker.io/example/old")
+    before = inventory(old, entry())
+    after = inventory(
+        entry(
+            repository="docker.io/example/old",
+            trust=exception(review_by="2028-01-01"),
+        ),
+        entry(version='"1.2.4"', digest=OTHER_DIGEST),
+    )
+    tools = FakeTools(digests={f"{PLAIN}:1.2.4": OTHER_DIGEST})
+    assert run_changed(tmp_path, tools, before, after) == 0
+    assert tools.calls == [["crane", "digest", f"{PLAIN}:1.2.4"]]
+
+
+@pytest.mark.parametrize(
+    "digests",
+    [
+        pytest.param({f"{PLAIN}:1.2.3": DIGEST}, id="another-digest"),
+        pytest.param({}, id="no-tag"),
+        pytest.param({f"{PLAIN}:1.2.3": "not-a-digest"}, id="malformed-digest"),
+    ],
+)
+def test_changed_since_refuses_a_digest_that_the_tag_does_not_have(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], digests: dict[str, str]
+) -> None:
+    after = inventory(entry(digest=OTHER_DIGEST))
+    tools = FakeTools(digests=digests)
+    assert run_changed(tmp_path, tools, inventory(entry()), after) == 1
+    assert f"{PLAIN}:1.2.3" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(None, id="no-inventory"),
+        pytest.param("images: []\n", id="unreadable-inventory"),
+        pytest.param(
+            inventory(entry(repository=SIGNED, digest=OTHER_DIGEST, trust=verified())),
+            id="new-digest",
+        ),
+        # The digest is the same, but the claim that it is verified is new.
+        pytest.param(inventory(entry(repository=SIGNED)), id="exception-before"),
+        # The digest and verified status are the same, but a trust field changed.
+        pytest.param(
+            inventory(
+                entry(
+                    repository=SIGNED,
+                    trust=verified(source_ref="refs/heads/old"),
+                )
+            ),
+            id="trust-field-changed",
+        ),
+    ],
+)
+def test_changed_since_verifies_a_new_verified_entry(
+    tmp_path: Path, before: str | None
+) -> None:
+    after = inventory(entry(repository=SIGNED, trust=verified()))
+    digests = {f"{SIGNED}:1.2.3": DIGEST}
+    good = FakeTools(attestation(), digests=digests)
+    (tmp_path / "good").mkdir()
+    assert run_changed(tmp_path / "good", good, before, after) == 0
+    assert len(good.named("gh")) == 1
+    bad = FakeTools(gh=(1, "", "no attestations"), digests=digests)
+    (tmp_path / "bad").mkdir()
+    assert run_changed(tmp_path / "bad", bad, before, after) == 1
+
+
+def test_changed_since_does_not_look_up_the_tag_of_an_unchanged_pin(
+    tmp_path: Path,
+) -> None:
+    """A new claim is about the digest; the weekly review reports a retag."""
+    before = inventory(entry(repository=SIGNED))
+    after = inventory(entry(repository=SIGNED, trust=verified()))
+    tools = FakeTools(attestation(), digests={f"{SIGNED}:1.2.3": OTHER_DIGEST})
+    assert run_changed(tmp_path, tools, before, after) == 0
+    assert [call[0] for call in tools.calls] == ["gh"]
+
+
+def test_changed_since_verifies_a_digest_that_another_entry_had(tmp_path: Path) -> None:
+    before = inventory(
+        entry(repository=SIGNED, trust=verified()),
+        entry(
+            repository=SIGNED,
+            version='"1.2.4"',
+            digest=OTHER_DIGEST,
+            trust=verified(),
+        ),
+    )
+    after = inventory(entry(repository=SIGNED, digest=OTHER_DIGEST, trust=verified()))
+    tools = FakeTools(
+        gh=(1, "", "no attestations"), digests={f"{SIGNED}:1.2.3": OTHER_DIGEST}
+    )
+    assert run_changed(tmp_path, tools, before, after) == 1
+    assert len(tools.named("gh")) == 1
+
+
+@pytest.mark.parametrize("ref", ["", "missing", "--all"])
+def test_changed_since_refuses_an_unknown_ref(tmp_path: Path, ref: str) -> None:
+    text = inventory(entry())
+    file = tmp_path / "repository/charts/images.yaml"
+    file.parent.mkdir(parents=True)
+    git(tmp_path, "init", "repository")
+    file.write_text(text)
+    argv = ["check", f"--changed-since={ref}"]
+    assert main(argv, inventory=file, runner=FakeTools()) == 1
+
+
+class FakeRegistry:
+    """The registry's HTTP API: one answer to every referrers request."""
+
+    def __init__(self, status: int = 404, body: object = None, link: str = "") -> None:
+        self.response = Response(status, {"link": link}, json.dumps(body).encode())
+        self.urls: list[str] = []
+
+    def __call__(self, url: str, headers: Mapping[str, str]) -> Response:
+        self.urls.append(url)
+        return self.response
+
+
+def referrers(*types: str) -> dict[str, Any]:
+    return {"manifests": [{"digest": DIGEST, "artifactType": kind} for kind in types]}
+
+
+def run_review(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    text: str,
+    tools: FakeTools,
+    registry: FakeRegistry | None = None,
+) -> dict[str, Any]:
+    file = tmp_path / "images.yaml"
+    file.write_text(text)
+    code = main(
+        ["review-exceptions", "--issue", str(tmp_path / "issue.md")],
+        inventory=file,
+        runner=tools,
+        fetch=registry or FakeRegistry(),
+        today=TODAY,
+    )
+    assert code == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def kinds(report: dict[str, Any]) -> list[str]:
+    return [finding["kind"] for finding in report["findings"]]
+
+
+PINNED = {f"{PLAIN}:1.2.3": DIGEST, f"{PLAIN}:latest": OTHER_DIGEST}
+BUNDLE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+
+
+def test_review_with_nothing_to_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = inventory(
+        entry(trust=exception(review_by="2026-12-24")),
+        entry(repository=SIGNED, trust=verified()),
+    )
+    tools = FakeTools(attestation(), digests={**PINNED, f"{SIGNED}:1.2.3": DIGEST})
+    # A referrer of another type, such as an SBOM, is no signature.
+    registry = FakeRegistry(200, referrers("application/spdx+json"))
+    assert run_review(tmp_path, capsys, text, tools, registry) == {
+        "findings": [],
+        "images": [
+            {"image": f"{PLAIN}:1.2.3@{DIGEST}", "critical": 0, "high": 0},
+            {"image": f"{SIGNED}:1.2.3@{DIGEST}", "critical": 0, "high": 0},
+        ],
+    }
+    assert registry.urls == [
+        f"https://registry-1.docker.io/v2/example/plain/referrers/{OTHER_DIGEST}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("registry", "tag"),
+    [
+        pytest.param(FakeRegistry(200, referrers("a/b", BUNDLE)), None, id="referrer"),
+        pytest.param(FakeRegistry(404), REFERRERS_TAG, id="fallback-tag"),
+        pytest.param(FakeRegistry(200, referrers()), SIG_TAG, id="sig-tag"),
+        # An error of one lookup does not hide what another one found.
+        pytest.param(FakeRegistry(500), SIG_TAG, id="sig-tag-after-an-error"),
+    ],
+)
+def test_review_reports_an_upstream_that_signs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    registry: FakeRegistry,
+    tag: str | None,
+) -> None:
+    digests = PINNED if tag is None else {**PINNED, f"{PLAIN}:{tag}": DIGEST}
+    tools = FakeTools(digests=digests)
+    report = run_review(tmp_path, capsys, inventory(entry()), tools, registry)
+    assert kinds(report) == ["upstream now signs"]
+    assert f"{PLAIN}:latest" in report["findings"][0]["detail"]
+
+
+def test_review_reports_a_passed_review_date(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = inventory(entry(trust=exception(review_by="2026-12-23")))
+    report = run_review(tmp_path, capsys, text, FakeTools(digests=PINNED))
+    assert kinds(report) == ["review due"]
+
+
+def test_an_expired_exception_does_not_fail_the_check(tmp_path: Path) -> None:
+    text = inventory(entry(trust=exception(review_by="1999-01-01")))
+    assert run_changed(tmp_path, FakeTools(), text, text) == 0
+
+
+def test_review_reports_a_retagged_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools = FakeTools(digests={**PINNED, f"{PLAIN}:1.2.3": OTHER_DIGEST})
+    report = run_review(tmp_path, capsys, inventory(entry()), tools)
+    assert kinds(report) == ["version was retagged"]
+    assert OTHER_DIGEST in report["findings"][0]["detail"]
+
+
+def test_review_reports_a_verified_entry_that_no_longer_verifies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = inventory(entry(repository=SIGNED, trust=verified()))
+    tools = FakeTools(
+        gh=(1, "", "no attestations"), digests={f"{SIGNED}:1.2.3": DIGEST}
+    )
+    report = run_review(tmp_path, capsys, text, tools)
+    assert kinds(report) == ["verification failed"]
+
+
+@pytest.mark.parametrize(
+    ("broken", "registry"),
+    [
+        pytest.param(f"{PLAIN}:1.2.3", FakeRegistry(), id="version"),
+        pytest.param(f"{PLAIN}:latest", FakeRegistry(), id="probe-tag"),
+        pytest.param(f"{PLAIN}:{REFERRERS_TAG}", FakeRegistry(), id="fallback-tag"),
+        pytest.param(f"{PLAIN}:{SIG_TAG}", FakeRegistry(), id="sig-tag"),
+        pytest.param(None, FakeRegistry(503), id="referrers"),
+        pytest.param(None, FakeRegistry(200, []), id="malformed-referrers"),
+        *(
+            pytest.param(None, FakeRegistry(200, {"manifests": [item]}), id=name)
+            for name, item in (
+                ("null-referrer", None),
+                ("text-referrer", "sha256"),
+                ("empty-referrer", dict[str, str]()),
+                ("referrer-type-is-no-text", {"digest": DIGEST, "artifactType": 1}),
+            )
+        ),
+        pytest.param(
+            None,
+            FakeRegistry(200, referrers(), '</v2/next>; rel="next"'),
+            id="endless-referrers",
+        ),
+        pytest.param(
+            None,
+            FakeRegistry(200, referrers(), "unreadable"),
+            id="unreadable-link",
+        ),
+    ],
+)
+def test_review_never_reads_a_registry_error_as_unsigned(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    broken: str | None,
+    registry: FakeRegistry,
+) -> None:
+    tools = FakeTools(digests=PINNED, broken=broken)
+    report = run_review(tmp_path, capsys, inventory(entry()), tools, registry)
+    assert kinds(report) == ["could not check"]
+
+
+OPERATOR = "ghcr.io/zalando/postgres-operator"
+SPILO = "ghcr.io/zalando/spilo-18"
+
+
+@pytest.mark.parametrize(
+    ("repository", "version", "tags", "newest"),
+    [
+        pytest.param(
+            OPERATOR,
+            "v2.0.3",
+            ["v2.0.3", "v2.0.10", "v2.0.9", "v3.0.0-4-gabc", "v9", "latest", SIG_TAG],
+            "v2.0.10",
+            id="docker-versioning",
+        ),
+        pytest.param(
+            SPILO,
+            "4.1-p2",
+            ["4.1-p2", "4.1-p10", "4.1-p9", "5.0", "4.2-p1-rc", "latest"],
+            "4.1-p10",
+            id="versioning-of-renovate-json",
+        ),
+    ],
+)
+def test_review_probes_the_newest_release_when_no_tag_follows_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    repository: str,
+    version: str,
+    tags: list[str],
+    newest: str,
+) -> None:
+    text = inventory(
+        entry(
+            repository=repository,
+            version=f'"{version}"',
+            trust=exception(probe_tag="null"),
+        )
+    )
+    digests = {
+        f"{repository}:{version}": DIGEST,
+        f"{repository}:{newest}": OTHER_DIGEST,
+        f"{repository}:{SIG_TAG}": DIGEST,
+    }
+    tools = FakeTools(digests=digests, tags=tags)
+    report = run_review(tmp_path, capsys, text, tools)
+    assert kinds(report) == ["upstream now signs"]
+    assert f"{repository}:{newest}" in report["findings"][0]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("tags", "broken"), [(["latest"], None), (["v2.0.3"], OPERATOR)]
+)
+def test_review_reports_a_newest_release_it_cannot_find(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    tags: list[str],
+    broken: str | None,
+) -> None:
+    text = inventory(
+        entry(
+            repository=OPERATOR,
+            version='"v2.0.3"',
+            trust=exception(probe_tag="null"),
+        )
+    )
+    tools = FakeTools(digests={f"{OPERATOR}:v2.0.3": DIGEST}, tags=tags, broken=broken)
+    assert kinds(run_review(tmp_path, capsys, text, tools)) == ["could not check"]
+
+
+def test_review_finds_the_version_form_of_every_real_entry_without_a_probe_tag() -> (
+    None
+):
+    images = [
+        image
+        for image in load_inventory()
+        if isinstance(image.trust, Exemption) and image.trust.probe_tag is None
+    ]
+    assert {image.repository for image in images} == {OPERATOR, SPILO}
+    for image in images:
+        tools = FakeTools(tags=[image.version, "latest"])
+        assert newest_version(image, tools) == image.version
+
+
+def test_review_counts_fixable_findings_as_information(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    found = [
+        {"Severity": "CRITICAL", "FixedVersion": "2"},
+        {"Severity": "HIGH", "FixedVersion": "2"},
+        {"Severity": "HIGH", "FixedVersion": "3"},
+        {"Severity": "HIGH"},
+    ]
+    results: list[dict[str, object]] = [
+        {"Vulnerabilities": found},
+        {"Vulnerabilities": None},
+        {"Class": "secret"},
+    ]
+    trivy = (0, json.dumps({"SchemaVersion": 2, "Results": results}), "")
+    other = entry(repository="docker.io/example/other", trust=exception())
+    digests = {**PINNED, **{k.replace("plain", "other"): v for k, v in PINNED.items()}}
+    tools = FakeTools(digests=digests, trivy=trivy)
+    report = run_review(tmp_path, capsys, inventory(entry(), other), tools)
+    assert report["findings"] == []
+    assert [(i["critical"], i["high"]) for i in report["images"]] == [(1, 2), (1, 2)]
+    database, java_database, *scans = tools.named("trivy")
+    assert "--download-db-only" in database
+    assert "--download-java-db-only" in java_database
+    assert [scan[-1] for scan in scans] == [
+        f"{PLAIN}@{DIGEST}",
+        f"docker.io/example/other@{DIGEST}",
+    ]
+    for scan in scans:
+        line = " ".join(scan)
+        assert "--config trivy.yaml" in line
+        assert "--severity HIGH,CRITICAL --exit-code 0 --format json" in line
+        assert "--skip-db-update" in scan
+        assert "--skip-java-db-update" in scan
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param(FakeTools(digests=PINNED, trivy=(1, "", "denied")), id="scan"),
+        pytest.param(FakeTools(digests=PINNED, trivy=(0, "", "")), id="no-report"),
+        pytest.param(FakeTools(digests=PINNED, trivy=(0, "{}", "")), id="not-a-report"),
+        pytest.param(
+            FakeTools(digests=PINNED, database=(1, "", "denied")), id="database"
+        ),
+    ],
+)
+def test_review_reports_a_failed_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], tools: FakeTools
+) -> None:
+    report = run_review(tmp_path, capsys, inventory(entry()), tools)
+    assert kinds(report) == ["could not check"]
+    assert report["images"] == [
+        {"image": f"{PLAIN}:1.2.3@{DIGEST}", "critical": None, "high": None}
+    ]
+
+
+def test_review_writes_untrusted_text_as_code_in_the_issue(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = inventory(entry(repository=SIGNED, trust=verified()))
+    tools = FakeTools(
+        gh=(1, "", "a`b\n@someone " + "x" * 5000),
+        digests={f"{SIGNED}:1.2.3": DIGEST},
+        trivy=(1, "", "denied"),
+    )
+    run_review(tmp_path, capsys, text, tools)
+    body = (tmp_path / "issue.md").read_text()
+    (line,) = [line for line in body.splitlines() if "@someone" in line]
+    assert line.startswith("- verification failed: `")
+    assert line.count("`") == 2
+    assert len(line) < 600
+    assert f"| `{SIGNED}:1.2.3@{DIGEST}` | could not check | could not check |" in body
+
+
+def test_referrers_are_read_with_an_anonymous_token() -> None:
+    asked: list[tuple[str, str | None]] = []
+
+    def fetch(url: str, headers: Mapping[str, str]) -> Response:
+        asked.append((url, headers.get("Authorization")))
+        if url.startswith("https://auth.example.org/"):
+            return Response(200, {}, b'{"token": "anonymous"}')
+        if "Authorization" not in headers:
+            challenge = 'Bearer realm="https://auth.example.org/token",service="r"'
+            return Response(401, {"www-authenticate": challenge}, b"")
+        return Response(200, {}, json.dumps(referrers(BUNDLE)).encode())
+
+    assert has_bundle_referrer(SIGNED, DIGEST, fetch)
+    url = f"https://ghcr.io/v2/example/signed/referrers/{DIGEST}"
+    scope = "scope=repository%3Aexample%2Fsigned%3Apull"
+    assert asked == [
+        (url, None),
+        (f"https://auth.example.org/token?service=r&{scope}", None),
+        (url, "Bearer anonymous"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("challenge", "token_reply"),
+    [
+        pytest.param('Basic realm="r"', None, id="basic-auth"),
+        pytest.param(
+            'Bearer realm="http://auth.example.org/token",service="r"',
+            None,
+            id="http-realm",
+        ),
+        pytest.param(
+            'Bearer realm="https://auth.example.org/token",service="r"',
+            Response(403, {}, b""),
+            id="token-http-error",
+        ),
+        pytest.param(
+            'Bearer realm="https://auth.example.org/token",service="r"',
+            Response(200, {}, b"{}"),
+            id="token-missing",
+        ),
+    ],
+)
+def test_referrers_that_need_a_login_are_an_error(
+    challenge: str, token_reply: Response | None
+) -> None:
+    def fetch(url: str, headers: Mapping[str, str]) -> Response:
+        if url.startswith("https://auth.example.org/") and token_reply is not None:
+            return token_reply
+        return Response(401, {"www-authenticate": challenge}, b"")
+
+    with pytest.raises(InventoryError):
+        has_bundle_referrer(SIGNED, DIGEST, fetch)
+
+
+REFERRERS_URL = f"https://ghcr.io/v2/example/signed/referrers/{DIGEST}"
+
+
+@pytest.mark.parametrize(
+    ("last", "signs"),
+    [
+        pytest.param(Response(200, {}, json.dumps(referrers(BUNDLE)).encode()), True),
+        pytest.param(Response(200, {}, json.dumps(referrers("a/b")).encode()), False),
+        # The registry has the API, so this is an error and not an empty list.
+        pytest.param(Response(404, {}, b""), None),
+    ],
+    ids=["bundle", "no-bundle", "failed-page"],
+)
+def test_every_page_of_the_referrers_is_read(
+    last: Response, signs: bool | None
+) -> None:
+    link = f'</v2/example/signed/referrers/{DIGEST}?last=a,b>; rel="next"'
+    first = Response(200, {"link": link}, json.dumps(referrers("a/b")).encode())
+    asked: list[tuple[str, str | None]] = []
+
+    def fetch(url: str, headers: Mapping[str, str]) -> Response:
+        asked.append((url, headers.get("Authorization")))
+        if url.startswith("https://auth.example.org/"):
+            return Response(200, {}, b'{"token": "anonymous"}')
+        if "Authorization" not in headers:
+            challenge = 'Bearer realm="https://auth.example.org/token",service="r"'
+            return Response(401, {"www-authenticate": challenge}, b"")
+        return first if url == REFERRERS_URL else last
+
+    if signs is None:
+        with pytest.raises(InventoryError, match="HTTP 404"):
+            has_bundle_referrer(SIGNED, DIGEST, fetch)
+    else:
+        assert has_bundle_referrer(SIGNED, DIGEST, fetch) is signs
+    assert asked[2:] == [
+        (REFERRERS_URL, "Bearer anonymous"),
+        (f"{REFERRERS_URL}?last=a,b", "Bearer anonymous"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "target", ["https://other.example.org/v2/next", "http://ghcr.io/v2/next"]
+)
+def test_the_next_page_of_another_host_is_not_read(target: str) -> None:
+    registry = FakeRegistry(200, referrers(), f'<{target}>; rel="next"')
+    with pytest.raises(InventoryError):
+        has_bundle_referrer(SIGNED, DIGEST, registry)
+    assert registry.urls == [REFERRERS_URL]
+
+
+def test_referrer_pagination_stops_at_page_limit() -> None:
+    link = f'</v2/example/signed/referrers/{DIGEST}?last=more>; rel="next"'
+    registry = FakeRegistry(200, referrers("a/b"), link)
+    with pytest.raises(InventoryError, match="more than"):
+        has_bundle_referrer(SIGNED, DIGEST, registry)
+    assert len(registry.urls) == MAX_REFERRER_PAGES
+
+
+def test_http_get_does_not_follow_redirects() -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/secret")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"leaked")
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        reply = http_get(
+            f"http://127.0.0.1:{server.server_port}/start",
+            {"Authorization": "Bearer top-secret"},
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert reply.status == 302
+    assert seen == [("/start", "Bearer top-secret")]
+
+
+@pytest.mark.parametrize(
+    "versioning", ["semver[1", "regex:(", "regex:(?<major>[0-9]+)"]
+)
+def test_version_key_refuses_unsupported_or_malformed_versioning(
+    versioning: str,
+) -> None:
+    with pytest.raises(InventoryError, match="cannot order tags"):
+        version_key("1.2.3", "1.2.3", versioning)
+
+
+def test_run_tool_returns_timeout_error_instead_of_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timed_out(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["crane"], timeout=5)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    result = run_tool(["crane", "digest", "example.com/a:1"], timeout=5)
+    assert result.returncode == 124
+    assert "timed out" in result.stderr
