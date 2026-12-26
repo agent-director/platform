@@ -1,0 +1,96 @@
+{
+  "$defs": {
+    "ProjectInvitation": {
+      "additionalProperties": false,
+      "description": "An open invitation of the caller to a project.\n\nThe project and the caller identify it, so it has no id of its own.",
+      "properties": {
+        "expires_at": {
+          "description": "When the invitation can no longer be accepted, after 7 days.",
+          "format": "date-time",
+          "title": "Expires At",
+          "type": "string"
+        },
+        "invited_at": {
+          "format": "date-time",
+          "title": "Invited At",
+          "type": "string"
+        },
+        "invited_by": {
+          "description": "The login of the person who invited.",
+          "title": "Invited By",
+          "type": "string"
+        },
+        "project_id": {
+          "pattern": "^project-[a-z][a-z0-9]{23}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "project_name": {
+          "title": "Project Name",
+          "type": "string"
+        },
+        "project_slug": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Project Slug",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/ProjectRole",
+          "description": "The role the caller gets by accepting."
+        }
+      },
+      "required": [
+        "project_id",
+        "project_slug",
+        "project_name",
+        "role",
+        "invited_by",
+        "invited_at",
+        "expires_at"
+      ],
+      "title": "ProjectInvitation",
+      "type": "object"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One page of the caller's open invitations.",
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/ProjectInvitation"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+      "title": "Next Cursor",
+      "x-cursor": true
+    }
+  },
+  "required": [
+    "items",
+    "next_cursor"
+  ],
+  "title": "ProjectInvitationList",
+  "type": "object"
+}

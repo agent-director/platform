@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "logical_model": "platform-default",
+      "deployment_position": 0,
+      "provider": "openai",
+      "remaining_requests": 4200,
+      "remaining_tokens": 1800000,
+      "resets_at": "2026-01-20T10:01:00Z",
+      "source": "provider_headers"
+    },
+    {
+      "logical_model": "platform-default",
+      "deployment_position": 1,
+      "provider": "anthropic",
+      "remaining_requests": null,
+      "remaining_tokens": null,
+      "resets_at": null,
+      "source": "unknown"
+    }
+  ]
+}

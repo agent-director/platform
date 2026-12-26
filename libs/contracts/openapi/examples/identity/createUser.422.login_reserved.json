@@ -1,0 +1,4 @@
+{
+  "detail": "login must not have the form of a platform id",
+  "code": "login_reserved"
+}

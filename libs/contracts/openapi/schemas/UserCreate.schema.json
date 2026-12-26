@@ -1,0 +1,67 @@
+{
+  "$defs": {
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A user to create, together with their verified Tailscale identity.",
+  "properties": {
+    "display_name": {
+      "anyOf": [
+        {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
+      "title": "Display Name"
+    },
+    "login": {
+      "description": "The Tailscale login. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+      "maxLength": 320,
+      "minLength": 1,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+      "title": "Login",
+      "type": "string"
+    },
+    "platform_role": {
+      "$ref": "#/$defs/PlatformRole",
+      "default": "viewer"
+    },
+    "tailnet": {
+      "anyOf": [
+        {
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The tailnet of the login. Left out or null: the tailnet this server is configured for, which is also the only value it accepts.",
+      "title": "Tailnet"
+    }
+  },
+  "required": [
+    "login"
+  ],
+  "title": "UserCreate",
+  "type": "object"
+}

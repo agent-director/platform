@@ -1,0 +1,87 @@
+{
+  "$defs": {
+    "Granularity": {
+      "description": "The length of time that one point of a series covers.",
+      "enum": [
+        "hour",
+        "day",
+        "week",
+        "month"
+      ],
+      "title": "Granularity",
+      "type": "string"
+    },
+    "UsageDimension": {
+      "description": "What costs can be grouped by.\n\n`project` and `user` come from requests that people make, and `run` from\nrequests of workloads. A group leaves out a dimension that its requests do not\ncarry, so grouping by `project` does not assign the cost of a workload to a\nproject. `deployment` is a label made of the provider and the model, not an id.",
+      "enum": [
+        "project",
+        "logical_model",
+        "deployment",
+        "user",
+        "run"
+      ],
+      "title": "UsageDimension",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The query that a response answers.",
+  "properties": {
+    "granularity": {
+      "$ref": "#/$defs/Granularity"
+    },
+    "group_by": {
+      "items": {
+        "$ref": "#/$defs/UsageDimension"
+      },
+      "title": "Group By",
+      "type": "array"
+    },
+    "logical_model": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Logical Model"
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "pattern": "^project-[a-z][a-z0-9]{23}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The project the costs are limited to; null for every project.",
+      "title": "Project Id"
+    },
+    "range_end": {
+      "format": "date-time",
+      "title": "Range End",
+      "type": "string"
+    },
+    "range_start": {
+      "format": "date-time",
+      "title": "Range Start",
+      "type": "string"
+    }
+  },
+  "required": [
+    "range_start",
+    "range_end",
+    "granularity",
+    "group_by",
+    "logical_model",
+    "project_id"
+  ],
+  "title": "UsageQueryEcho",
+  "type": "object"
+}

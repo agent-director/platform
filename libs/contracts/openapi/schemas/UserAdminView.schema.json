@@ -1,0 +1,129 @@
+{
+  "$defs": {
+    "IdentitySurface": {
+      "description": "Where an identity comes from.",
+      "enum": [
+        "tailscale",
+        "cli",
+        "acp",
+        "slack",
+        "break_glass"
+      ],
+      "title": "IdentitySurface",
+      "type": "string"
+    },
+    "PlatformRole": {
+      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+      "enum": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "title": "PlatformRole",
+      "type": "string"
+    },
+    "SurfaceIdentity": {
+      "additionalProperties": false,
+      "description": "An account on some surface that maps to a user.\n\nVerification is an administrator's attestation that the account belongs to\nthe user, not cryptographic proof of control. An unverified identity can\nonly observe.",
+      "properties": {
+        "external_id": {
+          "description": "The id of the account on its surface. Never read it as a platform id, even when it looks like one.",
+          "title": "External Id",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^ident-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "surface": {
+          "$ref": "#/$defs/IdentitySurface"
+        },
+        "tailnet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tailnet of a Tailscale identity; null on any other surface.",
+          "title": "Tailnet"
+        },
+        "verified_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When an administrator attested the identity; null if unverified.",
+          "title": "Verified At"
+        }
+      },
+      "required": [
+        "id",
+        "surface",
+        "tailnet",
+        "external_id",
+        "verified_at"
+      ],
+      "title": "SurfaceIdentity",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A user as an administrator sees them.",
+  "properties": {
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "display_name": {
+      "description": "The name to show. It can be empty.",
+      "title": "Display Name",
+      "type": "string"
+    },
+    "id": {
+      "pattern": "^user-[a-z][a-z0-9]{23}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "identities": {
+      "items": {
+        "$ref": "#/$defs/SurfaceIdentity"
+      },
+      "title": "Identities",
+      "type": "array"
+    },
+    "is_active": {
+      "title": "Is Active",
+      "type": "boolean"
+    },
+    "login": {
+      "title": "Login",
+      "type": "string"
+    },
+    "platform_role": {
+      "$ref": "#/$defs/PlatformRole",
+      "description": "The stored platform role, for display."
+    }
+  },
+  "required": [
+    "id",
+    "login",
+    "display_name",
+    "platform_role",
+    "is_active",
+    "created_at",
+    "identities"
+  ],
+  "title": "UserAdminView",
+  "type": "object"
+}

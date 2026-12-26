@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A stored bundle, ready to be imported.",
+  "properties": {
+    "bundle_id": {
+      "pattern": "^bundle-[a-z][a-z0-9]{23}$",
+      "title": "Bundle Id",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "When the bundle is deleted, one hour after the upload.",
+      "format": "date-time",
+      "title": "Expires At",
+      "type": "string"
+    },
+    "sha256": {
+      "description": "The SHA-256 of the received bytes.",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    },
+    "size_bytes": {
+      "maximum": 67108864,
+      "minimum": 1,
+      "title": "Size Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "bundle_id",
+    "sha256",
+    "size_bytes",
+    "expires_at"
+  ],
+  "title": "ImportBundleUploaded",
+  "type": "object"
+}

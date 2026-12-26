@@ -1,0 +1,17 @@
+{
+  "id": "user-aexample0000000000000004",
+  "login": "dave@example.com",
+  "display_name": "Dave Example",
+  "platform_role": "viewer",
+  "is_active": true,
+  "created_at": "2026-01-08T09:00:00Z",
+  "identities": [
+    {
+      "id": "ident-aexample0000000000000004",
+      "surface": "tailscale",
+      "tailnet": "example.com",
+      "external_id": "dave@example.com",
+      "verified_at": "2026-01-08T09:00:00Z"
+    }
+  ]
+}

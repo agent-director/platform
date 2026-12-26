@@ -1,0 +1,55 @@
+{
+  "user": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "identity": {
+    "surface": "tailscale",
+    "tailnet": "example.com",
+    "external_id": "alice@example.com",
+    "verified": true,
+    "capability_ceiling": {
+      "max_platform_role": "operator",
+      "max_project_role": "member"
+    }
+  },
+  "session": {
+    "break_glass": false,
+    "expires_at": null
+  },
+  "memberships": [
+    {
+      "project_id": "project-aexample0000000000000001",
+      "project_slug": "payments",
+      "project_name": "Payments",
+      "role": "admin"
+    },
+    {
+      "project_id": "project-aexample0000000000000002",
+      "project_slug": "website",
+      "project_name": "Website",
+      "role": "member"
+    }
+  ],
+  "permissions": [
+    "platform.catalog.manage",
+    "platform.catalog.view",
+    "platform.usage.view",
+    "platform.users.view",
+    "session.view"
+  ],
+  "project_permissions": {
+    "project-aexample0000000000000001": [
+      "project.operate",
+      "project.usage.view",
+      "project.view"
+    ],
+    "project-aexample0000000000000002": [
+      "project.operate",
+      "project.usage.view",
+      "project.view"
+    ]
+  }
+}

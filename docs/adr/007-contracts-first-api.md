@@ -19,7 +19,7 @@ Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compat
 ## Decision: Contract Rules
 
 ### Source of the document
-The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component, to `libs/contracts/openapi`. The files are committed.
+The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component and an index of the examples, to `libs/contracts/openapi`. The files are committed.
 
 The document is assembled for three reasons:
 
@@ -32,8 +32,9 @@ A route conforms when the model classes it declares for the path parameters, que
 
 Today these checks run:
 
-- `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, at least one permission on a `human` route and none on a `public` route, and unique model names across the package.
+- `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, at least one known permission on a `human` route and none on a `public` route, the stated rules for slugs and project membership, and unique model names across the package.
 - `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
+- `libs/contracts/tests/unit/test_examples.py` validates every example payload against the model of its response.
 - `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
 
 No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file and no generated TypeScript types exist yet.
@@ -51,14 +52,14 @@ The document has no `securitySchemes`, no `security` entries and no `servers`. T
 
 On a `planned` operation these describe intent. The server enforces every rule, and the document grants nothing.
 
-A caller who is not a member of a project receives 404 from that project's routes, not 403, unless the caller holds one of the route's platform-level permissions. A caller who cannot see a project cannot tell that it exists. A member who lacks a permission receives 403.
+A caller who is not a member of a project receives 404 from that project's routes, not 403, unless the caller holds one of the route's platform-level permissions. A caller who cannot see a project cannot tell that it exists, unless they are invited to it: an open invitation shows its name and slug. A member who lacks a permission receives 403.
 
 ### Errors and status codes
 Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fixes the status:
 
 | Code | Status | Meaning |
 |---|---|---|
-| `bad_request` | 400 | The request is malformed at the transport level. |
+| `bad_request` | 400 | The request is malformed at the transport level, or its body cannot be decoded. |
 | `unauthenticated` | 401 | The request has no authenticated identity. |
 | `identity_not_registered` | 403 | The identity is authenticated but has no user record. Unknown logins are rejected until an administrator creates the user. |
 | `forbidden` | 403 | The caller lacks a required permission. |
@@ -69,11 +70,12 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 | `payload_too_large` | 413 | The request body is too large. |
 | `unsupported_media_type` | 415 | The media type of the request body is not supported. |
 | `validation_failed` | 422 | The request failed validation. |
+| `login_reserved` | 422 | The login of a new user has the form of a platform id. |
 | `rate_limited` | 429 | The caller sent too many requests. |
 | `not_implemented` | 501 | The operation is not implemented. |
 | `unavailable` | 503 | The service is temporarily unavailable. |
 
-`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. There are two differences: a request with no body, which FastAPI reports as `Field required`, and a body that is not valid JSON, which FastAPI reports as `JSON decode error` and Pydantic words differently. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
+`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`, 422 gives `validation_failed`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. There are two differences: a request with no body, which FastAPI reports as `Field required`, and a body that is not valid JSON, which FastAPI reports as `JSON decode error` and Pydantic words differently. A body that cannot be decoded at all, such as text in an encoding that JSON does not allow or a broken form, is a 400 and has no such errors. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
 
 Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document lists as a required parameter.
 
@@ -81,10 +83,14 @@ Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document
 "Writing models" in [`libs/contracts/README.md`](../../libs/contracts/README.md#writing-models) holds the rules for contract models, including the two cases in which `build_openapi` raises `ContractError`. The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
 
 ### Cursor marker
-The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every list response uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
+The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every paged list uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
 
 ### Examples
-Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a list has a `next_cursor` of null. `examples/` is never touched by the export. Today the only example is `health/getHealth.200.json`.
+Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>.<status>.json`. A second example for the same status adds a suffix, as in `<operationId>.<status>.<variant>.json`. The primary example of a paged list has a `next_cursor` of null.
+
+Most errors look the same on every route, so a route needs its own file only for a success and for an error that says something specific. Every other error uses the shared `examples/_errors/<status>.json`. The 403 has two shared files: a failed CSRF check for a route with an unsafe method, and a missing permission for a `GET` route.
+
+The export reads `examples/`, never changes it, and writes `libs/contracts/openapi/examples.index.json`, which lists the resolved file of every operation and status. The lookup rule therefore exists once, in Python, and a consumer in another language reads the index. The export fails when a documented response has no example or when a file belongs to no route.
 
 ## Decision: Toolchain
 

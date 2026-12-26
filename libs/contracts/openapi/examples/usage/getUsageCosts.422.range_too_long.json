@@ -1,0 +1,4 @@
+{
+  "detail": "range_end: Value error, must be at most 400 days after range_start",
+  "code": "validation_failed"
+}

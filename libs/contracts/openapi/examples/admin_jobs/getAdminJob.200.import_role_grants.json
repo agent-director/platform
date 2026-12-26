@@ -1,0 +1,242 @@
+{
+  "id": "job-aexample0000000000000002",
+  "kind": "import",
+  "state": "succeeded",
+  "requested_by": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "created_at": "2026-01-20T10:00:00Z",
+  "started_at": "2026-01-20T10:00:05Z",
+  "finished_at": "2026-01-20T10:01:00Z",
+  "expires_at": null,
+  "error": null,
+  "result": {
+    "kind": "import",
+    "signature": "valid",
+    "applied": false,
+    "counts": [
+      {
+        "kind": "agents",
+        "count": 0
+      },
+      {
+        "kind": "blocks",
+        "count": 0
+      },
+      {
+        "kind": "credentials",
+        "count": 1
+      },
+      {
+        "kind": "instruction_profiles",
+        "count": 0
+      },
+      {
+        "kind": "integrations",
+        "count": 0
+      },
+      {
+        "kind": "logical_models",
+        "count": 1
+      },
+      {
+        "kind": "openappa_batteries",
+        "count": 0
+      },
+      {
+        "kind": "openappa_policies",
+        "count": 0
+      },
+      {
+        "kind": "project_agent_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_block_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_instruction_profile_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_integration_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_logical_model_bindings",
+        "count": 1
+      },
+      {
+        "kind": "project_members",
+        "count": 1
+      },
+      {
+        "kind": "project_openappa_battery_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_openappa_policy_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_risk_profiles",
+        "count": 0
+      },
+      {
+        "kind": "project_variant_bindings",
+        "count": 0
+      },
+      {
+        "kind": "project_workflow_bindings",
+        "count": 0
+      },
+      {
+        "kind": "projects",
+        "count": 0
+      },
+      {
+        "kind": "repo_bindings",
+        "count": 0
+      },
+      {
+        "kind": "user_identities",
+        "count": 1
+      },
+      {
+        "kind": "users",
+        "count": 1
+      },
+      {
+        "kind": "variants",
+        "count": 0
+      },
+      {
+        "kind": "workflows",
+        "count": 0
+      }
+    ],
+    "conflicts": [],
+    "conflicts_total": 0,
+    "role_grants": [
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": "model_deployments:alice@example.com/platform-default/0",
+        "target": {
+          "provider": "openai",
+          "upstream_model": "example-large",
+          "api_base": "https://llm.example.com/api",
+          "query_params": {},
+          "extra_body": {
+            "temperature": 0.2
+          }
+        }
+      },
+      {
+        "scope": "credential",
+        "login": null,
+        "role": null,
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": "alice@example.com/gateway",
+        "credential_id": "cred-aexample0000000000000001",
+        "used_by": "project_logical_model_bindings:alice@example.com/payments/platform-default/0",
+        "target": {
+          "provider": "openai",
+          "upstream_model": "example-large",
+          "api_base": "https://llm.example.com/api",
+          "query_params": {},
+          "extra_body": {
+            "temperature": 0.2
+          }
+        }
+      },
+      {
+        "scope": "identity",
+        "login": "bob@example.com",
+        "role": "operator",
+        "project_owner": null,
+        "project_slug": null,
+        "identity": "slack:U000EXAMPLE",
+        "tailnet": null,
+        "verified": false,
+        "memberships": [
+          "alice@example.com/payments:member"
+        ],
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "project",
+        "login": "dave@example.com",
+        "role": "admin",
+        "project_owner": "alice@example.com",
+        "project_slug": "payments",
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      },
+      {
+        "scope": "platform",
+        "login": "dave@example.com",
+        "role": "operator",
+        "project_owner": null,
+        "project_slug": null,
+        "identity": null,
+        "tailnet": null,
+        "verified": null,
+        "memberships": null,
+        "break_glass": false,
+        "credential_ref": null,
+        "credential_id": null,
+        "used_by": null,
+        "target": null
+      }
+    ],
+    "role_grants_sha256": "a99c049c51f632e6da494df4725ed33073b0ed3b05ffdf2dcf6f5e054b78eab4"
+  }
+}

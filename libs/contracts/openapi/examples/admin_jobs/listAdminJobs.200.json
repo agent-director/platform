@@ -1,0 +1,44 @@
+{
+  "items": [
+    {
+      "id": "job-aexample0000000000000003",
+      "kind": "import",
+      "state": "running",
+      "requested_by": {
+        "id": "user-aexample0000000000000001",
+        "login": "alice@example.com",
+        "display_name": "Alice Example",
+        "platform_role": "admin"
+      },
+      "created_at": "2026-01-20T12:00:00Z",
+      "started_at": "2026-01-20T12:00:05Z",
+      "finished_at": null,
+      "expires_at": null,
+      "error": null,
+      "result": null
+    },
+    {
+      "id": "job-aexample0000000000000001",
+      "kind": "export",
+      "state": "succeeded",
+      "requested_by": {
+        "id": "user-aexample0000000000000001",
+        "login": "alice@example.com",
+        "display_name": "Alice Example",
+        "platform_role": "admin"
+      },
+      "created_at": "2026-01-20T10:00:00Z",
+      "started_at": "2026-01-20T10:00:05Z",
+      "finished_at": "2026-01-20T10:01:00Z",
+      "expires_at": "2026-01-21T10:00:00Z",
+      "error": null,
+      "result": {
+        "kind": "export",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 48213,
+        "download_path": "/api/admin/jobs/job-aexample0000000000000001/download"
+      }
+    }
+  ],
+  "next_cursor": null
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reason an error response was returned.\n\nA client branches on the code to tell causes apart that share a status, such\nas a missing permission, an unregistered identity and a failed CSRF check.\nEach code always comes with the same HTTP status.",
+  "enum": [
+    "bad_request",
+    "unauthenticated",
+    "identity_not_registered",
+    "forbidden",
+    "csrf_failed",
+    "not_found",
+    "conflict",
+    "gone",
+    "payload_too_large",
+    "unsupported_media_type",
+    "validation_failed",
+    "login_reserved",
+    "rate_limited",
+    "not_implemented",
+    "unavailable"
+  ],
+  "title": "ErrorCode",
+  "type": "string"
+}

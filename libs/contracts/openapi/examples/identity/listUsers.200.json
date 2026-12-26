@@ -1,0 +1,63 @@
+{
+  "items": [
+    {
+      "id": "user-aexample0000000000000001",
+      "login": "alice@example.com",
+      "display_name": "Alice Example",
+      "platform_role": "admin",
+      "is_active": true,
+      "created_at": "2026-01-05T09:00:00Z",
+      "identities": [
+        {
+          "id": "ident-aexample0000000000000001",
+          "surface": "tailscale",
+          "tailnet": "example.com",
+          "external_id": "alice@example.com",
+          "verified_at": "2026-01-05T09:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "user-aexample0000000000000002",
+      "login": "bob@example.com",
+      "display_name": "Bob Example",
+      "platform_role": "operator",
+      "is_active": true,
+      "created_at": "2026-01-06T09:00:00Z",
+      "identities": [
+        {
+          "id": "ident-aexample0000000000000002",
+          "surface": "tailscale",
+          "tailnet": "example.com",
+          "external_id": "bob@example.com",
+          "verified_at": "2026-01-06T09:00:00Z"
+        },
+        {
+          "id": "ident-aexample0000000000000011",
+          "surface": "slack",
+          "tailnet": null,
+          "external_id": "U000EXAMPLE",
+          "verified_at": null
+        }
+      ]
+    },
+    {
+      "id": "user-aexample0000000000000003",
+      "login": "carol@example.com",
+      "display_name": "Carol Example",
+      "platform_role": "viewer",
+      "is_active": true,
+      "created_at": "2026-01-07T09:00:00Z",
+      "identities": [
+        {
+          "id": "ident-aexample0000000000000003",
+          "surface": "tailscale",
+          "tailnet": "example.com",
+          "external_id": "carol@example.com",
+          "verified_at": "2026-01-07T09:00:00Z"
+        }
+      ]
+    }
+  ],
+  "next_cursor": null
+}

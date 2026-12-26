@@ -1,0 +1,8 @@
+{
+  "id": "project-aexample0000000000000001",
+  "slug": "payments",
+  "name": "Payments",
+  "state": "active",
+  "goals": "Move invoicing to the new ledger by June.",
+  "my_role": "admin"
+}

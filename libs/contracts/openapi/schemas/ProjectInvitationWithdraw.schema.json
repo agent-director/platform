@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The person whose open invitation to a project is withdrawn.\n\nThe response never tells whether there was one.",
+  "properties": {
+    "login": {
+      "description": "The login that was invited. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+      "maxLength": 320,
+      "minLength": 1,
+      "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+      "title": "Login",
+      "type": "string"
+    }
+  },
+  "required": [
+    "login"
+  ],
+  "title": "ProjectInvitationWithdraw",
+  "type": "object"
+}

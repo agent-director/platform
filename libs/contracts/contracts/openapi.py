@@ -8,7 +8,7 @@ refer to, become components.
 """
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -21,6 +21,9 @@ SCHEMA_REF_PREFIX = "#/components/schemas/"
 
 _COMPONENT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
+_VARIANT_FILE = re.compile(
+    r"(?P<stem>[^/.]+/[^/.]+\.[0-9]{3})\.(?P<variant>[a-z][a-z0-9_]*)\.json"
+)
 
 _DESCRIPTION = """\
 The API behind the Agent Director web interface.
@@ -34,14 +37,23 @@ and is either `public` or `human`.
 holding any one of them is enough. `x-constraints` adds conditions on top. On \
 an operation with `x-status: planned` they describe intent, not behaviour.
 
-The server enforces every rule. This document grants nothing."""
+The server enforces every rule. This document grants nothing.
+
+A response can gain optional fields within a major version, so a client ignores \
+fields that it does not know. `additionalProperties: false` on a response \
+describes this version only."""
+
+_NEXT_CURSOR_DESCRIPTION = (
+    "Pass it as `cursor`, with the same filters, to read the next page. Null on the "
+    "last page."
+)
 
 RESPONSE_DESCRIPTIONS = {
     200: "The request succeeded.",
     201: "The resource was created.",
     202: "The request was accepted for processing.",
     204: "The request succeeded and there is no response body.",
-    400: "The request is malformed.",
+    400: "The request is malformed, or its body cannot be decoded.",
     401: "The caller is not authenticated.",
     403: (
         "The caller lacks a required permission, is not a registered user, "
@@ -60,7 +72,7 @@ RESPONSE_DESCRIPTIONS = {
 
 
 class ContractError(Exception):
-    """Raised when the manifest cannot be assembled into a valid document."""
+    """Raised when the manifest and its examples do not form a valid contract."""
 
 
 def map_references(node: Any, change: Callable[[str], str]) -> Any:
@@ -328,6 +340,7 @@ def build_openapi(routes: Sequence[Route] = ROUTES) -> dict[str, Any]:
         cursor = schema.get("properties", {}).get("next_cursor")
         if cursor is not None:
             cursor["x-cursor"] = True
+            cursor["description"] = _NEXT_CURSOR_DESCRIPTION
     paths: dict[str, Any] = {}
     for route in routes:
         paths.setdefault(route.path, {})[route.method.lower()] = _operation(
@@ -343,3 +356,64 @@ def build_openapi(routes: Sequence[Route] = ROUTES) -> dict[str, Any]:
         "paths": paths,
         "components": {"schemas": _reachable(paths, schemas.components)},
     }
+
+
+def example_is_exempt(response: type[BaseModel] | type[Binary] | None) -> bool:
+    """Return True when a response has no JSON body, so it needs no example."""
+    return response is None or response is Binary
+
+
+def _shared_error(route: Route, status: int) -> str:
+    if status == 403 and is_unsafe(route):
+        return "_errors/403.csrf_failed.json"
+    return f"_errors/{status}.json"
+
+
+def resolve_examples(
+    routes: Sequence[Route], files: Iterable[str]
+) -> dict[str, dict[str, str]]:
+    """Return the example files of every operation, by operation id and scenario.
+
+    `files` are paths relative to `openapi/examples`; the returned paths are
+    relative to `openapi`. A scenario is `<status>` for the primary example of a
+    status and `<status>.<variant>` for a further one. The primary example is
+    `<domain>/<operationId>.<status>.json`. An error status without that file
+    uses the shared `_errors/<status>.json`, or `_errors/403.csrf_failed.json`
+    for the 403 of an unsafe route.
+
+    Raises `ContractError` naming every status with a JSON body that has no
+    example, and every file that no route uses.
+    """
+    available = set(files)
+    variants: dict[str, dict[str, str]] = {}
+    for name in sorted(available):
+        match = _VARIANT_FILE.fullmatch(name)
+        if match is not None:
+            variants.setdefault(match["stem"], {})[match["variant"]] = name
+
+    index: dict[str, dict[str, str]] = {}
+    used: set[str] = set()
+    problems: list[str] = []
+    for route in routes:
+        found: dict[str, str] = {}
+        for status, response in route.responses.items():
+            if example_is_exempt(response):
+                continue
+            stem = f"{route.domain}/{route.operation_id}.{status}"
+            primary = f"{stem}.json"
+            if primary not in available and not 200 <= status < 300:
+                primary = _shared_error(route, status)
+            if primary in available:
+                found[str(status)] = primary
+            else:
+                problems.append(f"missing example: {route.operation_id} {status}")
+            for variant, name in variants.get(stem, {}).items():
+                found[f"{status}.{variant}"] = name
+        used.update(found.values())
+        index[route.operation_id] = {
+            scenario: f"examples/{name}" for scenario, name in found.items()
+        }
+    problems += [f"orphan example: {name}" for name in available - used]
+    if problems:
+        raise ContractError("\n".join(sorted(problems)))
+    return index

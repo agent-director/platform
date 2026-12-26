@@ -5,23 +5,28 @@ import importlib
 import inspect
 import pkgutil
 import re
+import typing
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, NewType, TypeVar, cast
 from uuid import UUID
 
 import pytest
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ByteSize,
     ConfigDict,
     Field,
     ImportString,
+    JsonValue,
+    RootModel,
     TypeAdapter,
     ValidationError,
     create_model,
 )
+from typing_extensions import TypeAliasType, TypedDict
 
 import contracts
 import contracts.definitions
@@ -41,16 +46,25 @@ from contracts.definitions import (
     DefinitionModel,
     IntegrationTransport,
     JsonPassthrough,
+    Slug,
 )
+from contracts.identity import Permission
 from contracts.manifest import (
     LEGACY_UNMANIFESTED,
+    NON_MEMBER_CONSTRAINT,
     ROUTES,
+    SLUG_CONSTRAINT,
     Binary,
     Route,
     is_unsafe,
     routes_by_domain,
 )
-from contracts.openapi import RESPONSE_DESCRIPTIONS
+from contracts.openapi import (
+    RESPONSE_DESCRIPTIONS,
+    build_openapi,
+    schema_closure,
+    schema_names,
+)
 
 PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 RESERVED_NAMES = ("path", "query", "header", "body")
@@ -86,6 +100,8 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
         required.append((404, "route with path parameters"))
     if any(m is not None for m in (route.path_params, route.query, route.request)):
         required.append((422, "route with an input model"))
+    if route.request is not None:
+        required.append((400, "route with a request body"))
     if route.request_media_type == "multipart/form-data":
         required += [(413, "multipart route"), (415, "multipart route")]
     found += [
@@ -200,7 +216,7 @@ VALID_THROWAWAY_ROUTES = {
         path_params=ItemPath,
         query=ItemQuery,
         request=ItemBody,
-        responses={200: ItemOut, **errors(401, 403, 404, 422, 429)},
+        responses={200: ItemOut, **errors(400, 401, 403, 404, 422, 429)},
     ),
     "no-content": make_route(method="DELETE", responses={204: None, **errors(403)}),
     "binary": make_route(responses={200: Binary}),
@@ -208,7 +224,7 @@ VALID_THROWAWAY_ROUTES = {
         method="POST",
         request=ItemBody,
         request_media_type="multipart/form-data",
-        responses={201: ItemOut, **errors(403, 413, 415, 422)},
+        responses={201: ItemOut, **errors(400, 403, 413, 415, 422)},
     ),
 }
 
@@ -285,11 +301,23 @@ BROKEN_ROUTES = [
     ),
     pytest.param(
         make_route(
-            method="POST", request=ItemBody, responses={201: ItemOut, **errors(403)}
+            method="POST",
+            request=ItemBody,
+            responses={201: ItemOut, **errors(400, 403)},
         ),
         [],
         "route with an input model must document 422",
         id="request-model-without-422",
+    ),
+    pytest.param(
+        make_route(
+            method="POST",
+            request=ItemBody,
+            responses={201: ItemOut, **errors(403, 422)},
+        ),
+        [],
+        "route with a request body must document 400",
+        id="request-model-without-400",
     ),
     pytest.param(
         make_route(responses={200: ItemOut, **errors(500)}),
@@ -322,13 +350,13 @@ BROKEN_ROUTES = [
         id="no-body-on-201",
     ),
     pytest.param(
-        make_route(**MULTIPART, responses={201: ItemOut, **errors(403, 415, 422)}),
+        make_route(**MULTIPART, responses={201: ItemOut, **errors(400, 403, 415, 422)}),
         [],
         "multipart route must document 413",
         id="multipart-without-413",
     ),
     pytest.param(
-        make_route(**MULTIPART, responses={201: ItemOut, **errors(403, 413, 422)}),
+        make_route(**MULTIPART, responses={201: ItemOut, **errors(400, 403, 413, 422)}),
         [],
         "multipart route must document 415",
         id="multipart-without-415",
@@ -391,7 +419,9 @@ def test_reserved_top_level_names_are_detected(slot: str, name: str) -> None:
         route = make_route(query=model, responses={200: ItemOut, **errors(422)})
     else:
         route = make_route(
-            method="POST", request=model, responses={201: ItemOut, **errors(403, 422)}
+            method="POST",
+            request=model,
+            responses={201: ItemOut, **errors(400, 403, 422)},
         )
     assert violations(route) == [f"{slot} model has the reserved field {name}"]
 
@@ -466,6 +496,614 @@ def test_routes_by_domain_groups_in_order() -> None:
     assert routes_by_domain([]) == {}
 
 
+# Permissions and constraints
+
+
+def test_permissions_are_known() -> None:
+    known = set(Permission)
+    unknown = [
+        (route.operation_id, permission)
+        for route in ROUTES
+        for permission in route.permissions
+        if permission not in known
+    ]
+    assert unknown == []
+
+
+# Operation id: method, path, permissions, statuses besides 401, 403 and 429, and
+# the roadmap entry.
+IDENTITY = "/api/users/{user_id}/identities"
+MEMBERS = "/api/projects/{project_id}/members"
+USERS_VIEW = ("platform.users.view",)
+USERS_MANAGE = ("platform.users.manage",)
+MEMBERS_MANAGE = ("project.members.manage", "platform.memberships.manage")
+IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
+    "getMe": ("GET", "/api/me", ("session.view",), {200}, "1.2"),
+    "listUsers": ("GET", "/api/users", USERS_VIEW, {200, 422}, "1.2"),
+    "createUser": ("POST", "/api/users", USERS_MANAGE, {201, 400, 409, 422}, "1.2"),
+    "updateUser": (
+        "PATCH",
+        "/api/users/{user_id}",
+        USERS_MANAGE,
+        {200, 400, 404, 409, 422},
+        "1.2",
+    ),
+    "listUserIdentities": ("GET", IDENTITY, USERS_VIEW, {200, 404, 422}, "1.2"),
+    "linkUserIdentity": (
+        "POST",
+        IDENTITY,
+        USERS_MANAGE,
+        {201, 400, 404, 409, 422},
+        "1.2",
+    ),
+    "verifyUserIdentity": (
+        "POST",
+        IDENTITY + "/{identity_id}/verify",
+        USERS_MANAGE,
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "deleteUserIdentity": (
+        "DELETE",
+        IDENTITY + "/{identity_id}",
+        USERS_MANAGE,
+        {204, 404, 409, 422},
+        "1.2",
+    ),
+    "listProjects": ("GET", "/api/projects", ("session.view",), {200, 422}, "1.2"),
+    "getProject": (
+        "GET",
+        "/api/projects/{project_id}",
+        ("project.view", "platform.projects.list_all"),
+        {200, 404, 422},
+        "1.2",
+    ),
+    "createProject": (
+        "POST",
+        "/api/projects",
+        ("platform.projects.create",),
+        {201, 400, 409, 422},
+        "1.1b",
+    ),
+    "updateProject": (
+        "PATCH",
+        "/api/projects/{project_id}",
+        ("project.manage",),
+        {200, 400, 404, 409, 422},
+        "1.1b",
+    ),
+    "archiveProject": (
+        "POST",
+        "/api/projects/{project_id}/archive",
+        ("project.manage",),
+        {200, 404, 422},
+        "1.1b",
+    ),
+    "listMembers": (
+        "GET",
+        MEMBERS,
+        ("project.view", "platform.memberships.manage"),
+        {200, 404, 422},
+        "1.2",
+    ),
+    "putMember": (
+        "PUT",
+        MEMBERS + "/{user_id}",
+        MEMBERS_MANAGE,
+        {200, 400, 404, 409, 422},
+        "1.2",
+    ),
+    "deleteMember": (
+        "DELETE",
+        MEMBERS + "/{user_id}",
+        MEMBERS_MANAGE,
+        {204, 404, 409, 422},
+        "1.2",
+    ),
+    "inviteMember": (
+        "POST",
+        "/api/projects/{project_id}/invitations",
+        MEMBERS_MANAGE,
+        {204, 400, 404, 409, 422},
+        "1.2",
+    ),
+    "withdrawInvitation": (
+        "POST",
+        "/api/projects/{project_id}/invitations/withdraw",
+        MEMBERS_MANAGE,
+        {204, 400, 404, 422},
+        "1.2",
+    ),
+    "listMyInvitations": (
+        "GET",
+        "/api/me/invitations",
+        ("session.view",),
+        {200, 422},
+        "1.2",
+    ),
+    "acceptInvitation": (
+        "POST",
+        "/api/me/invitations/{project_id}/accept",
+        ("session.view",),
+        {200, 404, 409, 422},
+        "1.2",
+    ),
+    "declineInvitation": (
+        "POST",
+        "/api/me/invitations/{project_id}/decline",
+        ("session.view",),
+        {204, 404, 422},
+        "1.2",
+    ),
+}
+
+
+def test_the_identity_and_project_routes_are_exactly_these() -> None:
+    assert {
+        route.operation_id: (
+            route.method,
+            route.path,
+            route.permissions,
+            set(route.responses) - {401, 403, 429},
+            route.roadmap_entry,
+        )
+        for route in ROUTES
+        if route.domain in ("identity", "projects")
+    } == IDENTITY_ROUTES
+
+
+ARCHIVED_PROJECT = "the members of an archived project cannot be changed"
+BREAK_GLASS_USER = (
+    "the break-glass user cannot be changed, linked or added to a project"
+)
+LAST_PROJECT_ADMIN = (
+    "the last admin of a project cannot be removed or given another role"
+)
+HIDDEN_LOGIN = (
+    "neither the response time nor rate limiting (429) depends on whether the login "
+    "belongs to a user"
+)
+INVITATION_CLOSES = (
+    "an invitation closes for good when the person becomes a member or is "
+    "deactivated, or when the inviter is deactivated or has no stored role left that "
+    "allows inviting to the project"
+)
+VERIFIED_ONLY = "an unverified identity cannot accept or decline an invitation (403)"
+STATED_RULES = {
+    "createUser": (
+        "login must not have the form of a platform id",
+        "tailnet must be the tailnet this server is configured for",
+        "the login must not be in use (409)",
+        "the login of the break-glass user counts as taken (409)",
+    ),
+    "updateUser": (
+        "the last active admin cannot be demoted or deactivated",
+        "a caller cannot change their own platform_role or is_active",
+        BREAK_GLASS_USER,
+    ),
+    "linkUserIdentity": (
+        "a user has at most 50 identities",
+        "the account must not be linked to any user yet (409)",
+        BREAK_GLASS_USER,
+    ),
+    "verifyUserIdentity": (BREAK_GLASS_USER,),
+    "deleteUserIdentity": ("a tailscale identity cannot be deleted", BREAK_GLASS_USER),
+    "listProjects": (
+        (
+            "with platform.projects.list_all, every project is returned, with my_role "
+            "and goals null where the caller is not a member"
+        ),
+    ),
+    "getProject": (
+        (
+            "with platform.projects.list_all, a caller who is not a member gets the "
+            "project with my_role and goals null"
+        ),
+    ),
+    "createProject": (
+        "the slug must not be in use by another project of the same owner (409)",
+        (
+            "a new project has no members, so my_role and goals are null; a caller with "
+            "platform.memberships.manage adds the first member"
+        ),
+    ),
+    "updateProject": ("an archived project cannot be changed (409)",),
+    "archiveProject": ("archiving an archived project returns it unchanged (200)",),
+    "putMember": (
+        LAST_PROJECT_ADMIN,
+        "an inactive user cannot be added or given another role",
+        (
+            "a caller who does not know the user_id uses an invitation; looking one up "
+            "needs platform.users.view"
+        ),
+        ARCHIVED_PROJECT,
+        BREAK_GLASS_USER,
+    ),
+    "deleteMember": (LAST_PROJECT_ADMIN, ARCHIVED_PROJECT),
+    # None of these may let the inviter find out who has an account.
+    "inviteMember": (
+        (
+            "the response is the same (204) whether or not the login belongs to a "
+            "user, and also for an inactive user, the break-glass user, an existing "
+            "member and a login with the form of a platform id"
+        ),
+        HIDDEN_LOGIN,
+        (
+            "an invitation of anyone but an active user who is not yet "
+            "a member and is not the break-glass user is discarded and has no effect later"
+        ),
+        INVITATION_CLOSES,
+        (
+            "a new invitation of the same user to the same project replaces the "
+            "earlier one"
+        ),
+        "nobody can be invited to an archived project (409)",
+    ),
+    "withdrawInvitation": (
+        (
+            "the response is the same (204) whether or not the login belongs to a "
+            "user or has an open invitation"
+        ),
+        HIDDEN_LOGIN,
+        (
+            "an open invitation is withdrawn whoever sent it; a membership that was "
+            "already accepted stays"
+        ),
+        "the invited person is not told",
+        "an invitation to an archived project can be withdrawn too",
+    ),
+    "acceptInvitation": (
+        VERIFIED_ONLY,
+        "a project without an open invitation of the caller is a 404",
+        INVITATION_CLOSES,
+        "an invitation to an archived project cannot be accepted (409)",
+    ),
+    "declineInvitation": (
+        VERIFIED_ONLY,
+        "a project without an open invitation of the caller is a 404",
+    ),
+}
+
+
+def test_the_identity_and_project_routes_state_their_rules() -> None:
+    shared = {NON_MEMBER_CONSTRAINT, SLUG_CONSTRAINT}
+    stated = {
+        route.operation_id: tuple(c for c in route.constraints if c not in shared)
+        for route in ROUTES
+        if route.domain in ("identity", "projects")
+    }
+    assert {name: rules for name, rules in stated.items() if rules} == STATED_RULES
+
+
+def test_a_project_never_shows_the_platform_role_of_its_members() -> None:
+    document = build_openapi()
+    components = document["components"]["schemas"]
+    shown = {
+        operation["operationId"]: schema_closure(
+            schema_names(operation["responses"]), components
+        )
+        for path, item in document["paths"].items()
+        if path.startswith("/api/projects/{project_id}")
+        for operation in item.values()
+    }
+    assert "ProjectMemberUser" in shown["listMembers"]
+    assert [name for name, reached in shown.items() if "PlatformRole" in reached] == []
+
+
+@pytest.mark.parametrize("operation_id", ["inviteMember", "withdrawInvitation"])
+def test_a_route_that_takes_a_login_does_not_show_who_has_an_account(
+    operation_id: str,
+) -> None:
+    (route,) = [route for route in ROUTES if route.operation_id == operation_id]
+    assert [s for s in route.responses if s < 300] == [204]
+    assert route.responses[204] is None
+    # A login in the URL would reach access logs.
+    assert route.method == "POST"
+    assert route.query is None
+    assert PLACEHOLDER.findall(route.path) == ["project_id"]
+    assert route.request is not None
+    assert "login" in route.request.model_fields
+
+
+# Every admin job route, reading included, is for platform admins: a job result
+# shows project names, memberships and the configuration of integrations.
+ONE_JOB = "a user has at most one pending or running job"
+ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
+    "createExport": (
+        "POST",
+        "/api/admin/exports",
+        {202, 400, 409, 422, 503},
+        (
+            SLUG_CONSTRAINT,
+            "project_slug must name an existing project",
+            "a project_slug that projects of several owners share is refused (409)",
+            ONE_JOB,
+        ),
+    ),
+    "uploadImportBundle": (
+        "POST",
+        "/api/admin/import-bundles",
+        {201, 400, 409, 413, 415, 422},
+        (
+            "a user has at most 2 unexpired uploads",
+            "the bundle is at most 67108864 bytes",
+        ),
+    ),
+    "createImport": (
+        "POST",
+        "/api/admin/imports",
+        {202, 400, 404, 409, 410, 422, 503},
+        (
+            "allow_role_grants=true additionally requires platform.users.manage",
+            "applying a credential grant additionally requires platform.catalog.manage",
+            ONE_JOB,
+            "a bundle that is unknown, or that the caller may not use, is a 404",
+            "expected_sha256 must equal the sha256 of the bundle (409)",
+            (
+                "expected_role_grants_sha256 must equal the role_grants_sha256 of a "
+                "succeeded dry run of the same bundle (409)"
+            ),
+            "an expired bundle is a 410",
+        ),
+    ),
+    "listAdminJobs": ("GET", "/api/admin/jobs", {200, 422}, ()),
+    "getAdminJob": ("GET", "/api/admin/jobs/{job_id}", {200, 404, 422}, ()),
+    "cancelAdminJob": (
+        "POST",
+        "/api/admin/jobs/{job_id}/cancel",
+        {200, 404, 409, 422},
+        ("only a pending job can be cancelled",),
+    ),
+    "downloadExport": (
+        "GET",
+        "/api/admin/jobs/{job_id}/download",
+        {200, 404, 409, 410, 422},
+        (
+            "a job that is not an export is a 404",
+            "an export that is pending, running, failed or cancelled is a 409",
+            "an expired export is a 410",
+        ),
+    ),
+}
+
+
+def test_the_admin_job_routes_are_exactly_these() -> None:
+    routes = [route for route in ROUTES if route.domain == "admin_jobs"]
+    assert {
+        route.operation_id: (
+            route.method,
+            route.path,
+            set(route.responses) - {401, 403, 429},
+            route.constraints,
+        )
+        for route in routes
+    } == ADMIN_JOB_ROUTES
+    assert {route.permissions for route in routes} == {("platform.admin_jobs.manage",)}
+    assert {route.roadmap_entry for route in routes} == {"1.2"}
+
+
+def test_the_upload_is_multipart_and_the_download_is_binary() -> None:
+    routes = {route.operation_id: route for route in ROUTES}
+    assert routes["uploadImportBundle"].request_media_type == "multipart/form-data"
+    download = routes["downloadExport"]
+    assert download.responses[200] is Binary
+    for header in (
+        'Content-Disposition: attachment; filename="export-<id>.tar.age"',
+        "Cache-Control: no-store",
+        "X-Content-Type-Options: nosniff",
+    ):
+        assert f"`{header}`" in download.summary
+
+
+# A viewer sees the model catalog but not what it costs, so the budget and quota
+# routes need more than `platform.catalog.view`.
+USAGE_VIEW = ("platform.usage.view",)
+NO_WORKLOADS = (
+    "the costs of a project leave out requests of workloads, such as agent runs"
+)
+USAGE_ROUTES: dict[str, tuple[str, tuple[str, ...], set[int], tuple[str, ...], str]] = {
+    "getUsageCosts": (
+        "/api/usage/costs",
+        USAGE_VIEW,
+        {200, 422},
+        (SLUG_CONSTRAINT, NO_WORKLOADS),
+        "1.5",
+    ),
+    "getProjectUsageCosts": (
+        "/api/projects/{project_id}/usage/costs",
+        ("project.usage.view",),
+        {200, 404, 422},
+        (SLUG_CONSTRAINT, NO_WORKLOADS, NON_MEMBER_CONSTRAINT),
+        "1.5",
+    ),
+    "listBudgets": ("/api/budgets", USAGE_VIEW, {200, 422}, (), "1.4"),
+    "getModelBudget": (
+        "/api/catalog/models/{slug}/budget",
+        USAGE_VIEW,
+        {200, 404, 422},
+        (SLUG_CONSTRAINT,),
+        "1.4",
+    ),
+    "getModelQuota": (
+        "/api/catalog/models/{slug}/quota",
+        USAGE_VIEW,
+        {200, 404, 422},
+        (SLUG_CONSTRAINT,),
+        "1.4",
+    ),
+}
+
+
+def test_the_usage_routes_are_exactly_these() -> None:
+    routes = [route for route in ROUTES if route.domain == "usage"]
+    assert {
+        route.operation_id: (
+            route.path,
+            route.permissions,
+            set(route.responses) - {401, 403, 429},
+            route.constraints,
+            route.roadmap_entry,
+        )
+        for route in routes
+    } == USAGE_ROUTES
+    assert {route.method for route in routes} == {"GET"}
+
+
+def test_project_routes_state_the_non_member_rule() -> None:
+    assert NON_MEMBER_CONSTRAINT == (
+        "a caller who is not a member and holds none of the platform permissions of "
+        "this route gets 404, as for an unknown project"
+    )
+    # The caller's own invitations are named by a project, but are not below it.
+    prefix = "/api/projects/{project_id}"
+    below_a_project = {r.operation_id for r in ROUTES if r.path.startswith(prefix)}
+    assert {"getProject", "inviteMember"} <= below_a_project
+    stating = {r.operation_id for r in ROUTES if NON_MEMBER_CONSTRAINT in r.constraints}
+    assert stating == below_a_project
+
+
+# The validator of `Slug`. Pydantic keeps it in the core schema of every type that
+# can hold a slug, whatever way the type is built.
+SLUG_CHECK = next(
+    item.func
+    for item in cast(Any, Slug).__metadata__
+    if isinstance(item, AfterValidator)
+)
+
+
+def uses_slug(schema: object) -> bool:
+    """Return whether a part of a Pydantic core schema holds the check of a slug."""
+    if isinstance(schema, dict):
+        return any(uses_slug(value) for value in schema.values())
+    if isinstance(schema, (list, tuple)):
+        return any(uses_slug(item) for item in schema)
+    return schema is SLUG_CHECK
+
+
+def takes_slug(route: Route) -> bool:
+    models = (route.path_params, route.query, route.request)
+    return any(uses_slug(TypeAdapter(m).core_schema) for m in models if m is not None)
+
+
+def test_slug_routes_state_the_id_rule() -> None:
+    assert SLUG_CONSTRAINT == "a slug must not have the form of a platform id"
+    taking = {route.operation_id for route in ROUTES if takes_slug(route)}
+    assert "createProject" in taking
+    stating = {r.operation_id for r in ROUTES if SLUG_CONSTRAINT in r.constraints}
+    assert stating == taking
+
+
+class DirectSlug(BaseModel):
+    slug: Slug
+
+
+class InheritedSlug(DirectSlug):
+    other: int
+
+
+class DescribedSlug(BaseModel):
+    slug: Annotated[Slug, Field(description="x")]
+
+
+class DefaultedSlug(BaseModel):
+    slug: Slug = Field(default="a", description="x")
+
+
+class OptionalSlug(BaseModel):
+    slug: Slug | None = None
+
+
+class SlugItems(BaseModel):
+    slugs: list[Slug]
+
+
+class SlugKeys(BaseModel):
+    counts: dict[Slug, int]
+
+
+class NestedSlug(BaseModel):
+    items: list[DirectSlug]
+
+
+class RecursiveSlug(BaseModel):
+    children: list["RecursiveSlug"]
+    slug: Slug
+
+
+class RootSlug(RootModel[Slug]):
+    pass
+
+
+class SlugDict(TypedDict):
+    slug: Slug
+
+
+class TypedDictSlug(BaseModel):
+    item: SlugDict
+
+
+@dataclasses.dataclass
+class SlugData:
+    slug: Slug
+
+
+class DataclassSlug(BaseModel):
+    item: SlugData
+
+
+NewSlug = NewType("NewSlug", Slug)
+
+
+class NewTypeSlug(BaseModel):
+    slug: NewSlug
+
+
+Item = TypeVar("Item")
+BySlug = TypeAliasType("BySlug", dict[Slug, Item], type_params=(Item,))
+
+
+class AliasSlug(BaseModel):
+    counts: BySlug[int]
+
+
+class NoSlug(BaseModel):
+    limits: typing.ClassVar[Slug] = "a"
+
+    children: list["NoSlug"]
+    payload: JsonValue
+    kind: Literal["slug"]
+    name: str
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        DirectSlug,
+        InheritedSlug,
+        DescribedSlug,
+        DefaultedSlug,
+        OptionalSlug,
+        SlugItems,
+        SlugKeys,
+        NestedSlug,
+        RecursiveSlug,
+        RootSlug,
+        TypedDictSlug,
+        DataclassSlug,
+        NewTypeSlug,
+        AliasSlug,
+    ],
+)
+@pytest.mark.parametrize("slot", ["path_params", "query", "request"])
+def test_every_way_of_taking_a_slug_is_found(slot: str, model: type[BaseModel]) -> None:
+    assert takes_slug(make_route(**{slot: model}))
+
+
+def test_a_route_that_takes_no_slug_is_not_reported() -> None:
+    assert not takes_slug(make_route(request=NoSlug))
+    assert not takes_slug(make_route(responses={200: DirectSlug}))
+
+
 # Names
 
 
@@ -529,6 +1167,7 @@ def test_error_status_mapping_total() -> None:
         "payload_too_large": 413,
         "unsupported_media_type": 415,
         "validation_failed": 422,
+        "login_reserved": 422,
         "rate_limited": 429,
         "not_implemented": 501,
         "unavailable": 503,
@@ -541,6 +1180,7 @@ def test_status_fallback_inverse() -> None:
         assert ERROR_STATUS[code] == status
     assert STATUS_FALLBACK_CODE[403] is ErrorCode.forbidden
     assert STATUS_FALLBACK_CODE[400] is ErrorCode.bad_request
+    assert STATUS_FALLBACK_CODE[422] is ErrorCode.validation_failed
 
 
 def test_status_mappings_are_read_only() -> None:

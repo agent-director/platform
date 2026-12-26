@@ -1,0 +1,31 @@
+{
+  "user": {
+    "id": "user-aexample0000000000000009",
+    "login": "break-glass@local",
+    "display_name": "Break glass",
+    "platform_role": "admin"
+  },
+  "identity": {
+    "surface": "break_glass",
+    "tailnet": null,
+    "external_id": "local",
+    "verified": true,
+    "capability_ceiling": null
+  },
+  "session": {
+    "break_glass": true,
+    "expires_at": "2026-01-20T10:00:00Z"
+  },
+  "memberships": [],
+  "permissions": [
+    "platform.admin_jobs.view",
+    "platform.catalog.manage",
+    "platform.catalog.view",
+    "platform.projects.create",
+    "platform.projects.list_all",
+    "platform.usage.view",
+    "platform.users.view",
+    "session.view"
+  ],
+  "project_permissions": {}
+}

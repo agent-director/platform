@@ -1,0 +1,43 @@
+{
+  "items": [
+    {
+      "logical_model": "code-review",
+      "period": "month",
+      "currency": "USD",
+      "limit": null,
+      "spent": "3.75",
+      "source": "gateway",
+      "reconciled_at": null,
+      "thresholds": [],
+      "state": "unbudgeted"
+    },
+    {
+      "logical_model": "platform-default",
+      "period": "month",
+      "currency": "USD",
+      "limit": "200",
+      "spent": "61.204318",
+      "source": "gateway",
+      "reconciled_at": null,
+      "thresholds": [
+        {
+          "percent": 80,
+          "action": "deprioritize",
+          "crossed_at": null
+        },
+        {
+          "percent": 95,
+          "action": "divert",
+          "crossed_at": null
+        },
+        {
+          "percent": 100,
+          "action": "hard_stop",
+          "crossed_at": null
+        }
+      ],
+      "state": "ok"
+    }
+  ],
+  "next_cursor": null
+}

@@ -1,0 +1,4 @@
+{
+  "detail": "the request conflicts with the current state of the resource",
+  "code": "conflict"
+}

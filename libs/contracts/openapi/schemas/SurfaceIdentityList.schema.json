@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "IdentitySurface": {
+      "description": "Where an identity comes from.",
+      "enum": [
+        "tailscale",
+        "cli",
+        "acp",
+        "slack",
+        "break_glass"
+      ],
+      "title": "IdentitySurface",
+      "type": "string"
+    },
+    "SurfaceIdentity": {
+      "additionalProperties": false,
+      "description": "An account on some surface that maps to a user.\n\nVerification is an administrator's attestation that the account belongs to\nthe user, not cryptographic proof of control. An unverified identity can\nonly observe.",
+      "properties": {
+        "external_id": {
+          "description": "The id of the account on its surface. Never read it as a platform id, even when it looks like one.",
+          "title": "External Id",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^ident-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "surface": {
+          "$ref": "#/$defs/IdentitySurface"
+        },
+        "tailnet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tailnet of a Tailscale identity; null on any other surface.",
+          "title": "Tailnet"
+        },
+        "verified_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When an administrator attested the identity; null if unverified.",
+          "title": "Verified At"
+        }
+      },
+      "required": [
+        "id",
+        "surface",
+        "tailnet",
+        "external_id",
+        "verified_at"
+      ],
+      "title": "SurfaceIdentity",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Every identity of one user. The list is not paged.",
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/SurfaceIdentity"
+      },
+      "title": "Items",
+      "type": "array"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "SurfaceIdentityList",
+  "type": "object"
+}

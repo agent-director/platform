@@ -1,0 +1,17 @@
+{
+  "id": "job-aexample0000000000000002",
+  "kind": "import",
+  "state": "pending",
+  "requested_by": {
+    "id": "user-aexample0000000000000001",
+    "login": "alice@example.com",
+    "display_name": "Alice Example",
+    "platform_role": "admin"
+  },
+  "created_at": "2026-01-20T10:00:00Z",
+  "started_at": null,
+  "finished_at": null,
+  "expires_at": null,
+  "error": null,
+  "result": null
+}

@@ -1,0 +1,197 @@
+{
+  "$defs": {
+    "JsonValue": {}
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
+  "properties": {
+    "break_glass": {
+      "description": "Whether the grant concerns the break-glass user or identity.",
+      "title": "Break Glass",
+      "type": "boolean"
+    },
+    "credential_id": {
+      "anyOf": [
+        {
+          "pattern": "^cred-[a-z][a-z0-9]{23}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Credential Id"
+    },
+    "credential_ref": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The credential, as `<owner>/<slug>` or `<owner>/<project>/<slug>`.",
+      "title": "Credential Ref"
+    },
+    "identity": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The account that is linked to the user, as `<surface>:<id>`.",
+      "title": "Identity"
+    },
+    "login": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The user who gains access; null for a credential.",
+      "title": "Login"
+    },
+    "memberships": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Every membership the user has after the import, as `<owner>/<project>:<role>`; set for an identity.",
+      "title": "Memberships"
+    },
+    "project_owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The login of the owner of the project.",
+      "title": "Project Owner"
+    },
+    "project_slug": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Project Slug"
+    },
+    "role": {
+      "anyOf": [
+        {
+          "enum": [
+            "admin",
+            "operator",
+            "viewer"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The role granted on the platform or in the project. For an identity, the platform role of its user.",
+      "title": "Role"
+    },
+    "scope": {
+      "enum": [
+        "platform",
+        "project",
+        "identity",
+        "credential"
+      ],
+      "title": "Scope",
+      "type": "string"
+    },
+    "tailnet": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Tailnet"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Where the credential is sent: the endpoint of a model deployment, or the transport and configuration of an integration.",
+      "title": "Target"
+    },
+    "used_by": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The row that sends the credential somewhere, as `<table>:<key>`; null for the credential itself.",
+      "title": "Used By"
+    },
+    "verified": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Whether the bundle marks the identity as verified.",
+      "title": "Verified"
+    }
+  },
+  "required": [
+    "scope",
+    "login",
+    "role",
+    "project_owner",
+    "project_slug",
+    "identity",
+    "tailnet",
+    "verified",
+    "memberships",
+    "break_glass",
+    "credential_ref",
+    "credential_id",
+    "used_by",
+    "target"
+  ],
+  "title": "RoleGrant",
+  "type": "object"
+}

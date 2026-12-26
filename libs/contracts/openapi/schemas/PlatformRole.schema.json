@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+  "enum": [
+    "admin",
+    "operator",
+    "viewer"
+  ],
+  "title": "PlatformRole",
+  "type": "string"
+}

@@ -1,0 +1,27 @@
+{
+  "logical_model": "platform-default",
+  "period": "month",
+  "currency": "USD",
+  "limit": "200",
+  "spent": "191.02",
+  "source": "gateway",
+  "reconciled_at": null,
+  "thresholds": [
+    {
+      "percent": 80,
+      "action": "deprioritize",
+      "crossed_at": "2026-01-18T09:00:00Z"
+    },
+    {
+      "percent": 95,
+      "action": "divert",
+      "crossed_at": "2026-01-24T15:30:00Z"
+    },
+    {
+      "percent": 100,
+      "action": "hard_stop",
+      "crossed_at": null
+    }
+  ],
+  "state": "diverting"
+}

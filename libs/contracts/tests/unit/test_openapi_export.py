@@ -1,7 +1,7 @@
 """Tests for the OpenAPI assembler, the exporter and the committed snapshots."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Generic, Literal, TypeVar
@@ -22,8 +22,10 @@ from contracts.conventions import (
 from contracts.definitions import LogicalModelDefinition
 from contracts.export_api import (
     DOCUMENT_NAME,
+    EXAMPLES_INDEX_NAME,
     OPENAPI_DIR,
     SCHEMA_DIALECT,
+    example_files,
     main,
     render,
 )
@@ -32,7 +34,9 @@ from contracts.openapi import (
     SCHEMA_REF_PREFIX,
     ContractError,
     build_openapi,
+    example_is_exempt,
     map_references,
+    resolve_examples,
     schema_names,
 )
 
@@ -289,13 +293,27 @@ def test_the_manifest_document_describes_health() -> None:
     doc = build_openapi()
     assert doc["openapi"] == "3.1.0"
     assert doc["info"]["version"] == CONTRACT_VERSION
-    assert set(doc["paths"]) == {"/health"}
     health = doc["paths"]["/health"]["get"]
     assert health["operationId"] == "getHealth"
     assert health["tags"] == ["health"]
     assert health["x-auth"] == "public"
     assert "parameters" not in health
-    assert set(doc["components"]["schemas"]) == {"ApiHealthResponse"}
+    assert "ApiHealthResponse" in doc["components"]["schemas"]
+
+
+def _formats(node: object) -> set[str]:
+    if isinstance(node, dict):
+        own = {node["format"]} if isinstance(node.get("format"), str) else set()
+        return own.union(*(_formats(value) for value in node.values()))
+    if isinstance(node, list):
+        return set().union(*(_formats(value) for value in node))
+    return set()
+
+
+def test_no_uuid_in_manifest_document(throwaway: dict[str, Any]) -> None:
+    # Ids are prefixed text. The throwaway document proves that a UUID is found.
+    assert "uuid" in _formats(throwaway)
+    assert "uuid" not in _formats(build_openapi())
 
 
 def test_one_path_holds_every_method_of_its_routes() -> None:
@@ -323,6 +341,15 @@ def test_there_is_no_security_or_server_entry(throwaway: dict[str, Any]) -> None
     assert "servers" not in throwaway
     assert "securitySchemes" not in throwaway["components"]
     assert not any("security" in op for _, _, op in operations(throwaway))
+
+
+def test_the_description_says_that_responses_can_grow() -> None:
+    text = build_openapi([])["info"]["description"]
+    assert text.endswith(
+        "A response can gain optional fields within a major version, so a client "
+        "ignores fields that it does not know. `additionalProperties: false` on a "
+        "response describes this version only."
+    )
 
 
 def test_the_description_states_the_ingress_model(throwaway: dict[str, Any]) -> None:
@@ -659,6 +686,10 @@ def test_next_cursor_is_marked_and_nothing_else_is(throwaway: dict[str, Any]) ->
     assert marked == [("ItemPage", "next_cursor")]
     cursor = throwaway["components"]["schemas"]["ItemPage"]["properties"]["next_cursor"]
     assert cursor["x-cursor"] is True
+    assert cursor["description"] == (
+        "Pass it as `cursor`, with the same filters, to read the next page. Null on "
+        "the last page."
+    )
     assert "next_cursor" in throwaway["components"]["schemas"]["ItemPage"]["required"]
 
 
@@ -794,6 +825,165 @@ def test_schema_names_lists_the_components_a_value_refers_to() -> None:
     assert schema_names({"a": 1}) == set()
 
 
+# The example resolver
+
+
+RESOLVED_ROUTES = [
+    route(responses={200: Created, **errors(403, 404)}),
+    route(
+        method="POST",
+        operation_id="createThing",
+        domain="usage",
+        responses={201: Created, **errors(403)},
+    ),
+    route(
+        method="DELETE",
+        operation_id="deleteThing",
+        responses={204: None, **errors(403)},
+    ),
+    route(operation_id="download", responses={200: Binary}),
+]
+RESOLVED_FILES = [
+    "_errors/403.csrf_failed.json",
+    "_errors/403.json",
+    "_errors/404.json",
+    "catalog/listThings.200.json",
+    "usage/createThing.201.json",
+]
+RESOLVED: Mapping[str, Mapping[str, str]] = {
+    "listThings": {
+        "200": "examples/catalog/listThings.200.json",
+        "403": "examples/_errors/403.json",
+        "404": "examples/_errors/404.json",
+    },
+    "createThing": {
+        "201": "examples/usage/createThing.201.json",
+        "403": "examples/_errors/403.csrf_failed.json",
+    },
+    "deleteThing": {"403": "examples/_errors/403.csrf_failed.json"},
+    "download": {},
+}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_examples_resolve_to_route_files_and_shared_errors(reverse: bool) -> None:
+    files = sorted(RESOLVED_FILES, reverse=reverse)
+    assert resolve_examples(RESOLVED_ROUTES, iter(files)) == RESOLVED
+
+
+def test_a_route_file_replaces_the_shared_error() -> None:
+    index = resolve_examples(
+        [
+            route(responses={200: Created, **errors(403, 404)}),
+            route(operation_id="getThing", responses={200: Created, **errors(404)}),
+        ],
+        [
+            "_errors/403.json",
+            "_errors/404.json",
+            "catalog/getThing.200.json",
+            "catalog/listThings.200.json",
+            "catalog/listThings.404.json",
+        ],
+    )
+    assert index["listThings"]["404"] == "examples/catalog/listThings.404.json"
+    assert index["getThing"]["404"] == "examples/_errors/404.json"
+
+
+def test_variants_are_listed_next_to_the_primary_example() -> None:
+    index = resolve_examples(
+        [route(responses={200: Created, **errors(404)})],
+        [
+            "_errors/404.json",
+            "catalog/listThings.200.json",
+            "catalog/listThings.200.paged_2.json",
+            "catalog/listThings.404.archived.json",
+        ],
+    )
+    assert index == {
+        "listThings": {
+            "200": "examples/catalog/listThings.200.json",
+            "200.paged_2": "examples/catalog/listThings.200.paged_2.json",
+            "404": "examples/_errors/404.json",
+            "404.archived": "examples/catalog/listThings.404.archived.json",
+        }
+    }
+
+
+def test_responses_without_a_json_body_are_exempt() -> None:
+    assert example_is_exempt(None)
+    assert example_is_exempt(Binary)
+    assert not example_is_exempt(Created)
+    assert not example_is_exempt(ErrorResponse)
+
+
+@pytest.mark.parametrize(
+    ("missing", "expected"),
+    [
+        ("catalog/listThings.200.json", ["listThings 200"]),
+        ("_errors/404.json", ["listThings 404"]),
+        ("_errors/403.json", ["listThings 403"]),
+        ("_errors/403.csrf_failed.json", ["createThing 403", "deleteThing 403"]),
+    ],
+)
+def test_a_missing_example_names_the_operation_and_status(
+    missing: str, expected: list[str]
+) -> None:
+    files = [name for name in RESOLVED_FILES if name != missing]
+    with pytest.raises(ContractError) as caught:
+        resolve_examples(RESOLVED_ROUTES, files)
+    assert str(caught.value).splitlines() == [
+        f"missing example: {pair}" for pair in expected
+    ]
+
+
+def test_a_success_status_never_uses_a_shared_file() -> None:
+    with pytest.raises(ContractError) as caught:
+        resolve_examples([route(responses={200: Created})], ["_errors/200.json"])
+    assert str(caught.value).splitlines() == [
+        "missing example: listThings 200",
+        "orphan example: _errors/200.json",
+    ]
+
+
+@pytest.mark.parametrize(
+    "stray",
+    [
+        pytest.param("catalog/getThings.200.json", id="unknown-operation"),
+        pytest.param("usage/listThings.200.json", id="wrong-domain"),
+        pytest.param("catalog/listThings.409.json", id="undocumented-status"),
+        pytest.param("catalog/listThings.409.x.json", id="undocumented-variant"),
+        pytest.param("catalog/deleteThing.204.json", id="exempt-no-body"),
+        pytest.param("catalog/download.200.json", id="exempt-binary"),
+        pytest.param("catalog/download.200.part.json", id="exempt-binary-variant"),
+        pytest.param("catalog/listThings.json", id="no-status"),
+        pytest.param("catalog/listThings.200.Paged.json", id="variant-not-lowercase"),
+        pytest.param("catalog/listThings.200.a.b.json", id="two-variants"),
+        pytest.param("catalog/old/listThings.200.json", id="nested"),
+        pytest.param("listThings.200.json", id="no-domain"),
+        pytest.param("_errors/409.json", id="unused-shared-error"),
+        pytest.param("_errors/404.other.json", id="shared-variant"),
+    ],
+)
+def test_a_file_no_route_uses_is_an_orphan(stray: str) -> None:
+    with pytest.raises(ContractError) as caught:
+        resolve_examples(RESOLVED_ROUTES, [*RESOLVED_FILES, stray])
+    assert str(caught.value) == f"orphan example: {stray}"
+
+
+def test_every_example_problem_is_reported_in_order() -> None:
+    files = [*RESOLVED_FILES, "b/stray.json", "a/stray.json"]
+    files.remove("usage/createThing.201.json")
+    files.remove("catalog/listThings.200.json")
+    with pytest.raises(ContractError) as caught:
+        resolve_examples(RESOLVED_ROUTES, files)
+    assert str(caught.value).splitlines() == [
+        "missing example: createThing 201",
+        "missing example: listThings 200",
+        "orphan example: a/stray.json",
+        "orphan example: b/stray.json",
+    ]
+
+
 # The exporter
 
 
@@ -806,7 +996,10 @@ def _listing(directory: Path) -> dict[str, bytes]:
 
 
 def _committed() -> dict[str, bytes]:
-    files = {DOCUMENT_NAME: (OPENAPI_DIR / DOCUMENT_NAME).read_bytes()}
+    files = {
+        name: (OPENAPI_DIR / name).read_bytes()
+        for name in (DOCUMENT_NAME, EXAMPLES_INDEX_NAME)
+    }
     for path in (OPENAPI_DIR / "schemas").glob("*.schema.json"):
         files[f"schemas/{path.name}"] = path.read_bytes()
     return files
@@ -842,7 +1035,9 @@ def test_render_is_deterministic_and_canonical() -> None:
         assert not text.endswith("\n\n")
         assert "\r" not in text
         assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
-        assert name == DOCUMENT_NAME or name.startswith("schemas/")
+        assert name in (DOCUMENT_NAME, EXAMPLES_INDEX_NAME) or name.startswith(
+            "schemas/"
+        )
 
 
 def test_check_mode_exit_codes(
@@ -879,6 +1074,46 @@ def test_check_mode_reports_a_changed_file_and_writes_nothing(
     assert any(line.startswith("-") and "3.0.0" in line for line in out.splitlines())
     assert any(line.startswith("+") and "3.1.0" in line for line in out.splitlines())
     assert _listing(tmp_path) == before
+
+
+def test_check_mode_reports_a_changed_example_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main([], out_dir=tmp_path)
+    capsys.readouterr()
+    index = tmp_path / EXAMPLES_INDEX_NAME
+    index.write_bytes(index.read_bytes().replace(b"getHealth.200", b"getHealth.201"))
+    assert main(["--check"], out_dir=tmp_path) == 1
+    out = capsys.readouterr().out
+    assert f"b/{EXAMPLES_INDEX_NAME}" in out
+    assert DOCUMENT_NAME not in out
+
+
+def test_every_file_below_the_examples_is_listed_except_hidden_ones(
+    tmp_path: Path,
+) -> None:
+    listed = ["a.yaml", "identity/a.json", "identity/a.json.bak", "identity/b.JSON"]
+    for name in [*listed, ".DS_Store", "identity/.a.json.swp"]:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("{}\n")
+    assert example_files(tmp_path) == listed
+
+
+@pytest.mark.parametrize("suffix", [".yaml", ".JSON", ".json.bak"])
+def test_a_misnamed_example_is_an_orphan(suffix: str) -> None:
+    stray = f"catalog/listThings.200.old{suffix}"
+    with pytest.raises(ContractError) as caught:
+        resolve_examples(RESOLVED_ROUTES, [*RESOLVED_FILES, stray])
+    assert str(caught.value) == f"orphan example: {stray}"
+
+
+def test_an_example_problem_stops_the_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(export_api, "example_files", lambda: ["health/stray.json"])
+    with pytest.raises(ContractError, match="orphan example: health/stray.json"):
+        main([], out_dir=tmp_path)
+    assert _listing(tmp_path) == {}
 
 
 def test_a_non_finite_number_is_not_exported(

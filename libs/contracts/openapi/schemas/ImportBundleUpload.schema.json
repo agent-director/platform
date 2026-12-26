@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The form to upload a bundle with.",
+  "properties": {
+    "bundle": {
+      "description": "The signed bundle, at most 67108864 bytes.",
+      "format": "binary",
+      "title": "Bundle",
+      "type": "string"
+    }
+  },
+  "required": [
+    "bundle"
+  ],
+  "title": "ImportBundleUpload",
+  "type": "object"
+}

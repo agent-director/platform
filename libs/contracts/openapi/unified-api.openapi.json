@@ -1,6 +1,216 @@
 {
   "components": {
     "schemas": {
+      "AdminJob": {
+        "additionalProperties": false,
+        "description": "An export or import job.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdminJobError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set exactly when the state is `failed`."
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the file of an export is deleted, 24 hours after the request, whatever the state of the job; null for an import.",
+            "title": "Expires At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set once the job has succeeded, failed or been cancelled. An expired export keeps it.",
+            "title": "Finished At"
+          },
+          "id": {
+            "pattern": "^job-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AdminJobKind"
+          },
+          "requested_by": {
+            "$ref": "#/components/schemas/UserSummary"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "export": "#/components/schemas/ExportResult",
+                    "import": "#/components/schemas/ImportResult"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ExportResult"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ImportResult"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set exactly when the state is `succeeded`. An export loses it when it expires.",
+            "title": "Result"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a job that has not started or never did.",
+            "title": "Started At"
+          },
+          "state": {
+            "$ref": "#/components/schemas/AdminJobState"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "requested_by",
+          "created_at",
+          "started_at",
+          "finished_at",
+          "expires_at",
+          "error",
+          "result"
+        ],
+        "title": "AdminJob",
+        "type": "object"
+      },
+      "AdminJobError": {
+        "additionalProperties": false,
+        "description": "Why a job failed.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/AdminJobErrorCode",
+            "description": "The reason. Clients branch on this value."
+          },
+          "message": {
+            "description": "A fixed text for the code. It holds no path, SQL or value of the bundle.",
+            "maxLength": 500,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "AdminJobError",
+        "type": "object"
+      },
+      "AdminJobErrorCode": {
+        "description": "The reason a job failed.\n\n`bundle_invalid` covers every refusal of the importer that has no code of its\nown. Some of them depend on the database, so a dry run cannot foresee them.",
+        "enum": [
+          "signature_invalid",
+          "signature_absent",
+          "revision_mismatch",
+          "role_grants_refused",
+          "role_grants_changed",
+          "conflict",
+          "bundle_missing",
+          "bundle_invalid",
+          "bundle_hash_mismatch",
+          "bundle_too_large",
+          "timeout",
+          "internal"
+        ],
+        "title": "AdminJobErrorCode",
+        "type": "string"
+      },
+      "AdminJobKind": {
+        "description": "What a job does.",
+        "enum": [
+          "export",
+          "import"
+        ],
+        "title": "AdminJobKind",
+        "type": "string"
+      },
+      "AdminJobList": {
+        "additionalProperties": false,
+        "description": "One page of jobs.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AdminJob"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "AdminJobList",
+        "type": "object"
+      },
+      "AdminJobState": {
+        "description": "How far a job is.\n\n`expired` is an export whose file can no longer be downloaded.",
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled",
+          "expired"
+        ],
+        "title": "AdminJobState",
+        "type": "string"
+      },
       "ApiHealthResponse": {
         "additionalProperties": false,
         "description": "The response of the health check.",
@@ -16,16 +226,5685 @@
         ],
         "title": "ApiHealthResponse",
         "type": "object"
+      },
+      "BudgetStatus": {
+        "additionalProperties": false,
+        "description": "How much of its budget a logical model has spent.",
+        "properties": {
+          "currency": {
+            "const": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the model has no budget.",
+            "title": "Limit"
+          },
+          "logical_model": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Logical Model",
+            "type": "string"
+          },
+          "period": {
+            "const": "month",
+            "title": "Period",
+            "type": "string"
+          },
+          "reconciled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When `spent` was last compared with the provider's billing; null if never.",
+            "title": "Reconciled At"
+          },
+          "source": {
+            "description": "Whether the gateway or the provider's billing counted `spent`.",
+            "enum": [
+              "gateway",
+              "external"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "spent": {
+            "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+            "title": "Spent",
+            "type": "string"
+          },
+          "state": {
+            "description": "`unbudgeted` exactly when `limit` is null.",
+            "enum": [
+              "unbudgeted",
+              "ok",
+              "pressure",
+              "diverting",
+              "stopped"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "thresholds": {
+            "description": "Empty when the model has no budget.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetThreshold"
+            },
+            "title": "Thresholds",
+            "type": "array"
+          }
+        },
+        "required": [
+          "logical_model",
+          "period",
+          "currency",
+          "limit",
+          "spent",
+          "source",
+          "reconciled_at",
+          "thresholds",
+          "state"
+        ],
+        "title": "BudgetStatus",
+        "type": "object"
+      },
+      "BudgetStatusList": {
+        "additionalProperties": false,
+        "description": "One page of budgets.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetStatus"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "BudgetStatusList",
+        "type": "object"
+      },
+      "BudgetThreshold": {
+        "additionalProperties": false,
+        "description": "What happens when spending reaches a share of the limit.",
+        "properties": {
+          "action": {
+            "enum": [
+              "deprioritize",
+              "divert",
+              "hard_stop"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "crossed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When spending reached it in this period; null if it has not.",
+            "title": "Crossed At"
+          },
+          "percent": {
+            "description": "The share of the limit.",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Percent",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "percent",
+          "action",
+          "crossed_at"
+        ],
+        "title": "BudgetThreshold",
+        "type": "object"
+      },
+      "CapabilityCeiling": {
+        "additionalProperties": false,
+        "description": "The highest roles that the caller's Tailscale capability lets them use.\n\nA role above the ceiling counts as the ceiling for as long as the request\ncomes from that device. The stored role does not change.",
+        "properties": {
+          "max_platform_role": {
+            "$ref": "#/components/schemas/PlatformRole"
+          },
+          "max_project_role": {
+            "$ref": "#/components/schemas/ProjectRole"
+          }
+        },
+        "required": [
+          "max_platform_role",
+          "max_project_role"
+        ],
+        "title": "CapabilityCeiling",
+        "type": "object"
+      },
+      "CostPoint": {
+        "additionalProperties": false,
+        "description": "The requests of one stretch of time.",
+        "properties": {
+          "bucket_start": {
+            "format": "date-time",
+            "title": "Bucket Start",
+            "type": "string"
+          },
+          "cost": {
+            "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+            "title": "Cost",
+            "type": "string"
+          },
+          "errors": {
+            "minimum": 0,
+            "title": "Errors",
+            "type": "integer"
+          },
+          "fallbacks": {
+            "description": "How often another deployment took over after a failure.",
+            "minimum": 0,
+            "title": "Fallbacks",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "minimum": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "minimum": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "minimum": 0,
+            "title": "Requests",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bucket_start",
+          "cost",
+          "input_tokens",
+          "output_tokens",
+          "requests",
+          "errors",
+          "fallbacks"
+        ],
+        "title": "CostPoint",
+        "type": "object"
+      },
+      "CostSeries": {
+        "additionalProperties": false,
+        "description": "The costs of one group over time.",
+        "properties": {
+          "group": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The value of each `group_by` dimension: an id for `project`, `user` and `run`, a slug for `logical_model`, a label for `deployment`. A dimension that the requests do not carry is left out.",
+            "propertyNames": {
+              "$ref": "#/components/schemas/UsageDimension"
+            },
+            "title": "Group",
+            "type": "object"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/CostPoint"
+            },
+            "title": "Points",
+            "type": "array"
+          }
+        },
+        "required": [
+          "group",
+          "points"
+        ],
+        "title": "CostSeries",
+        "type": "object"
+      },
+      "ErrorCode": {
+        "description": "The reason an error response was returned.\n\nA client branches on the code to tell causes apart that share a status, such\nas a missing permission, an unregistered identity and a failed CSRF check.\nEach code always comes with the same HTTP status.",
+        "enum": [
+          "bad_request",
+          "unauthenticated",
+          "identity_not_registered",
+          "forbidden",
+          "csrf_failed",
+          "not_found",
+          "conflict",
+          "gone",
+          "payload_too_large",
+          "unsupported_media_type",
+          "validation_failed",
+          "login_reserved",
+          "rate_limited",
+          "not_implemented",
+          "unavailable"
+        ],
+        "title": "ErrorCode",
+        "type": "string"
+      },
+      "ErrorResponse": {
+        "additionalProperties": false,
+        "description": "The body of every non-2xx response.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "The reason for the error. Clients branch on this value."
+          },
+          "detail": {
+            "description": "A short explanation for the person using the client. It never echoes request headers or upstream response bodies, and never holds a submitted field value. A mapping key from the request can appear in it, so it is not trusted text for logs.",
+            "maxLength": 500,
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail",
+          "code"
+        ],
+        "title": "ErrorResponse",
+        "type": "object"
+      },
+      "ExportRequestCreate": {
+        "additionalProperties": false,
+        "description": "An export to start.\n\nThe result is encrypted to `recipient`, so only the holder of the matching\nprivate key can read it. Generate the key pair on the client and never send\nthe private key.",
+        "properties": {
+          "project_slug": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Export only this project. Left out or null: every project.",
+            "title": "Project Slug"
+          },
+          "recipient": {
+            "description": "The age X25519 public key to encrypt to, as `age-keygen -pq=false` writes it. Its checksum is checked. Post-quantum keys are not supported.",
+            "pattern": "^age1[02-9ac-hj-np-z]{58}$",
+            "title": "Recipient",
+            "type": "string"
+          },
+          "scope": {
+            "const": "definitions",
+            "default": "definitions",
+            "description": "What to export. Records, such as runs, cannot be exported here.",
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "ExportRequestCreate",
+        "type": "object"
+      },
+      "ExportResult": {
+        "additionalProperties": false,
+        "description": "What an export produced.",
+        "properties": {
+          "download_path": {
+            "description": "The path of this API that returns the encrypted file.",
+            "pattern": "^/api/admin/jobs/job-[a-z][a-z0-9]{23}/download$",
+            "title": "Download Path",
+            "type": "string"
+          },
+          "kind": {
+            "const": "export",
+            "title": "Kind",
+            "type": "string"
+          },
+          "sha256": {
+            "description": "The SHA-256 of the encrypted file.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "The size of the encrypted file.",
+            "maximum": 67108864,
+            "minimum": 1,
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "sha256",
+          "size_bytes",
+          "download_path"
+        ],
+        "title": "ExportResult",
+        "type": "object"
+      },
+      "Granularity": {
+        "description": "The length of time that one point of a series covers.",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month"
+        ],
+        "title": "Granularity",
+        "type": "string"
+      },
+      "IdentityContext": {
+        "additionalProperties": false,
+        "description": "The identity that a request was made with.",
+        "properties": {
+          "capability_ceiling": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapabilityCeiling"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set for a Tailscale identity; null on any other surface."
+          },
+          "external_id": {
+            "description": "The id of the account on its surface. Never read it as a platform id, even when it looks like one.",
+            "title": "External Id",
+            "type": "string"
+          },
+          "surface": {
+            "$ref": "#/components/schemas/IdentitySurface"
+          },
+          "tailnet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tailnet of a Tailscale identity; null on any other surface.",
+            "title": "Tailnet"
+          },
+          "verified": {
+            "description": "An unverified identity can only observe.",
+            "title": "Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "surface",
+          "tailnet",
+          "external_id",
+          "verified",
+          "capability_ceiling"
+        ],
+        "title": "IdentityContext",
+        "type": "object"
+      },
+      "IdentitySurface": {
+        "description": "Where an identity comes from.",
+        "enum": [
+          "tailscale",
+          "cli",
+          "acp",
+          "slack",
+          "break_glass"
+        ],
+        "title": "IdentitySurface",
+        "type": "string"
+      },
+      "ImportBundleUpload": {
+        "additionalProperties": false,
+        "description": "The form to upload a bundle with.",
+        "properties": {
+          "bundle": {
+            "description": "The signed bundle, at most 67108864 bytes.",
+            "format": "binary",
+            "title": "Bundle",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle"
+        ],
+        "title": "ImportBundleUpload",
+        "type": "object"
+      },
+      "ImportBundleUploaded": {
+        "additionalProperties": false,
+        "description": "A stored bundle, ready to be imported.",
+        "properties": {
+          "bundle_id": {
+            "pattern": "^bundle-[a-z][a-z0-9]{23}$",
+            "title": "Bundle Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the bundle is deleted, one hour after the upload.",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "sha256": {
+            "description": "The SHA-256 of the received bytes.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "maximum": 67108864,
+            "minimum": 1,
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bundle_id",
+          "sha256",
+          "size_bytes",
+          "expires_at"
+        ],
+        "title": "ImportBundleUploaded",
+        "type": "object"
+      },
+      "ImportCount": {
+        "additionalProperties": false,
+        "description": "How many rows of one kind a bundle holds.",
+        "properties": {
+          "count": {
+            "minimum": 0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "count"
+        ],
+        "title": "ImportCount",
+        "type": "object"
+      },
+      "ImportRequestCreate": {
+        "additionalProperties": false,
+        "description": "An import to start.\n\nRun a dry run first, review its result, then send the request again with\n`apply`.",
+        "properties": {
+          "allow_role_grants": {
+            "default": false,
+            "description": "Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
+            "title": "Allow Role Grants",
+            "type": "boolean"
+          },
+          "apply": {
+            "default": false,
+            "description": "Write the changes. False: a dry run, which only reports them.",
+            "title": "Apply",
+            "type": "boolean"
+          },
+          "bundle_id": {
+            "pattern": "^bundle-[a-z][a-z0-9]{23}$",
+            "title": "Bundle Id",
+            "type": "string"
+          },
+          "expected_role_grants_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The `role_grants_sha256` of a dry run of the same bundle, so that only reviewed grants are applied. Required when `apply` and `allow_role_grants` are both true.",
+            "title": "Expected Role Grants Sha256"
+          },
+          "expected_sha256": {
+            "description": "The SHA-256 of the bundle to import. It must equal the one of the upload, which binds the request to that exact content.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Expected Sha256",
+            "type": "string"
+          },
+          "merge": {
+            "description": "Add to a database that already holds data. False is meant for an empty database; any other refuses it.",
+            "title": "Merge",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bundle_id",
+          "expected_sha256",
+          "merge"
+        ],
+        "title": "ImportRequestCreate",
+        "type": "object",
+        "x-constraints": [
+          "expected_role_grants_sha256 is required when apply and allow_role_grants are both true"
+        ]
+      },
+      "ImportResult": {
+        "additionalProperties": false,
+        "description": "What an import did or, for a dry run, would do.",
+        "properties": {
+          "applied": {
+            "description": "False for a dry run, which writes nothing.",
+            "title": "Applied",
+            "type": "boolean"
+          },
+          "conflicts": {
+            "description": "Where the bundle collides with the database, as text to show. The entries have no fixed format or order. At most 200 are listed. An empty list does not mean that the bundle can be applied: see `signature`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "conflicts_total": {
+            "description": "The number of conflicts, which is more than `conflicts` lists when there are over 200.",
+            "minimum": 0,
+            "title": "Conflicts Total",
+            "type": "integer"
+          },
+          "counts": {
+            "description": "The number of rows in the bundle for each kind, sorted by `kind`.",
+            "items": {
+              "$ref": "#/components/schemas/ImportCount"
+            },
+            "title": "Counts",
+            "type": "array"
+          },
+          "kind": {
+            "const": "import",
+            "title": "Kind",
+            "type": "string"
+          },
+          "role_grants": {
+            "description": "Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; and a row that adds or uses a credential. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.",
+            "items": {
+              "$ref": "#/components/schemas/RoleGrant"
+            },
+            "title": "Role Grants",
+            "type": "array"
+          },
+          "role_grants_sha256": {
+            "description": "Identifies the list of grants. Send it as `expected_role_grants_sha256` to apply exactly these grants.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Role Grants Sha256",
+            "type": "string"
+          },
+          "signature": {
+            "description": "Only a bundle with a `valid` signature can be applied. A dry run reports the other two values without failing.",
+            "enum": [
+              "valid",
+              "absent",
+              "invalid"
+            ],
+            "title": "Signature",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "signature",
+          "applied",
+          "counts",
+          "conflicts",
+          "conflicts_total",
+          "role_grants",
+          "role_grants_sha256"
+        ],
+        "title": "ImportResult",
+        "type": "object"
+      },
+      "JsonValue": {},
+      "MeResponse": {
+        "additionalProperties": false,
+        "description": "The caller: who they are, how they signed in and what they may do.\n\n`permissions` and `project_permissions` take the capability ceiling, the\nverification and the kind of session into account. The roles in `user` and\n`memberships` are the stored ones and do not.",
+        "properties": {
+          "identity": {
+            "$ref": "#/components/schemas/IdentityContext"
+          },
+          "memberships": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMembership"
+            },
+            "title": "Memberships",
+            "type": "array"
+          },
+          "permissions": {
+            "description": "What the caller may do outside projects, sorted.",
+            "items": {
+              "$ref": "#/components/schemas/Permission"
+            },
+            "title": "Permissions",
+            "type": "array"
+          },
+          "project_permissions": {
+            "description": "What the caller may do inside each project they are a member of, by project id. Each list is sorted and does not repeat `permissions`.",
+            "patternProperties": {
+              "^project-[a-z][a-z0-9]{23}$": {
+                "items": {
+                  "$ref": "#/components/schemas/Permission"
+                },
+                "type": "array"
+              }
+            },
+            "title": "Project Permissions",
+            "type": "object"
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionInfo"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserSummary"
+          }
+        },
+        "required": [
+          "user",
+          "identity",
+          "session",
+          "memberships",
+          "permissions",
+          "project_permissions"
+        ],
+        "title": "MeResponse",
+        "type": "object"
+      },
+      "Permission": {
+        "description": "One thing a caller may do.\n\n`platform.*` and `session.view` come from the platform role. `project.*` and\n`approvals.decide` come from the role in that project, so holding a platform\nrole never grants them.",
+        "enum": [
+          "session.view",
+          "platform.users.view",
+          "platform.users.manage",
+          "platform.memberships.manage",
+          "platform.projects.list_all",
+          "platform.projects.create",
+          "platform.catalog.view",
+          "platform.catalog.manage",
+          "platform.usage.view",
+          "platform.admin_jobs.view",
+          "platform.admin_jobs.manage",
+          "platform.legacy_config.manage",
+          "project.view",
+          "project.operate",
+          "project.usage.view",
+          "project.members.manage",
+          "project.manage",
+          "approvals.decide"
+        ],
+        "title": "Permission",
+        "type": "string"
+      },
+      "PlatformRole": {
+        "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
+        "enum": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "title": "PlatformRole",
+        "type": "string"
+      },
+      "ProjectCreate": {
+        "additionalProperties": false,
+        "description": "A project to create. It starts without members.",
+        "properties": {
+          "goals": {
+            "anyOf": [
+              {
+                "maxLength": 10000,
+                "pattern": "^[^\\x00]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Goals"
+          },
+          "name": {
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "name"
+        ],
+        "title": "ProjectCreate",
+        "type": "object"
+      },
+      "ProjectInvitation": {
+        "additionalProperties": false,
+        "description": "An open invitation of the caller to a project.\n\nThe project and the caller identify it, so it has no id of its own.",
+        "properties": {
+          "expires_at": {
+            "description": "When the invitation can no longer be accepted, after 7 days.",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "invited_at": {
+            "format": "date-time",
+            "title": "Invited At",
+            "type": "string"
+          },
+          "invited_by": {
+            "description": "The login of the person who invited.",
+            "title": "Invited By",
+            "type": "string"
+          },
+          "project_id": {
+            "pattern": "^project-[a-z][a-z0-9]{23}$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "project_slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The role the caller gets by accepting."
+          }
+        },
+        "required": [
+          "project_id",
+          "project_slug",
+          "project_name",
+          "role",
+          "invited_by",
+          "invited_at",
+          "expires_at"
+        ],
+        "title": "ProjectInvitation",
+        "type": "object"
+      },
+      "ProjectInvitationCreate": {
+        "additionalProperties": false,
+        "description": "A person to invite to a project.\n\nThe response never tells whether the login belongs to a user.",
+        "properties": {
+          "login": {
+            "description": "The login of the person. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+            "maxLength": 320,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "title": "Login",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The role the person gets if they accept the invitation."
+          }
+        },
+        "required": [
+          "login",
+          "role"
+        ],
+        "title": "ProjectInvitationCreate",
+        "type": "object"
+      },
+      "ProjectInvitationList": {
+        "additionalProperties": false,
+        "description": "One page of the caller's open invitations.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectInvitation"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ProjectInvitationList",
+        "type": "object"
+      },
+      "ProjectInvitationWithdraw": {
+        "additionalProperties": false,
+        "description": "The person whose open invitation to a project is withdrawn.\n\nThe response never tells whether there was one.",
+        "properties": {
+          "login": {
+            "description": "The login that was invited. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+            "maxLength": 320,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "login"
+        ],
+        "title": "ProjectInvitationWithdraw",
+        "type": "object"
+      },
+      "ProjectList": {
+        "additionalProperties": false,
+        "description": "One page of projects.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ProjectList",
+        "type": "object"
+      },
+      "ProjectMember": {
+        "additionalProperties": false,
+        "description": "A user's membership of a project.",
+        "properties": {
+          "added_at": {
+            "format": "date-time",
+            "title": "Added At",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The stored role in the project, for display."
+          },
+          "user": {
+            "$ref": "#/components/schemas/ProjectMemberUser"
+          }
+        },
+        "required": [
+          "user",
+          "role",
+          "added_at"
+        ],
+        "title": "ProjectMember",
+        "type": "object"
+      },
+      "ProjectMemberList": {
+        "additionalProperties": false,
+        "description": "One page of a project's members.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMember"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "ProjectMemberList",
+        "type": "object"
+      },
+      "ProjectMemberUpsert": {
+        "additionalProperties": false,
+        "description": "The role to give a user in a project, whether or not they are a member.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "ProjectMemberUpsert",
+        "type": "object"
+      },
+      "ProjectMemberUser": {
+        "additionalProperties": false,
+        "description": "A user as the members of a project see them, without their platform role.",
+        "properties": {
+          "display_name": {
+            "description": "The name to show. It can be empty.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^user-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login",
+          "display_name"
+        ],
+        "title": "ProjectMemberUser",
+        "type": "object"
+      },
+      "ProjectMembership": {
+        "additionalProperties": false,
+        "description": "A project the caller is a member of.",
+        "properties": {
+          "project_id": {
+            "pattern": "^project-[a-z][a-z0-9]{23}$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "project_slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "The stored role in the project, for display. `project_permissions` decides what the caller may do."
+          }
+        },
+        "required": [
+          "project_id",
+          "project_slug",
+          "project_name",
+          "role"
+        ],
+        "title": "ProjectMembership",
+        "type": "object"
+      },
+      "ProjectRole": {
+        "description": "A user's role in one project.",
+        "enum": [
+          "admin",
+          "member",
+          "observer"
+        ],
+        "title": "ProjectRole",
+        "type": "string"
+      },
+      "ProjectState": {
+        "description": "Whether a project is in use.",
+        "enum": [
+          "active",
+          "archived"
+        ],
+        "title": "ProjectState",
+        "type": "string"
+      },
+      "ProjectSummary": {
+        "additionalProperties": false,
+        "description": "A project.",
+        "properties": {
+          "goals": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when none are set, and always when `my_role` is null.",
+            "title": "Goals"
+          },
+          "id": {
+            "pattern": "^project-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "my_role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectRole"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's stored role, for display; null when they are not a member. `project_permissions` of the session decides what they may do."
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Slug",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProjectState"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "state",
+          "goals",
+          "my_role"
+        ],
+        "title": "ProjectSummary",
+        "type": "object"
+      },
+      "ProjectUpdate": {
+        "additionalProperties": false,
+        "description": "Changes to a project. A field that is left out keeps its value.",
+        "properties": {
+          "goals": {
+            "anyOf": [
+              {
+                "maxLength": 10000,
+                "pattern": "^[^\\x00]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The goals of the project. Null removes them.",
+            "title": "Goals"
+          },
+          "name": {
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "title": "ProjectUpdate",
+        "type": "object"
+      },
+      "QuotaHeadroom": {
+        "additionalProperties": false,
+        "description": "How much a provider still allows for one deployment of a logical model.",
+        "properties": {
+          "deployment_position": {
+            "description": "The place of the deployment in the model's list, from 0.",
+            "minimum": 0,
+            "title": "Deployment Position",
+            "type": "integer"
+          },
+          "logical_model": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Logical Model",
+            "type": "string"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "remaining_requests": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null if unknown.",
+            "title": "Remaining Requests"
+          },
+          "remaining_tokens": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null if unknown.",
+            "title": "Remaining Tokens"
+          },
+          "resets_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the provider's quota starts anew; null if unknown.",
+            "title": "Resets At"
+          },
+          "source": {
+            "enum": [
+              "provider_headers",
+              "external_api",
+              "unknown"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logical_model",
+          "deployment_position",
+          "provider",
+          "remaining_requests",
+          "remaining_tokens",
+          "resets_at",
+          "source"
+        ],
+        "title": "QuotaHeadroom",
+        "type": "object"
+      },
+      "QuotaHeadroomList": {
+        "additionalProperties": false,
+        "description": "The quota of every deployment of one logical model. The list is not paged.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QuotaHeadroom"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "QuotaHeadroomList",
+        "type": "object"
+      },
+      "RoleGrant": {
+        "additionalProperties": false,
+        "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
+        "properties": {
+          "break_glass": {
+            "description": "Whether the grant concerns the break-glass user or identity.",
+            "title": "Break Glass",
+            "type": "boolean"
+          },
+          "credential_id": {
+            "anyOf": [
+              {
+                "pattern": "^cred-[a-z][a-z0-9]{23}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Id"
+          },
+          "credential_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The credential, as `<owner>/<slug>` or `<owner>/<project>/<slug>`.",
+            "title": "Credential Ref"
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The account that is linked to the user, as `<surface>:<id>`.",
+            "title": "Identity"
+          },
+          "login": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The user who gains access; null for a credential.",
+            "title": "Login"
+          },
+          "memberships": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Every membership the user has after the import, as `<owner>/<project>:<role>`; set for an identity.",
+            "title": "Memberships"
+          },
+          "project_owner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The login of the owner of the project.",
+            "title": "Project Owner"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "admin",
+                  "operator",
+                  "viewer"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The role granted on the platform or in the project. For an identity, the platform role of its user.",
+            "title": "Role"
+          },
+          "scope": {
+            "enum": [
+              "platform",
+              "project",
+              "identity",
+              "credential"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "tailnet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tailnet"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the credential is sent: the endpoint of a model deployment, or the transport and configuration of an integration.",
+            "title": "Target"
+          },
+          "used_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The row that sends the credential somewhere, as `<table>:<key>`; null for the credential itself.",
+            "title": "Used By"
+          },
+          "verified": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the bundle marks the identity as verified.",
+            "title": "Verified"
+          }
+        },
+        "required": [
+          "scope",
+          "login",
+          "role",
+          "project_owner",
+          "project_slug",
+          "identity",
+          "tailnet",
+          "verified",
+          "memberships",
+          "break_glass",
+          "credential_ref",
+          "credential_id",
+          "used_by",
+          "target"
+        ],
+        "title": "RoleGrant",
+        "type": "object"
+      },
+      "SessionInfo": {
+        "additionalProperties": false,
+        "description": "The session that a request belongs to.",
+        "properties": {
+          "break_glass": {
+            "description": "True for an emergency session, which cannot change who has access.",
+            "title": "Break Glass",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the session ends; null when it has no end of its own.",
+            "title": "Expires At"
+          }
+        },
+        "required": [
+          "break_glass",
+          "expires_at"
+        ],
+        "title": "SessionInfo",
+        "type": "object"
+      },
+      "SurfaceIdentity": {
+        "additionalProperties": false,
+        "description": "An account on some surface that maps to a user.\n\nVerification is an administrator's attestation that the account belongs to\nthe user, not cryptographic proof of control. An unverified identity can\nonly observe.",
+        "properties": {
+          "external_id": {
+            "description": "The id of the account on its surface. Never read it as a platform id, even when it looks like one.",
+            "title": "External Id",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^ident-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "surface": {
+            "$ref": "#/components/schemas/IdentitySurface"
+          },
+          "tailnet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tailnet of a Tailscale identity; null on any other surface.",
+            "title": "Tailnet"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When an administrator attested the identity; null if unverified.",
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "id",
+          "surface",
+          "tailnet",
+          "external_id",
+          "verified_at"
+        ],
+        "title": "SurfaceIdentity",
+        "type": "object"
+      },
+      "SurfaceIdentityLink": {
+        "additionalProperties": false,
+        "description": "An account to link to a user.\n\nOnly an administrator links identities. The new identity is unverified.",
+        "properties": {
+          "external_id": {
+            "description": "The id of the account on its surface. Whitespace at the ends is removed, and for `cli` the id is lowercased. It holds no control or invisible character.",
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u212a]+$",
+            "title": "External Id",
+            "type": "string"
+          },
+          "surface": {
+            "enum": [
+              "cli",
+              "acp",
+              "slack"
+            ],
+            "title": "Surface",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface",
+          "external_id"
+        ],
+        "title": "SurfaceIdentityLink",
+        "type": "object"
+      },
+      "SurfaceIdentityList": {
+        "additionalProperties": false,
+        "description": "Every identity of one user. The list is not paged.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SurfaceIdentity"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "SurfaceIdentityList",
+        "type": "object"
+      },
+      "UsageDimension": {
+        "description": "What costs can be grouped by.\n\n`project` and `user` come from requests that people make, and `run` from\nrequests of workloads. A group leaves out a dimension that its requests do not\ncarry, so grouping by `project` does not assign the cost of a workload to a\nproject. `deployment` is a label made of the provider and the model, not an id.",
+        "enum": [
+          "project",
+          "logical_model",
+          "deployment",
+          "user",
+          "run"
+        ],
+        "title": "UsageDimension",
+        "type": "string"
+      },
+      "UsageQueryEcho": {
+        "additionalProperties": false,
+        "description": "The query that a response answers.",
+        "properties": {
+          "granularity": {
+            "$ref": "#/components/schemas/Granularity"
+          },
+          "group_by": {
+            "items": {
+              "$ref": "#/components/schemas/UsageDimension"
+            },
+            "title": "Group By",
+            "type": "array"
+          },
+          "logical_model": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logical Model"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "pattern": "^project-[a-z][a-z0-9]{23}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project the costs are limited to; null for every project.",
+            "title": "Project Id"
+          },
+          "range_end": {
+            "format": "date-time",
+            "title": "Range End",
+            "type": "string"
+          },
+          "range_start": {
+            "format": "date-time",
+            "title": "Range Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "range_start",
+          "range_end",
+          "granularity",
+          "group_by",
+          "logical_model",
+          "project_id"
+        ],
+        "title": "UsageQueryEcho",
+        "type": "object"
+      },
+      "UsageResponse": {
+        "additionalProperties": false,
+        "description": "What model calls cost in a range of time.",
+        "properties": {
+          "as_of": {
+            "description": "The time up to which costs are counted.",
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "currency": {
+            "const": "USD",
+            "title": "Currency",
+            "type": "string"
+          },
+          "query": {
+            "$ref": "#/components/schemas/UsageQueryEcho"
+          },
+          "series": {
+            "description": "At most 50,000 points in total, over all series.",
+            "items": {
+              "$ref": "#/components/schemas/CostSeries"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "source": {
+            "description": "Where the costs come from: the gateway's own count, the provider's billing, or some of each.",
+            "enum": [
+              "gateway",
+              "external_reconciled",
+              "mixed"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "currency",
+          "source",
+          "as_of",
+          "series"
+        ],
+        "title": "UsageResponse",
+        "type": "object"
+      },
+      "UserAdminView": {
+        "additionalProperties": false,
+        "description": "A user as an administrator sees them.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "The name to show. It can be empty.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^user-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "identities": {
+            "items": {
+              "$ref": "#/components/schemas/SurfaceIdentity"
+            },
+            "title": "Identities",
+            "type": "array"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          },
+          "platform_role": {
+            "$ref": "#/components/schemas/PlatformRole",
+            "description": "The stored platform role, for display."
+          }
+        },
+        "required": [
+          "id",
+          "login",
+          "display_name",
+          "platform_role",
+          "is_active",
+          "created_at",
+          "identities"
+        ],
+        "title": "UserAdminView",
+        "type": "object"
+      },
+      "UserCreate": {
+        "additionalProperties": false,
+        "description": "A user to create, together with their verified Tailscale identity.",
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
+            "title": "Display Name"
+          },
+          "login": {
+            "description": "The Tailscale login. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+            "maxLength": 320,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "title": "Login",
+            "type": "string"
+          },
+          "platform_role": {
+            "$ref": "#/components/schemas/PlatformRole",
+            "default": "viewer"
+          },
+          "tailnet": {
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The tailnet of the login. Left out or null: the tailnet this server is configured for, which is also the only value it accepts.",
+            "title": "Tailnet"
+          }
+        },
+        "required": [
+          "login"
+        ],
+        "title": "UserCreate",
+        "type": "object"
+      },
+      "UserList": {
+        "additionalProperties": false,
+        "description": "One page of users.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserAdminView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "UserList",
+        "type": "object"
+      },
+      "UserSummary": {
+        "additionalProperties": false,
+        "description": "A user as other resources refer to them.",
+        "properties": {
+          "display_name": {
+            "description": "The name to show. It can be empty.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^user-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          },
+          "platform_role": {
+            "$ref": "#/components/schemas/PlatformRole",
+            "description": "The stored platform role, for display. It is not what decides what the user may do; for the caller, `permissions` is."
+          }
+        },
+        "required": [
+          "id",
+          "login",
+          "display_name",
+          "platform_role"
+        ],
+        "title": "UserSummary",
+        "type": "object"
+      },
+      "UserUpdate": {
+        "additionalProperties": false,
+        "description": "Changes to a user. A field that is left out keeps its value.",
+        "properties": {
+          "display_name": {
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "is_active": {
+            "description": "Whether the user may use the platform.",
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "platform_role": {
+            "$ref": "#/components/schemas/PlatformRole",
+            "description": "The new platform role."
+          }
+        },
+        "title": "UserUpdate",
+        "type": "object"
       }
     }
   },
   "info": {
-    "description": "The API behind the Agent Director web interface.\n\nIdentity is ambient. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential. An operation without a `security` entry is not necessarily public: `x-auth` is authoritative and is either `public` or `human`.\n\n`x-permissions` lists the permissions that grant access to an operation, and holding any one of them is enough. `x-constraints` adds conditions on top. On an operation with `x-status: planned` they describe intent, not behaviour.\n\nThe server enforces every rule. This document grants nothing.",
+    "description": "The API behind the Agent Director web interface.\n\nIdentity is ambient. The platform's ingress authenticates the caller before a request reaches the API, so a client never sends a credential. An operation without a `security` entry is not necessarily public: `x-auth` is authoritative and is either `public` or `human`.\n\n`x-permissions` lists the permissions that grant access to an operation, and holding any one of them is enough. `x-constraints` adds conditions on top. On an operation with `x-status: planned` they describe intent, not behaviour.\n\nThe server enforces every rule. This document grants nothing.\n\nA response can gain optional fields within a major version, so a client ignores fields that it does not know. `additionalProperties: false` on a response describes this version only.",
     "title": "Agent Director API",
     "version": "1.0.0"
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/admin/exports": {
+      "post": {
+        "operationId": "createExport",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportRequestCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJob"
+                }
+              }
+            },
+            "description": "The request was accepted for processing."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The service is temporarily unavailable."
+          }
+        },
+        "summary": "Start an export of the definitions to an encrypted bundle",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "project_slug must name an existing project",
+          "a project_slug that projects of several owners share is refused (409)",
+          "a user has at most one pending or running job"
+        ],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/import-bundles": {
+      "post": {
+        "operationId": "uploadImportBundle",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportBundleUpload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportBundleUploaded"
+                }
+              }
+            },
+            "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request body is too large."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The media type of the request body is not supported."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Upload a signed bundle to import",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a user has at most 2 unexpired uploads",
+          "the bundle is at most 67108864 bytes"
+        ],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/imports": {
+      "post": {
+        "operationId": "createImport",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportRequestCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJob"
+                }
+              }
+            },
+            "description": "The request was accepted for processing."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource is no longer available."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The service is temporarily unavailable."
+          }
+        },
+        "summary": "Start an import, or a dry run of one",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "allow_role_grants=true additionally requires platform.users.manage",
+          "applying a credential grant additionally requires platform.catalog.manage",
+          "a user has at most one pending or running job",
+          "a bundle that is unknown, or that the caller may not use, is a 404",
+          "expected_sha256 must equal the sha256 of the bundle (409)",
+          "expected_role_grants_sha256 must equal the role_grants_sha256 of a succeeded dry run of the same bundle (409)",
+          "an expired bundle is a 410",
+          "expected_role_grants_sha256 is required when apply and allow_role_grants are both true"
+        ],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/jobs": {
+      "get": {
+        "operationId": "listAdminJobs",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return only jobs of this kind.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AdminJobKind"
+            }
+          },
+          {
+            "description": "Return only jobs in this state.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AdminJobState"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJobList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List export and import jobs",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/jobs/{job_id}": {
+      "get": {
+        "operationId": "getAdminJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^job-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJob"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get an export or import job",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "cancelAdminJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^job-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminJob"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Cancel a job that has not started",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "only a pending job can be cancelled"
+        ],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/admin/jobs/{job_id}/download": {
+      "get": {
+        "operationId": "downloadExport",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^job-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "contentMediaType": "application/octet-stream",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource is no longer available."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Download the encrypted file of an export, with the headers `Content-Disposition: attachment; filename=\"export-<id>.tar.age\"`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`",
+        "tags": [
+          "admin_jobs"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a job that is not an export is a 404",
+          "an export that is pending, running, failed or cancelled is a 409",
+          "an expired export is a 410"
+        ],
+        "x-permissions": [
+          "platform.admin_jobs.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/budgets": {
+      "get": {
+        "operationId": "listBudgets",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatusList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the budgets of the logical models",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}/budget": {
+      "get": {
+        "operationId": "getModelBudget",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatus"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get the budget of a logical model",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}/quota": {
+      "get": {
+        "operationId": "getModelQuota",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaHeadroomList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get the provider quotas left for a logical model",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/me": {
+      "get": {
+        "operationId": "getMe",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get the caller, their memberships and their permissions",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/me/invitations": {
+      "get": {
+        "operationId": "listMyInvitations",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectInvitationList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the caller's open invitations",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/me/invitations/{project_id}/accept": {
+      "post": {
+        "operationId": "acceptInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMembership"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Accept an invitation and become a member of the project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "an unverified identity cannot accept or decline an invitation (403)",
+          "a project without an open invitation of the caller is a 404",
+          "an invitation closes for good when the person becomes a member or is deactivated, or when the inviter is deactivated or has no stored role left that allows inviting to the project",
+          "an invitation to an archived project cannot be accepted (409)"
+        ],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/me/invitations/{project_id}/decline": {
+      "post": {
+        "operationId": "declineInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Decline an invitation without telling the person who sent it",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "an unverified identity cannot accept or decline an invitation (403)",
+          "a project without an open invitation of the caller is a 404"
+        ],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects": {
+      "get": {
+        "operationId": "listProjects",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the caller's projects",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "with platform.projects.list_all, every project is returned, with my_role and goals null where the caller is not a member"
+        ],
+        "x-permissions": [
+          "session.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      },
+      "post": {
+        "operationId": "createProject",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSummary"
+                }
+              }
+            },
+            "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Create a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the slug must not be in use by another project of the same owner (409)",
+          "a new project has no members, so my_role and goals are null; a caller with platform.memberships.manage adds the first member"
+        ],
+        "x-permissions": [
+          "platform.projects.create"
+        ],
+        "x-roadmap-entry": "1.1b",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}": {
+      "get": {
+        "operationId": "getProject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSummary"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "with platform.projects.list_all, a caller who is not a member gets the project with my_role and goals null",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.view",
+          "platform.projects.list_all"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      },
+      "patch": {
+        "operationId": "updateProject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSummary"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Change a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "an archived project cannot be changed (409)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.manage"
+        ],
+        "x-roadmap-entry": "1.1b",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/archive": {
+      "post": {
+        "operationId": "archiveProject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSummary"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Archive a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "archiving an archived project returns it unchanged (200)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.manage"
+        ],
+        "x-roadmap-entry": "1.1b",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/invitations": {
+      "post": {
+        "operationId": "inviteMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectInvitationCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Invite a person to a project by login",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the response is the same (204) whether or not the login belongs to a user, and also for an inactive user, the break-glass user, an existing member and a login with the form of a platform id",
+          "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
+          "an invitation of anyone but an active user who is not yet a member and is not the break-glass user is discarded and has no effect later",
+          "an invitation closes for good when the person becomes a member or is deactivated, or when the inviter is deactivated or has no stored role left that allows inviting to the project",
+          "a new invitation of the same user to the same project replaces the earlier one",
+          "nobody can be invited to an archived project (409)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/invitations/withdraw": {
+      "post": {
+        "operationId": "withdrawInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectInvitationWithdraw"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Withdraw the open invitation of a person to a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the response is the same (204) whether or not the login belongs to a user or has an open invitation",
+          "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
+          "an open invitation is withdrawn whoever sent it; a membership that was already accepted stays",
+          "the invited person is not told",
+          "an invitation to an archived project can be withdrawn too",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/members": {
+      "get": {
+        "operationId": "listMembers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return only members with this stored role.",
+            "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ProjectRole"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMemberList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the members of a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.view",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/members/{user_id}": {
+      "delete": {
+        "operationId": "deleteMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Remove a member from a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the last admin of a project cannot be removed or given another role",
+          "the members of an archived project cannot be changed",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      },
+      "put": {
+        "operationId": "putMember",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectMemberUpsert"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMember"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Add a member to a project or change their role",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the last admin of a project cannot be removed or given another role",
+          "an inactive user cannot be added or given another role",
+          "a caller who does not know the user_id uses an invitation; looking one up needs platform.users.view",
+          "the members of an archived project cannot be changed",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
+          "the break-glass user cannot be changed, linked or added to a project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/usage/costs": {
+      "get": {
+        "operationId": "getProjectUsageCosts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The start of the range, which is included. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The end of the range, which is not included. It is after `range_start` by at most 400 days. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The length of time that one point covers. `hour` allows a range of at most 2,000 hours.",
+            "in": "query",
+            "name": "granularity",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Granularity"
+            }
+          },
+          {
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 50,000 points over all series is refused.",
+            "explode": true,
+            "in": "query",
+            "name": "group_by",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/UsageDimension"
+              },
+              "maxItems": 3,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
+          },
+          {
+            "description": "Count only requests to this logical model.",
+            "in": "query",
+            "name": "logical_model",
+            "required": false,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get what the model calls of a project cost",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the costs of a project leave out requests of workloads, such as agent runs",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project",
+          "range_end must be after range_start",
+          "range_end must be at most 400 days after range_start",
+          "granularity hour allows a range of at most 2,000 hours",
+          "a time needs an offset, and its + is written as %2B, or use Z",
+          "group_by repeats its key for each value",
+          "a query whose result would have more than 50,000 points over all series is refused (422)"
+        ],
+        "x-permissions": [
+          "project.usage.view"
+        ],
+        "x-roadmap-entry": "1.5",
+        "x-status": "planned"
+      }
+    },
+    "/api/usage/costs": {
+      "get": {
+        "operationId": "getUsageCosts",
+        "parameters": [
+          {
+            "description": "The start of the range, which is included. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The end of the range, which is not included. It is after `range_start` by at most 400 days. Give the time an offset, and write `+` as `%2B` or use `Z`.",
+            "in": "query",
+            "name": "range_end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The length of time that one point covers. `hour` allows a range of at most 2,000 hours.",
+            "in": "query",
+            "name": "granularity",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Granularity"
+            }
+          },
+          {
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 50,000 points over all series is refused.",
+            "explode": true,
+            "in": "query",
+            "name": "group_by",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/UsageDimension"
+              },
+              "maxItems": 3,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "style": "form"
+          },
+          {
+            "description": "Count only requests to this logical model.",
+            "in": "query",
+            "name": "logical_model",
+            "required": false,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Count only requests that people made in this project. Requests of workloads, such as agent runs, are left out.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get what model calls cost",
+        "tags": [
+          "usage"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the costs of a project leave out requests of workloads, such as agent runs",
+          "range_end must be after range_start",
+          "range_end must be at most 400 days after range_start",
+          "granularity hour allows a range of at most 2,000 hours",
+          "a time needs an offset, and its + is written as %2B, or use Z",
+          "group_by repeats its key for each value",
+          "a query whose result would have more than 50,000 points over all series is refused (422)"
+        ],
+        "x-permissions": [
+          "platform.usage.view"
+        ],
+        "x-roadmap-entry": "1.5",
+        "x-status": "planned"
+      }
+    },
+    "/api/users": {
+      "get": {
+        "operationId": "listUsers",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Return only users whose login or display name starts with this text, ignoring case.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "maxLength": 100,
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only users with this stored platform role.",
+            "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PlatformRole"
+            }
+          },
+          {
+            "description": "Return only active users, or only inactive ones.",
+            "in": "query",
+            "name": "active",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List users",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.users.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      },
+      "post": {
+        "operationId": "createUser",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAdminView"
+                }
+              }
+            },
+            "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Create a user with a verified Tailscale identity",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "login must not have the form of a platform id",
+          "tailnet must be the tailnet this server is configured for",
+          "the login must not be in use (409)",
+          "the login of the break-glass user counts as taken (409)"
+        ],
+        "x-permissions": [
+          "platform.users.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/users/{user_id}": {
+      "patch": {
+        "operationId": "updateUser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserAdminView"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Change a user",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the last active admin cannot be demoted or deactivated",
+          "a caller cannot change their own platform_role or is_active",
+          "the break-glass user cannot be changed, linked or added to a project"
+        ],
+        "x-permissions": [
+          "platform.users.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/users/{user_id}/identities": {
+      "get": {
+        "operationId": "listUserIdentities",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceIdentityList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the identities of a user",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.users.view"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      },
+      "post": {
+        "operationId": "linkUserIdentity",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SurfaceIdentityLink"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceIdentity"
+                }
+              }
+            },
+            "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Link an unverified identity to a user",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a user has at most 50 identities",
+          "the account must not be linked to any user yet (409)",
+          "the break-glass user cannot be changed, linked or added to a project"
+        ],
+        "x-permissions": [
+          "platform.users.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/users/{user_id}/identities/{identity_id}": {
+      "delete": {
+        "operationId": "deleteUserIdentity",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity_id",
+            "required": true,
+            "schema": {
+              "pattern": "^ident-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Remove an identity from a user",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a tailscale identity cannot be deleted",
+          "the break-glass user cannot be changed, linked or added to a project"
+        ],
+        "x-permissions": [
+          "platform.users.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/users/{user_id}/identities/{identity_id}/verify": {
+      "post": {
+        "operationId": "verifyUserIdentity",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "pattern": "^user-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity_id",
+            "required": true,
+            "schema": {
+              "pattern": "^ident-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceIdentity"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Attest that an identity belongs to the user",
+        "tags": [
+          "identity"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the break-glass user cannot be changed, linked or added to a project"
+        ],
+        "x-permissions": [
+          "platform.users.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
     "/health": {
       "get": {
         "operationId": "getHealth",

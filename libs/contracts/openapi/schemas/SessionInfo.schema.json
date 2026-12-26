@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The session that a request belongs to.",
+  "properties": {
+    "break_glass": {
+      "description": "True for an emergency session, which cannot change who has access.",
+      "title": "Break Glass",
+      "type": "boolean"
+    },
+    "expires_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When the session ends; null when it has no end of its own.",
+      "title": "Expires At"
+    }
+  },
+  "required": [
+    "break_glass",
+    "expires_at"
+  ],
+  "title": "SessionInfo",
+  "type": "object"
+}

@@ -1,0 +1,217 @@
+{
+  "$defs": {
+    "CostPoint": {
+      "additionalProperties": false,
+      "description": "The requests of one stretch of time.",
+      "properties": {
+        "bucket_start": {
+          "format": "date-time",
+          "title": "Bucket Start",
+          "type": "string"
+        },
+        "cost": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,12})?$",
+          "title": "Cost",
+          "type": "string"
+        },
+        "errors": {
+          "minimum": 0,
+          "title": "Errors",
+          "type": "integer"
+        },
+        "fallbacks": {
+          "description": "How often another deployment took over after a failure.",
+          "minimum": 0,
+          "title": "Fallbacks",
+          "type": "integer"
+        },
+        "input_tokens": {
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "output_tokens": {
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "requests": {
+          "minimum": 0,
+          "title": "Requests",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bucket_start",
+        "cost",
+        "input_tokens",
+        "output_tokens",
+        "requests",
+        "errors",
+        "fallbacks"
+      ],
+      "title": "CostPoint",
+      "type": "object"
+    },
+    "CostSeries": {
+      "additionalProperties": false,
+      "description": "The costs of one group over time.",
+      "properties": {
+        "group": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The value of each `group_by` dimension: an id for `project`, `user` and `run`, a slug for `logical_model`, a label for `deployment`. A dimension that the requests do not carry is left out.",
+          "propertyNames": {
+            "$ref": "#/$defs/UsageDimension"
+          },
+          "title": "Group",
+          "type": "object"
+        },
+        "points": {
+          "items": {
+            "$ref": "#/$defs/CostPoint"
+          },
+          "title": "Points",
+          "type": "array"
+        }
+      },
+      "required": [
+        "group",
+        "points"
+      ],
+      "title": "CostSeries",
+      "type": "object"
+    },
+    "Granularity": {
+      "description": "The length of time that one point of a series covers.",
+      "enum": [
+        "hour",
+        "day",
+        "week",
+        "month"
+      ],
+      "title": "Granularity",
+      "type": "string"
+    },
+    "UsageDimension": {
+      "description": "What costs can be grouped by.\n\n`project` and `user` come from requests that people make, and `run` from\nrequests of workloads. A group leaves out a dimension that its requests do not\ncarry, so grouping by `project` does not assign the cost of a workload to a\nproject. `deployment` is a label made of the provider and the model, not an id.",
+      "enum": [
+        "project",
+        "logical_model",
+        "deployment",
+        "user",
+        "run"
+      ],
+      "title": "UsageDimension",
+      "type": "string"
+    },
+    "UsageQueryEcho": {
+      "additionalProperties": false,
+      "description": "The query that a response answers.",
+      "properties": {
+        "granularity": {
+          "$ref": "#/$defs/Granularity"
+        },
+        "group_by": {
+          "items": {
+            "$ref": "#/$defs/UsageDimension"
+          },
+          "title": "Group By",
+          "type": "array"
+        },
+        "logical_model": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Logical Model"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The project the costs are limited to; null for every project.",
+          "title": "Project Id"
+        },
+        "range_end": {
+          "format": "date-time",
+          "title": "Range End",
+          "type": "string"
+        },
+        "range_start": {
+          "format": "date-time",
+          "title": "Range Start",
+          "type": "string"
+        }
+      },
+      "required": [
+        "range_start",
+        "range_end",
+        "granularity",
+        "group_by",
+        "logical_model",
+        "project_id"
+      ],
+      "title": "UsageQueryEcho",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "What model calls cost in a range of time.",
+  "properties": {
+    "as_of": {
+      "description": "The time up to which costs are counted.",
+      "format": "date-time",
+      "title": "As Of",
+      "type": "string"
+    },
+    "currency": {
+      "const": "USD",
+      "title": "Currency",
+      "type": "string"
+    },
+    "query": {
+      "$ref": "#/$defs/UsageQueryEcho"
+    },
+    "series": {
+      "description": "At most 50,000 points in total, over all series.",
+      "items": {
+        "$ref": "#/$defs/CostSeries"
+      },
+      "title": "Series",
+      "type": "array"
+    },
+    "source": {
+      "description": "Where the costs come from: the gateway's own count, the provider's billing, or some of each.",
+      "enum": [
+        "gateway",
+        "external_reconciled",
+        "mixed"
+      ],
+      "title": "Source",
+      "type": "string"
+    }
+  },
+  "required": [
+    "query",
+    "currency",
+    "source",
+    "as_of",
+    "series"
+  ],
+  "title": "UsageResponse",
+  "type": "object"
+}

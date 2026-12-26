@@ -396,7 +396,7 @@ Temporal workers are control-plane workloads, not the sandbox itself. Agent Subs
 ### Adding an API route
 The browser-facing API is described by the route manifest in `libs/contracts`, and the manifest comes before the handler. See [`libs/contracts/README.md`](libs/contracts/README.md#api-contracts) for the rules and [`docs/adr/007-contracts-first-api.md`](docs/adr/007-contracts-first-api.md) for the reasons.
 1. Define the request, query and response models in `libs/contracts/contracts/` and add a `Route` to `ROUTES` in `contracts/manifest.py` with `status="planned"`. The README lists the error statuses each kind of route must document.
-2. Add an example payload under `libs/contracts/openapi/examples/<domain>/` for each documented status that has a JSON body.
+2. Add an example payload under `libs/contracts/openapi/examples/<domain>/` for each 2xx status that has a JSON body, and for an error whose text or code differs from the shared example in `examples/_errors/`. The export in the next step names any example that is missing.
 3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/`.
 4. Add an MSW handler in `apps/ui/src/mocks/`. Write its path as a double-quoted string literal, because `tests/unit/test_module_boundaries.py` finds handlers by reading the source.
 5. Implement the route in `apps/core` with the models from the manifest, then change the route's `status` to `"implemented"` and rerun `make contracts-export`.

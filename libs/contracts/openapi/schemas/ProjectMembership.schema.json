@@ -1,0 +1,45 @@
+{
+  "$defs": {
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A project the caller is a member of.",
+  "properties": {
+    "project_id": {
+      "pattern": "^project-[a-z][a-z0-9]{23}$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "project_name": {
+      "title": "Project Name",
+      "type": "string"
+    },
+    "project_slug": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Project Slug",
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/$defs/ProjectRole",
+      "description": "The stored role in the project, for display. `project_permissions` decides what the caller may do."
+    }
+  },
+  "required": [
+    "project_id",
+    "project_slug",
+    "project_name",
+    "role"
+  ],
+  "title": "ProjectMembership",
+  "type": "object"
+}

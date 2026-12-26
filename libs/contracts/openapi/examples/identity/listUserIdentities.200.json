@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "id": "ident-aexample0000000000000002",
+      "surface": "tailscale",
+      "tailnet": "example.com",
+      "external_id": "bob@example.com",
+      "verified_at": "2026-01-06T09:00:00Z"
+    },
+    {
+      "id": "ident-aexample0000000000000011",
+      "surface": "slack",
+      "tailnet": null,
+      "external_id": "U000EXAMPLE",
+      "verified_at": null
+    }
+  ]
+}

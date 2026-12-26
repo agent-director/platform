@@ -1,0 +1,65 @@
+{
+  "$defs": {
+    "ProjectMemberUser": {
+      "additionalProperties": false,
+      "description": "A user as the members of a project see them, without their platform role.",
+      "properties": {
+        "display_name": {
+          "description": "The name to show. It can be empty.",
+          "title": "Display Name",
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^user-[a-z][a-z0-9]{23}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "login": {
+          "title": "Login",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "login",
+        "display_name"
+      ],
+      "title": "ProjectMemberUser",
+      "type": "object"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A user's membership of a project.",
+  "properties": {
+    "added_at": {
+      "format": "date-time",
+      "title": "Added At",
+      "type": "string"
+    },
+    "role": {
+      "$ref": "#/$defs/ProjectRole",
+      "description": "The stored role in the project, for display."
+    },
+    "user": {
+      "$ref": "#/$defs/ProjectMemberUser"
+    }
+  },
+  "required": [
+    "user",
+    "role",
+    "added_at"
+  ],
+  "title": "ProjectMember",
+  "type": "object"
+}

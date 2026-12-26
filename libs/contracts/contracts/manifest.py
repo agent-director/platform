@@ -11,7 +11,95 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from contracts.conventions import ApiHealthResponse
+from contracts.admin_jobs import (
+    MAX_BUNDLE_BYTES,
+    AdminJob,
+    AdminJobList,
+    AdminJobPath,
+    AdminJobQuery,
+    ExportRequestCreate,
+    ImportBundleUpload,
+    ImportBundleUploaded,
+    ImportRequestCreate,
+)
+from contracts.conventions import ApiHealthResponse, ErrorResponse, PageQuery
+from contracts.identity import (
+    MemberQuery,
+    MeResponse,
+    Permission,
+    ProjectCreate,
+    ProjectInvitationCreate,
+    ProjectInvitationList,
+    ProjectInvitationWithdraw,
+    ProjectList,
+    ProjectMember,
+    ProjectMemberList,
+    ProjectMemberPath,
+    ProjectMembership,
+    ProjectMemberUpsert,
+    ProjectPath,
+    ProjectSummary,
+    ProjectUpdate,
+    SurfaceIdentity,
+    SurfaceIdentityLink,
+    SurfaceIdentityList,
+    UserAdminView,
+    UserCreate,
+    UserIdentityPath,
+    UserList,
+    UserPath,
+    UserQuery,
+    UserUpdate,
+)
+from contracts.usage import (
+    BudgetStatus,
+    BudgetStatusList,
+    ModelSlugPath,
+    ProjectUsageQuery,
+    QuotaHeadroomList,
+    UsageQuery,
+    UsageResponse,
+)
+
+SLUG_CONSTRAINT = "a slug must not have the form of a platform id"
+"""Stated by every route that takes a slug, because a JSON Schema cannot."""
+
+NON_MEMBER_CONSTRAINT = (
+    "a caller who is not a member and holds none of the platform permissions of "
+    "this route gets 404, as for an unknown project"
+)
+"""Stated by every route below `/api/projects/{project_id}`."""
+
+_ACTIVE_PROJECT_CONSTRAINT = "the members of an archived project cannot be changed"
+
+_LAST_PROJECT_ADMIN_CONSTRAINT = (
+    "the last admin of a project cannot be removed or given another role"
+)
+
+_HIDDEN_LOGIN_CONSTRAINT = (
+    "neither the response time nor rate limiting (429) depends on whether the login "
+    "belongs to a user"
+)
+
+_INVITATION_CLOSES_CONSTRAINT = (
+    "an invitation closes for good when the person becomes a member or is "
+    "deactivated, or when the inviter is deactivated or has no stored role left that "
+    "allows inviting to the project"
+)
+
+_VERIFIED_CONSTRAINT = (
+    "an unverified identity cannot accept or decline an invitation (403)"
+)
+
+_WORKLOAD_COST_CONSTRAINT = (
+    "the costs of a project leave out requests of workloads, such as agent runs"
+)
+
+_ONE_ACTIVE_JOB_CONSTRAINT = "a user has at most one pending or running job"
+
+_BREAK_GLASS_USER_CONSTRAINT = (
+    "the break-glass user cannot be changed, linked or added to a project"
+)
 
 
 class Binary:
@@ -25,7 +113,7 @@ class Binary:
 class Route:
     """One operation of the API.
 
-    `permissions` lists the permission values of which the caller needs any
+    `permissions` lists the `Permission` values of which the caller needs any
     one; it is empty exactly when `auth` is `public`. `constraints` states
     conditions the handler enforces beyond the permissions. `path_params`,
     `query` and `request` are models whose fields become the path parameters,
@@ -53,6 +141,11 @@ class Route:
     roadmap_entry: str
 
 
+def _errors(*statuses: int) -> dict[int, type[ErrorResponse]]:
+    """Return the error responses of a `human` route: 401, 403, 429 and `statuses`."""
+    return dict.fromkeys(sorted({401, 403, 429, *statuses}), ErrorResponse)
+
+
 ROUTES: tuple[Route, ...] = (
     Route(
         method="GET",
@@ -64,6 +157,614 @@ ROUTES: tuple[Route, ...] = (
         responses={200: ApiHealthResponse},
         status="implemented",
         roadmap_entry="0.x",
+    ),
+    Route(
+        method="GET",
+        path="/api/me",
+        operation_id="getMe",
+        domain="identity",
+        summary="Get the caller, their memberships and their permissions",
+        auth="human",
+        permissions=(Permission.session_view,),
+        responses={200: MeResponse, **_errors()},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/users",
+        operation_id="listUsers",
+        domain="identity",
+        summary="List users",
+        auth="human",
+        permissions=(Permission.platform_users_view,),
+        query=UserQuery,
+        responses={200: UserList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/users",
+        operation_id="createUser",
+        domain="identity",
+        summary="Create a user with a verified Tailscale identity",
+        auth="human",
+        permissions=(Permission.platform_users_manage,),
+        constraints=(
+            "login must not have the form of a platform id",
+            "tailnet must be the tailnet this server is configured for",
+            "the login must not be in use (409)",
+            "the login of the break-glass user counts as taken (409)",
+        ),
+        request=UserCreate,
+        responses={201: UserAdminView, **_errors(400, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="PATCH",
+        path="/api/users/{user_id}",
+        operation_id="updateUser",
+        domain="identity",
+        summary="Change a user",
+        auth="human",
+        permissions=(Permission.platform_users_manage,),
+        constraints=(
+            "the last active admin cannot be demoted or deactivated",
+            "a caller cannot change their own platform_role or is_active",
+            _BREAK_GLASS_USER_CONSTRAINT,
+        ),
+        path_params=UserPath,
+        request=UserUpdate,
+        responses={200: UserAdminView, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/users/{user_id}/identities",
+        operation_id="listUserIdentities",
+        domain="identity",
+        summary="List the identities of a user",
+        auth="human",
+        permissions=(Permission.platform_users_view,),
+        path_params=UserPath,
+        responses={200: SurfaceIdentityList, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/users/{user_id}/identities",
+        operation_id="linkUserIdentity",
+        domain="identity",
+        summary="Link an unverified identity to a user",
+        auth="human",
+        permissions=(Permission.platform_users_manage,),
+        constraints=(
+            "a user has at most 50 identities",
+            "the account must not be linked to any user yet (409)",
+            _BREAK_GLASS_USER_CONSTRAINT,
+        ),
+        path_params=UserPath,
+        request=SurfaceIdentityLink,
+        responses={201: SurfaceIdentity, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/users/{user_id}/identities/{identity_id}/verify",
+        operation_id="verifyUserIdentity",
+        domain="identity",
+        summary="Attest that an identity belongs to the user",
+        auth="human",
+        permissions=(Permission.platform_users_manage,),
+        constraints=(_BREAK_GLASS_USER_CONSTRAINT,),
+        path_params=UserIdentityPath,
+        responses={200: SurfaceIdentity, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="DELETE",
+        path="/api/users/{user_id}/identities/{identity_id}",
+        operation_id="deleteUserIdentity",
+        domain="identity",
+        summary="Remove an identity from a user",
+        auth="human",
+        permissions=(Permission.platform_users_manage,),
+        constraints=(
+            "a tailscale identity cannot be deleted",
+            _BREAK_GLASS_USER_CONSTRAINT,
+        ),
+        path_params=UserIdentityPath,
+        responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/projects",
+        operation_id="listProjects",
+        domain="projects",
+        summary="List the caller's projects",
+        auth="human",
+        permissions=(Permission.session_view,),
+        constraints=(
+            (
+                "with platform.projects.list_all, every project is returned, with "
+                "my_role and goals null where the caller is not a member"
+            ),
+        ),
+        query=PageQuery,
+        responses={200: ProjectList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/projects/{project_id}",
+        operation_id="getProject",
+        domain="projects",
+        summary="Get a project",
+        auth="human",
+        permissions=(
+            Permission.project_view,
+            Permission.platform_projects_list_all,
+        ),
+        constraints=(
+            (
+                "with platform.projects.list_all, a caller who is not a member gets the "
+                "project with my_role and goals null"
+            ),
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        responses={200: ProjectSummary, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects",
+        operation_id="createProject",
+        domain="projects",
+        summary="Create a project",
+        auth="human",
+        permissions=(Permission.platform_projects_create,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "the slug must not be in use by another project of the same owner (409)",
+            (
+                "a new project has no members, so my_role and goals are null; a caller "
+                "with platform.memberships.manage adds the first member"
+            ),
+        ),
+        request=ProjectCreate,
+        responses={201: ProjectSummary, **_errors(400, 409, 422)},
+        status="planned",
+        roadmap_entry="1.1b",
+    ),
+    Route(
+        method="PATCH",
+        path="/api/projects/{project_id}",
+        operation_id="updateProject",
+        domain="projects",
+        summary="Change a project",
+        auth="human",
+        permissions=(Permission.project_manage,),
+        constraints=(
+            "an archived project cannot be changed (409)",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        request=ProjectUpdate,
+        responses={200: ProjectSummary, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.1b",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects/{project_id}/archive",
+        operation_id="archiveProject",
+        domain="projects",
+        summary="Archive a project",
+        auth="human",
+        permissions=(Permission.project_manage,),
+        constraints=(
+            "archiving an archived project returns it unchanged (200)",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        responses={200: ProjectSummary, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.1b",
+    ),
+    Route(
+        method="GET",
+        path="/api/projects/{project_id}/members",
+        operation_id="listMembers",
+        domain="projects",
+        summary="List the members of a project",
+        auth="human",
+        permissions=(
+            Permission.project_view,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(NON_MEMBER_CONSTRAINT,),
+        path_params=ProjectPath,
+        query=MemberQuery,
+        responses={200: ProjectMemberList, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="PUT",
+        path="/api/projects/{project_id}/members/{user_id}",
+        operation_id="putMember",
+        domain="projects",
+        summary="Add a member to a project or change their role",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            _LAST_PROJECT_ADMIN_CONSTRAINT,
+            "an inactive user cannot be added or given another role",
+            (
+                "a caller who does not know the user_id uses an invitation; looking "
+                "one up needs platform.users.view"
+            ),
+            _ACTIVE_PROJECT_CONSTRAINT,
+            NON_MEMBER_CONSTRAINT,
+            _BREAK_GLASS_USER_CONSTRAINT,
+        ),
+        path_params=ProjectMemberPath,
+        request=ProjectMemberUpsert,
+        responses={200: ProjectMember, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="DELETE",
+        path="/api/projects/{project_id}/members/{user_id}",
+        operation_id="deleteMember",
+        domain="projects",
+        summary="Remove a member from a project",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            _LAST_PROJECT_ADMIN_CONSTRAINT,
+            _ACTIVE_PROJECT_CONSTRAINT,
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectMemberPath,
+        responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects/{project_id}/invitations",
+        operation_id="inviteMember",
+        domain="projects",
+        summary="Invite a person to a project by login",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            (
+                "the response is the same (204) whether or not the login belongs to a "
+                "user, and also for an inactive user, the break-glass user, an "
+                "existing member and a login with the form of a platform id"
+            ),
+            _HIDDEN_LOGIN_CONSTRAINT,
+            (
+                "an invitation of anyone but an active user who is not yet "
+                "a member and is not the break-glass user is discarded and has no effect later"
+            ),
+            _INVITATION_CLOSES_CONSTRAINT,
+            (
+                "a new invitation of the same user to the same project replaces the "
+                "earlier one"
+            ),
+            "nobody can be invited to an archived project (409)",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        request=ProjectInvitationCreate,
+        responses={204: None, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects/{project_id}/invitations/withdraw",
+        operation_id="withdrawInvitation",
+        domain="projects",
+        summary="Withdraw the open invitation of a person to a project",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            (
+                "the response is the same (204) whether or not the login belongs to a "
+                "user or has an open invitation"
+            ),
+            _HIDDEN_LOGIN_CONSTRAINT,
+            (
+                "an open invitation is withdrawn whoever sent it; a membership that "
+                "was already accepted stays"
+            ),
+            "the invited person is not told",
+            "an invitation to an archived project can be withdrawn too",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        request=ProjectInvitationWithdraw,
+        responses={204: None, **_errors(400, 404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/me/invitations",
+        operation_id="listMyInvitations",
+        domain="projects",
+        summary="List the caller's open invitations",
+        auth="human",
+        permissions=(Permission.session_view,),
+        query=PageQuery,
+        responses={200: ProjectInvitationList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/me/invitations/{project_id}/accept",
+        operation_id="acceptInvitation",
+        domain="projects",
+        summary="Accept an invitation and become a member of the project",
+        auth="human",
+        permissions=(Permission.session_view,),
+        constraints=(
+            _VERIFIED_CONSTRAINT,
+            "a project without an open invitation of the caller is a 404",
+            _INVITATION_CLOSES_CONSTRAINT,
+            "an invitation to an archived project cannot be accepted (409)",
+        ),
+        path_params=ProjectPath,
+        responses={200: ProjectMembership, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/me/invitations/{project_id}/decline",
+        operation_id="declineInvitation",
+        domain="projects",
+        summary="Decline an invitation without telling the person who sent it",
+        auth="human",
+        permissions=(Permission.session_view,),
+        constraints=(
+            _VERIFIED_CONSTRAINT,
+            "a project without an open invitation of the caller is a 404",
+        ),
+        path_params=ProjectPath,
+        responses={204: None, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/exports",
+        operation_id="createExport",
+        domain="admin_jobs",
+        summary="Start an export of the definitions to an encrypted bundle",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "project_slug must name an existing project",
+            "a project_slug that projects of several owners share is refused (409)",
+            _ONE_ACTIVE_JOB_CONSTRAINT,
+        ),
+        request=ExportRequestCreate,
+        responses={202: AdminJob, **_errors(400, 409, 422, 503)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/import-bundles",
+        operation_id="uploadImportBundle",
+        domain="admin_jobs",
+        summary="Upload a signed bundle to import",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "a user has at most 2 unexpired uploads",
+            f"the bundle is at most {MAX_BUNDLE_BYTES} bytes",
+        ),
+        request=ImportBundleUpload,
+        request_media_type="multipart/form-data",
+        responses={201: ImportBundleUploaded, **_errors(400, 409, 413, 415, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/imports",
+        operation_id="createImport",
+        domain="admin_jobs",
+        summary="Start an import, or a dry run of one",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "allow_role_grants=true additionally requires platform.users.manage",
+            (
+                "applying a credential grant additionally requires "
+                "platform.catalog.manage"
+            ),
+            _ONE_ACTIVE_JOB_CONSTRAINT,
+            "a bundle that is unknown, or that the caller may not use, is a 404",
+            "expected_sha256 must equal the sha256 of the bundle (409)",
+            (
+                "expected_role_grants_sha256 must equal the role_grants_sha256 of a "
+                "succeeded dry run of the same bundle (409)"
+            ),
+            "an expired bundle is a 410",
+        ),
+        request=ImportRequestCreate,
+        responses={202: AdminJob, **_errors(400, 404, 409, 410, 422, 503)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs",
+        operation_id="listAdminJobs",
+        domain="admin_jobs",
+        summary="List export and import jobs",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        query=AdminJobQuery,
+        responses={200: AdminJobList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs/{job_id}",
+        operation_id="getAdminJob",
+        domain="admin_jobs",
+        summary="Get an export or import job",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        path_params=AdminJobPath,
+        responses={200: AdminJob, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/admin/jobs/{job_id}/cancel",
+        operation_id="cancelAdminJob",
+        domain="admin_jobs",
+        summary="Cancel a job that has not started",
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=("only a pending job can be cancelled",),
+        path_params=AdminJobPath,
+        responses={200: AdminJob, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/admin/jobs/{job_id}/download",
+        operation_id="downloadExport",
+        domain="admin_jobs",
+        summary=(
+            "Download the encrypted file of an export, with the headers "
+            '`Content-Disposition: attachment; filename="export-<id>.tar.age"`, '
+            "`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`"
+        ),
+        auth="human",
+        permissions=(Permission.platform_admin_jobs_manage,),
+        constraints=(
+            "a job that is not an export is a 404",
+            "an export that is pending, running, failed or cancelled is a 409",
+            "an expired export is a 410",
+        ),
+        path_params=AdminJobPath,
+        responses={200: Binary, **_errors(404, 409, 410, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/usage/costs",
+        operation_id="getUsageCosts",
+        domain="usage",
+        summary="Get what model calls cost",
+        auth="human",
+        permissions=(Permission.platform_usage_view,),
+        constraints=(SLUG_CONSTRAINT, _WORKLOAD_COST_CONSTRAINT),
+        query=UsageQuery,
+        responses={200: UsageResponse, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.5",
+    ),
+    Route(
+        method="GET",
+        path="/api/projects/{project_id}/usage/costs",
+        operation_id="getProjectUsageCosts",
+        domain="usage",
+        summary="Get what the model calls of a project cost",
+        auth="human",
+        permissions=(Permission.project_usage_view,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            _WORKLOAD_COST_CONSTRAINT,
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        query=ProjectUsageQuery,
+        responses={200: UsageResponse, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.5",
+    ),
+    Route(
+        method="GET",
+        path="/api/budgets",
+        operation_id="listBudgets",
+        domain="usage",
+        summary="List the budgets of the logical models",
+        auth="human",
+        permissions=(Permission.platform_usage_view,),
+        query=PageQuery,
+        responses={200: BudgetStatusList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.4",
+    ),
+    Route(
+        method="GET",
+        path="/api/catalog/models/{slug}/budget",
+        operation_id="getModelBudget",
+        domain="usage",
+        summary="Get the budget of a logical model",
+        auth="human",
+        permissions=(Permission.platform_usage_view,),
+        constraints=(SLUG_CONSTRAINT,),
+        path_params=ModelSlugPath,
+        responses={200: BudgetStatus, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.4",
+    ),
+    Route(
+        method="GET",
+        path="/api/catalog/models/{slug}/quota",
+        operation_id="getModelQuota",
+        domain="usage",
+        summary="Get the provider quotas left for a logical model",
+        auth="human",
+        permissions=(Permission.platform_usage_view,),
+        constraints=(SLUG_CONSTRAINT,),
+        path_params=ModelSlugPath,
+        responses={200: QuotaHeadroomList, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.4",
     ),
 )
 

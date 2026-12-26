@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Whether a project is in use.",
+  "enum": [
+    "active",
+    "archived"
+  ],
+  "title": "ProjectState",
+  "type": "string"
+}
