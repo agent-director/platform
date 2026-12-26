@@ -7,6 +7,7 @@
 - Depends on `agent-director-contracts` only among first-party packages (`implicitDependencies: ["contracts"]` in `project.json`).
 - Never imports `unified_api`, `orchestrator`, `director`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
 - Base dependencies are what a runtime consumer needs (SQLAlchemy, Alembic, psycopg, Pydantic). Operational tooling lives in the `ops` extra, which the root workspace and CI install.
+- Besides the canonical data model, the package holds operations code for a backing service on the same cluster, the Vikunja task tracker (`agent_director_db/vikunja.py`, behind `director-db vikunja`). That code has no ORM models, and the tracker's database is separate from the `platform` database.
 - Supports Python 3.11 and later. Ids are TEXT `<prefix>-<cuid2>` values generated client-side by `agent_director_db.ids.make_id` (`cuid2==3.1.0`); the prefixes and the id pattern come from `contracts.uids`, and no column has a database default for an id.
 
 ## Layout
@@ -149,6 +150,7 @@ Export, import, a purge and a restore run from a one-off pod built from the `db-
 |---|---|---|
 | Export and import (the application role, `database.appUser`) | `platform-app.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
 | Purge and restore (the owner) | `platform.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
+| Restoring the Vikunja database (its owner, `vikunja`) | `vikunja.<release>-db.credentials.postgresql.acid.zalan.do` | `vikunja` |
 | Dropping and creating the database (the cluster superuser) | `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (the operator's own `postgres` user; confirm with `kubectl get secret -n <ns>`) | `postgres` |
 
 The Secret name is `<role>.<release>-db.credentials.postgresql.acid.zalan.do` with underscores in the role name written as hyphens. Put `username` in `PGUSER` and `password` in `PGPASSWORD` with `secretKeyRef`, never in the manifest. The pod needs the release instance label, because the RustFS NetworkPolicy admits only pods of the release.
@@ -248,7 +250,7 @@ Before pending revisions touch a managed schema, `upgrade` takes a verified dump
 | `DB_BACKUP_BUCKET` | S3 bucket name (3 to 63 characters) |
 | `DB_BACKUP_SCRATCH_DIR` | Absolute, existing, writable directory (the pod's `emptyDir`) |
 | `DB_BACKUP_SCRATCH_LIMIT_BYTES` | Optional. The scratch volume's size limit in bytes, a positive integer; the chart sets it from `dbMigrator.scratchSizeLimit`. Without it the free space of the scratch directory is the limit |
-| `DB_BACKUP_REUSE_POD_RECEIPT` | Optional, `1` to reuse this pod's earlier backup for the same target revision. The chart sets it on `db-migrate`; the CLI never does |
+| `DB_BACKUP_REUSE_POD_RECEIPT` | Optional, `1` to reuse this pod's earlier backup for the same target revision. The chart sets it on `db-migrate` and `vikunja-prepare`; the CLI never does |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | The PutObject-only writer identity; region defaults to `us-east-1` |
 
 A missing variable names itself and exits 1 before any DDL. The `PG*` variables reach `pg_dump` and `pg_restore` through an allowlist of `PATH` and `PG*` only, with the same `verify-full` default for non-local hosts as the engine; the password never appears in argv.
@@ -268,7 +270,7 @@ The sequence is fixed:
 
 **Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each subprocess and the upload get only the time that is left; encryption cannot be interrupted, so the budget is checked when it finishes. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails after an equal share of the time left (a third for the first of three attempts), so a retry still has time. An attempt that has already sent its whole body cannot be stopped: the server can still store that object after the backup has failed, which leaves an encrypted object that no receipt names (the writer cannot delete it; the bucket lifecycle rule expires it). An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump, plus what encryption adds (a header of a few KiB and 16 bytes for each 64 KiB): a default install supports a dump of just under 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
 
-**Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
+**Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` and `vikunja-prepare` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
 
 **Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `_verify` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup object keys already use `PGDATABASE` as their prefix (`<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
 
@@ -679,20 +681,7 @@ On success, stdout prints `status=<STATUS> db_head=<head|none> db_count=<N> expe
 | `2` | Invalid arguments (argparse validation of `--expected-head`, `--expected-count`, `--lock-timeout`, or `--dump-timeout`) |
 | `75` | Database did not become reachable within `--lock-timeout`, or a retryable lock or availability error (`LockTimeout`, `LockConflict`, `DatabaseUnavailable`) |
 
-**Restoring a Vikunja dump.** Follow the same recreate-and-filter procedure as "Restore (the only rollback)" above (never `pg_restore --clean` over the live database and never `DROP SCHEMA public CASCADE`):
-
-1. Download the encrypted object named by the receipt line from RustFS using the root key recipe in "Running commands in the cluster".
-2. Decrypt off-cluster to a file (never a pipe) with `age -d -i key.txt -o restore.dump restore.dump.age`, and confirm `sha256(cipher)` and `sha256(plain)` match the receipt line.
-3. Stop Vikunja workloads so nothing writes to the database.
-4. As the cluster superuser, drop and recreate the Vikunja database owned by the Vikunja owner role (`DROP DATABASE <db> WITH (FORCE); CREATE DATABASE <db> OWNER <owner>;`).
-5. Copy `restore.dump` into a one-off pod using the Vikunja owner role, filter out the `public` schema and extension entries from the table of contents, and restore without `--no-privileges`:
-
-   ```sh
-   pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list
-   pg_restore -L /work/restore.list --no-owner --exit-on-error -d <db> /work/restore.dump
-   ```
-
-6. Restart the Vikunja workload.
+**Restoring a Vikunja dump.** The procedure is in [charts/platform/README.md](../../charts/platform/README.md#restoring-the-task-tracker-database). It follows "Restore (the only rollback)" above and uses the one-off pods of "Running commands in the cluster" with the Vikunja owner role.
 
 ### `director-db vikunja provision`
 

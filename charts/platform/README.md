@@ -1,7 +1,7 @@
 # Platform chart
 
 This chart retains the current release ownership: PostgreSQL, RustFS, application
-workloads and Temporal (first-party templates, or the in-cluster CLI dev server
+workloads, the headless task tracker (Vikunja) and Temporal (first-party templates, or the in-cluster CLI dev server
 under `PROFILE=kind`) live in the **same platform release**. The
 Zalando `postgres-operator` is installed directly as a standalone release from
 its upstream Helm repository (`charts/postgres-operator-values.yaml`).
@@ -24,11 +24,11 @@ keeping application workloads, workers, and Langfuse enabled by default.
 
 ## Image tags
 
-The five first-party images (`unifiedApi`, `frontend`, `workers`, `caddyTailscale` and `dbMigrator`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
+The six first-party images (`unifiedApi`, `frontend`, `workers`, `caddyTailscale`, `dbMigrator` and `vikunja`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
 
-Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set unifiedApi.image.tag=<tag>` for each of the five images. On `main`, `appVersion` is the last prepared version, or `0.0.0` before the first release, and an image with that tag may not exist or may be older than the templates. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
+Install the chart from a checkout of a `vX.Y.Z` tag. A chart checked out from `main` needs an explicit tag, for example `--set unifiedApi.image.tag=<tag>` for each of the six images. On `main`, `appVersion` is the last prepared version, or `0.0.0` before the first release, and an image with that tag may not exist or may be older than the templates. `deploy.sh` and CI pass `IMAGE_TAG` for this reason.
 
-The schema (`values.schema.json`, `definitions.firstPartyImage`) accepts these five images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to that definition. Third-party images keep their pinned tags and digests.
+The schema (`values.schema.json`, `definitions.firstPartyImage`) accepts these six images only from `ghcr.io/agent-director/`. Using a mirror or a fork needs a change to that definition. Third-party images keep their pinned tags and digests.
 
 ## Endpoint and credential contract
 
@@ -43,14 +43,33 @@ Full-profile Temporal objects are named `<base>-temporal-<role>` (capped at 45 c
 Names below that start with `<fullname>` use the chart's resource-name prefix: the release name when it already contains `platform` (release `platform` renders `platform-rustfs-trust`), otherwise `<release>-platform` (release `rel` renders `rel-platform-rustfs-trust`); `fullnameOverride` replaces it. The database cluster and its trust ConfigMap and certificate Secret are named after the release alone (`<release>-db`, `<release>-db-trust`, `<release>-db-tls`).
 
 Application database users are separate owners with no superuser/createdb
-flags. Substrate receives the `agent_substrate` role and database by default.
+flags. The roles `platform`, `langfuse` and `vikunja` each own the database of
+the same name, and `temporal` owns `temporal` and `temporal_visibility`.
+Substrate receives the `agent_substrate` role and database by default.
 Only public database CA material in `<release>-db-trust` is mounted or copied to
 consumers; `<release>-db-tls` and its private key remain in the platform
 namespace.
 
+With `vikunja.enabled=true` (the default), the workers and `unified-api` get two environment variables and one token file each. They are the only callers of the task tracker.
+
+| Variable | Value |
+|---|---|
+| `VIKUNJA_URL` | `http://<fullname>-vikunja.<ns>.svc.cluster.local:3456`. The port is fixed by the chart and has no value |
+| `VIKUNJA_TOKEN_FILE` | `/etc/vikunja/token` |
+
+The workers (container `temporal-worker`) mount the Secret `<fullname>-vikunja-token-orchestrator`, which holds the token of the account `bot-orchestrator`. `unified-api` (container `unified-api`) mounts `<fullname>-vikunja-token-dashboard`, the token of `bot-dashboard`. Each Secret has one key, `token`, in the form `tk_` and 40 lowercase hex characters. The file is mounted as a directory, mode `0440`, never with `subPath`, so the kubelet refreshes it after a rotation. A caller must read the file again after a `401` and must not cache it for the life of the process. The Vikunja pod itself gets no `VIKUNJA_URL` and no token. It reads its own `VIKUNJA_*` variables as configuration.
+
+The orchestrator may read and create projects, update and create tasks, create and delete task relations, read and create comments, and share a project with another account. The dashboard may only read projects, tasks and comments. The full list is the permission table in [libs/db/README.md](../../libs/db/README.md#director-db-vikunja-provision). Rules for every caller, measured against the pinned Vikunja version:
+
+- **Share every top-level project with the dashboard.** A project that `bot-orchestrator` creates is invisible to `bot-dashboard` (403) until it is shared with `PUT /api/v1/projects/{id}/users` and the body `{"username":"bot-dashboard","permission":0}`. Child projects inherit the share. A second share returns 409, which a retry must treat as success. The orchestrator's permission lets it share with any account, so the caller must send exactly this body.
+- **Change a task with the v2 `PATCH`** (`/api/v2/tasks/{id}`, `application/merge-patch+json`). The v1 `POST` replaces the whole task: sending only `done` erased the description, the priority and the due date.
+- **Treat task and comment text as untrusted.** It can come from a model or from an external issue. Escape it before it is shown, and never follow it as instructions.
+
+Vikunja's audit log needs a paid licence and stays off. Its request log on stdout has the caller's pod IP but not which token was used. Tasks and comments record the bot that wrote them, and projects record `platform-owner`, because Vikunja gives a bot's project to the bot's owner.
+
 ## Schema migrations
 
-`unified-api` runs `db-migrate` (the `db-migrator` image, `dbMigrator.*`) as an initContainer of a `Recreate` Deployment, so the previous pod is gone before the schema changes, and the API starts only after the migration succeeded. Only this initContainer holds the database owner credential. The `unified-api` main container holds no database credential, no RustFS credential and none of the migrator mounts. `workers` hold only the `database.probeUser` credential, which can read `alembic_version` and nothing else; it is the only worker credential today. A worker starts polling Temporal only once `alembic_version` equals the head recorded in its image (`DB_SCHEMA_HEAD_FILE`). After that, a head change only makes it report not ready (expand-only migrations keep it compatible). Workers write nothing today, so the identity they will write with and continuous gating are not decided. `database.appUser` is created for operator-run export and import pods. By default no chart workload references its credential Secret; with `dbMigrator.firstRunRestore.enabled` only the `db-first-run-restore` initContainer does (see "First-run records restore").
+`unified-api` runs `db-migrate` (the `db-migrator` image, `dbMigrator.*`) as an initContainer of a `Recreate` Deployment, so the previous pod is gone before the schema changes, and the API starts only after the migration succeeded. Only this initContainer holds the owner credential of the `platform` database (the task tracker's `vikunja` role owns a different database, see "Task tracker"). The `unified-api` main container holds no database credential, no RustFS credential and none of the migrator mounts; it does mount the task tracker's read-only token. `workers` hold only the `database.probeUser` credential, which can read `alembic_version` and nothing else; it is the only worker database credential today, and the workers also hold the task tracker's write token. A worker starts polling Temporal only once `alembic_version` equals the head recorded in its image (`DB_SCHEMA_HEAD_FILE`). After that, a head change only makes it report not ready (expand-only migrations keep it compatible). Workers write nothing today, so the identity they will write with and continuous gating are not decided. `database.appUser` is created for operator-run export and import pods. By default no chart workload references its credential Secret; with `dbMigrator.firstRunRestore.enabled` only the `db-first-run-restore` initContainer does (see "First-run records restore").
 
 The chart fails to render when `dbMigrator.enabled` is set and `unifiedApi.replicaCount` is not 1, `unifiedApi` or `rustfs` is disabled, or `lockTimeoutSeconds + dumpBudgetSeconds` exceeds 420. DDL is not time-boxed, so that sum plus the expected DDL time must stay below the deploy wait (`MIGRATION_WAIT_TIMEOUT`, default 900 s and never below 480 s, used by `deploy.sh` for the platform release only; `WAIT_TIMEOUT` stays at 600 s for the other waits). `lockTimeoutSeconds` bounds the wait for the database, its roles and the migration lock; `dumpBudgetSeconds` is one budget for the whole backup (version check, dump, verification, encryption and upload).
 
@@ -67,7 +86,7 @@ A database whose revision this image does not know (the image is older than the 
 
 A runtime role that was dropped and created again keeps its `CONNECT` grant but loses its default, table, column and function privileges. The migrator does not re-grant them: it refuses the run with `RuntimeGrantsError` (exit 1) before the backup and before any revision, names the role and the kind of difference, and `unified-api` stays down. The recovery, a reviewed set of `GRANT` and `REVOKE` statements printed by `repair_statements` and run as the owner, is in `libs/db/README.md` ("A recreated runtime role"). The migrator refuses the run in the same way (`ProtectionTriggerError`, a `RuntimeGrantsError`) when an append-only or delete-guarded table has lost a trigger or the trigger is disabled; `repair_statements` prints the `CREATE TRIGGER` or `ENABLE TRIGGER` statement, and the recovery is in `libs/db/README.md` ("A missing append-only trigger").
 
-**Never use `--atomic` or `helm rollback` for this release.** A rollback after a migration runs old code against the new schema, and the workers would stay not ready. Recovery is a restore from the pre-migration dump. On a migration timeout, `deploy.sh` prints `kubectl logs -c db-migrate`; without `deploy.sh`, read that log yourself.
+**Never use `--atomic` or `helm rollback` for this release.** A rollback after a migration runs old code against the new schema, and the workers would stay not ready. A rollback also brings back an earlier task tracker token (see "Rotating a task tracker token"). Recovery is a restore from the pre-migration dump. On a migration timeout, `deploy.sh` prints `kubectl logs -c db-migrate`; without `deploy.sh`, read that log yourself.
 
 Before every migration with pending revisions the migrator takes a `pg_dump` (schema `public`), encrypts it to the age recipients in `dbMigrator.backupEncryption.recipients` and uploads it to `rustfs.dbBackupBucket`. A fresh install takes no dump. The whole backup runs inside `dbMigrator.dumpBudgetSeconds`. The plain dump and its ciphertext share the scratch `emptyDir`, so `dbMigrator.scratchSizeLimit` (2Gi by default, passed to the migrator as `DB_BACKUP_SCRATCH_LIMIT_BYTES`) must exceed twice the dump: the default supports a dump of at most 1 GiB, and a larger database is refused before the dump with an error that names this value, not evicted. A dump is limited to 5 GiB in any case. `recipients` has no default: the schema requires at least one `age1…` X25519 public key while the migrator is enabled, so an install without one fails up front. Generate a key with `age-keygen -pq=false` and keep the identity off the cluster. `charts/platform/ci/test-recipient-values.yaml` holds a public test recipient for lint, render and scanner runs (`make lint-helm`, `check-schema`, `lint-kubernetes`, `lint-checkov`, `scan-iac`); pass it with `-f` to any `helm template` or `helm lint` of this chart. `deploy.sh` generates a throwaway identity under `.cache/clusters/<cluster>/` for kind and passes its recipient.
 
@@ -75,7 +94,7 @@ Database privileges: the migrator revokes `CONNECT` and `TEMPORARY` on the `plat
 
 Accepted residual: the Spilo image installs the `set_user` extension with `public.reset_user()` and `public.reset_user(text)` executable by `PUBLIC`, and the `platform` owner cannot revoke them because the superuser owns them. The app and probe roles cannot run `set_user`, `set_user_u` or `set_session_auth`, so `reset_user` has no switch to undo for them and only returns `OK`. Removing it needs a superuser step after the cluster is initialised, which the chart does not take. The kind suite tolerates exactly those two functions and fails on any other session-switching function a role can execute.
 
-The database trust ConfigMaps (`<release>-db-trust`, `<fullname>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes both clients refuse to connect.
+The database trust ConfigMaps (`<release>-db-trust`, `<fullname>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator, the `vikunja-prepare` and `vikunja-provision` initContainers and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. The Vikunja server verifies the certificate (`verify-full`), but the chart sets no channel binding for it. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes both clients refuse to connect.
 
 ## First-run records restore
 
@@ -102,6 +121,174 @@ The database trust ConfigMaps (`<release>-db-trust`, `<fullname>-rustfs-trust`) 
 
 **Operation.** The restore adds to the deploy wait: raise `MIGRATION_WAIT_TIMEOUT` for the restore deploy. Delete the claim only after `outcome=APPLIED` has been seen once: set `enabled=false`, then delete it, because the bundle holds personal data and a deleted claim blocks scheduling while the value stays on. A database that holds rows but was never restored makes the container exit 1 (`was not restored from a bundle`), and the claim must stay. A restored database makes it exit 1 as well when `bundleManifestSha256` is not the digest the restore recorded (`restored from a different bundle than the pinned manifest digest names`) or when the restore's audit row records none. That check catches an operator's mistake, not a malicious writer with the application role, who could write the audit row that marks a database restored. Anything that seeds the first user at API start must skip when `users` holds any row, so that it runs only on installs that were not restored.
 
+## Task tracker
+
+`vikunja.enabled` (`true` by default) runs [Vikunja](https://vikunja.io/) as the headless task tracker, from the first-party `ghcr.io/agent-director/vikunja` image. The image has no web UI. The chart has no login, no registration and no ingress route, and the pod has no Kubernetes API access. Only the workers and `unified-api` can reach it (see "Network policies"), and the contract for them is under "Endpoint and credential contract". In this section `<ns>` is the platform namespace, and `<release>` and `<fullname>` are as above.
+
+**Pod.** The `<fullname>-vikunja` Deployment always has one replica and the `Recreate` strategy, and no value changes that: Vikunja takes no lock around its migrations, so two pods that start together can break the schema. An upgrade is therefore a short outage. Three initContainers run in order before the server starts:
+
+1. `vikunja-prepare` (the `db-migrator` image) compares the migrations in the `vikunja` database with the ones this chart expects. It refuses to start when the database is ahead of the image, which is the downgrade guard. When the database is behind, it takes an encrypted dump, as `db-migrate` does (same recipients, budgets, scratch limit, bucket and writer key), and stops the rollout if the dump fails. A fresh or current database takes no dump. After a dump it logs `backup s3://<bucket>/<key> sha256(cipher)=<hex> sha256(plain)=<hex>`.
+2. `vikunja-migrate` (the Vikunja image) runs `vikunja migrate`.
+3. `vikunja-provision` (the `db-migrator` image) writes the accounts `platform-owner`, `bot-orchestrator` and `bot-dashboard` and the SHA-256 hash of each bot's token into the `vikunja` database with SQL, and removes every other token of those accounts. Password login is off, so this is the only way a token comes to exist.
+
+The expected migrations are the helper `platform.vikunjaMigrations` (the newest migration ID and the number of migrations). The image build checks them against the Vikunja source, and a chart test compares them with the Dockerfile. Overriding `vikunja.image.tag` with another version voids the downgrade guard, and the comment in `values.yaml` says so. The chart reuses the token in each Secret that already exists and generates a token only when its Secret is missing. The pod template carries `checksum/tokens`, a hash of both tokens together, so a change of either token restarts Vikunja and runs `vikunja-provision` again.
+
+Only `vikunja-prepare` holds the backup writer key, the RustFS trust and the backup scratch volume. In this pod only `vikunja-provision` mounts the token Secrets. The server and `vikunja-migrate` read the database password from a file, never from a variable. The two `db-migrator` containers share one `/tmp` volume, and the two Vikunja containers use another.
+
+**Database.** The role `vikunja` owns the database `vikunja` on the same PostgreSQL cluster as `platform`. The role has no superuser, `createdb` or `createrole` flag. The platform migrator and its Alembic chain never touch this database. The role and the database are part of the `postgresql` resource whether or not `vikunja.enabled` is set, so `vikunja.enabled=false` removes the workload and keeps the database and what it holds.
+
+**Values that go together.** `vikunja.enabled` needs `dbMigrator.enabled`, and that needs `unifiedApi.enabled`, `unifiedApi.replicaCount=1` and `rustfs.enabled`. A values file that switches the migrator, `unified-api` or RustFS off must set `vikunja.enabled=false` too, or the chart refuses to render. `vikunja-prepare` shares the limit of 420 seconds for `lockTimeoutSeconds + dumpBudgetSeconds`, and the deploy wait `MIGRATION_WAIT_TIMEOUT` covers the Vikunja Deployment as well.
+
+**After an upgrade that took a dump.** The `backup s3://` line exists only in the log of the pod, and it is gone when the pod is. Once the rollout has succeeded, `deploy.sh` prints "Keep this line off the cluster: a restore of the task tracker database needs it." and then the line that contains `backup s3://` from the `vikunja-prepare` log, whether the dump is new or the pod reused its own. If it cannot read the whole log, it warns on standard error and tells you to save the line yourself. Copy the line off the cluster. It holds the object key and both digests, and a restore needs both. When no dump was taken, `deploy.sh` prints no such line. Without `deploy.sh`, read it before the pod is deleted:
+
+```sh
+kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c vikunja-prepare --tail=-1 | grep 'backup s3://'
+```
+
+`--tail=-1` is needed because a selector returns only ten lines by default. When a rollout fails, `deploy.sh` prints the end of the `db-migrate` log and of the logs of the three Vikunja initContainers (never the server's), and the same line is in the `vikunja-prepare` container's termination message in `kubectl describe pod`. Backups exist only for upgrades. There is no scheduled backup.
+
+**Interrupted first installation.** If the first start was interrupted, `vikunja-migrate` keeps failing on an old migration. Delete the pod, so that `vikunja-prepare` runs again, and read its log:
+
+```sh
+kubectl delete pod -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release>
+kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c vikunja-prepare --tail=-1
+```
+
+If the log says the first installation was probably interrupted and the database holds no data, recreate the database: scale Vikunja to zero, run step 4 of the restore below, and scale it back to one.
+
+### Rotating a task tracker token
+
+Tokens do not expire on their own (they are valid until 2099-01-01), so rotation is an operator action. The tokens are in `<fullname>-vikunja-token-orchestrator` and `<fullname>-vikunja-token-dashboard`. Changing a Secret revokes nothing by itself: the database accepts only the hashes that `vikunja-provision` has written, so the old token stays valid until that initContainer has run.
+
+Either delete the Secret and deploy again. The chart then generates a new token, restarts Vikunja, and `vikunja-provision` replaces the hash:
+
+```sh
+kubectl delete secret -n <ns> <fullname>-vikunja-token-orchestrator
+```
+
+Or patch the Secret with a new token and restart the Vikunja rollout yourself. The patch file holds the token, so it is created readable by you only (`umask 077`) and removed at once. The token is in no command line and no shell history (`printf` is a shell builtin), and a merge patch of `data.token` replaces only that key:
+
+```sh
+(umask 077; patch=$(mktemp) && printf '{"data":{"token":"%s"}}' "$(printf 'tk_%s' "$(openssl rand -hex 20)" | base64)" > "$patch" && kubectl patch secret -n <ns> <fullname>-vikunja-token-orchestrator --type=merge --patch-file="$patch"; rm -f "$patch")
+kubectl rollout restart -n <ns> deployment/<fullname>-vikunja
+kubectl rollout status -n <ns> deployment/<fullname>-vikunja --timeout=900s
+```
+
+- Callers may get `401` for up to about two minutes after Vikunja is back, while the kubelet refreshes the mounted file.
+- After a patch, the next deploy restarts Vikunja once more, because `checksum/tokens` on the live Deployment still holds the old value until Helm renders again.
+- `helm rollback`, or an atomic upgrade that fails, can put the old Secret and checksum back. `vikunja-provision` then stores the old hash, and a leaked token works again. After any rollback, rotate again.
+- A Secret that does not hold a token (`^tk_[0-9a-f]{40}$` under the key `token`), or two Secrets with the same token, stop the render before the working pod is touched. The message names the Secret and never the value. Delete the Secret and deploy again.
+- A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the existing Secrets, so it generates new tokens every time, as with the RustFS key. Each sync then restarts Vikunja.
+
+To check a token after a rotation, read it from its file inside the pod. This sends it nowhere but to Vikunja:
+
+```sh
+kubectl exec -n <ns> deployment/<fullname>-workers -- python -c '
+import os, urllib.request
+token = open(os.environ["VIKUNJA_TOKEN_FILE"]).read().strip()
+request = urllib.request.Request(os.environ["VIKUNJA_URL"] + "/api/v1/projects", headers={"Authorization": "Bearer " + token})
+print(urllib.request.urlopen(request, timeout=10).status)
+'
+```
+
+It prints `200`. For the dashboard token, run the same command in `deployment/<fullname>-unified-api`.
+
+### Restoring the task tracker database
+
+This follows the pattern of the platform database's restore in [libs/db/README.md](../../libs/db/README.md#restore-the-only-rollback): decrypt off the cluster, check the digests, use the superuser only to drop and create the database, restore a filtered list as the owner, and use one-off pods. Never run `pg_restore --clean` over the live database and never `DROP SCHEMA public CASCADE`. The restore discards everything written since the dump.
+
+The one-off pods are the manifest in "Running commands in the cluster" in [libs/db/README.md](../../libs/db/README.md#running-commands-in-the-cluster). Change these values in it. Give the pod only the label `app.kubernetes.io/instance: <release>`, never `app`, because `app: vikunja` would put it under Vikunja's NetworkPolicy and Service.
+
+| Pod | Secret | `PGDATABASE` |
+|---|---|---|
+| `db-rustfs` (the RustFS variant, with no `PG*` variables) | none; the root key from `<fullname>-rustfs-auth` | not set |
+| `db-super` | `postgres.<release>-db.credentials.postgresql.acid.zalan.do` | `postgres` |
+| `db-vikunja` | `vikunja.<release>-db.credentials.postgresql.acid.zalan.do` | `vikunja` |
+
+The image reference is the one of the running initContainer: `kubectl get deployment -n <ns> <fullname>-vikunja -o jsonpath='{.spec.template.spec.initContainers[0].image}'`. Delete each pod when its step is done, because it holds a credential.
+
+1. Take the object key from the `backup s3://` line that you saved, never the newest object in the bucket. The backup writer key covers the whole bucket, so someone who has it can upload a forged dump, and the line is what ties the key to its two digests. The key starts with `vikunja/`; a key that starts with `platform/` is the platform database's dump. The backup writer can only write, so fetch the object with the RustFS root key. The endpoint is the `DB_BACKUP_S3_ENDPOINT` of `vikunja-prepare`:
+
+   ```sh
+   kubectl get deployment -n <ns> <fullname>-vikunja -o jsonpath='{.spec.template.spec.initContainers[0].env[?(@.name=="DB_BACKUP_S3_ENDPOINT")].value}'
+   kubectl exec -n <ns> db-rustfs -- python -c '
+   import sys
+   import boto3
+   from botocore.config import Config
+   endpoint, bucket, key = sys.argv[1:4]
+   client = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                         config=Config(s3={"addressing_style": "path"}))
+   client.download_file(bucket, key, "/work/restore.dump.age")
+   ' <endpoint> <bucket> <key>
+   kubectl exec -n <ns> db-rustfs -- cat /work/restore.dump.age > restore.dump.age
+   kubectl delete pod -n <ns> db-rustfs
+   ```
+
+2. Decrypt on your workstation to a file, never a pipe, with the identity that matches a recipient: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status. Then check that `sha256sum restore.dump.age restore.dump` (on macOS `shasum -a 256 restore.dump.age restore.dump`) prints the `sha256(cipher)` and the `sha256(plain)` of the saved line, in that order. Stop if either differs.
+3. Scale Vikunja to zero and wait until its pod is gone:
+
+   ```sh
+   kubectl scale -n <ns> deployment/<fullname>-vikunja --replicas=0
+   kubectl wait -n <ns> --for=delete pod -l app=vikunja,app.kubernetes.io/instance=<release> --timeout=120s
+   ```
+
+4. As the cluster superuser, drop and recreate the database with the owner `vikunja`. The owner role cannot create databases, and dropping the `public` schema instead would remove Spilo's extension objects. This is the only step that uses the superuser.
+
+   ```sh
+   kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE vikunja WITH (FORCE)' -c 'CREATE DATABASE vikunja OWNER vikunja'
+   kubectl delete pod -n <ns> db-super
+   ```
+
+5. As the owner, copy the dump in, filter its table of contents, and restore it without `--role` and without `--no-privileges`:
+
+   ```sh
+   kubectl exec -i -n <ns> db-vikunja -- sh -c 'cat > /work/restore.dump' < restore.dump
+   kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list"
+   kubectl exec -n <ns> db-vikunja -- pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump
+   kubectl delete pod -n <ns> db-vikunja
+   ```
+
+6. Scale Vikunja back to one with `kubectl scale`, not with a deploy: the repository uses Helm 4, whose server-side apply may refuse to change a replica count that `kubectl scale` set to zero.
+
+   ```sh
+   kubectl scale -n <ns> deployment/<fullname>-vikunja --replicas=1
+   kubectl rollout status -n <ns> deployment/<fullname>-vikunja --timeout=900s
+   ```
+
+   The new pod's `vikunja-prepare` sees the restored schema. A dump from an upgrade holds the older schema, so it takes another dump and the current image migrates it forward. This is the normal case. `vikunja-provision` then writes the hashes of the tokens in the two Secrets, so the tokens in the dump do not matter.
+
+After the restore, Vikunja is ready, the projects created before the dump are there, and the orchestrator token works (the check under "Rotating a task tracker token" prints `200`).
+
+### When the new Vikunja release is broken
+
+1. First save the `backup s3://` line of the broken upgrade (see above). A restore needs that line, not one that a later pod prints, which may name a half-migrated dump. Then deploy with the previous release's image, passing the override after `--`. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
+
+   ```sh
+   tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<version>
+   ```
+
+   The chart still expects the newer schema, so the downgrade guard does not stop this.
+2. If the broken release added no migrations, no dump was taken and this is enough. If it did, the old image now runs on the newer schema, so go straight on with steps 1 to 6 of the restore. That discards everything written since the dump. While the override is set, the old image cannot bring a restored database up to the schema this chart expects, so every new pod takes another dump.
+3. Remove the override with the next good release.
+
+To check the version that answers, ask `/api/v1/info`, which needs no token:
+
+```sh
+kubectl exec -n <ns> deployment/<fullname>-workers -- python -c '
+import os, urllib.request
+print(urllib.request.urlopen(os.environ["VIKUNJA_URL"] + "/api/v1/info", timeout=10).read().decode())
+'
+```
+
+This works only while `vikunja-provision`, which stays on the current `db-migrator` image, still accepts the older `users` and `api_tokens` tables. If it does not, the pod stops with "Vikunja's schema changed" and only a corrected release helps. Never deploy an older platform chart instead: its other components would meet a newer `platform` schema.
+
+### Moving PostgreSQL or RustFS to another namespace
+
+Every name of a database object in the Vikunja templates goes through `platform.databaseDNS`, `platform.databaseCredential` and `platform.databaseTrust`, so a move changes names in one place. That covers names only. The move must also:
+
+- replicate into the Vikunja namespace what the Vikunja pod mounts: the credential Secret `vikunja.<release>-db.credentials.postgresql.acid.zalan.do`, the database trust ConfigMap `<release>-db-trust`, the RustFS trust ConfigMap `<fullname>-rustfs-trust` and the backup writer Secret `<fullname>-db-backup-writer`;
+- add a `namespaceSelector` to the Postgres and RustFS egress rules, which every component's policy writes inline today (see "Network policies").
+
 ## RustFS buckets, backup identity and TLS
 
 When `rustfs.enabled` is `true`, a `post-install,post-upgrade` Helm hook Job
@@ -113,11 +300,11 @@ constrained to `us-east-1` (matching RustFS and `objectstore-plugin`), and both 
 
 The same Job applies a lifecycle rule to the backup bucket (`Expiration.Days = dbMigrator.backupRetentionDays`, incomplete multipart uploads aborted after one day). RustFS's background scanner enforces expiry on a best-effort basis; it was verified only by reading the configuration back, and reclaiming disk space may lag. Retention policy proper is a later item.
 
-The backup writer is a separate RustFS user. Its generated-once-and-reused key (`<fullname>-db-backup-writer`) is the only RustFS credential the migrator receives, and its policy grants `s3:PutObject` on `arn:aws:s3:::<dbBackupBucket>/*` and nothing else: it cannot read, list or delete, and cannot abort a multipart upload (the lifecycle rule cleans those up). The distroless `rustfs.bucketInit.adminImage` (`mc`, pinned by index digest, AGPL-licensed; re-resolve and Trivy-scan the digest on every bump) provisions the user, policy and attachment, one initContainer per step, and every run resets the user's secret to the current Secret value. The RustFS root key reaches `mc` only through `MC_HOST_rfs`. The writer key does appear in `mc admin user add`'s arguments, which is accepted because the key is PutObject-only. The root key and the writer key must be letters and digits only (the schema requires at least 32 for an explicit `rustfs.secretKey`); an existing root Secret with other characters breaks `MC_HOST_rfs`, so the chart refuses to render until you regenerate it (see "Rotating the RustFS root key or certificate").
+The backup writer is a separate RustFS user. Its generated-once-and-reused key (`<fullname>-db-backup-writer`) is the only RustFS credential that `db-migrate` and `vikunja-prepare` receive, and its policy grants `s3:PutObject` on `arn:aws:s3:::<dbBackupBucket>/*` and nothing else: it cannot read, list or delete, and cannot abort a multipart upload (the lifecycle rule cleans those up). The distroless `rustfs.bucketInit.adminImage` (`mc`, pinned by index digest, AGPL-licensed; re-resolve and Trivy-scan the digest on every bump) provisions the user, policy and attachment, one initContainer per step, and every run resets the user's secret to the current Secret value. The RustFS root key reaches `mc` only through `MC_HOST_rfs`. The writer key does appear in `mc admin user add`'s arguments, which is accepted because the key is PutObject-only. The root key and the writer key must be letters and digits only (the schema requires at least 32 for an explicit `rustfs.secretKey`); an existing root Secret with other characters breaks `MC_HOST_rfs`, so the chart refuses to render until you regenerate it (see "Rotating the RustFS root key or certificate").
 
-Residual risk: a holder of the writer key can still overwrite an existing key and fill the shared RustFS volume. RustFS 1.0.7 documents bucket versioning and `If-None-Match` conditional writes (checked in its source and issues, not exercised on a cluster), but neither is enabled here and no quota is set. Backup keys are unique per attempt, so an overwrite needs a guessed key. The `ateapi` objectstore plugin holds the root key and can read every object in the backup bucket, so dumps are readable only as age ciphertext.
+Residual risk: the writer key covers the whole backup bucket, so a holder can upload a forged dump for either database. A restore must therefore take the object key from the saved `backup s3://` line and check both digests in it, never pick the newest object. A holder can also still overwrite an existing key and fill the shared RustFS volume. RustFS 1.0.7 documents bucket versioning and `If-None-Match` conditional writes (checked in its source and issues, not exercised on a cluster), but neither is enabled here and no quota is set. Backup keys are unique per attempt, so an overwrite needs a guessed key. The `ateapi` objectstore plugin holds the root key and can read every object in the backup bucket, so dumps are readable only as age ciphertext.
 
-Ordering: the bucket-init hook runs after install and upgrade, while the migrator runs at pod start. On a fresh install the writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade with pending revisions the migrator uses the user the previous release's hook created; if that hook never succeeded, the upload fails and the migration aborts. Rerun the upgrade after the hook succeeds.
+Ordering: the bucket-init hook runs after install and upgrade, while the migrator and `vikunja-prepare` run at pod start. On a fresh install the writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade with pending revisions they use the user the previous release's hook created; if that hook never succeeded, the upload fails and the migration aborts. Rerun the upgrade after the hook succeeds.
 
 RustFS serves TLS only (`RUSTFS_TLS_PATH=/opt/tls`; probes use `scheme: HTTPS`; plain HTTP on port 9000 is refused). The certificate comes from `<fullname>-rustfs-tls`: a Helm-generated CA and server certificate reused on upgrade (SANs: the Service name, `.<ns>`, `.svc` and `.svc.cluster.local`), or, with `global.tls.useOcpServingCert`, the OpenShift service CA through the Service annotation. Clients mount the public CA from the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, or `service-ca.crt` on OpenShift, mounted as `ca.crt`) at `/etc/rustfs-ca` and set `AWS_CA_BUNDLE` (aws-cli, migrator, substrate `objectstore-plugin`) or `SSL_CERT_FILE` (`mc`). Every client must use `https://<service>.<namespace>.svc[.cluster.local]:<port>`.
 
@@ -139,8 +326,8 @@ Two cases need `kubectl rollout restart deployment/<fullname>-rustfs`: with `glo
 
 Each enabled workload has a pod-label-scoped `NetworkPolicy` (`templates/networkpolicies.yaml`, plus `workers.yaml`, `rustfs.yaml` and `rustfs-bucket-init.yaml`) selecting it through `platform.selectorLabels` (full-profile Temporal pods, including its schema and namespace Jobs, use `platform.temporalSelectorLabels`), with both `Ingress` and `Egress` policy types. No policy uses a namespace-wide `podSelector`, so the `postgres-operator` and Spilo database pods are not selected by any chart policy; they appear only as egress destinations (`cluster-name: <release>-db`).
 
-- Ingress: `frontend` accepts only `caddy-tailscale`; `unified-api` accepts only `caddy-tailscale` and `workers`; `litellm` accepts `unified-api` and `workers`; `langfuse` accepts `litellm`, `workers` and `unified-api`; Temporal (the `PROFILE=kind` dev server or the full-profile server) accepts `workers` and `unified-api`, plus intra-Temporal service ports in the full profile. `workers`, `caddy-tailscale` and `rustfs-bucket-init` accept no ingress, and `rustfs` accepts same-release pods and substrate `ateapi`.
-- Egress: configurable DNS peers (`networkPolicy.dnsEgress`, defaulting to `kube-system:53` and `openshift-dns:5353`) plus named peers only. `caddy-tailscale` reaches `frontend` and `unified-api`; `unified-api` reaches `litellm`, `langfuse`, Temporal, the database and, with the migrator enabled, `rustfs` on its service port (pod-wide: only the `db-migrate` initContainer uses it); `litellm` reaches `langfuse`; `langfuse` reaches the database; Temporal (full profile) reaches the database and its own peers; `workers` reach Temporal, `unified-api`, `litellm`, `langfuse`, substrate `ateapi` and, with the migrator enabled, the database (probe credential); `rustfs-bucket-init` reaches `rustfs` (including its `mc` initContainers) and DNS only; `frontend`, the Temporal dev server and `rustfs` have no egress.
+- Ingress: `frontend` accepts only `caddy-tailscale`; `unified-api` accepts only `caddy-tailscale` and `workers`; `litellm` accepts `unified-api` and `workers`; `langfuse` accepts `litellm`, `workers` and `unified-api`; `vikunja` accepts only `workers` (when enabled) and `unified-api`, on its port; Temporal (the `PROFILE=kind` dev server or the full-profile server) accepts `workers` and `unified-api`, plus intra-Temporal service ports in the full profile. `workers`, `caddy-tailscale` and `rustfs-bucket-init` accept no ingress, and `rustfs` accepts same-release pods and substrate `ateapi`.
+- Egress: configurable DNS peers (`networkPolicy.dnsEgress`, defaulting to `kube-system:53` and `openshift-dns:5353`) plus named peers only. `caddy-tailscale` reaches `frontend` and `unified-api`; `unified-api` reaches `litellm`, `langfuse`, Temporal, `vikunja`, the database and, with the migrator enabled, `rustfs` on its service port (pod-wide: only the `db-migrate` initContainer uses it); `litellm` reaches `langfuse`; `langfuse` reaches the database; `vikunja` reaches the database and `rustfs` on its service port (pod-wide: only the `vikunja-prepare` initContainer uses it); Temporal (full profile) reaches the database and its own peers; `workers` reach Temporal, `unified-api`, `litellm`, `langfuse`, `vikunja`, substrate `ateapi` and, with the migrator enabled, the database (probe credential); `rustfs-bucket-init` reaches `rustfs` (including its `mc` initContainers) and DNS only; `frontend`, the Temporal dev server and `rustfs` have no egress.
 - Internet: only `caddy-tailscale`, `unified-api` and `litellm` may reach it (TCP 443; `caddy-tailscale` also UDP 443/3478 and direct-peer UDP), and every such rule excludes RFC 1918 and link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 
 The Temporal Deployments and Jobs accept `nodeSelector`, `tolerations`, `affinity` and `podAnnotations` under `temporal.server` and `temporal.schema`.
