@@ -3204,6 +3204,15 @@ def test_image_secret_rules_leave_no_path_out_and_allow_only_aws_sample_keys(
     contents = dict.fromkeys(paths, token)
     contents["app/examples/key.py"] = "AKIA" + "Q7ZT2MWX4KLP6RBV"
     contents["app/examples/sample.py"] = "AKIA" + "IOSFODNN7EXAMPLE"
+    # A sample does not hide the secret around it, nor does the word EXAMPLE.
+    contents["app/token.py"] = "ghp_" + "a1B2" * 7 + "cEXAMPLE"
+    body = "\n".join(["MIIEpAIBAAKCAQEA" + "a1B2" * 12] * 6)
+    label = "RSA PRIVATE" + " KEY-----"
+    contents["app/key.pem"] = (
+        f"\n-----BEGIN {label}\n{body}\nAKIA" + "IOSFODNN7EXAMPLE"
+        f"\n{body}\n-----END {label}\n"
+    )
+    reported = paths | {"app/examples/key.py", "app/token.py", "app/key.pem"}
     for path, value in contents.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(f'key = "{value}"\n', encoding="utf-8")
@@ -3235,9 +3244,9 @@ def test_image_secret_rules_leave_no_path_out_and_allow_only_aws_sample_keys(
         )
         return {item["Target"] for item in json.loads(result.stdout).get("Results", [])}
 
-    assert found() == set()
+    assert not found() & paths
     config = str(ROOT / "trivy-image-secrets.yaml")
-    assert found("--secret-config", config) == paths | {"app/examples/key.py"}
+    assert found("--secret-config", config) == reported
 
 
 def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None:
@@ -3494,6 +3503,25 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     assert affected.returncode == 0, affected.stdout + affected.stderr
     for expected_image in ("unified-api", "platform-worker", "sandbox", "frontend"):
         assert f"PASS {expected_image}" in affected.stdout
+
+    # A change to the scan settings alone selects every image.
+    subprocess.run(
+        ["git", "checkout", "-f", "main"], cwd=repo, check=True, capture_output=True
+    )
+    for settings in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        original = (repo / settings).read_text(encoding="utf-8")
+        (repo / settings).write_text(original + "# changed\n", encoding="utf-8")
+        selected = subprocess.run(
+            ["make", "-C", str(repo), f"MISE={fake_mise}", "scan-local"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert selected.returncode == 0, selected.stdout + selected.stderr
+        for expected_image in ("unified-api", "platform-worker", "sandbox", "frontend"):
+            assert f"PASS {expected_image}" in selected.stdout, settings
+        (repo / settings).write_text(original, encoding="utf-8")
 
     unknown = subprocess.run(
         [
