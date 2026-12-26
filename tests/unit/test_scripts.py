@@ -126,6 +126,11 @@ case "$command" in
         elif [[ -n "${FAKE_PLATFORM_HELM:-}" ]]; then exec "$FAKE_PLATFORM_HELM" "$@"
         else printf '%s' "$(< "$FAKE_PLATFORM_MANIFEST")"; fi
         ;;
+      show)
+        [[ "$2" == crds ]] || exit 93
+        [[ "${FAIL_STAGE:-}" != crds ]] || exit 54
+        printf '%s\n' 'apiVersion: apiextensions.k8s.io/v1'
+        ;;
       upgrade)
         if [[ -n "${FAKE_DEPLOY_PID_FILE:-}" && " $* " == *' postgres-operator '* ]]; then
           printf '%s' "$$" > "$FAKE_DEPLOY_PID_FILE"
@@ -646,6 +651,22 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
     commands = harness.commands
+    platform_ns = next(
+        index
+        for index, command in enumerate(commands)
+        if "create namespace platform-unit" in command
+    )
+    rbac = next(
+        index
+        for index, command in enumerate(commands)
+        if "helm upgrade --install provider-release-unit-rbac charts/postgres-operator-rbac"
+        in command
+    )
+    crds = next(
+        index
+        for index, command in enumerate(commands)
+        if command.startswith("helm show crds postgres-operator")
+    )
     operator = next(
         index
         for index, command in enumerate(commands)
@@ -667,10 +688,44 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         for index, command in enumerate(commands)
         if command.startswith("kubectl ") and " exec " in command
     ]
-    assert operator < platform < min(sql) <= max(sql) < substrate
+    crd_apply = next(
+        index
+        for index, command in enumerate(commands)
+        if "apply --server-side --force-conflicts -f -" in command
+    )
+    crd_wait = next(
+        index
+        for index, command in enumerate(commands)
+        if "wait --for=condition=Established crd/operatorconfigurations.acid.zalan.do"
+        in command
+    )
+    # `helm show crds | kube apply` runs both stages concurrently in a shell pipeline,
+    # so either side may log first, while both complete before CRD wait and operator install.
+    assert (
+        platform_ns
+        < rbac
+        < min(crds, crd_apply)
+        < max(crds, crd_apply)
+        < crd_wait
+        < operator
+        < platform
+        < min(sql)
+        <= max(sql)
+        < substrate
+    )
     assert len(sql) == 4
+    assert "--namespace provider-unit --create-namespace" in commands[rbac]
+    assert "--set-string watchedNamespace=platform-unit" in commands[rbac]
     assert (
         "--repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
+        in commands[crds]
+    )
+    assert (
+        "--repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
+        in commands[operator]
+    )
+    assert (
+        "--set-string configKubernetes.watched_namespace=platform-unit"
         in commands[operator]
     )
     deploy_script = (REPO_ROOT / "tools/scripts/deploy.sh").read_text()
@@ -678,6 +733,7 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         r"^POSTGRES_OPERATOR_VERSION=(\S+)$", deploy_script, re.MULTILINE
     )
     assert version_match is not None
+    assert f"--version {version_match.group(1)}" in commands[crds]
     assert f"--version {version_match.group(1)}" in commands[operator]
     for component in (
         "unifiedApi",
@@ -691,6 +747,18 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
     # The Temporal schema and namespace Jobs are not hooks, so a failed Job must
     # fail the release instead of leaving it deployed without a namespace.
     assert "--wait --wait-for-jobs" in commands[platform]
+
+
+def test_failed_crd_show_aborts_before_operator_upgrade(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAIL_STAGE"] = "crds"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert not any(
+        "helm upgrade --install provider-release-unit postgres-operator" in command
+        for command in harness.commands
+    )
 
 
 def deploy_leftovers(harness: ScriptHarness) -> list[str]:
@@ -716,7 +784,8 @@ def test_platform_release_alone_uses_the_migration_wait_budget(
     assert result.returncode == 0, result.stderr
     by_target = {
         "platform": "helm upgrade --install release-unit charts/platform",
-        "provider": "helm upgrade --install provider-release-unit",
+        "provider-rbac": "helm upgrade --install provider-release-unit-rbac charts/postgres-operator-rbac",
+        "provider": "helm upgrade --install provider-release-unit postgres-operator",
         "substrate": "helm upgrade --install substrate-release-unit",
     }
     for name, prefix in by_target.items():
@@ -1349,12 +1418,29 @@ def normal_deploy_commands() -> list[str]:
             ),
             f"helm template {platform}",
             (
+                "helm upgrade --install provider-release-unit-rbac charts/postgres-operator-rbac"
+                " --namespace provider-unit --create-namespace"
+                f" --set-string watchedNamespace=platform-unit --wait {cluster}"
+            ),
+            (
+                "helm show crds postgres-operator"
+                " --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
+                " --version VERSION"
+            ),
+            "kubectl apply --server-side --force-conflicts -f -",
+            (
                 "helm upgrade --install provider-release-unit postgres-operator"
                 " --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator"
                 " --version VERSION --namespace provider-unit --create-namespace"
-                f" -f charts/postgres-operator-values.yaml --wait {cluster}"
+                " -f charts/postgres-operator-values.yaml"
+                f" --set-string configKubernetes.watched_namespace=platform-unit --wait {cluster}"
             ),
-            "kubectl wait --for=condition=Established crd/postgresqls.acid.zalan.do --timeout 600s",
+            (
+                "kubectl wait --for=condition=Established"
+                " crd/operatorconfigurations.acid.zalan.do"
+                " crd/postgresqls.acid.zalan.do"
+                " crd/postgresteams.acid.zalan.do --timeout 600s"
+            ),
             "kubectl create namespace platform-unit --dry-run=client -o json",
             # The two namespaces and the Secret tailscale-auth.
             *["kubectl apply -f -"] * 3,
@@ -1480,8 +1566,10 @@ def test_mock_deploy_runs_the_mock_around_the_platform_upgrade(
     context = "--context kind-owned-unit"
     api = "release-unit-platform-unified-api.platform-unit.svc.cluster.local:18000"
     steps = [
-        "helm upgrade --install provider-release-unit",
         "kubectl --context kind-owned-unit --request-timeout=15s create namespace platform-unit",
+        "helm upgrade --install provider-release-unit-rbac charts/postgres-operator-rbac",
+        "helm show crds postgres-operator",
+        "helm upgrade --install provider-release-unit postgres-operator",
         f"{MOCK_COMMAND} up {context} --namespace platform-unit --release release-unit",
         PLATFORM_UPGRADE,
         f"{MOCK_COMMAND} clients {context} --image registry.example/ingress:unit --api-address {api}",

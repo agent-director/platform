@@ -5,10 +5,18 @@ image:
   repository: zalando/postgres-operator
   tag: v2.0.3@sha256:2d3a7ca3950f8583fc16addaee94037dd6cd9e5b3f13836c486c958b2f228443
   pullPolicy: IfNotPresent
+rbac:
+  create: false
+serviceAccount:
+  create: false
+  name: platform-postgres-operator
+podServiceAccount:
+  name: platform-postgres-pod
 configGeneral:
-  enable_crd_registration: true
+  enable_crd_registration: false
   docker_image: ghcr.io/zalando/spilo-18:4.1-p2@sha256:258a87d34699387f3b6b45d30874c21c6b838ed51c9371ae2a70151d57137990
 configKubernetes:
+  watched_namespace: platform
   enable_readiness_probe: true
   # Spilo's postgres identity needs group access to the operator's 0640 TLS mount.
   spilo_runasuser: 101

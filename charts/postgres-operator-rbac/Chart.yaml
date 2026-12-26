@@ -1,0 +1,6 @@
+apiVersion: v2
+name: postgres-operator-rbac
+description: Scoped RBAC and ServiceAccount for the Zalando postgres-operator
+type: application
+version: 0.0.0
+appVersion: "0.0.0"
