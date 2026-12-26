@@ -187,10 +187,10 @@
       "$ref": "#/$defs/UsageQueryEcho"
     },
     "series": {
+      "description": "At most 50,000 points in total, over all series.",
       "items": {
         "$ref": "#/$defs/CostSeries"
       },
-      "maxItems": 1000,
       "title": "Series",
       "type": "array"
     },

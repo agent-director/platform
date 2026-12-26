@@ -1913,10 +1913,10 @@
             "$ref": "#/components/schemas/UsageQueryEcho"
           },
           "series": {
+            "description": "At most 50,000 points in total, over all series.",
             "items": {
               "$ref": "#/components/schemas/CostSeries"
             },
-            "maxItems": 1000,
             "title": "Series",
             "type": "array"
           },
@@ -4621,7 +4621,7 @@
             }
           },
           {
-            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 1,000 series is refused.",
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 50,000 points over all series is refused.",
             "explode": true,
             "in": "query",
             "name": "group_by",
@@ -4723,7 +4723,7 @@
           "granularity hour allows a range of at most 2,000 hours",
           "a time needs an offset, and its + is written as %2B, or use Z",
           "group_by repeats its key for each value",
-          "a query whose result would have more than 1,000 series is refused (422)"
+          "a query whose result would have more than 50,000 points over all series is refused (422)"
         ],
         "x-permissions": [
           "project.usage.view"
@@ -4766,7 +4766,7 @@
             }
           },
           {
-            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 1,000 series is refused.",
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 50,000 points over all series is refused.",
             "explode": true,
             "in": "query",
             "name": "group_by",
@@ -4867,7 +4867,7 @@
           "granularity hour allows a range of at most 2,000 hours",
           "a time needs an offset, and its + is written as %2B, or use Z",
           "group_by repeats its key for each value",
-          "a query whose result would have more than 1,000 series is refused (422)"
+          "a query whose result would have more than 50,000 points over all series is refused (422)"
         ],
         "x-permissions": [
           "platform.usage.view"

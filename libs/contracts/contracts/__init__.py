@@ -148,7 +148,7 @@ from contracts.schemas import (
     HydrateResponse,
 )
 from contracts.usage import (
-    MAX_USAGE_SERIES,
+    MAX_USAGE_POINTS,
     MONEY_DECIMALS,
     BudgetStatus,
     BudgetStatusList,
@@ -185,7 +185,7 @@ __all__ = [
     "INVITATION_TTL",
     "LEGACY_UNMANIFESTED",
     "MAX_BUNDLE_BYTES",
-    "MAX_USAGE_SERIES",
+    "MAX_USAGE_POINTS",
     "MONEY_DECIMALS",
     "NON_MEMBER_CONSTRAINT",
     "NO_CAPABILITY",

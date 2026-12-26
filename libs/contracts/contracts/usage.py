@@ -95,8 +95,8 @@ _MAX_RANGE = timedelta(days=400)
 # Keeps a series at 2,000 points or fewer. The longest range has fewer points than
 # that for every other granularity.
 _MAX_HOURLY_RANGE = timedelta(hours=2000)
-MAX_USAGE_SERIES = 1000
-"""The most series that one response holds."""
+MAX_USAGE_POINTS = 50_000
+"""The most points that one response holds, over all its series."""
 
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
@@ -133,8 +133,8 @@ class UsageQueryBase(BaseModel):
                 "a time needs an offset, and its + is written as %2B, or use Z",
                 "group_by repeats its key for each value",
                 (
-                    f"a query whose result would have more than {MAX_USAGE_SERIES:,} "
-                    "series is refused (422)"
+                    f"a query whose result would have more than {MAX_USAGE_POINTS:,} "
+                    "points over all series is refused (422)"
                 ),
             ]
         },
@@ -162,7 +162,8 @@ class UsageQueryBase(BaseModel):
         description=(
             "Return one series for each combination of these. Repeat the key for "
             "each value. Left out: one series for everything. A query whose result "
-            f"would have more than {MAX_USAGE_SERIES:,} series is refused."
+            f"would have more than {MAX_USAGE_POINTS:,} points over all series is "
+            "refused."
         ),
         json_schema_extra={"uniqueItems": True},
     )
@@ -289,7 +290,9 @@ class UsageResponse(BaseModel):
         )
     )
     as_of: AwareDatetime = Field(description="The time up to which costs are counted.")
-    series: list[CostSeries] = Field(max_length=MAX_USAGE_SERIES)
+    series: list[CostSeries] = Field(
+        description=(f"At most {MAX_USAGE_POINTS:,} points in total, over all series.")
+    )
 
 
 # Budgets
