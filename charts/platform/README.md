@@ -261,7 +261,7 @@ The image reference is the one of the running initContainer: `kubectl get deploy
    kubectl delete pod -n <ns> db-vikunja
    ```
 
-6. Scale Vikunja back to one with `kubectl scale`, not with a deploy: the repository uses Helm 4, whose server-side apply may refuse to change a replica count that `kubectl scale` set to zero.
+6. Scale Vikunja back to one with `kubectl scale`, so that nothing but the tracker changes during the restore. A deploy also sets the replica count back to one, but it applies the whole release.
 
    ```sh
    kubectl scale -n <ns> deployment/<fullname>-vikunja --replicas=1
