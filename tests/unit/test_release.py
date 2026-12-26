@@ -6937,9 +6937,9 @@ def test_build_status_reports_no_run_for_a_sha_that_is_not_on_origin_main(
     repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     api = build_api([build_run(chain[4], 2, "in_progress")])
-    runner, out = run_build_status(repo, capsys, chain[4], api)
+    out = run_build_status(repo, capsys, chain[4], api)[1]
     assert out == no_build(chain[4])
-    assert not [call for call in runner.calls if "actions/" in " ".join(call)]
+    assert api.paths() == []
 
 
 @pytest.mark.usefixtures("platform_repository")
