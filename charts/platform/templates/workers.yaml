@@ -74,6 +74,9 @@ spec:
               mountPath: /etc/db-trust
               readOnly: true
             {{- end }}
+            {{- if .Values.vikunja.enabled }}
+            {{- include "platform.vikunjaConsumerMount" . | nindent 12 }}
+            {{- end }}
           env:
             - name: WORKER_HEALTH_PORT
               value: {{ .Values.workers.health.port | quote }}
@@ -117,6 +120,9 @@ spec:
                   name: {{ include "platform.databaseProbeCredential" . }}
                   key: password
             {{- end }}
+            {{- if .Values.vikunja.enabled }}
+            {{- include "platform.vikunjaConsumerEnv" . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -127,6 +133,9 @@ spec:
             items:
               - key: {{ include "platform.databaseCAKey" . }}
                 path: ca.crt
+        {{- end }}
+        {{- if .Values.vikunja.enabled }}
+        {{- include "platform.vikunjaConsumerVolume" (dict "root" . "component" "vikunja-token-orchestrator") | nindent 8 }}
         {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -163,6 +172,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" $ "component" $component) }}
+    {{- end }}
+    {{- if .Values.vikunja.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.vikunjaPort" . }}
     {{- end }}
     {{- if .Values.dbMigrator.enabled }}
     - to:

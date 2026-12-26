@@ -393,7 +393,7 @@ identity is referenced. Pair it with platform.dbBackupVolumes. Arg: root context
 {{/*
 The newest migration ID and the number of migrations of the Vikunja image, which vikunja-prepare compares with the
 database. They are the ARGs VIKUNJA_MIGRATION_HEAD and VIKUNJA_MIGRATION_COUNT of images/vikunja/Dockerfile, which
-the image build checks against the upstream source. Change all three together. Returns JSON.
+the image build checks against the upstream source. Change the helper and both ARGs together. Returns JSON.
 */}}
 {{- define "platform.vikunjaMigrations" -}}
 {"head":"20261217124827","count":170}
@@ -466,4 +466,37 @@ Arg: root context.
   value: "10"
 - name: VIKUNJA_DATABASE_MAXIDLECONNECTIONS
   value: "2"
+{{- end -}}
+
+{{/*
+Environment of a container that calls Vikunja: its address and the file that holds its token. The names say Vikunja
+because other trackers will get their own pair. Only the Vikunja server reads VIKUNJA_* as its own configuration, so
+never add these to its pod. Arg: root context.
+*/}}
+{{- define "platform.vikunjaConsumerEnv" -}}
+- name: VIKUNJA_URL
+  value: {{ printf "http://%s:%s" (include "platform.serviceDNS" (dict "root" . "component" "vikunja")) (include "platform.vikunjaPort" .) | quote }}
+- name: VIKUNJA_TOKEN_FILE
+  value: /etc/vikunja/token
+{{- end -}}
+
+{{/* Mount of platform.vikunjaConsumerVolume. A directory, never a subPath: a subPath mount is not refreshed after a rotation. */}}
+{{- define "platform.vikunjaConsumerMount" -}}
+- name: vikunja-token
+  mountPath: /etc/vikunja
+  readOnly: true
+{{- end -}}
+
+{{/*
+Pod volume holding one consumer's token as /etc/vikunja/token. Call with (dict "root" $ "component" <name>), where the
+component is the literal vikunja-token-orchestrator or vikunja-token-dashboard.
+*/}}
+{{- define "platform.vikunjaConsumerVolume" -}}
+- name: vikunja-token
+  secret:
+    secretName: {{ include "platform.resourceName" . }}
+    defaultMode: 0440
+    items:
+      - key: token
+        path: token
 {{- end -}}

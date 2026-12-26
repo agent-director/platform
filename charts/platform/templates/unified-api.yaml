@@ -204,6 +204,9 @@ spec:
                   optional: true
             - name: GITHUB_REPO
               value: {{ .Values.unifiedApi.githubRepo | quote }}
+            {{- if .Values.vikunja.enabled }}
+            {{- include "platform.vikunjaConsumerEnv" . | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -214,6 +217,9 @@ spec:
               mountPath: /app/unified_api/litellm_config.yaml
               subPath: litellm_config.yaml
               readOnly: true
+            {{- if .Values.vikunja.enabled }}
+            {{- include "platform.vikunjaConsumerMount" . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -244,6 +250,9 @@ spec:
           emptyDir:
             sizeLimit: 16Mi
         {{- end }}
+        {{- end }}
+        {{- if .Values.vikunja.enabled }}
+        {{- include "platform.vikunjaConsumerVolume" (dict "root" . "component" "vikunja-token-dashboard") | nindent 8 }}
         {{- end }}
 ---
 apiVersion: v1

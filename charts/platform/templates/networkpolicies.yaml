@@ -151,6 +151,15 @@ spec:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "rustfs") }}
     {{- end }}
+    {{- if .Values.vikunja.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.vikunjaPort" . }}
+    {{- end }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
