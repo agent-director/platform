@@ -648,10 +648,10 @@ SCHEMA_JOB = "Job/platform-temporal-schema-1"
         ),
         # A changed tag of a third-party image, and another repository of our own.
         (
-            "Deployment/platform-litellm",
+            "Deployment/platform-langfuse",
             f"{CONTAINER}.image",
-            "ghcr.io/berriai/litellm:other",
-            "container litellm image",
+            "docker.io/langfuse/langfuse:other",
+            "container langfuse image",
         ),
         (
             CADDY,

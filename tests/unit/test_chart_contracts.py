@@ -158,6 +158,7 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
             "workers.enabled": True,
             "unifiedApi.service.port": 8189,
             "frontend.service.port": 3339,
+            "litellm.enabled": True,
             "litellm.service.port": 4149,
             "rustfs.service.port": 9199,
             "langfuse.service.port": 3439,
@@ -879,7 +880,7 @@ DATABASE_SELECTOR = {"cluster-name": f"{RELEASE}-db"}
 PRIVATE_CIDRS = {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
 PEER_KEYS = {"ingress": "from", "egress": "to"}
 TEMPORAL_RING_PORTS = (7234, 7235, 6933, 6934, 6935, 6939)
-NETWORK_POLICY_PROFILES = ("default", "kind", "temporal-dev")
+NETWORK_POLICY_PROFILES = ("default", "kind", "temporal-dev", "litellm")
 
 
 def render_profile(chart_dir: str, profile: str) -> list[Manifest]:
@@ -888,6 +889,8 @@ def render_profile(chart_dir: str, profile: str) -> list[Manifest]:
         return render(chart, values_files=[chart / "values-kind.yaml"])
     if profile == "temporal-dev":
         return render(chart, {"temporal.enabled": False, "temporalDev.enabled": True})
+    if profile == "litellm":
+        return render(chart, {"litellm.enabled": True})
     return render(chart)
 
 
@@ -1017,7 +1020,7 @@ def test_network_policies_are_scoped_to_real_pods(chart_dir: str, profile: str) 
 
 
 def test_service_network_policy_contracts(chart_dir: str) -> None:
-    documents = render(Path(chart_dir))
+    documents = render(Path(chart_dir), {"litellm.enabled": True})
     api, workers = workload("unified-api"), workload("workers")
     litellm, langfuse = workload("litellm"), workload("langfuse")
 
@@ -1130,6 +1133,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
 
     custom_dns_docs = render(
         Path(chart_dir),
+        {"litellm.enabled": True},
         json_settings={
             "networkPolicy.dnsEgress": [{"namespace": "coredns-custom", "port": 1053}]
         },
@@ -1174,9 +1178,44 @@ def test_network_policies_omit_disabled_components(chart_dir: str) -> None:
     )
     names = names_of(documents, "NetworkPolicy")
     assert not {workload("litellm-netpol"), workload("langfuse-netpol")} & names
-    api_policy = resource(documents, "NetworkPolicy", workload("unified-api-ingress"))
-    for port in (4000, 3000):
-        assert not rules_for_port(api_policy, "egress", port)
+    for component in ("unified-api-ingress", "workers-netpol"):
+        policy = resource(documents, "NetworkPolicy", workload(component))
+        for port in (4000, 3000):
+            assert not rules_for_port(policy, "egress", port), component
+
+
+@pytest.mark.parametrize("litellm", [False, True])
+@pytest.mark.parametrize("langfuse", [False, True])
+def test_egress_names_exactly_the_enabled_components(
+    chart_dir: str, litellm: bool, langfuse: bool
+) -> None:
+    documents = render(
+        Path(chart_dir), {"litellm.enabled": litellm, "langfuse.enabled": langfuse}
+    )
+    api, workers = (
+        resource(documents, "NetworkPolicy", workload(name))
+        for name in ("unified-api-ingress", "workers-netpol")
+    )
+    for policy in (api, workers):
+        for component, port, enabled in (
+            ("litellm", 4000, litellm),
+            ("langfuse", 3000, langfuse),
+        ):
+            expected = {workload(component)} if enabled else set()
+            assert allowed_workloads(documents, policy, "egress", port) == expected
+    assert allowed_workloads(documents, workers, "egress", 8000) == {
+        workload("unified-api")
+    }
+
+
+@pytest.mark.parametrize("profile", ["default", "kind", "temporal-dev"])
+def test_litellm_is_off_unless_enabled(chart_dir: str, profile: str) -> None:
+    documents = render_profile(chart_dir, profile)
+    for kind in ("Deployment", "Service"):
+        assert workload("litellm") not in names_of(documents, kind)
+    assert "berriai/litellm" not in json.dumps(documents)
+    # The API still serves the model configuration from this file.
+    assert workload("litellm-config") in names_of(documents, "ConfigMap")
 
 
 def test_runtime_environment_and_pull_policy_are_rendered(chart_dir: str) -> None:

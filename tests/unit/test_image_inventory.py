@@ -879,6 +879,7 @@ def test_the_inventory_matches_the_images_the_charts_run(chart_dir: str) -> None
         *render(chart),
         *render(chart, values_files=[chart / "values-kind.yaml"]),
         *render(chart, {"temporal.enabled": False, "temporalDev.enabled": True}),
+        *render(chart, {"litellm.enabled": True}),
         *render(chart_path(chart_dir, "agent-substrate")),
     ]:
         used |= document_images(document, operator)
