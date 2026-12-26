@@ -221,22 +221,24 @@ def _unusable(reason: str) -> SignatureRejected:
 def load_trusted_keys(path: Path) -> TrustedKeys:
     """Load the trusted keys, checking where the file is and who can change it.
 
-    The path is resolved with ``realpath``. A symbolic link is followed only when
-    its target stays inside the directory that contains the given path, which is
-    how kubelet lays out a mounted Secret (``<key> -> ..data/<key>``). The file is
-    opened without following links and checked on that descriptor: a regular
+    The path is resolved with ``realpath``, its directory first, so a ``..`` after a
+    link is taken from the link's target, as the system does. A symbolic link is
+    followed only when its target stays inside the directory that contains the given
+    path, which is how kubelet lays out a mounted Secret
+    (``<key> -> ..data/<key>``). A path the system cannot follow is refused. The
+    file is opened without following links and checked on that descriptor: a regular
     file, not writable by group or others, owned by the invoking user or root.
     """
-    given = os.path.abspath(path)
+    container = os.path.realpath(os.path.dirname(path))
+    given = os.path.join(container, os.path.basename(path))
     resolved = os.path.realpath(given)
-    if os.path.islink(given):
-        container = os.path.realpath(os.path.dirname(given))
-        if (
-            os.path.commonpath([container, resolved]) != container
-            or resolved == container
-        ):
-            raise _unusable("a link leaves its directory")
+    if os.path.islink(given) and (
+        os.path.commonpath([container, resolved]) != container or resolved == container
+    ):
+        raise _unusable("a link leaves its directory")
     try:
+        # realpath() steps back over a missing directory or a file; the system does not.
+        os.stat(path)
         # O_NONBLOCK so that opening a FIFO cannot hang before the type check.
         descriptor = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:

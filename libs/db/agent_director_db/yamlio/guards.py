@@ -97,7 +97,10 @@ def records_import_manifests(connection: Connection) -> list[str | None]:
 
 
 def read_revision(connection: Connection) -> str | None:
-    """The stored schema revision, or ``None`` when the table holds none."""
+    """The stored schema revision, or ``None`` when there is no table or no single row."""
+    found = connection.execute(text("SELECT to_regclass('alembic_version')"))
+    if found.scalar_one() is None:
+        return None
     rows = connection.execute(text("SELECT version_num FROM alembic_version")).all()
     if len(rows) != 1:
         return None

@@ -47,12 +47,15 @@ _PASSED_THROUGH: Final = frozenset({"json", "plain", "time", "numeric"})
 
 
 def target_index(snapshot: Snapshot) -> dict[tuple[str, Key], str]:
-    """Map ``(kind, natural key)`` to the id of every row the target holds."""
+    """Map ``(kind, natural key)`` to the id of every row the target holds.
+
+    A row of a table without an id (``project_members``) is in the map with an empty
+    id, as in the bundle's own index, so the keys are all the target's rows.
+    """
     index: dict[tuple[str, Key], str] = {}
     for kind in DEFINITION_KINDS:
         for row in render_kind(kind, snapshot):
-            if row.id:
-                index[(kind.name, row.key)] = row.id
+            index[(kind.name, row.key)] = row.id
     return index
 
 
@@ -97,8 +100,12 @@ class Plan:
         }
 
     def ordered(self, kind: ExportKind) -> list[PlannedRow]:
-        """Rows in insert order: with an override column, the rows with no override first."""
+        """Rows in insert order: with a sequence column, by its number; with an
+        override column, the rows with no override first."""
         rows = self.rows.get(kind.name, [])
+        if kind.sequence_column is not None:
+            number = kind.sequence_column
+            rows = sorted(rows, key=lambda row: row.values[number])
         if kind.override_column is None:
             return rows
         column = kind.override_column

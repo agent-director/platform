@@ -617,6 +617,13 @@ def test_export_refuses_the_database_owner(pair: Any, tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
+def test_export_refuses_an_unmigrated_database(fresh_db: Any, tmp_path: Path) -> None:
+    with pytest.raises(ExportRefused) as error:
+        export_definitions(app_engine(fresh_db), tmp_path / "out")
+    assert str(error.value) == "the database is not at the schema head"
+    assert not (tmp_path / "out").exists()
+
+
 def test_export_times_out_on_a_held_migration_lock_and_writes_nothing(
     pair: Any, tmp_path: Path
 ) -> None:

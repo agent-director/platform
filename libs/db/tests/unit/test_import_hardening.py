@@ -1,5 +1,6 @@
 """Import hardening: signature first, principal, conflicts, grants, atomicity, locks."""
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -273,6 +274,22 @@ def test_a_bundle_from_another_revision_is_refused_in_both_modes(
         )
 
 
+def test_an_unmigrated_target_is_a_revision_mismatch_in_both_modes(
+    migrated_db: DbEnv, fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    bundle, signer = _bundle(migrated_db, tmp_path)
+    revision = parse_manifest((bundle / "manifest.yaml").read_bytes()).alembic_revision
+    for apply in (False, True):
+        error = _rejected(
+            lambda apply=apply: _run(fresh_db, bundle, signer, apply=apply)
+        )
+        assert error.code is ImportRejectCode.REVISION_MISMATCH
+        assert str(error) == (
+            f"revision mismatch: the bundle is at {revision}, the database at none; "
+            "migrate the source or the target first"
+        )
+
+
 def test_nothing_is_written_when_a_dry_run_or_a_refusal_happens(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -401,7 +418,49 @@ def test_a_second_override_of_the_same_definition_is_refused_on_apply(
     assert _rows(target.owner, "SELECT count(*) FROM users") == [(0,)]
 
 
+def test_risk_profile_versions_listed_out_of_order_are_inserted_in_sequence(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _bundle(source, tmp_path)
+
+    def newest_first(rows: list[Any]) -> None:
+        (first,) = rows
+        rows.insert(0, {**copy.deepcopy(first), "profile_version": 2})
+
+    rewrite_rows(bundle, signer, "project_risk_profiles.yaml", newest_first)
+    assert _run(target, bundle, signer).conflicts == []
+    _apply(target, bundle, signer, allow_role_grants=True)
+    assert _rows(
+        target.owner,
+        "SELECT p.profile_version, count(*) FROM project_risk_profiles AS p "
+        "JOIN path_zone_overrides AS z ON z.risk_profile_id = p.id "
+        "GROUP BY p.profile_version ORDER BY p.profile_version",
+    ) == [(1, 2), (2, 2)]
+
+
 # --- Role grants ----------------------------------------------------------------------
+
+
+def test_a_merge_does_not_list_an_existing_membership_as_a_grant(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    seed_definitions(owner_engine(target.owner), 2)
+    bundle, signer = _bundle(source, tmp_path, kinds=["project_members"])
+    report = _run(target, bundle, signer, merge=True)
+    assert "project_members: alice/alpha/alice" in report.conflicts
+    assert report.role_grants == []
+    assert report.role_grants_sha256 == EMPTY_GRANTS_SHA256
+
+    def add_an_admin(rows: list[Any]) -> None:
+        rows.append({**rows[0], "user": "carol", "role": "admin"})
+
+    rewrite_rows(bundle, signer, "project_members.yaml", add_an_admin)
+    grants = _run(target, bundle, signer, merge=True).role_grants
+    assert [(grant["scope"], grant["login"]) for grant in grants] == [
+        ("project", "carol")
+    ]
 
 
 def test_the_empty_grant_list_has_a_fixed_hash() -> None:
