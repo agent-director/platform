@@ -267,7 +267,7 @@ def prepare(
             if (
                 status == MigrationStatus.BEHIND
                 and state is not None
-                and state.has_schema_init
+                and (state.has_schema_init or state.count == 0)
             ):
                 interrupted_install = _users_missing_or_empty(conn)
     finally:
@@ -306,9 +306,9 @@ def prepare(
 
     if interrupted_install:
         _logger.warning(
-            "SCHEMA_INIT is present in public.migration and public.users is missing or "
-            "empty: the first installation was probably interrupted, the database holds "
-            "no data, and recreating it is the fix"
+            "public.migration holds SCHEMA_INIT or no numbered migration, and "
+            "public.users is missing or empty: the first installation was probably "
+            "interrupted, the database holds no data, and recreating it is the fix"
         )
     receipt = backup.before_upgrade(db_head or "none", expected_head)
     return PrepareResult(

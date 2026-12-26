@@ -40,7 +40,6 @@ pytestmark = pytest.mark.timeout(300)
 TRACKER = "vikunja"
 # The component whose pod holds the token of each consumer.
 CONSUMERS = {"orchestrator": "workers", "dashboard": "unified-api"}
-DENIED = {401, 403}
 TOKEN_PATTERN = r"tk_[0-9a-f]{40}"
 TEMPORARY_USER_PREFIX = "integration-routes-"
 
@@ -544,18 +543,20 @@ def test_the_dashboard_reads_only_what_is_shared_with_it(
     assert comment in [item["comment"] for item in read_comments.json()]
 
 
+# 401 means the token has no scope for the route. A 403 also comes from a project that is only
+# shared read-only, which would hide a scope that is too wide, so only the MCP route answers 403.
 @pytest.mark.parametrize("consumer", CONSUMERS)
 @pytest.mark.parametrize(
-    ("method", "path"),
+    ("method", "path", "denied_status"),
     [
-        ("DELETE", "/api/v1/tasks/{task}"),
-        ("DELETE", "/api/v2/tasks/{task}"),
-        ("DELETE", "/api/v1/projects/{project}"),
-        ("DELETE", "/api/v2/projects/{project}"),
-        ("GET", "/api/v1/tokens"),
-        ("GET", "/api/v1/user"),
-        ("GET", "/api/v1/routes"),
-        ("POST", "/api/v2/mcp"),
+        ("DELETE", "/api/v1/tasks/{task}", 401),
+        ("DELETE", "/api/v2/tasks/{task}", 401),
+        ("DELETE", "/api/v1/projects/{project}", 401),
+        ("DELETE", "/api/v2/projects/{project}", 401),
+        ("GET", "/api/v1/tokens", 401),
+        ("GET", "/api/v1/user", 401),
+        ("GET", "/api/v1/routes", 401),
+        ("POST", "/api/v2/mcp", 403),
     ],
 )
 def test_neither_token_can_delete_or_use_account_routes(
@@ -564,6 +565,7 @@ def test_neither_token_can_delete_or_use_account_routes(
     consumer: str,
     method: str,
     path: str,
+    denied_status: int,
 ) -> None:
     body: dict[str, object] | None = (
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
@@ -576,7 +578,7 @@ def test_neither_token_can_delete_or_use_account_routes(
         Call(method, shared.fill(path), body),
         Call("GET", f"/api/v1/tasks/{shared.task}"),
     )
-    assert denied.status in DENIED, denied
+    assert denied.status == denied_status, denied
     # The token is valid and the task still exists, so the denial is about this route.
     assert control.status == 200, control
 
@@ -605,6 +607,9 @@ def test_only_the_orchestrator_writes(
     headers = (
         {"Content-Type": "application/merge-patch+json"} if method == "PATCH" else {}
     )
+    # Neither token can delete, so the projects of earlier runs are still there.
+    if path.endswith("/projects"):
+        body = {**body, "title": f"{body['title']} {secrets.token_hex(4)}"}
     write = Call(method, shared.fill(path), body, headers)
     denied, control = ask(
         integration_env,
@@ -612,7 +617,8 @@ def test_only_the_orchestrator_writes(
         write,
         Call("GET", f"/api/v1/tasks/{shared.task}"),
     )
-    assert denied.status in DENIED, denied
+    # 401 as above: the dashboard token has no write scope on any of these routes.
+    assert denied.status == 401, denied
     assert control.status == 200, control
     # The same request succeeds with the other token, so the route exists and the body is valid.
     accepted = ask_one(integration_env, "orchestrator", write)

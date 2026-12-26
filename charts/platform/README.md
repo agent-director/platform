@@ -59,7 +59,7 @@ With `vikunja.enabled=true` (the default), the workers and `unified-api` get two
 
 The workers (container `temporal-worker`) mount the Secret `<fullname>-vikunja-token-orchestrator`, which holds the token of the account `bot-orchestrator`. `unified-api` (container `unified-api`) mounts `<fullname>-vikunja-token-dashboard`, the token of `bot-dashboard`. Each Secret has one key, `token`, in the form `tk_` and 40 lowercase hex characters. The file is mounted as a directory, mode `0440`, never with `subPath`, so the kubelet refreshes it after a rotation. A caller must read the file again after a `401` and must not cache it for the life of the process. The Vikunja pod itself gets no `VIKUNJA_URL` and no token. It reads its own `VIKUNJA_*` variables as configuration.
 
-The orchestrator may read and create projects, update and create tasks, create and delete task relations, read and create comments, and share a project with another account. The dashboard may only read projects, tasks and comments. The full list is the permission table in [libs/db/README.md](../../libs/db/README.md#director-db-vikunja-provision). Rules for every caller, measured against the pinned Vikunja version:
+The orchestrator may read, create and update projects, read, create and update tasks, create and delete task relations, read and create comments, and share a project with another account. The dashboard may only read projects, tasks and comments. The full list is the permission table in [libs/db/README.md](../../libs/db/README.md#director-db-vikunja-provision). Rules for every caller, measured against the pinned Vikunja version:
 
 - **Share every top-level project with the dashboard.** A project that `bot-orchestrator` creates is invisible to `bot-dashboard` (403) until it is shared with `PUT /api/v1/projects/{id}/users` and the body `{"username":"bot-dashboard","permission":0}`. Child projects inherit the share. A second share returns 409, which a retry must treat as success. The orchestrator's permission lets it share with any account, so the caller must send exactly this body.
 - **Change a task with the v2 `PATCH`** (`/api/v2/tasks/{id}`, `application/merge-patch+json`). The v1 `POST` replaces the whole task: sending only `done` erased the description, the priority and the due date.
@@ -94,7 +94,7 @@ Database privileges: the migrator revokes `CONNECT` and `TEMPORARY` on the `plat
 
 Accepted residual: the Spilo image installs the `set_user` extension with `public.reset_user()` and `public.reset_user(text)` executable by `PUBLIC`, and the `platform` owner cannot revoke them because the superuser owns them. The app and probe roles cannot run `set_user`, `set_user_u` or `set_session_auth`, so `reset_user` has no switch to undo for them and only returns `OK`. Removing it needs a superuser step after the cluster is initialised, which the chart does not take. The kind suite tolerates exactly those two functions and fails on any other session-switching function a role can execute.
 
-The database trust ConfigMaps (`<release>-db-trust`, `<fullname>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator, the `vikunja-prepare` and `vikunja-provision` initContainers and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. The Vikunja server verifies the certificate (`verify-full`), but the chart sets no channel binding for it. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes both clients refuse to connect.
+The database trust ConfigMaps (`<release>-db-trust`, `<fullname>-rustfs-trust`) are public, but whoever can edit them can redirect a client to a server they control: treat edit rights on them as secret-sensitive. The migrator, the `vikunja-prepare` and `vikunja-provision` initContainers and the workers' schema gate set `PGCHANNELBINDING=require`, so a swapped CA plus a network position cannot relay a SCRAM exchange. The Vikunja server verifies the certificate (`verify-full`), but the chart sets no channel binding for it. This needs SCRAM-SHA-256-PLUS over TLS on the server (confirmed on Spilo PG 18.3); a database without it makes the four clients named first (the migrator, `vikunja-prepare`, `vikunja-provision` and the workers' schema gate) refuse to connect.
 
 ## First-run records restore
 
@@ -147,14 +147,14 @@ kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c viku
 
 `--tail=-1` is needed because a selector returns only ten lines by default. When a rollout fails, `deploy.sh` prints the end of the `db-migrate` log and of the logs of the three Vikunja initContainers (never the server's), and the same line is in the `vikunja-prepare` container's termination message in `kubectl describe pod`. Backups exist only for upgrades. There is no scheduled backup.
 
-**Interrupted first installation.** If the first start was interrupted, `vikunja-migrate` keeps failing on an old migration. Delete the pod, so that `vikunja-prepare` runs again, and read its log:
+**Interrupted first installation.** If the pod was replaced during the first start, while `vikunja-migrate` was creating the schema, one of two things shows. `vikunja-migrate` keeps failing on an old migration, or `vikunja-prepare` fails on the backup upload. The second happens when the new pod finds a `migration` table with no rows or only `SCHEMA_INIT`: it sees a database that is behind and tries to take a dump. The bucket and the backup writer user do not exist yet, because the `rustfs-bucket-init` hook creates them only after the release has become ready, and this pod is what the release waits for. The upload therefore cannot succeed until the database is recreated and the hook has run. Delete the pod, so that `vikunja-prepare` runs again, and read its log:
 
 ```sh
 kubectl delete pod -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release>
 kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c vikunja-prepare --tail=-1
 ```
 
-If the log says the first installation was probably interrupted and the database holds no data, recreate the database: scale Vikunja to zero, run step 4 of the restore below, and scale it back to one.
+If the log says the first installation was probably interrupted and the database holds no data, recreate the database: scale Vikunja to zero, run step 4 of the restore below, and scale it back to one with `kubectl scale`. Then deploy again, so that the hook runs: the new pod finds an empty database and takes no dump. Without that deploy the hook has still not run, and the next upgrade that needs a dump fails on the upload.
 
 ### Rotating a task tracker token
 
@@ -166,13 +166,26 @@ Either delete the Secret and deploy again. The chart then generates a new token,
 kubectl delete secret -n <ns> <fullname>-vikunja-token-orchestrator
 ```
 
-Or patch the Secret with a new token and restart the Vikunja rollout yourself. The patch file holds the token, so it is created readable by you only (`umask 077`) and removed at once. The token is in no command line and no shell history (`printf` is a shell builtin), and a merge patch of `data.token` replaces only that key:
+Or patch the Secret with a new token and restart the Vikunja rollout yourself. The patch file holds the token, so it is created readable by you only (`umask 077`) and removed as soon as the patch has succeeded, or when the subshell ends on an error. The token is in no command line and no shell history (`printf` is a shell builtin), and a merge patch of `data.token` replaces only that key. The subshell stops at the first failing command, and the restart runs only after a successful patch. Keep the restart inside the subshell: `set -e` has no effect in a subshell that is the left side of `&&`.
 
 ```sh
-(umask 077; patch=$(mktemp) && printf '{"data":{"token":"%s"}}' "$(printf 'tk_%s' "$(openssl rand -hex 20)" | base64)" > "$patch" && kubectl patch secret -n <ns> <fullname>-vikunja-token-orchestrator --type=merge --patch-file="$patch"; rm -f "$patch")
-kubectl rollout restart -n <ns> deployment/<fullname>-vikunja
-kubectl rollout status -n <ns> deployment/<fullname>-vikunja --timeout=900s
+(
+  set -eu
+  umask 077
+  token=$(openssl rand -hex 20)
+  [ -n "$token" ]
+  encoded=$(printf 'tk_%s' "$token" | base64)
+  patch=$(mktemp)
+  trap 'rm -f "$patch"' EXIT
+  printf '{"data":{"token":"%s"}}' "$encoded" > "$patch"
+  kubectl patch secret -n <ns> <fullname>-vikunja-token-orchestrator --type=merge --patch-file="$patch" \
+    && rm -f "$patch" \
+    && kubectl rollout restart -n <ns> deployment/<fullname>-vikunja \
+    && kubectl rollout status -n <ns> deployment/<fullname>-vikunja --timeout=900s
+)
 ```
+
+If the block exits with an error, read it, fix it and run the block again. Vikunja is restarted only when the patch succeeded.
 
 - Callers may get `401` for up to about two minutes after Vikunja is back, while the kubelet refreshes the mounted file.
 - After a patch, the next deploy restarts Vikunja once more, because `checksum/tokens` on the live Deployment still holds the old value until Helm renders again.
@@ -261,17 +274,17 @@ After the restore, Vikunja is ready, the projects created before the dump are th
 
 ### When the new Vikunja release is broken
 
-1. First save the `backup s3://` line of the broken upgrade (see above). A restore needs that line, not one that a later pod prints, which may name a half-migrated dump. Then deploy with the previous release's image, passing the override after `--`. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
+1. First save the `backup s3://` line of the broken upgrade (see above). A restore needs that line, not one that a later pod prints, which may name a half-migrated dump. Then deploy with the previous release's image, passing the override after `--`. `<previous-release-tag>` is the tag of the first-party `ghcr.io/agent-director/vikunja` image that the previous platform release was deployed with (its `IMAGE_TAG`), not an upstream Vikunja version. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
 
    ```sh
-   tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<version>
+   tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<previous-release-tag>
    ```
 
    The chart still expects the newer schema, so the downgrade guard does not stop this.
 2. If the broken release added no migrations, no dump was taken and this is enough. If it did, the old image now runs on the newer schema, so go straight on with steps 1 to 6 of the restore. That discards everything written since the dump. While the override is set, the old image cannot bring a restored database up to the schema this chart expects, so every new pod takes another dump.
 3. Remove the override with the next good release.
 
-To check the version that answers, ask `/api/v1/info`, which needs no token:
+To check which build answers, ask `/api/v1/info`, which needs no token. It reports the version of the upstream Vikunja build inside the image (the `VIKUNJA_VERSION` of `images/vikunja/Dockerfile`), not the platform release tag, so compare it with the upstream version that the previous release built, and read the image of the running pod for the tag (`kubectl get deployment -n <ns> <fullname>-vikunja -o jsonpath='{.spec.template.spec.containers[0].image}'`):
 
 ```sh
 kubectl exec -n <ns> deployment/<fullname>-workers -- python -c '
@@ -304,7 +317,7 @@ The backup writer is a separate RustFS user. Its generated-once-and-reused key (
 
 Residual risk: the writer key covers the whole backup bucket, so a holder can upload a forged dump for either database. A restore must therefore take the object key from the saved `backup s3://` line and check both digests in it, never pick the newest object. A holder can also still overwrite an existing key and fill the shared RustFS volume. RustFS 1.0.7 documents bucket versioning and `If-None-Match` conditional writes (checked in its source and issues, not exercised on a cluster), but neither is enabled here and no quota is set. Backup keys are unique per attempt, so an overwrite needs a guessed key. The `ateapi` objectstore plugin holds the root key and can read every object in the backup bucket, so dumps are readable only as age ciphertext.
 
-Ordering: the bucket-init hook runs after install and upgrade, while the migrator and `vikunja-prepare` run at pod start. On a fresh install the writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade with pending revisions they use the user the previous release's hook created; if that hook never succeeded, the upload fails and the migration aborts. Rerun the upgrade after the hook succeeds.
+Ordering: the bucket-init hook runs after install and upgrade, while the migrator and `vikunja-prepare` run at pod start. On a fresh install the writer user does not exist yet, which is safe because a fresh install takes no dump. The exception is a first installation that was interrupted while the schema was created: the next pod sees a database that is behind and tries a dump that cannot succeed (see "Interrupted first installation" under "Task tracker"). On a later upgrade with pending revisions they use the user the previous release's hook created; if that hook never succeeded, the upload fails and the migration aborts. Rerun the upgrade after the hook succeeds.
 
 RustFS serves TLS only (`RUSTFS_TLS_PATH=/opt/tls`; probes use `scheme: HTTPS`; plain HTTP on port 9000 is refused). The certificate comes from `<fullname>-rustfs-tls`: a Helm-generated CA and server certificate reused on upgrade (SANs: the Service name, `.<ns>`, `.svc` and `.svc.cluster.local`), or, with `global.tls.useOcpServingCert`, the OpenShift service CA through the Service annotation. Clients mount the public CA from the `<fullname>-rustfs-trust` ConfigMap (key `ca.crt`, or `service-ca.crt` on OpenShift, mounted as `ca.crt`) at `/etc/rustfs-ca` and set `AWS_CA_BUNDLE` (aws-cli, migrator, substrate `objectstore-plugin`) or `SSL_CERT_FILE` (`mc`). Every client must use `https://<service>.<namespace>.svc[.cluster.local]:<port>`.
 

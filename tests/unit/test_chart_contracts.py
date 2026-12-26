@@ -4791,6 +4791,47 @@ def test_vikunja_scheduling_values_and_annotations_reach_the_pod(
     assert genuine
 
 
+def test_vikunja_values_reach_the_containers_that_use_them(chart_dir: str) -> None:
+    migrator_resources = {
+        "requests": {"cpu": "11m", "memory": "33Mi"},
+        "limits": {"cpu": "222m", "memory": "444Mi"},
+    }
+    vikunja_resources = {
+        "requests": {"cpu": "12m", "memory": "34Mi"},
+        "limits": {"cpu": "333m", "memory": "555Mi"},
+    }
+    pull_secrets = [{"name": "registry-credentials"}]
+    documents = render(
+        Path(chart_dir),
+        json_settings={
+            "imagePullSecrets": pull_secrets,
+            "dbMigrator.lockTimeoutSeconds": 61,
+            "dbMigrator.dumpBudgetSeconds": 77,
+            "dbMigrator.image.tag": "9.9.9-migrator",
+            "dbMigrator.image.pullPolicy": "IfNotPresent",
+            "dbMigrator.resources": migrator_resources,
+            "vikunja.image.tag": "9.9.9-vikunja",
+            "vikunja.image.pullPolicy": "Never",
+            "vikunja.resources": vikunja_resources,
+        },
+    )
+    assert vikunja_template(documents)["spec"]["imagePullSecrets"] == pull_secrets
+    containers = vikunja_containers(documents)
+    prepare_args = containers["vikunja-prepare"]["args"]
+    assert prepare_args[prepare_args.index("--lock-timeout") + 1] == "61"
+    assert prepare_args[prepare_args.index("--dump-timeout") + 1] == "77"
+    for name in ("vikunja-prepare", "vikunja-provision"):
+        container = containers[name]
+        assert container["image"] == "ghcr.io/agent-director/db-migrator:9.9.9-migrator"
+        assert container["imagePullPolicy"] == "IfNotPresent", name
+        assert container["resources"] == migrator_resources, name
+    for name in ("vikunja-migrate", "vikunja"):
+        container = containers[name]
+        assert container["image"] == "ghcr.io/agent-director/vikunja:9.9.9-vikunja"
+        assert container["imagePullPolicy"] == "Never", name
+        assert container["resources"] == vikunja_resources, name
+
+
 def test_every_vikunja_name_follows_the_release(chart_dir: str) -> None:
     documents = render(Path(chart_dir), release="other-rel")
     workload_name = "other-rel-platform-vikunja"
@@ -5036,10 +5077,16 @@ def test_vikunja_network_policy_admits_its_callers_and_reaches_only_its_backends
     assert allowed_namespaces(policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(policy) == set()
 
+    # With no workers there is no pod to select, so a leftover rule for them shows only in the peers' labels.
     without_workers = render(Path(chart_dir), {"workers.enabled": False})
-    assert allowed_workloads(
-        without_workers, vikunja_policy(without_workers), "ingress", VIKUNJA_PORT
-    ) == {api}
+    peers = [
+        peer["podSelector"]["matchLabels"]
+        for rule in rules_for_port(
+            vikunja_policy(without_workers), "ingress", VIKUNJA_PORT
+        )
+        for peer in rule["from"]
+    ]
+    assert peers == [{"app": "unified-api", "app.kubernetes.io/instance": RELEASE}]
 
 
 def test_the_backends_admit_the_vikunja_pod(chart_dir: str) -> None:

@@ -613,17 +613,22 @@ def test_prepare_rejects_invalid_arguments(args: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("users_state", "expect_hint"),
+    ("users_state", "migration_ids", "expect_hint"),
     [
-        ("missing", True),
-        ("empty", True),
-        ("populated", False),
+        ("missing", ("SCHEMA_INIT",), True),
+        ("empty", ("SCHEMA_INIT",), True),
+        ("populated", ("SCHEMA_INIT",), False),
+        # The pod was replaced while the schema was created: the table exists, no row yet.
+        ("missing", (), True),
+        ("empty", (), True),
+        ("populated", (), False),
     ],
 )
 def test_interrupted_install_hint_depends_on_users_table(
     fresh_db: DbEnv,
     caplog: pytest.LogCaptureFixture,
     users_state: str,
+    migration_ids: tuple[str, ...],
     expect_hint: bool,
 ) -> None:
     if users_state == "missing":
@@ -639,7 +644,7 @@ def test_interrupted_install_hint_depends_on_users_table(
             )
     else:
         _load_fixture(fresh_db.owner)
-    _insert_migrations(fresh_db.owner, "SCHEMA_INIT")
+    _insert_migrations(fresh_db.owner, *migration_ids)
     if users_state == "populated":
         with connect(fresh_db.owner) as connection:
             run_sql(
