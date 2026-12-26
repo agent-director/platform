@@ -378,6 +378,54 @@ def test_a_symlink_to_a_sibling_directory_is_refused(tmp_path: Path) -> None:
         load_trusted_keys(mount / "keys")
 
 
+def test_a_parent_step_after_a_symlink_is_taken_from_the_link_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to("real/sub")
+    key = generate_key()
+    write_keys(tmp_path / "real" / "keys", authorized_key_line(key))
+    path = tmp_path / "link" / ".." / "keys"
+    assert load_trusted_keys(path).blobs == {public_blob(key)}
+    # A file where the collapsed path points is not the one the path names.
+    write_keys(tmp_path / "keys", authorized_key_line(generate_key()))
+    assert load_trusted_keys(path).blobs == {public_blob(key)}
+    monkeypatch.chdir(tmp_path)
+    assert load_trusted_keys(Path("link/../keys")).blobs == {public_blob(key)}
+
+
+@pytest.mark.parametrize("step", ["link", "absent"])
+def test_a_parent_step_does_not_hide_a_link_that_leaves_its_directory(
+    step: str, tmp_path: Path
+) -> None:
+    mount = tmp_path / "mount"
+    (mount / "sub").mkdir(parents=True)
+    (mount / "link").symlink_to("sub")
+    outside = write_keys(tmp_path / "outside", authorized_key_line(generate_key()))
+    (mount / "keys").symlink_to(outside)
+    with pytest.raises(SignatureRejected, match="a link leaves its directory"):
+        load_trusted_keys(mount / step / ".." / "keys")
+
+
+@pytest.mark.parametrize("target", ["real/missing", "real/file"])
+@pytest.mark.parametrize("through_file_link", [False, True])
+def test_a_parent_step_after_a_link_to_no_directory_is_refused(
+    target: str, through_file_link: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "file").touch()
+    (tmp_path / "link").symlink_to(target)
+    write_keys(tmp_path / "real" / "keys", authorized_key_line(generate_key()))
+    path = tmp_path / "link" / ".." / "keys"
+    if through_file_link:
+        path = tmp_path / "keys"
+        path.symlink_to("link/../keys")
+    with pytest.raises(OSError):
+        path.read_bytes()
+    with pytest.raises(SignatureRejected, match="it cannot be opened"):
+        load_trusted_keys(path)
+
+
 def test_a_group_or_world_writable_file_is_refused(tmp_path: Path) -> None:
     text = authorized_key_line(generate_key())
     for mode in (0o666, 0o662, 0o620, 0o646):
