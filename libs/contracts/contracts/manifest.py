@@ -82,8 +82,9 @@ _HIDDEN_LOGIN_CONSTRAINT = (
 )
 
 _INVITATION_CLOSES_CONSTRAINT = (
-    "an invitation closes for good when the person becomes a member, or when the "
-    "inviter is deactivated or loses the stored role that let them invite"
+    "an invitation closes for good when the person becomes a member or is "
+    "deactivated, or when the inviter is deactivated or has no stored role left that "
+    "allows inviting to the project"
 )
 
 _VERIFIED_CONSTRAINT = (

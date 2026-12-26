@@ -3519,7 +3519,7 @@
         "x-constraints": [
           "an unverified identity cannot accept or decline an invitation (403)",
           "a project without an open invitation of the caller is a 404",
-          "an invitation closes for good when the person becomes a member, or when the inviter is deactivated or loses the stored role that let them invite",
+          "an invitation closes for good when the person becomes a member or is deactivated, or when the inviter is deactivated or has no stored role left that allows inviting to the project",
           "an invitation to an archived project cannot be accepted (409)"
         ],
         "x-permissions": [
@@ -4272,7 +4272,7 @@
           "the response is the same (204) whether or not the login belongs to a user, and also for an inactive user, the break-glass user, an existing member and a login with the form of a platform id",
           "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
           "an invitation of anyone but an active user who is not yet a member and is not the break-glass user is discarded and has no effect later",
-          "an invitation closes for good when the person becomes a member, or when the inviter is deactivated or loses the stored role that let them invite",
+          "an invitation closes for good when the person becomes a member or is deactivated, or when the inviter is deactivated or has no stored role left that allows inviting to the project",
           "a new invitation of the same user to the same project replaces the earlier one",
           "nobody can be invited to an archived project (409)",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"

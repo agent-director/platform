@@ -664,8 +664,9 @@ HIDDEN_LOGIN = (
     "belongs to a user"
 )
 INVITATION_CLOSES = (
-    "an invitation closes for good when the person becomes a member, or when the "
-    "inviter is deactivated or loses the stored role that let them invite"
+    "an invitation closes for good when the person becomes a member or is "
+    "deactivated, or when the inviter is deactivated or has no stored role left that "
+    "allows inviting to the project"
 )
 VERIFIED_ONLY = "an unverified identity cannot accept or decline an invitation (403)"
 STATED_RULES = {
