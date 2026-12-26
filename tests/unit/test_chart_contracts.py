@@ -590,7 +590,59 @@ def test_temporal_scheduling_values_reach_their_own_pods(chart_dir: str) -> None
         assert template["spec"]["nodeSelector"] == values["nodeSelector"], name
         assert template["spec"]["tolerations"] == values["tolerations"], name
         assert template["spec"]["affinity"] == values["affinity"], name
-        assert template["metadata"]["annotations"] == values["podAnnotations"], name
+        annotations = dict(template["metadata"]["annotations"])
+        assert ("checksum/config" in annotations) is (group == "server"), name
+        annotations.pop("checksum/config", None)
+        assert annotations == values["podAnnotations"], name
+
+
+def temporal_config_checksums(documents: list[Manifest]) -> dict[str, str]:
+    return {
+        role: deployment["spec"]["template"]["metadata"]["annotations"][
+            "checksum/config"
+        ]
+        for role, deployment in temporal_deployments(documents).items()
+    }
+
+
+def test_temporal_servers_restart_when_their_configuration_changes(
+    chart_dir: str,
+) -> None:
+    chart = Path(chart_dir)
+    documents = render(chart)
+    checksums = temporal_config_checksums(documents)
+    assert set(checksums) == set(TEMPORAL_ROLES)
+    (checksum,) = set(checksums.values())
+    assert re.fullmatch(r"[0-9a-f]{64}", checksum)
+    assert temporal_config_checksums(render(chart)) == checksums
+    changed = temporal_config_checksums(
+        render(chart, {"temporal.server.config.persistence.numHistoryShards": 8})
+    )
+    assert set(changed) == set(TEMPORAL_ROLES)
+    assert checksum not in changed.values()
+    forged = render(
+        chart,
+        json_settings={"temporal.server.podAnnotations": {"checksum/config": "forged"}},
+    )
+    assert temporal_config_checksums(forged) == checksums
+    for name, job in temporal_jobs(documents).items():
+        annotations = job["spec"]["template"]["metadata"].get("annotations", {})
+        assert "checksum/config" not in annotations, name
+
+
+def test_temporal_server_label_is_only_on_server_pods(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    server_label = {"agent-director.io/temporal-role": "server"}
+    deployments = temporal_deployments(documents)
+    assert selected_workloads(documents, server_label) == {
+        f"{RELEASE}-temporal-{role}" for role in TEMPORAL_ROLES
+    }
+    # A Deployment's selector is immutable, so the label must stay out of it.
+    for role, deployment in deployments.items():
+        assert deployment["spec"]["selector"]["matchLabels"] == {
+            **TEMPORAL_LABELS,
+            "app.kubernetes.io/component": role,
+        }
 
 
 def long_name(seed: str, length: int) -> str:

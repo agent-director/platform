@@ -77,7 +77,7 @@ Production deployment or data migration is not implied by local validation.
 
 - SDK time-skipping tests and `temporalio.worker.Replayer` history replay verification (`apps/core/tests/unit/fixtures/`) exercise workflow logic and determinism without kind, and `make dev-temporal` runs a host-local Temporal CLI dev server (`127.0.0.1:7233`, UI `8233`).
 - The kind profile runs a pinned Temporal CLI dev server as a Kubernetes Deployment/Service with scratch storage, health checks and restricted peers.
-- The full profile uses first-party Temporal templates (`charts/platform/templates/temporal.yaml`) with `temporalio/server:1.32.0` (`passwordCommand` Secret-backed credential loading), non-hook `temporalio/admin-tools:1.32.0` schema/namespace Jobs, and PostgreSQL persistence, replacing the upstream Temporal subchart.
+- The full profile uses first-party Temporal templates (`charts/platform/templates/temporal.yaml`) with `temporalio/server` (`passwordCommand` Secret-backed credential loading), non-hook `temporalio/admin-tools` schema/namespace Jobs, both at the version pinned in `values.yaml`, and PostgreSQL persistence, replacing the upstream Temporal subchart.
 
 The CLI dev server is not production-safe and does not establish authentication, persistence or full-server behavior. CI therefore deploys the full profile on a new kind cluster and runs the integration suite against it: for pull requests that are ready for review, in the merge queue, and before a release is promoted. Local runs default to the kind profile. The CI run proves that the full server deploys and executes a real workflow on one node. It does not prove high availability, an upgrade of an existing installation, or Temporal authorization.
 

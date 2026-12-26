@@ -1,0 +1,119 @@
+{{- if .Values.temporal.enabled }}
+{{- /* temporal.yaml hashes this file to restart the servers, so nothing here may differ between two renders of equal values. */}}
+{{- $temporalFullname := include "platform.temporalFullname" . -}}
+{{- $temporalService := include "platform.temporalService" . -}}
+{{- $temporalPort := include "platform.temporalPort" . | int -}}
+{{- $dbDNS := include "platform.databaseDNS" . -}}
+{{- $dbPort := .Values.database.port | int -}}
+{{- $roles := include "platform.temporalRoles" . | fromJsonArray -}}
+{{- $frontend := first $roles -}}
+{{- $metricsPort := include "platform.temporalMetricsPort" . | int }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $temporalFullname }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "platform.temporalLabels" (dict "root" . "component" "server") | nindent 4 }}
+data:
+  config_template.yaml: |
+    # enable-template
+    log:
+      stdout: true
+      level: info
+    persistence:
+      defaultStore: default
+      visibilityStore: visibility
+      numHistoryShards: {{ .Values.temporal.server.config.persistence.numHistoryShards }}
+      datastores:
+        default:
+          sql:
+            pluginName: postgres12
+            databaseName: temporal
+            connectAddr: {{ $dbDNS }}:{{ $dbPort }}
+            connectProtocol: tcp
+            user: temporal
+            passwordCommand:
+              command: /bin/printenv
+              args:
+                - TEMPORAL_DEFAULT_STORE_PASSWORD
+            tls:
+              enabled: true
+              caFile: /etc/db-trust/ca.crt
+              enableHostVerification: true
+              serverName: {{ $dbDNS }}
+        visibility:
+          sql:
+            pluginName: postgres12
+            databaseName: temporal_visibility
+            connectAddr: {{ $dbDNS }}:{{ $dbPort }}
+            connectProtocol: tcp
+            user: temporal
+            passwordCommand:
+              command: /bin/printenv
+              args:
+                - TEMPORAL_VISIBILITY_STORE_PASSWORD
+            tls:
+              enabled: true
+              caFile: /etc/db-trust/ca.crt
+              enableHostVerification: true
+              serverName: {{ $dbDNS }}
+    global:
+      membership:
+        name: temporal
+        maxJoinDuration: 30s
+        broadcastAddress: {{ `{{ env "POD_IP" | quote }}` }}
+      pprof:
+        port: 7936
+      metrics:
+        prometheus:
+          timerType: histogram
+          listenAddress: "0.0.0.0:{{ $metricsPort }}"
+    services:
+{{- range $role := $roles }}
+      {{ $role.name }}:
+        rpc:
+{{- if gt (int $role.rpcPort) 0 }}
+          grpcPort: {{ int $role.rpcPort }}
+{{- end }}
+          membershipPort: {{ int $role.membershipPort }}
+          bindOnIP: "0.0.0.0"
+{{- if gt (int $role.httpPort) 0 }}
+          httpPort: {{ int $role.httpPort }}
+{{- end }}
+{{- end }}
+    clusterMetadata:
+      enableGlobalNamespace: false
+      failoverVersionIncrement: 10
+      masterClusterName: "active"
+      currentClusterName: "active"
+      clusterInformation:
+        active:
+          enabled: true
+          initialFailoverVersion: 1
+          rpcName: "temporal-frontend"
+          rpcAddress: "{{ $temporalService }}:{{ $temporalPort }}"
+          httpAddress: "{{ $temporalService }}:{{ int $frontend.httpPort }}"
+    dcRedirectionPolicy:
+      policy: noop
+    archival:
+      history:
+        state: disabled
+      visibility:
+        state: disabled
+    publicClient:
+      hostPort: "{{ $temporalService }}:{{ $temporalPort }}"
+    dynamicConfigClient:
+      filepath: "/etc/temporal/dynamic_config/dynamic_config.yaml"
+      pollInterval: 60s
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $temporalFullname }}-dynamic-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "platform.temporalLabels" (dict "root" . "component" "server") | nindent 4 }}
+data:
+  dynamic_config.yaml: "{}\n"
+{{- end }}
