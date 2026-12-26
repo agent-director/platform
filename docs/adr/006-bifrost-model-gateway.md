@@ -22,7 +22,7 @@ The LiteLLM points come from that issue and earlier project work, and were not t
 Two alternatives were rejected. Staying on LiteLLM with its model database keeps the limits above. Rendering its config file from the platform database and restarting it is not a live change.
 
 ## Decision
-We replace LiteLLM with [Bifrost](https://github.com/maximhq/bifrost). LiteLLM is not kept as a fallback gateway. The chart still runs LiteLLM until the gateway chart change swaps it out.
+We replace LiteLLM with [Bifrost](https://github.com/maximhq/bifrost). LiteLLM is not kept as a fallback gateway. The chart keeps LiteLLM, off by default because of CVE-2026-111182 in its `orjson`, until the gateway chart change swaps it out.
 
 Codes such as A16 refer to rows in the tables under [Spike Results](#spike-results).
 

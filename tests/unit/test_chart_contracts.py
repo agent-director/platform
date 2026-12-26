@@ -1184,6 +1184,30 @@ def test_network_policies_omit_disabled_components(chart_dir: str) -> None:
             assert not rules_for_port(policy, "egress", port), component
 
 
+@pytest.mark.parametrize("litellm", [False, True])
+@pytest.mark.parametrize("langfuse", [False, True])
+def test_egress_names_exactly_the_enabled_components(
+    chart_dir: str, litellm: bool, langfuse: bool
+) -> None:
+    documents = render(
+        Path(chart_dir), {"litellm.enabled": litellm, "langfuse.enabled": langfuse}
+    )
+    api, workers = (
+        resource(documents, "NetworkPolicy", workload(name))
+        for name in ("unified-api-ingress", "workers-netpol")
+    )
+    for policy in (api, workers):
+        for component, port, enabled in (
+            ("litellm", 4000, litellm),
+            ("langfuse", 3000, langfuse),
+        ):
+            expected = {workload(component)} if enabled else set()
+            assert allowed_workloads(documents, policy, "egress", port) == expected
+    assert allowed_workloads(documents, workers, "egress", 8000) == {
+        workload("unified-api")
+    }
+
+
 @pytest.mark.parametrize("profile", ["default", "kind", "temporal-dev"])
 def test_litellm_is_off_unless_enabled(chart_dir: str, profile: str) -> None:
     documents = render_profile(chart_dir, profile)

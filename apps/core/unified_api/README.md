@@ -4,7 +4,7 @@ The `unified_api` package (`apps/core/unified_api/` in the `agent-director-core`
 
 ## Current behavior
 
-- `/v1/chat/completions` streams requests to the configured LiteLLM service and closes upstream responses after streaming.
+- `/v1/chat/completions` streams requests to the configured LiteLLM service and closes upstream responses after streaming. The chart does not deploy LiteLLM by default, and the route returns a 500 without it.
 - `/api/config` reads the mounted LiteLLM configuration for allowlisted administrators. Configuration updates propose a GitHub pull request using `GITHUB_TOKEN`, `GITHUB_REPO` and `GITHUB_CONFIG_PATH`; a downstream GitOps integration must consume that file.
 - `/api/workflows`, workflow state and signal endpoints return placeholder responses. They do not submit or query Temporal workflows.
 - `/health` reports API process health, not backing-service readiness.
