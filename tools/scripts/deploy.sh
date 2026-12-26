@@ -362,10 +362,33 @@ wait_deployments() {
     done <<< "$names"
 }
 
+# Reads one container of the pods of a platform component. The caller passes --tail: kubectl returns only the last ten
+# lines of pods that it finds by label.
+component_logs() {
+    local component="$1" container="$2"
+    kube logs --namespace "$NAMESPACE" --selector "app=$component,app.kubernetes.io/instance=$RELEASE_NAME" \
+        --container "$container" "$3"
+}
+
 print_migration_logs() {
+    local container
     printf 'Platform rollout did not finish; db-migrate log follows.\n' >&2
-    kube logs --namespace "$NAMESPACE" --selector "app=unified-api,app.kubernetes.io/instance=$RELEASE_NAME" \
-        --container db-migrate --tail=200 >&2 || true
+    component_logs unified-api db-migrate --tail=200 >&2 || true
+    for container in vikunja-prepare vikunja-migrate vikunja-provision; do
+        printf '%s log follows.\n' "$container" >&2
+        component_logs vikunja "$container" --tail=200 >&2 || true
+    done
+}
+
+# The restore of the task tracker needs the object key and both digests of the dump taken before its migration, and
+# the log that records them disappears with the pod. Nothing else of that log is printed, and nothing at all without a
+# dump or without the task tracker. The rollout has succeeded, so this never fails the deploy.
+print_vikunja_backup() {
+    local log backup
+    log=$(component_logs vikunja vikunja-prepare --tail=-1 2>/dev/null) \
+        || printf 'Could not read the whole log of vikunja-prepare. If it took a backup, save its "backup s3://" line before the pod is replaced.\n' >&2
+    backup=$(grep -F 'backup s3://' <<< "$log") || return 0
+    printf 'Keep this line off the cluster: a restore of the task tracker database needs it.\n%s\n' "$backup"
 }
 
 # Copies the RustFS and database trust material into the substrate namespace and upgrades the substrate release.
@@ -451,6 +474,7 @@ build_platform_options() {
     platform_args=(--namespace "$NAMESPACE" --set "workers.image.tag=$IMAGE_TAG" \
         --set "unifiedApi.image.tag=$IMAGE_TAG" --set "frontend.image.tag=$IMAGE_TAG" \
         --set "caddyTailscale.image.tag=$IMAGE_TAG" --set "dbMigrator.image.tag=$IMAGE_TAG" \
+        --set "vikunja.image.tag=$IMAGE_TAG" \
         --set "workers.substrateNamespace=$SUBSTRATE_NAMESPACE" --set "rustfs.substrateNamespace=$SUBSTRATE_NAMESPACE")
     if [[ -n "$CLUSTER_NAME" || "$PROFILE" == kind ]]; then
         platform_args+=(-f charts/platform/values-kind.yaml)
@@ -461,7 +485,8 @@ build_platform_options() {
             --set frontend.image.pullPolicy=IfNotPresent \
             --set workers.image.pullPolicy=IfNotPresent \
             --set caddyTailscale.image.pullPolicy=IfNotPresent \
-            --set dbMigrator.image.pullPolicy=IfNotPresent)
+            --set dbMigrator.image.pullPolicy=IfNotPresent \
+            --set vikunja.image.pullPolicy=IfNotPresent)
         local recipient
         recipient=$(kind_backup_recipient)
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
@@ -505,11 +530,16 @@ pg = by_kind("postgresql")[0]
 db_name = pg["metadata"]["name"]
 db_ns = sys.argv[1]
 db_dns = f"{db_name}.{db_ns}.svc.cluster.local"
-db_users = list(pg["spec"]["users"].keys())
-owners = set(pg["spec"]["databases"].values())
-# The flagless app and probe roles own no database, so they never qualify as the substrate user, whatever their render order.
-substrate_user = [u for u in db_users if u not in {"platform", "langfuse", "temporal"} and u in owners][0]
-substrate_db = [k for k, v in pg["spec"]["databases"].items() if v == substrate_user][0]
+annotations = pg["metadata"].get("annotations") or {}
+def substrate_name(annotation, section):
+    value = annotations.get(annotation)
+    if not value:
+        sys.exit(f"postgresql/{db_name} lacks the annotation {annotation}")
+    if value not in pg["spec"][section]:
+        sys.exit(f"annotation {annotation} of postgresql/{db_name} names {value}, which is not in spec.{section}")
+    return value
+substrate_user = substrate_name("agent-director.io/substrate-database-user", "users")
+substrate_db = substrate_name("agent-director.io/substrate-database", "databases")
 rustfs_svc = [s for s in by_kind("Service") if s.get("spec", {}).get("selector", {}).get("app") == "rustfs"][0]
 rustfs_secret = [s for s in by_kind("Secret") if s["metadata"]["name"].endswith("-rustfs-auth")][0]["metadata"]["name"]
 rustfs_bucket_jobs = [
@@ -671,6 +701,7 @@ deploy() {
     wait_configmap_key kube-root-ca.crt ca.crt
     wait_deployments "$NAMESPACE" "$RELEASE_NAME" "$MIGRATION_WAIT_TIMEOUT" \
         || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform rollout'; }
+    print_vikunja_backup
 
     if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
     # The normal flow owns the substrate step from here, so the EXIT trap must not repeat it.

@@ -30,6 +30,9 @@ from tests.integration.conftest import (
     parse_resources,
 )
 
+SUBSTRATE_USER_ANNOTATION = "agent-director.io/substrate-database-user"
+SUBSTRATE_DATABASE_ANNOTATION = "agent-director.io/substrate-database"
+
 FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
@@ -97,7 +100,11 @@ case "$command" in
         [[ "${FAKE_RUSTFS_TLS:-false}" == true ]] || { printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[]}]}}}}'; exit 0; }
         printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUSTFS_TLS_PATH","value":"/opt/tls"}]}]}}}}'
         ;;
-      *' logs '*) printf '%s\n' 'migrator log line' ;;
+      *' logs '*--container\ vikunja-prepare\ --tail=-1*)
+        printf '%s' "${FAKE_PREPARE_LOG:-}"
+        [[ "${FAIL_STAGE:-}" != prepare-log ]] || { printf '%s\n' 'error: unit log failure' >&2; exit 46; }
+        ;;
+      *' logs '*) printf '%s\n' "log of ${args##*--container }" ;;
       *' get pods '*) printf '%s' '{"items":[{"metadata":{"name":"db-unit"},"status":{"phase":"Running"}}]}' ;;
       *' exec '*)
         IFS= read -r ignored || true
@@ -273,6 +280,7 @@ class ScriptHarness:
             "FAKE_PLATFORM_PID_FILE",
             "FAKE_RUSTFS_TLS",
             "FAKE_SERVICE_CA",
+            "FAKE_PREPARE_LOG",
             "MIGRATION_WAIT_TIMEOUT",
         ):
             self.env.pop(key, None)
@@ -280,15 +288,22 @@ class ScriptHarness:
         manifest_docs: list[dict[str, Any]] = [
             {
                 "kind": "postgresql",
-                "metadata": {"name": "release-unit-db"},
+                "metadata": {
+                    "name": "release-unit-db",
+                    "annotations": {
+                        SUBSTRATE_USER_ANNOTATION: "agent_substrate",
+                        SUBSTRATE_DATABASE_ANNOTATION: "agent_substrate",
+                    },
+                },
                 "spec": {
                     "users": {
                         "platform": (),
                         "langfuse": (),
                         "temporal": (),
-                        # Listed before the substrate user: selection must not depend on render order.
+                        # Listed before the substrate user, so that picking a user by position gives a wrong one.
                         "platform_app": (),
                         "platform_probe": (),
+                        "vikunja": (),
                         "agent_substrate": (),
                     },
                     "databases": {
@@ -296,6 +311,7 @@ class ScriptHarness:
                         "langfuse": "langfuse",
                         "temporal": "temporal",
                         "temporal_visibility": "temporal",
+                        "vikunja": "vikunja",
                         "agent_substrate": "agent_substrate",
                     },
                 },
@@ -439,7 +455,10 @@ class ScriptHarness:
             },
         ]
         manifest_path = directory / "FAKE_PLATFORM_MANIFEST.yaml"
-        manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+        # Keep the order above: the database users are deliberately not in alphabetical order.
+        manifest_path.write_text(
+            yaml.safe_dump_all(manifest_docs, sort_keys=False), encoding="utf-8"
+        )
         self.env["FAKE_PLATFORM_MANIFEST"] = str(manifest_path)
         kubeconfig = self.root / ".cache" / "clusters" / "owned-unit" / "kubeconfig"
         kubeconfig.parent.mkdir(parents=True, exist_ok=True)
@@ -741,6 +760,7 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         "workers",
         "caddyTailscale",
         "dbMigrator",
+        "vikunja",
     ):
         assert f"--set {component}.image.pullPolicy=IfNotPresent" in commands[platform]
         assert f"--set {component}.image.tag=local" in commands[platform]
@@ -830,17 +850,99 @@ def test_a_migration_wait_at_or_above_the_chart_budget_is_accepted(
     assert result.returncode == 0, result.stderr
 
 
+def log_commands(harness: ScriptHarness) -> list[str]:
+    return [
+        command.partition(" logs ")[2]
+        for command in harness.commands
+        if command.startswith("kubectl ") and " logs " in command
+    ]
+
+
 def test_migration_logs_are_printed_when_the_platform_wait_fails(
     harness: ScriptHarness,
 ) -> None:
     harness.env["FAIL_STAGE"] = "platform"
     result = harness.run("deploy.sh", "deploy")
-    assert result.returncode != 0
-    assert any(
-        " logs " in command and "--container db-migrate" in command
-        for command in harness.commands
+    assert result.returncode == 48
+    containers = [
+        ("unified-api", "db-migrate"),
+        ("vikunja", "vikunja-prepare"),
+        ("vikunja", "vikunja-migrate"),
+        ("vikunja", "vikunja-provision"),
+    ]
+    assert log_commands(harness) == [
+        (
+            f"--namespace platform-unit --selector app={app},app.kubernetes.io/instance=release-unit"
+            f" --container {container} --tail=200"
+        )
+        for app, container in containers
+    ]
+    positions = [
+        result.stderr.index(f"log of {container} ") for _, container in containers
+    ]
+    assert positions == sorted(positions)
+
+
+BACKUP_LINE = (
+    "backup s3://db-backups/vikunja/unit.dump.age"
+    f" sha256(cipher)={'a' * 64} sha256(plain)={'b' * 64}"
+)
+KEEP_BACKUP_LINE = "Keep this line off the cluster"
+
+
+def test_a_backup_of_the_task_tracker_is_printed_after_the_rollout(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAKE_PREPARE_LOG"] = (
+        "INFO vikunja schema state: status=BEHIND\n"
+        f"{BACKUP_LINE}\n"
+        "INFO backup stored key=vikunja/unit.dump.age\n"
     )
-    assert "migrator log line" in result.stderr
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[lines.index(BACKUP_LINE) - 1].startswith(KEEP_BACKUP_LINE)
+    output = result.stdout + result.stderr
+    assert "status=BEHIND" not in output
+    assert "backup stored" not in output
+    # The record must be out before a later step can stop the deploy.
+    (read,) = [
+        line for line in harness.commands if "--container vikunja-prepare" in line
+    ]
+    rollouts = [
+        index
+        for index, line in enumerate(harness.commands)
+        if " rollout status " in line and "--namespace platform-unit" in line
+    ]
+    assert max(rollouts) < harness.commands.index(read)
+    assert harness.commands.index(read) < harness.commands.index(
+        substrate_upgrades(harness)[0]
+    )
+
+
+@pytest.mark.parametrize("log", ["", "INFO vikunja schema state: status=CURRENT\n"])
+def test_no_task_tracker_backup_prints_nothing_and_does_not_fail_the_deploy(
+    harness: ScriptHarness, log: str
+) -> None:
+    """An empty log is also what the selector gives for a release without the task tracker."""
+    harness.env["FAKE_PREPARE_LOG"] = log
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    output = result.stdout + result.stderr
+    assert "status=CURRENT" not in output
+    assert KEEP_BACKUP_LINE not in output
+    assert "vikunja-prepare" not in output
+
+
+@pytest.mark.parametrize("log", ["", f"{BACKUP_LINE}\n"])
+def test_an_unreadable_backup_log_warns_and_does_not_fail_the_deploy(
+    harness: ScriptHarness, log: str
+) -> None:
+    harness.env.update({"FAIL_STAGE": "prepare-log", "FAKE_PREPARE_LOG": log})
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert "Could not read the whole log of vikunja-prepare" in result.stderr
+    assert (BACKUP_LINE in result.stdout) == bool(log)
 
 
 def test_deploy_keeps_a_single_exit_trap() -> None:
@@ -913,6 +1015,47 @@ def test_substrate_receives_the_rustfs_trust_and_the_right_database_user(
         if " get configmap release-unit-platform-rustfs-trust " in command
     ]
     assert len(copied) >= 2  # waited for, then copied
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "message"),
+    [
+        (
+            SUBSTRATE_USER_ANNOTATION,
+            None,
+            f"lacks the annotation {SUBSTRATE_USER_ANNOTATION}",
+        ),
+        (
+            SUBSTRATE_DATABASE_ANNOTATION,
+            None,
+            f"lacks the annotation {SUBSTRATE_DATABASE_ANNOTATION}",
+        ),
+        (SUBSTRATE_USER_ANNOTATION, "ghost", "ghost, which is not in spec.users"),
+        (
+            SUBSTRATE_DATABASE_ANNOTATION,
+            "ghost",
+            "ghost, which is not in spec.databases",
+        ),
+    ],
+)
+def test_the_substrate_names_must_be_annotated_and_exist_in_the_database_spec(
+    harness: ScriptHarness, annotation: str, value: str | None, message: str
+) -> None:
+    manifest = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    documents = list(yaml.safe_load_all(manifest.read_text(encoding="utf-8")))
+    annotations = documents[0]["metadata"]["annotations"]
+    if value is None:
+        del annotations[annotation]
+    else:
+        annotations[annotation] = value
+    manifest.write_text(
+        yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8"
+    )
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not any(command.startswith("helm upgrade") for command in harness.commands)
     assert deploy_leftovers(harness) == []
 
 
@@ -1358,6 +1501,7 @@ def normal_deploy_commands() -> list[str]:
                     "frontend",
                     "caddyTailscale",
                     "dbMigrator",
+                    "vikunja",
                 )
             ),
             "--set workers.substrateNamespace=substrate-unit",
@@ -1371,6 +1515,7 @@ def normal_deploy_commands() -> list[str]:
                     "workers",
                     "caddyTailscale",
                     "dbMigrator",
+                    "vikunja",
                 )
             ),
             '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',
@@ -1477,6 +1622,11 @@ def normal_deploy_commands() -> list[str]:
                 )
             ]
             * 2,
+            (
+                "kubectl logs --namespace platform-unit"
+                " --selector app=vikunja,app.kubernetes.io/instance=release-unit"
+                " --container vikunja-prepare --tail=-1"
+            ),
             "kubectl create namespace substrate-unit --dry-run=client -o json",
             (
                 "kubectl get secret release-unit-platform-rustfs-auth --namespace platform-unit"

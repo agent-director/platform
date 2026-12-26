@@ -309,3 +309,194 @@ Call with (dict "image" .Values.<component>.image "root" $).
 {{- define "platform.firstPartyImage" -}}
 {{- printf "%s:%s" .image.repository (.image.tag | default .root.Chart.AppVersion) -}}
 {{- end -}}
+
+{{/*
+libpq connection variables for one role of this release's database cluster. The trust bundle must be mounted at
+/etc/db-trust. Call with (dict "root" $ "database" <name> "user" <role>).
+*/}}
+{{- define "platform.pgEnv" -}}
+- name: PGHOST
+  value: {{ include "platform.databaseDNS" .root | quote }}
+- name: PGPORT
+  value: {{ .root.Values.database.port | quote }}
+- name: PGDATABASE
+  value: {{ .database | quote }}
+- name: PGSSLMODE
+  value: verify-full
+- name: PGCHANNELBINDING
+  value: require
+- name: PGSSLROOTCERT
+  value: /etc/db-trust/ca.crt
+- name: PGUSER
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "platform.databaseCredential" (dict "root" .root "user" .user) }}
+      key: username
+- name: PGPASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "platform.databaseCredential" (dict "root" .root "user" .user) }}
+      key: password
+{{- end -}}
+
+{{/*
+Environment of an initContainer that takes a database backup before a migration. Only the PutObject-only writer
+identity is referenced. Pair it with platform.dbBackupVolumes. Arg: root context.
+*/}}
+{{- define "platform.dbBackupEnv" -}}
+- name: DB_BACKUP_S3_ENDPOINT
+  value: {{ include "platform.rustfsURL" . | quote }}
+- name: AWS_CA_BUNDLE
+  value: /etc/rustfs-ca/ca.crt
+- name: DB_BACKUP_AGE_RECIPIENTS
+  value: {{ join "\n" .Values.dbMigrator.backupEncryption.recipients | quote }}
+- name: DB_BACKUP_BUCKET
+  value: {{ .Values.rustfs.dbBackupBucket | quote }}
+- name: DB_BACKUP_SCRATCH_DIR
+  value: /backup
+# The emptyDir's size limit in bytes: the backup refuses a database whose dump and ciphertext cannot fit.
+- name: DB_BACKUP_SCRATCH_LIMIT_BYTES
+  value: {{ include "platform.quantityBytes" .Values.dbMigrator.scratchSizeLimit | quote }}
+# The scratch volume outlives container restarts, so a failing migration backs up once per pod.
+- name: DB_BACKUP_REUSE_POD_RECEIPT
+  value: "1"
+# PutObject-only identity; the RustFS root key is never referenced here.
+- name: AWS_ACCESS_KEY_ID
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "platform.dbBackupWriterSecret" . }}
+      key: accessKey
+- name: AWS_SECRET_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "platform.dbBackupWriterSecret" . }}
+      key: secretKey
+- name: AWS_REGION
+  value: {{ .Values.rustfs.bucketInit.region | quote }}
+- name: HOME
+  value: /tmp
+- name: TMPDIR
+  value: /tmp
+{{- end -}}
+
+{{/* Pod volumes of platform.dbBackupEnv: the RustFS CA, the backup scratch space and the migrator's /tmp. Arg: root context. */}}
+{{- define "platform.dbBackupVolumes" -}}
+{{ include "platform.rustfsTrustVolume" . }}
+- name: backup-scratch
+  emptyDir:
+    sizeLimit: {{ .Values.dbMigrator.scratchSizeLimit | quote }}
+- name: migrator-tmp
+  emptyDir:
+    sizeLimit: 64Mi
+{{- end -}}
+
+{{/*
+The newest migration ID and the number of migrations of the Vikunja image, which vikunja-prepare compares with the
+database. They are the ARGs VIKUNJA_MIGRATION_HEAD and VIKUNJA_MIGRATION_COUNT of images/vikunja/Dockerfile, which
+the image build checks against the upstream source. Change the helper and both ARGs together. Returns JSON.
+*/}}
+{{- define "platform.vikunjaMigrations" -}}
+{"head":"20261217124827","count":170}
+{{- end -}}
+
+{{/* The Vikunja listener port: fixed here, and the only place that writes the number. */}}
+{{- define "platform.vikunjaPort" -}}
+3456
+{{- end -}}
+
+{{/*
+Environment of the two Vikunja containers (migrate and web). Registration, login, sharing and every other feature
+that needs a browser, a mail server or a public URL is off. The database password is a file, never a variable.
+Arg: root context.
+*/}}
+{{- define "platform.vikunjaEnv" -}}
+- name: HOME
+  value: /tmp
+- name: VIKUNJA_SERVICE_ROOTPATH
+  value: /tmp
+- name: VIKUNJA_SERVICE_INTERFACE
+  value: {{ printf ":%s" (include "platform.vikunjaPort" .) | quote }}
+- name: VIKUNJA_AUTH_LOCAL_ENABLED
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLEREGISTRATION
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLELINKSHARING
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLECALDAV
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLETASKATTACHMENTS
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLETOTP
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLEUSERDELETION
+  value: "false"
+- name: VIKUNJA_SERVICE_ENABLEEMAILREMINDERS
+  value: "false"
+- name: VIKUNJA_BACKGROUNDS_ENABLED
+  value: "false"
+- name: VIKUNJA_WEBHOOKS_ENABLED
+  value: "false"
+# With CORS on and no public URL, Vikunja exits at start.
+- name: VIKUNJA_CORS_ENABLE
+  value: "false"
+- name: VIKUNJA_METRICS_ENABLED
+  value: "false"
+- name: VIKUNJA_SENTRY_ENABLED
+  value: "false"
+- name: VIKUNJA_FILES_BASEPATH
+  value: /tmp/files
+- name: VIKUNJA_LOG_PATH
+  value: /tmp/logs
+- name: VIKUNJA_DATABASE_TYPE
+  value: postgres
+- name: VIKUNJA_DATABASE_HOST
+  value: {{ printf "%s:%s" (include "platform.databaseDNS" .) (toString .Values.database.port) | quote }}
+- name: VIKUNJA_DATABASE_DATABASE
+  value: vikunja
+- name: VIKUNJA_DATABASE_USER
+  value: vikunja
+- name: VIKUNJA_DATABASE_PASSWORD_FILE
+  value: /etc/vikunja-db/password
+- name: VIKUNJA_DATABASE_SSLMODE
+  value: verify-full
+- name: VIKUNJA_DATABASE_SSLROOTCERT
+  value: /etc/db-trust/ca.crt
+# The cluster allows 100 connections in total, and Vikunja's own default is 100.
+- name: VIKUNJA_DATABASE_MAXOPENCONNECTIONS
+  value: "10"
+- name: VIKUNJA_DATABASE_MAXIDLECONNECTIONS
+  value: "2"
+{{- end -}}
+
+{{/*
+Environment of a container that calls Vikunja: its address and the file that holds its token. The names say Vikunja
+because other trackers will get their own pair. Only the Vikunja server reads VIKUNJA_* as its own configuration, so
+never add these to its pod. Arg: root context.
+*/}}
+{{- define "platform.vikunjaConsumerEnv" -}}
+- name: VIKUNJA_URL
+  value: {{ printf "http://%s:%s" (include "platform.serviceDNS" (dict "root" . "component" "vikunja")) (include "platform.vikunjaPort" .) | quote }}
+- name: VIKUNJA_TOKEN_FILE
+  value: /etc/vikunja/token
+{{- end -}}
+
+{{/* Mount of platform.vikunjaConsumerVolume. A directory, never a subPath: a subPath mount is not refreshed after a rotation. */}}
+{{- define "platform.vikunjaConsumerMount" -}}
+- name: vikunja-token
+  mountPath: /etc/vikunja
+  readOnly: true
+{{- end -}}
+
+{{/*
+Pod volume holding one consumer's token as /etc/vikunja/token. Call with (dict "root" $ "component" <name>), where the
+component is the literal vikunja-token-orchestrator or vikunja-token-dashboard.
+*/}}
+{{- define "platform.vikunjaConsumerVolume" -}}
+- name: vikunja-token
+  secret:
+    secretName: {{ include "platform.resourceName" . }}
+    defaultMode: 0440
+    items:
+      - key: token
+        path: token
+{{- end -}}

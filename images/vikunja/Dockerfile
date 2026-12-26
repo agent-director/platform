@@ -6,6 +6,7 @@ ARG VIKUNJA_VERSION=v2.9.1
 # Commit of that tag. A tag can be moved; the build fails when it no longer points here.
 ARG VIKUNJA_COMMIT=69a5f97cf68a876a313444642949f3c3f8d12138
 # Newest migration ID and number of migrations in that version. The build fails when they are wrong.
+# The platform chart's helper platform.vikunjaMigrations (charts/platform/templates/_helpers.tpl) holds the same two values.
 ARG VIKUNJA_MIGRATION_HEAD=20261217124827
 ARG VIKUNJA_MIGRATION_COUNT=170
 
@@ -25,7 +26,7 @@ ENV GOTOOLCHAIN=local
 RUN ids="$(find pkg/migration -maxdepth 1 -name '*.go' -printf '%f\n' | grep -E '^[0-9]{14}\.go$' | cut -c1-14 | sort)"; \
     head="$(tail -n 1 <<< "$ids")"; count="$(wc -l <<< "$ids")"; \
     if [[ "$head" != "$VIKUNJA_MIGRATION_HEAD" || "$count" != "$VIKUNJA_MIGRATION_COUNT" ]]; then \
-      echo "set VIKUNJA_MIGRATION_HEAD=$head VIKUNJA_MIGRATION_COUNT=$count in this Dockerfile" >&2; exit 1; \
+      echo "set VIKUNJA_MIGRATION_HEAD=$head VIKUNJA_MIGRATION_COUNT=$count in this Dockerfile and in the platform.vikunjaMigrations helper of the platform chart" >&2; exit 1; \
     fi
 # go:embed needs at least one file; without index.html no web UI can be served.
 # No -trimpath and no VCS stamping: both hide the release version from vulnerability scanners.

@@ -201,6 +201,20 @@ def classify(
     return MigrationStatus.BEHIND
 
 
+_DATA_TABLES_SQL = text(
+    """
+    SELECT c.relname
+    FROM pg_class AS c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND c.relkind IN ('r', 'p')
+      AND c.relname <> 'migration'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend AS d
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+    """
+)
+
+
 def _digest_equal(stored: object, expected: str) -> bool:
     return isinstance(stored, str) and hmac.compare_digest(
         stored.encode("utf-8"), expected.encode("utf-8")
@@ -217,10 +231,18 @@ def _create_vikunja_engine(environ: Mapping[str, str]) -> Engine:
     )
 
 
-def _users_missing_or_empty(conn: Connection) -> bool:
-    if conn.execute(text("SELECT to_regclass('public.users')")).scalar_one() is None:
-        return True
-    return conn.execute(text("SELECT 1 FROM public.users LIMIT 1")).first() is None
+def _holds_no_data(conn: Connection) -> bool:
+    """Whether every table in ``public`` but ``migration`` is empty.
+
+    Vikunja creates its tables on a first start without writing a row to them.
+    Extension members are skipped: they are not Vikunja's data.
+    """
+    tables = conn.execute(_DATA_TABLES_SQL).scalars().all()
+    quote = conn.dialect.identifier_preparer.quote_identifier
+    return not any(
+        conn.exec_driver_sql(f"SELECT 1 FROM public.{quote(table)} LIMIT 1").first()
+        for table in tables
+    )
 
 
 def prepare(
@@ -267,9 +289,9 @@ def prepare(
             if (
                 status == MigrationStatus.BEHIND
                 and state is not None
-                and state.has_schema_init
+                and (state.has_schema_init or state.count == 0)
             ):
-                interrupted_install = _users_missing_or_empty(conn)
+                interrupted_install = _holds_no_data(conn)
     finally:
         engine.dispose()
 
@@ -306,9 +328,9 @@ def prepare(
 
     if interrupted_install:
         _logger.warning(
-            "SCHEMA_INIT is present in public.migration and public.users is missing or "
-            "empty: the first installation was probably interrupted, the database holds "
-            "no data, and recreating it is the fix"
+            "public.migration holds SCHEMA_INIT or no numbered migration, and "
+            "every other table in public is empty: the first installation was probably "
+            "interrupted, the database holds no data, and recreating it is the fix"
         )
     receipt = backup.before_upgrade(db_head or "none", expected_head)
     return PrepareResult(

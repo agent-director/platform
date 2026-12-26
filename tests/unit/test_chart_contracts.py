@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -1141,6 +1142,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         "workers-netpol",
         "temporal-netpol",
         "rustfs-bucket-init-netpol",
+        "vikunja-netpol",
     ):
         custom_policy = resource(
             custom_dns_docs, "NetworkPolicy", workload(policy_name)
@@ -1196,7 +1198,13 @@ def test_runtime_environment_and_pull_policy_are_rendered(chart_dir: str) -> Non
     assert environment(temporal_dev)["HOME"] in {
         mount["mountPath"] for mount in temporal_dev["volumeMounts"]
     }
-    for component in ("unified-api", "frontend", "workers", "caddy-tailscale"):
+    for component in (
+        "unified-api",
+        "frontend",
+        "workers",
+        "caddy-tailscale",
+        "vikunja",
+    ):
         pod = resource(default, "Deployment", workload(component))["spec"]["template"][
             "spec"
         ]
@@ -1264,6 +1272,7 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "platform",
         "langfuse",
         "temporal",
+        "vikunja",
         "admin",
         "pg_admin",
         "Upper",
@@ -1281,6 +1290,7 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "langfuse",
         "temporal",
         "temporal_visibility",
+        "vikunja",
         "Upper",
         "1abc",
         "",
@@ -1337,6 +1347,7 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
         {
             "rustfs.enabled": False,
             "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
             "rustfs.snapshotBucket": "",
             "rustfs.bucketInit.region": "eu-west-1",
         },
@@ -2329,7 +2340,12 @@ def test_rustfs_bucket_init_job_contract(chart_dir: str) -> None:
 
 def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None:
     documents = render(
-        Path(chart_dir), {"rustfs.enabled": False, "dbMigrator.enabled": False}
+        Path(chart_dir),
+        {
+            "rustfs.enabled": False,
+            "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
+        },
     )
     jobs = [
         doc
@@ -2986,8 +3002,14 @@ def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
     documents = render(Path(chart_dir))
     users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert users["platform_app"] == [] and users["platform_probe"] == []
-    # deploy.sh and the kind tests pick the substrate user by exclusion; render order must not matter.
-    known = {"platform", "langfuse", "temporal", "platform_app", "platform_probe"}
+    known = {
+        "platform",
+        "langfuse",
+        "temporal",
+        "vikunja",
+        "platform_app",
+        "platform_probe",
+    }
     assert [user for user in users if user not in known] == ["agent_substrate"]
     custom = render(
         Path(chart_dir),
@@ -2996,6 +3018,40 @@ def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
     custom_users = resource(custom, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert {"svc_app", "svc_probe"} <= set(custom_users)
     assert "platform_app" not in custom_users
+
+
+def test_task_tracker_role_is_flagless_and_owns_only_its_own_database(
+    chart_dir: str,
+) -> None:
+    spec = resource(render(Path(chart_dir)), "postgresql", f"{RELEASE}-db")["spec"]
+    assert spec["users"]["vikunja"] == []
+    assert [
+        name for name, owner in spec["databases"].items() if owner == "vikunja"
+    ] == ["vikunja"]
+
+
+def test_postgres_names_the_substrate_user_and_database_in_annotations(
+    chart_dir: str,
+) -> None:
+    annotations = resource(render(Path(chart_dir)), "postgresql", f"{RELEASE}-db")[
+        "metadata"
+    ]["annotations"]
+    assert annotations["agent-director.io/substrate-database-user"] == "agent_substrate"
+    assert annotations["agent-director.io/substrate-database"] == "agent_substrate"
+    custom = render(
+        Path(chart_dir),
+        {
+            "database.substrateUser": "svc_substrate",
+            "database.substrateDatabase": "svc_substrate_db",
+        },
+    )
+    postgres = resource(custom, "postgresql", f"{RELEASE}-db")
+    assert postgres["metadata"]["annotations"] == {
+        "agent-director.io/substrate-database-user": "svc_substrate",
+        "agent-director.io/substrate-database": "svc_substrate_db",
+    }
+    assert postgres["spec"]["users"]["svc_substrate"] == []
+    assert postgres["spec"]["databases"]["svc_substrate_db"] == "svc_substrate"
 
 
 def runtime_role_slots() -> list[tuple[str, str]]:
@@ -3124,6 +3180,7 @@ def test_unified_api_main_container_holds_no_database_or_rustfs_credential(
         "tmp",
         "admin-allowlist",
         "litellm-config",
+        "vikunja-token",
     }
     assert not pod.get("shareProcessNamespace")
     assert not any("$(PGPASSWORD)" in str(entry) for entry in main.get("env", ()))
@@ -3410,6 +3467,7 @@ def test_an_enabled_first_run_restore_runs_after_the_migrator_with_the_app_crede
         "tmp",
         "admin-allowlist",
         "litellm-config",
+        "vikunja-token",
     }
     # The restore reaches only the database, which the pod's egress already allows.
     defaults = render(Path(chart_dir))
@@ -3594,7 +3652,7 @@ def test_the_scratch_and_reuse_variables_stay_on_the_migrator_only(
     for name, template in pod_templates(documents).items():
         for container in pod_containers(template):
             names = set(environment(container))
-            if container["name"] == "db-migrate":
+            if container["name"] in {"db-migrate", "vikunja-prepare"}:
                 assert {
                     "DB_BACKUP_SCRATCH_LIMIT_BYTES",
                     "DB_BACKUP_REUSE_POD_RECEIPT",
@@ -3638,7 +3696,11 @@ def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(
     )
     documents = render(
         Path(chart_dir),
-        {"dbMigrator.enabled": False, "unifiedApi.replicaCount": 2},
+        {
+            "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
+            "unifiedApi.replicaCount": 2,
+        },
         without_recipients=True,
     )
     pod = unified_api_pod(documents)["template"]["spec"]
@@ -3660,7 +3722,7 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
     assert SCHEMA_ERROR in render_error(chart, {"dbMigrator.lockTimeoutSeconds": "abc"})
     render(
         chart,
-        {"dbMigrator.enabled": False},
+        {"dbMigrator.enabled": False, "vikunja.enabled": False},
         json_settings={"dbMigrator.backupEncryption.recipients": []},
         without_recipients=True,
     )
@@ -3693,7 +3755,9 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ),
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
+        ("database.appUser", "vikunja"),
         ("database.probeUser", "Bad-Role"),
+        ("database.probeUser", "vikunja"),
     ],
 )
 def test_backup_and_role_values_are_schema_validated(
@@ -4238,7 +4302,11 @@ def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     enabled = resource(render(Path(chart_dir)), "NetworkPolicy", name)
     assert egress_ports_to(enabled, rustfs_labels) == {9000}
     disabled = resource(
-        render(Path(chart_dir), {"dbMigrator.enabled": False}), "NetworkPolicy", name
+        render(
+            Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
+        ),
+        "NetworkPolicy",
+        name,
     )
     assert egress_ports_to(disabled, rustfs_labels) == set()
 
@@ -4272,7 +4340,9 @@ def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
 
 
 def test_workers_have_no_database_access_without_the_migrator(chart_dir: str) -> None:
-    documents = render(Path(chart_dir), {"dbMigrator.enabled": False})
+    documents = render(
+        Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
+    )
     pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
         "spec"
     ]
@@ -4347,3 +4417,887 @@ def test_i16_env_passthrough_values_are_rejected_by_the_schema(
     stderr = render_error(Path(chart_dir), {key: "dev"})
     assert SCHEMA_ERROR in stderr
     assert f"additional properties '{rejected}' not allowed" in stderr
+
+
+# --- Task tracker (Vikunja) ----------------------------------------------------------------------
+#
+# The tokens are generated per render and are never public, but a failing assertion prints its operands.
+# Comparisons that involve a token therefore go into a variable first.
+
+REPO = Path(__file__).absolute().parents[2]
+VIKUNJA = workload("vikunja")
+ORCHESTRATOR_TOKEN = f"{FULLNAME}-vikunja-token-orchestrator"
+DASHBOARD_TOKEN = f"{FULLNAME}-vikunja-token-dashboard"
+VIKUNJA_CREDENTIAL = f"vikunja.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+VIKUNJA_PORT = 3456
+TOKEN_FORM = re.compile(r"tk_[0-9a-f]{40}")
+FILE_MODE = 0o440
+VIKUNJA_INIT_CONTAINERS = ["vikunja-prepare", "vikunja-migrate", "vikunja-provision"]
+MIGRATOR_USER = {"runAsUser": 65532, "runAsGroup": 65532}
+VIKUNJA_ENV = {
+    "HOME": "/tmp",
+    "VIKUNJA_SERVICE_ROOTPATH": "/tmp",
+    "VIKUNJA_SERVICE_INTERFACE": f":{VIKUNJA_PORT}",
+    "VIKUNJA_AUTH_LOCAL_ENABLED": "false",
+    "VIKUNJA_SERVICE_ENABLEREGISTRATION": "false",
+    "VIKUNJA_SERVICE_ENABLELINKSHARING": "false",
+    "VIKUNJA_SERVICE_ENABLECALDAV": "false",
+    "VIKUNJA_SERVICE_ENABLETASKATTACHMENTS": "false",
+    "VIKUNJA_SERVICE_ENABLETOTP": "false",
+    "VIKUNJA_SERVICE_ENABLEUSERDELETION": "false",
+    "VIKUNJA_SERVICE_ENABLEEMAILREMINDERS": "false",
+    "VIKUNJA_BACKGROUNDS_ENABLED": "false",
+    "VIKUNJA_WEBHOOKS_ENABLED": "false",
+    "VIKUNJA_CORS_ENABLE": "false",
+    "VIKUNJA_METRICS_ENABLED": "false",
+    "VIKUNJA_SENTRY_ENABLED": "false",
+    "VIKUNJA_FILES_BASEPATH": "/tmp/files",
+    "VIKUNJA_LOG_PATH": "/tmp/logs",
+    "VIKUNJA_DATABASE_TYPE": "postgres",
+    "VIKUNJA_DATABASE_HOST": f"{RELEASE}-db.{NAMESPACE}.svc.cluster.local:5432",
+    "VIKUNJA_DATABASE_DATABASE": "vikunja",
+    "VIKUNJA_DATABASE_USER": "vikunja",
+    "VIKUNJA_DATABASE_PASSWORD_FILE": "/etc/vikunja-db/password",
+    "VIKUNJA_DATABASE_SSLMODE": "verify-full",
+    "VIKUNJA_DATABASE_SSLROOTCERT": "/etc/db-trust/ca.crt",
+    "VIKUNJA_DATABASE_MAXOPENCONNECTIONS": "10",
+    "VIKUNJA_DATABASE_MAXIDLECONNECTIONS": "2",
+}
+BACKUP_ENV = (
+    "DB_BACKUP_S3_ENDPOINT",
+    "AWS_CA_BUNDLE",
+    "DB_BACKUP_AGE_RECIPIENTS",
+    "DB_BACKUP_BUCKET",
+    "DB_BACKUP_SCRATCH_DIR",
+    "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+    "DB_BACKUP_REUSE_POD_RECEIPT",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "HOME",
+    "TMPDIR",
+)
+
+
+def vikunja_template(documents: list[Manifest]) -> Manifest:
+    return pod_templates(documents)[VIKUNJA]
+
+
+def vikunja_containers(documents: list[Manifest]) -> dict[str, Manifest]:
+    return {
+        container["name"]: container
+        for container in pod_containers(vikunja_template(documents))
+    }
+
+
+def vikunja_volumes(documents: list[Manifest]) -> dict[str, Manifest]:
+    return {
+        volume["name"]: volume
+        for volume in vikunja_template(documents)["spec"]["volumes"]
+    }
+
+
+def vikunja_migration_identity() -> tuple[str, str]:
+    """The newest migration ID and the migration count that the image build checks."""
+    text = (REPO / "images/vikunja/Dockerfile").read_text(encoding="utf-8")
+    head = re.search(r"^ARG VIKUNJA_MIGRATION_HEAD=(\d{14})$", text, re.MULTILINE)
+    count = re.search(r"^ARG VIKUNJA_MIGRATION_COUNT=(\d+)$", text, re.MULTILINE)
+    assert head and count
+    return head[1], count[1]
+
+
+def rendered_tokens(documents: list[Manifest]) -> list[str]:
+    return [
+        resource(documents, "Secret", name)["stringData"]["token"]
+        for name in (ORCHESTRATOR_TOKEN, DASHBOARD_TOKEN)
+    ]
+
+
+def tokens_checksum(tokens: Sequence[str]) -> str:
+    return hashlib.sha256(":".join(tokens).encode()).hexdigest()
+
+
+def test_vikunja_runs_three_initcontainers_and_the_server(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    spec = resource(documents, "Deployment", VIKUNJA)["spec"]
+    assert spec["replicas"] == 1
+    assert spec["strategy"] == {"type": "Recreate"}
+    # The same as deploy.sh's migration wait: waiting for the database, the dump and the migration add up.
+    assert spec["progressDeadlineSeconds"] == 900
+    pod = spec["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["enableServiceLinks"] is False
+    assert pod["securityContext"] == POD_SECURITY
+    assert [item["name"] for item in pod["initContainers"]] == VIKUNJA_INIT_CONTAINERS
+    assert [item["name"] for item in pod["containers"]] == ["vikunja"]
+
+    containers = vikunja_containers(documents)
+    head, count = vikunja_migration_identity()
+    api_migrator = unified_api_pod(documents)["template"]["spec"]["initContainers"][0]
+    assert containers["vikunja-prepare"]["args"] == [
+        "vikunja",
+        "prepare",
+        "--expected-head",
+        head,
+        "--expected-count",
+        count,
+        "--lock-timeout",
+        "120",
+        "--dump-timeout",
+        "180",
+    ]
+    assert containers["vikunja-migrate"]["args"] == ["migrate"]
+    assert containers["vikunja-provision"]["args"] == [
+        "vikunja",
+        "provision",
+        "--token-dir",
+        "/etc/vikunja-tokens",
+    ]
+    assert containers["vikunja"]["args"] == ["web"]
+    for name in ("vikunja-prepare", "vikunja-provision"):
+        container = containers[name]
+        assert container["image"] == api_migrator["image"], name
+        assert container["imagePullPolicy"] == "Always", name
+        assert container["resources"] == api_migrator["resources"], name
+        assert container["securityContext"] == {**CONTAINER_SECURITY, **MIGRATOR_USER}
+    for name in ("vikunja-migrate", "vikunja"):
+        container = containers[name]
+        assert container["image"].startswith("ghcr.io/agent-director/vikunja:"), name
+        assert container["imagePullPolicy"] == "Always", name
+        assert container["resources"] == {
+            "requests": {"cpu": "50m", "memory": "64Mi"},
+            "limits": {"cpu": "500m", "memory": "256Mi"},
+        }
+        assert container["securityContext"] == CONTAINER_SECURITY, name
+
+
+def test_vikunja_containers_get_the_environment_they_need_and_no_more(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    containers = vikunja_containers(documents)
+    for name in ("vikunja-migrate", "vikunja"):
+        # Plain values only: the password is a file, and no secret is ever in env.
+        assert environment(containers[name]) == VIKUNJA_ENV, name
+        assert not any("valueFrom" in item for item in containers[name]["env"]), name
+        assert not {
+            "VIKUNJA_SERVICE_SECRET",
+            "VIKUNJA_SERVICE_JWTSECRET",
+            "VIKUNJA_SERVICE_TESTINGTOKEN",
+            "VIKUNJA_URL",
+            "VIKUNJA_TOKEN_FILE",
+        } & set(environment(containers[name])), name
+
+    host = f"{RELEASE}-db.{NAMESPACE}.svc.cluster.local"
+    for name in ("vikunja-prepare", "vikunja-provision"):
+        env = environment(containers[name])
+        assert env["PGHOST"] == host
+        assert env["PGPORT"] == "5432"
+        assert env["PGDATABASE"] == "vikunja"
+        assert env["PGSSLMODE"] == "verify-full"
+        assert env["PGCHANNELBINDING"] == "require"
+        assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
+        assert env["PGUSER"]["secretKeyRef"] == {
+            "name": VIKUNJA_CREDENTIAL,
+            "key": "username",
+        }
+        assert env["PGPASSWORD"]["secretKeyRef"] == {
+            "name": VIKUNJA_CREDENTIAL,
+            "key": "password",
+        }
+        assert env["HOME"] == env["TMPDIR"] == "/tmp"
+        # The runtime roles belong to the platform database.
+        assert not {"PLATFORM_APP_ROLE", "PLATFORM_PROBE_ROLE"} & set(env)
+    for name in ("vikunja-migrate", "vikunja-provision", "vikunja"):
+        assert not [
+            key
+            for key in environment(containers[name])
+            if key.startswith(("AWS_", "DB_BACKUP_"))
+        ], name
+
+    # The backup environment is the one the platform migrator uses, from one helper.
+    api_env = environment(
+        unified_api_pod(documents)["template"]["spec"]["initContainers"][0]
+    )
+    prepare_env = environment(containers["vikunja-prepare"])
+    assert {key: prepare_env[key] for key in BACKUP_ENV} == {
+        key: api_env[key] for key in BACKUP_ENV
+    }
+
+
+def test_vikunja_secrets_reach_only_the_containers_that_need_them(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    containers = vikunja_containers(documents)
+    prepare = f"{VIKUNJA}/vikunja-prepare"
+    assert containers_referencing(documents, VIKUNJA_CREDENTIAL) == {
+        f"{VIKUNJA}/{name}" for name in (*VIKUNJA_INIT_CONTAINERS, "vikunja")
+    }
+
+    def in_vikunja(secret: str) -> set[str]:
+        return {
+            name
+            for name in containers_referencing(documents, secret)
+            if name.startswith(f"{VIKUNJA}/")
+        }
+
+    assert in_vikunja(WRITER_SECRET) == {prepare}
+    assert in_vikunja(RUSTFS_TRUST) == {prepare}
+    assert in_vikunja(ROOT_SECRET) == set()
+    assert secret_names_referenced(containers["vikunja-prepare"]) == {
+        VIKUNJA_CREDENTIAL,
+        WRITER_SECRET,
+    }
+    assert secret_names_referenced(containers["vikunja-provision"]) == {
+        VIKUNJA_CREDENTIAL
+    }
+    for name in ("vikunja-migrate", "vikunja"):
+        assert secret_names_referenced(containers[name]) == set(), name
+
+
+def test_vikunja_mounts_are_read_only_and_keep_each_volume_to_its_user(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    containers = vikunja_containers(documents)
+    volumes = vikunja_volumes(documents)
+
+    def mounts(name: str) -> dict[str, str]:
+        return {
+            mount["name"]: mount["mountPath"]
+            for mount in containers[name]["volumeMounts"]
+        }
+
+    assert mounts("vikunja-prepare") == {
+        "db-trust": "/etc/db-trust",
+        "rustfs-trust": "/etc/rustfs-ca",
+        "backup-scratch": "/backup",
+        "migrator-tmp": "/tmp",
+    }
+    assert mounts("vikunja-provision") == {
+        "db-trust": "/etc/db-trust",
+        "migrator-tmp": "/tmp",
+        "vikunja-tokens": "/etc/vikunja-tokens",
+    }
+    for name in ("vikunja-migrate", "vikunja"):
+        assert mounts(name) == {
+            "db-trust": "/etc/db-trust",
+            "vikunja-tmp": "/tmp",
+            "vikunja-db-password": "/etc/vikunja-db",
+        }, name
+    assert set(volumes) == {
+        "db-trust",
+        "vikunja-tmp",
+        "rustfs-trust",
+        "backup-scratch",
+        "migrator-tmp",
+        "vikunja-db-password",
+        "vikunja-tokens",
+    }
+    # A subPath mount is never refreshed, so a rotated token would not arrive.
+    assert not [
+        (name, mount["name"])
+        for name, container in containers.items()
+        for mount in container["volumeMounts"]
+        if "subPath" in mount
+    ]
+    for name, container in containers.items():
+        secret_mounts = [
+            mount
+            for mount in container["volumeMounts"]
+            if mount["name"] in {"vikunja-db-password", "vikunja-tokens"}
+        ]
+        assert all(mount.get("readOnly") is True for mount in secret_mounts), name
+    # Explicit items, mode 0440 and not optional: a missing Secret or key stops the pod.
+    assert volumes["vikunja-db-password"]["secret"] == {
+        "secretName": VIKUNJA_CREDENTIAL,
+        "items": [{"key": "password", "path": "password"}],
+        "defaultMode": FILE_MODE,
+    }
+    assert volumes["vikunja-tokens"]["projected"] == {
+        "defaultMode": FILE_MODE,
+        "sources": [
+            {
+                "secret": {
+                    "name": ORCHESTRATOR_TOKEN,
+                    "items": [{"key": "token", "path": "orchestrator"}],
+                }
+            },
+            {
+                "secret": {
+                    "name": DASHBOARD_TOKEN,
+                    "items": [{"key": "token", "path": "dashboard"}],
+                }
+            },
+        ],
+    }
+    assert volumes["backup-scratch"]["emptyDir"]["sizeLimit"] == "2Gi"
+    for tmp in ("migrator-tmp", "vikunja-tmp"):
+        assert volumes[tmp]["emptyDir"]["sizeLimit"], tmp
+    assert volumes["rustfs-trust"]["configMap"]["name"] == RUSTFS_TRUST
+
+
+def test_vikunja_probes_ports_and_service(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    server = vikunja_containers(documents)["vikunja"]
+    health = {"path": "/health", "port": "http"}
+    assert server["startupProbe"]["httpGet"] == health
+    assert server["readinessProbe"]["httpGet"] == health
+    # /health fails while Postgres is down, and a restart would not help.
+    assert server["livenessProbe"] == {"tcpSocket": {"port": "http"}}
+    startup = server["startupProbe"]
+    assert startup["failureThreshold"] * startup["periodSeconds"] >= 300
+    assert server["ports"] == [{"name": "http", "containerPort": VIKUNJA_PORT}]
+    service = resource(documents, "Service", VIKUNJA)["spec"]
+    assert service["type"] == "ClusterIP"
+    assert service["ports"] == [
+        {"name": "http", "port": VIKUNJA_PORT, "targetPort": "http", "protocol": "TCP"}
+    ]
+    assert service["selector"] == {
+        "app": "vikunja",
+        "app.kubernetes.io/instance": RELEASE,
+    }
+
+
+def test_vikunja_scheduling_values_and_annotations_reach_the_pod(
+    chart_dir: str,
+) -> None:
+    default = vikunja_template(render(Path(chart_dir)))
+    assert not {"nodeSelector", "tolerations", "affinity"} & set(default["spec"])
+    values = scheduling_values("vikunja")
+    documents = render(
+        Path(chart_dir),
+        json_settings={
+            f"vikunja.{key}": (
+                {**value, "checksum/tokens": "forged"}
+                if key == "podAnnotations"
+                else value
+            )
+            for key, value in values.items()
+        },
+    )
+    template = vikunja_template(documents)
+    for key in ("nodeSelector", "tolerations", "affinity"):
+        assert template["spec"][key] == values[key], key
+    annotations = template["metadata"]["annotations"]
+    assert annotations["team"] == "vikunja"
+    # An annotation of the same name cannot replace the one that restarts the pod.
+    forged = annotations["checksum/tokens"] == "forged"
+    assert not forged
+    genuine = annotations["checksum/tokens"] == tokens_checksum(
+        rendered_tokens(documents)
+    )
+    assert genuine
+
+
+def test_vikunja_values_reach_the_containers_that_use_them(chart_dir: str) -> None:
+    migrator_resources = {
+        "requests": {"cpu": "11m", "memory": "33Mi"},
+        "limits": {"cpu": "222m", "memory": "444Mi"},
+    }
+    vikunja_resources = {
+        "requests": {"cpu": "12m", "memory": "34Mi"},
+        "limits": {"cpu": "333m", "memory": "555Mi"},
+    }
+    pull_secrets = [{"name": "registry-credentials"}]
+    documents = render(
+        Path(chart_dir),
+        json_settings={
+            "imagePullSecrets": pull_secrets,
+            "dbMigrator.lockTimeoutSeconds": 61,
+            "dbMigrator.dumpBudgetSeconds": 77,
+            "dbMigrator.image.tag": "9.9.9-migrator",
+            "dbMigrator.image.pullPolicy": "IfNotPresent",
+            "dbMigrator.resources": migrator_resources,
+            "vikunja.image.tag": "9.9.9-vikunja",
+            "vikunja.image.pullPolicy": "Never",
+            "vikunja.resources": vikunja_resources,
+        },
+    )
+    assert vikunja_template(documents)["spec"]["imagePullSecrets"] == pull_secrets
+    containers = vikunja_containers(documents)
+    prepare_args = containers["vikunja-prepare"]["args"]
+    assert prepare_args[prepare_args.index("--lock-timeout") + 1] == "61"
+    assert prepare_args[prepare_args.index("--dump-timeout") + 1] == "77"
+    for name in ("vikunja-prepare", "vikunja-provision"):
+        container = containers[name]
+        assert container["image"] == "ghcr.io/agent-director/db-migrator:9.9.9-migrator"
+        assert container["imagePullPolicy"] == "IfNotPresent", name
+        assert container["resources"] == migrator_resources, name
+    for name in ("vikunja-migrate", "vikunja"):
+        container = containers[name]
+        assert container["image"] == "ghcr.io/agent-director/vikunja:9.9.9-vikunja"
+        assert container["imagePullPolicy"] == "Never", name
+        assert container["resources"] == vikunja_resources, name
+
+
+def test_every_vikunja_name_follows_the_release(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), release="other-rel")
+    workload_name = "other-rel-platform-vikunja"
+    containers = {
+        container["name"]: container
+        for container in pod_containers(pod_templates(documents)[workload_name])
+    }
+    host = f"other-rel-db.{NAMESPACE}.svc.cluster.local"
+    credential = "vikunja.other-rel-db.credentials.postgresql.acid.zalan.do"
+    assert environment(containers["vikunja"])["VIKUNJA_DATABASE_HOST"] == f"{host}:5432"
+    assert environment(containers["vikunja-migrate"])["VIKUNJA_DATABASE_HOST"] == (
+        f"{host}:5432"
+    )
+    for name in ("vikunja-prepare", "vikunja-provision"):
+        assert environment(containers[name])["PGHOST"] == host
+    assert containers_referencing(documents, credential) == {
+        f"{workload_name}/{name}" for name in (*VIKUNJA_INIT_CONTAINERS, "vikunja")
+    }
+    volumes = {
+        volume["name"]: volume
+        for volume in pod_templates(documents)[workload_name]["spec"]["volumes"]
+    }
+    assert volumes["db-trust"]["configMap"]["name"] == "other-rel-db-trust"
+    assert volumes["rustfs-trust"]["configMap"]["name"] == (
+        "other-rel-platform-rustfs-trust"
+    )
+    # Nothing keeps the name of the default release.
+    assert f"{RELEASE}-db" not in json.dumps(pod_templates(documents)[workload_name])
+
+
+def test_vikunja_prepare_is_given_the_migration_identity_that_the_image_checks(
+    chart_dir: str,
+) -> None:
+    head, count = vikunja_migration_identity()
+    prepare = vikunja_containers(render(Path(chart_dir)))["vikunja-prepare"]
+    args = prepare["args"]
+    assert args[args.index("--expected-head") + 1] == head
+    assert args[args.index("--expected-count") + 1] == count
+    # Whoever bumps the image is told where else the two values live.
+    for path in ("images/vikunja/Dockerfile", "CONTRIBUTING.md"):
+        text = (REPO / path).read_text(encoding="utf-8")
+        assert "platform.vikunjaMigrations" in text, path
+
+
+def test_vikunja_token_secrets_hold_two_generated_tokens(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    for name in (ORCHESTRATOR_TOKEN, DASHBOARD_TOKEN):
+        secret = resource(documents, "Secret", name)
+        assert secret["type"] == "Opaque"
+        assert set(secret["stringData"]) == {"token"}
+    first, second = rendered_tokens(documents)
+    assert TOKEN_FORM.fullmatch(first) and TOKEN_FORM.fullmatch(second)
+    distinct = first != second
+    assert distinct
+    checksum = vikunja_template(documents)["metadata"]["annotations"]["checksum/tokens"]
+    matches = checksum == tokens_checksum([first, second])
+    assert matches
+    # The hash of one token is the value that the database stores, so it must never be rendered.
+    alone = {hashlib.sha256(token.encode()).hexdigest() for token in (first, second)}
+    exposed = checksum in alone or any(
+        hashlib.sha256(token.encode()).hexdigest() in json.dumps(documents)
+        for token in (first, second)
+    )
+    assert not exposed
+
+
+def test_vikunja_objects_are_absent_when_it_is_disabled_but_its_database_stays(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir), {"vikunja.enabled": False})
+    names = {document["metadata"]["name"] for document in documents}
+    assert (
+        not {
+            VIKUNJA,
+            ORCHESTRATOR_TOKEN,
+            DASHBOARD_TOKEN,
+            workload("vikunja-netpol"),
+        }
+        & names
+    )
+    spec = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]
+    assert spec["users"]["vikunja"] == [] and spec["databases"]["vikunja"] == "vikunja"
+
+
+@pytest.mark.parametrize(
+    "key", ["database.substrateUser", "database.substrateDatabase"]
+)
+def test_the_vikunja_names_stay_reserved_when_it_is_disabled(
+    chart_dir: str, key: str
+) -> None:
+    """The role and database exist anyway, so a second owner of the name would share them."""
+    error = render_error(Path(chart_dir), {key: "vikunja", "vikunja.enabled": False})
+    assert key.replace(".", "/") in error
+
+
+def test_the_vikunja_names_are_visible_to_the_collision_check(chart_dir: str) -> None:
+    names = {
+        "vikunja",
+        "vikunja-netpol",
+        "vikunja-token-orchestrator",
+        "vikunja-token-dashboard",
+    }
+    assert names <= platform_components(Path(chart_dir))
+    validation = (Path(chart_dir) / "templates/validation.yaml").read_text()
+    for name in names:
+        assert f'"{name}"' in validation, name
+
+
+def stored_tokens(cluster: FakeCluster) -> dict[str, str]:
+    return {
+        name: base64.b64decode(
+            cluster.objects["Secret", name]["data"]["token"]
+        ).decode()
+        for name in (ORCHESTRATOR_TOKEN, DASHBOARD_TOKEN)
+    }
+
+
+def plant_token(
+    cluster: FakeCluster, name: str, data: Mapping[str, str] | None
+) -> None:
+    """Replace a stored token Secret; ``data`` is the decoded content, or None for a Secret without any."""
+    secret = cluster.objects["Secret", name]
+    if data is None:
+        secret.pop("data", None)
+    else:
+        secret["data"] = {
+            key: base64.b64encode(value.encode()).decode()
+            for key, value in data.items()
+        }
+
+
+def new_token() -> str:
+    return f"tk_{secrets.token_hex(20)}"
+
+
+def test_vikunja_tokens_are_reused_and_rotate_with_a_restart(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    installed = cluster.upgrade(chart, {})
+    stored = stored_tokens(cluster)
+    unchanged = cluster.upgrade(chart, {})
+    reused = stored_tokens(cluster) == stored
+    assert reused
+    # An upgrade that changes nothing restarts nothing.
+    assert pod_template(unchanged, VIKUNJA) == pod_template(installed, VIKUNJA)
+
+    # Rotation by deleting a Secret: it is generated again, the other keeps its value.
+    del cluster.objects["Secret", ORCHESTRATOR_TOKEN]
+    regenerated = cluster.upgrade(chart, {})
+    after = stored_tokens(cluster)
+    rotated = after[ORCHESTRATOR_TOKEN] != stored[ORCHESTRATOR_TOKEN]
+    kept = after[DASHBOARD_TOKEN] == stored[DASHBOARD_TOKEN]
+    assert rotated and kept
+    assert pod_template(regenerated, VIKUNJA) != pod_template(installed, VIKUNJA)
+    settled = cluster.upgrade(chart, {})
+    assert pod_template(settled, VIKUNJA) == pod_template(regenerated, VIKUNJA)
+
+    # Rotation by patching a valid token into a Secret: that value is kept and restarts the pod.
+    replacement = new_token()
+    plant_token(cluster, DASHBOARD_TOKEN, {"token": replacement})
+    patched = cluster.upgrade(chart, {})
+    adopted = rendered_tokens(patched)[1] == replacement
+    assert adopted
+    assert pod_template(patched, VIKUNJA) != pod_template(settled, VIKUNJA)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["malformed", "trailing-newline", "other-key", "no-data"],
+)
+def test_a_reused_vikunja_token_must_be_well_formed_and_is_never_printed(
+    chart_dir: str, cluster: FakeCluster, case: str
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {})
+    planted = f"tk_{'z' * 40}"
+    data: dict[str, str] | None = {
+        "malformed": {"token": planted},
+        "trailing-newline": {"token": new_token() + "\n"},
+        "other-key": {"value": new_token()},
+        "no-data": None,
+    }[case]
+    plant_token(cluster, ORCHESTRATOR_TOKEN, data)
+    secret_texts = [planted, *(data or {}).values()]
+    result = helm_template(chart, {}, kubeconfig=cluster.kubeconfig)
+    assert result.returncode != 0
+    assert ORCHESTRATOR_TOKEN in result.stderr
+    assert "does not hold a task tracker token" in result.stderr
+    # The promised message, not a template error about a missing map or key.
+    assert "nil pointer" not in result.stderr
+    assert "error calling" not in result.stderr
+    leaked = any(
+        text.strip() in result.stderr
+        or base64.b64encode(text.encode()).decode() in result.stderr
+        for text in secret_texts
+    )
+    assert not leaked
+
+
+def test_two_equal_vikunja_tokens_are_refused_without_printing_them(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {})
+    shared = new_token()
+    for name in (ORCHESTRATOR_TOKEN, DASHBOARD_TOKEN):
+        plant_token(cluster, name, {"token": shared})
+    result = helm_template(chart, {}, kubeconfig=cluster.kubeconfig)
+    assert result.returncode != 0
+    assert ORCHESTRATOR_TOKEN in result.stderr and DASHBOARD_TOKEN in result.stderr
+    assert "must differ" in result.stderr
+    leaked = shared in result.stderr or base64.b64encode(shared.encode()).decode() in (
+        result.stderr
+    )
+    assert not leaked
+
+
+def vikunja_policy(documents: list[Manifest]) -> Manifest:
+    return resource(documents, "NetworkPolicy", workload("vikunja-netpol"))
+
+
+def test_vikunja_network_policy_admits_its_callers_and_reaches_only_its_backends(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    policy = vikunja_policy(documents)
+    api, workers = workload("unified-api"), workload("workers")
+    assert set(policy["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    assert selected_workloads(
+        documents, policy["spec"]["podSelector"]["matchLabels"]
+    ) == {VIKUNJA}
+    assert allowed_workloads(documents, policy, "ingress", VIKUNJA_PORT) == {
+        api,
+        workers,
+    }
+    assert policy_ports(policy, "ingress") == {("TCP", VIKUNJA_PORT)}
+    assert peer_kinds(policy, "ingress") == {"podSelector"}
+    # Exactly DNS, Postgres and RustFS; no ipBlock.
+    dns = {("UDP", 53), ("TCP", 53), ("UDP", 5353), ("TCP", 5353)}
+    assert policy_ports(policy, "egress") == dns | {("TCP", 5432), ("TCP", 9000)}
+    assert peer_kinds(policy, "egress") == {"podSelector", "namespaceSelector"}
+    assert egress_ports_to(policy, DATABASE_SELECTOR) == {5432}
+    rustfs = {"app": "rustfs", "app.kubernetes.io/instance": RELEASE}
+    assert egress_ports_to(policy, rustfs) == {9000}
+    assert allowed_namespaces(policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(policy, "egress", 5353) == {"openshift-dns"}
+    assert public_egress_ports(policy) == set()
+
+    # With no workers there is no pod to select, so a leftover rule for them shows only in the peers' labels.
+    without_workers = render(Path(chart_dir), {"workers.enabled": False})
+    peers = [
+        peer["podSelector"]["matchLabels"]
+        for rule in rules_for_port(
+            vikunja_policy(without_workers), "ingress", VIKUNJA_PORT
+        )
+        for peer in rule["from"]
+    ]
+    assert peers == [{"app": "unified-api", "app.kubernetes.io/instance": RELEASE}]
+
+
+def test_rustfs_admits_the_vikunja_pod_and_no_policy_selects_postgres(
+    chart_dir: str,
+) -> None:
+    documents = render(Path(chart_dir))
+    # Without a policy of their own the Postgres pods accept every connection.
+    for policy in (d for d in documents if d["kind"] == "NetworkPolicy"):
+        selector = policy["spec"]["podSelector"]["matchLabels"]
+        assert "cluster-name" not in selector, policy["metadata"]["name"]
+    rustfs_policy = resource(documents, "NetworkPolicy", workload("rustfs-netpol"))
+    assert VIKUNJA in allowed_workloads(documents, rustfs_policy, "ingress", 9000)
+
+
+def test_vikunja_requires_the_migrator_and_names_the_way_out(chart_dir: str) -> None:
+    error = render_error(Path(chart_dir), {"dbMigrator.enabled": False})
+    assert "vikunja.enabled requires dbMigrator.enabled=true" in error
+    assert "vikunja.enabled=false" in error
+    # Earlier messages still win.
+    error = render_error(Path(chart_dir), {"rustfs.enabled": False})
+    assert "dbMigrator.enabled requires rustfs.enabled=true" in error
+    both_off = {"dbMigrator.enabled": False, "vikunja.enabled": False}
+    render(Path(chart_dir), both_off, without_recipients=True)
+    advice = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
+    assert "dbMigrator.enabled=false and vikunja.enabled=false" in advice
+
+
+@pytest.mark.parametrize(
+    "key,value,fragment",
+    [
+        ("vikunja.unknownKey", True, "additional properties 'unknownKey' not allowed"),
+        ("vikunja.replicaCount", 2, "additional properties 'replicaCount' not allowed"),
+        ("vikunja.service.port", 3457, "additional properties 'service' not allowed"),
+    ],
+)
+def test_vikunja_values_reject_unknown_keys_and_a_port_or_replica_count(
+    chart_dir: str, key: str, value: Setting, fragment: str
+) -> None:
+    error = render_error(Path(chart_dir), {key: value})
+    assert SCHEMA_ERROR in error
+    assert fragment in error
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("vikunja.image.repository", "docker.io/vikunja/vikunja"),
+        ("vikunja.image.pullPolicy", "Sometimes"),
+        ("vikunja.nodeSelector", "notamap"),
+        ("vikunja.tolerations", "notalist"),
+        ("vikunja.affinity", "notamap"),
+        ("vikunja.podAnnotations", "notamap"),
+    ],
+)
+def test_vikunja_values_are_schema_validated(
+    chart_dir: str, key: str, value: str
+) -> None:
+    error = render_error(Path(chart_dir), string_settings={key: value})
+    assert SCHEMA_ERROR in error
+    assert "/" + key.replace(".", "/") in error
+
+
+def caller_containers(documents: list[Manifest]) -> dict[str, Manifest]:
+    """The main containers of the two pods that call Vikunja, by workload name."""
+    return {
+        name: pod_templates(documents)[name]["spec"]["containers"][0]
+        for name in (workload("workers"), workload("unified-api"))
+    }
+
+
+@pytest.mark.parametrize(
+    "profile",
+    ["default", "first-run-restore", "kind"],
+)
+def test_each_token_secret_is_referenced_by_provision_and_its_one_caller(
+    chart_dir: str, profile: str
+) -> None:
+    chart = Path(chart_dir)
+    documents = {
+        "default": lambda: render(chart),
+        "first-run-restore": lambda: render_restore(chart_dir),
+        "kind": lambda: render(chart, values_files=[chart / "values-kind.yaml"]),
+    }[profile]()
+    provision = f"{VIKUNJA}/vikunja-provision"
+    assert containers_referencing(documents, ORCHESTRATOR_TOKEN) == {
+        provision,
+        f"{workload('workers')}/temporal-worker",
+    }
+    assert containers_referencing(documents, DASHBOARD_TOKEN) == {
+        provision,
+        f"{workload('unified-api')}/unified-api",
+    }
+
+
+def test_the_callers_get_the_url_and_a_refreshable_token_file(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    url = f"http://{FULLNAME}-vikunja.{NAMESPACE}.svc.cluster.local:{VIKUNJA_PORT}"
+    secrets_by_pod = {
+        workload("workers"): ORCHESTRATOR_TOKEN,
+        workload("unified-api"): DASHBOARD_TOKEN,
+    }
+    for name, container in caller_containers(documents).items():
+        env = environment(container)
+        assert env["VIKUNJA_URL"] == url, name
+        assert env["VIKUNJA_TOKEN_FILE"] == "/etc/vikunja/token", name
+        mounts = [m for m in container["volumeMounts"] if m["name"] == "vikunja-token"]
+        # The directory is mounted: a subPath mount is never refreshed after a rotation.
+        assert mounts == [
+            {"name": "vikunja-token", "mountPath": "/etc/vikunja", "readOnly": True}
+        ], name
+        volumes = {
+            volume["name"]: volume
+            for volume in pod_templates(documents)[name]["spec"]["volumes"]
+        }
+        assert volumes["vikunja-token"] == {
+            "name": "vikunja-token",
+            "secret": {
+                "secretName": secrets_by_pod[name],
+                "defaultMode": FILE_MODE,
+                "items": [{"key": "token", "path": "token"}],
+            },
+        }, name
+    # Only the main containers: the migrator and the restore get neither.
+    restoring = render_restore(chart_dir)
+    mains = {
+        (name, container["name"])
+        for name, container in caller_containers(restoring).items()
+    }
+    assert len(mains) == 2
+    for name, template in pod_templates(restoring).items():
+        if name == VIKUNJA:
+            continue
+        for container in pod_containers(template):
+            if (name, container["name"]) in mains:
+                continue
+            wired = [
+                key for key in environment(container) if key.startswith("VIKUNJA_")
+            ]
+            assert not wired, (name, container["name"])
+            mounted = {mount["name"] for mount in container.get("volumeMounts", ())}
+            assert "vikunja-token" not in mounted, (name, container["name"])
+
+
+def test_the_callers_have_no_vikunja_wiring_when_it_is_disabled(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"vikunja.enabled": False})
+    for name, container in caller_containers(documents).items():
+        assert not [k for k in environment(container) if k.startswith("VIKUNJA_")], name
+        assert "vikunja-token" not in {m["name"] for m in container["volumeMounts"]}
+        volumes = pod_templates(documents)[name]["spec"]["volumes"]
+        assert "vikunja-token" not in {volume["name"] for volume in volumes}
+    for policy in (d for d in documents if d["kind"] == "NetworkPolicy"):
+        assert "vikunja" not in json.dumps(policy), policy["metadata"]["name"]
+        assert not opens_the_vikunja_port(policy)
+
+
+def opens_the_vikunja_port(policy: Manifest) -> bool:
+    return any(
+        rules_for_port(policy, direction, VIKUNJA_PORT)
+        for direction in ("ingress", "egress")
+    )
+
+
+def test_only_the_callers_policies_open_the_vikunja_port(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    api, workers = workload("unified-api-ingress"), workload("workers-netpol")
+    for name in (api, workers):
+        policy = resource(documents, "NetworkPolicy", name)
+        assert allowed_workloads(documents, policy, "egress", VIKUNJA_PORT) == {
+            VIKUNJA
+        }, name
+        assert policy_ports(policy, "egress") >= {("TCP", VIKUNJA_PORT)}
+    # Every other policy, among them Caddy, the frontend, LiteLLM, Langfuse and Temporal, never mentions it.
+    opening = {
+        policy["metadata"]["name"]
+        for policy in documents
+        if policy["kind"] == "NetworkPolicy" and opens_the_vikunja_port(policy)
+    }
+    assert opening == {api, workers, workload("vikunja-netpol")}
+    mentioning = {
+        policy["metadata"]["name"]
+        for policy in documents
+        if policy["kind"] == "NetworkPolicy"
+        and "vikunja" in json.dumps(policy["spec"])
+        and policy["metadata"]["name"] not in opening
+    }
+    assert mentioning == set()
+
+
+def test_the_caddyfile_has_no_vikunja_route(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    config = resource(documents, "ConfigMap", workload("caddy-config"))
+    text = json.dumps(config).lower()
+    assert "vikunja" not in text
+    assert str(VIKUNJA_PORT) not in text
+
+
+def test_vikunja_trusts_the_service_ca_on_openshift(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"global.tls.useOcpServingCert": True})
+    volumes = vikunja_volumes(documents)
+    for name in ("db-trust", "rustfs-trust"):
+        (item,) = volumes[name]["configMap"]["items"]
+        assert item == {"key": "service-ca.crt", "path": "ca.crt"}, name
+    # The files keep their names in the pod, so no container setting changes.
+    containers = vikunja_containers(documents)
+    assert environment(containers["vikunja"])["VIKUNJA_DATABASE_SSLROOTCERT"] == (
+        "/etc/db-trust/ca.crt"
+    )
+    assert environment(containers["vikunja-prepare"])["AWS_CA_BUNDLE"] == (
+        "/etc/rustfs-ca/ca.crt"
+    )
