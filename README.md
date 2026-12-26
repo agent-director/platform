@@ -1,6 +1,6 @@
 # Agent Director
 
-Agent Director is a Kubernetes-hosted control-plane prototype with a FastAPI Unified API, Temporal workers, a Next.js frontend, a LiteLLM proxy, a headless Vikunja task tracker and Agent Substrate integration.
+Agent Director is a Kubernetes-hosted control-plane prototype with a FastAPI Unified API, Temporal workers, a Next.js frontend, an optional LiteLLM proxy, a headless Vikunja task tracker and Agent Substrate integration.
 
 The API currently proxies model requests and manages its existing configuration surface. Workflow HTTP endpoints still return prototype responses; the integration suite separately exercises a real workflow through the Temporal SDK and deployed worker. Neither those stubs nor chart rendering establishes a completed orchestration product or production authentication rollout.
 
