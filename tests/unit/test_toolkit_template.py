@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import yaml
 
-from contracts.definitions import IMAGE_REPOSITORY_PATTERN
+from contracts.definitions import IMAGE_REPOSITORY_PATTERN, MAX_IMAGE_REPOSITORY
 
 ROOT = Path(__file__).absolute().parents[2]
 TEMPLATE = ROOT / "tools/toolkit-template/template"
@@ -947,12 +947,14 @@ def registry_pattern() -> re.Pattern[str]:
         "ghcr.io/a__b",
         "ghcr.io/a.b",
         "ghcr.io/octo_acme",
+        "ghcr.io/" + "a" * 192,
     ],
 )
 def test_an_accepted_registry_gives_a_valid_image_name(registry: str) -> None:
     assert registry_pattern().search(registry)
     image = f"{registry}/{'a' * 50}-mcp"
     assert re.fullmatch(IMAGE_REPOSITORY_PATTERN, image)
+    assert len(image) <= MAX_IMAGE_REPOSITORY
 
 
 @pytest.mark.parametrize(
@@ -964,6 +966,7 @@ def test_an_accepted_registry_gives_a_valid_image_name(registry: str) -> None:
         "ghcr.io/a..b",
         "ghcr.io/a_.b",
         "ghcr.io/a___b",
+        "ghcr.io/" + "a" * 193,
         "ghcr.io/a_-b",
         "ghcr.io/example\n",
         "docker.io/library",

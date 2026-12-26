@@ -1978,10 +1978,13 @@ def test_a_stdio_transport_refuses_a_malformed_image(reason: str) -> None:
 
 
 def test_the_image_is_optional_for_stdio_and_defaults_to_none() -> None:
-    stdio = {"kind": "stdio", "command": ["server"]}
-    assert IntegrationTransport.model_validate(stdio).image is None
-    assert IntegrationTransport.model_validate({**stdio, "image": None}).image is None
-    assert IntegrationTransport.model_validate(stdio).model_dump()["image"] is None
+    unset: dict[str, Any] = {"kind": "stdio", "command": ["server"]}
+    for data in (unset, _image_transport(None)):
+        transport = IntegrationTransport.model_validate(data)
+        assert transport.image is None
+        assert "image" not in transport.model_dump()
+    kept = IntegrationTransport.model_validate(_image_transport(IMAGE))
+    assert kept.model_dump()["image"] == IMAGE
 
 
 def test_an_http_transport_refuses_an_image_and_accepts_none() -> None:

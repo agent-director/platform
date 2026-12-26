@@ -2310,7 +2310,6 @@ def test_each_validator_rejects_secret_keys_and_userinfo_and_accepts_its_shape()
     assert validate_row(Integration, {"transport": GOOD_TRANSPORT})["transport"] == {
         "kind": "http",
         "command": None,
-        "image": None,
         "url": "https://h/",
         "query_params": {},
     }
@@ -2406,6 +2405,17 @@ def test_a_stdio_transport_keeps_its_image_and_an_image_is_checked() -> None:
         failure = _rejected(Integration, {"transport": bad})
         assert failure is not None
         assert failure.column == "transport"
+
+
+def test_a_stored_transport_without_an_image_keeps_its_exact_form() -> None:
+    # An import that added a key would change the bytes of the next export and the
+    # hash of an approved grant.
+    for target in (
+        {"kind": "stdio", "command": ["x"], "url": None},
+        {"kind": "http", "command": None, "url": "https://h/"},
+    ):
+        stored = {**target, "query_params": EMPTY_OBJECT}
+        assert validate_row(Integration, {"transport": stored})["transport"] == stored
 
 
 def test_the_slug_platform_is_refused_for_an_integration_only() -> None:
@@ -2707,7 +2717,6 @@ def test_an_orm_write_stores_the_canonical_json(world: World) -> None:
             assert integration.transport == {
                 "kind": "http",
                 "command": None,
-                "image": None,
                 "url": "https://h/",
                 "query_params": {},
             }

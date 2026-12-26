@@ -614,7 +614,11 @@ class IntegrationTransport(DefinitionModel):
 
     kind: TransportKind = Field(strict=False)
     command: _Command | None = None
-    image: _ImageRepository | None = None
+    # Left out of a dump when unset, so a stored transport without an image keeps
+    # its exact form.
+    image: _ImageRepository | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     url: EndpointUrlStr | None = None
     query_params: _QueryParams = {}
 
