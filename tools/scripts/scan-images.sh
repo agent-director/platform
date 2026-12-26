@@ -15,7 +15,8 @@ MISE="${MISE:-mise}"
 run() { "$MISE" exec -- "$@"; }
 
 # The gates in scan_image, as the scan evidence states them.
-SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret"
+SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding, AWS sample keys excepted"
+SECRET_CONFIG="trivy-image-secrets.yaml"
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
 
@@ -145,6 +146,12 @@ scan_image() {
         exit 1
     }
 
+    # Trivy ignores a missing file and goes back to its defaults, which leave out many paths.
+    [[ -f "$SECRET_CONFIG" ]] || {
+        printf 'ERROR: %s is missing\n' "$SECRET_CONFIG" >&2
+        exit 1
+    }
+
     local extra_flags=()
     if [[ -n "${TRIVY_IMAGE_FLAGS:-}" ]]; then
         read -r -a extra_flags <<< "$TRIVY_IMAGE_FLAGS"
@@ -165,7 +172,7 @@ scan_image() {
     trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report'" EXIT
 
     run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --scanners vuln,secret \
-        --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
+        --secret-config "$SECRET_CONFIG" --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
         --format json --output "$full_report" "$image_ref"
 
     run jq 'if .Results then .Results |= map(select(.Class != "os-pkgs")) else . end' "$full_report" > "$lib_report"
@@ -190,7 +197,7 @@ image_affected() {
     component="${component%/Dockerfile}"
     [[ -n "$diff_files" ]] || return 1
 
-    if grep -qE '^(mise\.toml|mise\.lock|trivy\.yaml|\.dockerignore)$' <<< "$diff_files"; then
+    if grep -qE '^(mise\.toml|mise\.lock|trivy\.yaml|trivy-image-secrets\.yaml|\.dockerignore)$' <<< "$diff_files"; then
         return 0
     fi
     if grep -qE "^images/$component/" <<< "$diff_files"; then
