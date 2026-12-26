@@ -43,8 +43,8 @@ GOTOOLCHAIN = "local"
 # Without -modcacherw Go writes a read-only module cache, which rm and git worktree remove cannot delete.
 GOFLAGS = "-mod=readonly -modcacherw"
 # Local worktrees share these caches, which Go locks for concurrent use. CI saves and restores .cache.
-GOMODCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% else %}{{ xdg_cache_home }}/agent-director-platform{% endif %}/go/mod"
-GOCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% else %}{{ xdg_cache_home }}/agent-director-platform{% endif %}/go/build"
+GOMODCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/go/mod"
+GOCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/go/build"
 RUFF_CACHE_DIR = "{{ config_root }}/.cache/ruff"
 PYTHONPYCACHEPREFIX = "{{ config_root }}/.cache/pycache"
 HELM_CACHE_HOME = "{{ config_root }}/.cache/helm/cache"

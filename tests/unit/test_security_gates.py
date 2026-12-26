@@ -2296,6 +2296,7 @@ case "$cmd" in
     exec "$REAL_JQ" "$@"
     ;;
   uv)
+    [[ "$*" != "run --no-project python -c "* ]] || exec "$REAL_PYTHON" "${@:4}"
     exec "$REAL_PYTHON" "$FAKE_REPO_ROOT/tools/scripts/images.py" --format tsv
     ;;
   docker)
@@ -2317,7 +2318,11 @@ case "$cmd" in
       exit 0
     fi
     if [[ "$subcmd" == image ]]; then
+      if [[ -n "${FAKE_DB_LOCK:-}" ]]; then
+        "$REAL_PYTHON" -c "$FAKE_LOCK_PROBE" "$FAKE_DB_LOCK" >> "$FAKE_DB_LOCK.seen"
+      fi
       if [[ " $* " == *" --download-db-only "* ]]; then
+        [[ -z "${FAKE_DB_EXIT:-}" ]] || exit "$FAKE_DB_EXIT"
         cache=.cache/trivy
         while [[ $# -gt 0 ]]; do
           [[ "$1" != --cache-dir ]] || cache="$2"
@@ -2325,6 +2330,7 @@ case "$cmd" in
         done
         mkdir -p "$cache/db"
         : > "$cache/db/trivy.db"
+        printf '%s\n' "${FAKE_DB_METADATA:-}" > "$cache/db/metadata.json"
         exit 0
       fi
       sbom=0
@@ -2380,6 +2386,21 @@ case "$cmd" in
     exit 92
     ;;
 esac
+"""
+
+
+# Prints the locks that another process could take now.
+FAKE_LOCK_PROBE = """
+import fcntl, sys
+free = []
+for name in ("LOCK_SH", "LOCK_EX"):
+    with open(sys.argv[1], "a") as file:
+        try:
+            fcntl.flock(file, getattr(fcntl, name) | fcntl.LOCK_NB)
+            free.append(name)
+        except BlockingIOError:
+            pass
+print(",".join(free) or "none")
 """
 
 
@@ -2546,6 +2567,8 @@ def _run_scan(
     (repo / "tools/scripts").mkdir(parents=True)
     for rel in ("Makefile", "trivy.yaml", "tools/scripts/scan-images.sh"):
         shutil.copy2(ROOT / rel, repo / rel)
+    if command == "scan-local":
+        shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts")
     if root_file is not None:
         (repo / root_file).touch()
     fake_mise = _write_fake_scan_mise(tmp_path)
@@ -2565,6 +2588,8 @@ def _run_scan(
         FAKE_SCAN_LOG=str(log),
         FAKE_TRIVY_REPORT=str(report),
         FAKE_TRIVY_VERSION=_SCAN_VERSION,
+        FAKE_DB_METADATA='{"DownloadedAt": "2026-12-22T07:00:00Z"}',
+        FAKE_LOCK_PROBE=FAKE_LOCK_PROBE,
         FAKE_REPO_ROOT=str(repo),
         REAL_JQ=_tool_binary("jq"),
         REAL_PYTHON=sys.executable,
@@ -3054,24 +3079,104 @@ def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None
     assert "db" not in config
 
 
+def _lock_command(mode: str) -> str:
+    code = "import fcntl, sys; fcntl.flock(9, getattr(fcntl, sys.argv[1]))"
+    return f"uv run --no-project python -c {code} {mode}"
+
+
+def _run_local_scan(
+    tmp_path: Path, command: str = "scan-image", **env: str | None
+) -> _ScanRun:
+    """Run a scan outside CI, with a home in the sandbox and two images to build."""
+    for name in ("frontend", "sandbox"):
+        image = tmp_path / "repo/images" / name
+        image.mkdir(parents=True)
+        (image / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    home = str(tmp_path / "home")
+    return _run_scan(
+        tmp_path,
+        command=command,
+        env={"CI": None, "XDG_CACHE_HOME": None, "HOME": home, **env},
+    )
+
+
 def test_local_scan_links_to_the_shared_database(tmp_path: Path) -> None:
-    home = tmp_path / "home"
     stale = tmp_path / "repo/.cache/trivy/db"
     stale.mkdir(parents=True)
     (stale / "trivy.db").write_text("private copy", encoding="utf-8")
-    run = _run_scan(
-        tmp_path, env={"CI": None, "XDG_CACHE_HOME": None, "HOME": str(home)}
-    )
+    run = _run_local_scan(tmp_path)
     assert run.proc.returncode == 0, run.proc.stderr
-    shared = home / ".cache/agent-director-platform/trivy"
+    shared = tmp_path / "home/.cache/agent-director-platform/trivy"
     # The update names the shared directory, because Trivy replaces a linked one.
+    complete = '.DownloadedAt // "0001" | startswith("0001") | not'
     assert _scan_commands(run) == [
+        _lock_command("LOCK_EX"),
         f"trivy image --config trivy.yaml --cache-dir {shared} --download-db-only",
+        _lock_command("LOCK_SH"),
+        f"jq -e {complete} .cache/trivy/db/metadata.json",
         *_gate_commands(),
     ]
     assert stale.is_symlink()
     assert stale.readlink() == shared / "db"
     assert (shared / "db/trivy.db").read_text(encoding="utf-8") == ""
+
+
+def test_scan_local_scans_every_image_with_the_shared_database(
+    tmp_path: Path,
+) -> None:
+    run = _run_local_scan(tmp_path, "scan-local")
+    assert run.proc.returncode == 0, run.proc.stderr
+    shared = tmp_path / "home/.cache/agent-director-platform/trivy"
+    assert [line for line in run.log if "--download-db-only" in line] == [
+        f"trivy image --config trivy.yaml --cache-dir {shared} --download-db-only"
+    ]
+    for name in ("frontend", "sandbox"):
+        worker = tmp_path / "repo/.cache/trivy/workers" / name / "db"
+        assert worker.resolve() == (shared / "db").resolve()
+
+
+def test_scan_with_ci_set_drops_the_link_to_the_shared_database(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "trivy.db").write_text("shared", encoding="utf-8")
+    cache = tmp_path / "repo/.cache/trivy"
+    cache.mkdir(parents=True)
+    (cache / "db").symlink_to(shared)
+    run = _run_local_scan(tmp_path, "scan-local", CI="true")
+    assert run.proc.returncode == 0, run.proc.stderr
+    assert not (cache / "db").is_symlink()
+    assert (shared / "trivy.db").read_text(encoding="utf-8") == "shared"
+
+
+@pytest.mark.parametrize(("command", "scans"), [("scan-image", 1), ("scan-local", 2)])
+def test_local_scan_holds_the_lock_of_the_shared_database(
+    tmp_path: Path, command: str, scans: int
+) -> None:
+    lock = tmp_path / "home/.cache/agent-director-platform/trivy/lock"
+    run = _run_local_scan(tmp_path, command, FAKE_DB_LOCK=str(lock))
+    assert run.proc.returncode == 0, run.proc.stderr
+    # Nobody may scan during the update. Others may scan, but not update, during the scan.
+    seen = Path(f"{lock}.seen").read_text(encoding="utf-8").splitlines()
+    assert seen == ["none", *["LOCK_SH"] * scans]
+
+
+@pytest.mark.parametrize("command", ["scan-image", "scan-local"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"FAKE_DB_EXIT": "1"},
+        {"FAKE_DB_METADATA": ""},
+        {"FAKE_DB_METADATA": "{}"},
+        {"FAKE_DB_METADATA": '{"DownloadedAt": "0001-01-01T00:00:00Z"}'},
+    ],
+    ids=["update-fails", "no-metadata", "no-time", "zero-time"],
+)
+def test_local_scan_fails_without_a_complete_shared_database(
+    tmp_path: Path, command: str, failure: dict[str, str]
+) -> None:
+    run = _run_local_scan(tmp_path, command, **failure)
+    assert run.proc.returncode != 0
+    assert not [line for line in run.log if "--scanners" in line]
 
 
 def test_local_scan_with_its_own_cache_directory_leaves_the_shared_one_alone(
@@ -3855,9 +3960,18 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-@pytest.mark.parametrize("ci", [None, "false", "true"])
+@pytest.mark.parametrize(
+    ("ci", "xdg", "base"),
+    [
+        (None, "xdg", "xdg/agent-director-platform"),
+        (None, None, ".cache/agent-director-platform"),
+        (None, "", ".cache/agent-director-platform"),
+        ("false", "xdg", "xdg/agent-director-platform"),
+        ("true", "xdg", ".cache"),
+    ],
+)
 def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
-    tmp_path: Path, ci: str | None
+    tmp_path: Path, ci: str | None, xdg: str | None, base: str
 ) -> None:
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
     config = tmp_path / "mise.toml"
@@ -3866,11 +3980,11 @@ def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci
         "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
         encoding="utf-8",
     )
-    env = {k: v for k, v in os.environ.items() if k not in ("CI", *names)}
-    env |= {
-        "XDG_CACHE_HOME": str(tmp_path / "xdg"),
-        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
-    }
+    unset = ("CI", "XDG_CACHE_HOME", *names)
+    env = {k: v for k, v in os.environ.items() if k not in unset}
+    env |= {"HOME": str(tmp_path), "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path)}
+    if xdg is not None:
+        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
     if ci is not None:
         env["CI"] = ci
     result = subprocess.run(
@@ -3881,7 +3995,6 @@ def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci
         text=True,
         check=True,
     )
-    base = ".cache" if ci == "true" else "xdg/agent-director-platform"
     found = json.loads(result.stdout)
     root = tmp_path.resolve() if ci == "true" else tmp_path
     assert Path(found["GOMODCACHE"]) == root / base / "go/mod"

@@ -85,7 +85,7 @@ Root `mise.toml` and `mise.lock` select the toolchain (including `biome`, `go` a
 
 ## Tooling & Execution
 
-Use `mise exec --` (or `make` targets) so commands have the same selected tools, interpreter and `.cache` environment as CI. `uv` owns the Python workspace (`pyproject.toml` and `uv.lock`):
+Use `mise exec --` (or `make` targets) so commands have the same selected tools, interpreter and `.cache` environment as CI (local worktrees share the caches that the README names). `uv` owns the Python workspace (`pyproject.toml` and `uv.lock`):
 - Setup all workspaces and hooks: `make setup`
 - Run scripts: `mise exec -- uv run --no-project tools/scripts/images.py --format matrix`
 - Validate: `make typecheck`, `make lint`, `make test`, `make pytest-unit`, `make nx-affected`, `make scan-iac`, `make scan-secrets`
