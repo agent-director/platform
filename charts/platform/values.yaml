@@ -273,8 +273,10 @@ workers:
     port: 8081
   substrateNamespace: agent-substrate
   substratePort: 50051
+# Off by default: this release parses request bodies with orjson 3.11.2, which has known flaws and no
+# fixed release (CVE-2026-111182, CVE-2026-120506). Chat requests fail while it is off. ADR 006 replaces it.
 litellm:
-  enabled: true
+  enabled: false
   image:
     repository: ghcr.io/berriai/litellm
     tag: "main-v1.79.0-stable@sha256:169a2446b37d5a02ebc12f1c94692ba1ed4c3525475ced3f31a462960c0a90a7"

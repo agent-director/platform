@@ -165,6 +165,7 @@ spec:
         - protocol: TCP
           port: {{ include "platform.temporalPort" . }}
     {{- range $component := list "unifiedApi" "litellm" "langfuse" }}
+    {{- if (index $.Values $component).enabled }}
     - to:
         - podSelector:
             matchLabels:
@@ -172,6 +173,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" $ "component" $component) }}
+    {{- end }}
     {{- end }}
     {{- if .Values.vikunja.enabled }}
     - to:
