@@ -1,11 +1,15 @@
 """Unified API BFF; workflow endpoints currently return placeholder responses."""
 
+import asyncio
 import base64
 import hmac
 import re
+import socket
+import sys
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Annotated, cast
 
 import httpx
@@ -28,6 +32,30 @@ MAX_BODY_SIZE = 10 * 1024 * 1024
 MAX_YAML_NODES = 10_000
 MAX_YAML_DEPTH = 64
 JSON_VALUE = TypeAdapter(JsonValue)
+# The only caller headers LiteLLM receives. It accepts a key in either of the last two.
+FORWARDED_CHAT_HEADERS = (
+    "accept",
+    "accept-encoding",
+    "content-type",
+    "authorization",
+    "x-litellm-api-key",
+)
+# Before it sends a byte, LiteLLM may spend request_timeout on every retry of every
+# fallback model and sleep up to a minute after each, when a provider's Retry-After asks
+# for it. A shorter read timeout would cut off an answer that is still coming.
+CHAT_TIMEOUT = httpx.Timeout(30.0, read=1980.0)
+# Finds a LiteLLM node that vanished without closing the connection in about a minute,
+# instead of after CHAT_TIMEOUT.
+CHAT_KEEPALIVE = (
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    (
+        socket.IPPROTO_TCP,
+        socket.TCP_KEEPIDLE if sys.platform == "linux" else socket.TCP_KEEPALIVE,
+        30,
+    ),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
+)
 router = APIRouter()
 
 
@@ -172,6 +200,26 @@ def verify_admin(
     return user
 
 
+def chat_headers(request: Request, user: str, settings: Settings) -> dict[str, str]:
+    headers = {
+        name: value
+        for name in FORWARDED_CHAT_HEADERS
+        if (value := request.headers.get(name)) is not None
+    }
+    if user == settings.internal_service_user:
+        # This caller's bearer authenticates it to this API, not to LiteLLM.
+        headers.pop("authorization", None)
+    internal_token = (settings.internal_token or "").strip()
+    if internal_token:
+        for name in ("authorization", "x-litellm-api-key"):
+            if internal_token in headers.get(name, ""):
+                del headers[name]
+    # Without this the HTTP client would offer encodings that the caller did not accept.
+    headers.setdefault("accept-encoding", "identity")
+    headers["x-litellm-user"] = user
+    return headers
+
+
 @router.post("/v1/chat/completions")
 async def chat_proxy(
     request: Request,
@@ -189,6 +237,8 @@ async def chat_proxy(
                 status_code=400, detail="Invalid Content-Length header"
             ) from exc
 
+    body_read = asyncio.Event()
+
     async def validated_stream() -> AsyncIterator[bytes]:
         total_bytes = 0
         buffer = ""
@@ -201,18 +251,33 @@ async def chat_proxy(
                 raise HTTPException(status_code=400, detail="Malicious input detected.")
             buffer = buffer[-20:]
             yield chunk
+        body_read.set()
 
-    headers = dict(request.headers)
-    for header in ["host", "content-length", "x-requested-with"]:
-        headers.pop(header, None)
-    headers["x-litellm-user"] = user
+    async def caller_left() -> None:
+        # Every message before that is a part of the body, which validated_stream reads.
+        await body_read.wait()
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
     upstream_request = client.build_request(
         method="POST",
         url=f"{settings.litellm_url}/v1/chat/completions",
         content=validated_stream(),
-        headers=headers,
+        headers=chat_headers(request, user, settings),
     )
-    response = await client.send(upstream_request, stream=True)
+    # Nothing else notices a caller who gives up before the answer starts, and each one
+    # would hold a connection of the shared client until CHAT_TIMEOUT.
+    sending = asyncio.create_task(client.send(upstream_request, stream=True))
+    leaving = asyncio.create_task(caller_left())
+    try:
+        await asyncio.wait({sending, leaving}, return_when=asyncio.FIRST_COMPLETED)
+        if not sending.done():
+            raise HTTPException(status_code=499, detail="Client closed request")
+        response = sending.result()
+    finally:
+        leaving.cancel()
+        if sending.cancel():
+            await asyncio.wait({sending})
 
     async def stream_generator() -> AsyncIterator[bytes]:
         try:
@@ -227,8 +292,7 @@ async def chat_proxy(
         headers={
             key: value
             for key, value in response.headers.items()
-            if key.lower()
-            not in ["content-encoding", "content-length", "transfer-encoding"]
+            if key.lower() not in ["content-length", "transfer-encoding"]
         },
     )
 
@@ -418,7 +482,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Fail startup for missing/invalid endpoints rather than inventing cluster names.
         if settings is None:
             Settings.from_environment()
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(
+            timeout=CHAT_TIMEOUT,
+            transport=httpx.AsyncHTTPTransport(socket_options=CHAT_KEEPALIVE),
+            # All callers share this client, so it must not store an upstream's cookies.
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        ) as client:
             application.state.http_client = client
             yield
 

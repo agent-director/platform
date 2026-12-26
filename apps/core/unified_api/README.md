@@ -4,7 +4,9 @@ The `unified_api` package (`apps/core/unified_api/` in the `agent-director-core`
 
 ## Current behavior
 
-- `/v1/chat/completions` streams requests to the configured LiteLLM service and closes upstream responses after streaming.
+- `/v1/chat/completions` streams requests to the configured LiteLLM service and closes upstream responses after streaming. Of the caller's headers, LiteLLM receives only `Accept`, `Accept-Encoding`, `Content-Type`, `Authorization` and `X-LiteLLM-API-Key`; the API adds `X-LiteLLM-User` with the authenticated identity.
+- Callers bring their own LiteLLM key in `Authorization` or `X-LiteLLM-API-Key`. The API never forwards its internal service token, so the internal service must use `X-LiteLLM-API-Key`.
+- The API waits up to 33 minutes for LiteLLM to send data, longer than all retries, waits between them and fallbacks in the shipped `litellm_config.yaml` can take. Raise `CHAT_TIMEOUT` with those settings. It stops the upstream request when the caller disconnects.
 - `/api/config` reads the mounted LiteLLM configuration for allowlisted administrators. Configuration updates propose a GitHub pull request using `GITHUB_TOKEN`, `GITHUB_REPO` and `GITHUB_CONFIG_PATH`; a downstream GitOps integration must consume that file.
 - `/api/workflows`, workflow state and signal endpoints return placeholder responses. They do not submit or query Temporal workflows.
 - `/health` reports API process health, not backing-service readiness.

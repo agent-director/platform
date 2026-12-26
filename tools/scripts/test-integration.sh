@@ -119,6 +119,9 @@ NAME_PATTERN='^[a-z0-9][a-z0-9._-]*$'
 DIGEST_PATTERN='^sha256:[0-9a-f]{64}$'
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 if [[ "$IMAGE_SOURCE" == registry ]]; then
+    # deploy.sh stores these in an in-cluster pull secret. Empty rather than unset, because
+    # it reads an unset one from .env.
+    export GH_USER='' GH_PAT=''
     [[ -f "${IMAGE_DIGESTS_FILE:-}" && -s "${IMAGE_DIGESTS_FILE:-}" ]] \
         || fail 'IMAGE_DIGESTS_FILE must name a non-empty digest file'
     while IFS= read -r line || [[ -n "$line" ]]; do
