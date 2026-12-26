@@ -1871,6 +1871,36 @@ def test_integration_registry_mode_compares_the_record_with_the_pulled_digests(
     assert f"--expected {expected}" in exercised_command(harness)
 
 
+@pytest.mark.parametrize("source", ["environment", "dotenv"])
+@pytest.mark.parametrize(
+    ("mode", "creates_secret"), [("registry", False), ("local", True)]
+)
+def test_integration_registry_mode_stores_no_pull_secret(
+    harness: ScriptHarness, source: str, mode: str, creates_secret: bool
+) -> None:
+    credentials = {"GH_USER": "unit-user", "GH_PAT": "pat-value"}
+    if source == "environment":
+        harness.env.update(credentials)
+    else:
+        for name in credentials:
+            harness.env.pop(name, None)
+        (harness.root / ".env").write_text(
+            "".join(f"{name}={value}\n" for name, value in credentials.items()),
+            encoding="utf-8",
+        )
+    digests = harness.root / "digests.tsv"
+    digests.write_text(f"unit\t{UNIT_DIGEST}\n", encoding="utf-8")
+    result = recording_run(
+        harness,
+        IMAGE_SOURCE=mode,
+        IMAGE_TAG="0.0.1",
+        IMAGE_DIGESTS_FILE=str(digests),
+    )
+    assert result.returncode == 0, result.stderr
+    # The local mode shows that this command is what creates the secret.
+    assert any("ghcr-secret" in c for c in harness.commands) is creates_secret
+
+
 @pytest.mark.parametrize("step", RECORDING_STEPS)
 def test_integration_fails_when_a_recording_step_fails(
     harness: ScriptHarness, step: str
@@ -1904,7 +1934,8 @@ def test_integration_registry_mode_contract() -> None:
         'crane manifest --platform "$IMAGE_PLATFORM" "$reference"'
         " | run jq -r .config.digest"
     ) in code
-    assert "GH_PAT" not in code
+    # Its only use is to clear it.
+    assert re.findall(r".*GH_PAT.*", code) == ["    export GH_USER='' GH_PAT=''"]
     assert "GITHUB_TOKEN" not in code
 
 
