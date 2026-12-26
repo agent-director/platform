@@ -362,10 +362,33 @@ wait_deployments() {
     done <<< "$names"
 }
 
+# Reads one container of the pods of a platform component. The caller passes --tail: kubectl returns only the last ten
+# lines of pods that it finds by label.
+component_logs() {
+    local component="$1" container="$2"
+    kube logs --namespace "$NAMESPACE" --selector "app=$component,app.kubernetes.io/instance=$RELEASE_NAME" \
+        --container "$container" "$3"
+}
+
 print_migration_logs() {
+    local container
     printf 'Platform rollout did not finish; db-migrate log follows.\n' >&2
-    kube logs --namespace "$NAMESPACE" --selector "app=unified-api,app.kubernetes.io/instance=$RELEASE_NAME" \
-        --container db-migrate --tail=200 >&2 || true
+    component_logs unified-api db-migrate --tail=200 >&2 || true
+    for container in vikunja-prepare vikunja-migrate vikunja-provision; do
+        printf '%s log follows.\n' "$container" >&2
+        component_logs vikunja "$container" --tail=200 >&2 || true
+    done
+}
+
+# The restore of the task tracker needs the object key and both digests of the dump taken before its migration, and
+# the log that records them disappears with the pod. Nothing else of that log is printed, and nothing at all without a
+# dump or without the task tracker. The rollout has succeeded, so this never fails the deploy.
+print_vikunja_backup() {
+    local log backup
+    log=$(component_logs vikunja vikunja-prepare --tail=-1 2>/dev/null) \
+        || printf 'Could not read the whole log of vikunja-prepare. If it took a backup, save its "backup s3://" line before the pod is replaced.\n' >&2
+    backup=$(grep -F 'backup s3://' <<< "$log") || return 0
+    printf 'Keep this line off the cluster: a restore of the task tracker database needs it.\n%s\n' "$backup"
 }
 
 # Copies the RustFS and database trust material into the substrate namespace and upgrades the substrate release.
@@ -678,6 +701,7 @@ deploy() {
     wait_configmap_key kube-root-ca.crt ca.crt
     wait_deployments "$NAMESPACE" "$RELEASE_NAME" "$MIGRATION_WAIT_TIMEOUT" \
         || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform rollout'; }
+    print_vikunja_backup
 
     if [[ "$MOCK_TAILNET" == true ]]; then start_tailnet_clients; fi
     # The normal flow owns the substrate step from here, so the EXIT trap must not repeat it.

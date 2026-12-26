@@ -100,7 +100,11 @@ case "$command" in
         [[ "${FAKE_RUSTFS_TLS:-false}" == true ]] || { printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[]}]}}}}'; exit 0; }
         printf '%s' '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"RUSTFS_TLS_PATH","value":"/opt/tls"}]}]}}}}'
         ;;
-      *' logs '*) printf '%s\n' 'migrator log line' ;;
+      *' logs '*--container\ vikunja-prepare\ --tail=-1*)
+        printf '%s' "${FAKE_PREPARE_LOG:-}"
+        [[ "${FAIL_STAGE:-}" != prepare-log ]] || { printf '%s\n' 'error: unit log failure' >&2; exit 46; }
+        ;;
+      *' logs '*) printf '%s\n' "log of ${args##*--container }" ;;
       *' get pods '*) printf '%s' '{"items":[{"metadata":{"name":"db-unit"},"status":{"phase":"Running"}}]}' ;;
       *' exec '*)
         IFS= read -r ignored || true
@@ -276,6 +280,7 @@ class ScriptHarness:
             "FAKE_PLATFORM_PID_FILE",
             "FAKE_RUSTFS_TLS",
             "FAKE_SERVICE_CA",
+            "FAKE_PREPARE_LOG",
             "MIGRATION_WAIT_TIMEOUT",
         ):
             self.env.pop(key, None)
@@ -845,17 +850,99 @@ def test_a_migration_wait_at_or_above_the_chart_budget_is_accepted(
     assert result.returncode == 0, result.stderr
 
 
+def log_commands(harness: ScriptHarness) -> list[str]:
+    return [
+        command.partition(" logs ")[2]
+        for command in harness.commands
+        if command.startswith("kubectl ") and " logs " in command
+    ]
+
+
 def test_migration_logs_are_printed_when_the_platform_wait_fails(
     harness: ScriptHarness,
 ) -> None:
     harness.env["FAIL_STAGE"] = "platform"
     result = harness.run("deploy.sh", "deploy")
-    assert result.returncode != 0
-    assert any(
-        " logs " in command and "--container db-migrate" in command
-        for command in harness.commands
+    assert result.returncode == 48
+    containers = [
+        ("unified-api", "db-migrate"),
+        ("vikunja", "vikunja-prepare"),
+        ("vikunja", "vikunja-migrate"),
+        ("vikunja", "vikunja-provision"),
+    ]
+    assert log_commands(harness) == [
+        (
+            f"--namespace platform-unit --selector app={app},app.kubernetes.io/instance=release-unit"
+            f" --container {container} --tail=200"
+        )
+        for app, container in containers
+    ]
+    positions = [
+        result.stderr.index(f"log of {container} ") for _, container in containers
+    ]
+    assert positions == sorted(positions)
+
+
+BACKUP_LINE = (
+    "backup s3://db-backups/vikunja/unit.dump.age"
+    f" sha256(cipher)={'a' * 64} sha256(plain)={'b' * 64}"
+)
+KEEP_BACKUP_LINE = "Keep this line off the cluster"
+
+
+def test_a_backup_of_the_task_tracker_is_printed_after_the_rollout(
+    harness: ScriptHarness,
+) -> None:
+    harness.env["FAKE_PREPARE_LOG"] = (
+        "INFO vikunja schema state: status=BEHIND\n"
+        f"{BACKUP_LINE}\n"
+        "INFO backup stored key=vikunja/unit.dump.age\n"
     )
-    assert "migrator log line" in result.stderr
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[lines.index(BACKUP_LINE) - 1].startswith(KEEP_BACKUP_LINE)
+    output = result.stdout + result.stderr
+    assert "status=BEHIND" not in output
+    assert "backup stored" not in output
+    # The record must be out before a later step can stop the deploy.
+    (read,) = [
+        line for line in harness.commands if "--container vikunja-prepare" in line
+    ]
+    rollouts = [
+        index
+        for index, line in enumerate(harness.commands)
+        if " rollout status " in line and "--namespace platform-unit" in line
+    ]
+    assert max(rollouts) < harness.commands.index(read)
+    assert harness.commands.index(read) < harness.commands.index(
+        substrate_upgrades(harness)[0]
+    )
+
+
+@pytest.mark.parametrize("log", ["", "INFO vikunja schema state: status=CURRENT\n"])
+def test_no_task_tracker_backup_prints_nothing_and_does_not_fail_the_deploy(
+    harness: ScriptHarness, log: str
+) -> None:
+    """An empty log is also what the selector gives for a release without the task tracker."""
+    harness.env["FAKE_PREPARE_LOG"] = log
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    output = result.stdout + result.stderr
+    assert "status=CURRENT" not in output
+    assert KEEP_BACKUP_LINE not in output
+    assert "vikunja-prepare" not in output
+
+
+@pytest.mark.parametrize("log", ["", f"{BACKUP_LINE}\n"])
+def test_an_unreadable_backup_log_warns_and_does_not_fail_the_deploy(
+    harness: ScriptHarness, log: str
+) -> None:
+    harness.env.update({"FAIL_STAGE": "prepare-log", "FAKE_PREPARE_LOG": log})
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert "Could not read the whole log of vikunja-prepare" in result.stderr
+    assert (BACKUP_LINE in result.stdout) == bool(log)
 
 
 def test_deploy_keeps_a_single_exit_trap() -> None:
@@ -1535,6 +1622,11 @@ def normal_deploy_commands() -> list[str]:
                 )
             ]
             * 2,
+            (
+                "kubectl logs --namespace platform-unit"
+                " --selector app=vikunja,app.kubernetes.io/instance=release-unit"
+                " --container vikunja-prepare --tail=-1"
+            ),
             "kubectl create namespace substrate-unit --dry-run=client -o json",
             (
                 "kubectl get secret release-unit-platform-rustfs-auth --namespace platform-unit"

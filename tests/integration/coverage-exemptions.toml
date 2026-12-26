@@ -20,11 +20,6 @@ name = "sandbox"
 reason = "the chart has no workload that runs this image"
 owner = "2.1"
 
-[[image]]
-name = "vikunja"
-reason = "no workload until the task tracker chart lands"
-owner = "0.12"
-
 [[object]]
 kind = "Namespace"
 name = "openshift-sandboxed-containers-operator"

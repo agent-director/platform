@@ -27,14 +27,20 @@ REPO_ROOT = Path(__file__).absolute().parents[2]
 Resource = dict[str, Any]
 
 
-def run_tool(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_tool(
+    *arguments: str,
+    check: bool = True,
+    stdin: str | None = None,
+    timeout: float = 180,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["mise", "exec", "--", *arguments],
         cwd=REPO_ROOT,
         check=check,
         capture_output=True,
         text=True,
-        timeout=180,
+        input=stdin,
+        timeout=timeout,
     )
 
 
@@ -84,7 +90,11 @@ class ClusterContract:
         return contract
 
     def kubectl(
-        self, *arguments: str, check: bool = True
+        self,
+        *arguments: str,
+        check: bool = True,
+        stdin: str | None = None,
+        timeout: float = 180,
     ) -> subprocess.CompletedProcess[str]:
         return run_tool(
             "kubectl",
@@ -94,6 +104,8 @@ class ClusterContract:
             self.kubeconfig,
             *arguments,
             check=check,
+            stdin=stdin,
+            timeout=timeout,
         )
 
     def manifest(self, release: str, namespace: str) -> list[Resource]:
@@ -842,6 +854,74 @@ def wait_pod_phase(
             if process.poll() is None:
                 process.terminate()
             process.wait()
+
+
+def migrator_pod_spec(
+    integration_env: IntegrationEnvironment,
+    deployment: str,
+    init_container: str,
+    *,
+    command: list[str] | None = None,
+    args: list[str] | None = None,
+    environment: bool = True,
+    root_key: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """A one-off pod running the migrator image with the env, Secrets and volumes of an initContainer."""
+    owner = next(
+        resource
+        for resource in integration_env.platform_manifest
+        if resource["kind"] == "Deployment"
+        and resource["metadata"]["name"] == deployment
+    )
+    pod = owner["spec"]["template"]["spec"]
+    init = next(
+        item for item in pod["initContainers"] if item["name"] == init_container
+    )
+    container: dict[str, object] = {
+        key: value for key, value in init.items() if key not in {"args", "command"}
+    }
+    container["name"] = "one-off"
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    if not environment:
+        container["env"] = list[object]()
+        container["volumeMounts"] = [{"name": "migrator-tmp", "mountPath": "/tmp"}]
+        volumes: list[object] = [{"name": "migrator-tmp", "emptyDir": {}}]
+    else:
+        mounted = {mount["name"] for mount in init["volumeMounts"]}
+        volumes = [volume for volume in pod["volumes"] if volume["name"] in mounted]
+        env = {item["name"]: item for item in init["env"]}
+        if root_key:
+            rustfs = next(
+                resource
+                for resource in integration_env.platform_manifest
+                if resource["kind"] == "Deployment"
+                and resource["spec"]["selector"]["matchLabels"].get("app") == "rustfs"
+            )
+            rustfs_env = {
+                item["name"]: item
+                for item in rustfs["spec"]["template"]["spec"]["containers"][0]["env"]
+            }
+            env["AWS_ACCESS_KEY_ID"] = {
+                "name": "AWS_ACCESS_KEY_ID",
+                "valueFrom": rustfs_env["RUSTFS_ACCESS_KEY"]["valueFrom"],
+            }
+            env["AWS_SECRET_ACCESS_KEY"] = {
+                "name": "AWS_SECRET_ACCESS_KEY",
+                "valueFrom": rustfs_env["RUSTFS_SECRET_KEY"]["valueFrom"],
+            }
+        for name, value in (extra_env or {}).items():
+            env[name] = {"name": name, "value": value}
+        container["env"] = list(env.values())
+    return {
+        "automountServiceAccountToken": False,
+        "securityContext": pod["securityContext"],
+        "containers": [container],
+        "volumes": volumes,
+    }
 
 
 def run_one_off_pod(

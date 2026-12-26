@@ -33,6 +33,7 @@ from tests.integration.conftest import (
     IntegrationEnvironment,
     Resource,
     connect_role,
+    migrator_pod_spec,
     parse_resources,
     required_value,
     role_endpoint,
@@ -708,72 +709,6 @@ def _ready_pod(integration_env: IntegrationEnvironment, selector_key: str) -> Re
     return ready[0]
 
 
-def _migrator_pod_spec(
-    integration_env: IntegrationEnvironment,
-    *,
-    command: list[str] | None = None,
-    args: list[str] | None = None,
-    environment: bool = True,
-    root_key: bool = False,
-    extra_env: dict[str, str] | None = None,
-) -> dict[str, object]:
-    """A one-off pod running the migrator image with the initContainer's env, Secrets and volumes."""
-    lifecycle = integration_env.lifecycle
-    deployment = next(
-        resource
-        for resource in integration_env.platform_manifest
-        if resource["kind"] == "Deployment"
-        and resource["metadata"]["name"]
-        == required_value(lifecycle, "unifiedApiDeployment")
-    )
-    pod = deployment["spec"]["template"]["spec"]
-    init = next(item for item in pod["initContainers"] if item["name"] == "db-migrate")
-    container: dict[str, object] = {
-        key: value for key, value in init.items() if key not in {"args", "command"}
-    }
-    container["name"] = "one-off"
-    if command is not None:
-        container["command"] = command
-    if args is not None:
-        container["args"] = args
-    if not environment:
-        container["env"] = list[object]()
-        container["volumeMounts"] = [{"name": "migrator-tmp", "mountPath": "/tmp"}]
-        volumes: list[object] = [{"name": "migrator-tmp", "emptyDir": {}}]
-    else:
-        mounted = {mount["name"] for mount in init["volumeMounts"]}
-        volumes = [volume for volume in pod["volumes"] if volume["name"] in mounted]
-        env = {item["name"]: item for item in init["env"]}
-        if root_key:
-            rustfs = next(
-                resource
-                for resource in integration_env.platform_manifest
-                if resource["kind"] == "Deployment"
-                and resource["spec"]["selector"]["matchLabels"].get("app") == "rustfs"
-            )
-            rustfs_env = {
-                item["name"]: item
-                for item in rustfs["spec"]["template"]["spec"]["containers"][0]["env"]
-            }
-            env["AWS_ACCESS_KEY_ID"] = {
-                "name": "AWS_ACCESS_KEY_ID",
-                "valueFrom": rustfs_env["RUSTFS_ACCESS_KEY"]["valueFrom"],
-            }
-            env["AWS_SECRET_ACCESS_KEY"] = {
-                "name": "AWS_SECRET_ACCESS_KEY",
-                "valueFrom": rustfs_env["RUSTFS_SECRET_KEY"]["valueFrom"],
-            }
-        for name, value in (extra_env or {}).items():
-            env[name] = {"name": name, "value": value}
-        container["env"] = list(env.values())
-    return {
-        "automountServiceAccountToken": False,
-        "securityContext": pod["securityContext"],
-        "containers": [container],
-        "volumes": volumes,
-    }
-
-
 def _run_python_in_migrator_image(
     integration_env: IntegrationEnvironment,
     directory: Path,
@@ -782,8 +717,10 @@ def _run_python_in_migrator_image(
     root_key: bool = False,
     extra_env: dict[str, str] | None = None,
 ) -> str:
-    spec = _migrator_pod_spec(
+    spec = migrator_pod_spec(
         integration_env,
+        required_value(integration_env.lifecycle, "unifiedApiDeployment"),
+        "db-migrate",
         command=["python", "-c", textwrap.dedent(script)],
         root_key=root_key,
         extra_env=extra_env,
@@ -841,7 +778,13 @@ def test_platform_schema_at_head(
         integration_env,
         tmp_path,
         "schema-heads",
-        _migrator_pod_spec(integration_env, args=["heads"], environment=False),
+        migrator_pod_spec(
+            integration_env,
+            required_value(integration_env.lifecycle, "unifiedApiDeployment"),
+            "db-migrate",
+            args=["heads"],
+            environment=False,
+        ),
     ).split()
     assert len(heads) == 1, f"Expected exactly one Alembic head, got {heads}"
     app = role_endpoint(
@@ -1909,8 +1852,10 @@ def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
             f"--from-file=bundle.tar.gz={archive}",
         )
         # The one-off pod gets the migrator image's security context; it copies the archive onto the claim.
-        spec: dict[str, Any] = _migrator_pod_spec(
+        spec: dict[str, Any] = migrator_pod_spec(
             integration_env,
+            required_value(lifecycle, "unifiedApiDeployment"),
+            "db-migrate",
             command=["python", "-c", textwrap.dedent(RESTORE_COPY_SCRIPT)],
             environment=False,
         )
