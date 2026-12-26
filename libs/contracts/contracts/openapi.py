@@ -53,7 +53,7 @@ RESPONSE_DESCRIPTIONS = {
     201: "The resource was created.",
     202: "The request was accepted for processing.",
     204: "The request succeeded and there is no response body.",
-    400: "The request is malformed.",
+    400: "The request is malformed, or its body cannot be decoded.",
     401: "The caller is not authenticated.",
     403: (
         "The caller lacks a required permission, is not a registered user, "

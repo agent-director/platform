@@ -5,7 +5,7 @@
   "properties": {
     "allow_role_grants": {
       "default": false,
-      "description": "Accept a bundle that grants roles or access to credentials. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
+      "description": "Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
       "title": "Allow Role Grants",
       "type": "boolean"
     },

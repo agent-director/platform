@@ -30,6 +30,7 @@ from contracts.identity import (
     ProjectCreate,
     ProjectInvitation,
     ProjectInvitationCreate,
+    ProjectInvitationWithdraw,
     ProjectList,
     ProjectMember,
     ProjectMemberUpsert,
@@ -224,6 +225,13 @@ def allowed(
 )
 def test_effective_permissions(found: frozenset[str], expected: set[str]) -> None:
     assert found == expected
+
+
+@pytest.mark.parametrize("verified", ["false", "true", 1, None], ids=repr)
+def test_only_true_counts_as_verified(verified: Any) -> None:
+    assert allowed("admin", "admin", surface="cli", verified=verified) == (
+        VIEWER | PROJECT_OBSERVER
+    )
 
 
 def test_no_capability_is_the_lowest_ceiling() -> None:
@@ -565,6 +573,15 @@ def test_null_is_not_a_way_to_leave_a_field_out(
     assert field not in schema.get("required", [])
 
 
+@pytest.mark.parametrize("value", ["off", "yes", "true", 1, 0.0], ids=repr)
+def test_is_active_is_a_json_boolean(value: object) -> None:
+    with pytest.raises(ValidationError) as caught:
+        UserUpdate.model_validate({"is_active": value})
+    assert format_validation_detail(caught.value.errors()) == (
+        "is_active: Input should be a valid boolean"
+    )
+
+
 def test_the_schema_of_an_optional_field_keeps_its_type() -> None:
     schema = UserUpdate.model_json_schema()["properties"]
     assert schema["is_active"]["type"] == "boolean"
@@ -841,6 +858,17 @@ def test_an_invitation_names_a_person_by_login() -> None:
     assert reserved.login == USER
 
 
+def test_a_withdrawal_takes_every_login_that_an_invitation_takes() -> None:
+    sent = ProjectInvitationWithdraw.model_validate({"login": " Bob@Example.com "})
+    assert sent.model_dump() == {"login": "bob@example.com"}
+    assert ProjectInvitationWithdraw.model_validate({"login": USER}).login == USER
+    assert error_types(
+        lambda: ProjectInvitationWithdraw.model_validate(
+            {"login": "a", "role": "admin"}
+        )
+    ) == ["extra_forbidden"]
+
+
 def test_an_open_invitation_round_trip() -> None:
     invitation = {
         "project_id": PROJECT,
@@ -873,6 +901,7 @@ REQUEST_MODELS = {
     "ProjectUpdate",
     "ProjectMemberUpsert",
     "ProjectInvitationCreate",
+    "ProjectInvitationWithdraw",
     "UserQuery",
     "MemberQuery",
 }

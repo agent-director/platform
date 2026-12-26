@@ -22,6 +22,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     ValidationInfo,
     field_validator,
@@ -215,7 +216,8 @@ def effective_permissions(
     the permissions of the platform role. The capability ceiling lowers each
     role. An unverified identity can only observe. A break-glass session loses
     `BREAK_GLASS_STRIPPED`. Only a verified identity that is not a break-glass
-    session can decide approvals.
+    session can decide approvals. Any `verified` other than `True` counts as
+    unverified.
 
     The result does not consider whether the user is active: refuse an inactive
     user before calling this.
@@ -230,6 +232,8 @@ def effective_permissions(
         surface = IdentitySurface(surface)
     except ValueError:
         raise ValueError("unknown identity surface") from None
+    # A text such as "false" is truthy, so it must not pass as a verification.
+    verified = verified is True
     if surface == IdentitySurface.tailscale:
         if ceiling is None:
             raise ValueError("a tailscale identity needs a capability ceiling")
@@ -372,8 +376,8 @@ _DisplayText = Annotated[
     AfterValidator(_require_readable),
 ]
 _NAME_NOTE = (
-    "It needs a visible character, and holds no line break and no character that "
-    "changes the text direction."
+    "Whitespace at the ends is removed. It needs a visible character, and holds no "
+    "line break and no character that changes the text direction."
 )
 
 # PostgreSQL text cannot hold a NUL. Other control characters, such as line
@@ -567,7 +571,7 @@ class UserUpdate(BaseModel):
         description="The new platform role.",
         json_schema_extra=_optional_not_null,
     )
-    is_active: bool | None = Field(
+    is_active: StrictBool | None = Field(
         default=None,
         description="Whether the user may use the platform.",
         json_schema_extra=_optional_not_null,
@@ -793,6 +797,22 @@ class ProjectInvitationCreate(BaseModel):
     )
     role: ProjectRole = Field(
         description="The role the person gets if they accept the invitation."
+    )
+
+
+class ProjectInvitationWithdraw(BaseModel):
+    """The person whose open invitation to a project is withdrawn.
+
+    The response never tells whether there was one.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    login: Login = Field(
+        description=(
+            "The login that was invited. It is trimmed and lowercased, and holds no "
+            "whitespace, control or invisible character and no `/`."
+        )
     )
 
 

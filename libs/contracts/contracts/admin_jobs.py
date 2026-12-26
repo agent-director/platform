@@ -19,6 +19,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
     StringConstraints,
     WithJsonSchema,
     model_validator,
@@ -245,22 +246,23 @@ class ImportRequestCreate(BaseModel):
             "upload, which binds the request to that exact content."
         )
     )
-    apply: bool = Field(
+    apply: StrictBool = Field(
         default=False,
         description="Write the changes. False: a dry run, which only reports them.",
     )
-    merge: bool = Field(
+    merge: StrictBool = Field(
         description=(
             "Add to a database that already holds data. False is meant for an empty "
             "database; any other refuses it."
         )
     )
-    allow_role_grants: bool = Field(
+    allow_role_grants: StrictBool = Field(
         default=False,
         description=(
-            "Accept a bundle that grants roles or access to credentials. False with "
-            "`apply`: the importer refuses a bundle that holds any grant, and "
-            "writes nothing."
+            "Accept a bundle that holds grants, which are the rows that `role_grants` "
+            "of a dry run lists. New viewers and project members who are not admins "
+            "do not need it. False with `apply`: the importer refuses a bundle that "
+            "holds any grant, and writes nothing."
         ),
     )
     expected_role_grants_sha256: Sha256Hex | None = Field(
@@ -367,9 +369,9 @@ class ImportCount(BaseModel):
 
 
 class RoleGrant(BaseModel):
-    """One row of a bundle that gives someone a role or access to a credential.
+    """One row of a bundle that gives someone privileged access.
 
-    `scope` tells which fields apply. A field that does not apply is null.
+    `role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -459,8 +461,14 @@ class ImportResult(BaseModel):
     )
     role_grants: list[RoleGrant] = Field(
         description=(
-            "Every grant, in the order of the importer. The list is complete and is "
-            "never shortened or redacted, because `role_grants_sha256` covers it."
+            "Every row that gives someone privileged access: a user who is a platform "
+            "admin or operator or the break-glass user; a project admin; an identity "
+            "that is linked to an existing user, or is verified and linked to a new "
+            "user with a privileged role, or is a break-glass identity; and a row that "
+            "adds or uses a credential. New viewers and project members who are not "
+            "admins are no grants and show only in `counts`. The list is in the order "
+            "of the importer, and is never shortened or redacted, because "
+            "`role_grants_sha256` covers it."
         )
     )
     role_grants_sha256: Sha256Hex = Field(

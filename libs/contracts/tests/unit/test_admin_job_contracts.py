@@ -245,6 +245,27 @@ def test_merge_has_no_default() -> None:
     assert refused(ImportRequestCreate, payload) == "merge: Field required"
 
 
+@pytest.mark.parametrize("field", ["apply", "merge", "allow_role_grants"])
+@pytest.mark.parametrize("value", ["off", "yes", "true", 1, 0.0], ids=repr)
+def test_an_import_flag_is_a_json_boolean(field: str, value: object) -> None:
+    assert refused(ImportRequestCreate, import_request(**{field: value})) == (
+        f"{field}: Input should be a valid boolean"
+    )
+    schema = ImportRequestCreate.model_json_schema()["properties"][field]
+    assert schema["type"] == "boolean"
+
+
+def test_the_texts_say_what_counts_as_a_grant() -> None:
+    grants = ImportResult.model_fields["role_grants"].description
+    flag = ImportRequestCreate.model_fields["allow_role_grants"].description
+    assert grants is not None
+    assert flag is not None
+    for kind in ("break-glass", "project admin", "identity", "credential"):
+        assert kind in grants
+    for text in (grants, flag):
+        assert "New viewers and project members who are not admins" in text
+
+
 GRANTS_HASH_RULE = (
     "expected_role_grants_sha256 is required when apply and allow_role_grants are "
     "both true"

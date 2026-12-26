@@ -177,7 +177,10 @@ A route documents every error its kind can return, and `test_manifest.py` checks
 | `auth="human"` | 401, 403, 429 |
 | Path parameters | 404 |
 | A path, query or request model | 422 |
+| A request body | 400 |
 | `multipart/form-data` | 413, 415 |
+
+A 400 is a body that cannot be decoded: text that is not UTF-8, or a broken form. JSON with a syntax error is a 422, like a body with a wrong field.
 
 Each operation is emitted with `x-auth`, `x-permissions`, `x-constraints`, `x-status` and `x-roadmap-entry`. There are no `securitySchemes`: the platform's ingress authenticates the caller, so `x-auth` and `x-permissions` are authoritative. Every operation with an unsafe method also requires the header `X-Platform-CSRF: 1`. Every non-2xx response is an `ErrorResponse`, whose `code` fixes the status (`contracts.ERROR_STATUS`).
 
@@ -195,6 +198,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 - A slug is typed `contracts.definitions.Slug`, which refuses the form of a platform id. JSON Schema does not show that rule, so every route that takes a slug in its path, query or body lists `contracts.manifest.SLUG_CONSTRAINT` in `constraints`. `test_manifest.py` finds the slugs and checks this. Every route whose path starts with `/api/projects/{project_id}` lists `NON_MEMBER_CONSTRAINT` in the same way.
 - A request normalises and restricts what it takes; a response takes what the database holds. A request types a login as `Login`, for example, and a response types it as `str`, because an import can store a login that the API would refuse. Ids and slugs keep their types in both, because the database checks the same rules.
 - In a partial update (`PATCH`), a field that is left out keeps its value, and the handler reads `model_fields_set` to tell. Null is refused, except for a field whose stored value can be null, where it removes the value. `UserUpdate` and `ProjectUpdate` show how to write both.
+- A boolean in a request body is typed `StrictBool`, so that text such as `"off"` or a number is refused and not guessed. A boolean in a query string is text by nature and stays `bool`.
 - A query field is never null. Write `owner: UserId | None = None` to make it optional; the document lists it as an optional parameter of type string. Do not put `None` inside a `Literal` or a named type alias: the assembler removes only the null of the field's own union.
 - A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats. A subclass that sets its own `json_schema_extra` replaces the `x-constraints` of its parent: repeat them, or use `Route.constraints`. A rule across query fields goes in the `description` of each field it concerns as well as in `x-constraints`, so a reader of one parameter sees it.
 - Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
@@ -221,7 +225,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 **A new project has no members.** Its creator is not added, so nobody has a role in it until a caller with `platform.memberships.manage` adds the first member. Once a project has an admin, the last one cannot be removed or given another role.
 
-**A project admin adds people by invitation.** Adding a member directly needs a `user_id`, and only `platform.users.view` can look one up. `POST /api/projects/{project_id}/invitations` takes a login instead and always answers an empty 204, so the inviter does not learn who has an account. The status, the body, the response time and the rate limit are the same for every login. An invitation is discarded unless it matches an active user who is not yet a member and is not the break-glass user. An open one closes for good when the person becomes a member, so accepting never changes an existing role. It also closes for good when the inviter is deactivated or loses the stored role that let them invite. The inviter cannot list invitations, because a list that differed by login would show who has an account, and is not told when someone declines. An invited person finds the invitation in `GET /api/me/invitations` and accepts or declines it within 7 days (`INVITATION_TTL`). They appear in the member list only after they accept. The platform sends no email.
+**A project admin adds people by invitation.** Adding a member directly needs a `user_id`, and only `platform.users.view` can look one up. `POST /api/projects/{project_id}/invitations` takes a login instead and always answers an empty 204, so the inviter does not learn who has an account. The status, the body, the response time and the rate limit are the same for every login. An invitation is discarded unless it matches an active user who is not yet a member and is not the break-glass user. An open one closes for good when the person becomes a member, so accepting never changes an existing role. It also closes for good when the inviter is deactivated or loses the stored role that let them invite. `POST /api/projects/{project_id}/invitations/withdraw` takes a login and withdraws the open invitation of that person, whoever sent it, also on an archived project. It answers the same empty 204 whether or not there was one. A membership that was already accepted stays, and the invited person is not told. Both routes take the login in the body, so that it reaches no URL and no access log. The inviter cannot list invitations, because a list that differed by login would show who has an account, and is not told when someone declines. An invited person finds the invitation in `GET /api/me/invitations` and accepts or declines it within 7 days (`INVITATION_TTL`). They appear in the member list only after they accept. The platform sends no email.
 
 `effective_permissions` is the only place that turns roles into permissions. It also applies these limits:
 
@@ -233,7 +237,7 @@ It does not know whether the user is active: the caller refuses an inactive user
 
 `Login` trims and lowercases a login and refuses whitespace, control and invisible characters and `/`. Different letters that look alike still pass. It accepts the form of a platform id. Only `POST /api/users` refuses that, with an error code of its own, 422 `login_reserved`; an invitation answers 204 as for every other login. The handler of `POST /api/users` makes that check on the normalised login: `USER-…` has the form of an id only once it is lowercased.
 
-A display name or project name in a request needs at least one visible character. It holds no line break and no character that changes the text direction, which could disguise the text around it. Joiners and variation selectors are allowed, because some names and emoji need them.
+Whitespace at the ends of a display name or project name in a request is removed. The name needs at least one visible character. It holds no line break and no character that changes the text direction, which could disguise the text around it. Joiners and variation selectors are allowed, because some names and emoji need them.
 
 ### Admin jobs
 
@@ -246,8 +250,17 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 **An import is reviewed before it is applied:**
 
 1. Upload the signed bundle. `POST /api/admin/import-bundles` returns its `bundle_id` and `sha256`.
-2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default: true adds to a database that already holds data, and false is meant for an empty one. This dry run writes nothing. It reports the row counts, the conflicts and every grant of a role or of access to a credential.
+2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default: true adds to a database that already holds data, and false is meant for an empty one. This dry run writes nothing. It reports the row counts, the conflicts and the grants (below).
 3. Send the request again with `apply` true. If the dry run listed grants, set `allow_role_grants` to true and `expected_role_grants_sha256` to the `role_grants_sha256` of the dry run. The import is refused when its grants are not exactly those. With `allow_role_grants` false, the importer refuses a bundle that holds any grant and writes nothing.
+
+These rows of a bundle are grants:
+
+- a user who is a platform `admin` or `operator`, or the break-glass user;
+- a project membership with the role `admin`;
+- an identity that is linked to a user who already exists, or that is verified and linked to a new user with a privileged role, or that is a break-glass identity;
+- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project.
+
+New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.
 
 `allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
 

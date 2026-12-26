@@ -28,7 +28,7 @@
         }
       ],
       "default": null,
-      "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
+      "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
       "title": "Display Name"
     },
     "login": {

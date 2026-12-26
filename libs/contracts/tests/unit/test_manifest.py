@@ -100,6 +100,8 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
         required.append((404, "route with path parameters"))
     if any(m is not None for m in (route.path_params, route.query, route.request)):
         required.append((422, "route with an input model"))
+    if route.request is not None:
+        required.append((400, "route with a request body"))
     if route.request_media_type == "multipart/form-data":
         required += [(413, "multipart route"), (415, "multipart route")]
     found += [
@@ -214,7 +216,7 @@ VALID_THROWAWAY_ROUTES = {
         path_params=ItemPath,
         query=ItemQuery,
         request=ItemBody,
-        responses={200: ItemOut, **errors(401, 403, 404, 422, 429)},
+        responses={200: ItemOut, **errors(400, 401, 403, 404, 422, 429)},
     ),
     "no-content": make_route(method="DELETE", responses={204: None, **errors(403)}),
     "binary": make_route(responses={200: Binary}),
@@ -222,7 +224,7 @@ VALID_THROWAWAY_ROUTES = {
         method="POST",
         request=ItemBody,
         request_media_type="multipart/form-data",
-        responses={201: ItemOut, **errors(403, 413, 415, 422)},
+        responses={201: ItemOut, **errors(400, 403, 413, 415, 422)},
     ),
 }
 
@@ -299,11 +301,23 @@ BROKEN_ROUTES = [
     ),
     pytest.param(
         make_route(
-            method="POST", request=ItemBody, responses={201: ItemOut, **errors(403)}
+            method="POST",
+            request=ItemBody,
+            responses={201: ItemOut, **errors(400, 403)},
         ),
         [],
         "route with an input model must document 422",
         id="request-model-without-422",
+    ),
+    pytest.param(
+        make_route(
+            method="POST",
+            request=ItemBody,
+            responses={201: ItemOut, **errors(403, 422)},
+        ),
+        [],
+        "route with a request body must document 400",
+        id="request-model-without-400",
     ),
     pytest.param(
         make_route(responses={200: ItemOut, **errors(500)}),
@@ -336,13 +350,13 @@ BROKEN_ROUTES = [
         id="no-body-on-201",
     ),
     pytest.param(
-        make_route(**MULTIPART, responses={201: ItemOut, **errors(403, 415, 422)}),
+        make_route(**MULTIPART, responses={201: ItemOut, **errors(400, 403, 415, 422)}),
         [],
         "multipart route must document 413",
         id="multipart-without-413",
     ),
     pytest.param(
-        make_route(**MULTIPART, responses={201: ItemOut, **errors(403, 413, 422)}),
+        make_route(**MULTIPART, responses={201: ItemOut, **errors(400, 403, 413, 422)}),
         [],
         "multipart route must document 415",
         id="multipart-without-415",
@@ -405,7 +419,9 @@ def test_reserved_top_level_names_are_detected(slot: str, name: str) -> None:
         route = make_route(query=model, responses={200: ItemOut, **errors(422)})
     else:
         route = make_route(
-            method="POST", request=model, responses={201: ItemOut, **errors(403, 422)}
+            method="POST",
+            request=model,
+            responses={201: ItemOut, **errors(400, 403, 422)},
         )
     assert violations(route) == [f"{slot} model has the reserved field {name}"]
 
@@ -504,16 +520,22 @@ MEMBERS_MANAGE = ("project.members.manage", "platform.memberships.manage")
 IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
     "getMe": ("GET", "/api/me", ("session.view",), {200}, "1.2"),
     "listUsers": ("GET", "/api/users", USERS_VIEW, {200, 422}, "1.2"),
-    "createUser": ("POST", "/api/users", USERS_MANAGE, {201, 409, 422}, "1.2"),
+    "createUser": ("POST", "/api/users", USERS_MANAGE, {201, 400, 409, 422}, "1.2"),
     "updateUser": (
         "PATCH",
         "/api/users/{user_id}",
         USERS_MANAGE,
-        {200, 404, 409, 422},
+        {200, 400, 404, 409, 422},
         "1.2",
     ),
     "listUserIdentities": ("GET", IDENTITY, USERS_VIEW, {200, 404, 422}, "1.2"),
-    "linkUserIdentity": ("POST", IDENTITY, USERS_MANAGE, {201, 404, 409, 422}, "1.2"),
+    "linkUserIdentity": (
+        "POST",
+        IDENTITY,
+        USERS_MANAGE,
+        {201, 400, 404, 409, 422},
+        "1.2",
+    ),
     "verifyUserIdentity": (
         "POST",
         IDENTITY + "/{identity_id}/verify",
@@ -540,14 +562,14 @@ IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
         "POST",
         "/api/projects",
         ("platform.projects.create",),
-        {201, 409, 422},
+        {201, 400, 409, 422},
         "1.1b",
     ),
     "updateProject": (
         "PATCH",
         "/api/projects/{project_id}",
         ("project.manage",),
-        {200, 404, 409, 422},
+        {200, 400, 404, 409, 422},
         "1.1b",
     ),
     "archiveProject": (
@@ -568,7 +590,7 @@ IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
         "PUT",
         MEMBERS + "/{user_id}",
         MEMBERS_MANAGE,
-        {200, 404, 409, 422},
+        {200, 400, 404, 409, 422},
         "1.2",
     ),
     "deleteMember": (
@@ -582,7 +604,14 @@ IDENTITY_ROUTES: dict[str, tuple[str, str, tuple[str, ...], set[int], str]] = {
         "POST",
         "/api/projects/{project_id}/invitations",
         MEMBERS_MANAGE,
-        {204, 404, 409, 422},
+        {204, 400, 404, 409, 422},
+        "1.2",
+    ),
+    "withdrawInvitation": (
+        "POST",
+        "/api/projects/{project_id}/invitations/withdraw",
+        MEMBERS_MANAGE,
+        {204, 400, 404, 422},
         "1.2",
     ),
     "listMyInvitations": (
@@ -629,6 +658,10 @@ BREAK_GLASS_USER = (
 )
 LAST_PROJECT_ADMIN = (
     "the last admin of a project cannot be removed or given another role"
+)
+HIDDEN_LOGIN = (
+    "neither the response time nor rate limiting (429) depends on whether the login "
+    "belongs to a user"
 )
 INVITATION_CLOSES = (
     "an invitation closes for good when the person becomes a member, or when the "
@@ -693,10 +726,7 @@ STATED_RULES = {
             "user, and also for an inactive user, the break-glass user, an existing "
             "member and a login with the form of a platform id"
         ),
-        (
-            "neither the response time nor rate limiting (429) depends on whether the "
-            "login belongs to a user"
-        ),
+        HIDDEN_LOGIN,
         (
             "an invitation of anyone but an active user who is not yet "
             "a member and is not the break-glass user is discarded and has no effect later"
@@ -707,6 +737,19 @@ STATED_RULES = {
             "earlier one"
         ),
         "nobody can be invited to an archived project (409)",
+    ),
+    "withdrawInvitation": (
+        (
+            "the response is the same (204) whether or not the login belongs to a "
+            "user or has an open invitation"
+        ),
+        HIDDEN_LOGIN,
+        (
+            "an open invitation is withdrawn whoever sent it; a membership that was "
+            "already accepted stays"
+        ),
+        "the invited person is not told",
+        "an invitation to an archived project can be withdrawn too",
     ),
     "acceptInvitation": (
         VERIFIED_ONLY,
@@ -746,10 +789,19 @@ def test_a_project_never_shows_the_platform_role_of_its_members() -> None:
     assert [name for name, reached in shown.items() if "PlatformRole" in reached] == []
 
 
-def test_the_response_to_an_invitation_is_empty() -> None:
-    (invite,) = [route for route in ROUTES if route.operation_id == "inviteMember"]
-    assert [s for s in invite.responses if s < 300] == [204]
-    assert invite.responses[204] is None
+@pytest.mark.parametrize("operation_id", ["inviteMember", "withdrawInvitation"])
+def test_a_route_that_takes_a_login_does_not_show_who_has_an_account(
+    operation_id: str,
+) -> None:
+    (route,) = [route for route in ROUTES if route.operation_id == operation_id]
+    assert [s for s in route.responses if s < 300] == [204]
+    assert route.responses[204] is None
+    # A login in the URL would reach access logs.
+    assert route.method == "POST"
+    assert route.query is None
+    assert PLACEHOLDER.findall(route.path) == ["project_id"]
+    assert route.request is not None
+    assert "login" in route.request.model_fields
 
 
 # Every admin job route, reading included, is for platform admins: a job result
@@ -759,7 +811,7 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "createExport": (
         "POST",
         "/api/admin/exports",
-        {202, 409, 422, 503},
+        {202, 400, 409, 422, 503},
         (
             SLUG_CONSTRAINT,
             "project_slug must name an existing project",
@@ -770,7 +822,7 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "uploadImportBundle": (
         "POST",
         "/api/admin/import-bundles",
-        {201, 409, 413, 415, 422},
+        {201, 400, 409, 413, 415, 422},
         (
             "a user has at most 2 unexpired uploads",
             "the bundle is at most 67108864 bytes",
@@ -779,7 +831,7 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "createImport": (
         "POST",
         "/api/admin/imports",
-        {202, 404, 409, 410, 422, 503},
+        {202, 400, 404, 409, 410, 422, 503},
         (
             "allow_role_grants=true additionally requires platform.users.manage",
             "applying a credential grant additionally requires platform.catalog.manage",

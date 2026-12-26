@@ -771,7 +771,7 @@
         "properties": {
           "allow_role_grants": {
             "default": false,
-            "description": "Accept a bundle that grants roles or access to credentials. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
+            "description": "Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.",
             "title": "Allow Role Grants",
             "type": "boolean"
           },
@@ -861,7 +861,7 @@
             "type": "string"
           },
           "role_grants": {
-            "description": "Every grant, in the order of the importer. The list is complete and is never shortened or redacted, because `role_grants_sha256` covers it.",
+            "description": "Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; and a row that adds or uses a credential. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.",
             "items": {
               "$ref": "#/components/schemas/RoleGrant"
             },
@@ -1006,7 +1006,7 @@
             "title": "Goals"
           },
           "name": {
-            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -1131,6 +1131,25 @@
           "next_cursor"
         ],
         "title": "ProjectInvitationList",
+        "type": "object"
+      },
+      "ProjectInvitationWithdraw": {
+        "additionalProperties": false,
+        "description": "The person whose open invitation to a project is withdrawn.\n\nThe response never tells whether there was one.",
+        "properties": {
+          "login": {
+            "description": "The login that was invited. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
+            "maxLength": 320,
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "login"
+        ],
+        "title": "ProjectInvitationWithdraw",
         "type": "object"
       },
       "ProjectList": {
@@ -1389,7 +1408,7 @@
             "title": "Goals"
           },
           "name": {
-            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -1500,7 +1519,7 @@
       },
       "RoleGrant": {
         "additionalProperties": false,
-        "description": "One row of a bundle that gives someone a role or access to a credential.\n\n`scope` tells which fields apply. A field that does not apply is null.",
+        "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
         "properties": {
           "break_glass": {
             "description": "Whether the grant concerns the break-glass user or identity.",
@@ -2009,7 +2028,7 @@
               }
             ],
             "default": null,
-            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
             "title": "Display Name"
           },
           "login": {
@@ -2115,7 +2134,7 @@
         "description": "Changes to a user. A field that is left out keeps its value.",
         "properties": {
           "display_name": {
-            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
+            "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -2179,6 +2198,16 @@
               }
             },
             "description": "The request was accepted for processing."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -2294,6 +2323,16 @@
               }
             },
             "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -2417,6 +2456,16 @@
               }
             },
             "description": "The request was accepted for processing."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -3702,6 +3751,16 @@
             },
             "description": "The resource was created."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3905,6 +3964,16 @@
               }
             },
             "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -4123,6 +4192,16 @@
           "204": {
             "description": "The request succeeded and there is no response body."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4196,6 +4275,126 @@
           "an invitation closes for good when the person becomes a member, or when the inviter is deactivated or loses the stored role that let them invite",
           "a new invitation of the same user to the same project replaces the earlier one",
           "nobody can be invited to an archived project (409)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.members.manage",
+          "platform.memberships.manage"
+        ],
+        "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/invitations/withdraw": {
+      "post": {
+        "operationId": "withdrawInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectInvitationWithdraw"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Withdraw the open invitation of a person to a project",
+        "tags": [
+          "projects"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the response is the same (204) whether or not the login belongs to a user or has an open invitation",
+          "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
+          "an open invitation is withdrawn whoever sent it; a membership that was already accepted stays",
+          "the invited person is not told",
+          "an invitation to an archived project can be withdrawn too",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],
         "x-permissions": [
@@ -4495,6 +4694,16 @@
               }
             },
             "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -5030,6 +5239,16 @@
             },
             "description": "The resource was created."
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
           "401": {
             "content": {
               "application/json": {
@@ -5143,6 +5362,16 @@
               }
             },
             "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {
@@ -5353,6 +5582,16 @@
               }
             },
             "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
           },
           "401": {
             "content": {

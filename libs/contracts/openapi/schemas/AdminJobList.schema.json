@@ -275,7 +275,7 @@
           "type": "string"
         },
         "role_grants": {
-          "description": "Every grant, in the order of the importer. The list is complete and is never shortened or redacted, because `role_grants_sha256` covers it.",
+          "description": "Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; and a row that adds or uses a credential. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.",
           "items": {
             "$ref": "#/$defs/RoleGrant"
           },
@@ -325,7 +325,7 @@
     },
     "RoleGrant": {
       "additionalProperties": false,
-      "description": "One row of a bundle that gives someone a role or access to a credential.\n\n`scope` tells which fields apply. A field that does not apply is null.",
+      "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
       "properties": {
         "break_glass": {
           "description": "Whether the grant concerns the break-glass user or identity.",

@@ -1,0 +1,4 @@
+{
+  "detail": "the request body cannot be read",
+  "code": "bad_request"
+}

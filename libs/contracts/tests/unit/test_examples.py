@@ -45,6 +45,7 @@ SCENARIOS = [
 ]
 # The code of the primary example of each error status.
 PRIMARY_CODES = {
+    400: "bad_request",
     401: "unauthenticated",
     403: "forbidden",
     404: "not_found",

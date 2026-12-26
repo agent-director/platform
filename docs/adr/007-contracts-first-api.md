@@ -59,7 +59,7 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 
 | Code | Status | Meaning |
 |---|---|---|
-| `bad_request` | 400 | The request is malformed at the transport level. |
+| `bad_request` | 400 | The request is malformed at the transport level, or its body cannot be decoded. |
 | `unauthenticated` | 401 | The request has no authenticated identity. |
 | `identity_not_registered` | 403 | The identity is authenticated but has no user record. Unknown logins are rejected until an administrator creates the user. |
 | `forbidden` | 403 | The caller lacks a required permission. |
@@ -75,7 +75,7 @@ Every non-2xx response has the body `ErrorResponse {detail, code}`. The code fix
 | `not_implemented` | 501 | The operation is not implemented. |
 | `unavailable` | 503 | The service is temporarily unavailable. |
 
-`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`, 422 gives `validation_failed`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. There are two differences: a request with no body, which FastAPI reports as `Field required`, and a body that is not valid JSON, which FastAPI reports as `JSON decode error` and Pydantic words differently. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
+`contracts.ERROR_STATUS` holds the table, and `contracts.STATUS_FALLBACK_CODE` gives the code for an error that has only a status (403 gives `forbidden`, 422 gives `validation_failed`). `contracts.format_validation_detail` writes the `detail` of a 422 from Pydantic's errors, so a served error and a documented example read the same. There are two differences: a request with no body, which FastAPI reports as `Field required`, and a body that is not valid JSON, which FastAPI reports as `JSON decode error` and Pydantic words differently. A body that cannot be decoded at all, such as text that is not UTF-8 or a broken form, is a 400 and has no such errors. The function never includes a submitted value. A mapping key from the request that looks like an identifier can appear in the location, so `detail` goes only to the caller who sent the request and is not trusted text for logs.
 
 Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document lists as a required parameter.
 

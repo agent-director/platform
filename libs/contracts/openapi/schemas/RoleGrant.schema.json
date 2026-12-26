@@ -4,7 +4,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "One row of a bundle that gives someone a role or access to a credential.\n\n`scope` tells which fields apply. A field that does not apply is null.",
+  "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
   "properties": {
     "break_glass": {
       "description": "Whether the grant concerns the break-glass user or identity.",

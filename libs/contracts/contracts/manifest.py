@@ -30,6 +30,7 @@ from contracts.identity import (
     ProjectCreate,
     ProjectInvitationCreate,
     ProjectInvitationList,
+    ProjectInvitationWithdraw,
     ProjectList,
     ProjectMember,
     ProjectMemberList,
@@ -73,6 +74,11 @@ _ACTIVE_PROJECT_CONSTRAINT = "the members of an archived project cannot be chang
 
 _LAST_PROJECT_ADMIN_CONSTRAINT = (
     "the last admin of a project cannot be removed or given another role"
+)
+
+_HIDDEN_LOGIN_CONSTRAINT = (
+    "neither the response time nor rate limiting (429) depends on whether the login "
+    "belongs to a user"
 )
 
 _INVITATION_CLOSES_CONSTRAINT = (
@@ -191,7 +197,7 @@ ROUTES: tuple[Route, ...] = (
             "the login of the break-glass user counts as taken (409)",
         ),
         request=UserCreate,
-        responses={201: UserAdminView, **_errors(409, 422)},
+        responses={201: UserAdminView, **_errors(400, 409, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -210,7 +216,7 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=UserPath,
         request=UserUpdate,
-        responses={200: UserAdminView, **_errors(404, 409, 422)},
+        responses={200: UserAdminView, **_errors(400, 404, 409, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -242,7 +248,7 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=UserPath,
         request=SurfaceIdentityLink,
-        responses={201: SurfaceIdentity, **_errors(404, 409, 422)},
+        responses={201: SurfaceIdentity, **_errors(400, 404, 409, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -336,7 +342,7 @@ ROUTES: tuple[Route, ...] = (
             ),
         ),
         request=ProjectCreate,
-        responses={201: ProjectSummary, **_errors(409, 422)},
+        responses={201: ProjectSummary, **_errors(400, 409, 422)},
         status="planned",
         roadmap_entry="1.1b",
     ),
@@ -354,7 +360,7 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=ProjectPath,
         request=ProjectUpdate,
-        responses={200: ProjectSummary, **_errors(404, 409, 422)},
+        responses={200: ProjectSummary, **_errors(400, 404, 409, 422)},
         status="planned",
         roadmap_entry="1.1b",
     ),
@@ -417,7 +423,7 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=ProjectMemberPath,
         request=ProjectMemberUpsert,
-        responses={200: ProjectMember, **_errors(404, 409, 422)},
+        responses={200: ProjectMember, **_errors(400, 404, 409, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -459,10 +465,7 @@ ROUTES: tuple[Route, ...] = (
                 "user, and also for an inactive user, the break-glass user, an "
                 "existing member and a login with the form of a platform id"
             ),
-            (
-                "neither the response time nor rate limiting (429) depends on whether "
-                "the login belongs to a user"
-            ),
+            _HIDDEN_LOGIN_CONSTRAINT,
             (
                 "an invitation of anyone but an active user who is not yet "
                 "a member and is not the break-glass user is discarded and has no effect later"
@@ -477,7 +480,38 @@ ROUTES: tuple[Route, ...] = (
         ),
         path_params=ProjectPath,
         request=ProjectInvitationCreate,
-        responses={204: None, **_errors(404, 409, 422)},
+        responses={204: None, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.2",
+    ),
+    Route(
+        method="POST",
+        path="/api/projects/{project_id}/invitations/withdraw",
+        operation_id="withdrawInvitation",
+        domain="projects",
+        summary="Withdraw the open invitation of a person to a project",
+        auth="human",
+        permissions=(
+            Permission.project_members_manage,
+            Permission.platform_memberships_manage,
+        ),
+        constraints=(
+            (
+                "the response is the same (204) whether or not the login belongs to a "
+                "user or has an open invitation"
+            ),
+            _HIDDEN_LOGIN_CONSTRAINT,
+            (
+                "an open invitation is withdrawn whoever sent it; a membership that "
+                "was already accepted stays"
+            ),
+            "the invited person is not told",
+            "an invitation to an archived project can be withdrawn too",
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectPath,
+        request=ProjectInvitationWithdraw,
+        responses={204: None, **_errors(400, 404, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -545,7 +579,7 @@ ROUTES: tuple[Route, ...] = (
             _ONE_ACTIVE_JOB_CONSTRAINT,
         ),
         request=ExportRequestCreate,
-        responses={202: AdminJob, **_errors(409, 422, 503)},
+        responses={202: AdminJob, **_errors(400, 409, 422, 503)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -563,7 +597,7 @@ ROUTES: tuple[Route, ...] = (
         ),
         request=ImportBundleUpload,
         request_media_type="multipart/form-data",
-        responses={201: ImportBundleUploaded, **_errors(409, 413, 415, 422)},
+        responses={201: ImportBundleUploaded, **_errors(400, 409, 413, 415, 422)},
         status="planned",
         roadmap_entry="1.2",
     ),
@@ -591,7 +625,7 @@ ROUTES: tuple[Route, ...] = (
             "an expired bundle is a 410",
         ),
         request=ImportRequestCreate,
-        responses={202: AdminJob, **_errors(404, 409, 410, 422, 503)},
+        responses={202: AdminJob, **_errors(400, 404, 409, 410, 422, 503)},
         status="planned",
         roadmap_entry="1.2",
     ),
