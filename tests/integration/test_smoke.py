@@ -618,14 +618,21 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         resource for resource in platform if resource["kind"] == "postgresql"
     ]
     assert len(pg_resources) == 1
+    pg_spec = pg_resources[0]["spec"]
     pg_annotations = pg_resources[0]["metadata"].get("annotations") or {}
-    substrate_db = pg_annotations.get("agent-director.io/substrate-database")
-    assert substrate_db, (
-        "postgresql lacks the annotation agent-director.io/substrate-database"
-    )
-    assert substrate_db in pg_resources[0]["spec"]["databases"], (
-        f"agent-director.io/substrate-database names {substrate_db}, which is not in spec.databases"
-    )
+    names: dict[str, str] = {}
+    for annotation, section in (
+        ("agent-director.io/substrate-database-user", "users"),
+        ("agent-director.io/substrate-database", "databases"),
+    ):
+        name = pg_annotations.get(annotation)
+        assert name, f"postgresql lacks the annotation {annotation}"
+        assert name in pg_spec[section], (
+            f"{annotation} names {name}, which is not in spec.{section}"
+        )
+        names[section] = name
+    substrate_db = names["databases"]
+    assert pg_spec["databases"][substrate_db] == names["users"]
 
     api, pods, ready_pods = _substrate_pods(integration_env, "ateapi")
     container = next(
