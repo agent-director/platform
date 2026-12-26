@@ -649,6 +649,9 @@ for _model in (
     register_slug(_model, "slug")
 register_slug(WorkflowNode, "node_key")
 register_tool_name(BlockIntegrationRequirement)
+# The bundle model refuses this slug, so a stored one could be exported and then
+# never imported. There is no CHECK for it.
+register_text_rule(Integration, "slug", "not reserved", is_not_reserved)
 
 # The text rule: a column that is wholly a URL with userinfo is refused on write,
 # so the exported bundle never fails to import later. A URL inside longer text,

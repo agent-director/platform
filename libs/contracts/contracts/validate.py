@@ -11,7 +11,9 @@ result.
 ``logical_models``, ``instruction_profiles``, ``variants``, ``agents``,
 ``blocks``, ``workflows``) and an optional ``requires.yaml``. Every file is
 checked against the authoritative models, and every cross-reference must name a
-definition in the tree or one declared in ``requires.yaml``.
+definition in the tree or one declared in ``requires.yaml``. A tool reference in
+an agent must name an integration in the tree or in ``requires.yaml``, except
+that ``platform/`` references are not checked.
 
 Files are untrusted input. They are read with a size limit, symbolic links are
 refused, and YAML aliases, explicit tags, duplicate keys, dates, deeply nested
@@ -40,6 +42,7 @@ from pydantic import ValidationError
 from contracts.definitions import (
     _INVALID_CHARACTER,
     _SECRET_VALUE_PATTERNS,
+    BUILTIN_TOOL_SOURCE,
     DEFINITION_KINDS,
     AgentDefinition,
     AuthoringEnvelope,
@@ -47,6 +50,7 @@ from contracts.definitions import (
     DefinitionBase,
     RequiresManifest,
     WorkflowDefinition,
+    parse_tool_ref,
 )
 
 MAX_FILE_BYTES = 1 << 20
@@ -412,6 +416,10 @@ class _Run:
                     need(item.path, "instruction_profiles", attached.profile)
                 for variant in model.variants:
                     need(item.path, "variants", variant)
+                for ref in model.default_tool_scope.tools:
+                    source = parse_tool_ref(ref).source
+                    if source != BUILTIN_TOOL_SOURCE:
+                        need(item.path, "integrations", source)
             elif isinstance(model, BlockDefinition):
                 need(item.path, "agents", model.agent)
                 need(item.path, "logical_models", model.override_logical_model)

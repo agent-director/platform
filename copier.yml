@@ -161,8 +161,8 @@ image_registry:
   help: Container registry namespace that images are pushed to
   default: "ghcr.io/{{ repo_url.split('/')[3] | lower }}"
   validator: >-
-    {% if not (image_registry | regex_search('\\Aghcr[.]io/[a-z0-9][a-z0-9._-]*\\Z')) %}
-    image_registry must look like ghcr.io/<lowercase-owner>.
+    {% if not (image_registry | regex_search('\\Aghcr[.]io/[a-z0-9]+(?:(?:[.]|_|__|-+)[a-z0-9]+)*\\Z')) %}
+    image_registry must look like ghcr.io/<lowercase-owner>. The owner is lowercase letters and digits, joined by a dot, one or two underscores, or hyphens.
     {% endif %}
 
 schema_base_url:

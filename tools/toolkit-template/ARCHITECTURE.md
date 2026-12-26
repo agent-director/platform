@@ -21,11 +21,11 @@ Two questions, `include_nexus` and `include_mcp`, both true by default, choose t
 | Left out | Not rendered |
 |----------|--------------|
 | `include_nexus=false` | `src/<module>/nexus`, `tests/nexus`, `images/nexus`, `deploy/`, `scripts/record_history.py`, `scripts/e2e-kind.sh`, the `temporalio` and `nexus-rpc` pins, the worker console script, and the `record-history` and `test-e2e` targets |
-| `include_mcp=false` | `src/<module>/mcp`, `tests/mcp`, `images/mcp`, the sample integration, the `fastmcp` pin, the server console script, and the sample block's `integrations` entry |
+| `include_mcp=false` | `src/<module>/mcp`, `tests/mcp`, `images/mcp`, the sample integration, the `fastmcp` pin, the server console script, the sample block's `integrations` entry, and the sample agent's tool entry |
 
 The Makefile builds one list, `IMAGES`, and `build-image`, `scan-local`, `publish` and `print-image-names` loop over it. `print-image-names` prints `<name>-name=<image>` and `publish` writes `dist/<name>.digest` for the listed images only; the generated workflow reads those.
 
-To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, the integration definition and the `integrations` entries that name it. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render.
+To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, the integration definition, the `integrations` entries that name it and its entries in agents' tool lists. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render.
 
 ## Definitions
 
@@ -40,6 +40,8 @@ requires:
 ```
 
 The platform resolves declared references against its catalogue when the toolkit is ingested. A reference that is neither defined in the toolkit nor declared is an error.
+
+An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. The slug `platform` is reserved, so no integration may use it.
 
 ### Two layers of validation
 
@@ -58,7 +60,7 @@ Always run the validator as `python -P -m contracts.validate`, as the Makefile d
 
 ### Trust boundary
 
-Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. `command` and `inline_script` run only inside the platform's sandbox, never in a platform process. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
+Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. `command` and `inline_script` run inside the platform's sandbox, never in a platform process. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
 
 ## Images
 
@@ -67,6 +69,8 @@ The images are built in two stages from a digest-pinned public Python base image
 The optional `make test-e2e` runs the worker on a local kind cluster next to the platform's `temporal-dev` service. It needs `PLATFORM_DIR=<platform checkout>` and kind, kubectl, helm, docker, make, mise and temporal on the PATH. `deploy/kind/worker.yaml` gives the worker a network policy that allows egress only to the `temporal-dev` pods on port 7233 and to the `kube-dns` pods, and allows no ingress. This is a guard rail for a local test, not isolation. DNS stays open, so the worker can still resolve names and DNS can carry data out. The worker also has the whole Temporal namespace it connects to: Temporal's dev server has no per-task-queue access control, so the worker can start, signal or terminate any workflow in that namespace, not only its own.
 
 `make build-image` tags them `<image_registry>/<project_slug>-nexus:<VERSION>` and `<image_registry>/<project_slug>-mcp:<VERSION>`, and labels them with `org.opencontainers.image.source` set to the repository URL. `VERSION` is `dev` or a release tag `vMAJOR.MINOR.PATCH`, and nothing else is accepted. `make scan-local` runs Trivy over both images and fails on a HIGH or CRITICAL finding that has a fix. A finding in the base image is fixed by a template update that moves the digest. Before that update exists, list the finding in `.trivyignore` with a reason, and remove the entry after the update. `make publish` refuses `VERSION=dev`, builds and scans the images by running `build-image` and `scan-local` first, so nothing unscanned is pushed, then pushes them. Before the first push it removes the digest files of an earlier publish, and afterwards each digest is in `dist/nexus.digest` and `dist/mcp.digest`. The Makefile is not run in parallel (`.NOTPARALLEL`), which keeps that order.
+
+The sample integration names its image in `transport.image`, as `<image_registry>/<project_slug>-mcp` with no tag or digest. A definition is committed before its image is built, so it cannot hold a digest. The name alone pins no version. The name is a claim, not proof of what the image holds. Whoever publishes to another `REGISTRY` changes `image` too.
 
 ## Generated CI
 
@@ -89,11 +93,12 @@ Copier merges template changes into your repository when you run `copier update`
 | Template | `Makefile`, `pyproject.toml`, `prek.toml`, `renovate.json`, `.github/workflows/ci.yml`, `images/**`, `scripts/**`, `deploy/**`, `.gitignore`, `.dockerignore`, `.python-version`, `.copier-answers.yml` | Updated, and merged with your changes |
 | You | `README.md`, `src/**`, `tests/**`, `definitions/**` | Created once; `src/`, `tests/` and `definitions/` are left out of every update |
 
-`copier update` renders the template again and would bring back a user file that you deleted or renamed, so `copier.yml` excludes `src`, `tests` and `definitions` from updates. Three consequences:
+`copier update` renders the template again and would bring back a user file that you deleted or renamed, so `copier.yml` excludes `src`, `tests` and `definitions` from updates. Four consequences:
 
 - Files you delete or rename there stay deleted or renamed.
 - New template files under those directories, such as a new sample test or definition, never reach an existing repository. Copy them from a fresh render if you want them.
 - Your code does not follow API changes behind new pins. After an update, read the pin changes in `pyproject.toml` and fix your code by hand; `make test` shows what broke.
+- An update also moves the platform commit that checks your definitions, and with it the definition rules. It never changes your files under `definitions/`, so run `make validate-definitions` after an update and correct what it reports by hand. A fresh render shows the current form.
 
 `README.md` is still rendered by an update, and is recreated if you deleted it, because `pyproject.toml` names it as the package readme. An existing one is never overwritten. The `_skip_if_exists` setting in `copier.yml` also stops a second `copier copy` into the same directory from overwriting any of these files. To start without the sample definitions, answer `include_examples=false` when you create the repository: no `definitions/` tree is rendered.
 

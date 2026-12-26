@@ -11,7 +11,7 @@
     },
     "IntegrationTransport": {
       "additionalProperties": false,
-      "description": "How a client reaches an integration.\n\nA `stdio` transport sets `command` and neither `url` nor `query_params`; an\n`http` transport sets `url` and no `command`. `query_params` are unencoded:\na client percent-encodes them and appends them to `url`.",
+      "description": "How a client reaches an integration.\n\nA `stdio` transport sets `command` and neither `url` nor `query_params`; an\n`http` transport sets `url` and no `command`. `query_params` are unencoded:\na client percent-encodes them and appends them to `url`.\n\nA `stdio` transport may set `image`, the container image that holds\n`command`, as a registry host and path without a port, tag or digest. An\n`http` transport does not set it. The name is a claim: it does not prove what\nthe image holds.",
       "oneOf": [
         {
           "properties": {
@@ -38,6 +38,9 @@
         {
           "properties": {
             "command": {
+              "type": "null"
+            },
+            "image": {
               "type": "null"
             },
             "kind": {
@@ -80,6 +83,20 @@
           ],
           "default": null,
           "title": "Command"
+        },
+        "image": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/[a-z0-9]+(?:(?:\\.|_|__|-+)[a-z0-9]+)*)+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image"
         },
         "kind": {
           "$ref": "#/$defs/TransportKind"
@@ -164,6 +181,9 @@
       "type": "integer"
     },
     "slug": {
+      "not": {
+        "pattern": "^platform$"
+      },
       "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
       "title": "Slug",
       "type": "string"

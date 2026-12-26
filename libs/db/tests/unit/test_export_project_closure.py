@@ -74,7 +74,7 @@ def _seed(env: DbEnv) -> RecordsInfo:
             slug="beta-agent",
             name="Beta agent",
             logical_model_id=info.definitions.definitions["code-writer"],
-            default_tool_scope={"tools": ["read"]},
+            default_tool_scope={"tools": ["gh-http/read@1"]},
         )
         session.add_all([block, agent])
         session.flush()

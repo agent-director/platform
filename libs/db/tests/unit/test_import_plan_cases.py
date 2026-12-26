@@ -327,8 +327,22 @@ def test_credential_shaped_text_is_refused_only_where_the_write_path_scans(
         )
         == f"integrations[2]: {refused}"
     )
+    # The same reference with a harmless tool name is accepted, so the scan refuses
+    # the token and not the shape of the reference.
     assert (
-        with_("agents", 0, lambda r: r.update(default_tool_scope={"tools": [token]}))
+        with_(
+            "agents",
+            0,
+            lambda r: r.update(default_tool_scope={"tools": ["x/harmless@1"]}),
+        )
+        == "accepted"
+    )
+    assert (
+        with_(
+            "agents",
+            0,
+            lambda r: r.update(default_tool_scope={"tools": [f"x/{token}@1"]}),
+        )
         == f"agents[0]: {refused}"
     )
     assert (
@@ -354,6 +368,16 @@ def test_credential_shaped_text_is_refused_only_where_the_write_path_scans(
             lambda r: r["deployments"][1].update(extra_body={"k": token}),
         )
         == "accepted"
+    )
+
+
+def test_a_bundle_integration_cannot_use_the_reserved_slug(exported: Any) -> None:
+    full, _signer, _source, _target = exported
+    changed = copy.deepcopy(_rows(full)["integrations"])
+    changed[0]["slug"] = "platform"
+    assert _verdict("integrations", changed) == (
+        "integrations[0]: slug: the value was rejected by a validation rule "
+        "(value_error)"
     )
 
 
@@ -1021,6 +1045,7 @@ def test_the_audit_view_keeps_only_the_transport_kind_in_clear() -> None:
         "kind": "http",
         "url": "https://integration.example/mcp",
         "command": ["serve", TOKEN],
+        "image": "registry.example/private/tool",
         "query_params": {"key": TOKEN},
     }
     entry: dict[str, Any] = {
@@ -1030,10 +1055,11 @@ def test_the_audit_view_keeps_only_the_transport_kind_in_clear() -> None:
     (shown,) = audit_view([entry])
     assert shown["target"]["transport"] == {"kind": "http"} | {
         f"{name}_sha256": _canonical_sha256(transport[name])
-        for name in ("url", "command", "query_params")
+        for name in ("url", "command", "image", "query_params")
     }
     assert TOKEN not in json.dumps(shown)
     assert "integration.example" not in json.dumps(shown)
+    assert "registry.example" not in json.dumps(shown)
 
 
 # --- Every granting kind is locked --------------------------------------------------

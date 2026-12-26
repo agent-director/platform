@@ -55,13 +55,21 @@ from contracts import (
     LogicalModelDefinition,
     ModelDeployment,
     RequiresManifest,
+    ToolRefParts,
     TransportKind,
     VariantDefinition,
     WorkflowDefinition,
     WorkflowEdge,
     WorkflowNodeKind,
     is_forbidden_key,
+    parse_tool_ref,
     scan_secret_values,
+)
+from contracts.definitions import (
+    BUILTIN_TOOL_SOURCE,
+    MAX_IMAGE_REPOSITORY,
+    TOOL_REF_PATTERN,
+    ToolRef,
 )
 
 # Secret-shaped strings, built at runtime
@@ -151,7 +159,7 @@ SAMPLES: dict[str, Callable[[], dict[str, Any]]] = {
         "slug": "reviewer",
         "name": "Reviewer",
         "logical_model": "default-model",
-        "default_tool_scope": {"tools": ["read"]},
+        "default_tool_scope": {"tools": ["toolkit-fs/read@1"]},
         "instruction_profiles": [{"profile": "identity-core", "priority": 1}],
         "variants": ["terse"],
     },
@@ -1553,11 +1561,6 @@ TEXT_FIELDS: dict[str, tuple[type[BaseModel], Callable[[str], dict[str, Any]], i
         lambda text: _model_with(upstream_model=text),
         256,
     ),
-    "tools": (
-        AuthoredAgent,
-        lambda text: {**SAMPLES["agents"](), "default_tool_scope": {"tools": [text]}},
-        256,
-    ),
     "workspace_mode": (AuthoredBlock, lambda text: _block(workspace_mode=text), 256),
     "required_inputs": (AuthoredBlock, _with_required_input, 256),
     "condition": (AuthoredWorkflow, _with_condition, 4096),
@@ -1704,11 +1707,344 @@ def test_the_transport_model_needs_a_command_element() -> None:
         IntegrationTransport.model_validate({"kind": "stdio", "command": []})
 
 
+# Tool references
+
+_ID_BODY = "a" + "b1" * 11 + "c"
+
+ACCEPTED_TOOL_REFS = {
+    "toolkit-core-fs/read_file@1": ("toolkit-core-fs", "read_file", 1),
+    "platform/run_bash@1": ("platform", "run_bash", 1),
+    "x/admin.tools-list_2@12": ("x", "admin.tools-list_2", 12),
+    "a/b@999999": ("a", "b", 999999),
+    f"{'a' * 63}/b@1": ("a" * 63, "b", 1),
+    f"a/{'t' * 128}@1": ("a", "t" * 128, 1),
+    "0a-b/T.o_o-l@10": ("0a-b", "T.o_o-l", 10),
+}
+
+REFUSED_TOOL_REFS = {
+    "bare name": "read_file",
+    "no major": "toolkit-core-fs/read_file",
+    "major 0": "toolkit-core-fs/read_file@0",
+    "leading zero": "toolkit-core-fs/read_file@01",
+    "dotted major": "toolkit-core-fs/read_file@1.2",
+    "major of 7 digits": "toolkit-core-fs/read_file@1000000",
+    "negative major": "toolkit-core-fs/read_file@-1",
+    "empty major": "toolkit-core-fs/read_file@",
+    "empty integration": "/read_file@1",
+    "empty tool": "toolkit-core-fs/@1",
+    "two slashes": "a/b/c@1",
+    "two at signs": "a/b@1@2",
+    "tool name over 128": f"a/{'t' * 129}@1",
+    "integration over 63": f"{'a' * 64}/b@1",
+    "space in tool": "a/b c@1",
+    "leading space": " a/b@1",
+    "trailing space": "a/b@1 ",
+    "non-ASCII letter": "a/bé@1",
+    "non-ASCII digit": "a/b@١",
+    "final newline": "a/b@1\n",
+    "upper-case integration": "A/b@1",
+    "leading hyphen integration": "-a/b@1",
+    "underscore in integration": "a_b/c@1",
+    "empty": "",
+}
+
+
+def test_the_tool_reference_samples_do_not_overlap() -> None:
+    assert len(REFUSED_TOOL_REFS) == len(set(REFUSED_TOOL_REFS.values()))
+    assert not set(ACCEPTED_TOOL_REFS) & set(REFUSED_TOOL_REFS.values())
+
+
+@pytest.mark.parametrize(("ref", "parts"), sorted(ACCEPTED_TOOL_REFS.items()))
+def test_parse_tool_ref_splits_an_accepted_reference(
+    ref: str, parts: tuple[str, str, int]
+) -> None:
+    parsed = parse_tool_ref(ref)
+    assert isinstance(parsed, ToolRefParts)
+    assert (parsed.source, parsed.tool, parsed.major) == parts
+    assert tuple(parsed) == parts
+
+
+@pytest.mark.parametrize("reason", sorted(REFUSED_TOOL_REFS))
+def test_parse_tool_ref_refuses_a_malformed_reference(reason: str) -> None:
+    with pytest.raises(ValueError, match="must be <integration>/<tool>@<major"):
+        parse_tool_ref(REFUSED_TOOL_REFS[reason])
+
+
+@pytest.mark.parametrize(
+    "ref", [*sorted(ACCEPTED_TOOL_REFS), *sorted(REFUSED_TOOL_REFS.values())]
+)
+def test_the_tool_reference_type_and_the_parser_agree(ref: str) -> None:
+    accepted = ref in ACCEPTED_TOOL_REFS
+    adapter = TypeAdapter(ToolRef)
+    if accepted:
+        assert adapter.validate_python(ref) == ref
+        assert re.fullmatch(TOOL_REF_PATTERN, ref)
+    else:
+        with pytest.raises(
+            ValidationError, match="must be <integration>/<tool>@<major"
+        ):
+            adapter.validate_python(ref)
+        assert re.fullmatch(TOOL_REF_PATTERN, ref) is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    sorted(
+        {
+            *contracts.uids.FIRST_PARTY_PREFIXES.values(),
+            *contracts.uids.EXTERNAL_PROXY_PREFIXES.values(),
+        }
+    ),
+)
+def test_a_tool_reference_refuses_an_integration_shaped_like_a_registered_id(
+    prefix: str,
+) -> None:
+    ref = f"{prefix}-{_ID_BODY}/read@1"
+    with pytest.raises(ValueError, match="must not be an id"):
+        parse_tool_ref(ref)
+    with pytest.raises(ValidationError, match="must not be an id"):
+        TypeAdapter(ToolRef).validate_python(ref)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "user-abc/read@1",
+        "my-project/read@1",
+        "agent-" + _ID_BODY[:23] + "/read@1",
+        "agent-" + _ID_BODY + "x/read@1",
+        "agent-1" + _ID_BODY[1:] + "/read@1",
+        "unknown-" + _ID_BODY + "/read@1",
+        "xuser-" + _ID_BODY + "/read@1",
+        f"read/agent-{_ID_BODY}@1",
+    ],
+)
+def test_a_tool_reference_accepts_a_source_that_is_not_an_id(ref: str) -> None:
+    assert TypeAdapter(ToolRef).validate_python(ref) == ref
+    assert parse_tool_ref(ref).major == 1
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "Zq9marker",
+        "zq9marker/read",
+        "zq9marker/read@0",
+        "zq9marker/" + "t" * 129 + "@1",
+        "zq9marker/read@1\n",
+        f"agent-{_ID_BODY}/zq9marker@1",
+    ],
+)
+def test_the_parser_messages_are_fixed_text_that_never_echo_the_input(
+    ref: str,
+) -> None:
+    with pytest.raises(ValueError) as info:
+        parse_tool_ref(ref)
+    assert "zq9marker" not in str(info.value).lower()
+    assert _ID_BODY not in str(info.value)
+    with pytest.raises(ValidationError) as typed:
+        TypeAdapter(ToolRef).validate_python(ref)
+    shown = [e["msg"] for e in typed.value.errors(include_input=False)]
+    assert not [m for m in shown if "zq9marker" in m.lower() or _ID_BODY in m]
+
+
+def test_a_tool_scope_accepts_references_and_the_empty_list() -> None:
+    refs = ["toolkit-core-fs/read_file@1", "platform/run_bash@1"]
+    agent = SAMPLES["agents"]()
+    scoped = AuthoredAgent.model_validate(
+        {**agent, "default_tool_scope": {"tools": refs}}
+    )
+    assert scoped.default_tool_scope.tools == refs
+    empty = AuthoredAgent.model_validate({**agent, "default_tool_scope": {"tools": []}})
+    assert empty.default_tool_scope.tools == []
+
+
+def test_a_tool_scope_refuses_a_malformed_reference_and_names_its_place() -> None:
+    data = {
+        **SAMPLES["agents"](),
+        "default_tool_scope": {"tools": ["a/b@1", "read_file"]},
+    }
+    with pytest.raises(ValidationError, match="default_tool_scope.tools.1"):
+        AuthoredAgent.model_validate(data)
+
+
+def test_a_tool_scope_refuses_a_repeated_reference_and_allows_two_majors() -> None:
+    def tools(*refs: str) -> dict[str, Any]:
+        return {**SAMPLES["agents"](), "default_tool_scope": {"tools": list(refs)}}
+
+    with pytest.raises(ValidationError, match="item 2 repeats an earlier item"):
+        AuthoredAgent.model_validate(tools("a/b@1", "a/c@1", "a/b@1"))
+    both = AuthoredAgent.model_validate(tools("a/b@1", "a/b@2", "c/b@1"))
+    assert both.default_tool_scope.tools == ["a/b@1", "a/b@2", "c/b@1"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        set(SECRET_FACTORIES)
+        - {"pem"}  # a header holds spaces, which a tool name cannot
+    ),
+)
+def test_a_secret_inside_a_valid_reference_is_refused_by_the_scan(name: str) -> None:
+    secret = SECRET_FACTORIES[name]()
+    ref = f"toolkit-fs/{secret}@1"
+    assert TypeAdapter(ToolRef).validate_python(ref) == ref
+    data = {**SAMPLES["agents"](), "default_tool_scope": {"tools": [ref]}}
+    with pytest.raises(
+        ValidationError, match=r"secret-shaped value at default_tool"
+    ) as e:
+        AuthoredAgent.model_validate(data)
+    _assert_no_secret(e.value, secret)
+
+
+# Integration image
+
+IMAGE = "ghcr.io/agent-director/toolkit-core-mcp"
+
+
+def _image_transport(image: object) -> dict[str, Any]:
+    return {"kind": "stdio", "command": ["server"], "image": image}
+
+
+ACCEPTED_IMAGES = [
+    IMAGE,
+    "registry.example.com/a/b/c",
+    "a.b/c",
+    "ghcr.io/a--b/c",
+    "ghcr.io/a__b/c.d_e-f",
+    "ghcr.io/octo_acme/x",
+    "r1.example-host.io/" + "a" * 20,
+    "ghcr.io/" + "a" * (255 - len("ghcr.io/")),
+]
+
+REFUSED_IMAGES = {
+    "tag": "ghcr.io/agent-director/toolkit-core-mcp:1.0",
+    "latest tag": "ghcr.io/agent-director/toolkit-core-mcp:latest",
+    "digest": "ghcr.io/agent-director/toolkit-core-mcp@sha256:" + "0" * 64,
+    "tag and digest": "ghcr.io/a/b:1@sha256:" + "0" * 64,
+    "port": "ghcr.io:443/agent-director/toolkit-core-mcp",
+    "upper-case path": "ghcr.io/Agent-Director/toolkit-core-mcp",
+    "upper-case host": "GHCR.io/agent-director/toolkit-core-mcp",
+    "scheme": "https://ghcr.io/agent-director/toolkit-core-mcp",
+    "no registry host": "agent-director/toolkit-core-mcp",
+    "host without a dot": "localhost/toolkit-core-mcp",
+    "bare name": "toolkit-core-mcp",
+    "host only": "ghcr.io",
+    "host and slash": "ghcr.io/",
+    "empty path part": "ghcr.io//b",
+    "trailing slash": "ghcr.io/a/b/",
+    "leading slash": "/ghcr.io/a/b",
+    "empty": "",
+    "space": "ghcr.io/a/b c",
+    "final newline": "ghcr.io/a/b\n",
+    "non-ASCII letter": "ghcr.io/a/bé",
+    "over 255": "ghcr.io/" + "a" * (256 - len("ghcr.io/")),
+    "host label ends with a hyphen": "ghcr-.io/a/b",
+    "empty host label": "ghcr..io/a/b",
+    "owner ends with a dot": "ghcr.io/a./b",
+    "owner ends with an underscore": "ghcr.io/a_/b",
+    "owner ends with a hyphen": "ghcr.io/a-/b",
+    "owner starts with an underscore": "ghcr.io/_a/b",
+    "two dots in a row": "ghcr.io/a..b/c",
+    "three underscores in a row": "ghcr.io/a___b/c",
+    "underscore then dot": "ghcr.io/a_.b/c",
+    "dot then hyphen": "ghcr.io/a.-b/c",
+    "hyphen then underscore": "ghcr.io/a-_b/c",
+}
+
+
+def test_the_image_samples_sit_on_both_sides_of_the_length_limit() -> None:
+    assert MAX_IMAGE_REPOSITORY == 255
+    assert [len(i) for i in ACCEPTED_IMAGES][-1] == 255
+    assert len(REFUSED_IMAGES["over 255"]) == 256
+
+
+@pytest.mark.parametrize("image", ACCEPTED_IMAGES)
+def test_a_stdio_transport_accepts_an_image_repository(image: str) -> None:
+    assert IntegrationTransport.model_validate(_image_transport(image)).image == image
+
+
+@pytest.mark.parametrize("reason", sorted(REFUSED_IMAGES))
+def test_a_stdio_transport_refuses_a_malformed_image(reason: str) -> None:
+    said = (
+        "at most 255 characters"
+        if reason == "over 255"
+        else "must be an image name with a registry host, without a port, tag or digest"
+    )
+    with pytest.raises(ValidationError, match=said):
+        IntegrationTransport.model_validate(_image_transport(REFUSED_IMAGES[reason]))
+
+
+def test_the_image_is_optional_for_stdio_and_defaults_to_none() -> None:
+    stdio = {"kind": "stdio", "command": ["server"]}
+    assert IntegrationTransport.model_validate(stdio).image is None
+    assert IntegrationTransport.model_validate({**stdio, "image": None}).image is None
+    assert IntegrationTransport.model_validate(stdio).model_dump()["image"] is None
+
+
+def test_an_http_transport_refuses_an_image_and_accepts_none() -> None:
+    http = {"kind": "http", "url": "https://h/mcp"}
+    assert _messages(IntegrationTransport, {**http, "image": IMAGE}) == [
+        "Value error, an http transport does not set image"
+    ]
+    assert IntegrationTransport.model_validate({**http, "image": None}).image is None
+
+
+def test_an_authored_integration_carries_the_image() -> None:
+    data = SAMPLES["integrations"]() | {"transport": _image_transport(IMAGE)}
+    assert AuthoredIntegration.model_validate(data).transport.image == IMAGE
+
+
+def test_a_secret_in_an_image_is_still_refused() -> None:
+    secret = _github_token()
+    with pytest.raises(ValidationError, match="secret-shaped value at transport"):
+        AuthoredIntegration.model_validate(
+            SAMPLES["integrations"]()
+            | {"transport": _image_transport(f"ghcr.io/{secret}/x")}
+        )
+
+
+# The reserved integration slug
+
+
+def test_an_integration_definition_refuses_the_slug_platform() -> None:
+    data = {**SAMPLES["integrations"](), "slug": BUILTIN_TOOL_SOURCE}
+    with pytest.raises(ValidationError, match="reserved"):
+        AuthoredIntegration.model_validate(data)
+    with pytest.raises(ValidationError, match="reserved"):
+        IntegrationDefinition.model_validate(_bare(data))
+
+
+@pytest.mark.parametrize("slug", ["platform-x", "x-platform", "platforms"])
+def test_only_the_exact_slug_platform_is_reserved(slug: str) -> None:
+    data = {**SAMPLES["integrations"](), "slug": slug}
+    assert AuthoredIntegration.model_validate(data).slug == slug
+
+
+@pytest.mark.parametrize("kind", sorted(set(KIND_NAMES) - {"integrations"}))
+def test_the_slug_platform_stays_allowed_for_the_other_kinds(kind: str) -> None:
+    data = {**SAMPLES[kind](), "slug": BUILTIN_TOOL_SOURCE}
+    model = DEFINITION_KINDS[kind].model_validate(data)
+    assert cast("DefinitionBase", model).slug == "platform"
+
+
+def test_requires_manifest_refuses_platform_as_an_integration() -> None:
+    def manifest(**kinds: list[str]) -> dict[str, Any]:
+        return {"schema_version": 1, "requires": kinds}
+
+    with pytest.raises(ValidationError, match="reserved") as info:
+        RequiresManifest.model_validate(manifest(integrations=["a", "platform"]))
+    assert [e["loc"] for e in info.value.errors()] == [("requires",)]
+    assert RequiresManifest.model_validate(manifest(integrations=["platform-x"]))
+    assert RequiresManifest.model_validate(manifest(integrations=[]))
+    for kind in ("agents", "variants", "logical_models"):
+        assert RequiresManifest.model_validate(manifest(**{kind: ["platform"]}))
+
+
 # Required text must hold something
 
 
 def _required_text_cases() -> list[tuple[type[BaseModel], dict[str, Any]]]:
-    agent = SAMPLES["agents"]()
     return [
         (
             AuthoredLogicalModel,
@@ -1721,8 +2057,6 @@ def _required_text_cases() -> list[tuple[type[BaseModel], dict[str, Any]]]:
                 "deployments": [_deployment(upstream_model="\n")],
             },
         ),
-        (AuthoredAgent, {**agent, "default_tool_scope": {"tools": ["read", ""]}}),
-        (AuthoredAgent, {**agent, "default_tool_scope": {"tools": ["\t"]}}),
         (
             AuthoredInstructionProfile,
             {**SAMPLES["instruction_profiles"](), "body": " \n"},
@@ -2269,9 +2603,6 @@ def test_every_authored_model_rejects_boolean_schema_version(kind: str) -> None:
         DEFINITION_KINDS[kind].model_validate(
             {**SAMPLES[kind](), "schema_version": True}
         )
-
-
-_ID_BODY = "a" + "b1" * 11 + "c"
 
 
 @pytest.mark.parametrize(

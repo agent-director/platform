@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 import yaml
 
+from contracts.definitions import IMAGE_REPOSITORY_PATTERN
+
 ROOT = Path(__file__).absolute().parents[2]
 TEMPLATE = ROOT / "tools/toolkit-template/template"
 PYPROJECT_TEMPLATE = TEMPLATE / "pyproject.toml.jinja"
@@ -920,3 +922,59 @@ def test_the_driver_documents_the_policy_in_its_header() -> None:
     header = KIND_DRIVER.read_text().split("set -euo pipefail")[0]
     assert "IMAGE_POLICY_VALUES" in header
     assert "image-policy-values.yaml" in header
+
+
+# ---------------------------------------------------------------------------
+# The sample integration writes the image_registry answer into `transport.image`,
+# so the answer must give a name that the contracts accept.
+# ---------------------------------------------------------------------------
+
+
+def registry_pattern() -> re.Pattern[str]:
+    """The pattern of the image_registry validator, as a Python pattern."""
+    questions = yaml.safe_load(COPIER_CONFIG.read_text())
+    validator = questions["image_registry"]["validator"]
+    match = re.search(r"regex_search\(('[^']*')\)", validator)
+    assert match, "the image_registry validator in copier.yml has no regex_search"
+    return re.compile(ast.literal_eval(match.group(1)))
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        "ghcr.io/example",
+        "ghcr.io/a--b",
+        "ghcr.io/a__b",
+        "ghcr.io/a.b",
+        "ghcr.io/octo_acme",
+    ],
+)
+def test_an_accepted_registry_gives_a_valid_image_name(registry: str) -> None:
+    assert registry_pattern().search(registry)
+    image = f"{registry}/{'a' * 50}-mcp"
+    assert re.fullmatch(IMAGE_REPOSITORY_PATTERN, image)
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        "ghcr.io/a-",
+        "ghcr.io/a.",
+        "ghcr.io/a_",
+        "ghcr.io/a..b",
+        "ghcr.io/a_.b",
+        "ghcr.io/a___b",
+        "ghcr.io/a_-b",
+        "ghcr.io/example\n",
+        "docker.io/library",
+    ],
+)
+def test_a_refused_registry_is_not_accepted(registry: str) -> None:
+    assert registry_pattern().search(registry) is None
+
+
+def test_the_samples_name_the_tool_and_the_image() -> None:
+    agent = (TEMPLATE / "definitions/agents/example.yaml.jinja").read_text()
+    integration = (TEMPLATE / "definitions/integrations/example.yaml.jinja").read_text()
+    assert "- {{ project_slug }}-mcp/echo@1" in agent
+    assert "image: {{ image_registry }}/{{ project_slug }}-mcp" in integration

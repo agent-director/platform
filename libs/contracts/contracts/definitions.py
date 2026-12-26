@@ -16,7 +16,7 @@ import math
 import re
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
-from typing import Annotated, Any, ClassVar, Literal, Self, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Self, TypeVar
 
 from pydantic import (
     AfterValidator,
@@ -28,6 +28,7 @@ from pydantic import (
     ModelWrapValidatorHandler,
     StringConstraints,
     WithJsonSchema,
+    field_validator,
     model_validator,
 )
 
@@ -337,7 +338,95 @@ Name = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=256)]
 """1 to 256 characters, at least one of them not a space, tab or line break."""
 
 BUILTIN_TOOL_SOURCE = "platform"
-"""The name kept for the tools the platform provides."""
+"""The name kept for the tools the platform provides.
+
+It stands in place of the integration in a tool reference.
+"""
+
+TOOL_NAME_PATTERN = r"[A-Za-z0-9_.-]{1,128}"
+"""The tool part of a tool reference. It is not anchored."""
+
+TOOL_REF_PATTERN = rf"^[a-z0-9][a-z0-9-]{{0,62}}/{TOOL_NAME_PATTERN}@[1-9][0-9]{{0,5}}$"
+"""The shape of a tool reference, ``<integration>/<tool>@<major version>``.
+
+The pattern is anchored. A Python caller uses ``re.fullmatch``, because ``$`` also
+matches before a final newline. ``parse_tool_ref`` is the only parser.
+"""
+
+# The same form as REPOSITORY in tools/scripts/image_inventory.py: no port, tag
+# or digest.
+IMAGE_REPOSITORY_PATTERN = (
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+    r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
+)
+"""The shape of a container image name without a tag or digest.
+
+The pattern is anchored. A Python caller uses ``re.fullmatch``, because ``$`` also
+matches before a final newline.
+"""
+
+MAX_IMAGE_REPOSITORY = 255
+
+
+def _check_image_repository(value: str) -> str:
+    if len(value) > MAX_IMAGE_REPOSITORY:
+        raise ValueError(f"must be at most {MAX_IMAGE_REPOSITORY} characters")
+    if re.fullmatch(IMAGE_REPOSITORY_PATTERN, value) is None:
+        raise ValueError(
+            "must be an image name with a registry host, without a port, tag or digest"
+        )
+    return value
+
+
+_ImageRepository = Annotated[
+    str,
+    AfterValidator(_check_image_repository),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "pattern": IMAGE_REPOSITORY_PATTERN,
+            "maxLength": MAX_IMAGE_REPOSITORY,
+        }
+    ),
+]
+
+
+class ToolRefParts(NamedTuple):
+    """A tool reference split into its three parts."""
+
+    source: str
+    tool: str
+    major: int
+
+
+def parse_tool_ref(ref: str) -> ToolRefParts:
+    """Split ``<integration>/<tool>@<major version>`` into its parts.
+
+    Raises ValueError, with a message that does not repeat the reference, when
+    the shape is wrong or the integration part looks like a registered id.
+    """
+    if re.fullmatch(TOOL_REF_PATTERN, ref) is None:
+        raise ValueError(
+            "must be <integration>/<tool>@<major version>, for example github/read_file@1"
+        )
+    source, _, rest = ref.partition("/")
+    tool, _, major = rest.rpartition("@")
+    if is_registered_id(source):
+        raise ValueError("the integration of a tool reference must not be an id")
+    return ToolRefParts(source, tool, int(major))
+
+
+def _check_tool_ref(value: str) -> str:
+    parse_tool_ref(value)
+    return value
+
+
+ToolRef = Annotated[
+    str,
+    AfterValidator(_check_tool_ref),
+    WithJsonSchema({"type": "string", "pattern": TOOL_REF_PATTERN}),
+]
+"""A reference to a tool, ``<integration>/<tool>@<major version>``."""
 
 _CREDENTIAL_PARAMS = frozenset({"code", "key", "sig", "signature", "subscriptionkey"})
 _CREDENTIAL_PARAM_SUFFIXES = ("_sig", "_signature", "_subscription_key")
@@ -430,6 +519,11 @@ _UniqueNames = Annotated[
     AfterValidator(_require_unique),
     Field(json_schema_extra={"uniqueItems": True}),
 ]
+_UniqueToolRefs = Annotated[
+    list[ToolRef],
+    AfterValidator(_require_unique),
+    Field(json_schema_extra={"uniqueItems": True}),
+]
 
 
 def _reject_builtin_source(value: str) -> str:
@@ -440,7 +534,8 @@ def _reject_builtin_source(value: str) -> str:
     return value
 
 
-_RequirementName = Annotated[
+# The slug of an integration, and the name of a block's requirement.
+_UnreservedSlug = Annotated[
     Slug,
     AfterValidator(_reject_builtin_source),
     Field(json_schema_extra={"not": {"pattern": f"^{BUILTIN_TOOL_SOURCE}$"}}),
@@ -494,6 +589,11 @@ class IntegrationTransport(DefinitionModel):
     A `stdio` transport sets `command` and neither `url` nor `query_params`; an
     `http` transport sets `url` and no `command`. `query_params` are unencoded:
     a client percent-encodes them and appends them to `url`.
+
+    A `stdio` transport may set `image`, the container image that holds
+    `command`, as a registry host and path without a port, tag or digest. An
+    `http` transport does not set it. The name is a claim: it does not prove what
+    the image holds.
     """
 
     model_config = ConfigDict(
@@ -506,13 +606,14 @@ class IntegrationTransport(DefinitionModel):
                     "url",
                     query_params={"maxProperties": 0},
                 ),
-                _branch("kind", "http", "url", "command"),
+                _branch("kind", "http", "url", "command", image={"type": "null"}),
             ]
         }
     )
 
     kind: TransportKind = Field(strict=False)
     command: _Command | None = None
+    image: _ImageRepository | None = None
     url: EndpointUrlStr | None = None
     query_params: _QueryParams = {}
 
@@ -523,8 +624,11 @@ class IntegrationTransport(DefinitionModel):
                 raise ValueError("a stdio transport sets command and not url")
             if self.query_params:
                 raise ValueError("a stdio transport does not set query_params")
-        elif self.url is None or self.command is not None:
-            raise ValueError("an http transport sets url and not command")
+        else:
+            if self.url is None or self.command is not None:
+                raise ValueError("an http transport sets url and not command")
+            if self.image is not None:
+                raise ValueError("an http transport does not set image")
         return self
 
 
@@ -550,7 +654,7 @@ class IntegrationRequirement(DefinitionModel):
     something outside the workspace.
     """
 
-    name: _RequirementName
+    name: _UnreservedSlug
     integration: Slug
     access: IntegrationAccess = Field(default=IntegrationAccess.read, strict=False)
 
@@ -577,7 +681,7 @@ _IntegrationRequirements = Annotated[
             IntegrationRequirement,
             BeforeValidator(
                 _expand_requirement,
-                json_schema_input_type=_RequirementName | IntegrationRequirement,
+                json_schema_input_type=_UnreservedSlug | IntegrationRequirement,
             ),
         ]
     ],
@@ -587,9 +691,12 @@ _IntegrationRequirements = Annotated[
 
 
 class ToolScope(DefinitionModel):
-    """The tools an agent may call."""
+    """The tools an agent may call, each as `<integration>/<tool>@<major version>`.
 
-    tools: list[Name]
+    `platform/<tool>@<major version>` names a tool the platform provides.
+    """
+
+    tools: _UniqueToolRefs
 
 
 class ModelDeployment(DefinitionModel):
@@ -687,8 +794,12 @@ class DefinitionBase(DefinitionModel):
 
 
 class IntegrationDefinition(DefinitionBase):
-    """A tool server that blocks can require."""
+    """A tool server that blocks can require.
 
+    The slug `platform` is reserved for the tools the platform provides.
+    """
+
+    slug: _UnreservedSlug
     kind: IntegrationKind = Field(strict=False)
     transport: IntegrationTransport
 
@@ -814,6 +925,18 @@ class RequiresManifest(DefinitionModel):
 
     schema_version: _SchemaVersion
     requires: dict[KindName, list[Slug]]
+
+    @field_validator("requires")
+    @classmethod
+    def _no_builtin_integration(
+        cls, value: dict[KindName, list[str]]
+    ) -> dict[KindName, list[str]]:
+        if BUILTIN_TOOL_SOURCE in value.get("integrations", []):
+            raise ValueError(
+                f"integrations/{BUILTIN_TOOL_SOURCE} is reserved for tools the "
+                "platform provides and needs no declaration"
+            )
+        return value
 
 
 # Authoring files

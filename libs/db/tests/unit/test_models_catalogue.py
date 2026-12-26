@@ -2310,6 +2310,7 @@ def test_each_validator_rejects_secret_keys_and_userinfo_and_accepts_its_shape()
     assert validate_row(Integration, {"transport": GOOD_TRANSPORT})["transport"] == {
         "kind": "http",
         "command": None,
+        "image": None,
         "url": "https://h/",
         "query_params": {},
     }
@@ -2322,7 +2323,6 @@ def test_each_validator_rejects_secret_keys_and_userinfo_and_accepts_its_shape()
         (Block, "contract", {**GOOD_CONTRACT, "headers": {"a": "b"}}),
         (Block, "contract", {"inputs": {"u": userinfo}, "outputs": EMPTY_OBJECT}),
         (Agent, "default_tool_scope", {"tools": NO_ITEMS, "api_key": "x"}),
-        (Agent, "default_tool_scope", {"tools": [userinfo]}),
         (WorkflowNode, "parameter_overrides", {"api_key": "x"}),
         (WorkflowNode, "parameter_overrides", {"headers": {"a": "b"}}),
         (WorkflowNode, "parameter_overrides", {"u": userinfo}),
@@ -2336,7 +2336,11 @@ def test_each_validator_rejects_secret_keys_and_userinfo_and_accepts_its_shape()
             "contract",
             {"inputs": {"api_key": {"type": "string"}}, "outputs": EMPTY_OBJECT},
         ),
-        (Agent, "default_tool_scope", {"tools": ["read", "write"]}),
+        (
+            Agent,
+            "default_tool_scope",
+            {"tools": ["gh-http/read@1", "platform/run_bash@1"]},
+        ),
         (WorkflowNode, "parameter_overrides", {"node_key": "x", "n": 1.5}),
     ):
         assert _rejected(model, {column: good}) is None
@@ -2383,6 +2387,35 @@ def test_a_stdio_transport_with_query_params_is_rejected() -> None:
     )
 
 
+def test_a_stdio_transport_keeps_its_image_and_an_image_is_checked() -> None:
+    stdio = {"kind": "stdio", "command": ["x"]}
+    canonical = validate_row(
+        Integration, {"transport": {**stdio, "image": "ghcr.io/example/tool"}}
+    )
+    assert canonical["transport"] == {
+        "kind": "stdio",
+        "command": ["x"],
+        "image": "ghcr.io/example/tool",
+        "url": None,
+        "query_params": {},
+    }
+    for bad in (
+        {**GOOD_TRANSPORT, "image": "ghcr.io/example/tool"},
+        {**stdio, "image": "ghcr.io/example/tool:1"},
+    ):
+        failure = _rejected(Integration, {"transport": bad})
+        assert failure is not None
+        assert failure.column == "transport"
+
+
+def test_the_slug_platform_is_refused_for_an_integration_only() -> None:
+    failure = _rejected(Integration, {"slug": "platform"})
+    assert failure is not None
+    assert failure.column == "slug"
+    assert _rejected(Integration, {"slug": "platform-tools"}) is None
+    assert _rejected(Variant, {"slug": "platform"}) is None
+
+
 def test_secret_shaped_values_are_scanned_only_where_the_contract_says() -> None:
     token = "ghp_" + "a" * 36
     # The three contracts value objects scan their values.
@@ -2390,7 +2423,15 @@ def test_secret_shaped_values_are_scanned_only_where_the_contract_says() -> None
         Integration, {"transport": {"kind": "stdio", "command": ["run", token]}}
     )
     assert _rejected(Block, {"contract": {"inputs": {"a": token}, "outputs": {}}})
-    assert _rejected(Agent, {"default_tool_scope": {"tools": [token]}})
+    # The token sits in a valid reference, so the scan refuses it and not the shape:
+    # a shape failure names the list item, the scan names the whole column.
+    assert _rejected(Agent, {"default_tool_scope": {"tools": ["x/harmless@1"]}}) is None
+    failure = _rejected(Agent, {"default_tool_scope": {"tools": [f"x/{token}@1"]}})
+    assert failure is not None
+    assert failure.location == ""
+    shape = _rejected(Agent, {"default_tool_scope": {"tools": ["harmless"]}})
+    assert shape is not None
+    assert shape.location == "tools[0]"
     # Free-form columns and plain text do not.
     assert _rejected(WorkflowNode, {"parameter_overrides": {"a": token}}) is None
     assert (
@@ -2666,6 +2707,7 @@ def test_an_orm_write_stores_the_canonical_json(world: World) -> None:
             assert integration.transport == {
                 "kind": "http",
                 "command": None,
+                "image": None,
                 "url": "https://h/",
                 "query_params": {},
             }
@@ -3428,11 +3470,12 @@ def test_the_row_schema_is_the_only_gate_inside_the_deployment_json(
         assert _rejected(ModelDeployment, {**row}) is not None
 
 
-def test_tool_names_and_the_first_command_element_must_not_be_blank() -> None:
-    for tools in (["", "a"], [" \t"], ["ok", "\n"]):
+def test_tool_references_and_the_first_command_element_are_checked_on_write() -> None:
+    for tools in ([""], ["read"], ["x/read"], ["x/read@0"], ["x/read@1", "x/read@1"]):
         assert _rejected(Agent, {"default_tool_scope": {"tools": tools}}) is not None
     assert _rejected(Agent, {"default_tool_scope": {"tools": []}}) is None
-    assert _rejected(Agent, {"default_tool_scope": {"tools": ["a", " b "]}}) is None
+    accepted = {"default_tool_scope": {"tools": ["x/read@1", "platform/run_bash@1"]}}
+    assert _rejected(Agent, accepted) is None
     for command in ([""], [" "], ["\t", "x"]):
         failure = _rejected(
             Integration, {"transport": {"kind": "stdio", "command": command}}

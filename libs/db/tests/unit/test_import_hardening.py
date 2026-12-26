@@ -594,13 +594,20 @@ def _hash_after(
     return before, _run(target, bundle, signer).role_grants_sha256
 
 
-def test_a_changed_integration_command_changes_the_hash(
-    pair: Any, tmp_path: Path
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("command", ["python", "-m", "other"]),
+        ("image", "ghcr.io/example/other"),
+    ],
+)
+def test_a_changed_integration_command_or_image_changes_the_hash(
+    pair: Any, tmp_path: Path, field: str, value: Any
 ) -> None:
     def edit(rows: list[Any]) -> None:
         for row in rows:
             if row["transport"]["kind"] == "stdio":
-                row["transport"]["command"] = ["python", "-m", "other"]
+                row["transport"][field] = value
 
     before, after = _hash_after(pair[0], pair[1], tmp_path, "integrations.yaml", edit)
     assert before != after

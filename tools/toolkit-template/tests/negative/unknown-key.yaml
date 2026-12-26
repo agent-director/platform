@@ -8,5 +8,5 @@ slug: negative-agent
 name: Negative agent
 logical_model: platform-default
 default_tool_scope:
-  tools: [echo]
+  tools: [negative-integration/echo@1]
 descripton: Misspelled key.

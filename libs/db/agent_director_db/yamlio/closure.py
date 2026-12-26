@@ -4,7 +4,9 @@
 because slugs are unique only per owner). The bundle holds the project and the
 rows that belong to it (its members, repository bindings, risk profiles,
 bindings and project-scoped credentials), and then whatever those rows refer to,
-so the bundle imports on its own.
+so the bundle imports on its own. The tool references in an agent's tool list are
+the exception: they are text, and neither export nor import resolves or follows
+them.
 
 The closure is a fixed point over the registry's own column renderers: every
 column that names another definition (``Col.target``) adds that row, whether it
