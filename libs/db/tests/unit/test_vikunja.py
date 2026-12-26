@@ -622,16 +622,20 @@ def test_prepare_rejects_invalid_arguments(args: list[str]) -> None:
         ("missing", (), True),
         ("empty", (), True),
         ("populated", (), False),
+        # No account, but another table holds data that a recreated database would lose.
+        ("empty, tasks populated", ("SCHEMA_INIT",), False),
+        ("empty, tasks populated", (), False),
+        ("missing, tasks populated", (), False),
     ],
 )
-def test_interrupted_install_hint_depends_on_users_table(
+def test_interrupted_install_hint_needs_a_database_without_data(
     fresh_db: DbEnv,
     caplog: pytest.LogCaptureFixture,
     users_state: str,
     migration_ids: tuple[str, ...],
     expect_hint: bool,
 ) -> None:
-    if users_state == "missing":
+    if users_state.startswith("missing"):
         with connect(fresh_db.owner) as connection:
             run_sql(
                 connection,
@@ -654,6 +658,12 @@ def test_interrupted_install_hint_depends_on_users_table(
                 VALUES ('platform-owner', '2026-01-01 00:00:00', '2026-01-01 00:00:00')
                 """,
             )
+    with connect(fresh_db.owner) as connection:
+        # An empty table whose name needs quotes is not data.
+        run_sql(connection, 'CREATE TABLE public."Odd "":name %s" (id BIGINT)')
+        if users_state.endswith("tasks populated"):
+            run_sql(connection, "CREATE TABLE public.tasks (id BIGINT)")
+            run_sql(connection, "INSERT INTO public.tasks VALUES (1)")
     hook = RecordingHook()
     with caplog.at_level(logging.WARNING, logger="agent_director_db.vikunja"):
         result = vikunja.prepare(

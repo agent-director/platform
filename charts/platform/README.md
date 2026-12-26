@@ -139,6 +139,11 @@ Only `vikunja-prepare` holds the backup writer key, the RustFS trust and the bac
 
 **Values that go together.** `vikunja.enabled` needs `dbMigrator.enabled`, and that needs `unifiedApi.enabled`, `unifiedApi.replicaCount=1` and `rustfs.enabled`. A values file that switches the migrator, `unified-api` or RustFS off must set `vikunja.enabled=false` too, or the chart refuses to render. `vikunja-prepare` shares the limit of 420 seconds for `lockTimeoutSeconds + dumpBudgetSeconds`, and the deploy wait `MIGRATION_WAIT_TIMEOUT` covers the Vikunja Deployment as well.
 
+**Upgrading an installation without the task tracker.** Two things can stop the upgrade, both before anything in the cluster changes:
+
+- `helm upgrade --reuse-values` fails with `missing property 'vikunja'`, because it sends the old chart's default values. Use `--reset-then-reuse-values` (Helm 3.14 or later) or pass a values file. `deploy.sh` does not reuse values.
+- The name `vikunja` is reserved for the tracker's role and database, also with `vikunja.enabled=false`, because the chart creates both anyway. If `database.substrateUser`, `database.substrateDatabase`, `database.appUser` or `database.probeUser` is `vikunja`, the schema refuses it with `'not' failed` at that key. Choose another name while you are still on the old chart. The operator then creates the new role or database, but it moves no data and removes nothing. Before you upgrade, finish the change as the cluster superuser. For a new `database.substrateUser`, run `REASSIGN OWNED BY vikunja TO <new user>` in the substrate database, because its tables still belong to `vikunja`, the name that becomes the tracker's role. For a new `database.substrateDatabase`, move the data and then rename or drop the old `vikunja` database. Otherwise the tracker gets that database, and `vikunja-prepare` refuses to start on objects that it does not know. A new `database.appUser` also starts without its grants, and the migrator refuses it until you repair them (see "A recreated runtime role" in [libs/db/README.md](../../libs/db/README.md)).
+
 **After an upgrade that took a dump.** The `backup s3://` line exists only in the log of the pod, and it is gone when the pod is. Once the rollout has succeeded, `deploy.sh` prints "Keep this line off the cluster: a restore of the task tracker database needs it." and then the line that contains `backup s3://` from the `vikunja-prepare` log, whether the dump is new or the pod reused its own. If it cannot read the whole log, it warns on standard error and tells you to save the line yourself. Copy the line off the cluster. It holds the object key and both digests, and a restore needs both. When no dump was taken, `deploy.sh` prints no such line. Without `deploy.sh`, read it before the pod is deleted:
 
 ```sh
@@ -155,6 +160,8 @@ kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c viku
 ```
 
 If the log says the first installation was probably interrupted and the database holds no data, recreate the database: scale Vikunja to zero, run step 4 of the restore below, and scale it back to one with `kubectl scale`. Then deploy again, so that the hook runs: the new pod finds an empty database and takes no dump. Without that deploy the hook has still not run, and the next upgrade that needs a dump fails on the upload.
+
+`vikunja-prepare` logs that only when every table except `migration` is empty. If it does not log it, the database can hold data: do not drop it.
 
 ### Rotating a task tracker token
 
@@ -274,15 +281,35 @@ After the restore, Vikunja is ready, the projects created before the dump are th
 
 ### When the new Vikunja release is broken
 
-1. First save the `backup s3://` line of the broken upgrade (see above). A restore needs that line, not one that a later pod prints, which may name a half-migrated dump. Then deploy with the previous release's image, passing the override after `--`. `<previous-release-tag>` is the tag of the first-party `ghcr.io/agent-director/vikunja` image that the previous platform release was deployed with (its `IMAGE_TAG`), not an upstream Vikunja version. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
+First save the `backup s3://` line of the broken upgrade, if there is one (see above), because it is gone when the pod is. A restore needs that line, not one that a later pod prints, which may name a half-migrated dump.
 
-   ```sh
-   tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<previous-release-tag>
-   ```
+The way back depends on whether the release added migrations. A missing line does not tell you, because a dump can fail and a line can be lost. Compare the two releases in a checkout of this repository. The release added migrations when this prints a changed `VIKUNJA_MIGRATION_HEAD` or `VIKUNJA_MIGRATION_COUNT`:
 
-   The chart still expects the newer schema, so the downgrade guard does not stop this.
-2. If the broken release added no migrations, no dump was taken and this is enough. If it did, the old image now runs on the newer schema, so go straight on with steps 1 to 6 of the restore. That discards everything written since the dump. While the override is set, the old image cannot bring a restored database up to the schema this chart expects, so every new pod takes another dump.
-3. Remove the override with the next good release.
+```sh
+git diff <previous release> <broken release> -- images/vikunja/Dockerfile
+```
+
+**It added no migrations.** Deploy with the previous release's image, as shown below. Nothing is lost.
+
+**It added migrations, and you have the line.** Do not start the old image before the restore: it would accept new work, and the restore would then discard it.
+
+1. Stop Vikunja at once (step 3 of the restore) and keep it stopped. The restore discards everything written since the dump, so every minute that it runs adds to the loss.
+2. Do steps 1, 2, 4 and 5 of the restore.
+3. Instead of step 6, deploy with the previous release's image, as shown below. This deploy also sets the replica count back to one, so the old image starts on the restored database. While the override is set, the old image cannot bring that database up to the schema this chart expects, so every new pod takes another dump.
+
+**It added migrations, and you have no line.** Do not start the old image. Read the log of `vikunja-prepare`. It shows the state of the database as `db_head` and `db_count`:
+
+- There is no log, because the container never ran (an image that cannot be pulled, for example). Fix the cause and deploy again.
+- Both values are those of the previous release (the old lines of the diff above). Nothing was migrated, and the log says why the dump failed. Fix that and deploy again. The old image does not help, because `vikunja-prepare` would try the same dump.
+- Anything else means that an earlier pod took a dump and started to migrate. Its line is lost with that pod. Look for it in the saved output of the deploy, and keep Vikunja stopped until you have it or a corrected release.
+
+Pass the override after `--`. `<previous-release-tag>` is the tag of the first-party `ghcr.io/agent-director/vikunja` image that the previous platform release was deployed with (its `IMAGE_TAG`), not an upstream Vikunja version. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
+
+```sh
+tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<previous-release-tag>
+```
+
+The downgrade guard does not stop this, because the chart still expects the newer schema. For the same reason nothing stops you from starting the old image too early. Remove the override with the next good release.
 
 To check which build answers, ask `/api/v1/info`, which needs no token. It reports the version of the upstream Vikunja build inside the image (the `VIKUNJA_VERSION` of `images/vikunja/Dockerfile`), not the platform release tag, so compare it with the upstream version that the previous release built, and read the image of the running pod for the tag (`kubectl get deployment -n <ns> <fullname>-vikunja -o jsonpath='{.spec.template.spec.containers[0].image}'`):
 

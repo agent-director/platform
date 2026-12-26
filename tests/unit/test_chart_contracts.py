@@ -4916,6 +4916,17 @@ def test_vikunja_objects_are_absent_when_it_is_disabled_but_its_database_stays(
     assert spec["users"]["vikunja"] == [] and spec["databases"]["vikunja"] == "vikunja"
 
 
+@pytest.mark.parametrize(
+    "key", ["database.substrateUser", "database.substrateDatabase"]
+)
+def test_the_vikunja_names_stay_reserved_when_it_is_disabled(
+    chart_dir: str, key: str
+) -> None:
+    """The role and database exist anyway, so a second owner of the name would share them."""
+    error = render_error(Path(chart_dir), {key: "vikunja", "vikunja.enabled": False})
+    assert key.replace(".", "/") in error
+
+
 def test_the_vikunja_names_are_visible_to_the_collision_check(chart_dir: str) -> None:
     names = {
         "vikunja",
