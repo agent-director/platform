@@ -1103,6 +1103,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.gitignore",
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
+        "{workspaceRoot}/trivy-image-secrets.yaml",
         "{workspaceRoot}/.betterleaks.toml",
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.checkov.yaml",
@@ -2421,7 +2422,8 @@ def test_makefile_scan_image_splits_os_and_library_severity_gates(
     tmp_path: Path, results: list[dict[str, Any]], expected_ok: bool
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, tmp_path / name)
     (tmp_path / "tools/scripts").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         ROOT / "tools/scripts/scan-images.sh",
@@ -2480,7 +2482,8 @@ _SCAN_VERSION = json.dumps(
 )
 _SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
-    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret"
+    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding, "
+    "AWS sample keys excepted"
 )
 _SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
@@ -2517,6 +2520,7 @@ def _run_scan(
     flags: str = "",
     env: dict[str, str | None] | None = None,
     root_file: str | None = None,
+    without: str | None = None,
     terminate: bool = False,
 ) -> _ScanRun:
     """Run scan-images.sh in a sandbox with the fake mise.
@@ -2528,8 +2532,14 @@ def _run_scan(
     """
     repo = tmp_path / "repo"
     (repo / "tools/scripts").mkdir(parents=True)
-    for rel in ("Makefile", "trivy.yaml", "tools/scripts/scan-images.sh"):
-        shutil.copy2(ROOT / rel, repo / rel)
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        if rel != without:
+            shutil.copy2(ROOT / rel, repo / rel)
     if root_file is not None:
         (repo / root_file).touch()
     fake_mise = _write_fake_scan_mise(tmp_path)
@@ -2637,7 +2647,7 @@ def _gate_commands(ref: str = _SCAN_REF, flags: str = "") -> list[str]:
     convert = "trivy convert --config trivy.yaml --scanners {} --format table"
     image = (
         f"trivy image --config trivy.yaml{extra} --scanners vuln,secret "
-        "--pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
+        "--secret-config trivy-image-secrets.yaml --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
         f"--format json --output {reports}/full.TMP.json {ref}"
     )
     lib_gate = (
@@ -2974,10 +2984,22 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     expected = (
         f"no {fixable}{either(library)} library finding, "
         f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
-        f"no {either(','.join(secrets))} secret"
+        f"no {either(','.join(secrets))} secret finding, "
+        "AWS sample keys excepted"
     )
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
     assert policy == expected
+
+    # Each exception to the secret scan is named in the policy text.
+    secret_config = yaml.safe_load(
+        (ROOT / "trivy-image-secrets.yaml").read_text(encoding="utf-8")
+    )
+    assert set(secret_config) == {"disable-allow-rules", "skip-patterns", "allow-rules"}
+    assert secret_config["skip-patterns"] == []
+    assert [set(rule) for rule in secret_config["allow-rules"]] == [
+        {"id", "description", "regex"}
+    ]
+    assert secret_config["allow-rules"][0]["id"] == "aws-sample-keys"
 
     for name in (".trivyignore", "trivy-secret.yaml"):
         assert not (ROOT / name).exists()
@@ -3004,6 +3026,78 @@ def test_scan_image_policy_text_states_the_gates() -> None:
         "skip-dirs",
         "skip-files",
     }
+
+
+def test_scan_image_needs_the_secret_rules(tmp_path: Path) -> None:
+    run = _run_scan(tmp_path, without="trivy-image-secrets.yaml")
+    assert run.proc.returncode != 0
+    assert "ERROR: trivy-image-secrets.yaml is missing" in run.proc.stderr
+    assert run.log == []
+
+
+def test_image_secret_rules_leave_no_path_out_and_allow_only_aws_sample_keys(
+    tmp_path: Path,
+) -> None:
+    """Runs Trivy on paths that its default rules leave out of the secret scan."""
+    token = "ghp_" + "a1B2" * 9
+    paths = {
+        "app/x.dist-info/a.txt",
+        "tests/a.py",
+        "app/tests/a.py",
+        "app/examples/a.py",
+        "app/vendor/a.py",
+        "usr/lib/a.conf",
+        "usr/share/a.conf",
+        "app/locale/a.txt",
+        "app/notes.md",
+        "opt/yarn-v1.2/a.js",
+        "usr/local/go/a.go",
+        "usr/local/lib/python3.14/a.py",
+        "usr/lib/gems/a.rb",
+        "usr/src/wordpress/a.php",
+        "var/log/anaconda/a.log",
+        "app/node_modules/x/a.js",
+        "app/package-lock.json",
+        "app/a.svg",
+    }
+    root = tmp_path / "root"
+    contents = dict.fromkeys(paths, token)
+    contents["app/examples/key.py"] = "AKIA" + "Q7ZT2MWX4KLP6RBV"
+    contents["app/examples/sample.py"] = "AKIA" + "IOSFODNN7EXAMPLE"
+    for path, value in contents.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(f'key = "{value}"\n', encoding="utf-8")
+
+    def found(*config: str) -> set[str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRIVY_")}
+        result = subprocess.run(
+            [
+                _tool_binary("trivy"),
+                "fs",
+                "--skip-version-check",
+                "--disable-telemetry",
+                "--cache-dir",
+                str(tmp_path / "cache"),
+                "--scanners",
+                "secret",
+                "--severity",
+                "HIGH,CRITICAL",
+                "--format",
+                "json",
+                *config,
+                str(root),
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return {item["Target"] for item in json.loads(result.stdout).get("Results", [])}
+
+    assert found() == set()
+    config = str(ROOT / "trivy-image-secrets.yaml")
+    assert found("--secret-config", config) == paths | {"app/examples/key.py"}
 
 
 def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None:
@@ -3050,7 +3144,8 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
 
     shutil.copy2(ROOT / "Makefile", repo / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", repo / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, repo / name)
     (repo / "tools/scripts").mkdir(parents=True)
     shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts/images.py")
     shutil.copy2(
@@ -3571,7 +3666,8 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
     caller_asks_for_evidence: bool,
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, tmp_path / name)
     (tmp_path / "tools/scripts").mkdir(parents=True)
     shutil.copy2(
         ROOT / "tools/scripts/scan-images.sh",
