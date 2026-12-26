@@ -419,16 +419,19 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
     assert trivy["exit-code"] == 1
     assert trivy["cache-dir"] == ".cache/trivy"
     assert "db" not in trivy
-    skip_dirs = set(trivy["scan"]["skip-dirs"])
-    assert {
-        "hack",
+    assert _makefile_var("TRIVY_REPO_SKIP_DIRS").split(",") == [
+        ".cache",
         ".claude",
+        ".mise",
         ".nx",
+        ".venv",
+        "hack",
+        "node_modules",
         "apps/ui/node_modules",
         "apps/ui/.cache",
         "apps/ui/.next",
-    } <= skip_dirs
-    assert not any(str(entry).startswith("frontend/") for entry in skip_dirs)
+        ".git",
+    ]
 
     checkov = yaml.safe_load((ROOT / ".checkov.yaml").read_text())
     assert "skip-path" not in checkov
@@ -771,6 +774,8 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         line.endswith("charts/agent-substrate") and "--helm-values" not in line
         for line in lines
     )
+    (whole_repository,) = [line for line in lines if line.endswith(" .")]
+    assert "--skip-dirs $(TRIVY_REPO_SKIP_DIRS) " in whole_repository
 
 
 def _makefile_var(name: str) -> str:
@@ -2977,21 +2982,8 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     for name in (".trivyignore", "trivy-secret.yaml"):
         assert not (ROOT / name).exists()
     assert config["vulnerability"] == {"ignore-unfixed": True}
-    # Trivy also skips these at the root of an image, so none may name a path that our
-    # images use, such as app/.venv.
-    assert config["scan"]["skip-dirs"] == [
-        ".cache",
-        ".claude",
-        ".mise",
-        ".nx",
-        ".venv",
-        "hack",
-        "node_modules",
-        "apps/ui/node_modules",
-        "apps/ui/.cache",
-        "apps/ui/.next",
-        ".git",
-    ]
+    # The policy text names no skipped path, so an image scan may not skip any.
+    assert not re.search(r"--skip-(dirs|files)\b", script)
     # The script sees only its own environment, not what `mise exec` adds.
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
     assert [k for k in mise["env"] if k.startswith("TRIVY_")] == ["TRIVY_CACHE_DIR"]
@@ -3009,6 +3001,7 @@ def test_scan_image_policy_text_states_the_gates() -> None:
         "ignore-policy",
         "vex",
         "secret",
+        "skip-dirs",
         "skip-files",
     }
 

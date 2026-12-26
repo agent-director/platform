@@ -20,6 +20,8 @@ KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location '.schema
 # The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
 # pods in another file. config.yaml and values.yaml in the directory are not manifests.
 MOCK_TAILNET_MANIFESTS := tests/integration/tailnet/headscale.yaml tests/integration/tailnet/client.yaml tests/integration/tailnet/peer-policy.yaml
+# Local folders that the Trivy scan of the repository skips. Not in trivy.yaml, which image scans also read.
+TRIVY_REPO_SKIP_DIRS := .cache,.claude,.mise,.nx,.venv,hack,node_modules,apps/ui/node_modules,apps/ui/.cache,apps/ui/.next,.git
 CLUSTER_NAME ?= platform-dev
 KUBE_CONTEXT ?= $(if $(CLUSTER_NAME),kind-$(CLUSTER_NAME),)
 KUBECONFIG := $(if $(CLUSTER_NAME),$(CURDIR)/.cache/clusters/$(CLUSTER_NAME)/kubeconfig,$(KUBECONFIG))
@@ -192,7 +194,7 @@ check-schema:
 # Trivy applies --helm-values to every chart, and agent-substrate's schema rejects the platform's keys, so the
 # substrate chart is scanned on its own (the first run skips its templates with a warning).
 scan-iac:
-	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/platform/ci/test-recipient-values.yaml .
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --skip-dirs $(TRIVY_REPO_SKIP_DIRS) --helm-values charts/platform/ci/test-recipient-values.yaml .
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/agent-substrate
 
 scan-secrets:
