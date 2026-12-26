@@ -34,6 +34,9 @@ async function readErrorBody(res: Response) {
 	return text;
 }
 
+const detailText = (detail: unknown) =>
+	typeof detail === "string" ? detail : JSON.stringify(detail);
+
 /** Describes a failed response as plain text. Render it only as a text node. */
 async function describeHttpError(action: string, res: Response) {
 	const body = (await readErrorBody(res)).trim();
@@ -41,9 +44,7 @@ async function describeHttpError(action: string, res: Response) {
 	try {
 		const data = JSON.parse(body);
 		const detail = data?.detail ?? data?.error?.message ?? data?.error;
-		if (detail) {
-			reason = typeof detail === "string" ? detail : JSON.stringify(detail);
-		}
+		if (detail) reason = detailText(detail);
 	} catch {
 		// The markup of a gateway's HTML error page would hide the status.
 		if (res.headers.get("Content-Type")?.includes("text/html")) reason = "";
@@ -149,12 +150,12 @@ export default function Dashboard() {
 			const decoder = new TextDecoder();
 			let buffer = "";
 			let finished = false;
+			let streamError = "";
 
-			while (!finished) {
+			while (!finished && !streamError) {
 				const { done, value } = await reader.read();
-				if (done) break;
-				const chunk = decoder.decode(value, { stream: true });
-				buffer += chunk;
+				// The last line may lack its newline.
+				buffer += done ? "\n" : decoder.decode(value, { stream: true });
 
 				const lines = buffer.split("\n");
 				buffer = lines.pop() || ""; // Keep the incomplete line in the buffer
@@ -172,14 +173,24 @@ export default function Dashboard() {
 								localStreamingMessage += data.choices[0].delta.content;
 								setStreamingMessage(localStreamingMessage);
 							}
+							if (data.error) {
+								const detail = data.error.message || data.error;
+								streamError = detailText(detail).slice(0, 500);
+								break;
+							}
 						} catch {
 							// Ignore parse errors from partial JSON if any
 						}
 					}
 				}
+				if (done) break;
 			}
-			// The server may keep the connection open after [DONE].
+			// The server may keep the connection open after [DONE] or an error.
 			reader.cancel().catch(() => {});
+			if (streamError) throw new Error(`Chat reply failed: ${streamError}`);
+			if (!finished) {
+				throw new Error("The chat reply ended before it was complete");
+			}
 			setChatLog((prev) => `${prev}${localStreamingMessage}\n`);
 		} catch (e) {
 			const partial = localStreamingMessage && `${localStreamingMessage}\n`;

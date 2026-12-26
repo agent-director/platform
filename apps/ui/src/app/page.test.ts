@@ -145,16 +145,19 @@ let root: ReturnType<typeof createRoot>;
 let configReply: PromiseWithResolvers<Response>;
 let chatReplies: Array<PromiseWithResolvers<Response>>;
 let prompts: string[];
+let chatHeaders: Headers[];
 
 beforeEach(async () => {
 	configReply = Promise.withResolvers();
 	chatReplies = [];
 	prompts = [];
+	chatHeaders = [];
 	console.error = () => {};
 	globalThis.fetch = (async (url: string, init?: RequestInit) => {
 		if (url === "/api/config") return configReply.promise;
 		assert.equal(url, "/v1/chat/completions");
 		prompts.push(JSON.parse(String(init?.body)).messages[0].content);
+		chatHeaders.push(new Headers(init?.headers));
 		const reply = Promise.withResolvers<Response>();
 		chatReplies.push(reply);
 		return reply.promise;
@@ -232,6 +235,9 @@ const delta = (content: string) =>
 	encoder.encode(
 		`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`,
 	);
+const DONE = "data: [DONE]\n\n";
+const completeReply = (content: string) =>
+	new Response(new Blob([delta(content), DONE]));
 function openStream() {
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
 	const body = new ReadableStream<Uint8Array>({
@@ -362,6 +368,64 @@ test("a stream that breaks keeps the partial reply before the error", async () =
 	assert.equal(chatInput().value, "my prompt");
 });
 
+for (const [name, end, expected] of [
+	[
+		"error event",
+		`data: ${JSON.stringify({ error: { message: "<img src=x> overloaded", code: "500" } })}\n\n${DONE}`,
+		"<img src=x> overloaded",
+	],
+	[
+		"error event without a message",
+		'data: {"error": {"code": "500"}}\n\n',
+		'{"code":"500"}',
+	],
+	[
+		"error event without a final newline",
+		'data: {"error": {"message": "overloaded"}}',
+		"overloaded",
+	],
+	["no [DONE]", "", "ended before it was complete"],
+]) {
+	test(`a reply that fails while streaming shows an error: ${name}`, async () => {
+		await type(chatInput(), "my prompt");
+		await pressEnter();
+		await answer(
+			chatReplies[0],
+			new Response(new Blob([delta("partial"), end])),
+		);
+		const [, error] =
+			chatLog().match(/Assistant: partial\n\[Error: (.*)\]\n$/) ?? [];
+		assert.ok(error?.includes(expected), chatLog());
+		assert.equal(findAll((node) => node.nodeName === "IMG").length, 0);
+		assert.equal(chatInput().value, "my prompt");
+		assert.equal(sendButton().disabled, false);
+	});
+}
+
+test("a final [DONE] without a newline completes the reply", async () => {
+	await type(chatInput(), "hi");
+	await pressEnter();
+	await answer(
+		chatReplies[0],
+		new Response(new Blob([delta("reply"), DONE.trimEnd()])),
+	);
+	assert.equal(chatLog(), "\nUser: hi\nAssistant: reply\n");
+});
+
+test("a chat request sends the headers the API requires", async () => {
+	await type(chatInput(), "hi");
+	await pressEnter();
+	assert.deepEqual(
+		chatHeaders.map((headers) => Object.fromEntries(headers)),
+		[
+			{
+				"content-type": "application/json",
+				"x-requested-with": "XMLHttpRequest",
+			},
+		],
+	);
+});
+
 test("a second prompt waits until the current reply ends", async () => {
 	const first = openStream();
 	await type(chatInput(), "one");
@@ -377,11 +441,12 @@ test("a second prompt waits until the current reply ends", async () => {
 	assert.equal(chatInput().value, "two");
 
 	first.controller.enqueue(delta("one"));
+	first.controller.enqueue(encoder.encode(DONE));
 	first.controller.close();
 	await settle();
 	assert.equal(sendButton().disabled, false);
 	await dispatch(sendButton(), "click");
-	await answer(chatReplies[1], new Response(delta("reply two")));
+	await answer(chatReplies[1], completeReply("reply two"));
 	assert.equal(
 		chatLog(),
 		"\nUser: one\nAssistant: reply one\n\nUser: two\nAssistant: reply two\n",
@@ -421,7 +486,7 @@ for (const [name, eol, space] of [
 		await type(chatInput(), "two");
 		await pressEnter();
 		assert.deepEqual(prompts, ["one", "two"]);
-		await answer(chatReplies[1], new Response(delta("reply two")));
+		await answer(chatReplies[1], completeReply("reply two"));
 		assert.equal(
 			chatLog(),
 			"\nUser: one\nAssistant: reply one\n\nUser: two\nAssistant: reply two\n",
@@ -437,6 +502,7 @@ test("characters split across stream chunks stay intact", async () => {
 	for (const byte of delta("héllo 世界 🎉")) {
 		controller.enqueue(Uint8Array.of(byte));
 	}
+	controller.enqueue(encoder.encode(DONE));
 	controller.close();
 	await settle();
 	assert.equal(chatLog(), "\nUser: hi\nAssistant: héllo 世界 🎉\n");
