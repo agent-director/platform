@@ -318,6 +318,17 @@
     },
     {
       "description": [
+        "gcr.io reports no release dates, so new digests of the distroless base images would stay pending forever, and with them the Debian security fixes. They skip the minimum release age and merge automatically once the required checks pass. The group is their own, because a group merges automatically only if every update in it may."
+      ],
+      "matchPackageNames": [
+        "gcr.io/distroless/**"
+      ],
+      "groupName": "distroless",
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "automerge": true
+    },
+    {
+      "description": [
         "Adds the inventory to the notes of the postgres-operator pull request."
       ],
       "matchPackageNames": [
