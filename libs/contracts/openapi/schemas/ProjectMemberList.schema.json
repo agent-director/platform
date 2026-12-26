@@ -1,15 +1,5 @@
 {
   "$defs": {
-    "PlatformRole": {
-      "description": "A user's role on the platform as a whole.\n\nA platform role grants nothing inside a project; a project needs a\nmembership.",
-      "enum": [
-        "admin",
-        "operator",
-        "viewer"
-      ],
-      "title": "PlatformRole",
-      "type": "string"
-    },
     "ProjectMember": {
       "additionalProperties": false,
       "description": "A user's membership of a project.",
@@ -24,7 +14,7 @@
           "description": "The stored role in the project, for display."
         },
         "user": {
-          "$ref": "#/$defs/UserSummary"
+          "$ref": "#/$defs/ProjectMemberUser"
         }
       },
       "required": [
@@ -35,19 +25,9 @@
       "title": "ProjectMember",
       "type": "object"
     },
-    "ProjectRole": {
-      "description": "A user's role in one project.",
-      "enum": [
-        "admin",
-        "member",
-        "observer"
-      ],
-      "title": "ProjectRole",
-      "type": "string"
-    },
-    "UserSummary": {
+    "ProjectMemberUser": {
       "additionalProperties": false,
-      "description": "A user as other resources refer to them.",
+      "description": "A user as the members of a project see them, without their platform role.",
       "properties": {
         "display_name": {
           "description": "The name to show. It can be empty.",
@@ -62,20 +42,25 @@
         "login": {
           "title": "Login",
           "type": "string"
-        },
-        "platform_role": {
-          "$ref": "#/$defs/PlatformRole",
-          "description": "The stored platform role, for display. It is not what decides what the user may do; for the caller, `permissions` is."
         }
       },
       "required": [
         "id",
         "login",
-        "display_name",
-        "platform_role"
+        "display_name"
       ],
-      "title": "UserSummary",
+      "title": "ProjectMemberUser",
       "type": "object"
+    },
+    "ProjectRole": {
+      "description": "A user's role in one project.",
+      "enum": [
+        "admin",
+        "member",
+        "observer"
+      ],
+      "title": "ProjectRole",
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -477,7 +477,7 @@
           "type": "null"
         }
       ],
-      "description": "Set once the job has succeeded, failed or been cancelled.",
+      "description": "Set once the job has succeeded, failed or been cancelled. An expired export keeps it.",
       "title": "Finished At"
     },
     "id": {

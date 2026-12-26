@@ -59,7 +59,12 @@ from contracts.manifest import (
     is_unsafe,
     routes_by_domain,
 )
-from contracts.openapi import RESPONSE_DESCRIPTIONS
+from contracts.openapi import (
+    RESPONSE_DESCRIPTIONS,
+    build_openapi,
+    schema_closure,
+    schema_names,
+)
 
 PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
 RESERVED_NAMES = ("path", "query", "header", "body")
@@ -626,8 +631,8 @@ LAST_PROJECT_ADMIN = (
     "the last admin of a project cannot be removed or given another role"
 )
 INVITATION_CLOSES = (
-    "an invitation closes when the person becomes a member or "
-    "when the inviter may no longer invite to the project"
+    "an invitation closes for good when the person becomes a member, or when the "
+    "inviter is deactivated or loses the stored role that let them invite"
 )
 VERIFIED_ONLY = "an unverified identity cannot accept or decline an invitation (403)"
 STATED_RULES = {
@@ -724,6 +729,21 @@ def test_the_identity_and_project_routes_state_their_rules() -> None:
         if route.domain in ("identity", "projects")
     }
     assert {name: rules for name, rules in stated.items() if rules} == STATED_RULES
+
+
+def test_a_project_never_shows_the_platform_role_of_its_members() -> None:
+    document = build_openapi()
+    components = document["components"]["schemas"]
+    shown = {
+        operation["operationId"]: schema_closure(
+            schema_names(operation["responses"]), components
+        )
+        for path, item in document["paths"].items()
+        if path.startswith("/api/projects/{project_id}")
+        for operation in item.values()
+    }
+    assert "ProjectMemberUser" in shown["listMembers"]
+    assert [name for name, reached in shown.items() if "PlatformRole" in reached] == []
 
 
 def test_the_response_to_an_invitation_is_empty() -> None:

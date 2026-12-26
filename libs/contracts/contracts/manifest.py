@@ -76,8 +76,8 @@ _LAST_PROJECT_ADMIN_CONSTRAINT = (
 )
 
 _INVITATION_CLOSES_CONSTRAINT = (
-    "an invitation closes when the person becomes a member or "
-    "when the inviter may no longer invite to the project"
+    "an invitation closes for good when the person becomes a member, or when the "
+    "inviter is deactivated or loses the stored role that let them invite"
 )
 
 _VERIFIED_CONSTRAINT = (

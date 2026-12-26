@@ -253,6 +253,8 @@ def effective_permissions(
         granted |= PROJECT_ROLE_PERMISSIONS[project_role]
     if surface == IdentitySurface.break_glass:
         granted -= BREAK_GLASS_STRIPPED
+    # The clamp above already takes this permission from an unverified identity. The
+    # check stays, so that a later change to the clamp cannot give it back.
     if not verified or surface == IdentitySurface.break_glass:
         granted -= {Permission.approvals_decide}
     return granted
@@ -307,8 +309,8 @@ Login = Annotated[
 """A login, trimmed and lowercased.
 
 It holds no whitespace, control or invisible character and no `/`. A login with
-the form of a platform id passes here, because the API refuses it with an error
-code of its own.
+the form of a platform id passes here. `createUser` refuses it with the error code
+`login_reserved`, and `inviteMember` answers 204 as for every other login.
 """
 
 Tailnet = Annotated[
@@ -338,12 +340,41 @@ ExternalId = Annotated[
 It holds no control or invisible character.
 """
 
+# U+2028 LINE SEPARATOR, U+2029 PARAGRAPH SEPARATOR and the characters that change
+# the direction of the text around them.
+_LINE_OR_DIRECTION = re.compile(r"[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def _require_readable(value: str) -> str:
+    """Refuse a name that shows nothing or that disturbs the text around it.
+
+    Joiners and variation selectors are allowed next to visible characters, because
+    some names and emoji need them.
+    """
+    if _LINE_OR_DIRECTION.search(value):
+        raise ValueError(
+            "must not contain a line separator or a character that changes the text "
+            "direction"
+        )
+    if not any(
+        char.isprintable() and not char.isspace() and not _BLANK.match(char)
+        for char in value
+    ):
+        raise ValueError("must contain a visible character")
+    return value
+
+
 _DisplayText = Annotated[
     str,
     StringConstraints(
         strip_whitespace=True, min_length=1, max_length=256, pattern=_NO_CONTROL
     ),
+    AfterValidator(_require_readable),
 ]
+_NAME_NOTE = (
+    "It needs a visible character, and holds no line break and no character that "
+    "changes the text direction."
+)
 
 # PostgreSQL text cannot hold a NUL. Other control characters, such as line
 # breaks, are part of a longer text.
@@ -514,7 +545,9 @@ class UserCreate(BaseModel):
     )
     display_name: _DisplayText | None = Field(
         default=None,
-        description="The name to show. Left out or null: the login is used.",
+        description=(
+            f"The name to show. {_NAME_NOTE} Left out or null: the login is used."
+        ),
     )
     platform_role: PlatformRole = PlatformRole.viewer
 
@@ -526,7 +559,7 @@ class UserUpdate(BaseModel):
 
     display_name: _DisplayText | None = Field(
         default=None,
-        description="The name to show.",
+        description=f"The name to show. {_NAME_NOTE}",
         json_schema_extra=_optional_not_null,
     )
     platform_role: PlatformRole | None = Field(
@@ -668,7 +701,7 @@ class ProjectCreate(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     slug: Slug
-    name: _DisplayText
+    name: _DisplayText = Field(description=f"The name to show. {_NAME_NOTE}")
     goals: _Goals | None = None
 
 
@@ -679,7 +712,7 @@ class ProjectUpdate(BaseModel):
 
     name: _DisplayText | None = Field(
         default=None,
-        description="The name to show.",
+        description=f"The name to show. {_NAME_NOTE}",
         json_schema_extra=_optional_not_null,
     )
     goals: _Goals | None = Field(
@@ -691,12 +724,22 @@ class ProjectUpdate(BaseModel):
     _not_null = field_validator("name")(_refuse_null)
 
 
+class ProjectMemberUser(BaseModel):
+    """A user as the members of a project see them, without their platform role."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: UserId
+    login: str
+    display_name: str = Field(description="The name to show. It can be empty.")
+
+
 class ProjectMember(BaseModel):
     """A user's membership of a project."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    user: UserSummary
+    user: ProjectMemberUser
     role: ProjectRole = Field(
         description="The stored role in the project, for display."
     )

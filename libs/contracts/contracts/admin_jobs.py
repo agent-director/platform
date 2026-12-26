@@ -485,7 +485,10 @@ class AdminJob(BaseModel):
         description="Null for a job that has not started or never did."
     )
     finished_at: AwareDatetime | None = Field(
-        description="Set once the job has succeeded, failed or been cancelled."
+        description=(
+            "Set once the job has succeeded, failed or been cancelled. An expired "
+            "export keeps it."
+        )
     )
     expires_at: AwareDatetime | None = Field(
         description=(

@@ -44,7 +44,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set once the job has succeeded, failed or been cancelled.",
+            "description": "Set once the job has succeeded, failed or been cancelled. An expired export keeps it.",
             "title": "Finished At"
           },
           "id": {
@@ -1006,6 +1006,7 @@
             "title": "Goals"
           },
           "name": {
+            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -1178,7 +1179,7 @@
             "description": "The stored role in the project, for display."
           },
           "user": {
-            "$ref": "#/components/schemas/UserSummary"
+            "$ref": "#/components/schemas/ProjectMemberUser"
           }
         },
         "required": [
@@ -1233,6 +1234,33 @@
           "role"
         ],
         "title": "ProjectMemberUpsert",
+        "type": "object"
+      },
+      "ProjectMemberUser": {
+        "additionalProperties": false,
+        "description": "A user as the members of a project see them, without their platform role.",
+        "properties": {
+          "display_name": {
+            "description": "The name to show. It can be empty.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^user-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login",
+          "display_name"
+        ],
+        "title": "ProjectMemberUser",
         "type": "object"
       },
       "ProjectMembership": {
@@ -1361,7 +1389,7 @@
             "title": "Goals"
           },
           "name": {
-            "description": "The name to show.",
+            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -1888,6 +1916,7 @@
             "items": {
               "$ref": "#/components/schemas/CostSeries"
             },
+            "maxItems": 1000,
             "title": "Series",
             "type": "array"
           },
@@ -1980,7 +2009,7 @@
               }
             ],
             "default": null,
-            "description": "The name to show. Left out or null: the login is used.",
+            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction. Left out or null: the login is used.",
             "title": "Display Name"
           },
           "login": {
@@ -2086,7 +2115,7 @@
         "description": "Changes to a user. A field that is left out keeps its value.",
         "properties": {
           "display_name": {
-            "description": "The name to show.",
+            "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
             "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
@@ -3441,7 +3470,7 @@
         "x-constraints": [
           "an unverified identity cannot accept or decline an invitation (403)",
           "a project without an open invitation of the caller is a 404",
-          "an invitation closes when the person becomes a member or when the inviter may no longer invite to the project",
+          "an invitation closes for good when the person becomes a member, or when the inviter is deactivated or loses the stored role that let them invite",
           "an invitation to an archived project cannot be accepted (409)"
         ],
         "x-permissions": [
@@ -4164,7 +4193,7 @@
           "the response is the same (204) whether or not the login belongs to a user, and also for an inactive user, the break-glass user, an existing member and a login with the form of a platform id",
           "neither the response time nor rate limiting (429) depends on whether the login belongs to a user",
           "an invitation of anyone but an active user who is not yet a member and is not the break-glass user is discarded and has no effect later",
-          "an invitation closes when the person becomes a member or when the inviter may no longer invite to the project",
+          "an invitation closes for good when the person becomes a member, or when the inviter is deactivated or loses the stored role that let them invite",
           "a new invitation of the same user to the same project replaces the earlier one",
           "nobody can be invited to an archived project (409)",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
@@ -4592,7 +4621,7 @@
             }
           },
           {
-            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything.",
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 1,000 series is refused.",
             "explode": true,
             "in": "query",
             "name": "group_by",
@@ -4693,7 +4722,8 @@
           "range_end must be at most 400 days after range_start",
           "granularity hour allows a range of at most 2,000 hours",
           "a time needs an offset, and its + is written as %2B, or use Z",
-          "group_by repeats its key for each value"
+          "group_by repeats its key for each value",
+          "a query whose result would have more than 1,000 series is refused (422)"
         ],
         "x-permissions": [
           "project.usage.view"
@@ -4736,7 +4766,7 @@
             }
           },
           {
-            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything.",
+            "description": "Return one series for each combination of these. Repeat the key for each value. Left out: one series for everything. A query whose result would have more than 1,000 series is refused.",
             "explode": true,
             "in": "query",
             "name": "group_by",
@@ -4836,7 +4866,8 @@
           "range_end must be at most 400 days after range_start",
           "granularity hour allows a range of at most 2,000 hours",
           "a time needs an offset, and its + is written as %2B, or use Z",
-          "group_by repeats its key for each value"
+          "group_by repeats its key for each value",
+          "a query whose result would have more than 1,000 series is refused (422)"
         ],
         "x-permissions": [
           "platform.usage.view"

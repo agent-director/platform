@@ -480,7 +480,7 @@ def job(kind: str, state: str, **changes: Any) -> dict[str, Any]:
         "created_at": TIME,
         "started_at": None,
         "finished_at": None if state in ("pending", "running") else TIME,
-        "expires_at": None,
+        "expires_at": "2026-01-21T10:00:00Z" if kind == "export" else None,
         "error": FAILURE if state == "failed" else None,
         "result": None,
     }
@@ -489,8 +489,16 @@ def job(kind: str, state: str, **changes: Any) -> dict[str, Any]:
     return {**payload, **changes}
 
 
-@pytest.mark.parametrize("kind", AdminJobKind)
-@pytest.mark.parametrize("state", AdminJobState)
+# Only an export expires.
+KINDS_AND_STATES = [
+    (kind, state)
+    for kind in AdminJobKind
+    for state in AdminJobState
+    if (kind, state) != ("import", "expired")
+]
+
+
+@pytest.mark.parametrize(("kind", "state"), KINDS_AND_STATES)
 def test_a_job_in_every_state(kind: str, state: str) -> None:
     parsed = AdminJob.model_validate(job(kind, state))
     assert parsed.model_dump(mode="json") == job(kind, state)
@@ -551,6 +559,12 @@ def test_the_limit_of_an_error_message() -> None:
     AdminJobError(code=AdminJobErrorCode.internal, message="x" * 500)
     detail = refused(AdminJobError, {"code": "internal", "message": "x" * 501})
     assert detail.startswith("message: String should have at most 500")
+
+
+def test_the_description_of_finished_at_covers_an_expired_export() -> None:
+    description = AdminJob.model_fields["finished_at"].description
+    assert description is not None
+    assert "An expired export keeps it." in description
 
 
 # Every model

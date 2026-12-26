@@ -18,6 +18,7 @@
       "title": "Goals"
     },
     "name": {
+      "description": "The name to show. It needs a visible character, and holds no line break and no character that changes the text direction.",
       "maxLength": 256,
       "minLength": 1,
       "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",

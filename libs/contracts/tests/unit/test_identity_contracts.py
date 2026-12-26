@@ -618,8 +618,11 @@ def test_a_nul_is_refused(model: type[BaseModel], payload: dict[str, str]) -> No
         ("", False),
         (" ", False),
         ("a\nb", False),
-        # A joiner is part of the spelling of some names and emoji.
+        # Joiners and variation selectors are part of some names and emoji.
         ("a\N{ZERO WIDTH JOINER}b", True),
+        ("a\N{ZERO WIDTH NON-JOINER}b", True),
+        ("\N{HEAVY BLACK HEART}\N{VARIATION SELECTOR-16}", True),
+        ("a b", True),
     ],
 )
 def test_the_name_of_a_user_or_project(name: str, valid: bool) -> None:
@@ -632,6 +635,50 @@ def test_the_name_of_a_user_or_project(name: str, valid: bool) -> None:
         else:
             with pytest.raises(ValidationError):
                 model.model_validate(payload)
+
+
+LINE_OR_DIRECTION = [0x061C, 0x200E, 0x200F, *range(0x2028, 0x202F)]
+LINE_OR_DIRECTION += range(0x2066, 0x206A)
+
+
+def refusals(name: str) -> set[str]:
+    """Return the messages for `name` in every field that takes a shown name."""
+    found = set()
+    for model, payload in (
+        (UserCreate, {"login": "bob", "display_name": name}),
+        (UserUpdate, {"display_name": name}),
+        (ProjectCreate, {"slug": "a", "name": name}),
+        (ProjectUpdate, {"name": name}),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            model.model_validate(payload)
+        found |= {item["msg"] for item in caught.value.errors()}
+    return found
+
+
+@pytest.mark.parametrize("code", LINE_OR_DIRECTION, ids=hex)
+def test_a_name_does_not_change_the_text_around_it(code: int) -> None:
+    assert refusals(f"a{chr(code)}b") == {
+        (
+            "Value error, must not contain a line separator or a character that "
+            "changes the text direction"
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\N{ZERO WIDTH JOINER}",
+        "\N{ZERO WIDTH SPACE}",
+        "\N{VARIATION SELECTOR-16}",
+        "\N{HANGUL FILLER}",
+        "\N{BRAILLE PATTERN BLANK} \N{BRAILLE PATTERN BLANK}",
+    ],
+    ids=ascii,
+)
+def test_a_name_shows_something(name: str) -> None:
+    assert refusals(name) == {"Value error, must contain a visible character"}
 
 
 def test_goals_hold_several_lines_and_have_a_limit() -> None:
@@ -766,7 +813,8 @@ def test_a_response_takes_a_stored_identity_and_project() -> None:
 
 
 def test_a_time_needs_an_offset() -> None:
-    member = {"user": ME["user"], "role": "member", "added_at": "2026-01-05T09:00:00"}
+    user = {"id": USER, "login": "bob", "display_name": "Bob"}
+    member = {"user": user, "role": "member", "added_at": "2026-01-05T09:00:00"}
     assert error_types(lambda: ProjectMember.model_validate(member)) == [
         "timezone_aware"
     ]

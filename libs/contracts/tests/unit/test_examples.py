@@ -10,6 +10,13 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from contracts.admin_jobs import (
+    BUNDLE_TTL,
+    EXPORT_TTL,
+    AdminJob,
+    AdminJobKind,
+    ImportBundleUploaded,
+)
 from contracts.conventions import (
     ERROR_STATUS,
     ErrorCode,
@@ -240,6 +247,32 @@ def test_the_job_examples_cover_every_outcome() -> None:
     assert load(INDEX["createExport"]["202"])["state"] == "pending"
 
 
+JOB_OPERATIONS = ("createExport", "createImport", "getAdminJob", "cancelAdminJob")
+
+
+def test_the_times_of_the_job_examples_follow_the_lifetimes() -> None:
+    payloads = [
+        load(name)
+        for operation in JOB_OPERATIONS
+        for scenario, name in INDEX[operation].items()
+        if scenario.startswith("2")
+    ]
+    payloads += load(INDEX["listAdminJobs"]["200"])["items"]
+    jobs = [AdminJob.model_validate(payload) for payload in payloads]
+    assert {job.kind for job in jobs} == set(AdminJobKind)
+    for job in jobs:
+        expected = job.created_at + EXPORT_TTL if job.kind == "export" else None
+        assert job.expires_at == expected
+
+
+def test_the_import_example_starts_while_its_bundle_exists() -> None:
+    uploaded = ImportBundleUploaded.model_validate(
+        load(INDEX["uploadImportBundle"]["201"])
+    )
+    started = AdminJob.model_validate(load(INDEX["createImport"]["202"])).created_at
+    assert uploaded.expires_at - BUNDLE_TTL < started < uploaded.expires_at
+
+
 def test_the_grant_example_shows_every_scope_and_a_model_binding() -> None:
     result = load(INDEX["getAdminJob"]["200.import_role_grants"])["result"]
     assert result["applied"] is False
@@ -303,6 +336,13 @@ def test_the_cost_example_covers_30_days_for_each_group() -> None:
     for series in usage.series:
         assert list(series.group) == usage.query.group_by
         assert [point.bucket_start for point in series.points] == days
+
+
+def test_the_cost_examples_name_the_project_they_are_limited_to() -> None:
+    platform = load(INDEX["getUsageCosts"]["200"])
+    project = load(INDEX["getProjectUsageCosts"]["200"])
+    assert platform["query"]["project_id"] is None
+    assert project["query"]["project_id"] == load(INDEX["getProject"]["200"])["id"]
 
 
 def test_a_range_that_is_too_long_gives_the_documented_error() -> None:

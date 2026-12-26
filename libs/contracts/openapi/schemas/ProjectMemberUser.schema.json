@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A user as the members of a project see them, without their platform role.",
+  "properties": {
+    "display_name": {
+      "description": "The name to show. It can be empty.",
+      "title": "Display Name",
+      "type": "string"
+    },
+    "id": {
+      "pattern": "^user-[a-z][a-z0-9]{23}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "login": {
+      "title": "Login",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "login",
+    "display_name"
+  ],
+  "title": "ProjectMemberUser",
+  "type": "object"
+}

@@ -14,6 +14,7 @@ from contracts import usage
 from contracts.conventions import format_validation_detail
 from contracts.openapi import build_openapi
 from contracts.usage import (
+    MAX_USAGE_SERIES,
     MONEY_DECIMALS,
     BudgetStatus,
     BudgetThreshold,
@@ -300,6 +301,7 @@ def test_the_operations_state_the_rules_of_a_query() -> None:
         "granularity hour allows a range of at most 2,000 hours",
         "a time needs an offset, and its + is written as %2B, or use Z",
         "group_by repeats its key for each value",
+        "a query whose result would have more than 1,000 series is refused (422)",
     ]
     for path in ("/api/usage/costs", "/api/projects/{project_id}/usage/costs"):
         operation = paths[path]["get"]
@@ -308,6 +310,7 @@ def test_the_operations_state_the_rules_of_a_query() -> None:
         assert (group_by["style"], group_by["explode"]) == ("form", True)
         assert group_by["schema"]["uniqueItems"] is True
         assert group_by["required"] is False
+        assert "more than 1,000 series is refused" in group_by["description"]
 
 
 # Responses
@@ -336,6 +339,14 @@ def test_usage_response_round_trip() -> None:
     assert UsageResponse.model_validate_json(parsed.model_dump_json(), strict=True) == (
         parsed
     )
+
+
+def test_a_response_has_a_limited_number_of_series() -> None:
+    assert MAX_USAGE_SERIES == 1000
+    series = RESPONSE["series"] * 1000
+    UsageResponse.model_validate({**RESPONSE, "series": series})
+    detail = refused(UsageResponse, {**RESPONSE, "series": [*series, *series[:1]]})
+    assert detail.startswith("series: List should have at most 1000 items")
 
 
 def test_a_group_is_keyed_by_dimension() -> None:

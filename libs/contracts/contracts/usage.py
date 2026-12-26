@@ -95,6 +95,9 @@ _MAX_RANGE = timedelta(days=400)
 # Keeps a series at 2,000 points or fewer. The longest range has fewer points than
 # that for every other granularity.
 _MAX_HOURLY_RANGE = timedelta(hours=2000)
+MAX_USAGE_SERIES = 1000
+"""The most series that one response holds."""
+
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
@@ -129,6 +132,10 @@ class UsageQueryBase(BaseModel):
                 "granularity hour allows a range of at most 2,000 hours",
                 "a time needs an offset, and its + is written as %2B, or use Z",
                 "group_by repeats its key for each value",
+                (
+                    f"a query whose result would have more than {MAX_USAGE_SERIES:,} "
+                    "series is refused (422)"
+                ),
             ]
         },
     )
@@ -154,7 +161,8 @@ class UsageQueryBase(BaseModel):
         max_length=3,
         description=(
             "Return one series for each combination of these. Repeat the key for "
-            "each value. Left out: one series for everything."
+            "each value. Left out: one series for everything. A query whose result "
+            f"would have more than {MAX_USAGE_SERIES:,} series is refused."
         ),
         json_schema_extra={"uniqueItems": True},
     )
@@ -281,7 +289,7 @@ class UsageResponse(BaseModel):
         )
     )
     as_of: AwareDatetime = Field(description="The time up to which costs are counted.")
-    series: list[CostSeries]
+    series: list[CostSeries] = Field(max_length=MAX_USAGE_SERIES)
 
 
 # Budgets

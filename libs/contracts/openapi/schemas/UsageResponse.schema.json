@@ -190,6 +190,7 @@
       "items": {
         "$ref": "#/$defs/CostSeries"
       },
+      "maxItems": 1000,
       "title": "Series",
       "type": "array"
     },
