@@ -28,6 +28,9 @@ class DbEnv(Protocol):
     def app(self) -> Mapping[str, str]: ...
 
     @property
+    def worker(self) -> Mapping[str, str]: ...
+
+    @property
     def probe(self) -> Mapping[str, str]: ...
 
     @property

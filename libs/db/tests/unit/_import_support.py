@@ -58,6 +58,7 @@ def clone_database(server: PgServer, template: str) -> DbEnv:
         name,
         _env(server, name, "platform"),
         _env(server, name, "platform_app"),
+        _env(server, name, "platform_worker"),
         _env(server, name, "platform_probe"),
         _env(server, name, "postgres"),
     )
@@ -78,12 +79,14 @@ class _Clone:
         database: str,
         owner: Mapping[str, str],
         app: Mapping[str, str],
+        worker: Mapping[str, str],
         probe: Mapping[str, str],
         superuser: Mapping[str, str],
     ) -> None:
         self.database = database
         self.owner = owner
         self.app = app
+        self.worker = worker
         self.probe = probe
         self.superuser = superuser
 

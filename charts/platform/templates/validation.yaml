@@ -4,8 +4,8 @@
 {{- if and .Values.workers.enabled (not (or .Values.temporal.enabled .Values.temporalDev.enabled)) }}
 {{- fail "workers.enabled requires one Temporal profile: set temporal.enabled=true or temporalDev.enabled=true" }}
 {{- end }}
-{{- if ne (len (uniq (list .Values.database.appUser .Values.database.probeUser .Values.database.substrateUser))) 3 }}
-{{- fail "database.appUser, database.probeUser and database.substrateUser must be pairwise distinct" }}
+{{- if ne (len (uniq (list .Values.database.appUser .Values.database.workerUser .Values.database.probeUser .Values.database.substrateUser))) 4 }}
+{{- fail "database.appUser, database.workerUser, database.probeUser and database.substrateUser must be pairwise distinct" }}
 {{- end }}
 {{- if .Values.dbMigrator.enabled }}
 {{- if ne (int .Values.unifiedApi.replicaCount) 1 }}

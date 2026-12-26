@@ -76,6 +76,8 @@ spec:
                   key: password
             - name: PLATFORM_APP_ROLE
               value: {{ .Values.database.appUser | quote }}
+            - name: PLATFORM_WORKER_ROLE
+              value: {{ .Values.database.workerUser | quote }}
             - name: PLATFORM_PROBE_ROLE
               value: {{ .Values.database.probeUser | quote }}
             {{- include "platform.dbBackupEnv" . | nindent 12 }}

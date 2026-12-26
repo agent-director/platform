@@ -8,15 +8,19 @@ from typing import Any, LiteralString, cast
 import psycopg
 import psycopg.sql
 import pytest
+from _error_support import error_of_sql
 from _migration_support import ConnectionOp, DbEnv, connect, run_sql
 from sqlalchemy import text
+from test_models_runs_audit import Rows, World, world  # noqa: F401  (fixture)
 
 from agent_director_db import migrate
 from agent_director_db.backup_types import NoBackupConfigured
 from agent_director_db.engine import create_sync
+from agent_director_db.ids import make_id
 from agent_director_db.migrations import helpers
 
 APP = "platform_app"
+WORKER = "platform_worker"
 PROBE = "platform_probe"
 TABLE_PRIVILEGES = (
     "SELECT",
@@ -116,7 +120,7 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
                 problems.append(
                     f"SECURITY DEFINER function {name} does not pin search_path"
                 )
-            for role in (APP, PROBE):
+            for role in (APP, WORKER, PROBE):
                 if scalar_in(
                     connection,
                     f"SELECT has_function_privilege('{role}', {oid}, 'EXECUTE')",
@@ -124,14 +128,16 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
                     problems.append(
                         f"{role} can execute SECURITY DEFINER function {name}"
                     )
-        app_can = scalar_in(
-            connection, f"SELECT has_function_privilege('{APP}', {oid}, 'EXECUTE')"
-        )
-        if app_can != (name in check_functions) and not secdef:
-            problems.append(
-                f"app EXECUTE on {name} is {app_can} but it is "
-                f"{'' if name in check_functions else 'not '}a CHECK function"
+        for label, role in (("app", APP), ("worker", WORKER)):
+            can = scalar_in(
+                connection,
+                f"SELECT has_function_privilege('{role}', {oid}, 'EXECUTE')",
             )
+            if can != (name in check_functions) and not secdef:
+                problems.append(
+                    f"{label} EXECUTE on {name} is {can} but it is "
+                    f"{'' if name in check_functions else 'not '}a CHECK function"
+                )
         if scalar_in(
             connection, f"SELECT has_function_privilege('{PROBE}', {oid}, 'EXECUTE')"
         ):
@@ -177,8 +183,43 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
             f"probe has sequence {privilege} on",
         )
 
-    # Append-only tables: no table-level UPDATE/DELETE/TRUNCATE for the app role,
-    # both triggers present, and column-level UPDATE only behind a guard trigger.
+    # The worker role holds the privileges its listing names on the tables the
+    # listing names, and nothing on any other table, view or sequence.
+    for privilege in TABLE_PRIVILEGES:
+        listed = {
+            table
+            for table, privileges in helpers.WORKER_TABLES.items()
+            if privilege in privileges
+        }
+        if privilege == "SELECT":
+            listed.add("alembic_version")
+        held = {
+            row[0]
+            for row in rows(
+                "SELECT c.relname FROM pg_class c "
+                "WHERE c.relnamespace = 'public'::regnamespace "
+                "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                + not_extension
+                + f"AND has_table_privilege('{WORKER}', c.oid, '{privilege}')"
+            )
+        }
+        for name in sorted(held - listed):
+            problems.append(f"worker has {privilege} on: {name}")
+        for name in sorted(listed - held):
+            problems.append(f"worker lacks {privilege} on: {name}")
+    for privilege in SEQUENCE_PRIVILEGES:
+        flag(
+            "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace "
+            "AND c.relkind = 'S' "
+            + not_extension
+            + "AND CASE WHEN c.relkind = 'S' THEN "
+            + f"has_sequence_privilege('{WORKER}', c.oid, '{privilege}') END",
+            f"worker has sequence {privilege} on",
+        )
+
+    # Append-only tables: no table-level UPDATE/DELETE/TRUNCATE for a runtime
+    # role, both triggers present, and column-level UPDATE only behind a guard
+    # trigger.
     for oid, table in rows(
         "SELECT DISTINCT c.oid, c.relname FROM pg_trigger t "
         "JOIN pg_class c ON c.oid = t.tgrelid "
@@ -207,35 +248,35 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
             problems.append(
                 f"append-only table {table} lacks its BEFORE TRUNCATE statement trigger"
             )
-        for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
-            if scalar_in(
-                connection, f"SELECT has_table_privilege('{APP}', {oid}, '{privilege}')"
-            ):
-                problems.append(
-                    f"app role has table-level {privilege} on append-only table {table}"
-                )
-        granted_columns = rows(
-            "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = %s AND a.attnum > 0 "
-            "AND NOT a.attisdropped AND a.attacl IS NOT NULL "
-            f"AND has_column_privilege('{APP}', a.attrelid, a.attnum, 'UPDATE')",
-            (oid,),
-        )
-        if granted_columns and f"agent_director_{table}_guard" not in row_guards:
-            problems.append(
-                f"app role can update columns of append-only table {table} without a guard trigger"
+        for label, role in (("app", APP), ("worker", WORKER)):
+            for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
+                if scalar_in(
+                    connection,
+                    f"SELECT has_table_privilege('{role}', {oid}, '{privilege}')",
+                ):
+                    problems.append(
+                        f"{label} role has table-level {privilege} "
+                        f"on append-only table {table}"
+                    )
+            granted_columns = rows(
+                "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = %s "
+                "AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL "
+                f"AND has_column_privilege('{role}', a.attrelid, a.attnum, 'UPDATE')",
+                (oid,),
             )
+            if granted_columns and f"agent_director_{table}_guard" not in row_guards:
+                problems.append(
+                    f"{label} role can update columns of append-only table {table} "
+                    "without a guard trigger"
+                )
     for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
-        if scalar_in(
-            connection,
-            f"SELECT has_table_privilege('{APP}', 'public.alembic_version', '{privilege}')",
-        ):
-            problems.append(f"app role has {privilege} on alembic_version")
-        if scalar_in(
-            connection,
-            f"SELECT has_table_privilege('{PROBE}', 'public.alembic_version', '{privilege}')",
-        ):
-            problems.append(f"probe role has {privilege} on alembic_version")
-    for role in (APP, PROBE):
+        for label, role in (("app", APP), ("worker", WORKER), ("probe", PROBE)):
+            if scalar_in(
+                connection,
+                f"SELECT has_table_privilege('{role}', 'public.alembic_version', '{privilege}')",
+            ):
+                problems.append(f"{label} role has {privilege} on alembic_version")
+    for role in (APP, WORKER, PROBE):
         if not scalar_in(
             connection,
             f"SELECT has_table_privilege('{role}', 'public.alembic_version', 'SELECT')",
@@ -393,10 +434,79 @@ def test_probe_cannot_read_anything_but_alembic_version(migrated_db: DbEnv) -> N
         ),
         (
             [
+                "CREATE FUNCTION public.worker_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "GRANT EXECUTE ON FUNCTION public.worker_fn() TO platform_worker",
+            ],
+            "worker EXECUTE on worker_fn is True but it is not a CHECK function",
+        ),
+        (
+            [
+                (
+                    "CREATE FUNCTION public.definer() RETURNS int LANGUAGE sql "
+                    "SECURITY DEFINER AS 'SELECT 1'"
+                ),
+                "GRANT EXECUTE ON FUNCTION public.definer() TO platform_worker",
+            ],
+            "platform_worker can execute SECURITY DEFINER function definer",
+        ),
+        (
+            [
                 "CREATE TABLE public.t (id int)",
                 "GRANT SELECT ON public.t TO platform_probe",
             ],
             "probe has SELECT on: t",
+        ),
+        (
+            [
+                "CREATE TABLE public.t (id int)",
+                "GRANT SELECT ON public.t TO platform_worker",
+            ],
+            "worker has SELECT on: t",
+        ),
+        (
+            ["GRANT DELETE ON public.runs TO platform_worker"],
+            "worker has DELETE on: runs",
+        ),
+        (
+            ["REVOKE INSERT ON public.run_events FROM platform_worker"],
+            "worker lacks INSERT on: run_events",
+        ),
+        (
+            ["REVOKE SELECT ON public.workflows FROM platform_worker"],
+            "worker lacks SELECT on: workflows",
+        ),
+        (
+            ["GRANT UPDATE ON public.run_events TO platform_worker"],
+            "worker role has table-level UPDATE on append-only table run_events",
+        ),
+        (
+            ["GRANT SELECT ON public.users TO platform_worker"],
+            "worker has SELECT on: users",
+        ),
+        (
+            [
+                (
+                    "CREATE VIEW public.worker_v WITH (security_invoker = true) "
+                    "AS SELECT 1 AS one"
+                ),
+                "GRANT SELECT ON public.worker_v TO platform_worker",
+            ],
+            "worker has SELECT on: worker_v",
+        ),
+        (
+            ["GRANT INSERT ON public.alembic_version TO platform_worker"],
+            "worker role has INSERT on alembic_version",
+        ),
+        (
+            [
+                "CREATE SEQUENCE public.s",
+                "GRANT USAGE ON SEQUENCE public.s TO platform_worker",
+            ],
+            "worker has sequence USAGE on: s",
+        ),
+        (
+            [*APPEND_ONLY_TABLE, "GRANT DELETE ON public.led TO platform_worker"],
+            "worker role has table-level DELETE on append-only table led",
         ),
         (
             [
@@ -502,7 +612,7 @@ def _matrix(connection: "psycopg.Connection[Any]", role: str) -> set[tuple[Any, 
 def extra_runtime_role(
     fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[str]:
-    """A login role that ``RUNTIME_ROLES`` names as a second runtime role.
+    """A login role that ``RUNTIME_ROLES`` names as another wide runtime role.
 
     The role is created before the test and dropped, with every privilege the
     migration granted it, afterwards.
@@ -532,7 +642,7 @@ def extra_runtime_role(
             run_sql(admin, f'DROP ROLE "{extra}"')
 
 
-def test_a_second_runtime_role_gets_what_the_app_role_gets(
+def test_another_wide_runtime_role_gets_what_the_app_role_gets(
     fresh_db: DbEnv, extra_runtime_role: str
 ) -> None:
     extra = extra_runtime_role
@@ -599,6 +709,7 @@ EXPECTED_DATABASE_ACL = {
     ("platform", "CREATE"),
     ("platform", "TEMPORARY"),
     (APP, "CONNECT"),
+    (WORKER, "CONNECT"),
     (PROBE, "CONNECT"),
 }
 
@@ -646,6 +757,7 @@ def test_the_database_privileges_of_every_named_role(migrated_db: DbEnv) -> None
         for name, connect_ok, temp_ok in (
             ("platform", True, True),
             (APP, True, False),
+            (WORKER, True, False),
             (PROBE, True, False),
             (role, False, False),
         ):
@@ -655,10 +767,11 @@ def test_the_database_privileges_of_every_named_role(migrated_db: DbEnv) -> None
             )
             with connect(migrated_db.owner) as connection:
                 assert run_sql(connection, query).fetchone() == (connect_ok, temp_ok)
-    for env in (migrated_db.owner, migrated_db.app, migrated_db.probe):
+    worker = migrated_db.worker
+    for env in (migrated_db.owner, migrated_db.app, worker, migrated_db.probe):
         with connect(env) as connection:
             assert scalar_in(connection, "SELECT 1") == 1
-    for env in (migrated_db.app, migrated_db.probe):
+    for env in (migrated_db.app, worker, migrated_db.probe):
         with connect(env) as connection:
             with pytest.raises(psycopg.errors.InsufficientPrivilege) as caught:
                 connection.execute("CREATE TEMP TABLE scratch (id int)")
@@ -703,7 +816,7 @@ def test_the_grants_do_not_depend_on_the_database_name(fresh_db: DbEnv) -> None:
             run_sql(connection, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-def test_a_second_runtime_role_can_connect_but_not_create_temporary_objects(
+def test_another_wide_runtime_role_can_connect_but_not_create_temporary_objects(
     fresh_db: DbEnv, extra_runtime_role: str
 ) -> None:
     extra = extra_runtime_role
@@ -748,5 +861,273 @@ def test_helper_made_objects_pass_the_checker(migrated_db: DbEnv) -> None:
             op, ("phase_transitions", "decisions"), "^audit-[a-z][a-z0-9]{23}$"
         )
     engine.dispose()
+    with connect(migrated_db.owner) as connection:
+        assert privilege_violations(connection) == []
+
+
+# --- The worker role ---------------------------------------------------------
+
+# Every relation privilege the worker role holds at head, written out: the
+# definitions it reads, its runs and run events, and the version table.
+EXPECTED_WORKER_RELATION_PRIVILEGES = {
+    ("agent_instruction_profiles", "SELECT"),
+    ("agent_variants", "SELECT"),
+    ("agents", "SELECT"),
+    ("alembic_version", "SELECT"),
+    ("block_integration_requirements", "SELECT"),
+    ("blocks", "SELECT"),
+    ("instruction_profiles", "SELECT"),
+    ("integrations", "SELECT"),
+    ("logical_models", "SELECT"),
+    ("project_agent_bindings", "SELECT"),
+    ("project_block_bindings", "SELECT"),
+    ("project_instruction_profile_bindings", "SELECT"),
+    ("project_integration_bindings", "SELECT"),
+    ("project_logical_model_bindings", "SELECT"),
+    ("project_variant_bindings", "SELECT"),
+    ("project_workflow_bindings", "SELECT"),
+    ("projects", "SELECT"),
+    ("run_events", "INSERT"),
+    ("run_events", "SELECT"),
+    ("runs", "INSERT"),
+    ("runs", "SELECT"),
+    ("runs", "UPDATE"),
+    ("tasks", "SELECT"),
+    ("variants", "SELECT"),
+    ("workflow_edges", "SELECT"),
+    ("workflow_nodes", "SELECT"),
+    ("workflows", "SELECT"),
+}
+
+# What one role holds, read from the catalog's ACLs as ``runtime_grants`` reads
+# them: a table that has no ACL of its own holds only the owner's default.
+_ROLE_RELATION_ACL = """
+    SELECT c.relname, a.privilege_type, a.is_grantable
+    FROM pg_class c
+    CROSS JOIN LATERAL aclexplode(coalesce(
+      c.relacl,
+      acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char", c.relowner)
+    )) a
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+      AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %(role)s)
+"""
+
+_ROLE_COLUMN_ACL = """
+    SELECT c.relname, t.attname, a.privilege_type, a.is_grantable
+    FROM pg_class c
+    JOIN pg_attribute t ON t.attrelid = c.oid AND NOT t.attisdropped
+         AND t.attacl IS NOT NULL
+    CROSS JOIN LATERAL aclexplode(t.attacl) a
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %(role)s)
+"""
+
+_ROLE_DEFAULT_ACL = """
+    SELECT d.defaclobjtype::text, a.privilege_type, a.is_grantable
+    FROM pg_default_acl d
+    CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+    WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %(role)s)
+"""
+
+_ROLE_FUNCTION_ACL = """
+    SELECT p.proname, a.is_grantable
+    FROM pg_proc p
+    CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND a.privilege_type = 'EXECUTE'
+      AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %(role)s)
+"""
+
+
+def role_acl_snapshot(
+    connection: "psycopg.Connection[Any]", role: str
+) -> dict[str, set[tuple[Any, ...]]]:
+    """Every relation, column, default and function privilege ``role`` holds."""
+    return {
+        name: {
+            tuple(row)
+            for row in connection.execute(
+                cast("LiteralString", query), {"role": role}
+            ).fetchall()
+        }
+        for name, query in (
+            ("relations", _ROLE_RELATION_ACL),
+            ("columns", _ROLE_COLUMN_ACL),
+            ("defaults", _ROLE_DEFAULT_ACL),
+            ("functions", _ROLE_FUNCTION_ACL),
+        )
+    }
+
+
+def test_the_worker_role_holds_exactly_the_listed_privileges_at_head(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        snapshot = role_acl_snapshot(connection, WORKER)
+        check_functions = {row[0] for row in run_sql(connection, _CHECK_FUNCTIONS)}
+        usage = scalar_in(
+            connection, f"SELECT has_schema_privilege('{WORKER}', 'public', 'USAGE')"
+        )
+        create = scalar_in(
+            connection, f"SELECT has_schema_privilege('{WORKER}', 'public', 'CREATE')"
+        )
+    assert {(name, privilege) for name, privilege, _ in snapshot["relations"]} == (
+        EXPECTED_WORKER_RELATION_PRIVILEGES
+    )
+    assert len(snapshot["relations"]) == len(EXPECTED_WORKER_RELATION_PRIVILEGES)
+    assert not any(grantable for *_, grantable in snapshot["relations"])
+    # No column privilege, no default privilege, EXECUTE on the CHECK functions only.
+    assert snapshot["columns"] == set()
+    assert snapshot["defaults"] == set()
+    assert {name for name, _ in snapshot["functions"]} == check_functions
+    assert check_functions
+    assert not any(grantable for _, grantable in snapshot["functions"])
+    assert usage is True
+    assert create is False
+
+
+def test_the_worker_role_reads_definitions_and_writes_runs_and_events(
+    world: World,  # noqa: F811 - the fixture imported from test_models_runs_audit
+) -> None:
+    with connect(world.worker, autocommit=False) as connection:
+        for table, column, value in (
+            ("workflows", "id", world.workflow),
+            ("workflow_nodes", "workflow_id", world.workflow),
+            ("projects", "id", world.project),
+            ("tasks", "id", world.task),
+        ):
+            assert run_sql(
+                connection,
+                f"SELECT count(*) FROM {table} WHERE {column} = %s",
+                (value,),
+            ).fetchone() == (1,)
+        rows = Rows(connection, world.owner)
+        run = rows.run(
+            world.project,
+            task_id=world.task,
+            workflow_id=world.workflow,
+            workflow_version=1,
+            workflow_profile="full",
+        )
+        rows.event(world.project, run, 1)
+        rows.event(world.project, run, 2, event_type="node.finished")
+        # A fork names its parent, which the insert trigger reads with a row lock.
+        child = rows.run(world.project, parent_run_id=run)
+        assert run_sql(
+            connection, "SELECT id FROM runs WHERE id = %s FOR UPDATE", (run,)
+        ).fetchall() == [(run,)]
+        # A repeated insert of a run or an event is skipped, not an error.
+        identifier = make_id("run")
+        for _ in range(2):
+            inserted = run_sql(
+                connection,
+                "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
+                " temporal_run_id) VALUES (%s, %s, %s, %s, %s)"
+                " ON CONFLICT (id) DO NOTHING",
+                (identifier, world.owner, world.project, "wf-c", "tr-c"),
+            )
+        assert inserted.rowcount == 0
+        for _ in range(2):
+            inserted = run_sql(
+                connection,
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type) VALUES (%s, %s, %s, %s, 3, 'node.started')"
+                " ON CONFLICT (run_id, seq) DO NOTHING",
+                (make_id("event"), world.owner, world.project, run),
+            )
+        assert inserted.rowcount == 0
+        run_sql(
+            connection,
+            "UPDATE runs SET status = 'running', current_node_key = 'n1' WHERE id = %s",
+            (run,),
+        )
+        run_sql(
+            connection,
+            "UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = %s",
+            (run,),
+        )
+        assert run_sql(
+            connection, "SELECT count(*) FROM run_events WHERE run_id = %s", (run,)
+        ).fetchone() == (3,)
+        connection.commit()
+    with connect(world.env) as connection:
+        assert run_sql(
+            connection, "SELECT status FROM runs WHERE id = %s", (run,)
+        ).fetchone() == ("succeeded",)
+        assert run_sql(
+            connection, "SELECT parent_run_id FROM runs WHERE id = %s", (child,)
+        ).fetchone() == (run,)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT count(*) FROM users",
+        "SELECT count(*) FROM user_identities",
+        "SELECT count(*) FROM credentials",
+        "SELECT count(*) FROM model_deployments",
+        "SELECT count(*) FROM audit_events",
+        "SELECT count(*) FROM decisions",
+        "INSERT INTO audit_events (id) VALUES ('x')",
+        "INSERT INTO decisions (id) VALUES ('x')",
+        "UPDATE run_events SET event_type = 'x'",
+        "DELETE FROM run_events",
+        "TRUNCATE run_events",
+        "DELETE FROM runs",
+        "TRUNCATE runs",
+        "INSERT INTO workflows (id) VALUES ('x')",
+        "UPDATE tasks SET title = 'x'",
+        "DELETE FROM projects",
+        "CREATE TABLE public.mine (id int)",
+        "SELECT public.agent_director_purge_project('p', 'a reason', 'audit-x')",
+        "SELECT public.agent_director_purge_runs_before('p', now(), 'a reason', 'audit-x')",
+    ],
+)
+def test_the_worker_role_is_refused_what_its_listing_leaves_out(
+    migrated_db: DbEnv, statement: str
+) -> None:
+    error = error_of_sql(migrated_db.worker, statement)
+    assert isinstance(error, psycopg.errors.InsufficientPrivilege), error
+    assert error.sqlstate == "42501"
+
+
+def test_the_worker_role_cannot_reach_what_the_owner_creates_later(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        run_sql(connection, "CREATE TABLE public.later_t (id int)")
+        run_sql(connection, "INSERT INTO public.later_t VALUES (1)")
+        run_sql(connection, "CREATE SEQUENCE public.later_s")
+        run_sql(
+            connection,
+            "CREATE FUNCTION public.later_f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        )
+    engine = create_sync(migrated_db.owner)
+    with engine.begin() as connection:
+        helpers.create_view(
+            ConnectionOp(connection), "later_v", "SELECT id FROM public.later_t"
+        )
+    engine.dispose()
+    # The app role reaches the table, the sequence and the view; the worker
+    # role reaches none of them, whichever way the owner made them.
+    with connect(migrated_db.app) as connection:
+        assert run_sql(connection, "SELECT id FROM public.later_t").fetchall() == [(1,)]
+        assert run_sql(connection, "SELECT nextval('public.later_s')").fetchone() == (
+            1,
+        )
+        assert run_sql(connection, "SELECT id FROM public.later_v").fetchall() == [(1,)]
+    worker = migrated_db.worker
+    for statement in (
+        "SELECT id FROM public.later_t",
+        "INSERT INTO public.later_t VALUES (2)",
+        "UPDATE public.later_t SET id = 2",
+        "DELETE FROM public.later_t",
+        "SELECT nextval('public.later_s')",
+        "SELECT id FROM public.later_v",
+        "SELECT public.later_f()",
+    ):
+        error = error_of_sql(worker, statement)
+        assert isinstance(error, psycopg.errors.InsufficientPrivilege), statement
     with connect(migrated_db.owner) as connection:
         assert privilege_violations(connection) == []

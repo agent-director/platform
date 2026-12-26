@@ -165,10 +165,12 @@
         "substrateUser",
         "substrateDatabase",
         "appUser",
+        "workerUser",
         "probeUser"
       ],
       "properties": {
         "appUser": { "$ref": "#/definitions/sqlRole" },
+        "workerUser": { "$ref": "#/definitions/sqlRole" },
         "probeUser": { "$ref": "#/definitions/sqlRole" },
         "teamId": { "type": "string", "minLength": 1 },
         "version": { "type": "string", "minLength": 1 },
