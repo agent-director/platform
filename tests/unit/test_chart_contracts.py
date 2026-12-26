@@ -1264,6 +1264,7 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "platform",
         "langfuse",
         "temporal",
+        "vikunja",
         "admin",
         "pg_admin",
         "Upper",
@@ -1281,6 +1282,7 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "langfuse",
         "temporal",
         "temporal_visibility",
+        "vikunja",
         "Upper",
         "1abc",
         "",
@@ -2986,8 +2988,14 @@ def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
     documents = render(Path(chart_dir))
     users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert users["platform_app"] == [] and users["platform_probe"] == []
-    # deploy.sh and the kind tests pick the substrate user by exclusion; render order must not matter.
-    known = {"platform", "langfuse", "temporal", "platform_app", "platform_probe"}
+    known = {
+        "platform",
+        "langfuse",
+        "temporal",
+        "vikunja",
+        "platform_app",
+        "platform_probe",
+    }
     assert [user for user in users if user not in known] == ["agent_substrate"]
     custom = render(
         Path(chart_dir),
@@ -2996,6 +3004,40 @@ def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
     custom_users = resource(custom, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert {"svc_app", "svc_probe"} <= set(custom_users)
     assert "platform_app" not in custom_users
+
+
+def test_task_tracker_role_is_flagless_and_owns_only_its_own_database(
+    chart_dir: str,
+) -> None:
+    spec = resource(render(Path(chart_dir)), "postgresql", f"{RELEASE}-db")["spec"]
+    assert spec["users"]["vikunja"] == []
+    assert [
+        name for name, owner in spec["databases"].items() if owner == "vikunja"
+    ] == ["vikunja"]
+
+
+def test_postgres_names_the_substrate_user_and_database_in_annotations(
+    chart_dir: str,
+) -> None:
+    annotations = resource(render(Path(chart_dir)), "postgresql", f"{RELEASE}-db")[
+        "metadata"
+    ]["annotations"]
+    assert annotations["agent-director.io/substrate-database-user"] == "agent_substrate"
+    assert annotations["agent-director.io/substrate-database"] == "agent_substrate"
+    custom = render(
+        Path(chart_dir),
+        {
+            "database.substrateUser": "svc_substrate",
+            "database.substrateDatabase": "svc_substrate_db",
+        },
+    )
+    postgres = resource(custom, "postgresql", f"{RELEASE}-db")
+    assert postgres["metadata"]["annotations"] == {
+        "agent-director.io/substrate-database-user": "svc_substrate",
+        "agent-director.io/substrate-database": "svc_substrate_db",
+    }
+    assert postgres["spec"]["users"]["svc_substrate"] == []
+    assert postgres["spec"]["databases"]["svc_substrate_db"] == "svc_substrate"
 
 
 def runtime_role_slots() -> list[tuple[str, str]]:
@@ -3693,7 +3735,9 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ),
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
+        ("database.appUser", "vikunja"),
         ("database.probeUser", "Bad-Role"),
+        ("database.probeUser", "vikunja"),
     ],
 )
 def test_backup_and_role_values_are_schema_validated(

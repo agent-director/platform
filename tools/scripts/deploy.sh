@@ -505,11 +505,16 @@ pg = by_kind("postgresql")[0]
 db_name = pg["metadata"]["name"]
 db_ns = sys.argv[1]
 db_dns = f"{db_name}.{db_ns}.svc.cluster.local"
-db_users = list(pg["spec"]["users"].keys())
-owners = set(pg["spec"]["databases"].values())
-# The flagless app and probe roles own no database, so they never qualify as the substrate user, whatever their render order.
-substrate_user = [u for u in db_users if u not in {"platform", "langfuse", "temporal"} and u in owners][0]
-substrate_db = [k for k, v in pg["spec"]["databases"].items() if v == substrate_user][0]
+annotations = pg["metadata"].get("annotations") or {}
+def substrate_name(annotation, section):
+    value = annotations.get(annotation)
+    if not value:
+        sys.exit(f"postgresql/{db_name} lacks the annotation {annotation}")
+    if value not in pg["spec"][section]:
+        sys.exit(f"annotation {annotation} of postgresql/{db_name} names {value}, which is not in spec.{section}")
+    return value
+substrate_user = substrate_name("agent-director.io/substrate-database-user", "users")
+substrate_db = substrate_name("agent-director.io/substrate-database", "databases")
 rustfs_svc = [s for s in by_kind("Service") if s.get("spec", {}).get("selector", {}).get("app") == "rustfs"][0]
 rustfs_secret = [s for s in by_kind("Secret") if s["metadata"]["name"].endswith("-rustfs-auth")][0]["metadata"]["name"]
 rustfs_bucket_jobs = [

@@ -2,6 +2,10 @@ apiVersion: acid.zalan.do/v1
 kind: postgresql
 metadata:
   name: {{ include "platform.databaseName" . }}
+  annotations:
+    # deploy.sh and the kind tests read the substrate user and database from here.
+    agent-director.io/substrate-database-user: {{ .Values.database.substrateUser | quote }}
+    agent-director.io/substrate-database: {{ .Values.database.substrateDatabase | quote }}
   labels:
     app: postgres
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -19,6 +23,7 @@ spec:
     platform: []
     langfuse: []
     temporal: []
+    vikunja: []
     # No flags: LOGIN only, no superuser/createdb/memberships. Privileges come from the migrator's role baseline.
     {{ .Values.database.appUser }}: []
     {{ .Values.database.probeUser }}: []
@@ -28,6 +33,7 @@ spec:
     langfuse: langfuse
     temporal: temporal
     temporal_visibility: temporal
+    vikunja: vikunja
     {{ .Values.database.substrateDatabase }}: {{ .Values.database.substrateUser }}
   postgresql:
     version: {{ .Values.database.version | quote }}

@@ -30,6 +30,9 @@ from tests.integration.conftest import (
     parse_resources,
 )
 
+SUBSTRATE_USER_ANNOTATION = "agent-director.io/substrate-database-user"
+SUBSTRATE_DATABASE_ANNOTATION = "agent-director.io/substrate-database"
+
 FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
@@ -280,15 +283,22 @@ class ScriptHarness:
         manifest_docs: list[dict[str, Any]] = [
             {
                 "kind": "postgresql",
-                "metadata": {"name": "release-unit-db"},
+                "metadata": {
+                    "name": "release-unit-db",
+                    "annotations": {
+                        SUBSTRATE_USER_ANNOTATION: "agent_substrate",
+                        SUBSTRATE_DATABASE_ANNOTATION: "agent_substrate",
+                    },
+                },
                 "spec": {
                     "users": {
                         "platform": (),
                         "langfuse": (),
                         "temporal": (),
-                        # Listed before the substrate user: selection must not depend on render order.
+                        # Listed before the substrate user: nothing may pick it by position.
                         "platform_app": (),
                         "platform_probe": (),
+                        "vikunja": (),
                         "agent_substrate": (),
                     },
                     "databases": {
@@ -296,6 +306,7 @@ class ScriptHarness:
                         "langfuse": "langfuse",
                         "temporal": "temporal",
                         "temporal_visibility": "temporal",
+                        "vikunja": "vikunja",
                         "agent_substrate": "agent_substrate",
                     },
                 },
@@ -439,7 +450,10 @@ class ScriptHarness:
             },
         ]
         manifest_path = directory / "FAKE_PLATFORM_MANIFEST.yaml"
-        manifest_path.write_text(yaml.safe_dump_all(manifest_docs), encoding="utf-8")
+        # Keep the order above: the database users are deliberately not in alphabetical order.
+        manifest_path.write_text(
+            yaml.safe_dump_all(manifest_docs, sort_keys=False), encoding="utf-8"
+        )
         self.env["FAKE_PLATFORM_MANIFEST"] = str(manifest_path)
         kubeconfig = self.root / ".cache" / "clusters" / "owned-unit" / "kubeconfig"
         kubeconfig.parent.mkdir(parents=True, exist_ok=True)
@@ -913,6 +927,47 @@ def test_substrate_receives_the_rustfs_trust_and_the_right_database_user(
         if " get configmap release-unit-platform-rustfs-trust " in command
     ]
     assert len(copied) >= 2  # waited for, then copied
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "message"),
+    [
+        (
+            SUBSTRATE_USER_ANNOTATION,
+            None,
+            f"lacks the annotation {SUBSTRATE_USER_ANNOTATION}",
+        ),
+        (
+            SUBSTRATE_DATABASE_ANNOTATION,
+            None,
+            f"lacks the annotation {SUBSTRATE_DATABASE_ANNOTATION}",
+        ),
+        (SUBSTRATE_USER_ANNOTATION, "ghost", "ghost, which is not in spec.users"),
+        (
+            SUBSTRATE_DATABASE_ANNOTATION,
+            "ghost",
+            "ghost, which is not in spec.databases",
+        ),
+    ],
+)
+def test_the_substrate_names_must_be_annotated_and_exist_in_the_database_spec(
+    harness: ScriptHarness, annotation: str, value: str | None, message: str
+) -> None:
+    manifest = Path(harness.env["FAKE_PLATFORM_MANIFEST"])
+    documents = list(yaml.safe_load_all(manifest.read_text(encoding="utf-8")))
+    annotations = documents[0]["metadata"]["annotations"]
+    if value is None:
+        del annotations[annotation]
+    else:
+        annotations[annotation] = value
+    manifest.write_text(
+        yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8"
+    )
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not any(command.startswith("helm upgrade") for command in harness.commands)
     assert deploy_leftovers(harness) == []
 
 

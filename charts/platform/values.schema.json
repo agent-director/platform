@@ -15,7 +15,16 @@
       "pattern": "^[a-z][a-z0-9_]*$",
       "not": {
         "anyOf": [
-          { "enum": ["postgres", "platform", "langfuse", "temporal", "admin"] },
+          {
+            "enum": [
+              "postgres",
+              "platform",
+              "langfuse",
+              "temporal",
+              "vikunja",
+              "admin"
+            ]
+          },
           { "pattern": "^pg_" }
         ]
       }
@@ -176,6 +185,7 @@
                   "platform",
                   "langfuse",
                   "temporal",
+                  "vikunja",
                   "admin"
                 ]
               },
@@ -196,7 +206,8 @@
               "platform",
               "langfuse",
               "temporal",
-              "temporal_visibility"
+              "temporal_visibility",
+              "vikunja"
             ]
           }
         }

@@ -617,18 +617,13 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         resource for resource in platform if resource["kind"] == "postgresql"
     ]
     assert len(pg_resources) == 1
-    pg_spec = pg_resources[0]["spec"]
-    # The flagless app and probe roles own no database, so only the substrate user qualifies.
-    database_owners = set(pg_spec["databases"].values())
-    substrate_user = next(
-        user
-        for user in pg_spec["users"]
-        if user not in {"platform", "langfuse", "temporal"} and user in database_owners
+    pg_annotations = pg_resources[0]["metadata"].get("annotations") or {}
+    substrate_db = pg_annotations.get("agent-director.io/substrate-database")
+    assert substrate_db, (
+        "postgresql lacks the annotation agent-director.io/substrate-database"
     )
-    substrate_db = next(
-        db_name
-        for db_name, owner in pg_spec["databases"].items()
-        if owner == substrate_user
+    assert substrate_db in pg_resources[0]["spec"]["databases"], (
+        f"agent-director.io/substrate-database names {substrate_db}, which is not in spec.databases"
     )
 
     api, pods, ready_pods = _substrate_pods(integration_env, "ateapi")
