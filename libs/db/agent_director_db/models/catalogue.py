@@ -9,7 +9,8 @@ Every contracts limit has a database counterpart here, so a row the database
 accepts can be exported and imported again. The endpoint URL rule is built from
 the contracts constants; the other limits are literals, and the boundary test
 that runs each value through the database and the contracts model is their drift
-guard.
+guard. The exceptions are the limits inside JSONB values and the reserved
+integration slug, which only the write-time validation enforces.
 """
 
 from datetime import datetime

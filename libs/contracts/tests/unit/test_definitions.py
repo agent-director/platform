@@ -1966,13 +1966,15 @@ def test_a_stdio_transport_accepts_an_image_repository(image: str) -> None:
 
 @pytest.mark.parametrize("reason", sorted(REFUSED_IMAGES))
 def test_a_stdio_transport_refuses_a_malformed_image(reason: str) -> None:
+    # The whole message is compared, so it cannot repeat the refused value.
     said = (
-        "at most 255 characters"
+        "must be at most 255 characters"
         if reason == "over 255"
-        else "must be an image name with a registry host, without a port, tag or digest"
+        else "must be a lowercase image name that starts with a registry host, for "
+        "example ghcr.io/owner/tool, without a port, tag or digest"
     )
-    with pytest.raises(ValidationError, match=said):
-        IntegrationTransport.model_validate(_image_transport(REFUSED_IMAGES[reason]))
+    refused = _image_transport(REFUSED_IMAGES[reason])
+    assert _messages(IntegrationTransport, refused) == [f"Value error, {said}"]
 
 
 def test_the_image_is_optional_for_stdio_and_defaults_to_none() -> None:

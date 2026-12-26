@@ -373,7 +373,8 @@ def _check_image_repository(value: str) -> str:
         raise ValueError(f"must be at most {MAX_IMAGE_REPOSITORY} characters")
     if re.fullmatch(IMAGE_REPOSITORY_PATTERN, value) is None:
         raise ValueError(
-            "must be an image name with a registry host, without a port, tag or digest"
+            "must be a lowercase image name that starts with a registry host, for "
+            "example ghcr.io/owner/tool, without a port, tag or digest"
         )
     return value
 

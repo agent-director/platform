@@ -4,7 +4,9 @@ schema_version: 1
 # Definitions this toolkit uses but does not define, by kind and slug. A slug that
 # a definition refers to must be defined in this repository or listed here, or
 # validation fails. Listing a slug that this repository also defines is an error
-# too, so list only what the platform or another toolkit provides.
+# too, so list only what the platform or another toolkit provides. A tool named
+# platform/<tool name>@<major version> needs no entry, and platform cannot be
+# listed under integrations.
 #
 # The kinds are integrations, logical_models, instruction_profiles, variants,
 # agents, blocks and workflows. Each holds a list of slugs. A slug is 1 to 63
