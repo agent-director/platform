@@ -548,7 +548,7 @@ First, set the Unified API to one replica with `Recreate`. The chart does not do
 - Never use the admin credential while serving a request, and never build a gateway URL path from client input.
 - Spell attribution headers with underscores: `x-bf-dim-claimed_project` (G7).
 - Allowlist responses too, including each stream chunk and errors. Drop every `x-bifrost-*` header, forwarded provider headers, all of `extra_fields`, and `fallback_attempts[]`. They name the providers and models behind a logical name. Return a fixed message for each error status, and log only the status code: upstream error text can repeat parts of a key or a prompt.
-- Set the timeout for model calls above the sum of all hops, retries included. It is 30 s today (`apps/core/unified_api/main.py`), so the Unified API would give up before a slow primary falls back.
+- Set the timeout for model calls above the sum of all hops, retries included. `CHAT_TIMEOUT` in `apps/core/unified_api/main.py` is sized for LiteLLM's retries and fallbacks, so work it out again for Bifrost.
 
 **For the model catalog and usage changes:**
 

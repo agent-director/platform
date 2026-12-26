@@ -1,4 +1,7 @@
+import asyncio
+import gzip
 import os
+import socket
 import subprocess
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -6,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import yaml
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
@@ -23,6 +27,7 @@ from unified_api.main import (
 )
 from unified_api.settings import Settings
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
 USER_HEADERS = {
     "X-Requested-With": "XMLHttpRequest",
     "Tailscale-User-Login": "user@example.com",
@@ -158,6 +163,230 @@ def test_chat_proxy_uses_injected_endpoint_and_closes_stream(
         assert upstream.is_closed
     finally:
         app.dependency_overrides.pop(get_settings)
+
+
+def proxied_request(
+    client: TestClient, headers: list[tuple[str, str]] | dict[str, str]
+) -> httpx.Request:
+    """Send a chat with these headers and return what LiteLLM would receive."""
+    with patch("httpx.AsyncClient.send", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = event_response()
+        response = client.post("/v1/chat/completions", content=b"{}", headers=headers)
+    assert response.status_code == 200
+    request = mock_send.call_args.args[0]
+    assert isinstance(request, httpx.Request)
+    return request
+
+
+def test_chat_proxy_forwards_only_listed_headers(client: TestClient) -> None:
+    request = proxied_request(
+        client,
+        {
+            **USER_HEADERS,
+            "Accept": "text/event-stream",
+            "Accept-Encoding": "br",
+            "Authorization": "Bearer sk-caller-key",
+            "Content-Type": "application/json",
+            "Cookie": "session=private",
+            "Tailscale-Tailnet": "example.ts.net",
+            "Tailscale-User-Name": "User",
+            "X-Forwarded-For": "100.64.0.1",
+            "X-LiteLLM-API-Key": "sk-caller-key",
+            "X-LiteLLM-Customer-Id": "someone-else",
+            "X-LiteLLM-User": "admin@example.com",
+        },
+    )
+    # The HTTP client sets these itself.
+    transport = {"connection", "host", "transfer-encoding", "user-agent"}
+    assert {
+        name: value for name, value in request.headers.items() if name not in transport
+    } == {
+        "accept": "text/event-stream",
+        "accept-encoding": "br",
+        "authorization": "Bearer sk-caller-key",
+        "content-type": "application/json",
+        "x-litellm-api-key": "sk-caller-key",
+        "x-litellm-user": "user@example.com",
+    }
+    assert request.headers["host"] == "litellm.test:4141"
+    assert request.headers["user-agent"].startswith("python-httpx/")
+
+
+@pytest.mark.parametrize(
+    "login", ["orchestrator@internal", "user@example.com"], ids=["service", "tailnet"]
+)
+def test_chat_proxy_never_forwards_the_internal_token(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, login: str
+) -> None:
+    monkeypatch.setenv("INTERNAL_TOKEN", " unit-test-token ")
+    request = proxied_request(
+        client,
+        [
+            ("X-Requested-With", "XMLHttpRequest"),
+            ("Tailscale-User-Login", login),
+            ("Authorization", "Bearer unit-test-token"),
+            ("Authorization", "Bearer second-value"),
+            ("X-LiteLLM-API-Key", "unit-test-token"),
+        ],
+    )
+    assert "authorization" not in request.headers
+    assert "x-litellm-api-key" not in request.headers
+    assert request.headers["x-litellm-user"] == login
+
+
+def test_chat_proxy_lets_the_internal_service_bring_a_litellm_key(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INTERNAL_TOKEN", "unit-test-token")
+    request = proxied_request(
+        client,
+        {
+            "X-Requested-With": "XMLHttpRequest",
+            "Tailscale-User-Login": "orchestrator@internal",
+            "Authorization": "Bearer unit-test-token",
+            "X-LiteLLM-API-Key": "sk-service-key",
+        },
+    )
+    assert "authorization" not in request.headers
+    assert request.headers["x-litellm-api-key"] == "sk-service-key"
+
+
+def test_chat_proxy_withholds_the_internal_service_bearer_without_a_configured_token(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    request = proxied_request(
+        client,
+        {
+            "X-Requested-With": "XMLHttpRequest",
+            "Tailscale-User-Login": "orchestrator@internal",
+            "Authorization": "Bearer unknown-token",
+        },
+    )
+    assert "authorization" not in request.headers
+
+
+def test_chat_proxy_asks_for_an_unencoded_response_by_default(
+    client: TestClient,
+) -> None:
+    client.headers.pop("accept-encoding")
+    request = proxied_request(client, USER_HEADERS)
+    assert request.headers["accept-encoding"] == "identity"
+
+
+def test_chat_proxy_relays_compressed_responses_readably(client: TestClient) -> None:
+    body = b'{"choices": []}'
+    upstream = httpx.Response(
+        200,
+        headers={"content-encoding": "gzip", "content-type": "application/json"},
+        stream=httpx.ByteStream(gzip.compress(body)),
+    )
+    with patch("httpx.AsyncClient.send", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = upstream
+        response = client.post(
+            "/v1/chat/completions", content=b"{}", headers=USER_HEADERS
+        )
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.content == body
+
+
+def test_chat_proxy_waits_longer_than_every_litellm_attempt(client: TestClient) -> None:
+    config = yaml.safe_load(
+        (REPO_ROOT / "charts/platform/files/litellm_config.yaml").read_text(
+            encoding="utf-8"
+        )
+    )["litellm_settings"]
+    longest_chain = 1 + max(
+        len(models) for entry in config["fallbacks"] for models in entry.values()
+    )
+    attempts = longest_chain * (1 + config["num_retries"])
+    # LiteLLM sleeps after every attempt, and obeys a Retry-After of up to 60 s plus jitter.
+    longest_sleep = 60.75
+    timeout = proxied_request(client, USER_HEADERS).extensions["timeout"]
+    assert timeout["read"] > attempts * (config["request_timeout"] + longest_sleep)
+    assert timeout["connect"] == timeout["write"] == timeout["pool"] == 30.0
+
+
+@pytest.mark.asyncio
+async def test_chat_client_probes_idle_connections() -> None:
+    async def answer(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    application = create_app(Settings(litellm_url="http://models.test:4321"))
+    async with (
+        await asyncio.start_server(answer, "127.0.0.1", 0) as server,
+        application.router.lifespan_context(application),
+        application.state.http_client.stream(
+            "GET", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        ) as response,
+    ):
+        connection = response.extensions["network_stream"].get_extra_info("socket")
+        assert connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        assert connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 10
+
+
+def test_chat_proxy_never_replays_an_upstream_cookie(client: TestClient) -> None:
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request", new_callable=AsyncMock
+    ) as transport:
+        transport.side_effect = [
+            httpx.Response(
+                200,
+                headers={"set-cookie": "affinity=first-caller"},
+                stream=EventStream(),
+            )
+            for _ in range(2)
+        ]
+        for _ in range(2):
+            response = client.post(
+                "/v1/chat/completions", content=b"{}", headers=USER_HEADERS
+            )
+            assert response.status_code == 200
+            client.cookies.clear()
+    assert transport.call_count == 2
+    for call in transport.call_args_list:
+        assert "cookie" not in call.args[0].headers
+
+
+@pytest.mark.asyncio
+async def test_chat_proxy_stops_waiting_when_the_caller_leaves() -> None:
+    messages = iter([{"type": "http.request", "body": b"{}", "more_body": False}])
+    released = False
+
+    async def receive() -> Message:
+        return next(messages, {"type": "http.disconnect"})
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal released
+        await request.aread()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released = True
+        return event_response()
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+    }
+    settings = Settings(litellm_url="http://models.test:4321")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(
+                chat_proxy(
+                    Request(scope, receive), "user@example.com", settings, client
+                ),
+                timeout=5,
+            )
+    assert error.value.status_code == 499
+    assert released
 
 
 def test_chat_proxy_payload_too_large(client: TestClient) -> None:
