@@ -15,7 +15,7 @@ MISE="${MISE:-mise}"
 run() { "$MISE" exec -- "$@"; }
 
 # The gates in scan_image, as the scan evidence states them.
-SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding, AWS sample keys excepted"
+SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in text files, AWS sample keys excepted"
 SECRET_CONFIG="trivy-image-secrets.yaml"
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"

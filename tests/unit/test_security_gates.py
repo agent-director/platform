@@ -2616,7 +2616,7 @@ _SCAN_VERSION = json.dumps(
 )
 _SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
-    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding, "
+    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in text files, "
     "AWS sample keys excepted"
 )
 _SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -3124,7 +3124,7 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     expected = (
         f"no {fixable}{either(library)} library finding, "
         f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
-        f"no {either(','.join(secrets))} secret finding, "
+        f"no {either(','.join(secrets))} secret finding in text files, "
         "AWS sample keys excepted"
     )
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
