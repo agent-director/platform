@@ -935,6 +935,11 @@ def role_problems(role: Manifest) -> list[str]:
             problems.append(f"{name} writes admissionregistration.k8s.io")
     if grants(role, {"clusterroles", "clusterrolebindings"}, WRITES):
         problems.append(f"{name} writes clusterroles or clusterrolebindings")
+    # A signed client certificate can name any user or group.
+    if grants(role, {"certificatesigningrequests/approval"}, WRITES) or grants(
+        role, {"signers"}, {"approve", "sign"}
+    ):
+        problems.append(f"{name} approves or signs certificates")
     if role["kind"] == "ClusterRole" and role.get("aggregationRule"):
         problems.append(f"{name} has an aggregationRule")
     if AGGREGATE_LABELS & set(role["metadata"].get("labels") or ()):
@@ -1286,6 +1291,31 @@ PLANTED: dict[str, tuple[list[Manifest], str]] = {
         "creates or changes workloads",
     ),
     **{
+        f"approval-{verb}": (
+            [
+                role(
+                    "planted",
+                    [
+                        rule(
+                            ["certificatesigningrequests/approval"],
+                            [verb],
+                            ["certificates.k8s.io"],
+                        )
+                    ],
+                )
+            ],
+            "approves or signs certificates",
+        )
+        for verb in sorted(WRITES)
+    },
+    **{
+        f"signers-{verb}": (
+            cluster_wide([rule(["signers"], [verb], ["certificates.k8s.io"])]),
+            "approves or signs certificates",
+        )
+        for verb in ("approve", "sign")
+    },
+    **{
         f"{resource}-{verb}-by-a-namespaced-role": (
             [
                 role(
@@ -1340,6 +1370,9 @@ PERMITTED: dict[str, list[Manifest]] = {
     "pod rights in a role that nothing binds": [
         cluster_role("pod-role", [rule(["pods"], ["patch", "update"])])
     ],
+    "attesting a trust bundle of an own signer": cluster_wide(
+        [rule(["signers"], ["attest"], ["certificates.k8s.io"])]
+    ),
     "read-only cluster rights": cluster_wide(
         [rule(["nodes", "namespaces", "persistentvolumes"], ["get", "list", "watch"])]
     ),

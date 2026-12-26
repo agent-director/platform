@@ -1,9 +1,9 @@
 """The image policy's lists, and the proof that the policy is active.
 
 ``local-list`` turns the rendered workload charts into the values that the ``image-policy`` chart
-needs, ``check-upgrade`` refuses an upgrade that would weaken the live policy, and
-``wait-active`` proves on a real API server that the policy refuses an image that is not on its
-list. It needs PyYAML, so it runs with ``uv run --locked``.
+needs, ``check-upgrade`` refuses an upgrade that would weaken the live policy or refuse a rendered
+workload, and ``wait-active`` proves on a real API server that the policy refuses an image that is
+not on its list. It needs PyYAML, so it runs with ``uv run --locked``.
 
 The control fails closed. An exit status alone never counts as a refusal, text that is not
 expected never counts as success, and every error of kubectl is retried until the deadline or
@@ -50,11 +50,16 @@ EXCLUDED_NAMESPACES: dict[str, str] = {
 # What the render may put into an excluded namespace.
 EXCLUDED_KINDS = frozenset({"Namespace", "OperatorGroup", "Subscription"})
 
+# The parts of a pod spec that hold containers.
+CONTAINER_LISTS = ("containers", "initContainers", "ephemeralContainers")
+
 COMMAND_TIMEOUT = 30.0
 REQUEST_TIMEOUT = "10s"
 # A probe that does not answer is a failure, not a refusal.
 PROBE_TIMEOUT = 20.0
-DEFAULT_TIMEOUT = 120.0
+# The proof is 5 rounds, and with 5 namespaces each is 17 kubectl calls, which a slow node needs
+# minutes for.
+DEFAULT_TIMEOUT = 300.0
 ROUNDS = 5
 MIN_SECONDS = 5.0
 PAUSE = 1.0
@@ -166,6 +171,11 @@ def is_namespace(value: object) -> bool:
         and len(value) <= LABEL_LENGTH
         and LABEL.fullmatch(value) is not None
     )
+
+
+def is_system_namespace(name: str) -> bool:
+    """Whether the namespace holds the cluster's own pods, which no list names."""
+    return name == "default" or name.startswith("kube-")
 
 
 def is_tag_reference(image: str) -> bool:
@@ -632,7 +642,8 @@ def workload_namespaces(
 
     A default that the caller replaced is dropped, and so are the namespaces of the substrate
     chart when the render holds no Namespace object of that name. Excluded namespaces stay out
-    unless the caller names them.
+    unless the caller names them. An object in a system namespace is refused unless the caller
+    names that namespace.
     """
     release = {platform_namespace, substrate_namespace, operator_namespace}
     created: set[str] = set()
@@ -644,9 +655,15 @@ def workload_namespaces(
             if name is None:
                 raise ImagePolicyError("a Namespace object has no name")
             created.add(name)
+            namespace = name
         if namespace is None:
             continue
         used.add(namespace)
+        if is_system_namespace(namespace) and namespace not in release | set(extra):
+            raise ImagePolicyError(
+                f"the render puts {describe(manifest)} into the system namespace {namespace}; "
+                "the policy would then refuse the cluster's own pods there. Move the object"
+            )
         if (
             namespace in EXCLUDED_NAMESPACES
             and namespace not in release
@@ -667,6 +684,61 @@ def workload_namespaces(
     }
     found = ((created | used) | kept) - EXCLUDED_NAMESPACES.keys()
     return sorted(found | release | set(extra))
+
+
+def policy_reference(value: object, manifest: Manifest) -> str:
+    """The image as the policy compares it: a tag in front of a digest is dropped."""
+    if not isinstance(value, str) or not value:
+        raise ImagePolicyError(
+            f"{describe(manifest)} has a container or volume without an image"
+        )
+    name, *digests = value.split("@")
+    if len(digests) > 1:
+        raise ImagePolicyError(f"the image {value} holds more than one digest")
+    if digests and name.rfind(":") > name.rfind("/"):
+        name = name[: name.rfind(":")]
+    return "@".join([name, *digests])
+
+
+def pod_images(node: object) -> Iterator[object]:
+    """What every pod spec at any depth names as an image, None where one is missing."""
+    if isinstance(node, list):
+        for item in cast(list[Any], node):
+            yield from pod_images(item)
+    if not isinstance(node, dict):
+        return
+    fields = cast(dict[str, Any], node)
+    lists = [
+        fields[key] for key in CONTAINER_LISTS if isinstance(fields.get(key), list)
+    ]
+    for container in (item for items in lists for item in items):
+        yield container.get("image") if isinstance(container, dict) else None
+    if lists:
+        for volume in fields.get("volumes") or []:
+            if isinstance(volume, dict) and volume.get("image") is not None:
+                source = volume["image"]
+                yield source.get("reference") if isinstance(source, dict) else None
+    for child in fields.values():
+        yield from pod_images(child)
+
+
+def workload_images(documents: Iterable[Manifest]) -> set[str]:
+    """The images that the pods of the documents and a database's ``dockerImage`` name.
+
+    The images that the Postgres operator chooses itself are not in a render.
+    """
+    found: set[str] = set()
+    databases: set[str] = set()
+    for manifest in rendered_objects(documents):
+        found |= {policy_reference(image, manifest) for image in pod_images(manifest)}
+        spec = manifest.get("spec")
+        if manifest.get("kind") != "postgresql" or not isinstance(spec, dict):
+            continue
+        if image := cast(dict[str, Any], spec).get("dockerImage"):
+            databases.add(policy_reference(image, manifest))
+    if not found:
+        raise ImagePolicyError("the stream holds no pod; it needs the workload renders")
+    return found | databases
 
 
 def load_documents(text: str) -> list[dict[str, Any]]:
@@ -1023,14 +1095,23 @@ def wait_active(
 # check-upgrade
 
 
-def rendered_pair(documents: Iterable[Manifest]) -> tuple[Manifest, Manifest]:
-    objects = list(rendered_objects(documents))
-    policies = [item for item in objects if item.get("kind") == POLICY_KIND]
-    bindings = [item for item in objects if item.get("kind") == BINDING_KIND]
+def rendered_pair(
+    documents: Iterable[Manifest], release: str
+) -> tuple[Manifest, Manifest]:
+    """The policy and binding of ``release``. Another chart can have a policy of its own."""
+    name = policy_name(release)
+    objects = [
+        item
+        for item in rendered_objects(documents)
+        if item.get("kind") in (POLICY_KIND, BINDING_KIND)
+        and mapping(item.get("metadata"), "policy metadata").get("name") == name
+    ]
+    policies = [item for item in objects if item["kind"] == POLICY_KIND]
+    bindings = [item for item in objects if item["kind"] == BINDING_KIND]
     if len(policies) != 1 or len(bindings) != 1:
         raise ImagePolicyError(
-            f"the render holds {len(policies)} policies and {len(bindings)} bindings, "
-            "not one of each"
+            f"the render holds {len(policies)} policies and {len(bindings)} bindings "
+            f"named {name}, not one of each"
         )
     return policies[0], bindings[0]
 
@@ -1038,26 +1119,37 @@ def rendered_pair(documents: Iterable[Manifest]) -> tuple[Manifest, Manifest]:
 def check_upgrade(
     cluster: Cluster, documents: Iterable[Manifest], release: str
 ) -> list[str]:
-    """Refuse a rendered policy that weakens the live one, before the release is upgraded.
+    """Refuse a rendered policy that weakens the live one or that would refuse a rendered
+    workload, before the release is upgraded.
 
-    It must pass ``parse_policy`` and enforce. The live binding must not cover a namespace that
-    the rendered one drops and that still exists: the policy would stop covering its pods. Of
-    the live objects only the binding's namespace selector is read, so that this check does not
-    stop the repair of a policy that was changed by hand. An upgrade alone may not repair it;
-    see charts/image-policy/README.md.
+    The documents are the renders of the policy chart and of the workload charts. The policy must
+    pass ``parse_policy`` and enforce, and list every image of the workloads. The live binding
+    must not cover a namespace that the rendered one drops and that still exists: the policy would
+    stop covering its pods. Of the live objects only the binding's namespace selector is read, so
+    that this check does not stop the repair of a policy that was changed by hand. An upgrade
+    alone may not repair it; see charts/image-policy/README.md.
     """
-    policy, binding = rendered_pair(documents)
+    documents = list(documents)
+    policy, binding = rendered_pair(documents, release)
     rendered = parse_policy(policy, binding, release)
     if not rendered.enforcing:
         raise PolicyMismatch(
             f"the rendered {rendered.name} is not enforcing ([Deny, Audit]); "
             "an upgrade must not switch enforcement off"
         )
+    images = workload_images(documents)
+    if missing := sorted(images - set(rendered.approved)):
+        raise ImagePolicyError(
+            "the policy would refuse the rendered workloads, because these images are not on "
+            f"the list: {', '.join(missing)}; add an image that you built to additionalImages in "
+            "the file that IMAGE_POLICY_VALUES names, and a third-party image to "
+            "charts/image-policy/files/third-party-images.yaml"
+        )
     summary = (
         f"{rendered.name}: enforcing, list revision {rendered.revision}, "
         f"{len(rendered.namespaces)} namespaces"
     )
-    lines = [summary]
+    lines = [summary, f"workloads: {len(images)} images, all on the list"]
     result = cluster.run(
         "get",
         "validatingadmissionpolicybinding",
@@ -1130,8 +1222,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     command = commands.add_parser(
         "check-upgrade",
-        help="Check a rendered policy (stdin) against the live one before an upgrade.",
-        description="Read the rendered image-policy chart on stdin.",
+        help="Check a rendered policy against the workloads and the live policy.",
+        description="Read the renders of the image-policy chart, the platform chart and the "
+        "substrate chart as one YAML stream on stdin. Fail before an upgrade that would weaken "
+        "the live policy, or whose list lacks an image of the workloads.",
     )
     add_cluster(command)
 

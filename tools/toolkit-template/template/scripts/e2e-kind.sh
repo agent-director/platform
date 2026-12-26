@@ -212,6 +212,7 @@ check_worker_admitted() {
         printf 'e2e-kind: the platform in %s refuses the worker image %s:\n%s\n' "$CLUSTER_NAME" "$NEXUS_IMAGE" "$answer" >&2
         printf 'e2e-kind: deploy the platform again with the image on the list, then run this script again:\n' >&2
         print_deploy_command
+        printf 'e2e-kind: that deploy replaces the additional images of an earlier deploy; add any other local image to %s first\n' "$POLICY_VALUES" >&2
         exit 1
     fi
     die "the dry run of the worker pod with $NEXUS_IMAGE failed: $answer"

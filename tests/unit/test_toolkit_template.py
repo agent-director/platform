@@ -826,6 +826,8 @@ def test_a_reused_cluster_that_refuses_the_worker_image_gets_the_deploy_command(
         f" IMAGE_TAG=local IMAGE_POLICY_VALUES={driver.values}"
     )
     assert deploy in result.stderr
+    assert "replaces the additional images of an earlier deploy" in result.stderr
+    assert f"add any other local image to {driver.values}" in result.stderr
     # The command works as printed: the file that it names exists.
     assert yaml.safe_load(driver.values.read_text()) == {
         "additionalImages": [f"{NEXUS_NAME}:dev"]

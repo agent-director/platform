@@ -388,7 +388,7 @@ In this mode `deploy.sh` ignores `TAILSCALE_AUTH_KEY` and `TAILSCALE_DOMAIN`, al
 While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when its namespace holds the state of an ingress that joined another tailnet and belongs to the same release or to none. It does not look for an ingress in other namespaces or of other releases.
 
 ### When a pod is refused for its image
-`make deploy` installs the `image-policy` release first. It then waits until the API server refuses an image that is not on the list, and only then installs the rest. A pod in a covered namespace starts only if every image it names is on the list. A refusal reads:
+`make deploy` compares the images of the rendered platform and substrate charts with the list. When one is missing, it stops before it changes anything and names the image. Otherwise it installs the `image-policy` release first. It then waits until the API server refuses an image that is not on the list, and only then installs the rest. A pod in a covered namespace starts only if every image it names is on the list. A refusal reads:
 
 ```text
 ValidatingAdmissionPolicy 'image-policy-approved-images' with binding 'image-policy-approved-images' denied request: image not approved (list 3f9a1c0b2d4e): ghcr.io/me/worker:dev; see CONTRIBUTING.md

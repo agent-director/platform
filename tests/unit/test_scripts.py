@@ -133,12 +133,21 @@ case "$command" in
       template)
         if [[ "$3" == charts/image-policy ]]; then exec "$FAKE_REAL_HELM" "$@"; fi
         if [[ "$3" == charts/agent-substrate ]]; then
-          if [[ " $* " != *' --show-only '* && "${FAIL_STAGE:-}" == substrate-render ]]; then exit 57; fi
+          tag=0.0.0
+          if [[ " $* " != *' --show-only '* ]]; then
+            # The first full render lists the images, the second is checked against the list.
+            renders=first
+            [[ ! -f "$FAKE_ROOT/substrate-rendered" ]] || renders=second
+            printf '%s' x > "$FAKE_ROOT/substrate-rendered"
+            if [[ "${FAIL_STAGE:-}" == "substrate-render-$renders" ]]; then exit 57; fi
+          fi
           if [[ -n "${FAKE_HELM:-}" ]]; then exec "$FAKE_HELM" "$@"; fi
+          if [[ " $* " == *' -f - '* ]]; then tag=$("$FAKE_JQ" -r .global.image.tag); fi
           # Each render starts a document, as helm's does, and the stream ends in a newline.
           printf '%s\n' '---' '{"kind":"Service","metadata":{"name":"ateapi"},"spec":{"selector":{"app.kubernetes.io/component":"ateapi"},"ports":[{"name":"grpc","port":50051}]}}' \
             '---' '{"kind":"Namespace","metadata":{"name":"agent-workloads"}}' \
-            '---' '{"kind":"Namespace","metadata":{"name":"ate-system"}}'
+            '---' '{"kind":"Namespace","metadata":{"name":"ate-system"}}' \
+            '---' '{"kind":"Deployment","metadata":{"name":"ateapi"},"spec":{"template":{"spec":{"containers":[{"image":"ghcr.io/agent-director/unit:'"$tag"'"}]}}}}'
         elif [[ -n "${FAKE_PLATFORM_HELM:-}" ]]; then exec "$FAKE_PLATFORM_HELM" "$@"
         else
           # The second render of the platform chart is the one that lists the images.
@@ -147,7 +156,7 @@ case "$command" in
           count=$((count + 1))
           printf '%s' "$count" > "$FAKE_ROOT/platform-renders"
           if [[ "${FAIL_STAGE:-}" == platform-render && "$count" -ge 2 ]]; then exit 58; fi
-          printf '%s\n' "$(< "$FAKE_PLATFORM_MANIFEST")"
+          printf '%s\n' '---' "$(< "$FAKE_PLATFORM_MANIFEST")"
         fi
         ;;
       show)
@@ -289,6 +298,13 @@ COMMANDS = {"check-upgrade": check_upgrade, "wait-active": wait_active}
 argv = sys.argv[1:]
 sys.exit(COMMANDS.get(argv[0], image_policy.main)(argv))
 """
+
+
+# A third-party image as the charts write it, with the tag in front of the digest.
+_ENTRY = yaml.safe_load(
+    (REPO_ROOT / "charts/image-policy/files/third-party-images.yaml").read_text()
+)["images"][0]
+LISTED_IMAGE = f"{_ENTRY['repository']}:{_ENTRY['version']}@{_ENTRY['digest']}"
 
 
 class ScriptHarness:
@@ -449,6 +465,7 @@ class ScriptHarness:
                             "containers": [
                                 {
                                     "name": "create-bucket",
+                                    "image": LISTED_IMAGE,
                                     "env": [
                                         {
                                             "name": "BUCKET",
@@ -478,6 +495,7 @@ class ScriptHarness:
                         "spec": {
                             "containers": [
                                 {
+                                    "image": LISTED_IMAGE,
                                     "env": [
                                         {
                                             "name": "TEMPORAL_URL",
@@ -491,7 +509,7 @@ class ScriptHarness:
                                             "name": "TEMPORAL_TASK_QUEUE",
                                             "value": "queue-unit",
                                         },
-                                    ]
+                                    ],
                                 }
                             ]
                         }
@@ -520,7 +538,7 @@ class ScriptHarness:
                         "spec": {
                             "containers": [
                                 {
-                                    "image": "registry.example/ingress:unit",
+                                    "image": LISTED_IMAGE,
                                     "env": [
                                         {
                                             "name": "TS_AUTHKEY",
@@ -571,6 +589,13 @@ class ScriptHarness:
     def commands(self) -> list[str]:
         log = self.root / "commands.log"
         return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def add_own_images(self) -> None:
+        """The Dockerfiles that images.py reads, so that the list holds what the charts run."""
+        for path in (REPO_ROOT / "images").glob("*/Dockerfile"):
+            directory = self.root / "images" / path.parent.name
+            directory.mkdir()
+            shutil.copy(path, directory)
 
     def run(self, name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -646,6 +671,7 @@ def substrate_chart_harness(harness: ScriptHarness) -> ScriptHarness:
     helm = shutil.which("helm")
     assert helm is not None
     harness.env["FAKE_HELM"] = helm
+    harness.add_own_images()
     return harness
 
 
@@ -1604,6 +1630,7 @@ def platform_chart_harness(mock_harness: ScriptHarness) -> ScriptHarness:
     helm = shutil.which("helm")
     assert helm is not None
     mock_harness.env["FAKE_PLATFORM_HELM"] = helm
+    mock_harness.add_own_images()
     return mock_harness
 
 
@@ -1710,12 +1737,15 @@ def normal_deploy_commands() -> list[str]:
                 f"helm template substrate-release-unit charts/agent-substrate {substrate}"
                 " --set platformNamespace=platform-unit --show-only templates/deployment-ateapi.yaml"
             ),
-            # The images and namespaces for the policy come from a second render of both charts.
-            *[f"helm template {platform}"] * 2,
-            (
-                f"helm template substrate-release-unit charts/agent-substrate {substrate}"
-                " --set ateapi.service.port=50051 --set platformNamespace=platform-unit"
-            ),
+            # Both charts are rendered again for the list, and again to compare them with it.
+            *[f"helm template {platform}"] * 3,
+            *[
+                (
+                    f"helm template substrate-release-unit charts/agent-substrate -f - {substrate}"
+                    " --set ateapi.service.port=50051"
+                )
+            ]
+            * 2,
             (
                 "helm template image-policy charts/image-policy"
                 f" --namespace image-policy {policy_values}"
@@ -1886,7 +1916,7 @@ def test_mock_deploy_runs_the_mock_around_the_platform_upgrade(
         "helm upgrade --install provider-release-unit postgres-operator",
         f"{MOCK_COMMAND} up {context} --namespace platform-unit --release release-unit",
         PLATFORM_UPGRADE,
-        f"{MOCK_COMMAND} clients {context} --image registry.example/ingress:unit --api-address {api}",
+        f"{MOCK_COMMAND} clients {context} --image {LISTED_IMAGE} --api-address {api}",
         f"{MOCK_COMMAND} probe {context}",
         "helm upgrade --install substrate-release-unit",
     ]
@@ -2607,10 +2637,13 @@ def test_the_policy_is_checked_before_it_is_changed_with_the_exact_files_of_the_
     rendered = list(
         yaml.safe_load_all(deployed.rendered_policy.read_text(encoding="utf-8"))
     )
-    assert [item["kind"] for item in rendered] == [
+    assert [item["kind"] for item in rendered[:2]] == [
         "ValidatingAdmissionPolicy",
         "ValidatingAdmissionPolicyBinding",
     ]
+    names = [item["metadata"]["name"] for item in rendered]
+    # The platform render, and then the substrate render.
+    assert names.index("release-unit-platform-workers") < names.index("ateapi")
 
 
 def test_the_policy_release_takes_only_files_and_never_keeps_old_values(
@@ -2831,7 +2864,13 @@ def test_a_failed_final_wait_fails_the_deploy_without_a_second_substrate_upgrade
 
 
 @pytest.mark.parametrize(
-    "stage", ["image-policy-check", "substrate-render", "platform-render"]
+    "stage",
+    [
+        "image-policy-check",
+        "platform-render",
+        "substrate-render-first",
+        "substrate-render-second",
+    ],
 )
 def test_a_failed_check_or_render_changes_nothing_in_the_cluster(
     harness: ScriptHarness, stage: str
@@ -2843,6 +2882,39 @@ def test_a_failed_check_or_render_changes_nothing_in_the_cluster(
     assert not policy_lines(harness, POLICY_WAIT)
     assert deploy_leftovers(harness) == []
     assert substrate_upgrades(harness) == []
+
+
+def test_an_own_image_with_another_tag_is_refused_before_any_change(
+    platform_chart_harness: ScriptHarness,
+) -> None:
+    harness = platform_chart_harness
+    old = "ghcr.io/agent-director/vikunja:old"
+    deploy = ("deploy.sh", "deploy", "--", "--set", "vikunja.image.tag=old")
+    result = harness.run(*deploy)
+    assert result.returncode != 0
+    assert f"not on the list: {old};" in result.stderr
+    assert cluster_changes(harness) == []
+    assert deploy_leftovers(harness) == []
+    caller = harness.root / "caller-policy.yaml"
+    caller.write_text(f"additionalImages: [{old}]\n")
+    harness.env["IMAGE_POLICY_VALUES"] = str(caller)
+    result = harness.run(*deploy)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("tag", ["global", "ateapi"])
+def test_a_substrate_tag_of_the_caller_is_checked_as_the_upgrade_uses_it(
+    substrate_chart_harness: ScriptHarness, tag: str
+) -> None:
+    """The caller's file comes after the generated one in the upgrade, so its tag counts."""
+    harness = substrate_chart_harness
+    values = harness.root / "substrate-values.yaml"
+    values.write_text(f"{tag}: {{image: {{tag: old}}}}\n")
+    harness.env["SUBSTRATE_VALUES"] = str(values)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "ghcr.io/agent-director/ateapi:old" in result.stderr
+    assert cluster_changes(harness) == []
 
 
 def test_an_interrupted_first_wait_installs_nothing_else_and_removes_the_files(

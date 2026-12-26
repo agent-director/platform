@@ -189,6 +189,7 @@ def integration_commands(
     helm = shutil.which("helm")
     assert helm is not None
     harness.env["FAKE_HELM"] = helm
+    harness.add_own_images()
     script = directory / "tools/scripts/test-integration.sh"
     text = script.read_text(encoding="utf-8")
     assert edit[0] in text
@@ -939,7 +940,7 @@ def rendered_policy(
     )
     assert result.returncode == 0, result.stderr
     documents = [item for item in yaml.safe_load_all(result.stdout) if item]
-    policy, binding = image_policy.rendered_pair(documents)
+    policy, binding = image_policy.rendered_pair(documents, POLICY_RELEASE)
     return image_policy.parse_policy(policy, binding, POLICY_RELEASE)
 
 
@@ -1129,6 +1130,18 @@ def test_the_policy_of_a_deploy_covers_every_image_and_namespace_of_the_run(
         *image_problems(REPO_ROOT, run_commands, policy.approved),
     ]
     assert not problems, report(problems)
+
+
+def test_the_real_renders_pass_the_image_check_of_the_deploy(
+    run_commands: tuple[str, ...], tmp_path: Path
+) -> None:
+    policy = policy_of_the_run(REPO_ROOT, run_commands, tmp_path)
+    renders = integration_renders(REPO_ROOT, run_commands)
+    workloads = [*renders["platform"], *renders["agent-substrate"]]
+    found = image_policy.workload_images(workloads)
+    assert found <= set(policy.approved)
+    for name in ("unified-api", "vikunja", "ateapi"):
+        assert f"ghcr.io/agent-director/{name}:{INTEGRATION_TAG}" in found
 
 
 def test_the_pods_are_found_where_the_run_starts_them(

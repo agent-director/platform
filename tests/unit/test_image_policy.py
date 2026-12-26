@@ -142,8 +142,24 @@ def make_pair(
     return {"policy": policy, "binding": binding}
 
 
-def render(pair: Pair) -> str:
-    return yaml.safe_dump_all([pair["policy"], pair["binding"]])
+def workload(spec: dict[str, Any], kind: str = "Deployment") -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "metadata": {"name": "x"},
+        "spec": {"template": {"spec": spec}},
+    }
+
+
+def runs(image: object) -> dict[str, Any]:
+    """The spec of a pod with one container."""
+    return {"containers": [{"name": "c", "image": image}]}
+
+
+def render(pair: Pair, *workloads: dict[str, Any], image: str = RELAY) -> str:
+    """What a deploy checks: the policy, then the workloads."""
+    return yaml.safe_dump_all(
+        [pair["policy"], pair["binding"], workload(runs(image)), *workloads]
+    )
 
 
 def done(returncode: int = 0, stdout: str = "", stderr: str = "") -> Answer:
@@ -587,6 +603,19 @@ def test_workload_namespaces_refuses_a_workload_in_an_excluded_namespace(
     documents = render_of(thing(kind, namespace=EXCLUDED))
     with pytest.raises(ImagePolicyError, match=EXCLUDED):
         namespaces_of(documents)
+
+
+@pytest.mark.parametrize("name", ["kube-system", "kube-public", "default"])
+def test_workload_namespaces_refuses_a_system_namespace_that_nobody_named(
+    name: str,
+) -> None:
+    documents = render_of(thing("RoleBinding", namespace=name))
+    with pytest.raises(ImagePolicyError, match=f"a RoleBinding object .* {name}"):
+        namespaces_of(documents)
+    with pytest.raises(ImagePolicyError, match=f"a Namespace object .* {name}"):
+        namespaces_of(render_of(namespace_object(name)))
+    assert name in namespaces_of(documents, extra=(name,))
+    assert name in namespaces_of(documents, operator=name)
 
 
 def test_workload_namespaces_adds_the_extra_namespaces() -> None:
@@ -2188,13 +2217,21 @@ WRONG_COUNTS: list[Documents] = [
     lambda pair: [pair["policy"], pair["policy"], pair["binding"]],
     lambda pair: [pair["policy"], pair["binding"], pair["binding"]],
     lambda pair: [namespace_object("platform")],
+    lambda pair: list(make_pair(release="other").values()),
 ]
 
 
 @pytest.mark.parametrize(
     "documents",
     WRONG_COUNTS,
-    ids=["no-binding", "no-policy", "two-policies", "two-bindings", "neither"],
+    ids=[
+        "no-binding",
+        "no-policy",
+        "two-policies",
+        "two-bindings",
+        "neither",
+        "another-name",
+    ],
 )
 def test_check_upgrade_needs_exactly_one_policy_and_one_binding(
     capsys: pytest.CaptureFixture[str],
@@ -2215,10 +2252,132 @@ def test_check_upgrade_ignores_other_objects_of_the_render(
 ) -> None:
     kubectl = world()
     pair = make_pair()
-    text = yaml.safe_dump_all(
-        [namespace_object("image-policy"), pair["policy"], pair["binding"]]
+    other = make_pair(release="other")
+    other["policy"]["spec"]["failurePolicy"] = "Ignore"
+    text = render(
+        pair, namespace_object("image-policy"), other["policy"], other["binding"]
     )
     assert upgrade(capsys, monkeypatch, kubectl, text).code == 0
+
+
+def pod_with(key: str) -> dict[str, Any]:
+    """A pod that runs an approved image, and OLD in the list ``key``."""
+    if key == "volumes":
+        return {**runs(RELAY), key: [{"name": "v", "image": {"reference": OLD}}]}
+    first = runs(RELAY)["containers"] if key == "containers" else []
+    return {**runs(RELAY), key: [*first, {"name": "x", "image": OLD}]}
+
+
+STARTS_OLD: dict[str, dict[str, Any]] = {
+    "container": workload(pod_with("containers")),
+    "init-container": workload(pod_with("initContainers")),
+    "ephemeral-container": workload(pod_with("ephemeralContainers")),
+    "image-volume": workload(pod_with("volumes")),
+    "pod": {"kind": "Pod", "metadata": {"name": "x"}, "spec": runs(OLD)},
+    "cron-job": {
+        "kind": "CronJob",
+        "metadata": {"name": "x"},
+        "spec": {"jobTemplate": workload(runs(OLD))},
+    },
+    "in-a-list": {"kind": "List", "items": [workload(runs(OLD))]},
+    "database": {
+        "kind": "postgresql",
+        "metadata": {"name": "x"},
+        "spec": {"dockerImage": OLD},
+    },
+}
+
+
+@pytest.mark.parametrize("case", STARTS_OLD)
+def test_check_upgrade_refuses_a_workload_whose_image_is_not_on_the_list(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    kubectl = world()
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(), STARTS_OLD[case])
+    )
+    assert result.code == 1
+    assert OLD in result.err
+    assert RELAY not in result.err
+    assert "IMAGE_POLICY_VALUES" in result.err
+    assert "third-party-images.yaml" in result.err
+    assert kubectl.calls == []
+    listed = render(make_pair(sorted([*IMAGES, OLD])), STARTS_OLD[case])
+    result = upgrade(capsys, monkeypatch, kubectl, listed)
+    assert result.code == 0, result.err
+    assert "workloads: 2 images, all on the list" in result.out
+
+
+def test_check_upgrade_compares_an_image_as_the_policy_does(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    local = "localhost:5001/nexus@sha256:" + "e" * 64
+    pair = make_pair(sorted([*IMAGES, local, NEXUS]))
+    for image in (RELAY.replace("@", ":1.2.3@"), local, NEXUS):
+        text = render(pair, workload(runs(image)))
+        result = upgrade(capsys, monkeypatch, kubectl, text)
+        assert result.code == 0, result.err
+    for image in (RELAY.split("@")[0], "localhost:5001/nexus:other"):
+        text = render(pair, workload(runs(image)))
+        assert upgrade(capsys, monkeypatch, kubectl, text).code == 1
+    text = render(pair, workload(runs(f"{RELAY}@sha256:{'b' * 64}")))
+    result = upgrade(capsys, monkeypatch, kubectl, text)
+    assert result.code == 1
+    assert "more than one digest" in result.err
+
+
+def test_check_upgrade_refuses_a_stream_without_a_workload(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    pair = make_pair()
+    database = STARTS_OLD["database"] | {"spec": {"dockerImage": RELAY}}
+    for extra in (namespace_object("x"), database, thing("Secret")):
+        text = yaml.safe_dump_all([pair["policy"], pair["binding"], extra])
+        result = upgrade(capsys, monkeypatch, kubectl, text)
+        assert result.code == 1
+        assert "no pod" in result.err
+    assert kubectl.calls == []
+
+
+NO_IMAGE = {"name": "c", "env": [{"name": "KEY", "value": MARKER}]}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"containers": [NO_IMAGE]},
+        {"containers": [{**NO_IMAGE, "image": None}]},
+        {"containers": [{**NO_IMAGE, "image": ""}]},
+        {"containers": [{**NO_IMAGE, "image": {"tag": MARKER}}]},
+        {"containers": [MARKER]},
+        {**runs(RELAY), "initContainers": [NO_IMAGE]},
+        {**runs(RELAY), "volumes": [{"name": MARKER, "image": {}}]},
+    ],
+    ids=[
+        "missing",
+        "null",
+        "empty",
+        "not-text",
+        "container-not-an-object",
+        "init-container",
+        "volume",
+    ],
+)
+def test_check_upgrade_refuses_a_container_without_an_image(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    spec: dict[str, Any],
+) -> None:
+    kubectl = world()
+    text = render(make_pair(), SECRET, workload(spec))
+    result = upgrade(capsys, monkeypatch, kubectl, text)
+    assert result.code == 1
+    assert (
+        "a Deployment object has a container or volume without an image" in result.err
+    )
+    assert MARKER not in result.out + result.err
 
 
 # local-list
@@ -2486,9 +2645,9 @@ def test_a_command_is_required() -> None:
     assert stop.value.code == 2
 
 
-def test_the_default_timeout_is_120_seconds() -> None:
+def test_the_default_timeout_is_300_seconds() -> None:
     args = image_policy.build_parser().parse_args(waiting())
-    assert args.timeout == 120.0
+    assert args.timeout == 300.0
     assert args.all is False
     assert args.allow_report is False
     assert args.require == []
@@ -2515,7 +2674,7 @@ def chart_pair(
     )
     assert result.returncode == 0, result.stderr
     documents = [item for item in yaml.safe_load_all(result.stdout) if item]
-    policy, binding = image_policy.rendered_pair(documents)
+    policy, binding = image_policy.rendered_pair(documents, release)
     return {"policy": policy, "binding": binding}, policy["metadata"]["annotations"]
 
 
@@ -2653,7 +2812,7 @@ def test_a_rendered_policy_passes_the_check_of_an_upgrade_and_report_mode_does_n
     cases: list[tuple[list[str], int]] = [([], 0), (report, 1)]
     for extra, code in cases:
         pair, _ = chart_pair(*arguments, *extra)
-        stdin_of(monkeypatch, render(pair))
+        stdin_of(monkeypatch, render(pair, image="ghcr.io/agent-director/relay:ci"))
         kubectl = world(pair={"policy": pair["policy"], "binding": None})
         result = go(
             capsys, kubectl, "check-upgrade", "--context", CONTEXT, "--release", RELEASE

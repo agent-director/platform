@@ -40,7 +40,7 @@ The `images-changed` condition lets a pod update that does not change an image (
 
 ## Namespaces
 
-`namespaces` in `values.yaml` lists only namespaces that a chart creates or uses. When a chart starts to use another one, add it there; when no chart uses one any more, remove it. The last step of a deploy fails when a covered namespace does not exist. A deploy that renames a namespace changes the generated values file, and `check-upgrade` refuses an upgrade that would uncover a namespace that still exists.
+`namespaces` in `values.yaml` lists only namespaces that a chart creates or uses. When a chart starts to use another one, add it there; when no chart uses one any more, remove it. The last step of a deploy fails when a covered namespace does not exist. `tools/scripts/image_policy.py check-upgrade` runs before a deploy changes anything. It refuses a list that lacks an image of a pod in the rendered platform or substrate chart, and names the image. The images that a controller chooses, such as the Postgres operator's, are not in a rendered pod; a unit test checks them. A deploy that renames a namespace changes the generated values file, and `check-upgrade` refuses an upgrade that would uncover a namespace that still exists.
 
 ## Repairing a manual change
 

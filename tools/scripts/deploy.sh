@@ -268,9 +268,18 @@ mock_tailnet() { run uv run --locked python tools/scripts/mock_tailnet.py "$@"; 
 
 image_policy() { run uv run --locked python tools/scripts/image_policy.py "$@"; }
 
+# Writes the renders of the platform and the substrate with the image tags of their upgrades to standard output. They
+# hold Secrets, so they only go through a pipe. The substrate upgrade reads its tag from a generated file that comes
+# before the caller's options, and so does this render.
+render_workloads() {
+    run helm template "$RELEASE_NAME" charts/platform "${platform_args[@]}"
+    run jq -n --arg ns "$NAMESPACE" --arg tag "$IMAGE_TAG" '{platformNamespace:$ns,global:{image:{tag:$tag}}}' |
+        run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate -f - "${substrate_args[@]}"
+}
+
 # Writes the images and namespaces of this deploy to a private file, and sets IMAGE_POLICY_ARGS to the files of the
-# policy release. The renders hold Secrets, so they only go through a pipe. The generated file comes last: a Helm
-# list replaces an earlier one, and the caller's file must not be able to replace the list or the namespaces.
+# policy release. The generated file comes last: a Helm list replaces an earlier one, and the caller's file must not be
+# able to replace the list or the namespaces.
 # Call it as a plain command: inside `if`, `||` or `&&` a failed render would not stop the script.
 build_image_policy_values() {
     mkdir -p "$ROOT/.cache/deploy"
@@ -280,23 +289,22 @@ build_image_policy_values() {
     IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_VALUES_FILE")
     local mock=()
     if [[ "$MOCK_TAILNET" == true ]]; then mock=(--namespace "$MOCK_NAMESPACE"); fi
-    {
-        run helm template "$RELEASE_NAME" charts/platform "${platform_args[@]}"
-        run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate "${substrate_args[@]}" \
-            --set "platformNamespace=$NAMESPACE"
-    } | image_policy local-list --tag "$IMAGE_TAG" --platform-namespace "$NAMESPACE" \
+    render_workloads | image_policy local-list --tag "$IMAGE_TAG" --platform-namespace "$NAMESPACE" \
         --substrate-namespace "$SUBSTRATE_NAMESPACE" --operator-namespace "$PROVIDER_NAMESPACE" \
         ${mock[@]+"${mock[@]}"} > "$IMAGE_POLICY_VALUES_FILE"
 }
 
-# Refuses a policy that would weaken the live one, before anything in the cluster changes. Call it as a plain command.
+# Refuses a policy that would weaken the live one, or whose list lacks an image of the workloads, before anything in the
+# cluster changes. Call it as a plain command.
 check_image_policy_upgrade() {
     local kubeconfig=()
     if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
-    run helm template "$IMAGE_POLICY_RELEASE" charts/image-policy --namespace "$IMAGE_POLICY_NAMESPACE" \
-        "${IMAGE_POLICY_ARGS[@]}" |
-        image_policy check-upgrade --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
-            --release "$IMAGE_POLICY_RELEASE"
+    {
+        run helm template "$IMAGE_POLICY_RELEASE" charts/image-policy --namespace "$IMAGE_POLICY_NAMESPACE" \
+            "${IMAGE_POLICY_ARGS[@]}"
+        render_workloads
+    } | image_policy check-upgrade --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
+        --release "$IMAGE_POLICY_RELEASE"
 }
 
 # Proves on the API server that the live policy refuses an unapproved image. It never allows the report mode, so a
