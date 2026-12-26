@@ -334,9 +334,7 @@ def tracker_is_healthy(integration_env: IntegrationEnvironment) -> None:
 
 
 @pytest.fixture(scope="module")
-def shared(
-    integration_env: IntegrationEnvironment, tracker_is_healthy: None
-) -> SharedProject:
+def shared(integration_env: IntegrationEnvironment) -> SharedProject:
     run = secrets.token_hex(4)
     project = created(
         integration_env, "/api/v1/projects", {"title": f"integration {run}"}

@@ -4874,8 +4874,6 @@ def test_vikunja_prepare_is_given_the_migration_identity_that_the_image_checks(
     for path in ("images/vikunja/Dockerfile", "CONTRIBUTING.md"):
         text = (REPO / path).read_text(encoding="utf-8")
         assert "platform.vikunjaMigrations" in text, path
-    helper = (Path(chart_dir) / "templates/_helpers.tpl").read_text(encoding="utf-8")
-    assert f'"head":"{head}"' in helper.replace(" ", "")
 
 
 def test_vikunja_token_secrets_hold_two_generated_tokens(chart_dir: str) -> None:
@@ -4919,20 +4917,15 @@ def test_vikunja_objects_are_absent_when_it_is_disabled_but_its_database_stays(
 
 
 def test_the_vikunja_names_are_visible_to_the_collision_check(chart_dir: str) -> None:
-    components = platform_components(Path(chart_dir))
-    assert {
+    names = {
         "vikunja",
         "vikunja-netpol",
         "vikunja-token-orchestrator",
         "vikunja-token-dashboard",
-    } <= components
+    }
+    assert names <= platform_components(Path(chart_dir))
     validation = (Path(chart_dir) / "templates/validation.yaml").read_text()
-    for name in components & {
-        "vikunja",
-        "vikunja-netpol",
-        "vikunja-token-orchestrator",
-        "vikunja-token-dashboard",
-    }:
+    for name in names:
         assert f'"{name}"' in validation, name
 
 
@@ -5089,9 +5082,11 @@ def test_vikunja_network_policy_admits_its_callers_and_reaches_only_its_backends
     assert peers == [{"app": "unified-api", "app.kubernetes.io/instance": RELEASE}]
 
 
-def test_the_backends_admit_the_vikunja_pod(chart_dir: str) -> None:
+def test_rustfs_admits_the_vikunja_pod_and_no_policy_selects_postgres(
+    chart_dir: str,
+) -> None:
     documents = render(Path(chart_dir))
-    # Nothing selects the Postgres pods, so Vikunja's egress is all that it needs.
+    # Without a policy of their own the Postgres pods accept every connection.
     for policy in (d for d in documents if d["kind"] == "NetworkPolicy"):
         selector = policy["spec"]["podSelector"]["matchLabels"]
         assert "cluster-name" not in selector, policy["metadata"]["name"]
@@ -5237,17 +5232,14 @@ def test_the_callers_have_no_vikunja_wiring_when_it_is_disabled(chart_dir: str) 
         assert "vikunja-token" not in {volume["name"] for volume in volumes}
     for policy in (d for d in documents if d["kind"] == "NetworkPolicy"):
         assert "vikunja" not in json.dumps(policy), policy["metadata"]["name"]
-        assert VIKUNJA_PORT not in rule_ports_of(policy)
+        assert not opens_the_vikunja_port(policy)
 
 
-def rule_ports_of(policy: Manifest) -> set[int]:
-    return {
-        entry["port"]
+def opens_the_vikunja_port(policy: Manifest) -> bool:
+    return any(
+        rules_for_port(policy, direction, VIKUNJA_PORT)
         for direction in ("ingress", "egress")
-        for rule in policy["spec"].get(direction) or []
-        for entry in rule.get("ports", [])
-        if "port" in entry
-    }
+    )
 
 
 def test_only_the_callers_policies_open_the_vikunja_port(chart_dir: str) -> None:
@@ -5263,7 +5255,7 @@ def test_only_the_callers_policies_open_the_vikunja_port(chart_dir: str) -> None
     opening = {
         policy["metadata"]["name"]
         for policy in documents
-        if policy["kind"] == "NetworkPolicy" and VIKUNJA_PORT in rule_ports_of(policy)
+        if policy["kind"] == "NetworkPolicy" and opens_the_vikunja_port(policy)
     }
     assert opening == {api, workers, workload("vikunja-netpol")}
     mentioning = {

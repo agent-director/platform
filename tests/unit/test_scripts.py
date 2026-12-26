@@ -300,7 +300,7 @@ class ScriptHarness:
                         "platform": (),
                         "langfuse": (),
                         "temporal": (),
-                        # Listed before the substrate user: nothing may pick it by position.
+                        # Listed before the substrate user, so that picking a user by position gives a wrong one.
                         "platform_app": (),
                         "platform_probe": (),
                         "vikunja": (),
