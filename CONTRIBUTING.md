@@ -117,7 +117,7 @@ TS_DISABLE_PORTMAPPER=1 TS_NO_LOGS_NO_SUPPORT=1 mise exec -- \
     go -C images/caddy-tailscale/identitytest test -count=1 -v -run 'TestIdentity/tagged' ./...
 ```
 
-`make setup` installs the Go version from `mise.toml`. Go never downloads another toolchain (`GOTOOLCHAIN=local`). The first run of the suite, also through `make test`, `make nx-ci` or `make nx-affected`, downloads the Go modules from `proxy.golang.org` and compiles them. On an Apple silicon Mac limited to four CPUs that took about two minutes, and it uses about 3 GB under `.cache/go`. Later runs take seconds. An outbound firewall such as LuLu may ask about the new `go` binary. Allow it, or the download fails.
+`make setup` installs the Go version from `mise.toml`. Go never downloads another toolchain (`GOTOOLCHAIN=local`). The first run of the suite, also through `make test`, `make nx-ci` or `make nx-affected`, downloads the Go modules from `proxy.golang.org` and compiles them. On an Apple silicon Mac limited to four CPUs that took about two minutes, and it uses about 3 GB under `~/.cache/agent-director-platform/go` (`$XDG_CACHE_HOME` replaces `~/.cache`), which all your worktrees share. Later runs take seconds. An outbound firewall such as LuLu may ask about the new `go` binary. Allow it, or the download fails.
 
 ## Cutting a release
 

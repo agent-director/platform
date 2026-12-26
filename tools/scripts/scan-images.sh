@@ -19,6 +19,19 @@ SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
 
+# Links .cache/trivy/db to one vulnerability database for all local worktrees. CI keeps its own
+# copy, which the workflows save and restore. Only the database is shared: Trivy locks the scan
+# cache beside it, so scans in two worktrees would block each other.
+link_shared_database() {
+    [[ "${CI:-false}" != "true" ]] || return 0
+    local shared="${XDG_CACHE_HOME:-$HOME/.cache}/agent-director-platform/trivy"
+    # An update replaces the db directory. Through the link, that would leave a private copy here.
+    run trivy image --config trivy.yaml --cache-dir "$shared" --download-db-only
+    mkdir -p .cache/trivy
+    rm -rf .cache/trivy/db
+    ln -s "$shared/db" .cache/trivy/db
+}
+
 evidence_error() {
     printf 'ERROR: %s\n' "$1" >&2
     exit 1
@@ -157,6 +170,9 @@ scan_image() {
         started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
 
+    # A caller that names its own cache directory brings its own database.
+    [[ " ${TRIVY_IMAGE_FLAGS:-}" == *" --cache-dir"* ]] || link_shared_database
+
     mkdir -p .cache/trivy/reports
     local full_report lib_report os_report
     full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
@@ -256,6 +272,7 @@ scan_local() {
         printf 'No image or runtime dependency files modified; skipping local container scans.\n'
         exit 0
     fi
+    link_shared_database
     if [[ ! -f .cache/trivy/db/trivy.db ]]; then
         run trivy image --config trivy.yaml --download-db-only
     fi

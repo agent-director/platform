@@ -2318,8 +2318,13 @@ case "$cmd" in
     fi
     if [[ "$subcmd" == image ]]; then
       if [[ " $* " == *" --download-db-only "* ]]; then
-        mkdir -p .cache/trivy/db
-        : > .cache/trivy/db/trivy.db
+        cache=.cache/trivy
+        while [[ $# -gt 0 ]]; do
+          [[ "$1" != --cache-dir ]] || cache="$2"
+          shift
+        done
+        mkdir -p "$cache/db"
+        : > "$cache/db/trivy.db"
         exit 0
       fi
       sbom=0
@@ -2447,6 +2452,7 @@ def test_makefile_scan_image_splits_os_and_library_severity_gates(
         "FAKE_REPO_ROOT": str(tmp_path),
         "REAL_JQ": _tool_binary("jq"),
         "REAL_PYTHON": sys.executable,
+        "CI": "true",
     }
     missing = subprocess.run(
         ["make", "-C", str(tmp_path), f"MISE={fake_mise}", "scan-image"],
@@ -2530,7 +2536,8 @@ def _run_scan(
 ) -> _ScanRun:
     """Run scan-images.sh in a sandbox with the fake mise.
 
-    TRIVY_* and SCAN_EVIDENCE_* of the caller's shell are dropped. `scan-image` goes
+    TRIVY_* and SCAN_EVIDENCE_* of the caller's shell are dropped, and CI is set, so that
+    no run touches the shared cache in the caller's home. `scan-image` goes
     through make, `scan-local` runs the script itself so that its exit code is seen.
     `terminate` sends SIGTERM to the script alone while it writes the SBOM, and again
     while it removes files.
@@ -2563,6 +2570,7 @@ def _run_scan(
         REAL_PYTHON=sys.executable,
         MISE=str(fake_mise),
         TRIVY_IMAGE_FLAGS=flags,
+        CI="true",
     )
     if evidence is not None:
         child_env["SCAN_EVIDENCE_DIR"] = evidence
@@ -3044,6 +3052,41 @@ def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None
     assert uri == match[1]
     config = yaml.safe_load((ROOT / "trivy.yaml").read_text(encoding="utf-8"))
     assert "db" not in config
+
+
+def test_local_scan_links_to_the_shared_database(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    stale = tmp_path / "repo/.cache/trivy/db"
+    stale.mkdir(parents=True)
+    (stale / "trivy.db").write_text("private copy", encoding="utf-8")
+    run = _run_scan(
+        tmp_path, env={"CI": None, "XDG_CACHE_HOME": None, "HOME": str(home)}
+    )
+    assert run.proc.returncode == 0, run.proc.stderr
+    shared = home / ".cache/agent-director-platform/trivy"
+    # The update names the shared directory, because Trivy replaces a linked one.
+    assert _scan_commands(run) == [
+        f"trivy image --config trivy.yaml --cache-dir {shared} --download-db-only",
+        *_gate_commands(),
+    ]
+    assert stale.is_symlink()
+    assert stale.readlink() == shared / "db"
+    assert (shared / "db/trivy.db").read_text(encoding="utf-8") == ""
+
+
+def test_local_scan_with_its_own_cache_directory_leaves_the_shared_one_alone(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    flags = "--cache-dir own"
+    run = _run_scan(
+        tmp_path,
+        flags=flags,
+        env={"CI": None, "XDG_CACHE_HOME": None, "HOME": str(home)},
+    )
+    assert run.proc.returncode == 0, run.proc.stderr
+    assert _scan_commands(run) == _gate_commands(flags=flags)
+    assert not home.exists()
 
 
 def test_scan_local_refuses_scan_evidence_and_runs_nothing(tmp_path: Path) -> None:
@@ -3615,6 +3658,7 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
         "FAKE_REPO_ROOT": str(tmp_path),
         "REAL_JQ": _tool_binary("jq"),
         "REAL_PYTHON": sys.executable,
+        "CI": "true",
     }
     env.pop("FAKE_MOCK_IMAGES", None)
     # The gates of the mock's images need no evidence, and a directory that scan-image
@@ -3811,9 +3855,40 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-def test_go_is_locked_for_every_platform_and_keeps_its_caches_in_the_workspace() -> (
-    None
-):
+@pytest.mark.parametrize("ci", [None, "false", "true"])
+def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
+    tmp_path: Path, ci: str | None
+) -> None:
+    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    config = tmp_path / "mise.toml"
+    names = ("GOMODCACHE", "GOCACHE")
+    config.write_text(
+        "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", *names)}
+    env |= {
+        "XDG_CACHE_HOME": str(tmp_path / "xdg"),
+        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
+    }
+    if ci is not None:
+        env["CI"] = ci
+    result = subprocess.run(
+        ["mise", "env", "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    base = ".cache" if ci == "true" else "xdg/agent-director-platform"
+    found = json.loads(result.stdout)
+    root = tmp_path.resolve() if ci == "true" else tmp_path
+    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
+    assert Path(found["GOCACHE"]) == root / base / "go/build"
+
+
+def test_go_is_locked_for_every_platform() -> None:
     entry = _assert_mise_tool_locked("go")
     mise = tomllib.loads((ROOT / "mise.toml").read_text())
     platforms = {f"platforms.{name}" for name in mise["settings"]["lockfile_platforms"]}
@@ -3823,8 +3898,6 @@ def test_go_is_locked_for_every_platform_and_keeps_its_caches_in_the_workspace()
     env = mise["env"]
     assert env["GOTOOLCHAIN"] == "local"
     assert "-mod=readonly" in env["GOFLAGS"].split()
-    assert env["GOMODCACHE"] == "{{ config_root }}/.cache/go/mod"
-    assert env["GOCACHE"] == "{{ config_root }}/.cache/go/build"
 
 
 def test_the_go_suite_runs_in_nx_without_network_side_effects_or_stale_results() -> (
