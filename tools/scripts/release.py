@@ -82,8 +82,6 @@ CHART_KEYS = {
     for key in CHART_PATTERNS
 }
 PYPROJECT_VERSION = re.compile(r'^version = "([^"\n]*)"$', re.MULTILINE)
-PROJECT_HEADER = re.compile(r"^\[project\][ \t]*$", re.MULTILINE)
-TABLE_HEADER = re.compile(r"^\[", re.MULTILINE)
 PNPM_HEADER = re.compile(r"packages:[ \t]*(#.*)?")
 PNPM_KEY = re.compile(r"""["']?packages["']?\s*:""")
 PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
@@ -438,15 +436,24 @@ def replace_group(match: re.Match[str], text: str, value: str) -> str:
 
 
 def bump_pyproject(path: str, text: str, version: str) -> str:
-    header = PROJECT_HEADER.search(text)
-    if header is None:
-        raise ValueError(f"{path}: no [project] table")
-    following = TABLE_HEADER.search(text, header.end())
-    table_end = following.start() if following else len(text)
-    matches = list(PYPROJECT_VERSION.finditer(text, header.end(), table_end))
-    if len(matches) != 1:
-        raise ValueError(f"{path}: expected one version line in [project]")
-    return replace_group(matches[0], text, version)
+    """``text`` with the version line that sets ``project.version`` changed.
+
+    A line that looks right can belong to another table or sit in a multiline string,
+    so the TOML parser decides: the real line is the one that moves the parsed value.
+    """
+    try:
+        current = lookup(tomllib.loads(text), "project", "version")
+        # The probe has to differ from the value that is there, or every line passes.
+        probe = f"{version}-probe"
+        if current == probe:
+            probe = version
+        for match in PYPROJECT_VERSION.finditer(text):
+            data = tomllib.loads(replace_group(match, text, probe))
+            if lookup(data, "project", "version") == probe:
+                return replace_group(match, text, version)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    raise ValueError(f"{path}: no version line in [project]")
 
 
 def bump_package_json(path: str, text: str, version: str) -> str:
@@ -1447,6 +1454,21 @@ def parent_of(root: Path, sha: str) -> str | None:
     return parents[1] if len(parents) > 1 else None
 
 
+def same_toml(first: object, second: object) -> bool:
+    """Equality that also compares types: Python has ``1 == 1.0 == True``, TOML has not."""
+    if type(first) is not type(second):
+        return False
+    if isinstance(first, dict):
+        left, right = cast(dict[str, object], first), cast(dict[str, object], second)
+        return left.keys() == right.keys() and all(
+            same_toml(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(first, list):
+        items, others = cast(list[object], first), cast(list[object], second)
+        return len(items) == len(others) and all(map(same_toml, items, others))
+    return first == second
+
+
 def lock_delta_is_workspace_versions_only(
     before: bytes, after: bytes, version: str
 ) -> bool:
@@ -1454,15 +1476,21 @@ def lock_delta_is_workspace_versions_only(
 
     A version is masked only for a package that is virtual or editable on both sides,
     its source is compared as it is, and every masked version in ``after`` must be
-    ``version``. Packages are compared by position, so a reordering fails too.
+    ``version`` and replace a string. Packages are compared by position, so a
+    reordering fails too.
     """
     try:
         old = tomllib.loads(before.decode("utf-8"))
         new = tomllib.loads(after.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return False
-    old_packages = as_objects(old.pop("package", None))
-    new_packages = as_objects(new.pop("package", None))
+    if not isinstance(old.get("package"), list) or not isinstance(
+        new.get("package"), list
+    ):
+        return same_toml(old, new)
+    # Every entry is compared, also one that is not a table.
+    old_packages = cast(list[object], old.pop("package"))
+    new_packages = cast(list[object], new.pop("package"))
     if len(old_packages) != len(new_packages):
         return False
 
@@ -1470,16 +1498,24 @@ def lock_delta_is_workspace_versions_only(
         source = as_object(package.get("source"))
         return "virtual" in source or "editable" in source
 
-    for old_package, new_package in zip(old_packages, new_packages, strict=True):
+    for old_entry, new_entry in zip(old_packages, new_packages, strict=True):
+        if not isinstance(old_entry, dict) or not isinstance(new_entry, dict):
+            if not same_toml(old_entry, new_entry):
+                return False
+            continue
+        old_package, new_package = as_object(old_entry), as_object(new_entry)
         # Only ``version`` is ever removed, so name and source are compared as they are.
         if in_workspace(old_package) and in_workspace(new_package):
             if new_package.get("version") != version:
                 return False
+            # The mask hides the old value, so its type is checked here.
+            if not isinstance(old_package.get("version"), str):
+                return False
             old_package = {k: v for k, v in old_package.items() if k != "version"}
             new_package = {k: v for k, v in new_package.items() if k != "version"}
-        if old_package != new_package:
+        if not same_toml(old_package, new_package):
             return False
-    return old == new
+    return same_toml(old, new)
 
 
 def require_version_bump_only(
@@ -1718,6 +1754,9 @@ UNFINISHED_RUN = {"queued", "in_progress", "waiting", "requested", "pending"}
 # A job that ended in one of these states did not fail the run.
 PASSING_JOB = {"success", "skipped", "neutral"}
 MAX_FAILED_JOBS = 10
+# GitHub lists at most 1000 runs for a filtered query.
+RUNS_PER_PAGE = 100
+MAX_RUN_PAGES = 10
 
 
 def gh_get(runner: Runner, path: str, *flags: str) -> str | None:
@@ -1859,31 +1898,54 @@ def run_jobs(runner: Runner, repository: str, run_id: int) -> list[tuple[str, ob
     ]
 
 
+def push_runs(
+    runner: Runner, repository: str, older: Sequence[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Push runs of the build workflow, newest first, and whether they are enough.
+
+    ``older`` holds the commits before the release commit. No run listed after a run of
+    one of them can have built the release commit, so the search ends at that page.
+    """
+    path = (
+        f"repos/{repository}/actions/workflows/{BUILD_WORKFLOW}/runs"
+        f"?event=push&branch=main&per_page={RUNS_PER_PAGE}"
+    )
+    found: list[dict[str, Any]] = []
+    for page in range(1, MAX_RUN_PAGES + 1):
+        listing = gh_json(runner, path if page == 1 else f"{path}&page={page}")
+        entries = as_object(listing).get("workflow_runs")
+        if not isinstance(entries, list):
+            raise ReleaseError("the workflow runs are not a list")
+        runs = as_objects(cast(list[object], entries))
+        found += runs
+        if len(entries) < RUNS_PER_PAGE or any(
+            run.get("head_sha") in older for run in runs
+        ):
+            return found, True
+    return found, False
+
+
 def build_status(root: Path, sha: str, runner: Runner) -> str:
     """One line on the push build of ``sha``; an operator's hint, never a gate.
 
-    A merge-queue batch is built by one run keyed to the batch head, so the run that
-    matters is the one for the oldest first-parent commit that is ``sha`` or later.
-    That run builds ``sha`` only if the push it belongs to started before ``sha``: a
-    push that a CI skip directive suppressed leaves its commits unbuilt, and the next
-    push builds only its own. A finished run built ``sha`` when one of its build legs
-    names it. A run that stopped before its legs started, because ``setup`` failed or
-    the legs were skipped or cancelled, is named with the way to re-run it: only a
-    commit that no run could have built is put down to a skip directive.
+    A merge-queue batch is built by one run keyed to the batch head, so a run for
+    ``sha`` or a later first-parent commit can have built ``sha``. A run with a build leg
+    that names ``sha`` decides, but a failed one gives way to a newer run that is still
+    running for the oldest such commit. Without a leg, the runs that matter are those
+    for that oldest commit: one that is still running, or that stopped before its legs
+    started because ``setup`` failed or the legs were skipped or cancelled, is named
+    with the way on. Otherwise ``sha`` is unbuilt: a push that a CI skip directive
+    suppressed leaves its commits unbuilt, and the next push builds only its own. The
+    version is given up only when the search for runs was complete.
     """
     repository = github_repository()
     chain = first_parent(root, MAIN_REF)
-    candidates = chain[: chain.index(sha) + 1] if sha in chain else []
-    listing = gh_json(
-        runner,
-        f"repos/{repository}/actions/workflows/{BUILD_WORKFLOW}/runs"
-        "?event=push&branch=main&per_page=100",
-    )
-    runs = as_object(listing).get("workflow_runs")
-    if not isinstance(runs, list):
-        raise ReleaseError("the workflow runs are not a list")
+    position = chain.index(sha) + 1 if sha in chain else 0
+    candidates, older = chain[:position], chain[position:] if position else []
+    # A SHA that is not on main has no run to look for.
+    runs, complete = push_runs(runner, repository, older) if candidates else ([], True)
     found: list[tuple[int, int, dict[str, Any]]] = []
-    for run in as_objects(cast(list[object], runs)):
+    for run in runs:
         head, run_id = run.get("head_sha"), run.get("id")
         if (
             isinstance(head, str)
@@ -1892,41 +1954,67 @@ def build_status(root: Path, sha: str, runner: Runner) -> str:
             and not isinstance(run_id, bool)
         ):
             found.append((candidates.index(head), run_id, run))
-    unbuilt = (
-        f"no push run built {sha}; a CI skip directive in the push that carried it "
-        "is a likely cause, so prepare the next higher version instead"
-    )
-    if not found:
-        return unbuilt
-    _, run_id, run = max(found, key=lambda item: item[:2])
-    if as_text(run.get("status")) in UNFINISHED_RUN:
-        return f"build still running, wait for run {run_id}, then re-dispatch"
-    jobs = run_jobs(runner, repository, run_id)
-    # A leg names the commit it builds. A matrix job that never started is listed as one
-    # job with no commit in its name (its id, or its name with the expressions
-    # unrendered), and a skipped job built nothing: neither tells which commits the
-    # run covers.
-    legs = [
-        job
-        for job in jobs
-        if job[0].startswith(BUILD_LEG) and job[1] != "skipped" and SHA40.search(job[0])
-    ]
-    mine = [job for job in legs if sha in job[0]]
-    # A run that failed before its build legs started has none: the failed jobs it
-    # does list say where it stopped, and re-running them is the way on.
-    if (legs and not mine) or (not legs and run.get("conclusion") == "success"):
-        return unbuilt
-    names = [name for name, conclusion in mine or jobs if conclusion not in PASSING_JOB]
-    if mine and not names:
-        return "build succeeded, the image or attestation check itself failed"
-    shown = [md_code(name[:100]) for name in names[:MAX_FAILED_JOBS]]
-    if len(names) > MAX_FAILED_JOBS:
-        shown.append(f"and {len(names) - MAX_FAILED_JOBS} more")
-    return (
-        f"build failed in {', '.join(shown) or 'no job'}; re-run failed jobs on run "
-        f"{run_id} (all jobs if it is older than 7 days); if the scan fails again, "
-        "this version can't be released"
-    )
+    found.sort(key=lambda item: item[:2], reverse=True)
+    if complete:
+        unbuilt = (
+            f"no push run built {sha}; a CI skip directive in the push that carried it "
+            "is a likely cause, so prepare the next higher version instead"
+        )
+        last = "this version can't be released"
+    else:
+        unbuilt = (
+            f"found no push run that built {sha}, but the search was incomplete; look "
+            f"for it in the runs of {BUILD_WORKFLOW} before you give up this version"
+        )
+        last = (
+            f"look for another run in the runs of {BUILD_WORKFLOW} before you give up "
+            "this version, because the search was incomplete"
+        )
+    failed: str | None = None  # The newest run with a leg for ``sha``.
+    stopped: str | None = None  # The newest useful run without one.
+    active: tuple[int, str] | None = None  # The newest unfinished nearest run.
+    for index, run_id, run in found:
+        nearest = index == found[0][0]
+        if as_text(run.get("status")) in UNFINISHED_RUN:
+            if nearest:
+                wait = f"build still running, wait for run {run_id}, then re-dispatch"
+                active = active or (run_id, wait)
+                stopped = stopped or wait
+            continue
+        jobs = run_jobs(runner, repository, run_id)
+        # A leg names the commit it builds. A matrix job that never started is listed as
+        # one job with no commit in its name (its id, or its name with the expressions
+        # unrendered), and a skipped job built nothing: neither tells which commits the
+        # run covers.
+        legs = [
+            job
+            for job in jobs
+            if job[0].startswith(BUILD_LEG)
+            and job[1] != "skipped"
+            and SHA40.search(job[0])
+        ]
+        mine = [job for job in legs if sha in job[0]]
+        # A run that failed before its build legs started has none: the failed jobs it
+        # does list say where it stopped, and re-running them is the way on.
+        if not mine and (legs or not nearest or run.get("conclusion") == "success"):
+            continue
+        names = [name for name, result in mine or jobs if result not in PASSING_JOB]
+        if mine and not names:
+            return "build succeeded, the image or attestation check itself failed"
+        shown = [md_code(name[:100]) for name in names[:MAX_FAILED_JOBS]]
+        if len(names) > MAX_FAILED_JOBS:
+            shown.append(f"and {len(names) - MAX_FAILED_JOBS} more")
+        line = (
+            f"build failed in {', '.join(shown) or 'no job'}; re-run failed jobs on run "
+            f"{run_id} (all jobs if it is older than 7 days); if the scan fails again, "
+            f"{last}"
+        )
+        if mine:
+            # The sort puts every newer run of the nearest commit before this one.
+            failed = failed or (active[1] if active and active[0] > run_id else line)
+        else:
+            stopped = stopped or line
+    return failed or stopped or unbuilt
 
 
 def escape_pipes(text: str) -> str:
@@ -2390,9 +2478,13 @@ def command_bump(args: argparse.Namespace, root: Path, runner: Runner) -> int:
         for path, data in render_bump(source, args.version).items()
         if data != source.read_bytes(path)
     }
-    for path in changed:
+    # `uv lock` writes through a link as well.
+    for path in [*changed, *([] if args.no_lock else ["uv.lock"])]:
         if (root / path).is_symlink():
             raise ValueError(f"refusing to write through symlink {path}")
+        # A directory above the file can be a link too.
+        if not (root / path).resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"refusing to write {path}: it is outside the checkout")
     for path, data in changed.items():
         write_atomic(root / path, data)
     if not args.no_lock:
