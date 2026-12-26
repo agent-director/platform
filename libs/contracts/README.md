@@ -247,10 +247,12 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
+An export covers every project, or the one that `project_slug` names. A slug is unique only per owner, so when projects of several owners share it, `project_owner` names the login of the owner, as `<owner login>/<slug>` does for `director-db export`. Without it the request is a 409 whose `detail` names owners to choose from. `project_owner` accepts a login that `Login` refuses, such as `a b`, because an import can store one. A stored login with a control character or more than 320 characters cannot be named here; use `director-db export` for its projects.
+
 **An import is reviewed before it is applied:**
 
 1. Upload the signed bundle. `POST /api/admin/import-bundles` returns its `bundle_id` and `sha256`.
-2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default: true adds to a database that already holds data, and false is meant for an empty one. This dry run writes nothing. It reports the row counts, the conflicts and the grants (below).
+2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default. With false, the importer refuses a bundle when a table that it writes to already holds rows, and `conflicts` of a dry run lists such tables, within its limit of 200. With true, it adds to those tables. This dry run writes nothing. It reports the row counts, the conflicts and the grants (below).
 3. Send the request again with `apply` true. If the dry run listed grants, set `allow_role_grants` to true and `expected_role_grants_sha256` to the `role_grants_sha256` of the dry run. The import is refused when its grants are not exactly those. With `allow_role_grants` false, the importer refuses a bundle that holds any grant and writes nothing.
 
 These rows of a bundle are grants:
@@ -302,7 +304,7 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 
 | File | Use |
 |------|-----|
-| `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when it differs from the shared one |
+| `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when its text differs from the shared one. It keeps the code of the shared one: an example with another code is a variant |
 | `_errors/<status>.json` | The shared primary example of an error status |
 | `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
 | `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |

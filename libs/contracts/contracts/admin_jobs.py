@@ -170,6 +170,21 @@ _DownloadPath = Annotated[
 # Requests
 
 
+# Wider than `Login`, because an import can store a login such as `a b`.
+_ProjectOwner = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        to_lower=True,
+        min_length=1,
+        max_length=320,
+        pattern=r"^\s*[^\x00-\x1f\x7f-\x9f/]+\s*$",
+    ),
+]
+
+_OWNER_RULE = "project_owner needs project_slug"
+
+
 class ExportRequestCreate(BaseModel):
     """An export to start.
 
@@ -179,7 +194,12 @@ class ExportRequestCreate(BaseModel):
     """
 
     # The recipient can be a private key pasted by mistake.
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={"x-constraints": [_OWNER_RULE]},
+    )
 
     scope: Literal["definitions"] = Field(
         default="definitions",
@@ -187,7 +207,19 @@ class ExportRequestCreate(BaseModel):
     )
     project_slug: Slug | None = Field(
         default=None,
-        description="Export only this project. Left out or null: every project.",
+        description=(
+            "Export only the project with this slug. Left out or null: every project. "
+            "Projects of several owners can share a slug; then `project_owner` is "
+            "needed too."
+        ),
+    )
+    project_owner: _ProjectOwner | None = Field(
+        default=None,
+        description=(
+            "The login of the owner of the project that `project_slug` names, which "
+            "is needed with it. The login is trimmed and lowercased, and holds no "
+            "control character and no `/`."
+        ),
     )
     recipient: AgeRecipient = Field(
         description=(
@@ -195,6 +227,12 @@ class ExportRequestCreate(BaseModel):
             "writes it. Its checksum is checked. Post-quantum keys are not supported."
         )
     )
+
+    @model_validator(mode="after")
+    def _require_slug(self) -> Self:
+        if self.project_owner is not None and self.project_slug is None:
+            raise ValueError(_OWNER_RULE)
+        return self
 
 
 class ImportBundleUpload(BaseModel):
@@ -252,8 +290,9 @@ class ImportRequestCreate(BaseModel):
     )
     merge: StrictBool = Field(
         description=(
-            "Add to a database that already holds data. False is meant for an empty "
-            "database; any other refuses it."
+            "Whether the bundle may add to tables that already hold rows. False: the "
+            "importer refuses the bundle when a table that it writes to holds any "
+            "row. `conflicts` of a dry run lists such tables, within its limit of 200."
         )
     )
     allow_role_grants: StrictBool = Field(
@@ -355,7 +394,9 @@ class ExportResult(BaseModel):
         ge=1, le=MAX_BUNDLE_BYTES, description="The size of the encrypted file."
     )
     download_path: _DownloadPath = Field(
-        description="The path of this API that returns the encrypted file."
+        description=(
+            "The path of this API that returns the encrypted file of this job."
+        )
     )
 
 
@@ -440,7 +481,12 @@ class ImportResult(BaseModel):
             "the other two values without failing."
         )
     )
-    applied: bool = Field(description="False for a dry run, which writes nothing.")
+    applied: bool = Field(
+        description=(
+            "False for a dry run, which writes nothing. True only with a `valid` "
+            "signature."
+        )
+    )
     counts: list[ImportCount] = Field(
         description="The number of rows in the bundle for each kind, sorted by `kind`."
     )
@@ -477,6 +523,12 @@ class ImportResult(BaseModel):
             "to apply exactly these grants."
         )
     )
+
+    @model_validator(mode="after")
+    def _check_signature(self) -> Self:
+        if self.applied and self.signature != "valid":
+            raise ValueError("only a bundle with a valid signature can be applied")
+        return self
 
 
 class AdminJob(BaseModel):
@@ -518,12 +570,19 @@ class AdminJob(BaseModel):
 
     @model_validator(mode="after")
     def _check_state(self) -> Self:
+        if self.state == AdminJobState.expired and self.kind != AdminJobKind.export:
+            raise ValueError("only an export expires")
         if (self.result is not None) != (self.state == AdminJobState.succeeded):
             raise ValueError("result is set exactly when the state is succeeded")
         if (self.error is not None) != (self.state == AdminJobState.failed):
             raise ValueError("error is set exactly when the state is failed")
         if self.result is not None and self.result.kind != self.kind:
             raise ValueError("result and job must have the same kind")
+        if (
+            isinstance(self.result, ExportResult)
+            and self.result.download_path != f"/api/admin/jobs/{self.id}/download"
+        ):
+            raise ValueError("download_path must name the job that holds it")
         if (self.finished_at is not None) != (self.state in FINISHED_JOB_STATES):
             raise ValueError("finished_at is set exactly when the job is finished")
         return self

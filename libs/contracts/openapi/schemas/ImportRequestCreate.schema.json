@@ -41,7 +41,7 @@
       "type": "string"
     },
     "merge": {
-      "description": "Add to a database that already holds data. False is meant for an empty database; any other refuses it.",
+      "description": "Whether the bundle may add to tables that already hold rows. False: the importer refuses the bundle when a table that it writes to holds any row. `conflicts` of a dry run lists such tables, within its limit of 200.",
       "title": "Merge",
       "type": "boolean"
     }

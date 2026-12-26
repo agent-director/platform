@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import contracts
@@ -214,6 +215,7 @@ def test_export_request() -> None:
     assert ExportRequestCreate(recipient=RECIPIENT).model_dump() == {
         "scope": "definitions",
         "project_slug": None,
+        "project_owner": None,
         "recipient": RECIPIENT,
     }
     assert refused(
@@ -222,6 +224,49 @@ def test_export_request() -> None:
     assert refused(
         ExportRequestCreate, {"recipient": RECIPIENT, "project_slug": JOB}
     ) == ("project_slug: Value error, slug must not be an id")
+
+
+def export_of(owner: str) -> dict[str, Any]:
+    return {"recipient": RECIPIENT, "project_slug": "a", "project_owner": owner}
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected"),
+    [
+        ("alice@example.com", "alice@example.com"),
+        (" Alice@Example.com ", "alice@example.com"),
+        ("\talice\n", "alice"),
+        # The API never creates such a login, but an import can store it.
+        ("a b", "a b"),
+        ("a" * 320, "a" * 320),
+        ("", None),
+        ("a/b", None),
+        ("a\nb", None),
+        ("a\x00", None),
+        ("a\x7fb", None),
+        ("a" * 321, None),
+    ],
+)
+def test_the_owner_of_a_project(owner: str, expected: str | None) -> None:
+    schema = Draft202012Validator(ExportRequestCreate.model_json_schema())
+    assert schema.is_valid(export_of(owner)) is (expected is not None)
+    if expected is None:
+        detail = refused(ExportRequestCreate, export_of(owner))
+        assert detail.startswith("project_owner: String should ")
+    else:
+        request = ExportRequestCreate.model_validate(export_of(owner))
+        assert request.project_owner == expected
+
+
+@pytest.mark.parametrize("slug", [{}, {"project_slug": None}])
+def test_an_owner_needs_a_slug(slug: dict[str, None]) -> None:
+    payload = {"recipient": RECIPIENT, "project_owner": "alice", **slug}
+    assert refused(ExportRequestCreate, payload) == (
+        "Value error, project_owner needs project_slug"
+    )
+    assert ExportRequestCreate.model_json_schema()["x-constraints"] == [
+        "project_owner needs project_slug"
+    ]
 
 
 def import_request(**changes: Any) -> dict[str, Any]:
@@ -510,7 +555,6 @@ def job(kind: str, state: str, **changes: Any) -> dict[str, Any]:
     return {**payload, **changes}
 
 
-# Only an export expires.
 KINDS_AND_STATES = [
     (kind, state)
     for kind in AdminJobKind
@@ -539,6 +583,39 @@ def test_the_fields_of_a_job_follow_its_state(state: str) -> None:
     for field, (message, value) in rules.items():
         flipped = value if given[field] is None else None
         assert refused(AdminJob, {**given, field: flipped}) == f"Value error, {message}"
+
+
+def test_only_an_export_expires() -> None:
+    AdminJob.model_validate(job("export", "expired"))
+    assert refused(AdminJob, job("import", "expired")) == (
+        "Value error, only an export expires"
+    )
+
+
+def test_a_download_path_names_its_own_job() -> None:
+    other = "/api/admin/jobs/job-aexample0000000000000002/download"
+    result = {**EXPORTED, "download_path": other}
+    assert refused(AdminJob, job("export", "succeeded", result=result)) == (
+        "Value error, download_path must name the job that holds it"
+    )
+
+
+@pytest.mark.parametrize("signature", ["valid", "absent", "invalid"])
+@pytest.mark.parametrize("applied", [True, False])
+def test_only_a_valid_bundle_is_applied(signature: str, applied: bool) -> None:
+    result = {**IMPORTED, "signature": signature, "applied": applied}
+    if applied and signature != "valid":
+        assert refused(ImportResult, result) == (
+            "Value error, only a bundle with a valid signature can be applied"
+        )
+    else:
+        ImportResult.model_validate(result)
+
+
+def test_the_text_of_merge_says_what_is_refused() -> None:
+    description = ImportRequestCreate.model_fields["merge"].description
+    assert description is not None
+    assert "a table that it writes to holds any row" in description
 
 
 def test_a_result_belongs_to_the_kind_of_its_job() -> None:

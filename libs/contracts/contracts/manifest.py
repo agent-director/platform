@@ -575,8 +575,15 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.platform_admin_jobs_manage,),
         constraints=(
             SLUG_CONSTRAINT,
-            "project_slug must name an existing project",
-            "a project_slug that projects of several owners share is refused (409)",
+            (
+                "project_slug, together with project_owner when it is given, must name "
+                "an existing project (422)"
+            ),
+            (
+                "a project_slug that projects of several owners share needs "
+                "project_owner; without it the request is refused, and the detail "
+                "names owners to choose from (409)"
+            ),
             _ONE_ACTIVE_JOB_CONSTRAINT,
         ),
         request=ExportRequestCreate,

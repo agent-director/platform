@@ -221,7 +221,7 @@
   "description": "What an import did or, for a dry run, would do.",
   "properties": {
     "applied": {
-      "description": "False for a dry run, which writes nothing.",
+      "description": "False for a dry run, which writes nothing. True only with a `valid` signature.",
       "title": "Applied",
       "type": "boolean"
     },

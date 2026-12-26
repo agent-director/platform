@@ -544,6 +544,22 @@
         "additionalProperties": false,
         "description": "An export to start.\n\nThe result is encrypted to `recipient`, so only the holder of the matching\nprivate key can read it. Generate the key pair on the client and never send\nthe private key.",
         "properties": {
+          "project_owner": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "minLength": 1,
+                "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f/]+\\s*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The login of the owner of the project that `project_slug` names, which is needed with it. The login is trimmed and lowercased, and holds no control character and no `/`.",
+            "title": "Project Owner"
+          },
           "project_slug": {
             "anyOf": [
               {
@@ -555,7 +571,7 @@
               }
             ],
             "default": null,
-            "description": "Export only this project. Left out or null: every project.",
+            "description": "Export only the project with this slug. Left out or null: every project. Projects of several owners can share a slug; then `project_owner` is needed too.",
             "title": "Project Slug"
           },
           "recipient": {
@@ -576,14 +592,17 @@
           "recipient"
         ],
         "title": "ExportRequestCreate",
-        "type": "object"
+        "type": "object",
+        "x-constraints": [
+          "project_owner needs project_slug"
+        ]
       },
       "ExportResult": {
         "additionalProperties": false,
         "description": "What an export produced.",
         "properties": {
           "download_path": {
-            "description": "The path of this API that returns the encrypted file.",
+            "description": "The path of this API that returns the encrypted file of this job.",
             "pattern": "^/api/admin/jobs/job-[a-z][a-z0-9]{23}/download$",
             "title": "Download Path",
             "type": "string"
@@ -807,7 +826,7 @@
             "type": "string"
           },
           "merge": {
-            "description": "Add to a database that already holds data. False is meant for an empty database; any other refuses it.",
+            "description": "Whether the bundle may add to tables that already hold rows. False: the importer refuses the bundle when a table that it writes to holds any row. `conflicts` of a dry run lists such tables, within its limit of 200.",
             "title": "Merge",
             "type": "boolean"
           }
@@ -828,7 +847,7 @@
         "description": "What an import did or, for a dry run, would do.",
         "properties": {
           "applied": {
-            "description": "False for a dry run, which writes nothing.",
+            "description": "False for a dry run, which writes nothing. True only with a `valid` signature.",
             "title": "Applied",
             "type": "boolean"
           },
@@ -1009,7 +1028,7 @@
             "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f]+\\s*$",
             "title": "Name",
             "type": "string"
           },
@@ -1085,7 +1104,7 @@
             "description": "The login of the person. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
             "maxLength": 320,
             "minLength": 1,
-            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+\\s*$",
             "title": "Login",
             "type": "string"
           },
@@ -1141,7 +1160,7 @@
             "description": "The login that was invited. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
             "maxLength": 320,
             "minLength": 1,
-            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+\\s*$",
             "title": "Login",
             "type": "string"
           }
@@ -1411,7 +1430,7 @@
             "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f]+\\s*$",
             "title": "Name",
             "type": "string"
           }
@@ -1801,7 +1820,7 @@
             "description": "The id of the account on its surface. Whitespace at the ends is removed, and for `cli` the id is lowercased. It holds no control or invisible character.",
             "maxLength": 256,
             "minLength": 1,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u212a]+$",
+            "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f\\u212a]+\\s*$",
             "title": "External Id",
             "type": "string"
           },
@@ -2020,7 +2039,7 @@
               {
                 "maxLength": 256,
                 "minLength": 1,
-                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+                "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f]+\\s*$",
                 "type": "string"
               },
               {
@@ -2035,7 +2054,7 @@
             "description": "The Tailscale login. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
             "maxLength": 320,
             "minLength": 1,
-            "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+            "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+\\s*$",
             "title": "Login",
             "type": "string"
           },
@@ -2137,7 +2156,7 @@
             "description": "The name to show. Whitespace at the ends is removed. It needs a visible character, and holds no line break and no character that changes the text direction.",
             "maxLength": 256,
             "minLength": 1,
-            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+            "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f]+\\s*$",
             "title": "Display Name",
             "type": "string"
           },
@@ -2277,9 +2296,10 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
-          "project_slug must name an existing project",
-          "a project_slug that projects of several owners share is refused (409)",
-          "a user has at most one pending or running job"
+          "project_slug, together with project_owner when it is given, must name an existing project (422)",
+          "a project_slug that projects of several owners share needs project_owner; without it the request is refused, and the detail names owners to choose from (409)",
+          "a user has at most one pending or running job",
+          "project_owner needs project_slug"
         ],
         "x-permissions": [
           "platform.admin_jobs.manage"

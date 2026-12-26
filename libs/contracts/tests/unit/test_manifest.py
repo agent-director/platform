@@ -815,8 +815,15 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         {202, 400, 409, 422, 503},
         (
             SLUG_CONSTRAINT,
-            "project_slug must name an existing project",
-            "a project_slug that projects of several owners share is refused (409)",
+            (
+                "project_slug, together with project_owner when it is given, must name "
+                "an existing project (422)"
+            ),
+            (
+                "a project_slug that projects of several owners share needs "
+                "project_owner; without it the request is refused, and the detail "
+                "names owners to choose from (409)"
+            ),
             ONE_JOB,
         ),
     ),

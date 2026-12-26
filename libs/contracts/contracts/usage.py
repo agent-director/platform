@@ -18,13 +18,15 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
 from contracts.definitions import Slug
-from contracts.uids import ProjectId
+from contracts.uids import ProjectId, RunId, UserId
 
 # Money
 
@@ -115,6 +117,18 @@ def _require_rfc_3339(value: object) -> object:
     )
 
 
+def _elapsed(start: datetime, end: datetime) -> timedelta:
+    """Return the time that passes from `start` to `end`.
+
+    Python ignores the offsets when it subtracts two times of one zone, so it is
+    wrong by an hour across a clock change.
+    """
+    wall = end.replace(tzinfo=None) - start.replace(tzinfo=None)
+    return wall - (
+        (end.utcoffset() or timedelta()) - (start.utcoffset() or timedelta())
+    )
+
+
 _QueryTime = Annotated[AwareDatetime, BeforeValidator(_require_rfc_3339)]
 _OFFSET_NOTE = "Give the time an offset, and write `+` as `%2B` or use `Z`."
 
@@ -176,9 +190,10 @@ class UsageQueryBase(BaseModel):
     def _check_range(cls, value: AwareDatetime, info: ValidationInfo) -> AwareDatetime:
         start = info.data.get("range_start")
         if start is not None:
-            if value <= start:
+            elapsed = _elapsed(start, value)
+            if elapsed <= timedelta():
                 raise ValueError("must be after range_start")
-            if value - start > _MAX_RANGE:
+            if elapsed > _MAX_RANGE:
                 raise ValueError("must be at most 400 days after range_start")
         return value
 
@@ -190,7 +205,7 @@ class UsageQueryBase(BaseModel):
             value == Granularity.hour
             and start is not None
             and end is not None
-            and end - start > _MAX_HOURLY_RANGE
+            and _elapsed(start, end) > _MAX_HOURLY_RANGE
         ):
             raise ValueError("hour allows a range of at most 2,000 hours")
         return value
@@ -261,6 +276,15 @@ class CostPoint(BaseModel):
     )
 
 
+# `deployment` is a free label.
+_GROUP_VALUES: dict[UsageDimension, tuple[TypeAdapter[str], str]] = {
+    UsageDimension.project: (TypeAdapter(ProjectId), "project must be a project id"),
+    UsageDimension.logical_model: (TypeAdapter(Slug), "logical_model must be a slug"),
+    UsageDimension.user: (TypeAdapter(UserId), "user must be a user id"),
+    UsageDimension.run: (TypeAdapter(RunId), "run must be a run id"),
+}
+
+
 class CostSeries(BaseModel):
     """The costs of one group over time."""
 
@@ -274,6 +298,19 @@ class CostSeries(BaseModel):
         )
     )
     points: list[CostPoint]
+
+    @field_validator("group")
+    @classmethod
+    def _check_group(
+        cls, value: dict[UsageDimension, str]
+    ) -> dict[UsageDimension, str]:
+        for dimension, (adapter, message) in _GROUP_VALUES.items():
+            if dimension in value:
+                try:
+                    adapter.validate_python(value[dimension])
+                except ValidationError:
+                    raise ValueError(message) from None
+        return value
 
 
 class UsageResponse(BaseModel):
@@ -291,8 +328,17 @@ class UsageResponse(BaseModel):
     )
     as_of: AwareDatetime = Field(description="The time up to which costs are counted.")
     series: list[CostSeries] = Field(
-        description=(f"At most {MAX_USAGE_POINTS:,} points in total, over all series.")
+        description=f"At most {MAX_USAGE_POINTS:,} points in total, over all series."
     )
+
+    @field_validator("series")
+    @classmethod
+    def _check_total(cls, value: list[CostSeries]) -> list[CostSeries]:
+        if sum(len(series.points) for series in value) > MAX_USAGE_POINTS:
+            raise ValueError(
+                f"must hold at most {MAX_USAGE_POINTS:,} points over all series"
+            )
+        return value
 
 
 # Budgets

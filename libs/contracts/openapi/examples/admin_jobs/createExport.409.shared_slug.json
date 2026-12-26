@@ -1,0 +1,4 @@
+{
+  "detail": "projects of several owners have this slug; set project_owner to one of: alice@example.com, bob@example.com",
+  "code": "conflict"
+}
