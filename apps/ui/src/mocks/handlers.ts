@@ -27,6 +27,61 @@ export interface ConfigUpdateResponseContract {
 	pr_url?: string;
 }
 
+/** The errors FastAPI reports for a body that is not a ConfigUpdateRequest. */
+function configRequestErrors(body: unknown) {
+	if (typeof body !== "object" || body === null || Array.isArray(body)) {
+		return [
+			{
+				type: "model_attributes_type",
+				loc: ["body"],
+				msg: "Input should be a valid dictionary or object to extract fields from",
+				input: body,
+			},
+		];
+	}
+	const { config_yaml, ...extra } = body as Record<string, unknown>;
+	const errors: Array<Record<string, unknown>> = [];
+	if (config_yaml === undefined) {
+		errors.push({
+			type: "missing",
+			loc: ["body", "config_yaml"],
+			msg: "Field required",
+			input: body,
+		});
+	} else if (typeof config_yaml !== "string") {
+		errors.push({
+			type: "string_type",
+			loc: ["body", "config_yaml"],
+			msg: "Input should be a valid string",
+			input: config_yaml,
+		});
+	}
+	for (const [name, input] of Object.entries(extra)) {
+		errors.push({
+			type: "extra_forbidden",
+			loc: ["body", name],
+			msg: "Extra inputs are not permitted",
+			input,
+		});
+	}
+	return errors;
+}
+
+/**
+ * Shallow check that the top-level model_list is a "[...]" value or "- " items.
+ * This mock does not validate YAML syntax, nor resolve aliases or non-JSON
+ * "{...}" documents. JSON is handled because the page's editor starts with it.
+ */
+function hasModelList(configYaml: string) {
+	try {
+		return Array.isArray(JSON.parse(configYaml)?.model_list);
+	} catch {
+		return /^(["']?)model_list\1[ \t]*:\s+(?:#.*[\r\n]\s*)*(?:\[|-\s)/m.test(
+			configYaml,
+		);
+	}
+}
+
 export const handlers = [
 	http.get("/health", () =>
 		HttpResponse.json<HealthContract>({ status: "ok" }),
@@ -44,14 +99,12 @@ export const handlers = [
 				{ status: 403 },
 			);
 		}
-		const body = (await request
-			.json()
-			.catch(() => null)) as Partial<ConfigUpdateRequestContract> | null;
-		if (
-			!body ||
-			typeof body.config_yaml !== "string" ||
-			!body.config_yaml.includes("model_list")
-		) {
+		const body = await request.json().catch(() => null);
+		const errors = configRequestErrors(body);
+		if (errors.length > 0) {
+			return HttpResponse.json({ detail: errors }, { status: 422 });
+		}
+		if (!hasModelList((body as ConfigUpdateRequestContract).config_yaml)) {
 			return HttpResponse.json(
 				{
 					detail:
