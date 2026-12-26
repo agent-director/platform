@@ -39,18 +39,30 @@ READINESS_ATTEMPTS=${READINESS_ATTEMPTS:-120}
 READINESS_INTERVAL=${READINESS_INTERVAL:-2}
 KUBE_REQUEST_TIMEOUT=${KUBE_REQUEST_TIMEOUT:-15s}
 SQL_PROBE_TIMEOUT=${SQL_PROBE_TIMEOUT:-15}
+# The image policy lives in a release and a namespace of its own. IMAGE_POLICY_VALUES is an optional values file with
+# an absolute path; IMAGE_POLICY_ALLOW_TAGS=true accepts a list of mutable tags on a cluster that CLUSTER_NAME does not name.
+IMAGE_POLICY_RELEASE=image-policy
+IMAGE_POLICY_NAMESPACE=image-policy
+IMAGE_POLICY_VALUES=${IMAGE_POLICY_VALUES:-}
+IMAGE_POLICY_ALLOW_TAGS=${IMAGE_POLICY_ALLOW_TAGS:-}
+MOCK_NAMESPACE=mock-tailnet
 
 PRIVATE_VALUES_FILE=
 SUBSTRATE_VALUES_FILE=
 KIND_VERIFY_CONFIG=
+IMAGE_POLICY_VALUES_FILE=
+IMAGE_POLICY_ARGS=()
 CONTRACT=
 SUBSTRATE_HELM_ARGS=()
 # Armed immediately before the platform helm upgrade and cleared when the normal flow reaches the substrate step.
 SUBSTRATE_CATCHUP_ARMED=false
+# True once the first wait has passed: from then on the policy can refuse a pod of this deploy.
+IMAGE_POLICY_PROVEN=false
 remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
+    if [[ -n "$IMAGE_POLICY_VALUES_FILE" ]]; then rm -f "$IMAGE_POLICY_VALUES_FILE"; fi
 }
 cleanup_private_values() {
     local status=$?
@@ -59,10 +71,20 @@ cleanup_private_values() {
     trap 'remove_private_files; exit 130' INT
     trap 'remove_private_files; exit 143' TERM
     # A failed platform release may already have moved RustFS to TLS, which breaks substrate snapshots until the
-    # substrate release follows. Catch up before the files are removed; never on an interrupt.
-    if [[ "$status" -ne 130 && "$status" -ne 143 ]]; then catch_up_substrate || true; fi
+    # substrate release follows. Catch up before the files are removed; never on an interrupt. The events come first,
+    # so that they show what made the deploy fail.
+    if [[ "$status" -ne 130 && "$status" -ne 143 ]]; then
+        if [[ "$status" -ne 0 ]]; then print_refused_pods || true; fi
+        catch_up_substrate || true
+    fi
     remove_private_files
     exit "$status"
+}
+# A pod that the policy refuses never exists, so only an event of its controller shows the refusal.
+print_refused_pods() {
+    [[ "$IMAGE_POLICY_PROVEN" == true ]] || return 0
+    printf '%s\n' 'FailedCreate events of all namespaces follow; a pod that the image policy refused shows up only here.' >&2
+    kube get events --all-namespaces --field-selector reason=FailedCreate >&2
 }
 trap cleanup_private_values EXIT
 trap 'exit 130' INT
@@ -74,7 +96,7 @@ load_application_settings() {
     APPLICATION_SETTINGS=$(run uv run --no-project python -c '
 import json, os, pathlib, shlex, sys
 allowed = ("GH_USER", "GH_PAT", "TAILSCALE_AUTH_KEY", "TAILSCALE_DOMAIN", "LANGFUSE_NEXTAUTH_SECRET", "LANGFUSE_SALT")
-protected = {"CLUSTER_NAME", "KUBE_CONTEXT", "KUBECONFIG", "NAMESPACE", "RELEASE_NAME", "SUBSTRATE_NAMESPACE", "SUBSTRATE_RELEASE_NAME", "PROVIDER_NAMESPACE", "PROVIDER_RELEASE_NAME", "PROFILE", "KUBE_API_URL", "MOCK_TAILNET"}
+protected = {"CLUSTER_NAME", "KUBE_CONTEXT", "KUBECONFIG", "NAMESPACE", "RELEASE_NAME", "SUBSTRATE_NAMESPACE", "SUBSTRATE_RELEASE_NAME", "PROVIDER_NAMESPACE", "PROVIDER_RELEASE_NAME", "PROFILE", "KUBE_API_URL", "MOCK_TAILNET", "IMAGE_POLICY_VALUES", "IMAGE_POLICY_ALLOW_TAGS"}
 values = {}
 path = pathlib.Path(sys.argv[1])
 if path.exists():
@@ -143,6 +165,9 @@ usage() {
         'Set CLUSTER_NAME (defaults to platform-dev), NAMESPACE, RELEASE_NAME and PROFILE=kind|full.' \
         'Existing clusters require REUSE_CLUSTER=true and are not newly owned.' \
         'DEPLOY_VALUES and SUBSTRATE_VALUES optionally name Helm values files.' \
+        'IMAGE_POLICY_VALUES optionally names a values file for the image policy chart (an absolute path), for example' \
+        'additionalImages for an image that you built; it comes before the generated list, which it cannot replace.' \
+        'IMAGE_POLICY_ALLOW_TAGS=true is required when CLUSTER_NAME is empty: the approved list then holds mutable tags.' \
         'MOCK_TAILNET=true deploys the Tailscale ingress of a kind cluster against a disposable control server' \
         'and ignores TAILSCALE_AUTH_KEY and TAILSCALE_DOMAIN; make mock-tailnet-down removes it.'
 }
@@ -173,6 +198,24 @@ validate_contract() {
     esac
     (( wait_seconds >= MIGRATION_WAIT_FLOOR_SECONDS )) ||
         fail "MIGRATION_WAIT_TIMEOUT must be at least ${MIGRATION_WAIT_FLOOR_SECONDS}s: the chart allows 420s of lock wait and backup, plus 60s for the pod to start."
+}
+
+# Runs before any tool. The list that this script generates holds tags, which approve a name and not content, so a
+# cluster that CLUSTER_NAME does not name must ask for that.
+validate_image_policy_values() {
+    case "$IMAGE_POLICY_ALLOW_TAGS" in
+        ''|true|false) ;;
+        *) fail 'IMAGE_POLICY_ALLOW_TAGS must be true or false.' ;;
+    esac
+    if [[ -n "$IMAGE_POLICY_VALUES" ]]; then
+        [[ "$IMAGE_POLICY_VALUES" == /* ]] || fail 'IMAGE_POLICY_VALUES must be an absolute path.'
+        [[ -f "$IMAGE_POLICY_VALUES" && -r "$IMAGE_POLICY_VALUES" ]] || fail "IMAGE_POLICY_VALUES must name a readable file: $IMAGE_POLICY_VALUES"
+    fi
+    if [[ -z "$CLUSTER_NAME" ]]; then
+        [[ "$IMAGE_POLICY_ALLOW_TAGS" == true ]] ||
+            fail 'Without CLUSTER_NAME the approved image list would hold mutable tags. Set IMAGE_POLICY_ALLOW_TAGS=true to accept that.'
+        printf 'WARNING: IMAGE_POLICY_ALLOW_TAGS=true: the approved image list holds mutable tags, so it approves names and not content.\n' >&2
+    fi
 }
 
 kube() { run kubectl --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" "$@"; }
@@ -222,6 +265,49 @@ check_cluster() {
 }
 
 mock_tailnet() { run uv run --locked python tools/scripts/mock_tailnet.py "$@"; }
+
+image_policy() { run uv run --locked python tools/scripts/image_policy.py "$@"; }
+
+# Writes the images and namespaces of this deploy to a private file, and sets IMAGE_POLICY_ARGS to the files of the
+# policy release. The renders hold Secrets, so they only go through a pipe. The generated file comes last: a Helm
+# list replaces an earlier one, and the caller's file must not be able to replace the list or the namespaces.
+# Call it as a plain command: inside `if`, `||` or `&&` a failed render would not stop the script.
+build_image_policy_values() {
+    mkdir -p "$ROOT/.cache/deploy"
+    IMAGE_POLICY_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/image-policy-values.XXXXXXXX")
+    IMAGE_POLICY_ARGS=(-f charts/image-policy/values-kind.yaml)
+    if [[ -n "$IMAGE_POLICY_VALUES" ]]; then IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_VALUES"); fi
+    IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_VALUES_FILE")
+    local mock=()
+    if [[ "$MOCK_TAILNET" == true ]]; then mock=(--namespace "$MOCK_NAMESPACE"); fi
+    {
+        run helm template "$RELEASE_NAME" charts/platform "${platform_args[@]}"
+        run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate "${substrate_args[@]}" \
+            --set "platformNamespace=$NAMESPACE"
+    } | image_policy local-list --tag "$IMAGE_TAG" --platform-namespace "$NAMESPACE" \
+        --substrate-namespace "$SUBSTRATE_NAMESPACE" --operator-namespace "$PROVIDER_NAMESPACE" \
+        ${mock[@]+"${mock[@]}"} > "$IMAGE_POLICY_VALUES_FILE"
+}
+
+# Refuses a policy that would weaken the live one, before anything in the cluster changes. Call it as a plain command.
+check_image_policy_upgrade() {
+    local kubeconfig=()
+    if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
+    run helm template "$IMAGE_POLICY_RELEASE" charts/image-policy --namespace "$IMAGE_POLICY_NAMESPACE" \
+        "${IMAGE_POLICY_ARGS[@]}" |
+        image_policy check-upgrade --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
+            --release "$IMAGE_POLICY_RELEASE"
+}
+
+# Proves on the API server that the live policy refuses an unapproved image. It never allows the report mode, so a
+# policy in report mode stops the deploy. The arguments are the namespaces that must be covered, or --all.
+wait_image_policy() {
+    local kubeconfig=()
+    if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
+    image_policy wait-active --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
+        --release "$IMAGE_POLICY_RELEASE" --expect "$IMAGE_POLICY_VALUES_FILE" "$@" ||
+        fail 'The image policy is not active.'
+}
 
 refuse_installed_mock() {
     # The ingress volume would still hold a node of the mock tailnet. Only kind clusters can have the mock.
@@ -399,7 +485,6 @@ upgrade_substrate() {
         run jq -er '[.rustfsSecret, .substrateDatabaseCredentialSecret, .databaseTrustConfigMap, .rustfsTrustConfigMap] | @tsv' <<< "$CONTRACT"
     ) || return 1
     run jq -e '.rustfsSnapshotBucket | type == "string" and test("\\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\z")' > /dev/null <<< "$CONTRACT" || return 1
-    kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f - || return 1
     copy_resource secret "$rustfs_secret" || return 1
     copy_resource secret "$sub_cred_secret" || return 1
     copy_resource configmap "$trust" || return 1
@@ -627,6 +712,7 @@ print_mock_usage() {
 
 deploy() {
     validate_helm_options
+    validate_image_policy_values
     check_cluster
     refuse_installed_mock
     load_application_settings
@@ -641,7 +727,18 @@ deploy() {
         INGRESS_IMAGE=$(check_mock_render)
     fi
 
+    # The image policy comes before any workload, and nothing else is installed until it is proven active. The check
+    # only reads the cluster, so a refusal here changes nothing in it.
+    build_image_policy_values
+    check_image_policy_upgrade
     kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
+    kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
+    helm_context upgrade --install "$IMAGE_POLICY_RELEASE" charts/image-policy \
+        --namespace "$IMAGE_POLICY_NAMESPACE" --create-namespace "${IMAGE_POLICY_ARGS[@]}" \
+        --timeout "$WAIT_TIMEOUT"
+    wait_image_policy --require "$NAMESPACE" --require "$SUBSTRATE_NAMESPACE"
+    IMAGE_POLICY_PROVEN=true
+
     helm_context upgrade --install "${PROVIDER_RELEASE_NAME}-rbac" charts/postgres-operator-rbac \
         --namespace "$PROVIDER_NAMESPACE" --create-namespace \
         --set-string "watchedNamespace=$NAMESPACE" \
@@ -708,6 +805,8 @@ deploy() {
     SUBSTRATE_CATCHUP_ARMED=false
     upgrade_substrate
     wait_deployments "$SUBSTRATE_NAMESPACE" "$SUBSTRATE_RELEASE_NAME"
+    # Every namespace that the policy covers exists now.
+    wait_image_policy --all
     printf 'Deployed %s profile to context %s; namespace=%s release=%s.\n' "$PROFILE" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE_NAME"
     if [[ "$MOCK_TAILNET" == true ]]; then print_mock_usage; fi
 }

@@ -763,7 +763,7 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         for line in (ROOT / "Makefile").read_text().splitlines()
         if "trivy fs" in line and "--scanners misconfig,secret" in line
     ]
-    assert len(lines) == 3
+    assert len(lines) == 4
     assert any(
         f"--helm-values charts/platform/{PLATFORM_RECIPIENTS}" in line for line in lines
     )
@@ -775,6 +775,29 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         line.endswith("charts/postgres-operator-rbac") and "--helm-values" not in line
         for line in lines
     )
+    assert any(
+        line.endswith("charts/image-policy") and "--helm-values" not in line
+        for line in lines
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["lint-helm", "lint-kubernetes", "check-schema", "lint-checkov", "scan-iac"],
+)
+def test_every_chart_directory_is_named_by_each_lint_and_scan_recipe(
+    target: str,
+) -> None:
+    """A chart that a recipe leaves out is never linted, validated or scanned."""
+    charts = sorted(path.parent.name for path in (ROOT / "charts").glob("*/Chart.yaml"))
+    assert "image-policy" in charts
+    named = {
+        PurePosixPath(token).parts[1]
+        for command in _make_commands(target)
+        for token in command
+        if token.startswith("charts/")
+    }
+    assert named == set(charts), (target, sorted(set(charts) - named))
 
 
 def _makefile_var(name: str) -> str:
@@ -901,6 +924,50 @@ def test_checkov_helm_charts_pass_cleanly(
             resource.startswith("Deployment.") and resource.endswith("-ateapi")
             for resource in scanned
         )
+
+
+def test_checkov_reads_the_policy_only_chart_and_has_nothing_to_report(
+    tmp_path: Path,
+) -> None:
+    """Checkov has no check for admission policies, so it answers with a bare summary.
+
+    The render tests and the schema check fail first when the chart does not render.
+    """
+    _prepare_checkov_workspace(tmp_path, ("image-policy",))
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    result = subprocess.run(
+        [
+            "mise",
+            "exec",
+            "--",
+            "uvx",
+            f"checkov@{_makefile_var('CHECKOV_VERSION')}",
+            "--framework",
+            "helm",
+            "-d",
+            "charts/image-policy",
+            "--config-file",
+            ".checkov.yaml",
+            "--quiet",
+            "--compact",
+            "-o",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    summary = json.loads(result.stdout)
+    assert {key: summary[key] for key in summary if key != "checkov_version"} == {
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "parsing_errors": 0,
+        "resource_count": 0,
+    }
 
 
 def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:

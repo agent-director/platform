@@ -387,6 +387,47 @@ In this mode `deploy.sh` ignores `TAILSCALE_AUTH_KEY` and `TAILSCALE_DOMAIN`, al
 
 While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when its namespace holds the state of an ingress that joined another tailnet and belongs to the same release or to none. It does not look for an ingress in other namespaces or of other releases.
 
+### When a pod is refused for its image
+`make deploy` installs the `image-policy` release first. It then waits until the API server refuses an image that is not on the list, and only then installs the rest. A pod in a covered namespace starts only if every image it names is on the list. A refusal reads:
+
+```text
+ValidatingAdmissionPolicy 'image-policy-approved-images' with binding 'image-policy-approved-images' denied request: image not approved (list 3f9a1c0b2d4e): ghcr.io/me/worker:dev; see CONTRIBUTING.md
+```
+
+The images after the colon are the ones that are not on the list. The twelve hex digits name the list that refused them: they are the first twelve of the SHA-256 of the sorted entries. The annotation `agent-director.io/image-list-revision` of the live policy shows them too. For the default cluster, run this from the checkout root:
+
+```sh
+mise exec -- kubectl --kubeconfig .cache/clusters/platform-dev/kubeconfig --context kind-platform-dev \
+    get validatingadmissionpolicy image-policy-approved-images -o yaml
+```
+
+A refused pod of a Deployment, StatefulSet or Job never appears in `get pods`: its controller records a `FailedCreate` event with the refusal. `make deploy` prints these events when it fails.
+
+On kind, `deploy.sh` builds the list from the two chart renders:
+- Every image that `tools/scripts/images.py` finds is listed as `ghcr.io/agent-director/<name>:<IMAGE_TAG>`. `IMAGE_TAG` is `local` unless you set it.
+- Every image of [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml) is listed by digest, with the test images.
+- The covered namespaces are those that the renders use, the three release namespaces, and `mock-tailnet` when `MOCK_TAILNET=true`.
+- `values-kind.yaml` allows tags, so a tag approves a name and not content. A production list holds digests only.
+
+To run an image that you built, name it with a registry host that has a dot and no port, put the same name in the pod, and list it in a values file with an absolute path:
+
+```sh
+docker build -t ghcr.io/me/worker:dev .
+mise exec -- kind load docker-image ghcr.io/me/worker:dev --name platform-dev
+printf 'additionalImages:\n  - ghcr.io/me/worker:dev\n' > "$PWD/.cache/worker-policy.yaml"
+make deploy IMAGE_POLICY_VALUES="$PWD/.cache/worker-policy.yaml"
+```
+
+Your file comes before the generated one, so it cannot replace `firstPartyImages` or `namespaces`. Run `make deploy` again for each new image: a deploy replaces the list, and an image that no values file names is refused again. The toolkit's `make test-e2e` does this for its worker image.
+
+A deploy with another `IMAGE_TAG` replaces the list first, so until it finishes, a pod of the old version that is recreated is refused. Finish the deploy, or list the old images in `IMAGE_POLICY_VALUES`.
+
+`deploy.sh` stops before it changes anything when `CLUSTER_NAME` is empty, because the list would then approve mutable tags. `IMAGE_POLICY_ALLOW_TAGS=true` accepts that and prints a warning. Use it only for a cluster that you run tests on. Any value other than `true` or `false` is an error.
+
+Rename `NAMESPACE`, `SUBSTRATE_NAMESPACE` or `PROVIDER_NAMESPACE` on an existing cluster only after you delete the old namespace. The live binding covers the old name, and a deploy that would stop covering a namespace that still exists stops at the check, before the policy changes. Deploy with the old name if you want to keep it.
+
+A Renovate update of a base image changes only the digests of the platform's own images. No checked-in file lists them: `firstPartyImages` is empty in the chart, and kind lists tags. CI's kind run builds the images from the tree and deploys them under the policy, so a refused image fails that run.
+
 ### Agent Substrate Sandbox Capabilities
 Temporal workers are control-plane workloads, not the sandbox itself. Agent Substrate manages sandbox execution. When implementing sandbox-bound work:
 - Assume the execution environment drops all elevated capabilities (e.g., `CAP_SYS_ADMIN`).

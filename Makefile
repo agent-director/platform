@@ -46,7 +46,7 @@ export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE I
 help:
 	@printf '%s\n' 'setup / typecheck / build-frontend / lint / format / pytest-unit' \
 	  'cluster-up [CLUSTER_NAME=platform-dev] [REUSE_CLUSTER=true]' \
-	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>] [MOCK_TAILNET=true]' \
+	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>] [IMAGE_POLICY_VALUES=<absolute yaml>] [MOCK_TAILNET=true]' \
 	  'mock-tailnet-down [CLUSTER_NAME=platform-dev] (removes the mock tailnet and its ingress)' \
 	  'scan-mock-images (Trivy scan of the mock tailnet'"'"'s third-party images)' \
 	  'test-integration [CLUSTER_NAME=platform-dev] (uses an existing cluster and the mock tailnet)' \
@@ -158,10 +158,14 @@ lint-helm:
 	@$(RUN) helm lint charts/platform -f charts/platform/values-kind.yaml $(PLATFORM_CI)
 	@$(RUN) helm lint charts/agent-substrate
 	@$(RUN) helm lint charts/postgres-operator-rbac
+	@$(RUN) helm lint charts/image-policy
+	@$(RUN) helm lint charts/image-policy -f charts/image-policy/values-kind.yaml
 	@$(RUN) helm template platform charts/platform --namespace platform $(PLATFORM_CI) > /dev/null
 	@$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) > /dev/null
 	@$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate > /dev/null
 	@$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform > /dev/null
+	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy > /dev/null
+	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml > /dev/null
 
 update-schemas:
 	$(RUN) uv run --locked tools/scripts/update-crds.py all
@@ -175,6 +179,8 @@ lint-checkov:
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/postgres-operator-rbac --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/image-policy --config-file .checkov.yaml --quiet --compact
+	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/values-kind.yaml --var-file charts/platform/ci/test-recipient-values.yaml --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework kubernetes $(addprefix -f ,$(MOCK_TAILNET_MANIFESTS)) --config-file .checkov.yaml --quiet --compact
@@ -186,6 +192,8 @@ lint-kubernetes:
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) kube-linter lint $(MOCK_TAILNET_MANIFESTS) --config .kube-linter.yaml
 
 check-schema:
@@ -193,14 +201,18 @@ check-schema:
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) kubeconform $(KUBECONFORM_FLAGS) $(MOCK_TAILNET_MANIFESTS)
 
-# Trivy applies --helm-values to every chart, and agent-substrate and postgres-operator-rbac schemas reject the
-# platform's keys, so each is scanned on its own (the first run skips their templates with a warning).
+# Trivy applies --helm-values to every chart, and the schemas of agent-substrate, postgres-operator-rbac and
+# image-policy reject the platform's keys, so each is scanned on its own (the first run skips their templates
+# with a warning).
 scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/platform/ci/test-recipient-values.yaml .
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/agent-substrate
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/postgres-operator-rbac
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/image-policy
 
 scan-secrets:
 	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml

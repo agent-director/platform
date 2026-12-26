@@ -1,0 +1,29 @@
+# Namespaces whose pods the policy checks. Other namespaces are not covered.
+namespaces:
+  - platform
+  - agent-substrate
+  - agent-workloads
+  - ate-system
+
+# The platform's own images, written ghcr.io/agent-director/<name>@sha256:<digest>.
+# The deploy command writes this list into a generated values file; it is empty here
+# so that no checked-in file pins a digest that a base-image update would change.
+firstPartyImages: []
+
+# Third-party images beyond the inventory, written <repository>@sha256:<digest>.
+additionalImages: []
+
+# Exact images admitted for a stated reason, each with image, reason, added and review_by.
+emergencyImages: []
+
+# Kind only: approve a name:tag reference instead of a digest.
+allowTagReferences: false
+
+# Kind only: add the inventory's test images (the mock tailnet's Headscale).
+includeTestImages: false
+
+enforcement:
+  # enforce refuses an unapproved pod; report only warns and audits.
+  mode: enforce
+  # Required in report mode.
+  reason: ""

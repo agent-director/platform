@@ -18,9 +18,14 @@
 #
 # What the script owns. When the kind cluster does not exist, it creates the cluster
 # and deploys the platform into it (building and loading the platform images, as the
-# platform's own integration run does). When the cluster exists, the cluster and the
-# platform release are left exactly as they are; they must already be running the kind
-# profile in NAMESPACE under the release name `platform`. The worker's Deployment, its
+# platform's own integration run does). The platform's image policy admits only listed
+# images, so the deploy lists the worker image: the script writes it to
+# .cache/e2e/image-policy-values.yaml and passes the file as IMAGE_POLICY_VALUES. When
+# the cluster exists, the cluster and the platform release are left exactly as they are;
+# they must already be running the kind profile in NAMESPACE under the release name
+# `platform`. The script then tries a server-side dry run of the worker pod. If the
+# policy refuses the worker image, the script prints the `make deploy` command that
+# lists it and stops. The worker's Deployment, its
 # two NetworkPolicies and the Nexus endpoint are created if missing and reused on a
 # second run; an object or endpoint of the same name that this script did not create
 # stops the run. Nothing is deleted. The only process the script stops is its own
@@ -172,16 +177,59 @@ load_platform_images() {
     kind load docker-image "${images[@]}" --name "$CLUSTER_NAME"
 }
 
+# The platform's image policy lists the worker image from this file. The file holds the
+# image reference between double quotes, so a reference with a quote, a backslash, a
+# space or a newline is refused before anything is written.
+POLICY_VALUES="$CACHE_DIR/image-policy-values.yaml"
+
+check_image_reference() {
+    [[ "$NEXUS_IMAGE" =~ ^[A-Za-z0-9._/:@-]+$ ]] \
+        || die "the worker image name must not hold a quote, a backslash, a space or a newline: $NEXUS_IMAGE"
+}
+
+write_image_policy_values() {
+    check_image_reference
+    mkdir -p "$CACHE_DIR"
+    printf 'additionalImages:\n  - "%s"\n' "$NEXUS_IMAGE" > "$POLICY_VALUES"
+}
+
+# The deploy command for a platform whose policy has to list the worker image.
+print_deploy_command() {
+    printf '  make -C %q deploy CLUSTER_NAME=%q KUBE_CONTEXT=%q NAMESPACE=%q RELEASE_NAME=%q PROFILE=kind IMAGE_TAG=%q IMAGE_POLICY_VALUES=%q\n' \
+        "$PLATFORM_DIR" "$CLUSTER_NAME" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE" "$PLATFORM_IMAGE_TAG" "$POLICY_VALUES" >&2
+}
+
+# A running platform has a policy that may not list the worker image. Ask the API server,
+# with a dry run, so that the answer is the policy's own.
+check_worker_admitted() {
+    local answer
+    if answer=$("${KC[@]}" --request-timeout=20s -n "$NAMESPACE" run "$WORKER-admission" \
+        --image="$NEXUS_IMAGE" --restart=Never --dry-run=server -o name 2>&1); then
+        return 0
+    fi
+    if [[ "$answer" == *'image not approved'* ]]; then
+        write_image_policy_values
+        printf 'e2e-kind: the platform in %s refuses the worker image %s:\n%s\n' "$CLUSTER_NAME" "$NEXUS_IMAGE" "$answer" >&2
+        printf 'e2e-kind: deploy the platform again with the image on the list, then run this script again:\n' >&2
+        print_deploy_command
+        exit 1
+    fi
+    die "the dry run of the worker pod with $NEXUS_IMAGE failed: $answer"
+}
+
 ensure_platform() {
+    local reused=false
     if cluster_exists; then
         [ -s "$KUBECONFIG" ] || die "kind cluster $CLUSTER_NAME exists but $KUBECONFIG does not; run: make -C $PLATFORM_DIR cluster-up CLUSTER_NAME=$CLUSTER_NAME REUSE_CLUSTER=true, then deploy the platform with PROFILE=kind, or choose another CLUSTER_NAME"
         log "kind cluster $CLUSTER_NAME exists; leaving it and the platform release as they are"
         platform_make check-cluster
+        reused=true
     else
         log "creating kind cluster $CLUSTER_NAME and deploying the platform"
         platform_make cluster-up
         load_platform_images
-        platform_make deploy
+        write_image_policy_values
+        platform_make deploy IMAGE_POLICY_VALUES="$POLICY_VALUES"
     fi
 
     local port
@@ -191,6 +239,9 @@ ensure_platform() {
     [ "$port" = "$TEMPORAL_PORT" ] || die "service $TEMPORAL_SERVICE listens on port $port, expected $TEMPORAL_PORT"
     "${KC[@]}" -n "$NAMESPACE" rollout status "deployment/$TEMPORAL_SERVICE" --timeout "$ROLLOUT_TIMEOUT" \
         || die "deployment $TEMPORAL_SERVICE is not ready"
+    if [ "$reused" = true ]; then
+        check_worker_admitted
+    fi
 }
 
 # ---- worker ------------------------------------------------------------------------
@@ -206,6 +257,7 @@ resolve_image() {
     [ -n "$NEXUS_NAME" ] || die "could not read the Nexus image name from make print-image-names"
     NEXUS_IMAGE="$NEXUS_NAME:$IMAGE_TAG"
     WORKER=${NEXUS_NAME##*/}
+    check_image_reference
     # The manifest names the image literally; a REGISTRY override would build a
     # different one.
     grep -qxF "          image: $NEXUS_IMAGE" "$MANIFEST" \

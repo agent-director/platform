@@ -1,0 +1,6 @@
+apiVersion: v2
+name: image-policy
+description: Native admission policy that lets pods run only images on an approved list
+type: application
+version: 0.0.0
+appVersion: "0.0.0"
