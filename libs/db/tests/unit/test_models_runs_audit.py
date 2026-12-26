@@ -83,6 +83,7 @@ def _put(
 class World:
     env: Mapping[str, str]
     app: Mapping[str, str]
+    worker: Mapping[str, str]
     owner: str
     other_owner: str
     project: str
@@ -248,6 +249,7 @@ def world(migrated_db: DbEnv) -> World:
     return World(
         migrated_db.owner,
         migrated_db.app,
+        migrated_db.worker,
         owner,
         other,
         project,

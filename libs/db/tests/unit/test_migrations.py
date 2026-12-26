@@ -86,20 +86,21 @@ def test_upgrade_head_then_check_reports_no_drift(migrated_db: DbEnv) -> None:
 # --- Baseline revision ---------------------------------------------------
 
 
-def test_head_grants_app_and_probe_roles_and_locks_down_public(
+def test_head_grants_runtime_and_probe_roles_and_locks_down_public(
     migrated_db: DbEnv,
 ) -> None:
     head = packaged_head()
-    app_engine = create_sync(migrated_db.app)
-    try:
-        assert require_head(app_engine, head) is True
-        with (
-            app_engine.connect() as connection,
-            pytest.raises(Exception, match="permission denied for schema public"),
-        ):
-            connection.execute(text("CREATE TABLE x ()"))
-    finally:
-        app_engine.dispose()
+    for runtime in (migrated_db.app, migrated_db.worker):
+        runtime_engine = create_sync(runtime)
+        try:
+            assert require_head(runtime_engine, head) is True
+            with (
+                runtime_engine.connect() as connection,
+                pytest.raises(Exception, match="permission denied for schema public"),
+            ):
+                connection.execute(text("CREATE TABLE x ()"))
+        finally:
+            runtime_engine.dispose()
     probe_engine = create_sync(migrated_db.probe)
     try:
         assert require_head(probe_engine, head) is True
@@ -315,9 +316,21 @@ def test_create_view_is_security_invoker_and_select_only(migrated_db: DbEnv) -> 
         migrated_db.owner,
         "SELECT has_table_privilege('platform_app', 'public.base_v', 'UPDATE')",
     )
+    # A narrowed role is granted nothing on a view or on a table made later.
+    for privilege in ("SELECT", "INSERT", "UPDATE"):
+        assert not scalar(
+            migrated_db.owner,
+            f"SELECT has_table_privilege('platform_worker', 'public.base_v', '{privilege}')",
+        )
+        assert not scalar(
+            migrated_db.owner,
+            f"SELECT has_table_privilege('platform_worker', 'public.base_t', '{privilege}')",
+        )
 
 
-def test_check_function_is_executable_by_the_app_role_only(migrated_db: DbEnv) -> None:
+def test_check_function_is_executable_by_every_runtime_role_and_not_the_probe(
+    migrated_db: DbEnv,
+) -> None:
     engine = create_sync(migrated_db.owner)
     with engine.begin() as connection:
         helpers.create_check_function(
@@ -337,11 +350,19 @@ def test_check_function_is_executable_by_the_app_role_only(migrated_db: DbEnv) -
         connection.execute("INSERT INTO public.evens VALUES (2)")
     error = error_of_sql(migrated_db.app, "INSERT INTO public.evens VALUES (3)")
     assert isinstance(error, psycopg.errors.CheckViolation)
-    assert not scalar(
-        migrated_db.owner,
-        "SELECT has_function_privilege('platform_probe', "
-        "'public.agent_director_even_ok(integer)', 'EXECUTE')",
-    )
+    for role, executes in (
+        ("platform_app", True),
+        ("platform_worker", True),
+        ("platform_probe", False),
+    ):
+        assert (
+            scalar(
+                migrated_db.owner,
+                f"SELECT has_function_privilege('{role}', "
+                "'public.agent_director_even_ok(integer)', 'EXECUTE')",
+            )
+            is executes
+        )
 
 
 # --- Helpers without a database ------------------------------------------
@@ -519,6 +540,128 @@ def test_the_delete_guard_helper_registers_and_renders() -> None:
         helpers.make_delete_guarded(op, "t; DROP")
 
 
+def _narrowed_role(
+    monkeypatch: pytest.MonkeyPatch,
+    tables: Mapping[str, tuple[str, ...]],
+    *,
+    revision: str = helpers.BASELINE_REVISION,
+) -> None:
+    """Replace the runtime roles with the app role and one narrowed role."""
+    role = helpers.RuntimeRole(
+        "narrow_role",
+        "PLATFORM_NARROW_ROLE",
+        "platform_narrow",
+        revision=revision,
+        tables=tables,
+    )
+    monkeypatch.setattr(helpers, "RUNTIME_ROLES", (helpers.RUNTIME_ROLES[0], role))
+    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
+    monkeypatch.delenv("PLATFORM_NARROW_ROLE", raising=False)
+    monkeypatch.delenv("PLATFORM_PROBE_ROLE", raising=False)
+
+
+def test_grant_narrowed_roles_grants_each_listed_table_to_its_role_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _narrowed_role(
+        monkeypatch,
+        {
+            "runs": ("SELECT", "INSERT", "UPDATE"),
+            "run_events": ("SELECT", "INSERT"),
+            "workflows": ("SELECT",),
+        },
+    )
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    *grants, execute = op.statements
+    assert grants == [
+        "GRANT SELECT, INSERT, UPDATE ON public.runs TO platform_narrow",
+        "GRANT SELECT, INSERT ON public.run_events TO platform_narrow",
+        "GRANT SELECT ON public.workflows TO platform_narrow",
+    ]
+    # One statement, with no bind, grants EXECUTE on the CHECK functions.
+    assert execute.lstrip().startswith("DO $narrowed_execute$")
+    assert "ARRAY['platform_narrow']::text[]" in execute
+    assert "GRANT EXECUTE ON FUNCTION %s TO %I" in execute
+    later = RecordingOp()
+    helpers.grant_narrowed_roles(later, "9002_other")
+    assert later.statements == []
+
+
+def test_a_narrowed_role_is_granted_by_the_revision_that_introduces_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _narrowed_role(monkeypatch, {"runs": ("SELECT",)}, revision="9002_other")
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    assert op.statements == []
+    helpers.grant_narrowed_roles(op, "9002_other")
+    grant, execute = op.statements
+    assert grant == "GRANT SELECT ON public.runs TO platform_narrow"
+    assert "DO $narrowed_execute$" in execute
+
+
+def test_the_worker_role_is_granted_its_listing_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("PLATFORM_APP_ROLE", "PLATFORM_WORKER_ROLE"):
+        monkeypatch.delenv(variable, raising=False)
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    *grants, execute = op.statements
+    assert len(grants) == len(helpers.WORKER_TABLES)
+    assert all(s.endswith(" TO platform_worker") for s in grants)
+    assert "GRANT SELECT, INSERT ON public.run_events TO platform_worker" in grants
+    assert "GRANT SELECT ON public.workflow_nodes TO platform_worker" in grants
+    assert "ARRAY['platform_worker']::text[]" in execute
+    assert not any("platform_app" in s for s in op.statements)
+
+
+@pytest.mark.parametrize(
+    ("listing", "message"),
+    [
+        ({"runs": ()}, "no privilege"),
+        ({"runs": ("TRUNCATE",)}, "not a privilege"),
+        ({"runs": ("REFERENCES",)}, "not a privilege"),
+        ({"runs": ("select",)}, "not a privilege"),
+        ({"runs": ("SELECT; DROP TABLE runs",)}, "not a privilege"),
+        ({"audit_events": ("UPDATE",)}, "taken away"),
+        ({"audit_events": ("SELECT", "DELETE")}, "taken away"),
+        ({"decisions": ("UPDATE",)}, "taken away"),
+        ({"run_events": ("SELECT", "INSERT", "UPDATE")}, "taken away"),
+        ({"stratum_calibration_state": ("DELETE",)}, "taken away"),
+        ({"bad table": ("SELECT",)}, "unsafe"),
+    ],
+)
+def test_a_bad_listing_is_refused_before_any_sql(
+    monkeypatch: pytest.MonkeyPatch,
+    listing: Mapping[str, tuple[str, ...]],
+    message: str,
+) -> None:
+    # A valid entry first: it must not be granted when a later one is refused.
+    _narrowed_role(monkeypatch, {"workflows": ("SELECT",), **listing})
+    op = RecordingOp()
+    with pytest.raises(ValueError, match=message):
+        helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    assert op.statements == []
+
+
+def test_a_listing_may_grant_what_the_protection_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _narrowed_role(
+        monkeypatch,
+        {
+            "audit_events": ("SELECT", "INSERT"),
+            "stratum_calibration_state": ("SELECT", "INSERT", "UPDATE"),
+        },
+    )
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    *grants, _execute = op.statements
+    assert len(grants) == 2
+
+
 def test_the_decision_window_and_clearing_rule_render_and_validate() -> None:
     op = RecordingOp()
     helpers.create_human_decision_trigger(
@@ -596,26 +739,74 @@ def _with_extra_role(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "RUNTIME_ROLES", (*helpers.RUNTIME_ROLES, _EXTRA_ROLE))
 
 
-def test_runtime_roles_default_to_the_app_role(
+def _default_role_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in (
+        "PLATFORM_APP_ROLE",
+        "PLATFORM_WORKER_ROLE",
+        "PLATFORM_EXTRA_ROLE",
+        "PLATFORM_PROBE_ROLE",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+
+def test_runtime_roles_default_to_the_app_and_worker_roles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
-    assert [role.x_key for role in helpers.RUNTIME_ROLES] == ["app_role"]
-    assert helpers.runtime_roles() == ("platform_app",)
+    _default_role_names(monkeypatch)
+    assert [role.x_key for role in helpers.RUNTIME_ROLES] == ["app_role", "worker_role"]
+    assert helpers.runtime_roles() == ("platform_app", "platform_worker")
     assert helpers.app_role() == helpers.runtime_roles()[0]
+    assert helpers.wide_runtime_roles() == ("platform_app",)
+    assert helpers.narrowed_runtime_roles() == {
+        "platform_worker": helpers.WORKER_TABLES
+    }
+    assert [role.revision for role in helpers.RUNTIME_ROLES] == [
+        helpers.BASELINE_REVISION
+    ] * 2
+
+
+def test_the_worker_role_lists_what_it_reads_and_what_it_writes() -> None:
+    tables = helpers.WORKER_TABLES
+    assert tables["runs"] == ("SELECT", "INSERT", "UPDATE")
+    assert tables["run_events"] == ("SELECT", "INSERT")
+    reads = {table for table, privileges in tables.items() if privileges == ("SELECT",)}
+    assert reads == set(tables) - {"runs", "run_events"}
+    assert {
+        "workflows",
+        "workflow_nodes",
+        "tasks",
+        "project_workflow_bindings",
+    } <= reads
+    # Nothing on the tables that hold identities, credentials, deployments and records.
+    assert not {
+        "users",
+        "user_identities",
+        "credentials",
+        "model_deployments",
+        "audit_events",
+        "decisions",
+    } & set(tables)
 
 
 def test_runtime_roles_resolve_from_x_arguments_then_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _with_extra_role(monkeypatch)
-    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
-    monkeypatch.delenv("PLATFORM_EXTRA_ROLE", raising=False)
-    assert helpers.runtime_roles() == ("platform_app", "platform_extra")
+    _default_role_names(monkeypatch)
+    assert helpers.runtime_roles() == (
+        "platform_app",
+        "platform_worker",
+        "platform_extra",
+    )
     monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "env_extra")
-    assert helpers.runtime_roles() == ("platform_app", "env_extra")
-    with _x_arguments("extra_role=x_extra", "app_role=x_app"):
-        assert helpers.runtime_roles() == ("x_app", "x_extra")
+    monkeypatch.setenv("PLATFORM_WORKER_ROLE", "env_worker")
+    assert helpers.runtime_roles() == ("platform_app", "env_worker", "env_extra")
+    assert helpers.wide_runtime_roles() == ("platform_app", "env_extra")
+    assert list(helpers.narrowed_runtime_roles()) == ["env_worker"]
+    with _x_arguments("extra_role=x_extra", "app_role=x_app", "worker_role=x_worker"):
+        assert helpers.runtime_roles() == ("x_app", "x_worker", "x_extra")
+        assert helpers.wide_runtime_roles() == ("x_app", "x_extra")
+        assert list(helpers.narrowed_runtime_roles()) == ["x_worker"]
         assert helpers.app_role() == "x_app"
 
 
@@ -623,16 +814,72 @@ def test_runtime_roles_refuse_duplicates_and_the_probe_role(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _with_extra_role(monkeypatch)
-    monkeypatch.delenv("PLATFORM_APP_ROLE", raising=False)
-    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "platform_app")
-    with pytest.raises(ValueError, match="same name"):
-        helpers.runtime_roles()
-    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", helpers.probe_role())
+    _default_role_names(monkeypatch)
+    # The wide and narrowed lists are built on ``runtime_roles`` and refuse alike.
+    for names in (
+        helpers.runtime_roles,
+        helpers.wide_runtime_roles,
+        helpers.narrowed_runtime_roles,
+    ):
+        monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "platform_app")
+        with pytest.raises(ValueError, match="same name"):
+            names()
+        monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "platform_worker")
+        with pytest.raises(ValueError, match="same name"):
+            names()
+        monkeypatch.setenv("PLATFORM_EXTRA_ROLE", helpers.probe_role())
+        with pytest.raises(ValueError, match="probe role"):
+            names()
+        monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "bad'role")
+        with pytest.raises(ValueError, match="unsafe"):
+            names()
+    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "platform_extra")
+    monkeypatch.setenv("PLATFORM_WORKER_ROLE", helpers.probe_role())
     with pytest.raises(ValueError, match="probe role"):
-        helpers.runtime_roles()
-    monkeypatch.setenv("PLATFORM_EXTRA_ROLE", "bad'role")
-    with pytest.raises(ValueError, match="unsafe"):
-        helpers.runtime_roles()
+        helpers.narrowed_runtime_roles()
+
+
+def test_the_wide_and_narrowed_lists_follow_the_revision_that_introduced_a_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    later = helpers.RuntimeRole(
+        "later_role",
+        "PLATFORM_LATER_ROLE",
+        "platform_later",
+        revision="9001_later",
+        tables={"runs": ("SELECT",)},
+    )
+    monkeypatch.setattr(helpers, "RUNTIME_ROLES", (*helpers.RUNTIME_ROLES, later))
+    _default_role_names(monkeypatch)
+    monkeypatch.delenv("PLATFORM_LATER_ROLE", raising=False)
+    baseline, next_one = [helpers.BASELINE_REVISION], ["9001_later"]
+    assert helpers.runtime_roles(baseline) == ("platform_app", "platform_worker")
+    assert helpers.runtime_roles(next_one) == ("platform_later",)
+    assert helpers.wide_runtime_roles(baseline) == ("platform_app",)
+    assert helpers.wide_runtime_roles(next_one) == ()
+    assert list(helpers.narrowed_runtime_roles(baseline)) == ["platform_worker"]
+    assert helpers.narrowed_runtime_roles(next_one) == {
+        "platform_later": {"runs": ("SELECT",)}
+    }
+    assert list(helpers.narrowed_runtime_roles()) == [
+        "platform_worker",
+        "platform_later",
+    ]
+    assert helpers.runtime_roles([]) == ()
+
+
+def test_a_runtime_role_with_a_listing_can_be_hashed_and_compared() -> None:
+    first = helpers.RuntimeRole(
+        "a", "A_ROLE", "role_a", revision="0001_baseline", tables={"runs": ("SELECT",)}
+    )
+    second = helpers.RuntimeRole(
+        "a", "A_ROLE", "role_a", revision="0001_baseline", tables={"runs": ("SELECT",)}
+    )
+    assert first == second
+    assert hash(first) == hash(second)
+    assert first != helpers.RuntimeRole(
+        "a", "A_ROLE", "role_a", revision="0001_baseline"
+    )
 
 
 def test_every_grant_and_revoke_names_every_runtime_role_in_one_statement() -> None:
@@ -666,8 +913,7 @@ def test_helpers_render_every_runtime_role_once_per_statement(
         with monkeypatch.context() as patch:
             if extra:
                 _with_extra_role(patch)
-            patch.delenv("PLATFORM_APP_ROLE", raising=False)
-            patch.delenv("PLATFORM_EXTRA_ROLE", raising=False)
+            _default_role_names(patch)
             op = RecordingOp()
             helpers.make_append_only(op, "ledger")
             helpers.make_append_only(
@@ -685,9 +931,24 @@ def test_helpers_render_every_runtime_role_once_per_statement(
 
     single, double = render(False), render(True)
     assert len(single) == len(double)
+    # The privileges only a wide role gets (the column ``UPDATE`` of an
+    # append-only table and ``SELECT`` on a view) are not granted to the narrowed
+    # worker role; every other statement names every role.
+    wide_only = ("GRANT UPDATE (", "GRANT SELECT ON public.v ")
+    seen_wide_only = 0
     for statement in double:
-        if statement.lstrip().startswith(("REVOKE", "GRANT")):
+        text = statement.lstrip()
+        if text.startswith(("REVOKE", "GRANT")):
             assert "platform_app" in statement and "platform_extra" in statement
+            if text.startswith(wide_only):
+                seen_wide_only += 1
+                assert "platform_worker" not in statement
+            else:
+                assert "platform_worker" in statement
+    assert seen_wide_only == 2
+    for statement in single:
+        if statement.lstrip().startswith(wide_only):
+            assert "platform_extra" not in statement
     revokes = [s for s in double if s.lstrip().startswith("REVOKE EXECUTE ON FUNCTION")]
     assert revokes and all("platform_probe" in s for s in revokes)
 

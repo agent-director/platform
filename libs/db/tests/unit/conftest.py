@@ -24,7 +24,7 @@ from psycopg import sql
 
 _TOOL = "github:theseus-rs/postgresql-binaries"
 _INSTALL_HINT = f"mise install '{_TOOL}'"
-_ROLES = ("platform", "platform_app", "platform_probe")
+_ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
@@ -58,6 +58,7 @@ class DbEnv:
     database: str
     owner: Mapping[str, str]
     app: Mapping[str, str]
+    worker: Mapping[str, str]
     probe: Mapping[str, str]
     superuser: Mapping[str, str]
 
@@ -348,6 +349,7 @@ def _db_env(server: PgServer, database: str) -> DbEnv:
         database=database,
         owner=pg_env(server, database, "platform"),
         app=pg_env(server, database, "platform_app"),
+        worker=pg_env(server, database, "platform_worker"),
         probe=pg_env(server, database, "platform_probe"),
         superuser=pg_env(server, database, "postgres"),
     )
@@ -537,6 +539,7 @@ def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
         database=database,
         owner=pg_env(pg_server, database, "platform"),
         app=pg_env(pg_server, database, "platform_app"),
+        worker=pg_env(pg_server, database, "platform_worker"),
         probe=pg_env(pg_server, database, "platform_probe"),
         superuser=pg_env(pg_server, database, "postgres"),
     )

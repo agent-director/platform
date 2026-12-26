@@ -2996,28 +2996,35 @@ def secret_names_referenced(container: Manifest) -> set[str]:
     return names
 
 
-def test_database_app_and_probe_roles_are_flagless_and_never_the_substrate_user(
+def test_database_runtime_and_probe_roles_are_flagless_and_never_the_substrate_user(
     chart_dir: str,
 ) -> None:
     documents = render(Path(chart_dir))
     users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
     assert users["platform_app"] == [] and users["platform_probe"] == []
+    assert users["platform_worker"] == []
     known = {
         "platform",
         "langfuse",
         "temporal",
         "vikunja",
         "platform_app",
+        "platform_worker",
         "platform_probe",
     }
     assert [user for user in users if user not in known] == ["agent_substrate"]
     custom = render(
         Path(chart_dir),
-        {"database.appUser": "svc_app", "database.probeUser": "svc_probe"},
+        {
+            "database.appUser": "svc_app",
+            "database.workerUser": "svc_worker",
+            "database.probeUser": "svc_probe",
+        },
     )
     custom_users = resource(custom, "postgresql", f"{RELEASE}-db")["spec"]["users"]
-    assert {"svc_app", "svc_probe"} <= set(custom_users)
+    assert {"svc_app", "svc_worker", "svc_probe"} <= set(custom_users)
     assert "platform_app" not in custom_users
+    assert "platform_worker" not in custom_users
 
 
 def test_task_tracker_role_is_flagless_and_owns_only_its_own_database(
@@ -3136,6 +3143,7 @@ def test_unified_api_runs_the_migrator_as_a_recreate_initcontainer(
     assert env["PGUSER"]["secretKeyRef"]["name"] == OWNER_CREDENTIAL
     assert env["PGPASSWORD"]["secretKeyRef"]["name"] == OWNER_CREDENTIAL
     assert env["PLATFORM_APP_ROLE"] == "platform_app"
+    assert env["PLATFORM_WORKER_ROLE"] == "platform_worker"
     assert env["PLATFORM_PROBE_ROLE"] == "platform_probe"
     assert env["DB_BACKUP_S3_ENDPOINT"] == (
         f"https://{FULLNAME}-rustfs.{NAMESPACE}.svc.cluster.local:9000"
@@ -3756,6 +3764,8 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
         ("database.appUser", "vikunja"),
+        ("database.workerUser", "pg_worker"),
+        ("database.workerUser", "vikunja"),
         ("database.probeUser", "Bad-Role"),
         ("database.probeUser", "vikunja"),
     ],
@@ -3783,7 +3793,11 @@ def test_reused_rustfs_secrets_are_checked_for_url_safe_keys_without_printing_th
 def test_database_roles_must_be_pairwise_distinct(chart_dir: str) -> None:
     for settings in (
         {"database.appUser": "agent_substrate"},
+        {"database.workerUser": "platform_app"},
+        {"database.workerUser": "platform_probe"},
+        {"database.workerUser": "agent_substrate"},
         {"database.probeUser": "platform_app"},
+        {"database.probeUser": "platform_worker"},
         {"database.probeUser": "agent_substrate"},
     ):
         error = render_error(Path(chart_dir), settings)

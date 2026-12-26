@@ -302,6 +302,7 @@ class ScriptHarness:
                         "temporal": (),
                         # Listed before the substrate user, so that picking a user by position gives a wrong one.
                         "platform_app": (),
+                        "platform_worker": (),
                         "platform_probe": (),
                         "vikunja": (),
                         "agent_substrate": (),

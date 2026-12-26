@@ -37,6 +37,7 @@ from agent_director_db.locks import MIGRATION_LOCK_KEY
 
 IDENTIFIER_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,62}$")
 DEFAULT_APP_ROLE = "platform_app"
+DEFAULT_WORKER_ROLE = "platform_worker"
 DEFAULT_PROBE_ROLE = "platform_probe"
 PURGE_GUC = "agent_director.purge"
 PURGE_PROJECT_FUNCTION = "agent_director_purge_project"
@@ -70,12 +71,32 @@ class RuntimeRole:
     The name resolves from ``-x <x_key>=``, then the ``env_key`` environment
     variable, then ``default``. ``revision`` is the revision that first grants
     the role its privileges on the existing objects.
+
+    A role without ``tables`` is wide: it gets the default privileges, so every
+    table the owner creates, ``SELECT`` on every view and the column ``UPDATE``
+    of every append-only table. A role with ``tables`` is narrowed: it gets no
+    default privileges, no view privilege and no column privilege, and exactly
+    the privileges that ``tables`` lists for each table, which
+    ``grant_narrowed_roles`` grants. A table that is not listed is out of its
+    reach, also one that a later revision creates. Both kinds get schema
+    ``USAGE``, ``SELECT`` on ``alembic_version``, ``CONNECT`` on the database
+    and ``EXECUTE`` on every CHECK function.
+
+    A ``tables`` listing carries no revision per privilege, as
+    ``APPEND_ONLY_UPDATE_COLUMNS`` does, and the runner holds the role to the
+    listing as it stands. Before the first release it is edited in place, with
+    the baseline; changing a released role's listing needs a revision per
+    privilege first, so that a database that lacks the change is not refused.
     """
 
     x_key: str
     env_key: str
     default: str
     revision: str = field(kw_only=True)
+    # A mapping cannot be hashed, so it stays out of the generated ``__hash__``.
+    tables: Mapping[str, tuple[str, ...]] | None = field(
+        default=None, kw_only=True, hash=False
+    )
 
 
 # The rules below hold from the revision each entry names. Before the runner
@@ -85,34 +106,83 @@ class RuntimeRole:
 # add an entry; afterwards it applies them all.
 BASELINE_REVISION = "0001_baseline"
 
-# Every role here receives the same privileges: default table and sequence
-# privileges, schema ``USAGE``, ``SELECT`` on ``alembic_version``,
-# ``EXECUTE`` on every CHECK function, ``SELECT`` on every view and the column
-# ``UPDATE`` of every append-only table. Every ``REVOKE`` names every one of
-# them. A change that needs another runtime role appends an entry here, and one
-# whose role needs less than the app adds the narrowing field in the same edit.
+# What the worker role may do: read the definitions a run executes and write
+# its runs and their events. It holds nothing on identities, credentials,
+# deployments, audit events or decisions. The listing is the whole grant: the
+# role gets no default privileges, so a table added later is out of its reach
+# until it is listed here. The listing carries no revision per privilege: it is
+# edited in place with the baseline until the first release, and changing it
+# afterwards needs a revision per privilege first (see ``RuntimeRole``).
+WORKER_TABLES: Mapping[str, tuple[str, ...]] = {
+    **dict.fromkeys(
+        (
+            "projects",
+            "tasks",
+            "workflows",
+            "workflow_nodes",
+            "workflow_edges",
+            "blocks",
+            "block_integration_requirements",
+            "integrations",
+            "agents",
+            "agent_instruction_profiles",
+            "agent_variants",
+            "instruction_profiles",
+            "variants",
+            "logical_models",
+            "project_agent_bindings",
+            "project_block_bindings",
+            "project_integration_bindings",
+            "project_logical_model_bindings",
+            "project_instruction_profile_bindings",
+            "project_variant_bindings",
+            "project_workflow_bindings",
+        ),
+        ("SELECT",),
+    ),
+    "runs": ("SELECT", "INSERT", "UPDATE"),
+    "run_events": ("SELECT", "INSERT"),
+}
+
+# A role without ``tables`` receives the default table and sequence privileges,
+# schema ``USAGE``, ``SELECT`` on ``alembic_version``, ``EXECUTE`` on every CHECK
+# function, ``SELECT`` on every view and the column ``UPDATE`` of every
+# append-only table. A role with ``tables`` receives its listed privileges
+# instead of the default and view ones and no column ``UPDATE``, and the rest
+# unchanged. Every ``REVOKE`` and every CHECK function grant names every role of
+# either kind. A change that needs another runtime role appends an entry here,
+# with ``tables`` for one that needs less than the app role.
 RUNTIME_ROLES: tuple[RuntimeRole, ...] = (
     RuntimeRole(
         "app_role", "PLATFORM_APP_ROLE", DEFAULT_APP_ROLE, revision=BASELINE_REVISION
     ),
+    RuntimeRole(
+        "worker_role",
+        "PLATFORM_WORKER_ROLE",
+        DEFAULT_WORKER_ROLE,
+        revision=BASELINE_REVISION,
+        tables=WORKER_TABLES,
+    ),
 )
 
-# The privileges the baseline gives a runtime role. The grants and revokes the
-# helpers emit and the runner's check of what a runtime role holds
-# (``runtime_grants``) both read these, so a change here changes both.
+# The privileges the baseline gives a wide runtime role; a narrowed one holds
+# the privileges its ``tables`` list, drawn from ``TABLE_DEFAULT_PRIVILEGES``.
+# The grants and revokes the helpers emit and the runner's check of what a
+# runtime role holds (``runtime_grants``) both read these, so a change here
+# changes both.
 #
 # Default privileges (and so every ordinary table and sequence the owner
-# creates) give a runtime role these:
+# creates) give a wide runtime role these:
 TABLE_DEFAULT_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE")
 SEQUENCE_DEFAULT_PRIVILEGES = ("USAGE", "SELECT")
-# A runtime role loses these on an append-only table, and these on a
+# A wide runtime role loses these on an append-only table, and these on a
 # delete-guarded one; a view gives it ``SELECT`` only.
 APPEND_ONLY_REVOKED_PRIVILEGES = ("UPDATE", "DELETE", "TRUNCATE")
 DELETE_GUARDED_REVOKED_PRIVILEGES = ("DELETE", "TRUNCATE")
 VIEW_PRIVILEGES = ("SELECT",)
 ALEMBIC_VERSION_PRIVILEGES = ("SELECT",)
-# The columns a runtime role may still ``UPDATE`` on an append-only table that
-# has an ``AllowedUpdate``, each with the revision that granted it. A revision
+# The columns a wide runtime role may still ``UPDATE`` on an append-only table
+# that has an ``AllowedUpdate``, each with the revision that granted it. A revision
 # that passes ``allowed_update`` to ``make_append_only`` for a table lists that
 # table's columns here with its own id and reads them back through
 # ``update_columns``, naming the revisions it means, so the grant and the runner's
@@ -293,6 +363,47 @@ def runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
     )
 
 
+def _introduced_roles(revisions: Collection[str] | None) -> list[RuntimeRole]:
+    """The entries of ``RUNTIME_ROLES`` in the order ``runtime_roles`` names them."""
+    return [
+        role
+        for role in RUNTIME_ROLES
+        if revisions is None or role.revision in revisions
+    ]
+
+
+def wide_runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
+    """The resolved names of the runtime roles without ``tables``, in list order.
+
+    These are the roles that get default privileges, ``SELECT`` on views and
+    the column ``UPDATE`` of an append-only table. ``revisions`` and the
+    refusals are those of ``runtime_roles``.
+    """
+    return tuple(
+        name
+        for name, role in zip(
+            runtime_roles(revisions), _introduced_roles(revisions), strict=True
+        )
+        if role.tables is None
+    )
+
+
+def narrowed_runtime_roles(
+    revisions: Collection[str] | None = None,
+) -> dict[str, Mapping[str, tuple[str, ...]]]:
+    """The resolved name of each runtime role with ``tables``, with its ``tables``.
+
+    The order, ``revisions`` and the refusals are those of ``runtime_roles``.
+    """
+    return {
+        name: role.tables
+        for name, role in zip(
+            runtime_roles(revisions), _introduced_roles(revisions), strict=True
+        )
+        if role.tables is not None
+    }
+
+
 def _grantees(roles: Sequence[str], what: str = "runtime role name") -> str:
     """Quote ``roles`` as one grantee list."""
     return ", ".join(quote_identifier(role, what) for role in roles)
@@ -355,7 +466,7 @@ def protection_triggers(
 def expected_relation_privileges(
     relkind: str, *, append_only: bool = False, delete_guarded: bool = False
 ) -> frozenset[str]:
-    """The privileges a runtime role holds on one relation of ``public``.
+    """The privileges a wide runtime role holds on one relation of ``public``.
 
     ``relkind`` is the ``pg_class`` kind: ``v`` for a view, ``S`` for a
     sequence, anything else for a table. ``append_only`` and ``delete_guarded``
@@ -465,7 +576,11 @@ $runtime_revokes$
 
 
 def default_privilege_statements(owner: str, runtime_roles: Sequence[str]) -> list[str]:
-    """Default privileges that give every runtime role the tables the owner creates."""
+    """Default privileges that give ``runtime_roles`` the tables the owner creates.
+
+    The caller passes the wide runtime roles (``wide_runtime_roles``): a
+    narrowed role gets no default privileges.
+    """
     owner_q = quote_identifier(owner, "owner role name")
     grantees = _grantees(runtime_roles)
     return [
@@ -478,6 +593,98 @@ def default_privilege_statements(owner: str, runtime_roles: Sequence[str]) -> li
             f"GRANT {', '.join(SEQUENCE_DEFAULT_PRIVILEGES)} ON SEQUENCES TO {grantees}"
         ),
     ]
+
+
+def _narrowed_grant_statements(revision: str) -> list[str]:
+    """The statements ``grant_narrowed_roles`` runs, checked but not executed."""
+    protected = (
+        (set(append_only_tables()), set(APPEND_ONLY_REVOKED_PRIVILEGES)),
+        (set(delete_guarded_tables()), set(DELETE_GUARDED_REVOKED_PRIVILEGES)),
+    )
+    statements: list[str] = []
+    narrowed = narrowed_runtime_roles([revision])
+    for role, tables in narrowed.items():
+        role_q = quote_identifier(role, "runtime role name")
+        for table, privileges in tables.items():
+            table_q = qualified_table(table)
+            if not privileges:
+                raise ValueError(f"no privilege is listed for table {table!r}")
+            for privilege in privileges:
+                if privilege not in TABLE_DEFAULT_PRIVILEGES:
+                    raise ValueError(
+                        f"{privilege!r} is not a privilege a runtime role is granted "
+                        f"on a table ({', '.join(TABLE_DEFAULT_PRIVILEGES)})"
+                    )
+                for listed, revoked in protected:
+                    if table in listed and privilege in revoked:
+                        raise ValueError(
+                            f"{privilege} on table {table!r} is taken away from "
+                            "every runtime role by its triggers"
+                        )
+            statements.append(f"GRANT {', '.join(privileges)} ON {table_q} TO {role_q}")
+    if narrowed:
+        names = ", ".join(quote_literal(role, "runtime role name") for role in narrowed)
+        statements.append(_check_function_execute_sql(names))
+    return statements
+
+
+def _check_function_execute_sql(role_literals: str) -> str:
+    """One statement granting ``EXECUTE`` on every existing CHECK function.
+
+    A CHECK function is a function of ``public`` that the current role owns, is
+    not a member of an extension and that a ``CHECK`` constraint depends on:
+    the definition ``runtime_grants`` compares. ``role_literals`` are the quoted
+    name literals of the roles.
+    """
+    return f"""
+DO $narrowed_execute$
+DECLARE
+  function_signature text;
+  role_name text;
+BEGIN
+  FOR function_signature IN
+    SELECT p.oid::pg_catalog.regprocedure::text
+    FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = 'public'::pg_catalog.regnamespace
+      AND p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend AS d
+        WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+          AND d.objid = p.oid AND d.deptype = 'e')
+      AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS k
+        JOIN pg_catalog.pg_depend AS d
+          ON d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass
+             AND d.objid = k.oid
+             AND d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+        WHERE k.contype = 'c' AND d.refobjid = p.oid)
+  LOOP
+    FOREACH role_name IN ARRAY ARRAY[{role_literals}]::text[] LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', function_signature, role_name);
+    END LOOP;
+  END LOOP;
+END
+$narrowed_execute$
+"""
+
+
+def grant_narrowed_roles(op: Operations, revision: str) -> None:
+    """Grant each narrowed runtime role of ``revision`` its listed privileges.
+
+    ``revision`` is the id of the calling revision. It grants the roles whose
+    entry in ``RUNTIME_ROLES`` names it one ``GRANT`` per listed table, and
+    ``EXECUTE`` on every CHECK function that exists then, in one more statement.
+    A revision calls this last, once its tables and functions exist; a later
+    revision that introduces a narrowed role calls it too, and the role gets
+    the CHECK functions of the earlier revisions as well. A revision that
+    introduces no narrowed role executes nothing. Nothing is executed before
+    every listing is checked: ``ValueError`` for a table with no privilege,
+    for a privilege outside ``TABLE_DEFAULT_PRIVILEGES`` and for one that
+    ``APPEND_ONLY_REVOKED_PRIVILEGES`` or ``DELETE_GUARDED_REVOKED_PRIVILEGES``
+    take away on a table of ``APPEND_ONLY_TABLES`` or ``DELETE_GUARDED_TABLES``.
+    """
+    for statement in _narrowed_grant_statements(revision):
+        _execute(op, statement)
 
 
 def reject_mutation_function_sql(owner: str) -> str:
@@ -509,7 +716,12 @@ $body$
 def make_append_only(
     op: Any, table: str, *, allowed_update: AllowedUpdate | None = None
 ) -> None:
-    """Make ``table`` append-only for every runtime role, with trigger defence in depth."""
+    """Make ``table`` append-only for every runtime role, with trigger defence in depth.
+
+    The ``REVOKE`` names every runtime role. The column ``UPDATE`` of an
+    ``allowed_update`` goes to the wide roles only: a narrowed role holds the
+    privileges its ``tables`` list.
+    """
     roles_q = _grantees(runtime_roles())
     table_q = qualified_table(table)
     trigger = append_only_trigger(table)
@@ -571,7 +783,8 @@ $body$
 """,
         )
         _execute(op, f"REVOKE {revoked} ON {table_q} FROM {roles_q}")
-        _execute(op, f"GRANT UPDATE ({column_list}) ON {table_q} TO {roles_q}")
+        wide_q = _grantees(wide_runtime_roles())
+        _execute(op, f"GRANT UPDATE ({column_list}) ON {table_q} TO {wide_q}")
         _execute(
             op,
             f"CREATE TRIGGER {trigger_q} BEFORE UPDATE OR DELETE ON {table_q} "
@@ -1592,12 +1805,17 @@ def make_min_children(op: Any, parent: str, child: str, parent_fk: str) -> None:
 
 
 def create_view(op: Any, name: str, select_sql: str) -> None:
-    """Create a ``security_invoker`` view the runtime roles can only ``SELECT`` from."""
+    """Create a ``security_invoker`` view the wide runtime roles can only ``SELECT`` from.
+
+    The ``REVOKE`` names every runtime role; a narrowed role is granted nothing
+    on the view.
+    """
     view_q = f"public.{quote_identifier(name, 'view name')}"
     roles_q = _grantees(runtime_roles())
     _execute(op, f"CREATE VIEW {view_q} WITH (security_invoker = true) AS {select_sql}")
     _execute(op, f"REVOKE ALL ON {view_q} FROM {roles_q}")
-    _execute(op, f"GRANT {', '.join(VIEW_PRIVILEGES)} ON {view_q} TO {roles_q}")
+    wide_q = _grantees(wide_runtime_roles())
+    _execute(op, f"GRANT {', '.join(VIEW_PRIVILEGES)} ON {view_q} TO {wide_q}")
     REGISTERED_VIEWS.add(name)
 
 

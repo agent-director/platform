@@ -1,7 +1,8 @@
 """The runner refuses a runtime role that does not hold the privileges of the baseline."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from _migration_support import (
     write_test_revision,
 )
 from alembic.script import ScriptDirectory
+from test_db_privileges import EXPECTED_WORKER_RELATION_PRIVILEGES, role_acl_snapshot
 
 from agent_director_db import cli, migrate, runtime_grants
 from agent_director_db.engine import create_sync
@@ -27,6 +29,7 @@ from agent_director_db.migrations import helpers
 from agent_director_db.runtime_grants import RuntimeGrantsError
 
 APP = "platform_app"
+WORKER = "platform_worker"
 PROBE = "platform_probe"
 BASELINE = helpers.BASELINE_REVISION
 TABLE_KIND = runtime_grants.RELATIONS
@@ -61,19 +64,39 @@ def _has(env: DbEnv, role: str, relation: str, privilege: str) -> bool:
     )
 
 
-@pytest.fixture
-def renamed_app_role(fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """An app role whose name this test owns, so it can be dropped and created again."""
-    role = f"grants_app_{uuid.uuid4().hex[:8]}"
-    with connect(fresh_db.superuser) as admin:
+@contextmanager
+def _renamed_role(
+    env: DbEnv, monkeypatch: pytest.MonkeyPatch, variable: str, prefix: str
+) -> Generator[str]:
+    """A role whose name this test owns, so it can be dropped and created again."""
+    role = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    with connect(env.superuser) as admin:
         run_sql(admin, f'CREATE ROLE "{role}" LOGIN')
-    monkeypatch.setenv("PLATFORM_APP_ROLE", role)
+    monkeypatch.setenv(variable, role)
     try:
         yield role
     finally:
-        with connect(fresh_db.superuser) as admin:
+        with connect(env.superuser) as admin:
             run_sql(admin, f'DROP OWNED BY "{role}"')
             run_sql(admin, f'DROP ROLE "{role}"')
+
+
+@pytest.fixture
+def renamed_app_role(fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    with _renamed_role(
+        fresh_db, monkeypatch, "PLATFORM_APP_ROLE", "grants_app"
+    ) as role:
+        yield role
+
+
+@pytest.fixture
+def renamed_worker_role(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[str]:
+    with _renamed_role(
+        fresh_db, monkeypatch, "PLATFORM_WORKER_ROLE", "grants_worker"
+    ) as role:
+        yield role
 
 
 def _recreate(env: DbEnv, role: str) -> None:
@@ -477,6 +500,226 @@ def test_a_missing_default_privilege_is_refused(
     assert [gap.kind for gap in _gaps(migrated_db)] == [kind]
 
 
+def _worker_relations(env: DbEnv, role: str) -> dict[str, set[tuple[Any, ...]]]:
+    with connect(env.owner) as connection:
+        return role_acl_snapshot(connection, role)
+
+
+def _assert_the_listed_privileges_only(
+    snapshot: dict[str, set[tuple[Any, ...]]],
+) -> None:
+    assert {(name, privilege) for name, privilege, _ in snapshot["relations"]} == (
+        EXPECTED_WORKER_RELATION_PRIVILEGES
+    )
+    assert snapshot["columns"] == set()
+    assert snapshot["defaults"] == set()
+
+
+@pytest.mark.parametrize(
+    ("statements", "kind", "repair"),
+    [
+        # A privilege of the listing that is missing.
+        (
+            ["REVOKE SELECT ON public.workflows FROM platform_worker"],
+            TABLE_KIND,
+            ["GRANT SELECT ON TABLE public.workflows TO platform_worker"],
+        ),
+        (
+            ["REVOKE INSERT ON public.run_events FROM platform_worker"],
+            TABLE_KIND,
+            ["GRANT INSERT ON TABLE public.run_events TO platform_worker"],
+        ),
+        (
+            ["REVOKE UPDATE ON public.runs FROM platform_worker"],
+            TABLE_KIND,
+            ["GRANT UPDATE ON TABLE public.runs TO platform_worker"],
+        ),
+        (
+            [
+                (
+                    "REVOKE EXECUTE ON FUNCTION public.agent_director_command_ok(jsonb) "
+                    "FROM platform_worker"
+                )
+            ],
+            runtime_grants.FUNCTIONS,
+            [
+                (
+                    "GRANT EXECUTE ON FUNCTION public.agent_director_command_ok(c jsonb) "
+                    "TO platform_worker"
+                )
+            ],
+        ),
+        # A privilege the listing does not name.
+        (
+            ["GRANT DELETE ON public.runs TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE DELETE ON TABLE public.runs FROM platform_worker"],
+        ),
+        (
+            ["GRANT UPDATE ON public.run_events TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE UPDATE ON TABLE public.run_events FROM platform_worker"],
+        ),
+        (
+            ["GRANT INSERT ON public.workflows TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE INSERT ON TABLE public.workflows FROM platform_worker"],
+        ),
+        (
+            ["GRANT SELECT ON public.users TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE SELECT ON TABLE public.users FROM platform_worker"],
+        ),
+        (
+            ["GRANT SELECT ON public.audit_events TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE SELECT ON TABLE public.audit_events FROM platform_worker"],
+        ),
+        (
+            ["GRANT INSERT ON public.alembic_version TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE INSERT ON TABLE public.alembic_version FROM platform_worker"],
+        ),
+        # Table ``UPDATE`` on an append-only table with updatable columns: the
+        # repair of a wide role grants the columns again, the worker's does not.
+        (
+            ["GRANT UPDATE ON public.spec_artifacts TO platform_worker"],
+            TABLE_KIND,
+            ["REVOKE UPDATE ON TABLE public.spec_artifacts FROM platform_worker"],
+        ),
+        (
+            ["GRANT SELECT ON public.effective_project_risk_tier TO platform_worker"],
+            TABLE_KIND,
+            [
+                (
+                    "REVOKE SELECT ON TABLE public.effective_project_risk_tier "
+                    "FROM platform_worker"
+                )
+            ],
+        ),
+        (
+            [
+                "CREATE SEQUENCE public.counter",
+                "GRANT USAGE ON SEQUENCE public.counter TO platform_worker",
+            ],
+            TABLE_KIND,
+            ["REVOKE USAGE ON SEQUENCE public.counter FROM platform_worker"],
+        ),
+        (
+            ["GRANT UPDATE (title) ON public.tasks TO platform_worker"],
+            runtime_grants.COLUMNS,
+            ["REVOKE UPDATE (title) ON TABLE public.tasks FROM platform_worker"],
+        ),
+        (
+            ["GRANT SELECT (login) ON public.users TO platform_worker"],
+            runtime_grants.COLUMNS,
+            ["REVOKE SELECT (login) ON TABLE public.users FROM platform_worker"],
+        ),
+        (
+            # A wide role holds this one; the worker role holds no column privilege.
+            [
+                "GRANT UPDATE (auto_advanced) ON public.spec_artifacts TO platform_worker"
+            ],
+            runtime_grants.COLUMNS,
+            [
+                (
+                    "REVOKE UPDATE (auto_advanced) ON TABLE public.spec_artifacts "
+                    "FROM platform_worker"
+                )
+            ],
+        ),
+        (
+            [f"{_DEFAULTS} GRANT SELECT ON TABLES TO platform_worker"],
+            DEFAULT_TABLES_KIND,
+            [f"{_DEFAULTS} REVOKE SELECT ON TABLES FROM platform_worker"],
+        ),
+        (
+            [f"{_DEFAULTS} GRANT USAGE ON SEQUENCES TO platform_worker"],
+            runtime_grants.DEFAULT_SEQUENCES,
+            [f"{_DEFAULTS} REVOKE USAGE ON SEQUENCES FROM platform_worker"],
+        ),
+        (
+            [
+                (
+                    "GRANT EXECUTE ON FUNCTION "
+                    "public.agent_director_purge_project(text, text, text) "
+                    "TO platform_worker"
+                )
+            ],
+            runtime_grants.FUNCTIONS,
+            None,
+        ),
+    ],
+)
+def test_a_changed_privilege_of_the_worker_role_is_refused_and_repaired_exactly(
+    migrated_db: DbEnv,
+    statements: list[str],
+    kind: str,
+    repair: list[str] | None,
+) -> None:
+    _owner_executes(migrated_db, *statements)
+
+    with pytest.raises(RuntimeGrantsError) as refused:
+        _upgrade(migrated_db)
+
+    message = str(refused.value)
+    assert kind in message
+    assert WORKER in message
+    assert APP not in message
+    assert PROBE not in message
+    assert [(gap.role, gap.kind) for gap in _gaps(migrated_db)] == [(WORKER, kind)]
+    printed = _repair(migrated_db)
+    if repair is not None:
+        assert printed == repair
+
+    _owner_executes(migrated_db, *printed)
+
+    assert _gaps(migrated_db) == []
+    assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
+    _assert_the_listed_privileges_only(_worker_relations(migrated_db, WORKER))
+
+
+def test_a_recreated_worker_role_is_refused_and_repaired_exactly(
+    fresh_db: DbEnv, renamed_worker_role: str
+) -> None:
+    role = renamed_worker_role
+    _upgrade(fresh_db)
+    before = _worker_relations(fresh_db, role)
+    _assert_the_listed_privileges_only(before)
+    _recreate(fresh_db, role)
+    assert _worker_relations(fresh_db, role)["relations"] == set()
+
+    with pytest.raises(RuntimeGrantsError) as refused:
+        _upgrade(fresh_db)
+
+    message = str(refused.value)
+    assert role in message
+    assert APP not in message
+    assert TABLE_KIND in message
+    assert runtime_grants.FUNCTIONS in message
+    # A narrowed role has no default or column privilege to lose.
+    assert DEFAULT_TABLES_KIND not in message
+    assert runtime_grants.COLUMNS not in message
+    printed = _repair(fresh_db)
+    assert printed
+    assert not any("ALL TABLES" in statement for statement in printed)
+    assert not any("ALTER DEFAULT PRIVILEGES" in statement for statement in printed)
+    assert not any("UPDATE (" in statement for statement in printed)
+
+    _owner_executes(fresh_db, *printed)
+
+    assert _gaps(fresh_db) == []
+    assert _upgrade(fresh_db).outcome is UpgradeOutcome.UP_TO_DATE
+    assert _worker_relations(fresh_db, role) == before
+    assert _has(fresh_db, role, "runs", "INSERT")
+    assert not _has(fresh_db, role, "runs", "DELETE")
+    assert not _has(fresh_db, role, "users", "SELECT")
+    # A table created after the repair is out of reach, as it was before.
+    _owner_executes(fresh_db, "CREATE TABLE public.after_repair (id int)")
+    assert not _has(fresh_db, role, "after_repair", "SELECT")
+    assert _gaps(fresh_db) == []
+
+
 def test_a_revision_applied_over_a_healthy_role_keeps_passing(
     fresh_db: DbEnv, tmp_path: Path
 ) -> None:
@@ -685,15 +928,16 @@ def test_a_table_outside_the_lists_keeps_the_protection_its_trigger_gives(
     assert _gaps(migrated_db) == []
 
 
-def test_the_runner_revokes_temporary_and_create_from_runtime_and_probe_roles(
+def test_the_runner_revokes_temporary_and_create_from_every_runtime_and_the_probe_role(
     migrated_db: DbEnv,
 ) -> None:
+    roles = (APP, WORKER, PROBE)
     _owner_executes(
         migrated_db,
-        f'GRANT TEMPORARY ON DATABASE "{migrated_db.database}" TO platform_app, platform_probe',
-        "GRANT CREATE ON SCHEMA public TO platform_app, platform_probe",
+        f'GRANT TEMPORARY ON DATABASE "{migrated_db.database}" TO {", ".join(roles)}',
+        f"GRANT CREATE ON SCHEMA public TO {', '.join(roles)}",
     )
-    for role in (APP, "platform_probe"):
+    for role in roles:
         assert scalar(
             migrated_db.owner,
             f"SELECT has_database_privilege('{role}', current_database(), 'TEMPORARY')",
@@ -705,7 +949,7 @@ def test_the_runner_revokes_temporary_and_create_from_runtime_and_probe_roles(
 
     assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
 
-    for role in (APP, "platform_probe"):
+    for role in roles:
         assert not scalar(
             migrated_db.owner,
             f"SELECT has_database_privilege('{role}', current_database(), 'TEMPORARY')",
@@ -774,7 +1018,13 @@ class Release:
 
 
 @pytest.fixture(
-    params=["role", "append-only table", "guarded table", "updatable column"]
+    params=[
+        "role",
+        "narrowed role",
+        "append-only table",
+        "guarded table",
+        "updatable column",
+    ]
 )
 def release(
     request: pytest.FixtureRequest, migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
@@ -842,6 +1092,8 @@ def release(
         )
         return
     extra = f"grants_next_{uuid.uuid4().hex[:8]}"
+    narrowed = request.param == "narrowed role"
+    listing = {"workflows": ("SELECT",), "runs": ("SELECT", "INSERT")}
     with connect(migrated_db.superuser) as admin:
         run_sql(admin, f'CREATE ROLE "{extra}" LOGIN')
     monkeypatch.setattr(
@@ -850,27 +1102,49 @@ def release(
         (
             *helpers.RUNTIME_ROLES,
             helpers.RuntimeRole(
-                "next_role", "PLATFORM_NEXT_ROLE", extra, revision=NEXT
+                "next_role",
+                "PLATFORM_NEXT_ROLE",
+                extra,
+                revision=NEXT,
+                tables=listing if narrowed else None,
             ),
         ),
     )
     try:
-        # The statements that would complete the role are what its revision runs.
-        yield Release(
-            [
+        if narrowed:
+            # A narrowed role is granted by the helper its revision calls.
+            op = RecordingOp()
+            helpers.grant_narrowed_roles(op, NEXT)
+            statements = op.statements
+        else:
+            # The statements that would complete the role are what its revision runs.
+            statements = [
                 statement
                 for gap in _gaps(migrated_db)
                 for statement in gap.statements
                 if "alembic_version" not in statement
-            ],
+            ]
+        yield Release(
+            statements,
             (
                 "REVOKE SELECT ON public.users FROM platform_app",
                 "GRANT SELECT ON public.users TO platform_probe",
                 # The role exists before its revision, which alone gives it access.
                 f'GRANT UPDATE ON public.alembic_version TO "{extra}"',
-                f'GRANT SELECT ON public.users TO "{extra}"',
+                (
+                    f'GRANT SELECT ON public.workflows TO "{extra}"'
+                    if narrowed
+                    else f'GRANT SELECT ON public.users TO "{extra}"'
+                ),
             ),
-            f"SELECT has_table_privilege('{extra}', 'public.users', 'SELECT')",
+            (
+                f"SELECT has_table_privilege('{extra}', 'public.workflows', 'SELECT')"
+                f" AND has_table_privilege('{extra}', 'public.runs', 'INSERT')"
+                f" AND NOT has_table_privilege('{extra}', 'public.users', 'SELECT')"
+                f" AND NOT has_table_privilege('{extra}', 'public.runs', 'UPDATE')"
+                if narrowed
+                else f"SELECT has_table_privilege('{extra}', 'public.users', 'SELECT')"
+            ),
         )
     finally:
         with connect(migrated_db.superuser) as admin:

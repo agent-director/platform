@@ -13,13 +13,22 @@ run as the owner.
 The expected privileges come from the constants and helpers that the baseline
 grants with (``migrations/helpers.py``): the default privileges, the revokes of
 an append-only or delete-guarded table, the privileges of a view and the
-columns an append-only table may still update. The tables the helpers protect
-are the ones listed in ``APPEND_ONLY_TABLES`` and ``DELETE_GUARDED_TABLES``,
-whichever triggers they still have, and a table made append-only or
-delete-guarded outside those lists counts as protected while it has the trigger
-the helper creates. Every entry of those lists names the revision that introduced
-it, and before a pending revision is applied only the entries of the applied ones
-count.
+columns an append-only table may still update. A narrowed role (one whose
+``RuntimeRole`` lists ``tables``) is held to something else: no default
+privileges, no column privileges, and on each table, view or sequence exactly
+the privileges its listing names, or none for an object it does not list. It is
+checked like any runtime role for ``alembic_version`` and for ``EXECUTE`` on the
+CHECK functions, and ``repair_statements`` never prints a column ``UPDATE`` for
+it. The listing carries no revision per privilege, so the check holds the role to
+it as it stands, and changing a released role's listing needs a revision per
+privilege first (``RuntimeRole``).
+
+The tables the helpers protect are the ones listed in ``APPEND_ONLY_TABLES`` and
+``DELETE_GUARDED_TABLES``, whichever triggers they still have, and a table made
+append-only or delete-guarded outside those lists counts as protected while it
+has the trigger the helper creates. Every entry of those lists names the revision
+that introduced it, and before a pending revision is applied only the entries of
+the applied ones count.
 
 The privileges only restrict what a runtime role may ask for; the triggers
 refuse the rest. ``verify_runtime_role_grants`` therefore also refuses a listed
@@ -40,8 +49,8 @@ way: it holds ``SELECT`` on ``alembic_version`` and nothing else.
 """
 
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
 
 from sqlalchemy import Connection, text
 from sqlalchemy.dialects import postgresql
@@ -219,19 +228,30 @@ def _qualified(name: str) -> str:
 @dataclass(frozen=True)
 class _Role:
     """A checked role. ``runtime`` is false for the probe role and for a runtime
-    role that no applied revision has introduced (``pending``)."""
+    role that no applied revision has introduced (``pending``). ``tables`` is the
+    listing of a narrowed runtime role and ``None`` for every other role."""
 
     name: str
     runtime: bool
     pending: bool = False
+    tables: Mapping[str, tuple[str, ...]] | None = field(default=None, hash=False)
 
     @property
     def quoted(self) -> str:
         return helpers.quote_identifier(self.name, "runtime or probe role name")
 
+    @property
+    def wide(self) -> bool:
+        """Whether the role gets what the default privileges and the views give."""
+        return self.runtime and self.tables is None
+
     def expects(self, runtime_privileges: Iterable[str]) -> frozenset[str]:
         """``runtime_privileges`` for a runtime role, nothing for another one."""
         return frozenset(runtime_privileges) if self.runtime else frozenset()
+
+    def expects_wide(self, wide_privileges: Iterable[str]) -> frozenset[str]:
+        """``wide_privileges`` for a wide runtime role, nothing for another one."""
+        return frozenset(wide_privileges) if self.wide else frozenset()
 
 
 def _difference(
@@ -299,7 +319,7 @@ def _default_gaps(conn: Connection, owner: str, role: _Role) -> list[GrantGap]:
         statements = _difference(
             held[objtype],
             options[objtype],
-            role.expects(expected),
+            role.expects_wide(expected),
             noun,
             role,
             prefix=prefix,
@@ -334,6 +354,8 @@ def _relation_gaps(
             if role.pending:
                 # The next upgrade grants it before the check; nothing else is owed.
                 expected &= set(held)
+        elif role.tables is not None:
+            expected = frozenset(role.tables.get(name, ()))
         else:
             expected = role.expects(
                 helpers.expected_relation_privileges(
@@ -360,9 +382,9 @@ def _relation_gaps(
         differing += 1
         statements.extend(difference)
         columns = helpers.update_columns(name, revisions)
-        if role.runtime and columns and "UPDATE" in set(held) - expected:
+        if role.wide and columns and "UPDATE" in set(held) - expected:
             # Revoking a table privilege revokes it on every column too, so the
-            # expected column privileges are granted again.
+            # expected column privileges of a wide role are granted again.
             statements.append(
                 f"GRANT UPDATE ({_column_list(columns)}) ON {target} TO {role.quoted}"
             )
@@ -386,7 +408,7 @@ def _column_gaps(
     expected: dict[tuple[str, str], set[str]] = {
         (table, "UPDATE"): set(columns)
         for table in helpers.APPEND_ONLY_UPDATE_COLUMNS
-        if role.runtime
+        if role.wide
         and table in tables
         and (columns := helpers.update_columns(table, revisions))
     }
@@ -520,8 +542,9 @@ def find_gaps(conn: Connection, revisions: Revisions = None) -> list[GrantGap]:
     gaps: list[GrantGap] = []
     introduced = helpers.runtime_roles(revisions)
     pending = [name for name in helpers.runtime_roles() if name not in introduced]
+    narrowed = helpers.narrowed_runtime_roles(revisions)
     roles = [
-        *(_Role(name, runtime=True) for name in introduced),
+        *(_Role(name, runtime=True, tables=narrowed.get(name)) for name in introduced),
         _Role(helpers.probe_role(), runtime=False),
         *(_Role(name, runtime=False, pending=True) for name in pending),
     ]

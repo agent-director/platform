@@ -41,6 +41,8 @@ def upgrade() -> None:
     _openappa()
     _representable_times()
     _purge_functions()
+    # Last, once every table exists and every protection is in place.
+    helpers.grant_narrowed_roles(op, revision)
 
 
 def downgrade() -> None:
@@ -73,7 +75,11 @@ def _roles_and_privileges() -> None:
         owner, runtime_roles, probe, alembic_version_exists=True
     ):
         op.execute(sa.text(statement))
-    for statement in helpers.default_privilege_statements(owner, runtime_roles):
+    # A narrowed runtime role gets no default privileges; ``grant_narrowed_roles``
+    # grants it what it needs at the end of ``upgrade``.
+    for statement in helpers.default_privilege_statements(
+        owner, helpers.wide_runtime_roles()
+    ):
         op.execute(sa.text(statement))
     op.execute(sa.text(helpers.reject_mutation_function_sql(owner)))
 
@@ -527,8 +533,8 @@ def _catalogue() -> None:
     # models. The trigger bodies are not literals here: they come from the shared
     # helpers in ``migrations/helpers.py``.
 
-    # Created before ``blocks``, whose CHECK calls it. The grant to the app role
-    # is part of the helper: new functions are not executable by PUBLIC.
+    # Created before ``blocks``, whose CHECK calls it. The grant to every runtime
+    # role is part of the helper: new functions are not executable by PUBLIC.
     helpers.create_check_function(
         op,
         "agent_director_command_ok",
