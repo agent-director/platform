@@ -178,6 +178,8 @@ class ExportKind:
     children: tuple[ChildKind, ...] = ()
     id_policy: IdPolicy = "records"
     override_column: str | None = None
+    # The database requires each new row to take the next number in this column.
+    sequence_column: str | None = None
 
     @property
     def table(self) -> str:
@@ -704,6 +706,7 @@ def _build_kinds() -> tuple[ExportKind, ...]:
         natural_key=("owner", "project", "profile_version"),
         excluded={"computed_tier": "generated", **PROVENANCE},
         children=(_ZONES,),
+        sequence_column="profile_version",
     )
     return (
         users,
