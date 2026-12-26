@@ -793,6 +793,92 @@ def test_bump_refuses_symlinked_targets_before_writing_anything(tmp_path: Path) 
     assert (tmp_path / "libs/a/pyproject.toml").is_symlink()
 
 
+def test_bump_refuses_a_member_directory_that_leads_outside_the_checkout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, outside = tmp_path / "checkout", tmp_path / "outside"
+    make_tree(root)
+    (root / "libs/a").rename(outside)
+    (root / "libs/a").symlink_to(outside, target_is_directory=True)
+    before = snapshot(tmp_path)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=root) == 1
+    assert "libs/a/pyproject.toml" in capsys.readouterr().err
+    assert snapshot(tmp_path) == before
+
+
+def test_bump_refuses_a_linked_lockfile_unless_it_leaves_the_lock_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # `uv lock` writes through the link, so the refusal has to come before it runs.
+    root = tmp_path / "checkout"
+    make_tree(root)
+    write(tmp_path, "outside.lock", "version = 1\n")
+    (root / "uv.lock").symlink_to(tmp_path / "outside.lock")
+    before = snapshot(tmp_path)
+    runner = FakeRunner()
+    assert release.main(["bump", "1.2.3"], root=root, runner=runner) == 1
+    assert "uv.lock" in capsys.readouterr().err
+    assert runner.calls == []
+    assert snapshot(tmp_path) == before
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=root) == 0
+    assert version_values(root) == {"1.2.3"}
+
+
+def test_bump_works_in_a_checkout_that_is_reached_through_a_link(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path / "checkout")
+    (tmp_path / "link").symlink_to("checkout", target_is_directory=True)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path / "link") == 0
+    assert version_values(tmp_path / "checkout") == {"1.2.3"}
+
+
+PROJECT_EXAMPLE = '[project]\nname = "example"\nversion = "0.0.0"\n'
+
+
+@pytest.mark.parametrize("quotes", ['"""', "'''"])
+def test_bump_edits_the_real_version_not_an_example_in_a_string(
+    tmp_path: Path, quotes: str
+) -> None:
+    make_tree(tmp_path)
+    example = f"[tool.docs]\nexample = {quotes}\n{PROJECT_EXAMPLE}{quotes}\n\n"
+    real = '[project]\nname = "a"\nversion = "{}"\n'
+    write(tmp_path, "libs/a/pyproject.toml", example + real.format(ZERO))
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 0
+    assert (tmp_path / "libs/a/pyproject.toml").read_text() == (
+        example + real.format("1.2.3")
+    )
+
+
+@pytest.mark.parametrize("current", ["1.2.3-probe", "1.2.3"])
+def test_bump_does_not_mistake_an_example_for_a_version_it_already_has(
+    tmp_path: Path, current: str
+) -> None:
+    make_tree(tmp_path)
+    example = f'[tool.docs]\nexample = """\n{PROJECT_EXAMPLE}"""\n\n'
+    real = '[project]\nname = "a"\nversion = "{}"\n'
+    write(tmp_path, "libs/a/pyproject.toml", example + real.format(current))
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 0
+    assert (tmp_path / "libs/a/pyproject.toml").read_text() == (
+        example + real.format("1.2.3")
+    )
+
+
+def test_bump_fails_when_only_an_example_in_a_string_has_a_version_line(
+    tmp_path: Path,
+) -> None:
+    make_tree(tmp_path)
+    write(
+        tmp_path,
+        "libs/a/pyproject.toml",
+        f'[tool.docs]\nexample = """\n{PROJECT_EXAMPLE}"""\n\n'
+        '[project]\nname = "a"\ndynamic = ["version"]\n',
+    )
+    before = snapshot(tmp_path)
+    assert release.main(["bump", "1.2.3", "--no-lock"], root=tmp_path) == 1
+    assert snapshot(tmp_path) == before
+
+
 @pytest.mark.parametrize(
     ("path", "content"),
     [
@@ -2710,6 +2796,53 @@ def test_lock_delta_accepts_only_workspace_version_changes() -> None:
 )
 def test_lock_delta_rejects_everything_else(after: str) -> None:
     assert not lock_delta(lock_text(ZERO), after)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("version = 1\n", "version = 1.0\n"),
+        ("version = 1\n", "version = true\n"),
+        ("sizes = [{ size = 1 }]", "sizes = [{ size = 1.0 }]"),
+    ],
+    ids=["header float", "header boolean", "nested in a package"],
+)
+def test_lock_delta_rejects_a_value_of_another_type(old: str, new: str) -> None:
+    def lock(version: str) -> str:
+        return lock_text(version).replace(
+            REGISTRY_SOURCE, f"{REGISTRY_SOURCE}\nsizes = [{{ size = 1 }}]"
+        )
+
+    after = lock("0.0.1")
+    assert lock_delta(lock(ZERO), after)
+    assert old in after
+    assert not lock_delta(lock(ZERO), after.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("old", ["version = 1\n", "version = 1.0\n", ""])
+def test_lock_delta_rejects_a_workspace_version_that_was_not_a_string(old: str) -> None:
+    lock = '[[package]]\nname = "ws"\n{}source = {{ virtual = "." }}\n'
+    after = lock.format('version = "1.2.3"\n')
+    assert lock_delta(lock.format(f'version = "{ZERO}"\n'), after, "1.2.3")
+    assert not lock_delta(lock.format(old), after, "1.2.3")
+
+
+def test_lock_delta_rejects_a_package_entry_that_is_not_a_table() -> None:
+    def lock(version: str, extra: str = "") -> str:
+        return (
+            f'version = 1\npackage = [{{ name = "ws", version = "{version}", '
+            f'source = {{ virtual = "." }} }}{extra}]\n'
+        )
+
+    assert lock_delta(lock(ZERO), lock("0.0.1"))
+    assert not lock_delta(lock(ZERO), lock("0.0.1", ", 1"))
+    assert not lock_delta(lock(ZERO, ", 1"), lock("0.0.1", ", 1.0"))
+
+
+@pytest.mark.parametrize("package", ["package = 1\n", "package = []\n"])
+def test_lock_delta_rejects_a_package_key_that_was_not_there(package: str) -> None:
+    assert lock_delta("version = 1\n", "version = 1\n")
+    assert not lock_delta("version = 1\n", "version = 1\n" + package)
 
 
 REGISTRY_SOURCE = 'source = { registry = "https://pypi.org/simple" }'
@@ -6780,7 +6913,8 @@ def test_build_status_prefers_the_oldest_commit_and_then_the_newest_run(
     jobs = {10: [[leg(chain[1])]]}
     out = run_build_status(repo, capsys, chain[1], build_api(runs, jobs))[1]
     assert out == "build succeeded, the image or attestation check itself failed\n"
-    out = run_build_status(repo, capsys, chain[2], build_api(runs))[1]
+    jobs = {30: [[leg(chain[3])]]}
+    out = run_build_status(repo, capsys, chain[2], build_api(runs, jobs))[1]
     assert out == "build still running, wait for run 25, then re-dispatch\n"
 
 
@@ -6805,6 +6939,7 @@ def test_build_status_reports_no_run_for_a_sha_that_is_not_on_origin_main(
     api = build_api([build_run(chain[4], 2, "in_progress")])
     out = run_build_status(repo, capsys, chain[4], api)[1]
     assert out == no_build(chain[4])
+    assert api.paths() == []
 
 
 @pytest.mark.usefixtures("platform_repository")
@@ -6853,6 +6988,248 @@ def test_build_status_fails_when_the_jobs_cannot_be_read(
     api.answer(jobs_path(7), err="gh: Server Error (HTTP 500)\n", rc=1)
     code, out, _ = run_build_status(repo, capsys, chain[2], api)
     assert (code, out) == (1, "")
+
+
+def paged_build_api(
+    pages: Sequence[Sequence[dict[str, object]]],
+    jobs: Mapping[int, Sequence[Sequence[dict[str, object]]]] | None = None,
+) -> FakeApi:
+    """A fake API whose push runs are split into pages."""
+    api = build_api([], jobs)
+    for number, runs in enumerate(pages, 1):
+        api.answer(
+            RUNS if number == 1 else f"{RUNS}&page={number}",
+            json.dumps({"workflow_runs": runs}),
+        )
+    return api
+
+
+def other_runs(count: int = 100, page: int = 1) -> list[dict[str, object]]:
+    """Push runs of commits that are not on the chain, with ids of their own per page."""
+    return [build_run("f" * 40, 1000 * page + number) for number in range(count)]
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_finds_a_run_on_a_later_page_and_reads_them_all(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pages = [
+        other_runs(),
+        [*other_runs(99, 2), build_run(chain[2], 7, "in_progress")],
+        other_runs(5, 3),
+    ]
+    api = paged_build_api(pages)
+    assert run_build_status(repo, capsys, chain[2], api) == (
+        0,
+        "build still running, wait for run 7, then re-dispatch\n",
+        "",
+    )
+    assert api.paths() == [RUNS, f"{RUNS}&page=2", f"{RUNS}&page=3"]
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_prefers_an_older_covering_run_on_a_later_page(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The run on the first page is for a later push, which did not build the commit.
+    pages = [
+        [build_run(chain[3], 9, conclusion="success"), *other_runs(99)],
+        [build_run(chain[2], 7, conclusion="success")],
+    ]
+    jobs = {9: [[leg(chain[3])]], 7: [[leg(chain[2]), leg(chain[1])]]}
+    out = run_build_status(repo, capsys, chain[1], paged_build_api(pages, jobs))[1]
+    assert out == "build succeeded, the image or attestation check itself failed\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_says_no_run_built_the_commit_after_the_last_page(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = paged_build_api([other_runs(), other_runs(1, 2)])
+    assert run_build_status(repo, capsys, chain[2], api)[1] == no_build(chain[2])
+    assert api.paths() == [RUNS, f"{RUNS}&page=2"]
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("older_page", [1, 2])
+@pytest.mark.parametrize(
+    "newer",
+    [
+        (build_job("build-push", "skipped"), "completed", "success"),
+        (build_job("setup", "failure"), "completed", "failure"),
+        (None, "in_progress", None),
+    ],
+    ids=["skipped", "failed", "running"],
+)
+def test_build_status_lets_any_run_that_built_the_commit_win(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    newer: tuple[dict[str, object] | None, str, str | None],
+    older_page: int,
+) -> None:
+    job, status, conclusion = newer
+    pages = [
+        [build_run(chain[2], 9, status, conclusion), *other_runs(99)],
+        other_runs(5, 2),
+    ]
+    pages[older_page - 1][-1] = build_run(chain[2], 7, conclusion="success")
+    jobs = {9: [[job] if job else []], 7: [[leg(chain[2])]]}
+    out = run_build_status(repo, capsys, chain[2], paged_build_api(pages, jobs))[1]
+    assert out == "build succeeded, the image or attestation check itself failed\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_reports_an_older_failure_when_the_newest_run_built_nothing(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = [
+        build_run(chain[2], 9, conclusion="success"),
+        build_run(chain[2], 7, conclusion="failure"),
+    ]
+    jobs = {
+        9: [[build_job("build-push", "skipped")]],
+        7: [[leg(chain[2], conclusion="failure")]],
+    }
+    out = run_build_status(repo, capsys, chain[2], build_api(runs, jobs))[1]
+    assert "re-run failed jobs on run 7" in out
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_fails_when_a_later_page_cannot_be_read(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = paged_build_api([other_runs()])
+    api.answer(f"{RUNS}&page=2", err="gh: Server Error (HTTP 500)\n", rc=1)
+    code, out, _ = run_build_status(repo, capsys, chain[2], api)
+    assert (code, out) == (1, "")
+
+
+BUILT = "build succeeded, the image or attestation check itself failed\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("batch_page", [1, 2])
+@pytest.mark.parametrize(
+    ("job", "conclusion"),
+    [("setup", "failure"), ("build-push", "skipped")],
+    ids=["failed", "skipped"],
+)
+def test_build_status_lets_a_batch_of_a_later_commit_that_built_the_commit_win(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    job: str,
+    conclusion: str,
+    batch_page: int,
+) -> None:
+    run_conclusion = "failure" if conclusion == "failure" else "success"
+    batch = build_run(chain[3], 9, conclusion="success")
+    nearest = build_run(chain[2], 7, conclusion=run_conclusion)
+    first, second = (batch, nearest) if batch_page == 1 else (nearest, batch)
+    jobs = {
+        9: [[leg(chain[3]), leg(chain[2])]],
+        7: [[build_job(job, conclusion)]],
+    }
+    api = paged_build_api([[first, *other_runs(99)], [second]], jobs)
+    assert run_build_status(repo, capsys, chain[2], api) == (0, BUILT, "")
+
+
+FAILED_SETUP = [build_job("setup", "failure")]
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("jobs", "expected"),
+    [(None, "prepare the next higher version"), (FAILED_SETUP, "can't be released")],
+    ids=["no run", "later batch failed in setup"],
+)
+def test_build_status_is_definite_once_a_run_of_an_older_commit_is_listed(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    jobs: list[dict[str, object]] | None,
+    expected: str,
+) -> None:
+    # The list has more than 1000 runs, but none after the first page can matter.
+    pages = [other_runs(page=number) for number in range(1, 11)]
+    pages[0][-1] = build_run(chain[1], 5, conclusion="success")
+    if jobs is not None:
+        pages[0][0] = build_run(chain[3], 7, conclusion="failure")
+    api = paged_build_api(pages, {7: [jobs or []]})
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, err) == (0, "")
+    assert expected in out and "incomplete" not in out
+    assert api.paths() == [RUNS, *([jobs_path(7)] if jobs else [])]
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("jobs", [None, FAILED_SETUP], ids=["no run", "failed setup"])
+def test_build_status_hedges_when_the_page_limit_ends_the_search(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    jobs: list[dict[str, object]] | None,
+) -> None:
+    pages = [other_runs(page=number) for number in range(1, 12)]
+    if jobs is not None:
+        pages[0][0] = build_run(chain[3], 7, conclusion="failure")
+    api = paged_build_api(pages, {7: [jobs or []]})
+    code, out, err = run_build_status(repo, capsys, chain[2], api)
+    assert (code, err) == (0, "")
+    assert "search was incomplete" in out
+    assert "prepare the next" not in out and "can't be released" not in out
+    assert ("re-run failed jobs on run 7" in out) is (jobs is not None)
+    assert len([path for path in api.paths() if path.startswith(RUNS)]) == 10
+
+
+@pytest.mark.usefixtures("platform_repository")
+def test_build_status_prefers_a_run_with_a_leg_for_the_commit_to_a_failed_setup(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = [
+        build_run(chain[3], 9, conclusion="failure"),
+        build_run(chain[2], 7, conclusion="failure"),
+    ]
+    jobs = {9: [[leg(chain[2], conclusion="failure")]], 7: [FAILED_SETUP]}
+    out = run_build_status(repo, capsys, chain[2], build_api(runs, jobs))[1]
+    assert "re-run failed jobs on run 9" in out
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("stopped", [False, True], ids=["alone", "newer failed setup"])
+def test_build_status_waits_for_a_run_newer_than_the_failed_one(
+    repo: Path, chain: list[str], capsys: pytest.CaptureFixture[str], stopped: bool
+) -> None:
+    runs = [
+        build_run(chain[2], 90, "in_progress"),
+        build_run(chain[2], 80, conclusion="failure"),
+    ]
+    if stopped:
+        runs.insert(0, build_run(chain[2], 95, conclusion="failure"))
+    jobs = {80: [[leg(chain[2], conclusion="failure")]], 95: [FAILED_SETUP]}
+    out = run_build_status(repo, capsys, chain[2], build_api(runs, jobs))[1]
+    assert out == "build still running, wait for run 90, then re-dispatch\n"
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize(
+    ("position", "run_id"), [(2, 70), (3, 90)], ids=["older run", "later commit"]
+)
+def test_build_status_keeps_the_failure_when_the_active_run_does_not_supersede_it(
+    repo: Path,
+    chain: list[str],
+    capsys: pytest.CaptureFixture[str],
+    position: int,
+    run_id: int,
+) -> None:
+    runs = [
+        build_run(chain[position], run_id, "in_progress"),
+        build_run(chain[2], 80, conclusion="failure"),
+    ]
+    jobs = {80: [[leg(chain[2], conclusion="failure")]]}
+    out = run_build_status(repo, capsys, chain[2], build_api(runs, jobs))[1]
+    assert "re-run failed jobs on run 80" in out
 
 
 @pytest.mark.parametrize("sha", ["a" * 39, "A" * 40, "a" * 40 + "\n"])
