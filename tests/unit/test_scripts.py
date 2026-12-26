@@ -755,6 +755,7 @@ def test_full_deploy_installs_direct_operator_platform_and_substrate(
         "workers",
         "caddyTailscale",
         "dbMigrator",
+        "vikunja",
     ):
         assert f"--set {component}.image.pullPolicy=IfNotPresent" in commands[platform]
         assert f"--set {component}.image.tag=local" in commands[platform]
@@ -1413,6 +1414,7 @@ def normal_deploy_commands() -> list[str]:
                     "frontend",
                     "caddyTailscale",
                     "dbMigrator",
+                    "vikunja",
                 )
             ),
             "--set workers.substrateNamespace=substrate-unit",
@@ -1426,6 +1428,7 @@ def normal_deploy_commands() -> list[str]:
                     "workers",
                     "caddyTailscale",
                     "dbMigrator",
+                    "vikunja",
                 )
             ),
             '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',

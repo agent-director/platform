@@ -359,3 +359,23 @@ sandboxedContainers:
   enabled: true
   channel: stable
   checkNodeEligibility: false
+
+# Headless task tracker. Single replica by design: Vikunja does not lock its migrations.
+# Keep the tag in step with the chart: another version voids the downgrade guard.
+vikunja:
+  enabled: true
+  image:
+    repository: ghcr.io/agent-director/vikunja
+    tag: ""
+    pullPolicy: Always
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}

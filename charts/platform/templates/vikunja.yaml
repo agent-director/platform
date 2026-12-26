@@ -1,0 +1,248 @@
+{{- if .Values.vikunja.enabled }}
+{{- /* Each token is the value of its existing Secret, or a new one. Both are resolved here once: the Secrets and the rollout checksum below must hash the values that are stored, and a second generation would hash one that never is. A reused value that is not a token fails the render before the working pod is stopped. Only the Secret's name is ever printed. */}}
+{{- $orchestratorSecret := include "platform.resourceName" (dict "root" . "component" "vikunja-token-orchestrator") }}
+{{- $dashboardSecret := include "platform.resourceName" (dict "root" . "component" "vikunja-token-dashboard") }}
+{{- $tokens := dict }}
+{{- range $consumer, $secretName := dict "orchestrator" $orchestratorSecret "dashboard" $dashboardSecret }}
+{{- $token := printf "tk_%s" (randAlphaNum 64 | sha256sum | trunc 40) }}
+{{- $existing := lookup "v1" "Secret" $.Release.Namespace $secretName }}
+{{- if $existing }}
+{{- $token = get ($existing.data | default dict) "token" | b64dec }}
+{{- if not (regexMatch "^tk_[0-9a-f]{40}$" $token) }}
+{{- fail (printf "existing Secret %s does not hold a task tracker token under the key token (^tk_[0-9a-f]{40}$); delete the Secret and deploy again, which generates a new token that replaces the old one" $secretName) }}
+{{- end }}
+{{- end }}
+{{- $_ := set $tokens $consumer $token }}
+{{- end }}
+{{- if eq $tokens.orchestrator $tokens.dashboard }}
+{{- fail (printf "existing Secrets %s and %s hold the same task tracker token, and the two tokens must differ; delete one of them and deploy again" $orchestratorSecret $dashboardSecret) }}
+{{- end }}
+{{- /* Both tokens together: the hash of one alone is the value that the database stores. podAnnotations cannot replace it. */}}
+{{- $checksum := printf "%s:%s" $tokens.orchestrator $tokens.dashboard | sha256sum }}
+{{- $annotations := merge (dict "checksum/tokens" $checksum) (deepCopy .Values.vikunja.podAnnotations) }}
+{{- $migrations := include "platform.vikunjaMigrations" . | fromJson }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $orchestratorSecret }}
+  labels:
+    app: vikunja
+type: Opaque
+stringData:
+  token: {{ $tokens.orchestrator | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $dashboardSecret }}
+  labels:
+    app: vikunja
+type: Opaque
+stringData:
+  token: {{ $tokens.dashboard | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "vikunja") }}
+  labels:
+    {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 4 }}
+spec:
+  replicas: 1
+  {{- /* The wait for the database, the dump, the migration and the start together can pass the default of 600 seconds. */}}
+  progressDeadlineSeconds: 900
+  {{- /* Vikunja takes no lock around its migrations: never two pods at once, and no replica count to raise. */}}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 8 }}
+      annotations:
+        {{- toYaml $annotations | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- /* Vikunja reads every VIKUNJA_* variable as configuration, and service links would add some. */}}
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "platform.temporalPodSecurityContext" . | nindent 8 }}
+      {{- with include "platform.temporalScheduling" .Values.vikunja | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      initContainers:
+        - name: vikunja-prepare
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.dbMigrator.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.dbMigrator.image.pullPolicy }}
+          args:
+            - vikunja
+            - prepare
+            - --expected-head
+            - {{ $migrations.head | quote }}
+            - --expected-count
+            - {{ int $migrations.count | quote }}
+            - --lock-timeout
+            - {{ .Values.dbMigrator.lockTimeoutSeconds | quote }}
+            - --dump-timeout
+            - {{ .Values.dbMigrator.dumpBudgetSeconds | quote }}
+          securityContext:
+            {{- include "platform.temporalContainerSecurityContext" . | nindent 12 }}
+            runAsUser: 65532
+            runAsGroup: 65532
+          resources:
+            {{- toYaml .Values.dbMigrator.resources | nindent 12 }}
+          env:
+            {{- include "platform.pgEnv" (dict "root" . "database" "vikunja" "user" "vikunja") | nindent 12 }}
+            {{- include "platform.dbBackupEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: rustfs-trust
+              mountPath: /etc/rustfs-ca
+              readOnly: true
+            - name: backup-scratch
+              mountPath: /backup
+            - name: migrator-tmp
+              mountPath: /tmp
+        - name: vikunja-migrate
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.vikunja.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.vikunja.image.pullPolicy }}
+          args:
+            - migrate
+          securityContext:
+            {{- include "platform.temporalContainerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.vikunja.resources | nindent 12 }}
+          env:
+            {{- include "platform.vikunjaEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: vikunja-db-password
+              mountPath: /etc/vikunja-db
+              readOnly: true
+            - name: vikunja-tmp
+              mountPath: /tmp
+        - name: vikunja-provision
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.dbMigrator.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.dbMigrator.image.pullPolicy }}
+          args:
+            - vikunja
+            - provision
+            - --token-dir
+            - /etc/vikunja-tokens
+          securityContext:
+            {{- include "platform.temporalContainerSecurityContext" . | nindent 12 }}
+            runAsUser: 65532
+            runAsGroup: 65532
+          resources:
+            {{- toYaml .Values.dbMigrator.resources | nindent 12 }}
+          env:
+            {{- include "platform.pgEnv" (dict "root" . "database" "vikunja" "user" "vikunja") | nindent 12 }}
+            - name: HOME
+              value: /tmp
+            - name: TMPDIR
+              value: /tmp
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: vikunja-tokens
+              mountPath: /etc/vikunja-tokens
+              readOnly: true
+            - name: migrator-tmp
+              mountPath: /tmp
+      containers:
+        - name: vikunja
+          image: {{ include "platform.firstPartyImage" (dict "image" .Values.vikunja.image "root" $) | quote }}
+          imagePullPolicy: {{ .Values.vikunja.image.pullPolicy }}
+          args:
+            - web
+          securityContext:
+            {{- include "platform.temporalContainerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ include "platform.vikunjaPort" . }}
+          resources:
+            {{- toYaml .Values.vikunja.resources | nindent 12 }}
+          env:
+            {{- include "platform.vikunjaEnv" . | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          {{- /* /health fails while Postgres is down, and a restart would not help. */}}
+          livenessProbe:
+            tcpSocket:
+              port: http
+          volumeMounts:
+            - name: db-trust
+              mountPath: /etc/db-trust
+              readOnly: true
+            - name: vikunja-db-password
+              mountPath: /etc/vikunja-db
+              readOnly: true
+            - name: vikunja-tmp
+              mountPath: /tmp
+      volumes:
+        - name: db-trust
+          configMap:
+            name: {{ include "platform.databaseTrust" . }}
+            items:
+              - key: {{ include "platform.databaseCAKey" . }}
+                path: ca.crt
+        {{- include "platform.dbBackupVolumes" . | nindent 8 }}
+        - name: vikunja-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- /* Only the password key, so that a missing Secret or key stops the pod. */}}
+        - name: vikunja-db-password
+          secret:
+            secretName: {{ include "platform.databaseCredential" (dict "root" . "user" "vikunja") }}
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        - name: vikunja-tokens
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $orchestratorSecret }}
+                  items:
+                    - key: token
+                      path: orchestrator
+              - secret:
+                  name: {{ $dashboardSecret }}
+                  items:
+                    - key: token
+                      path: dashboard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "platform.serviceName" (dict "root" . "component" "vikunja") }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ include "platform.vikunjaPort" . }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "platform.selectorLabels" (dict "root" . "component" "vikunja") | nindent 4 }}
+{{- end }}

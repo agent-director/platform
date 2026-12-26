@@ -313,9 +313,14 @@ def test_tailscale_disabled(chart_dir: str) -> None:
 def test_disabled_backend_has_no_caddy_egress(
     chart_dir: str, component: str, port: int
 ) -> None:
-    # The migrator is unified-api's initContainer, so it cannot stay enabled without it.
+    # The migrator is unified-api's initContainer, so it cannot stay enabled without it, and the task tracker needs it.
     rendered = render_chart(
-        chart_dir, {f"{component}.enabled": False, "dbMigrator.enabled": False}
+        chart_dir,
+        {
+            f"{component}.enabled": False,
+            "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
+        },
     )
     egress = find_manifest(
         rendered, "NetworkPolicy", f"{RELEASE_NAME}-tailscale-egress"

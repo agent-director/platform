@@ -78,39 +78,7 @@ spec:
               value: {{ .Values.database.appUser | quote }}
             - name: PLATFORM_PROBE_ROLE
               value: {{ .Values.database.probeUser | quote }}
-            - name: DB_BACKUP_S3_ENDPOINT
-              value: {{ include "platform.rustfsURL" . | quote }}
-            - name: AWS_CA_BUNDLE
-              value: /etc/rustfs-ca/ca.crt
-            - name: DB_BACKUP_AGE_RECIPIENTS
-              value: {{ join "\n" .Values.dbMigrator.backupEncryption.recipients | quote }}
-            - name: DB_BACKUP_BUCKET
-              value: {{ .Values.rustfs.dbBackupBucket | quote }}
-            - name: DB_BACKUP_SCRATCH_DIR
-              value: /backup
-            # The emptyDir's size limit in bytes: the backup refuses a database whose dump and ciphertext cannot fit.
-            - name: DB_BACKUP_SCRATCH_LIMIT_BYTES
-              value: {{ include "platform.quantityBytes" .Values.dbMigrator.scratchSizeLimit | quote }}
-            # The scratch volume outlives container restarts, so a failing migration backs up once per pod.
-            - name: DB_BACKUP_REUSE_POD_RECEIPT
-              value: "1"
-            # PutObject-only identity; the RustFS root key is never referenced here.
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.dbBackupWriterSecret" . }}
-                  key: accessKey
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.dbBackupWriterSecret" . }}
-                  key: secretKey
-            - name: AWS_REGION
-              value: {{ .Values.rustfs.bucketInit.region | quote }}
-            - name: HOME
-              value: /tmp
-            - name: TMPDIR
-              value: /tmp
+            {{- include "platform.dbBackupEnv" . | nindent 12 }}
           volumeMounts:
             - name: db-trust
               mountPath: /etc/db-trust
@@ -262,13 +230,7 @@ spec:
               - key: {{ include "platform.databaseCAKey" . }}
                 path: ca.crt
         {{- if .Values.dbMigrator.enabled }}
-        {{- include "platform.rustfsTrustVolume" . | nindent 8 }}
-        - name: backup-scratch
-          emptyDir:
-            sizeLimit: {{ .Values.dbMigrator.scratchSizeLimit | quote }}
-        - name: migrator-tmp
-          emptyDir:
-            sizeLimit: 64Mi
+        {{- include "platform.dbBackupVolumes" . | nindent 8 }}
         {{- if .Values.dbMigrator.firstRunRestore.enabled }}
         - name: restore-bundle
           persistentVolumeClaim:

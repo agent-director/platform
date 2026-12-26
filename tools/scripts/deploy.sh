@@ -451,6 +451,7 @@ build_platform_options() {
     platform_args=(--namespace "$NAMESPACE" --set "workers.image.tag=$IMAGE_TAG" \
         --set "unifiedApi.image.tag=$IMAGE_TAG" --set "frontend.image.tag=$IMAGE_TAG" \
         --set "caddyTailscale.image.tag=$IMAGE_TAG" --set "dbMigrator.image.tag=$IMAGE_TAG" \
+        --set "vikunja.image.tag=$IMAGE_TAG" \
         --set "workers.substrateNamespace=$SUBSTRATE_NAMESPACE" --set "rustfs.substrateNamespace=$SUBSTRATE_NAMESPACE")
     if [[ -n "$CLUSTER_NAME" || "$PROFILE" == kind ]]; then
         platform_args+=(-f charts/platform/values-kind.yaml)
@@ -461,7 +462,8 @@ build_platform_options() {
             --set frontend.image.pullPolicy=IfNotPresent \
             --set workers.image.pullPolicy=IfNotPresent \
             --set caddyTailscale.image.pullPolicy=IfNotPresent \
-            --set dbMigrator.image.pullPolicy=IfNotPresent)
+            --set dbMigrator.image.pullPolicy=IfNotPresent \
+            --set vikunja.image.pullPolicy=IfNotPresent)
         local recipient
         recipient=$(kind_backup_recipient)
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'

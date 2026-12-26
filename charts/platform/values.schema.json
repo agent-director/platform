@@ -107,7 +107,8 @@
     "langfuse",
     "temporalDev",
     "temporal",
-    "sandboxedContainers"
+    "sandboxedContainers",
+    "vikunja"
   ],
   "properties": {
     "global": {
@@ -757,6 +758,37 @@
         "enabled": { "type": "boolean" },
         "channel": { "type": "string", "minLength": 1 },
         "checkNodeEligibility": { "type": "boolean" }
+      }
+    },
+    "vikunja": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "image",
+        "resources",
+        "nodeSelector",
+        "tolerations",
+        "affinity",
+        "podAnnotations"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": { "$ref": "#/definitions/firstPartyImage" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "tolerations": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "affinity": { "type": "object" },
+        "podAnnotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
       }
     }
   }
