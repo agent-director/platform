@@ -500,7 +500,7 @@ def test_a_missing_default_privilege_is_refused(
     assert [gap.kind for gap in _gaps(migrated_db)] == [kind]
 
 
-def _worker_relations(env: DbEnv, role: str) -> dict[str, set[tuple[Any, ...]]]:
+def _acl_snapshot(env: DbEnv, role: str) -> dict[str, set[tuple[Any, ...]]]:
     with connect(env.owner) as connection:
         return role_acl_snapshot(connection, role)
 
@@ -647,7 +647,13 @@ def _assert_the_listed_privileges_only(
                 )
             ],
             runtime_grants.FUNCTIONS,
-            None,
+            [
+                (
+                    "REVOKE EXECUTE ON FUNCTION public.agent_director_purge_project("
+                    "p_project_id text, p_reason text, p_audit_id text) "
+                    "FROM platform_worker"
+                )
+            ],
         ),
     ],
 )
@@ -655,7 +661,7 @@ def test_a_changed_privilege_of_the_worker_role_is_refused_and_repaired_exactly(
     migrated_db: DbEnv,
     statements: list[str],
     kind: str,
-    repair: list[str] | None,
+    repair: list[str],
 ) -> None:
     _owner_executes(migrated_db, *statements)
 
@@ -669,14 +675,13 @@ def test_a_changed_privilege_of_the_worker_role_is_refused_and_repaired_exactly(
     assert PROBE not in message
     assert [(gap.role, gap.kind) for gap in _gaps(migrated_db)] == [(WORKER, kind)]
     printed = _repair(migrated_db)
-    if repair is not None:
-        assert printed == repair
+    assert printed == repair
 
     _owner_executes(migrated_db, *printed)
 
     assert _gaps(migrated_db) == []
     assert _upgrade(migrated_db).outcome is UpgradeOutcome.UP_TO_DATE
-    _assert_the_listed_privileges_only(_worker_relations(migrated_db, WORKER))
+    _assert_the_listed_privileges_only(_acl_snapshot(migrated_db, WORKER))
 
 
 def test_a_recreated_worker_role_is_refused_and_repaired_exactly(
@@ -684,10 +689,10 @@ def test_a_recreated_worker_role_is_refused_and_repaired_exactly(
 ) -> None:
     role = renamed_worker_role
     _upgrade(fresh_db)
-    before = _worker_relations(fresh_db, role)
+    before = _acl_snapshot(fresh_db, role)
     _assert_the_listed_privileges_only(before)
     _recreate(fresh_db, role)
-    assert _worker_relations(fresh_db, role)["relations"] == set()
+    assert _acl_snapshot(fresh_db, role)["relations"] == set()
 
     with pytest.raises(RuntimeGrantsError) as refused:
         _upgrade(fresh_db)
@@ -710,7 +715,7 @@ def test_a_recreated_worker_role_is_refused_and_repaired_exactly(
 
     assert _gaps(fresh_db) == []
     assert _upgrade(fresh_db).outcome is UpgradeOutcome.UP_TO_DATE
-    assert _worker_relations(fresh_db, role) == before
+    assert _acl_snapshot(fresh_db, role) == before
     assert _has(fresh_db, role, "runs", "INSERT")
     assert not _has(fresh_db, role, "runs", "DELETE")
     assert not _has(fresh_db, role, "users", "SELECT")

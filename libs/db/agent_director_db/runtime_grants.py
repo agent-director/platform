@@ -19,9 +19,7 @@ privileges, no column privileges, and on each table, view or sequence exactly
 the privileges its listing names, or none for an object it does not list. It is
 checked like any runtime role for ``alembic_version`` and for ``EXECUTE`` on the
 CHECK functions, and ``repair_statements`` never prints a column ``UPDATE`` for
-it. The listing carries no revision per privilege, so the check holds the role to
-it as it stands, and changing a released role's listing needs a revision per
-privilege first (``RuntimeRole``).
+it. The listing carries no revision per privilege (see ``WORKER_TABLES``).
 
 The tables the helpers protect are the ones listed in ``APPEND_ONLY_TABLES`` and
 ``DELETE_GUARDED_TABLES``, whichever triggers they still have, and a table made
@@ -50,7 +48,7 @@ way: it holds ``SELECT`` on ``alembic_version`` and nothing else.
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from sqlalchemy import Connection, text
 from sqlalchemy.dialects import postgresql
@@ -234,7 +232,7 @@ class _Role:
     name: str
     runtime: bool
     pending: bool = False
-    tables: Mapping[str, tuple[str, ...]] | None = field(default=None, hash=False)
+    tables: Mapping[str, tuple[str, ...]] | None = None
 
     @property
     def quoted(self) -> str:

@@ -3025,6 +3025,16 @@ def test_database_runtime_and_probe_roles_are_flagless_and_never_the_substrate_u
     assert {"svc_app", "svc_worker", "svc_probe"} <= set(custom_users)
     assert "platform_app" not in custom_users
     assert "platform_worker" not in custom_users
+    migrator = environment(
+        next(
+            item
+            for item in unified_api_pod(custom)["template"]["spec"]["initContainers"]
+            if item["name"] == "db-migrate"
+        )
+    )
+    assert migrator["PLATFORM_APP_ROLE"] == "svc_app"
+    assert migrator["PLATFORM_WORKER_ROLE"] == "svc_worker"
+    assert migrator["PLATFORM_PROBE_ROLE"] == "svc_probe"
 
 
 def test_task_tracker_role_is_flagless_and_owns_only_its_own_database(
@@ -4621,7 +4631,11 @@ def test_vikunja_containers_get_the_environment_they_need_and_no_more(
         }
         assert env["HOME"] == env["TMPDIR"] == "/tmp"
         # The runtime roles belong to the platform database.
-        assert not {"PLATFORM_APP_ROLE", "PLATFORM_PROBE_ROLE"} & set(env)
+        assert not {
+            "PLATFORM_APP_ROLE",
+            "PLATFORM_WORKER_ROLE",
+            "PLATFORM_PROBE_ROLE",
+        } & set(env)
     for name in ("vikunja-migrate", "vikunja-provision", "vikunja"):
         assert not [
             key

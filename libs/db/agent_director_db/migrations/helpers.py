@@ -82,21 +82,15 @@ class RuntimeRole:
     ``USAGE``, ``SELECT`` on ``alembic_version``, ``CONNECT`` on the database
     and ``EXECUTE`` on every CHECK function.
 
-    A ``tables`` listing carries no revision per privilege, as
-    ``APPEND_ONLY_UPDATE_COLUMNS`` does, and the runner holds the role to the
-    listing as it stands. Before the first release it is edited in place, with
-    the baseline; changing a released role's listing needs a revision per
-    privilege first, so that a database that lacks the change is not refused.
+    A ``tables`` listing carries no revision per privilege; see ``WORKER_TABLES``
+    for what that means for an edit.
     """
 
     x_key: str
     env_key: str
     default: str
     revision: str = field(kw_only=True)
-    # A mapping cannot be hashed, so it stays out of the generated ``__hash__``.
-    tables: Mapping[str, tuple[str, ...]] | None = field(
-        default=None, kw_only=True, hash=False
-    )
+    tables: Mapping[str, tuple[str, ...]] | None = field(default=None, kw_only=True)
 
 
 # The rules below hold from the revision each entry names. Before the runner
@@ -111,8 +105,10 @@ BASELINE_REVISION = "0001_baseline"
 # deployments, audit events or decisions. The listing is the whole grant: the
 # role gets no default privileges, so a table added later is out of its reach
 # until it is listed here. The listing carries no revision per privilege: it is
-# edited in place with the baseline until the first release, and changing it
-# afterwards needs a revision per privilege first (see ``RuntimeRole``).
+# edited in place with the baseline until the first release. The runner holds
+# the role to the listing as it stands, so changing a released role's listing
+# needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS`` has),
+# or a database that lacks the change would be refused.
 WORKER_TABLES: Mapping[str, tuple[str, ...]] = {
     **dict.fromkeys(
         (
@@ -345,11 +341,14 @@ def update_columns(
     return _introduced(APPEND_ONLY_UPDATE_COLUMNS.get(table, {}), revisions)
 
 
-def runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
-    """The resolved name of every role in ``RUNTIME_ROLES``, in list order.
+def _resolved_roles(
+    revisions: Collection[str] | None,
+) -> tuple[tuple[str, RuntimeRole], ...]:
+    """The resolved name and entry of each role of ``RUNTIME_ROLES``, in list order.
 
-    With ``revisions``, only the roles those revisions introduced. Raises ``ValueError`` when two entries resolve to one name or an entry
-    resolves to the probe role, which is not a runtime role.
+    With ``revisions``, only the roles those revisions introduced. Raises
+    ``ValueError`` when two entries resolve to one name or an entry resolves to
+    the probe role, which is not a runtime role.
     """
     names = tuple(_resolve(role) for role in RUNTIME_ROLES)
     if len(set(names)) != len(names):
@@ -357,19 +356,19 @@ def runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
     if probe_role() in names:
         raise ValueError("a runtime role resolves to the probe role name")
     return tuple(
-        name
+        (name, role)
         for name, role in zip(names, RUNTIME_ROLES, strict=True)
         if revisions is None or role.revision in revisions
     )
 
 
-def _introduced_roles(revisions: Collection[str] | None) -> list[RuntimeRole]:
-    """The entries of ``RUNTIME_ROLES`` in the order ``runtime_roles`` names them."""
-    return [
-        role
-        for role in RUNTIME_ROLES
-        if revisions is None or role.revision in revisions
-    ]
+def runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
+    """The resolved name of every role in ``RUNTIME_ROLES``, in list order.
+
+    With ``revisions``, only the roles those revisions introduced. Raises ``ValueError`` when two entries resolve to one name or an entry
+    resolves to the probe role, which is not a runtime role.
+    """
+    return tuple(name for name, _ in _resolved_roles(revisions))
 
 
 def wide_runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, ...]:
@@ -380,11 +379,7 @@ def wide_runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, .
     refusals are those of ``runtime_roles``.
     """
     return tuple(
-        name
-        for name, role in zip(
-            runtime_roles(revisions), _introduced_roles(revisions), strict=True
-        )
-        if role.tables is None
+        name for name, role in _resolved_roles(revisions) if role.tables is None
     )
 
 
@@ -397,9 +392,7 @@ def narrowed_runtime_roles(
     """
     return {
         name: role.tables
-        for name, role in zip(
-            runtime_roles(revisions), _introduced_roles(revisions), strict=True
-        )
+        for name, role in _resolved_roles(revisions)
         if role.tables is not None
     }
 

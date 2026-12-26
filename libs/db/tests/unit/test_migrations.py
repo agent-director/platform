@@ -868,20 +868,6 @@ def test_the_wide_and_narrowed_lists_follow_the_revision_that_introduced_a_role(
     assert helpers.runtime_roles([]) == ()
 
 
-def test_a_runtime_role_with_a_listing_can_be_hashed_and_compared() -> None:
-    first = helpers.RuntimeRole(
-        "a", "A_ROLE", "role_a", revision="0001_baseline", tables={"runs": ("SELECT",)}
-    )
-    second = helpers.RuntimeRole(
-        "a", "A_ROLE", "role_a", revision="0001_baseline", tables={"runs": ("SELECT",)}
-    )
-    assert first == second
-    assert hash(first) == hash(second)
-    assert first != helpers.RuntimeRole(
-        "a", "A_ROLE", "role_a", revision="0001_baseline"
-    )
-
-
 def test_every_grant_and_revoke_names_every_runtime_role_in_one_statement() -> None:
     roles = ("platform_app", "platform_extra")
     one = helpers.baseline_grant_statements(

@@ -205,6 +205,8 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
         }
         for name in sorted(held - listed):
             problems.append(f"worker has {privilege} on: {name}")
+        for name in sorted(listed - held):
+            problems.append(f"worker lacks {privilege} on: {name}")
     for privilege in SEQUENCE_PRIVILEGES:
         flag(
             "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace "
@@ -466,6 +468,14 @@ def test_probe_cannot_read_anything_but_alembic_version(migrated_db: DbEnv) -> N
             "worker has DELETE on: runs",
         ),
         (
+            ["REVOKE INSERT ON public.run_events FROM platform_worker"],
+            "worker lacks INSERT on: run_events",
+        ),
+        (
+            ["REVOKE SELECT ON public.workflows FROM platform_worker"],
+            "worker lacks SELECT on: workflows",
+        ),
+        (
             ["GRANT UPDATE ON public.run_events TO platform_worker"],
             "worker role has table-level UPDATE on append-only table run_events",
         ),
@@ -602,7 +612,7 @@ def _matrix(connection: "psycopg.Connection[Any]", role: str) -> set[tuple[Any, 
 def extra_runtime_role(
     fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[str]:
-    """A login role that ``RUNTIME_ROLES`` names as a second runtime role.
+    """A login role that ``RUNTIME_ROLES`` names as another wide runtime role.
 
     The role is created before the test and dropped, with every privilege the
     migration granted it, afterwards.
@@ -632,7 +642,7 @@ def extra_runtime_role(
             run_sql(admin, f'DROP ROLE "{extra}"')
 
 
-def test_a_second_runtime_role_gets_what_the_app_role_gets(
+def test_another_wide_runtime_role_gets_what_the_app_role_gets(
     fresh_db: DbEnv, extra_runtime_role: str
 ) -> None:
     extra = extra_runtime_role
@@ -806,7 +816,7 @@ def test_the_grants_do_not_depend_on_the_database_name(fresh_db: DbEnv) -> None:
             run_sql(connection, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-def test_a_second_runtime_role_can_connect_but_not_create_temporary_objects(
+def test_another_wide_runtime_role_can_connect_but_not_create_temporary_objects(
     fresh_db: DbEnv, extra_runtime_role: str
 ) -> None:
     extra = extra_runtime_role
