@@ -64,7 +64,7 @@ _BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _DATABASE_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
 _IPV4_PATTERN = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 _VERSION_PATTERN = re.compile(r"\(PostgreSQL\)\s+(\d+)")
-_VERSION_TABLE_ENTRY = re.compile(r"\bTABLE public alembic_version\b")
+_VERSION_TABLE_PATTERN = re.compile(r"[a-z_]+")
 _RUN_DIR_PATTERN = re.compile(r"^backup-[0-9a-f]{32}$")
 _STDERR_LIMIT = 300
 _RELATION_BYTES = (
@@ -399,6 +399,18 @@ def format_receipt_line(bucket: str, receipt: BackupReceipt) -> str:
     )
 
 
+def _validate_version_table(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 63
+        or _VERSION_TABLE_PATTERN.fullmatch(value) is None
+    ):
+        raise ValueError(
+            "version_table must be 1 to 63 lowercase ASCII letters or underscores"
+        )
+    return value
+
+
 class PgDumpBackup:
     """The ``BackupHook`` that dumps, verifies, encrypts and uploads.
 
@@ -417,7 +429,12 @@ class PgDumpBackup:
         environ: Mapping[str, str] | None = None,
         dump_timeout_s: float = DEFAULT_DUMP_TIMEOUT_S,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        version_table: str = "alembic_version",
     ) -> None:
+        self._version_table = _validate_version_table(version_table)
+        self._version_table_entry = re.compile(
+            rf"\bTABLE public {re.escape(self._version_table)}\b"
+        )
         self._config = config
         self._writer = writer
         self._environ = os.environ if environ is None else environ
@@ -539,9 +556,9 @@ class PgDumpBackup:
                 f"pg_restore --list exited {listing.returncode}: "
                 f"{_first_line(listing.stderr)}"
             )
-        if not _VERSION_TABLE_ENTRY.search(listing.stdout):
+        if not self._version_table_entry.search(listing.stdout):
             raise BackupVerificationError(
-                "the dump's table of contents has no public.alembic_version entry"
+                f"the dump's table of contents has no public.{self._version_table} entry"
             )
 
     def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt:
@@ -717,14 +734,17 @@ def build_hook(
     *,
     writer: ObjectWriter | None = None,
     dump_timeout_s: float = DEFAULT_DUMP_TIMEOUT_S,
+    version_table: str = "alembic_version",
 ) -> tuple[PgDumpBackup, BackupConfig]:
     """The production hook and the configuration it was built from."""
+    _validate_version_table(version_table)
     config = BackupConfig.from_environment(environ)
     hook = PgDumpBackup(
         config,
         writer=writer if writer is not None else S3ObjectWriter(config),
         environ=environ,
         dump_timeout_s=dump_timeout_s,
+        version_table=version_table,
     )
     return hook, config
 

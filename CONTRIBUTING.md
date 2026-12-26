@@ -295,7 +295,7 @@ The Vikunja image (`images/vikunja/Dockerfile`) builds the upstream tag in `VIKU
 1. The build fails at first, because the pull request changes `VIKUNJA_VERSION` but not `VIKUNJA_COMMIT`. The error prints the commit that the new tag points to. Compare it with the commit on the upstream release page before you copy it into `VIKUNJA_COMMIT`. A tag can be moved, and this check is the only guard.
 2. The build may then fail on the migration check. Copy the printed `VIKUNJA_MIGRATION_HEAD` and `VIKUNJA_MIGRATION_COUNT` into the Dockerfile.
 3. If the new release needs a newer Go than the builder image has, the build fails, because `GOTOOLCHAIN=local` stops Go from downloading another toolchain. Update the pinned `golang` builder image first.
-4. Before you approve, read the new migrations in `pkg/migration` upstream, and look for changes to the `users` and `api_tokens` tables. Also compare the `Dockerfile` of both upstream tags. No check reports a new runtime setting there, such as the `GODEBUG` value that this image copies.
+4. Before you approve, read the new migrations in `pkg/migration` upstream, and look for changes to the `users` and `api_tokens` tables. If `libs/db/agent_director_db/vikunja.py` has to change for the new version, keep it working with the previous version's tables as well so that rolling back stays possible. Also compare the `Dockerfile` of both upstream tags. No check reports a new runtime setting there, such as the `GODEBUG` value that this image copies.
 
 If the commit check fails on a version that built before, upstream moved the tag. Find out why, and review the new commit like a new release before you pin it.
 

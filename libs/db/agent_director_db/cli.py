@@ -13,6 +13,7 @@ import dataclasses
 import getpass
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -23,7 +24,7 @@ from pathlib import Path
 import alembic.command
 from sqlalchemy.exc import DBAPIError
 
-from agent_director_db import migrate
+from agent_director_db import migrate, vikunja
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
     BackupHook,
@@ -344,6 +345,74 @@ def _cmd_first_run_restore(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_expected_head(value: str) -> str:
+    if vikunja.MIGRATION_ID_PATTERN.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("expected exactly 14 digits")
+    return value
+
+
+def _parse_expected_count(value: str) -> int:
+    if re.fullmatch(r"[0-9]+", value) is None:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
+def _parse_positive_seconds(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "expected a positive number of seconds"
+        ) from None
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return parsed
+
+
+def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
+    def build_backup() -> BackupHook:
+        # Imported here so runs that need no backup never load the ops extra.
+        from agent_director_db import backup
+
+        hook, _ = backup.build_hook(
+            os.environ,
+            dump_timeout_s=args.dump_timeout,
+            version_table="migration",
+        )
+        return hook
+
+    result = vikunja.prepare(
+        os.environ,
+        expected_head=args.expected_head,
+        expected_count=args.expected_count,
+        lock_timeout_s=args.lock_timeout,
+        backup=LazyBackupHook(build_backup),
+    )
+    sys.stdout.write(
+        f"status={result.status} db_head={result.db_head or 'none'} "
+        f"db_count={result.db_count} expected_head={result.expected_head} "
+        f"expected_count={result.expected_count}\n"
+    )
+    return EXIT_OK
+
+
+def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
+    result = vikunja.provision(
+        os.environ,
+        token_dir=Path(args.token_dir),
+        lock_timeout_s=args.lock_timeout,
+    )
+    sys.stdout.write(
+        f"users_created={result.users_created} users_updated={result.users_updated} "
+        f"tokens_created={result.tokens_created} tokens_updated={result.tokens_updated} "
+        f"tokens_deleted={result.tokens_deleted}\n"
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="director-db", description="Agent Director database migrations."
@@ -511,6 +580,69 @@ def build_parser() -> argparse.ArgumentParser:
         "bundle holds role grants",
     )
     restore.set_defaults(handler=_cmd_first_run_restore)
+
+    vikunja_parser = commands.add_parser(
+        "vikunja", help="Vikunja task tracker database operations"
+    )
+    vikunja_commands = vikunja_parser.add_subparsers(
+        dest="vikunja_command", required=True
+    )
+    vikunja_prepare = vikunja_commands.add_parser(
+        "prepare", help="check Vikunja migration state and back up before upgrading"
+    )
+    vikunja_prepare.add_argument(
+        "--expected-head",
+        required=True,
+        type=_parse_expected_head,
+        metavar="ID",
+        help="expected newest 14-digit migration ID in the Vikunja image",
+    )
+    vikunja_prepare.add_argument(
+        "--expected-count",
+        required=True,
+        type=_parse_expected_count,
+        metavar="N",
+        help="expected number of 14-digit migration IDs in the Vikunja image",
+    )
+    vikunja_prepare.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the database to become reachable "
+        f"(default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    vikunja_prepare.add_argument(
+        "--dump-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_DUMP_TIMEOUT_S,
+        metavar="SECONDS",
+        help="one time budget for the whole backup: the version check, pg_dump, "
+        "pg_restore --list, encryption and the upload "
+        f"(default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    vikunja_prepare.set_defaults(handler=_cmd_vikunja_prepare, action="vikunja prepare")
+    vikunja_provision = vikunja_commands.add_parser(
+        "provision",
+        help="provision Vikunja service accounts and token hashes from token files",
+    )
+    vikunja_provision.add_argument(
+        "--token-dir",
+        required=True,
+        metavar="DIR",
+        help="directory holding the 'orchestrator' and 'dashboard' token files",
+    )
+    vikunja_provision.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for the database and the provision lock "
+        f"(default {DEFAULT_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    vikunja_provision.set_defaults(
+        handler=_cmd_vikunja_provision, action="vikunja provision"
+    )
     return parser
 
 
@@ -526,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _logger.error("%s", exc)
         return EXIT_TEMPFAIL
     except DBAPIError as exc:
-        transient = transient_error(exc, args.command)
+        transient = transient_error(exc, getattr(args, "action", args.command))
         _logger.error("%s", _describe(exc) if transient is None else transient)
         return EXIT_ERROR if transient is None else EXIT_TEMPFAIL
     except Exception as exc:  # noqa: BLE001 - every failure maps to exit code 1

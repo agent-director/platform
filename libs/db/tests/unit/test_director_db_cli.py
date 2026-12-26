@@ -1,6 +1,7 @@
 """The ``director-db`` console script: exit codes, redaction, and revision creation."""
 
 import os
+import secrets
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 from _migration_support import DbEnv, connect, packaged_head
 
-from agent_director_db import cli, migrate
+from agent_director_db import cli, migrate, vikunja
 from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
 
 SENTINEL = "s3cr3t@:/%pw"
@@ -117,8 +118,20 @@ def test_heads_and_help_open_no_database_connection() -> None:
     helped = _run(["--help"], {})
     assert helped.returncode == 0
     assert "usage: director-db" in helped.stdout
-    for command in ("upgrade", "current", "check", "heads", "revision"):
-        assert _run([command, "--help"], {}).returncode == 0
+    for argv in (
+        *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["vikunja", "--help"],
+        ["vikunja", "prepare", "--help"],
+        ["vikunja", "provision", "--help"],
+    ):
+        assert _run(argv, {}).returncode == 0
+
+
+def test_vikunja_help_lists_prepare_and_provision() -> None:
+    result = _run(["vikunja", "--help"], {})
+    assert result.returncode == 0
+    assert "prepare" in result.stdout
+    assert "provision" in result.stdout
 
 
 def test_the_module_entrypoint_matches_the_console_script() -> None:
@@ -315,6 +328,9 @@ def test_heads_and_help_never_create_an_engine(
     for argv in (
         ["--help"],
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["vikunja", "--help"],
+        ["vikunja", "prepare", "--help"],
+        ["vikunja", "provision", "--help"],
     ):
         with pytest.raises(SystemExit) as excinfo:
             cli.main(argv)
@@ -357,3 +373,97 @@ def test_revision_refuses_a_database_that_is_not_at_head(
         )
     assert not schema_head.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+# --- vikunja provision exit codes ------------------------------------------
+
+
+def _write_provision_tokens(token_dir: Path) -> Path:
+    prefix = "t" + "k_"
+    token_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("orchestrator", "dashboard"):
+        (token_dir / name).write_text(
+            f"{prefix}{secrets.token_hex(20)}\n", encoding="utf-8"
+        )
+    return token_dir
+
+
+def test_vikunja_provision_succeeds_with_exit_0(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def provisioned(*_: object, **__: object) -> vikunja.ProvisionResult:
+        return vikunja.ProvisionResult(
+            users_created=3,
+            users_updated=0,
+            tokens_created=2,
+            tokens_updated=0,
+            tokens_deleted=0,
+        )
+
+    monkeypatch.setattr(vikunja, "provision", provisioned)
+    code = cli.main(["vikunja", "provision", "--token-dir", str(tmp_path)])
+    assert code == cli.EXIT_OK == 0
+    assert (
+        capsys.readouterr().out.strip()
+        == "users_created=3 users_updated=0 tokens_created=2 tokens_updated=0 tokens_deleted=0"
+    )
+
+
+def test_vikunja_provision_missing_and_malformed_token_exit_1(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert cli.main(["vikunja", "provision", "--token-dir", str(empty_dir)]) == 1
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    (bad_dir / "orchestrator").write_text("not-a-valid-token\n", encoding="utf-8")
+    (bad_dir / "dashboard").write_text("also-not-valid\n", encoding="utf-8")
+    assert cli.main(["vikunja", "provision", "--token-dir", str(bad_dir)]) == 1
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--token-dir", "/nonexistent", "--lock-timeout", "0"],
+        ["--token-dir", "/nonexistent", "--lock-timeout", "-1"],
+        ["--token-dir", "/nonexistent", "--lock-timeout", "nan"],
+        ["--token-dir", "/nonexistent", "--lock-timeout", "inf"],
+        ["--token-dir", "/nonexistent", "--lock-timeout", "abc"],
+    ],
+)
+def test_vikunja_provision_invalid_arguments_exit_2(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["vikunja", "provision", *args])
+    assert excinfo.value.code == 2
+
+
+def test_vikunja_provision_lock_timeout_exits_75(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def timed_out(*_: object, **__: object) -> None:
+        raise LockTimeout("timed out waiting for the vikunja provision lock")
+
+    monkeypatch.setattr(vikunja, "provision", timed_out)
+    code = cli.main(["vikunja", "provision", "--token-dir", str(tmp_path)])
+    assert code == cli.EXIT_TEMPFAIL == 75
+    assert "vikunja provision lock" in capsys.readouterr().err
+
+
+def test_vikunja_provision_unreachable_database_exits_75(
+    fresh_db: DbEnv,
+    tmp_path: Path,
+) -> None:
+    token_dir = _write_provision_tokens(tmp_path / "tokens")
+    env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1"}
+    result = _run(
+        ["vikunja", "provision", "--token-dir", str(token_dir), "--lock-timeout", "1"],
+        env,
+    )
+    assert result.returncode == 75
+    assert "database not reachable" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr

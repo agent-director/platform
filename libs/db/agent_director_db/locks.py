@@ -24,6 +24,9 @@ from sqlalchemy.exc import DBAPIError
 # int.from_bytes(sha256(b"agent-director:schema-migrations")[:8], "big", signed=True)
 MIGRATION_LOCK_KEY = -5596775485050641786
 
+# int.from_bytes(sha256(b"agent-director:vikunja-provision")[:8], "big", signed=True)
+VIKUNJA_PROVISION_LOCK_KEY = -3090582583330774909
+
 DEFAULT_POLL_INTERVAL_S = 2.0
 
 SERVER_KEEPALIVES: Final = {
@@ -208,11 +211,13 @@ def acquire_migration_xact_lock(
     timeout_s: float,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     deadline: float | None = None,
+    key: int = MIGRATION_LOCK_KEY,
+    label: str = "migration lock",
 ) -> None:
-    """Take the migration lock for the current transaction, polling until it is free.
+    """Take a transaction-level advisory lock, polling until it is free.
 
-    The lock shares its key with :func:`acquire_migration_lock`, so a session
-    holder and a transaction holder exclude each other. ``COMMIT`` and
+    By default the lock shares its key with :func:`acquire_migration_lock`, so a
+    session holder and a transaction holder exclude each other. ``COMMIT`` and
     ``ROLLBACK`` release it, so it never outlives or underlives the work done in
     the same transaction. ``conn`` must not be in autocommit mode. Waiting,
     logging and the timeout behave as for the session lock.
@@ -224,6 +229,8 @@ def acquire_migration_xact_lock(
         poll_interval_s=poll_interval_s,
         deadline=deadline,
         transaction=True,
+        key=key,
+        label=label,
     )
 
 
@@ -267,6 +274,8 @@ def _poll_for_lock(
     poll_interval_s: float,
     deadline: float | None,
     transaction: bool = False,
+    key: int = MIGRATION_LOCK_KEY,
+    label: str = "migration lock",
 ) -> None:
     if deadline is None:
         deadline = time.monotonic() + timeout_s
@@ -278,20 +287,19 @@ def _poll_for_lock(
         )
     last_logged: tuple[LockHolder, ...] | None = None
     while True:
-        acquired = conn.execute(
-            text(statement), {"key": MIGRATION_LOCK_KEY}
-        ).scalar_one()
+        acquired = conn.execute(text(statement), {"key": key}).scalar_one()
         if acquired:
             return
-        holders = tuple(lock_holders(conn))
+        holders = tuple(lock_holders(conn, key))
         if holders != last_logged:
             described = ", ".join(holder.describe() for holder in holders)
             _logger.warning(
-                "waiting for migration lock held by %s",
+                "waiting for %s held by %s",
+                label,
                 described or "an unknown session",
             )
             last_logged = holders
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise LockTimeout("timed out waiting for the migration lock")
+            raise LockTimeout(f"timed out waiting for the {label}")
         time.sleep(min(poll_interval_s, remaining))

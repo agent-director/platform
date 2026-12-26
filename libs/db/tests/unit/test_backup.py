@@ -699,6 +699,80 @@ def test_a_toc_without_alembic_version_is_refused(
     assert list(_scratch(environ).iterdir()) == []
 
 
+def test_a_toc_without_a_configured_version_table_is_refused(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def wrong_table_toc(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if "--list" in argv:
+            return _completed(
+                argv, stdout=";\n; Archive created\nTABLE public alembic_version\n"
+            )
+        return None
+
+    _spy(monkeypatch, override=wrong_table_toc)
+    writer = MemoryWriter()
+    hook = backup.PgDumpBackup(
+        backup_config(environ),
+        writer=writer,
+        environ=environ,
+        version_table="migration",
+    )
+    with pytest.raises(BackupVerificationError) as excinfo:
+        hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert "migration" in str(excinfo.value)
+    assert "alembic_version" not in str(excinfo.value)
+    assert writer.puts == []
+    assert list(_scratch(environ).iterdir()) == []
+
+
+def test_a_toc_with_a_configured_version_table_is_accepted(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def migration_toc(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
+        if "--list" in argv:
+            return _completed(
+                argv, stdout=";\n; Archive created\nTABLE public migration\n"
+            )
+        return None
+
+    _spy(monkeypatch, override=migration_toc)
+    writer = MemoryWriter()
+    hook = backup.PgDumpBackup(
+        backup_config(environ),
+        writer=writer,
+        environ=environ,
+        version_table="migration",
+    )
+    hook.before_upgrade(packaged_head(), _NEXT_REVISION)
+    assert len(writer.puts) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_table",
+    [
+        "",
+        "Migration",
+        "migration1",
+        "public.migration",
+        "migration\n",
+        "a" * 64,
+        "migration; DROP TABLE users",
+    ],
+)
+def test_invalid_version_table_is_refused(
+    environ: dict[str, str], bad_table: str
+) -> None:
+    with pytest.raises(ValueError, match="version_table"):
+        backup.PgDumpBackup(
+            backup_config(environ),
+            writer=MemoryWriter(),
+            environ=environ,
+            version_table=bad_table,
+        )
+    with pytest.raises(ValueError, match="version_table"):
+        backup.build_hook(environ, writer=MemoryWriter(), version_table=bad_table)
+
+
 def test_a_failed_pg_dump_reports_one_line_and_leaves_no_files(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
