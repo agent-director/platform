@@ -1769,7 +1769,7 @@ export interface components {
             tailnet: string | null;
             /**
              * Target
-             * @description Where the credential is sent: the endpoint of a model deployment, or the transport and configuration of an integration.
+             * @description Where the credential is sent: the endpoint of a model deployment, or for a binding of an integration, the integration's slug and transport and the binding's configuration and access.
              */
             target: {
                 [key: string]: components["schemas"]["JsonValue"];

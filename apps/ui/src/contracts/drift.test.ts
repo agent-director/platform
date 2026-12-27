@@ -29,7 +29,12 @@ after(() => {
 });
 
 test("the generator writes only the files that are compared here", () => {
-	const written = fs.globSync("**/*.ts", { cwd: outRoot });
+	const written = fs
+		.readdirSync(outRoot, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) =>
+			path.relative(outRoot, path.join(entry.parentPath, entry.name)),
+		);
 	assert.deepEqual(written.sort(), [...GENERATED].sort());
 });
 

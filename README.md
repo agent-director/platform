@@ -24,7 +24,7 @@ See [architecture.md](architecture.md) for workspace boundaries, import enforcem
 
 ## Toolchain and dependencies
 
-`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 server and client binaries that the `libs/db` tests use via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
+`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 server and client binaries that the `libs/db` tests use via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`), `apps/ui/` and `tools/contracts-codegen/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
 
 From the checkout root:
 
@@ -57,7 +57,7 @@ mise exec -- uv run --locked director --help
 mise exec -- pnpm run typecheck
 mise exec -- pnpm run test
 mise exec -- pnpm run build
-mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src
+mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts
 ```
 
 ## Local kind validation

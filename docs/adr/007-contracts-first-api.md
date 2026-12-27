@@ -106,10 +106,10 @@ The export reads `examples/`, never changes it, and writes `libs/contracts/opena
 | Generate TypeScript types | `openapi-typescript` | 7.13.0 |
 | Compiler used only by the generator | `typescript` | 5.9.3 |
 
-`apps/ui` stays on MSW 3.0.9 and TypeScript 7.0.2.
+`apps/ui` stays on MSW 3 and TypeScript 7.
 
 ### Type generator
-`openapi-typescript` runs in its own workspace package, `tools/contracts-codegen`, with its own TypeScript 5.9.3. The generated file is committed and type-checks under TypeScript 7.
+`openapi-typescript` runs in its own workspace package, `tools/contracts-codegen`, with its own TypeScript 5.9.3. The generated file is committed and type-checks under TypeScript 7. The `typecheck` script of `platform-ui` checks it in a second run, because `skipLibCheck` leaves out every `.d.ts` file.
 
 `make contracts-export` exports the OpenAPI document and then runs `apps/ui/scripts/generate-contracts.mjs`, which writes four files to `apps/ui/src`:
 

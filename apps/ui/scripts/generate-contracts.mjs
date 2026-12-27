@@ -122,9 +122,10 @@ function exampleIndex() {
 // The example bodies of every operation, by \`<status>\` or \`<status>.<variant>\`.
 // The bodies are \`unknown\` here: libs/contracts/tests/unit/test_examples.py checks
 // each one against its response model, so TypeScript does not check them again.
+import type { OperationId } from "../contracts/routes.gen.ts";
 
 export const EXAMPLES: Readonly<
-  Record<string, Readonly<Record<string, unknown>>>
+  Record<OperationId, Readonly<Record<string, unknown>>>
 > = ${objectLiteral(operations)};
 `;
 }
