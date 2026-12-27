@@ -858,7 +858,7 @@ if [ "$IMAGES" -eq 1 ]; then
     [ "$(< "$DUMMY/dist/nexus.digest")" != "$(< "$DUMMY/dist/mcp.digest")" ] || die "both images were recorded with one digest"
     note "make publish built, scanned and pushed both images, and dist/*.digest match the registry"
 
-    DOCKER_RUN=(docker run --rm --read-only --cap-drop=ALL --tmpfs "/workspace:uid=65532,gid=65532")
+    DOCKER_RUN=(docker run --rm --read-only --cap-drop=ALL --tmpfs "/tmp:uid=65532,gid=65532,size=256m")
     # Prints what it found, so a failure says which package or file was there.
     read -r -d '' IMAGE_CHECK << 'PY' || true
 import importlib.util
@@ -877,6 +877,10 @@ PY
         run "inspect-$short" docker inspect --format '{{.Config.User}}' "$image"
         has_regex "$CAPTURE_LOG" '^65532:65532$' || die "$image runs as '$(tail -n 1 "$CAPTURE_LOG")', expected 65532:65532"
         run "import-$short" "${DOCKER_RUN[@]}" --entrypoint python "$image" -c "import $MODULE.mcp.server, $MODULE.nexus.worker, $USER_DEP_MODULE"
+        # HOME and TMPDIR are compared as text: tempfile falls back when TMPDIR is unusable.
+        capture "scratch-$short" "${DOCKER_RUN[@]}" --entrypoint python "$image" \
+            -c 'import os, tempfile; found = os.environ["HOME"], os.environ["TMPDIR"]; assert found == ("/tmp", "/tmp"), found; [tempfile.TemporaryFile(dir=path).close() for path in found]'
+        [ "$CAPTURE_RC" -eq 0 ] || die "$image cannot use /tmp as HOME and TMPDIR (exit $CAPTURE_RC): $(tail -n 1 "$CAPTURE_LOG")"
         capture "contents-$short" "${DOCKER_RUN[@]}" --entrypoint python "$image" -c "$IMAGE_CHECK" "$MODULE"
         [ "$CAPTURE_RC" -eq 0 ] || die "$image contains what it must not (exit $CAPTURE_RC): $(tail -n 1 "$CAPTURE_LOG")"
         # The interpreter the venv links to must not carry pip either.
@@ -884,7 +888,7 @@ PY
             -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('pip') else 0)"
         [ "$CAPTURE_RC" -eq 0 ] || die "$image has pip in its system interpreter (exit $CAPTURE_RC)"
     done
-    note "both images import, run as 65532:65532, contain $USER_DEP_NAME, and contain neither pytest, pip nor the planted .env and .pem files"
+    note "both images import, run as 65532:65532, use /tmp as HOME and TMPDIR, contain $USER_DEP_NAME, and contain neither pytest, pip nor the planted .env and .pem files"
 else
     step "8. Images (skipped: set TOOLKIT_E2E_IMAGES=1)"
 fi

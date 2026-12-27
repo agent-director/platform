@@ -1,6 +1,8 @@
 # Nexus worker image. Build from the repository root with `make build-image`.
 # Run it with a read-only root filesystem, all capabilities dropped and a writable
-# /workspace (an emptyDir or tmpfs owned by 65532).
+# /tmp (an emptyDir or tmpfs that uid 65532 can write, with a size limit). HOME and
+# TMPDIR point there and not to /workspace, the shared volume of a task, which may be
+# mounted read-only.
 FROM python:3.14-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS builder
 
 # The runtime stage uses the same base image, so the venv's interpreter link stays valid.
@@ -28,8 +30,8 @@ WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 
 ENV PATH=/app/.venv/bin:$PATH \
-    HOME=/workspace \
-    TMPDIR=/workspace \
+    HOME=/tmp \
+    TMPDIR=/tmp \
     PYTHONSAFEPATH=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
