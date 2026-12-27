@@ -15,6 +15,17 @@ At start the worker waits for Temporal: it repeats a failed connection for up to
 
 The health endpoint is implemented in-process, requiring no shell or extra utilities in the distroless runtime. Readiness is not a guarantee that an individual workflow has completed. SIGINT/SIGTERM shut down a running worker through the SDK. Pre-start validation failures propagate directly rather than waiting on a shutdown event that the SDK cannot signal.
 
+## What a failure shows
+
+The message of an exception can quote a password or a token, so `failures.py` keeps it inside the worker. `main` turns this on for every worker it starts.
+
+- **In Temporal,** a failed activity, workflow, query or update shows a fixed text, the error's type and the types of its causes. There is no message, stack trace or detail. Retries work as before: the type name still matches `non_retryable_error_types`, and `non_retryable` and the retry delay are kept. An `ApplicationError` whose `type` is not a plain name appears as `ApplicationError`.
+- **In the worker's log,** a logged exception shows its type and the file, line and function of each call, without the message and the source lines. This holds for every logger in the process.
+
+To find the cause of a failure, look up the workflow ID in the log.
+
+What this does not cover: text that code logs itself (`logger.warning(f"... {error}")`; pass the exception as an argument instead, then only its type is logged), inputs, results and heartbeats, and the error that ends the whole worker process, such as a wrong setting or an unreachable Temporal, which is printed in full.
+
 ## Workflow determinism
 
 Network/LLM operations belong in Temporal activities, not workflow code. All workflows (`AgentWorkflow`, `CIPipelineWorkflow`, `PMStandupWorkflow`) execute inside the Temporal deterministic sandbox (`sandboxed=True`) and are verified against committed JSON history fixtures in `apps/core/tests/unit/fixtures/` via `temporalio.worker.Replayer`. After an intentional workflow change, refresh the histories with `make replay-fixtures` (generator: `apps/core/tests/regenerate_replay_fixtures.py`) and review the JSON diff; the fixtures include an `update_status` signal-path history so the command sequence around signal handling is replay-checked. Replay proves command compatibility only; the handler's status validation is covered by direct unit tests. Integration verification should execute an actual SDK workflow against the deployed worker rather than treating an API placeholder response as proof of Temporal execution.

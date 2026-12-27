@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,6 +22,14 @@ def _no_temporal_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's own Temporal certificate out of the tests."""
     for name in (CA_FILE, CERT_FILE, KEY_FILE):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_log_records() -> Iterator[None]:
+    """Undo what the worker's ``main`` changes for the whole process."""
+    factory = logging.getLogRecordFactory()
+    yield
+    logging.setLogRecordFactory(factory)
 
 
 @pytest.fixture

@@ -23,6 +23,10 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.client import Client
     from temporalio.worker import Worker
 
+    from orchestrator.failures import (
+        WITHHOLDING_DATA_CONVERTER,
+        withhold_failures_from_log,
+    )
     from orchestrator.schema_gate import schema_at_head
     from temporal_access import tls_from_environment
 
@@ -53,9 +57,7 @@ async def execute_block(job_input: JobInput) -> str:
         return "blockers_identified"
     else:
         raise ApplicationError(
-            f"Unknown workflow type: {job_input.workflow_type}",
-            type="ValueError",
-            non_retryable=True,
+            "Unknown workflow type", type="ValueError", non_retryable=True
         )
 
 
@@ -83,7 +85,8 @@ class AgentWorkflow:
 
 
 class WorkerSettings(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    # A refused address can hold a password, and the error ends up in the log.
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     temporal_url: str
     namespace: str = Field(default="default", min_length=1)
@@ -409,6 +412,7 @@ async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -
 
 
 async def main(settings: WorkerSettings | None = None) -> None:
+    withhold_failures_from_log()
     settings = settings or WorkerSettings.from_environment()
     tls = tls_from_environment(os.environ)
     if tls is None:
@@ -434,6 +438,7 @@ async def main(settings: WorkerSettings | None = None) -> None:
                     namespace=settings.namespace,
                     tls=tls or False,
                     connect_timeout=CONNECT_TCP_TIMEOUT,
+                    data_converter=WITHHOLDING_DATA_CONVERTER,
                 ),
                 settings.temporal_url,
             ),

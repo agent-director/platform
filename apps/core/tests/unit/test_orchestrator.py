@@ -18,6 +18,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 from typing_extensions import override
 
+from orchestrator.failures import WITHHOLDING_DATA_CONVERTER
 from orchestrator.temporal_worker import (
     AgentWorkflow,
     CIPipelineWorkflow,
@@ -97,7 +98,7 @@ async def test_agent_and_placeholder_workflows() -> None:
                 )
             cause = exc_info.value.cause
             assert cause is not None
-            assert "Unknown workflow type" in str(cause.__cause__)
+            assert str(cause.__cause__) == "ValueError: Unknown workflow type"
 
 
 def test_worker_settings_require_explicit_temporal_endpoint() -> None:
@@ -119,8 +120,9 @@ def test_worker_settings_require_explicit_temporal_endpoint() -> None:
     ],
 )
 def test_worker_settings_reject_invalid_temporal_endpoint(endpoint: str) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as error:
         WorkerSettings(temporal_url=endpoint)
+    assert endpoint not in str(error.value)
 
 
 def test_worker_settings_custom_environment() -> None:
@@ -381,6 +383,7 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
             namespace="custom-namespace",
             tls=False,
             connect_timeout=timedelta(seconds=5),
+            data_converter=WITHHOLDING_DATA_CONVERTER,
         )
         assert create_worker.call_args.kwargs["task_queue"] == "custom-queue"
         assert bind.call_args.kwargs["port"] == 8089
