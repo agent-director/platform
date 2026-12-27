@@ -59,6 +59,7 @@
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
+        "{workspaceRoot}/tools/contracts-codegen/**/*",
         "{workspaceRoot}/tools/toolkit-template/**/*",
         "releaseVersions"
       ]

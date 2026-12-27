@@ -73,11 +73,12 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 
 The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/core/`: Control-plane Python package (`agent-director-core`) containing `unified_api/`, `orchestrator/`, `director/`, `git_remote/`, `temporal_access/`, and co-located unit tests (`apps/core/tests/unit/`).
-- `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
+- `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`), and types generated from the API contracts (`apps/ui/src/contracts/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `libs/db/`: Canonical PostgreSQL data model (`agent-director-db`): models, forward-only Alembic revisions, the migration runner, the pre-migration backup, the YAML export and import, and the `director-db` CLI. Unit tests (`libs/db/tests/unit/`) run against a PostgreSQL 18 server that `mise` installs, or on macOS against one in a Docker container. See [Database Migrations](#database-migrations) and [`libs/db/README.md`](libs/db/README.md).
 - `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
+- `tools/contracts-codegen/`: The TypeScript type generator with its own TypeScript 5, run by `make contracts-export`.
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
@@ -452,7 +453,7 @@ Temporal workers are control-plane workloads, not the sandbox itself. Agent Subs
 The browser-facing API is described by the route manifest in `libs/contracts`, and the manifest comes before the handler. See [`libs/contracts/README.md`](libs/contracts/README.md#api-contracts) for the rules and [`docs/adr/007-contracts-first-api.md`](docs/adr/007-contracts-first-api.md) for the reasons.
 1. Define the request, query and response models in `libs/contracts/contracts/` and add a `Route` to `ROUTES` in `contracts/manifest.py` with `status="planned"`. The README lists the error statuses each kind of route must document.
 2. Add an example payload under `libs/contracts/openapi/examples/<domain>/` for each 2xx status that has a JSON body, and for an error whose text differs from the shared example in `examples/_errors/`. That file keeps the code of the shared example. An error with another code is a variant, `<operationId>.<status>.<variant>.json`. The export in the next step names any example that is missing.
-3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/`.
+3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/` and the generated files in `apps/ui/src/`, which [`apps/ui/README.md`](apps/ui/README.md#api-contracts) lists.
 4. Add an MSW handler in `apps/ui/src/mocks/`. Write its path as a double-quoted string literal, because `tests/unit/test_module_boundaries.py` finds handlers by reading the source.
 5. Implement the route in `apps/core` with the models from the manifest, then change the route's `status` to `"implemented"` and rerun `make contracts-export`.
 

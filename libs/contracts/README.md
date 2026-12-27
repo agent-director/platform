@@ -339,7 +339,7 @@ make contracts-export
 python -m contracts.export_api [--check]
 ```
 
-This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, and the index of the examples, `examples.index.json`, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest or a contract model, and commit the result.
+This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, and the index of the examples, `examples.index.json`, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest, a contract model or an example, and commit the result. It also writes the TypeScript files of the frontend, which [`apps/ui/README.md`](../../apps/ui/README.md#api-contracts) lists; the Python command alone does not.
 
 ### Examples
 

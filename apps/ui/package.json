@@ -9,7 +9,8 @@
     "start": "next start",
     "lint": "biome check --config-path biome.json src",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --test src/mocks/handlers.test.ts"
+    "test": "node --test \"src/**/*.test.ts\"",
+    "contracts:types": "node scripts/generate-contracts.mjs"
   },
   "dependencies": {
     "lucide-react": "1.89.0",

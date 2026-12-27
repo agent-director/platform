@@ -3,7 +3,7 @@
 ## Status
 Accepted
 
-This record covers the rules for the contracts and the toolchain. The contract rules are in use. The toolchain is decided but not built: the `tools/contracts-codegen` package, the merge script and the contract verification do not exist yet, and the mock handlers do not set `x-mock-scenario-key` yet. The toolchain and conformance sections are finalized when those parts are added.
+This record covers the rules for the contracts and the toolchain. The contract rules are in use. The type generator is in use too. The rest of the toolchain is decided but not built: the merge script and the contract verification do not exist yet, and the mock handlers do not set `x-mock-scenario-key` yet. The sections on those parts and on conformance are finalized when they are added.
 
 Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
 
@@ -35,9 +35,10 @@ Today these checks run:
 - `libs/contracts/tests/unit/test_manifest.py` checks the manifest's invariants: unique routes and operation ids, the error responses each kind of route must document, at least one known permission on a `human` route and none on a `public` route, the stated rules for slugs and project membership, and unique model names across the package.
 - `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
 - `libs/contracts/tests/unit/test_examples.py` validates every example payload against the model of its response.
+- `apps/ui/src/contracts/drift.test.ts` generates the TypeScript files again and compares them with the committed ones.
 - `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
 
-No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file and no generated TypeScript types exist yet.
+No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file exists yet.
 
 `POST /v1/chat/completions` stays out of the manifest and is listed in `LEGACY_UNMANIFESTED`. It streams its response, which an OpenAPI response model cannot describe.
 
@@ -110,12 +111,21 @@ The export reads `examples/`, never changes it, and writes `libs/contracts/opena
 ### Type generator
 `openapi-typescript` runs in its own workspace package, `tools/contracts-codegen`, with its own TypeScript 5.9.3. The generated file is committed and type-checks under TypeScript 7.
 
+`make contracts-export` exports the OpenAPI document and then runs `apps/ui/scripts/generate-contracts.mjs`, which writes four files to `apps/ui/src`:
+
+- `contracts/api.d.ts` is the generator's output, with the versions of the generator and its compiler in the header. `defaultNonNullable` is false, so a field with a default is optional.
+- `contracts/index.ts` has one alias for each model.
+- `contracts/routes.gen.ts` holds what the generator drops: the `x-` fields of each operation and the patterns of the path parameters.
+- `mocks/examples.gen.ts` holds the example bodies that `examples.index.json` lists. They are embedded because the frontend image is built from `apps/ui` alone.
+
+`platform-ui` does not depend on `tools/contracts-codegen`, so the frontend image build does not install it. TypeScript is also an optional peer dependency of Nx, which that build does install, and pnpm would give Nx the TypeScript 5 of the generator. The override `nx>typescript: "-"` in `pnpm-workspace.yaml` prevents this. Renovate keeps the compiler of the generator below version 6.
+
 The other two candidates fail with TypeScript 7:
 
 - `openapi-typescript` 7.13.0 next to TypeScript 7.0.2 has an unmet peer dependency (`^5.x`). With strict peer checks off, it crashes when imported.
 - `@hey-api/openapi-ts` 0.99.0 installs next to TypeScript 7.0.2, then crashes when imported.
 
-Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `@hey-api/openapi-ts` works with TypeScript 7 and would avoid the second compiler, but we do not pin a snapshot build. We will look again when either project releases a version that supports TypeScript 7.
+Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `@hey-api/openapi-ts` works with TypeScript 7 and would avoid the second compiler, but we do not pin a snapshot build. `openapi-typescript` is in maintenance mode, so its support for TypeScript 7 may never come. We will look again when either project releases a version that has it.
 
 ### Merging recordings
 `node --test` runs each test file in its own process, so each file writes its own fragment. A merge script turns the fragments into one contract file. Merging is required: the raw adapter output has request ids as descriptions, empty provider states, and volatile headers, and it does not verify.

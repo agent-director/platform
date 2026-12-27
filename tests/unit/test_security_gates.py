@@ -447,7 +447,7 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
 
 def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
     pnpm_ws = yaml.safe_load((ROOT / "pnpm-workspace.yaml").read_text())
-    assert pnpm_ws["packages"] == ["apps/ui"]
+    assert pnpm_ws["packages"] == ["apps/ui", "tools/contracts-codegen"]
     assert pnpm_ws["strictDepBuilds"] is True
     assert pnpm_ws["minimumReleaseAge"] == 2880
     assert pnpm_ws["allowBuilds"] == {"nx": False, "msw": False}
@@ -1158,7 +1158,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert biome_cfg["linter"]["rules"]["security"]["recommended"] is True
     ui_pkg = json.loads((ROOT / "apps/ui/package.json").read_text())
     assert ui_pkg["scripts"]["lint"] == "biome check --config-path biome.json src"
-    assert ui_pkg["scripts"]["test"] == "node --test src/mocks/handlers.test.ts"
+    assert ui_pkg["scripts"]["test"] == 'node --test "src/**/*.test.ts"'
 
     project_paths = {
         "contracts": "libs/contracts/project.json",
