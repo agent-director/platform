@@ -112,6 +112,11 @@ _BREAK_GLASS_USER_CONSTRAINT = (
     "the break-glass user cannot be changed, linked or added to a project"
 )
 
+_CATALOG_OWNER_CONSTRAINT = (
+    "the catalog and the credential list hold what belongs to the owner of the "
+    "installation; a record of another owner counts as missing"
+)
+
 _MODEL_CONTENT_CONSTRAINTS = (
     "each deployment credential must name an existing global credential (422)",
     (
@@ -127,6 +132,7 @@ _MODEL_CONTENT_CONSTRAINTS = (
         "cache_enabled false (422)"
     ),
     "extra_body nests at most 48 levels (422)",
+    "a deployment of the provider gemini or bedrock cannot have query_params (422)",
 )
 
 
@@ -735,6 +741,7 @@ ROUTES: tuple[Route, ...] = (
         summary="List the logical models",
         auth="human",
         permissions=(Permission.platform_catalog_view,),
+        constraints=(_CATALOG_OWNER_CONSTRAINT,),
         query=PageQuery,
         responses={200: LogicalModelList, **_errors(422)},
         status="planned",
@@ -750,6 +757,7 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.platform_catalog_manage,),
         constraints=(
             SLUG_CONSTRAINT,
+            _CATALOG_OWNER_CONSTRAINT,
             "the slug must not be in use by another logical model (409)",
             *_MODEL_CONTENT_CONSTRAINTS,
         ),
@@ -766,7 +774,7 @@ ROUTES: tuple[Route, ...] = (
         summary="Get a logical model",
         auth="human",
         permissions=(Permission.platform_catalog_view,),
-        constraints=(SLUG_CONSTRAINT,),
+        constraints=(SLUG_CONSTRAINT, _CATALOG_OWNER_CONSTRAINT),
         path_params=ModelSlugPath,
         responses={200: LogicalModelResource, **_errors(404, 422)},
         status="planned",
@@ -782,6 +790,7 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.platform_catalog_manage,),
         constraints=(
             SLUG_CONSTRAINT,
+            _CATALOG_OWNER_CONSTRAINT,
             "a slug never changes: definition.slug must equal the one in the path (422)",
             "expected_version must be the current version of the model (409)",
             (
@@ -806,6 +815,7 @@ ROUTES: tuple[Route, ...] = (
         permissions=(Permission.platform_catalog_manage,),
         constraints=(
             SLUG_CONSTRAINT,
+            _CATALOG_OWNER_CONSTRAINT,
             (
                 "a model cannot be deleted while an agent or a block uses it, another "
                 "model overrides it or a project is bound to it (409)"
@@ -824,7 +834,7 @@ ROUTES: tuple[Route, ...] = (
         summary="Get how far the gateway has taken over a logical model",
         auth="human",
         permissions=(Permission.platform_catalog_view,),
-        constraints=(SLUG_CONSTRAINT,),
+        constraints=(SLUG_CONSTRAINT, _CATALOG_OWNER_CONSTRAINT),
         path_params=ModelSlugPath,
         responses={200: ReconcileStatus, **_errors(404, 422)},
         status="planned",
@@ -850,6 +860,7 @@ ROUTES: tuple[Route, ...] = (
         summary="List the global credentials, without their secrets",
         auth="human",
         permissions=(Permission.platform_catalog_view,),
+        constraints=(_CATALOG_OWNER_CONSTRAINT,),
         query=PageQuery,
         responses={200: CredentialSummaryList, **_errors(422)},
         status="planned",
@@ -863,7 +874,13 @@ ROUTES: tuple[Route, ...] = (
         summary="List the logical models that a project is bound to",
         auth="human",
         permissions=(Permission.project_view, Permission.platform_catalog_manage),
-        constraints=(NON_MEMBER_CONSTRAINT,),
+        constraints=(
+            (
+                "the models belong to the owner of the project, which an import can "
+                "make another than the owner of the installation"
+            ),
+            NON_MEMBER_CONSTRAINT,
+        ),
         path_params=ProjectPath,
         query=PageQuery,
         responses={200: LogicalModelList, **_errors(404, 422)},
@@ -882,6 +899,10 @@ ROUTES: tuple[Route, ...] = (
             SLUG_CONSTRAINT,
             "a binding that exists already is returned unchanged (200)",
             "a model cannot be bound to an archived project (409)",
+            (
+                "the project must belong to the owner of the installation, as every "
+                "model of the catalog does (409)"
+            ),
             (
                 "a project cannot be bound to two models that override the same global "
                 "model (409)"

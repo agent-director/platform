@@ -7,6 +7,7 @@ from pydantic import BaseModel, ValidationError
 
 from contracts import catalog
 from contracts.catalog import (
+    REDACTED,
     CredentialSummary,
     CredentialType,
     LogicalModelCreate,
@@ -22,6 +23,7 @@ from contracts.conventions import format_validation_detail
 from contracts.definitions import (
     ENDPOINT_IP_HOST_PATTERN,
     ENDPOINT_URL_PATTERN,
+    AuthoredLogicalModel,
     DefinitionModel,
     LogicalModelDefinition,
     ModelDeployment,
@@ -308,7 +310,6 @@ GUARDED = {
     "params-without-a-url": create(deployment(query_params={"v": "SENTINEL"})),
     "id-as-slug": create(slug=MODEL),
     "id-as-credential": {**create(), "deployment_credentials": [CREDENTIAL]},
-    "key-as-credential": {**create(), "deployment_credentials": [FAKE_KEY]},
     "unknown-field": {**create(), "api_key": "SENTINEL"},
 }
 
@@ -348,12 +349,10 @@ def test_a_resource_round_trip() -> None:
 @pytest.mark.parametrize(
     "stored",
     [
-        resource(description=FAKE_KEY),
-        resource(deployment(extra_body={"note": FAKE_KEY})),
         resource(deployment(extra_body={"seed": 1}), deployment()),
         resource(deployment(extra_body={"stream": True})),
     ],
-    ids=["description", "extra-body", "mixed-chain", "reserved-key"],
+    ids=["mixed-chain", "reserved-key"],
 )
 def test_a_model_that_only_an_import_can_store_is_readable(
     stored: dict[str, Any],
@@ -364,8 +363,8 @@ def test_a_model_that_only_an_import_can_store_is_readable(
     )
     model = LogicalModelResource.model_validate(stored)
     assert isinstance(model.definition, LogicalModelDefinition)
-    dumped = model.model_dump(mode="json", exclude_unset=True)
-    assert dumped["definition"] == stored["definition"]
+    expected = LogicalModelDefinition.model_validate(stored["definition"])
+    assert model.definition.model_dump() == expected.model_dump()
     assert LogicalModelResource.model_validate_json(model.model_dump_json()) == model
 
 
@@ -390,12 +389,127 @@ def test_a_response_shows_no_stored_text_in_an_error() -> None:
         assert FAKE_KEY not in str(caught.value)
 
 
-def test_a_resource_takes_a_definition_object() -> None:
+SECRET_RULE = (
+    "the definition holds no text that looks like a credential, apart from a slug or a "
+    "host name"
+)
+PLACEHOLDER_RULE = (
+    "no value, key or URL path of the definition is [redacted] or a numbered form such "
+    "as [redacted 2], which a response shows in place of a credential: write the value "
+    "again"
+)
+SECRET_TEXT = {
+    "description": resource(description=FAKE_KEY),
+    "name": resource(name=f"A {FAKE_KEY}"),
+    "provider": resource(deployment(provider=FAKE_KEY)),
+    "upstream-model": resource(deployment(upstream_model=FAKE_KEY)),
+    "url-path": resource(deployment(api_base=f"https://example.com:8443/a/{FAKE_KEY}")),
+    "query-value": resource(
+        deployment(api_base="https://example.com", query_params={"v": FAKE_KEY})
+    ),
+    "body-value": resource(deployment(extra_body={"a": [{"note": FAKE_KEY}]})),
+    "body-key": resource(deployment(extra_body={"a": {FAKE_KEY: 1}})),
+}
+
+
+@pytest.mark.parametrize("stored", SECRET_TEXT.values(), ids=list(SECRET_TEXT))
+def test_stored_text_that_looks_like_a_credential_never_reaches_a_client(
+    stored: dict[str, Any],
+) -> None:
+    model = LogicalModelResource.model_validate(stored)
+    shown = LogicalModelList(items=[model], next_cursor=None).model_dump_json()
+    assert FAKE_KEY not in shown
+    assert shown.count(REDACTED) == 1
+    assert LogicalModelResource.model_validate_json(model.model_dump_json()) == model
+    # Sending the placeholder back would overwrite the stored value with it.
+    content = model.model_dump(include={"definition", "deployment_credentials"})
+    assert refused(LogicalModelUpdate, {**content, "expected_version": 1}) == (
+        "definition: Value error, " + PLACEHOLDER_RULE
+    )
+    # A request may not hold what a response would replace.
+    content = {key: stored[key] for key in ("definition", "deployment_credentials")}
+    assert refused(LogicalModelCreate, content) == (
+        "definition: Value error, " + SECRET_RULE
+    )
+
+
+def test_a_secret_key_of_a_query_parameter_is_refused_and_not_shown() -> None:
+    params = {"query_params": {FAKE_KEY: "1", FAKE_KEY + "b": "2"}}
+    stored = resource(deployment(api_base="https://example.com", **params))
+    model = LogicalModelResource.model_validate(stored)
+    (item,) = model.definition.deployments
+    # No entry disappears.
+    assert item.query_params == {"[redacted]": "1", "[redacted 2]": "2"}
+    for shown, rule in (
+        (params, SECRET_RULE),
+        ({"query_params": {"[redacted 2]": "2"}}, PLACEHOLDER_RULE),
+    ):
+        payload = create(deployment(api_base="https://example.com", **shown))
+        assert refused(LogicalModelCreate, payload).endswith(rule)
+
+
+def test_a_stored_placeholder_does_not_hide_a_redacted_key() -> None:
+    body = {FAKE_KEY: 1, "[redacted]": 2, "[redacted 2]": 3}
+    model = LogicalModelResource.model_validate(resource(deployment(extra_body=body)))
+    assert model.definition.deployments[0].extra_body == {
+        "[redacted 3]": 1,
+        "[redacted]": 2,
+        "[redacted 2]": 3,
+    }
+
+
+def test_a_text_may_mention_the_placeholder() -> None:
+    LogicalModelCreate.model_validate(create(description="Shows names as [redacted]."))
+
+
+def test_a_definition_object_of_a_file_is_read_without_its_envelope() -> None:
+    authored = AuthoredLogicalModel.model_validate(
+        {"schema_version": 1, **create()["definition"]}
+    )
+    model = LogicalModelResource.model_validate({**resource(), "definition": authored})
+    assert model.definition.slug == "a"
+
+
+def test_a_redacted_url_keeps_its_host() -> None:
+    host = "https://sk-platform-inference-gateway.models.svc"
+    for url, shown in (
+        (host, host),
+        (f"{host}/v1", f"{host}/v1"),
+        (f"{host}/{FAKE_KEY}", f"{host}/[redacted]"),
+    ):
+        model = LogicalModelResource.model_validate(resource(deployment(api_base=url)))
+        assert model.definition.deployments[0].api_base == shown
+        if shown == url:
+            LogicalModelUpdate.model_validate(
+                {**create(deployment(api_base=url)), "expected_version": 1}
+            )
+
+
+def test_a_slug_that_looks_like_a_key_still_names_its_model_and_credential() -> None:
+    slug = "sk-platform-inference-gateway"
+    credential = CredentialSummary.model_validate({**CREDENTIAL_SUMMARY, "slug": slug})
+    stored = {**resource(), "deployment_credentials": [credential.slug]}
+    model = LogicalModelResource.model_validate(stored)
+    content = model.model_dump(include={"definition", "deployment_credentials"})
+    update = LogicalModelUpdate.model_validate({**content, "expected_version": 1})
+    assert update.deployment_credentials == [slug]
+    named = LogicalModelResource.model_validate(resource(slug=slug))
+    assert named.definition.slug == slug
+    content = named.model_dump(include={"definition", "deployment_credentials"})
+    LogicalModelUpdate.model_validate({**content, "expected_version": 1})
+
+
+def test_a_resource_checks_a_definition_that_is_already_an_object() -> None:
     definition = LogicalModelDefinition.model_validate(create()["definition"])
     model = LogicalModelResource.model_validate(
         {**resource(), "definition": definition}
     )
-    assert model.definition is definition
+    assert model.definition.model_dump() == definition.model_dump()
+    (item,) = definition.deployments
+    item.api_base = "http://h"
+    for changed in (definition, {**create()["definition"], "deployments": [item]}):
+        detail = refused(LogicalModelResource, {**resource(), "definition": changed})
+        assert detail.startswith("definition.deployments.0.api_base: ")
 
 
 def test_a_resource_still_refuses_what_no_definition_holds() -> None:
@@ -410,7 +524,10 @@ def test_a_resource_still_refuses_what_no_definition_holds() -> None:
 def test_the_states_of_a_model() -> None:
     assert list(ReconcileState) == ["pending", "applied", "failed", "drifted"]
     for state in ReconcileState:
-        status = ReconcileStatus.model_validate({**STATUS, "state": state})
+        error = {"code": "internal", "deployment": None} if state == "failed" else None
+        status = ReconcileStatus.model_validate(
+            {**STATUS, "state": state, "applied_version": 1, "last_error": error}
+        )
         assert ReconcileStatus.model_validate_json(status.model_dump_json()) == status
 
 
@@ -418,13 +535,37 @@ def test_the_states_of_a_model() -> None:
     ("changes", "field"),
     [
         ({"gateway": "litellm"}, "gateway"),
-        ({"last_error": "x" * 501}, "last_error"),
+        ({"last_error": "the gateway answered 401"}, "last_error"),
+        ({"last_error": {"code": "401", "deployment": None}}, "last_error.code"),
+        ({"last_error": {"code": "internal", "deployment": -1}}, "last_error.deploy"),
+        ({"last_error": {"code": "internal", "message": "x"}}, "last_error.deploy"),
         ({"last_attempt_at": "2026-01-20T10:00:00"}, "last_attempt_at"),
     ],
 )
 def test_a_status_refuses(changes: dict[str, Any], field: str) -> None:
     detail = refused(ReconcileStatus, {**STATUS, **changes})
-    assert detail.startswith(f"{field}: ")
+    assert detail.startswith(field)
+
+
+NOT_APPLIED = "Value error, an applied model has its desired version applied"
+ERROR_RULE = "Value error, last_error is set exactly when the state is failed"
+INTERNAL = {"code": "internal", "deployment": 0}
+
+
+@pytest.mark.parametrize(
+    ("changes", "detail"),
+    [
+        ({"state": "applied"}, NOT_APPLIED),
+        ({"state": "applied", "desired_version": 2, "applied_version": 1}, NOT_APPLIED),
+        ({"state": "failed"}, ERROR_RULE),
+        ({"state": "pending", "last_error": INTERNAL}, ERROR_RULE),
+        ({"state": "drifted", "last_error": INTERNAL}, ERROR_RULE),
+    ],
+)
+def test_the_fields_of_a_status_follow_its_state(
+    changes: dict[str, Any], detail: str
+) -> None:
+    assert refused(ReconcileStatus, {**STATUS, **changes}) == detail
 
 
 CREDENTIAL_SUMMARY: dict[str, Any] = {
@@ -485,7 +626,7 @@ def test_the_operations_state_the_rules_of_a_model() -> None:
         paths["/api/catalog/models"]["post"],
         paths["/api/catalog/models/{slug}"]["put"],
     ):
-        assert operation["x-constraints"][-3:] == [
+        assert operation["x-constraints"][-5:] == [
             (
                 "deployment_credentials holds one entry for each deployment, in the "
                 "same order"
@@ -498,6 +639,8 @@ def test_the_operations_state_the_rules_of_a_model() -> None:
                 "extra_body must not set fallbacks, messages, model, store, stream, "
                 "stream_options, user, in any mix of case"
             ),
+            SECRET_RULE,
+            PLACEHOLDER_RULE,
         ]
 
 

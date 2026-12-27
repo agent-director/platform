@@ -1051,7 +1051,9 @@
         "x-constraints": [
           "deployment_credentials holds one entry for each deployment, in the same order",
           "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
-          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case"
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "the definition holds no text that looks like a credential, apart from a slug or a host name",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again"
         ]
       },
       "LogicalModelDefinition": {
@@ -1147,7 +1149,7 @@
           },
           "definition": {
             "$ref": "#/components/schemas/LogicalModelDefinition",
-            "description": "The model and its deployments. An imported model can have deployments with different settings, which a request cannot; the gateway does not take such a model over."
+            "description": "The model and its deployments. An imported model can have deployments with different settings, which a request cannot; the gateway does not take such a model over. Stored text that looks like a credential shows as `[redacted]`, or `[redacted 2]` and so on for further keys of one object."
           },
           "deployment_credentials": {
             "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.",
@@ -1242,7 +1244,9 @@
         "x-constraints": [
           "deployment_credentials holds one entry for each deployment, in the same order",
           "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
-          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case"
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "the definition holds no text that looks like a credential, apart from a slug or a host name",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again"
         ]
       },
       "MeResponse": {
@@ -1994,6 +1998,48 @@
         "title": "QuotaHeadroomList",
         "type": "object"
       },
+      "ReconcileError": {
+        "additionalProperties": false,
+        "description": "Why a logical model could not be applied.\n\nIt has no text, because the answer of a gateway or a provider can repeat a key.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ReconcileErrorCode"
+          },
+          "deployment": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The place in `definition.deployments`, from 0, of the deployment that caused it; null if it was not a single one.",
+            "title": "Deployment"
+          }
+        },
+        "required": [
+          "code",
+          "deployment"
+        ],
+        "title": "ReconcileError",
+        "type": "object"
+      },
+      "ReconcileErrorCode": {
+        "description": "The reason a logical model could not be applied to the gateway.\n\n`credential_unavailable`: the gateway does not have the secret of a credential.\n`endpoint_not_allowed`: the configuration of the platform does not allow the\nhost of a deployment for its provider or its credential, or the deployment has no\n`api_base` and its provider no default host. `settings_not_allowed`:\nan imported model breaks a rule for `extra_body`, `cache_enabled` or\n`query_params` that a request would have met. `gateway_unreachable`: the gateway\ndid not answer. `gateway_refused`: the gateway refused the change.\n`gateway_restart_required`: the gateway takes the change over only after a\nrestart. `internal`: any other reason; the log of the platform has it.",
+        "enum": [
+          "credential_unavailable",
+          "endpoint_not_allowed",
+          "settings_not_allowed",
+          "gateway_unreachable",
+          "gateway_refused",
+          "gateway_restart_required",
+          "internal"
+        ],
+        "title": "ReconcileErrorCode",
+        "type": "string"
+      },
       "ReconcileRunResponse": {
         "additionalProperties": false,
         "description": "The answer to a request to compare the gateway with the catalog.",
@@ -2041,7 +2087,7 @@
                 "type": "null"
               }
             ],
-            "description": "The version that the gateway last took over; null if there is none.",
+            "description": "The version that the gateway last took over; null if there is none. It equals `desired_version` when the state is `applied`.",
             "title": "Applied Version"
           },
           "desired_version": {
@@ -2070,15 +2116,13 @@
           "last_error": {
             "anyOf": [
               {
-                "maxLength": 500,
-                "type": "string"
+                "$ref": "#/components/schemas/ReconcileError"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Why the last attempt failed; null if it did not. It holds no response of the gateway or a provider, and no key.",
-            "title": "Last Error"
+            "description": "Set exactly when the state is `failed`."
           },
           "state": {
             "$ref": "#/components/schemas/ReconcileState"
@@ -3746,7 +3790,9 @@
           "catalog"
         ],
         "x-auth": "human",
-        "x-constraints": [],
+        "x-constraints": [
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
         "x-permissions": [
           "platform.catalog.view"
         ],
@@ -3856,15 +3902,19 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
           "the slug must not be in use by another logical model (409)",
           "each deployment credential must name an existing global credential (422)",
           "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
           "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
           "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
           "extra_body nests at most 48 levels (422)",
+          "a deployment of the provider gemini or bedrock cannot have query_params (422)",
           "deployment_credentials holds one entry for each deployment, in the same order",
           "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
-          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case"
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "the definition holds no text that looks like a credential, apart from a slug or a host name",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again"
         ],
         "x-permissions": [
           "platform.catalog.manage"
@@ -3969,6 +4019,7 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
           "a model cannot be deleted while an agent or a block uses it, another model overrides it or a project is bound to it (409)"
         ],
         "x-permissions": [
@@ -4058,7 +4109,8 @@
         ],
         "x-auth": "human",
         "x-constraints": [
-          "a slug must not have the form of a platform id"
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
         ],
         "x-permissions": [
           "platform.catalog.view"
@@ -4188,6 +4240,7 @@
         "x-auth": "human",
         "x-constraints": [
           "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
           "a slug never changes: definition.slug must equal the one in the path (422)",
           "expected_version must be the current version of the model (409)",
           "the name of a model that overrides another model, or that another model overrides, cannot be changed (409)",
@@ -4196,9 +4249,12 @@
           "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
           "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
           "extra_body nests at most 48 levels (422)",
+          "a deployment of the provider gemini or bedrock cannot have query_params (422)",
           "deployment_credentials holds one entry for each deployment, in the same order",
           "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
-          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case"
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "the definition holds no text that looks like a credential, apart from a slug or a host name",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again"
         ],
         "x-permissions": [
           "platform.catalog.manage"
@@ -4471,7 +4527,8 @@
         ],
         "x-auth": "human",
         "x-constraints": [
-          "a slug must not have the form of a platform id"
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
         ],
         "x-permissions": [
           "platform.catalog.view"
@@ -4633,7 +4690,9 @@
           "catalog"
         ],
         "x-auth": "human",
-        "x-constraints": [],
+        "x-constraints": [
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
         "x-permissions": [
           "platform.catalog.view"
         ],
@@ -6265,6 +6324,7 @@
         ],
         "x-auth": "human",
         "x-constraints": [
+          "the models belong to the owner of the project, which an import can make another than the owner of the installation",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],
         "x-permissions": [
@@ -6493,6 +6553,7 @@
           "a slug must not have the form of a platform id",
           "a binding that exists already is returned unchanged (200)",
           "a model cannot be bound to an archived project (409)",
+          "the project must belong to the owner of the installation, as every model of the catalog does (409)",
           "a project cannot be bound to two models that override the same global model (409)",
           "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
         ],

@@ -6,7 +6,9 @@ Credentials appear here by slug only; no secret crosses the API.
 """
 
 import json
+import re
 from enum import StrEnum
+from itertools import chain, count
 from typing import Annotated, Any, ClassVar, Literal, Self
 
 from pydantic import (
@@ -17,7 +19,6 @@ from pydantic import (
     Field,
     ValidatorFunctionWrapHandler,
     WrapValidator,
-    field_validator,
     model_validator,
 )
 
@@ -53,6 +54,24 @@ _RESERVED_RULE = (
     "extra_body must not set "
     + ", ".join(sorted(RESERVED_EXTRA_BODY_KEYS))
     + ", in any mix of case"
+)
+
+REDACTED = "[redacted]"
+"""Stands in a response for stored text that looks like a credential.
+
+Further keys of one object show as `[redacted 2]` and so on.
+"""
+
+_PLACEHOLDER = re.compile(r"\[redacted(?: [0-9]+)?\]")
+
+_SECRET_RULE = (
+    "the definition holds no text that looks like a credential, apart from a slug or "
+    "a host name"
+)
+_REDACTED_RULE = (
+    f"no value, key or URL path of the definition is {REDACTED} or a numbered form "
+    "such as [redacted 2], which a response shows in place of a credential: write the "
+    "value again"
 )
 
 
@@ -92,28 +111,108 @@ def _check_uniform(definition: LogicalModelDefinition) -> LogicalModelDefinition
     return definition
 
 
-_SubmittedDefinition = Annotated[
-    LogicalModelDefinition,
-    AfterValidator(_check_reserved_keys),
-    AfterValidator(_check_uniform),
-]
-
-
 class _StoredDefinition(LogicalModelDefinition):
-    """A definition as the database holds it, without the scan for credentials."""
+    """A definition without the scan for credentials, which `_shown` replaces."""
 
     __value_scan__: ClassVar[bool] = False
 
 
-def _read_stored(value: Any, _: ValidatorFunctionWrapHandler) -> LogicalModelDefinition:
+def _checked(value: Any) -> dict[str, Any]:
     if isinstance(value, LogicalModelDefinition):
+        value = value.model_dump(include=set(LogicalModelDefinition.model_fields))
+    # The dump also turns a deployment that is already a model into plain data, so
+    # that it is checked when the result is validated again, and not trusted.
+    return _StoredDefinition.model_validate(value).model_dump()
+
+
+def _looks_secret(text: str) -> bool:
+    try:
+        scan_secret_values(text)
+    except ValueError:
+        return True
+    return False
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, str):
+        return REDACTED if _looks_secret(value) else value
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if not isinstance(value, dict):
         return value
-    return _StoredDefinition.model_validate(value)
+    shown: dict[str, Any] = {}
+    # Each key stays an entry of its own, also next to a stored placeholder.
+    numbered = (f"[redacted {number}]" for number in count(2))
+    free = (name for name in chain([REDACTED], numbered) if name not in value)
+    for key, item in value.items():
+        if _looks_secret(key):
+            key = next(free)
+        shown[key] = _redact(item)
+    return shown
 
 
-# An import can store text that the scan of a request would refuse. One such model
-# must not make the whole list unreadable.
+def _split_url(url: str) -> tuple[str, str]:
+    scheme, _, rest = url.partition("://")
+    host, _, path = rest.partition("/")
+    return f"{scheme}://{host}/", path
+
+
+def _shown(definition: dict[str, Any]) -> dict[str, Any]:
+    """Replace text that looks like a credential.
+
+    The slug and the host of an endpoint stay: both are names, and the model is of
+    no use without them.
+    """
+    shown = {**_redact(definition), "slug": definition["slug"]}
+    for item, deployment in zip(
+        shown["deployments"], definition["deployments"], strict=True
+    ):
+        url = deployment["api_base"]
+        if url is not None:
+            host, path = _split_url(url)
+            item["api_base"] = host + REDACTED if _looks_secret(path) else url
+    return shown
+
+
+def _holds_placeholder(value: Any) -> bool:
+    if isinstance(value, str):
+        return _PLACEHOLDER.fullmatch(value) is not None
+    if isinstance(value, dict):
+        return any(map(_holds_placeholder, [*value, *value.values()]))
+    return isinstance(value, list) and any(map(_holds_placeholder, value))
+
+
+def _read_stored(value: Any, _: ValidatorFunctionWrapHandler) -> LogicalModelDefinition:
+    return _StoredDefinition.model_validate(_shown(_checked(value)))
+
+
+def _read_submitted(
+    value: Any, _: ValidatorFunctionWrapHandler
+) -> LogicalModelDefinition:
+    # Refusing exactly what a response would replace keeps a model that was read
+    # without a placeholder editable.
+    definition = _checked(value)
+    if _shown(definition) != definition:
+        raise ValueError(_SECRET_RULE)
+    paths = [
+        _split_url(deployment["api_base"])[1]
+        for deployment in definition["deployments"]
+        if deployment["api_base"] is not None
+    ]
+    if _holds_placeholder([definition, paths]):
+        raise ValueError(_REDACTED_RULE)
+    return _StoredDefinition.model_validate(definition)
+
+
+# An import can store text that a request may not hold. One such model must not make
+# the whole list unreadable, and the text must not reach a client.
 _ReadDefinition = Annotated[LogicalModelDefinition, WrapValidator(_read_stored)]
+_SubmittedDefinition = Annotated[
+    LogicalModelDefinition,
+    WrapValidator(_read_submitted),
+    AfterValidator(_check_reserved_keys),
+    AfterValidator(_check_uniform),
+]
 
 
 def _check_alignment(
@@ -135,7 +234,13 @@ class LogicalModelWriteBase(BaseModel):
         extra="forbid",
         hide_input_in_errors=True,
         json_schema_extra={
-            "x-constraints": [_ALIGNMENT_RULE, _UNIFORM_RULE, _RESERVED_RULE]
+            "x-constraints": [
+                _ALIGNMENT_RULE,
+                _UNIFORM_RULE,
+                _RESERVED_RULE,
+                _SECRET_RULE,
+                _REDACTED_RULE,
+            ]
         },
     )
 
@@ -152,15 +257,6 @@ class LogicalModelWriteBase(BaseModel):
             "`definition.deployments`; null for a deployment without one."
         )
     )
-
-    @field_validator("deployment_credentials")
-    @classmethod
-    def _scan_credentials(
-        cls, value: list[CredentialRef | None]
-    ) -> list[CredentialRef | None]:
-        # Some keys have the form of a slug.
-        scan_secret_values(value)
-        return value
 
     @model_validator(mode="after")
     def _align_credentials(self) -> Self:
@@ -214,6 +310,47 @@ class ReconcileState(StrEnum):
     drifted = "drifted"
 
 
+class ReconcileErrorCode(StrEnum):
+    """The reason a logical model could not be applied to the gateway.
+
+    `credential_unavailable`: the gateway does not have the secret of a credential.
+    `endpoint_not_allowed`: the configuration of the platform does not allow the
+    host of a deployment for its provider or its credential, or the deployment has no
+    `api_base` and its provider no default host. `settings_not_allowed`:
+    an imported model breaks a rule for `extra_body`, `cache_enabled` or
+    `query_params` that a request would have met. `gateway_unreachable`: the gateway
+    did not answer. `gateway_refused`: the gateway refused the change.
+    `gateway_restart_required`: the gateway takes the change over only after a
+    restart. `internal`: any other reason; the log of the platform has it.
+    """
+
+    credential_unavailable = "credential_unavailable"
+    endpoint_not_allowed = "endpoint_not_allowed"
+    settings_not_allowed = "settings_not_allowed"
+    gateway_unreachable = "gateway_unreachable"
+    gateway_refused = "gateway_refused"
+    gateway_restart_required = "gateway_restart_required"
+    internal = "internal"
+
+
+class ReconcileError(BaseModel):
+    """Why a logical model could not be applied.
+
+    It has no text, because the answer of a gateway or a provider can repeat a key.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: ReconcileErrorCode
+    deployment: int | None = Field(
+        ge=0,
+        description=(
+            "The place in `definition.deployments`, from 0, of the deployment that "
+            "caused it; null if it was not a single one."
+        ),
+    )
+
+
 class ReconcileStatus(BaseModel):
     """How far the gateway has taken over a logical model."""
 
@@ -224,19 +361,27 @@ class ReconcileStatus(BaseModel):
     desired_version: int = Field(description="The version of the model in the catalog.")
     applied_version: int | None = Field(
         description=(
-            "The version that the gateway last took over; null if there is none."
+            "The version that the gateway last took over; null if there is none. It "
+            "equals `desired_version` when the state is `applied`."
         ),
     )
     last_attempt_at: AwareDatetime | None = Field(
         description="When the platform last tried to apply the model; null if never."
     )
-    last_error: str | None = Field(
-        max_length=500,
-        description=(
-            "Why the last attempt failed; null if it did not. It holds no response "
-            "of the gateway or a provider, and no key."
-        ),
+    last_error: ReconcileError | None = Field(
+        description="Set exactly when the state is `failed`."
     )
+
+    @model_validator(mode="after")
+    def _check_state(self) -> Self:
+        if (
+            self.state == ReconcileState.applied
+            and self.applied_version != self.desired_version
+        ):
+            raise ValueError("an applied model has its desired version applied")
+        if (self.last_error is not None) != (self.state == ReconcileState.failed):
+            raise ValueError("last_error is set exactly when the state is failed")
+        return self
 
 
 class ReconcileRunResponse(BaseModel):
@@ -280,7 +425,8 @@ class LogicalModelResource(BaseModel):
         description=(
             "The model and its deployments. An imported model can have deployments "
             "with different settings, which a request cannot; the gateway does not "
-            "take such a model over."
+            "take such a model over. Stored text that looks like a credential shows as "
+            f"`{REDACTED}`, or `[redacted 2]` and so on for further keys of one object."
         )
     )
     deployment_credentials: list[CredentialRef | None] = Field(

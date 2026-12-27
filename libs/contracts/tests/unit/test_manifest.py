@@ -959,6 +959,10 @@ def test_the_usage_routes_are_exactly_these() -> None:
 # Everyone sees the catalog; only admins and operators change it.
 CATALOG_VIEW = ("platform.catalog.view",)
 CATALOG_MANAGE = ("platform.catalog.manage",)
+CATALOG_OWNER = (
+    "the catalog and the credential list hold what belongs to the owner of the "
+    "installation; a record of another owner counts as missing"
+)
 MODEL_CONTENT = (
     "each deployment credential must name an existing global credential (422)",
     (
@@ -974,13 +978,20 @@ MODEL_CONTENT = (
         "cache_enabled false (422)"
     ),
     "extra_body nests at most 48 levels (422)",
+    "a deployment of the provider gemini or bedrock cannot have query_params (422)",
 )
 MODEL = "/api/catalog/models/{slug}"
 PROJECT_MODELS = "/api/projects/{project_id}/models"
 CATALOG_ROUTES: dict[
     str, tuple[str, str, tuple[str, ...], set[int], tuple[str, ...]]
 ] = {
-    "listModels": ("GET", "/api/catalog/models", CATALOG_VIEW, {200, 422}, ()),
+    "listModels": (
+        "GET",
+        "/api/catalog/models",
+        CATALOG_VIEW,
+        {200, 422},
+        (CATALOG_OWNER,),
+    ),
     "createModel": (
         "POST",
         "/api/catalog/models",
@@ -988,11 +999,18 @@ CATALOG_ROUTES: dict[
         {201, 400, 409, 422},
         (
             SLUG_CONSTRAINT,
+            CATALOG_OWNER,
             "the slug must not be in use by another logical model (409)",
             *MODEL_CONTENT,
         ),
     ),
-    "getModel": ("GET", MODEL, CATALOG_VIEW, {200, 404, 422}, (SLUG_CONSTRAINT,)),
+    "getModel": (
+        "GET",
+        MODEL,
+        CATALOG_VIEW,
+        {200, 404, 422},
+        (SLUG_CONSTRAINT, CATALOG_OWNER),
+    ),
     "updateModel": (
         "PUT",
         MODEL,
@@ -1000,6 +1018,7 @@ CATALOG_ROUTES: dict[
         {200, 400, 404, 409, 422},
         (
             SLUG_CONSTRAINT,
+            CATALOG_OWNER,
             "a slug never changes: definition.slug must equal the one in the path (422)",
             "expected_version must be the current version of the model (409)",
             (
@@ -1016,6 +1035,7 @@ CATALOG_ROUTES: dict[
         {204, 404, 409, 422},
         (
             SLUG_CONSTRAINT,
+            CATALOG_OWNER,
             (
                 "a model cannot be deleted while an agent or a block uses it, another "
                 "model overrides it or a project is bound to it (409)"
@@ -1027,16 +1047,28 @@ CATALOG_ROUTES: dict[
         MODEL + "/status",
         CATALOG_VIEW,
         {200, 404, 422},
-        (SLUG_CONSTRAINT,),
+        (SLUG_CONSTRAINT, CATALOG_OWNER),
     ),
     "reconcileModels": ("POST", "/api/catalog/reconcile", CATALOG_MANAGE, {202}, ()),
-    "listCredentials": ("GET", "/api/credentials", CATALOG_VIEW, {200, 422}, ()),
+    "listCredentials": (
+        "GET",
+        "/api/credentials",
+        CATALOG_VIEW,
+        {200, 422},
+        (CATALOG_OWNER,),
+    ),
     "listProjectModels": (
         "GET",
         PROJECT_MODELS,
         ("project.view", "platform.catalog.manage"),
         {200, 404, 422},
-        (NON_MEMBER_CONSTRAINT,),
+        (
+            (
+                "the models belong to the owner of the project, which an import can "
+                "make another than the owner of the installation"
+            ),
+            NON_MEMBER_CONSTRAINT,
+        ),
     ),
     "bindProjectModel": (
         "PUT",
@@ -1047,6 +1079,10 @@ CATALOG_ROUTES: dict[
             SLUG_CONSTRAINT,
             "a binding that exists already is returned unchanged (200)",
             "a model cannot be bound to an archived project (409)",
+            (
+                "the project must belong to the owner of the installation, as every "
+                "model of the catalog does (409)"
+            ),
             (
                 "a project cannot be bound to two models that override the same global "
                 "model (409)"

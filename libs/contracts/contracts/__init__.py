@@ -27,6 +27,7 @@ from contracts.admin_jobs import (
     Sha256Hex,
 )
 from contracts.catalog import (
+    REDACTED,
     RESERVED_EXTRA_BODY_KEYS,
     CredentialRef,
     CredentialSummary,
@@ -39,6 +40,8 @@ from contracts.catalog import (
     LogicalModelWriteBase,
     ProjectModelBinding,
     ProjectModelPath,
+    ReconcileError,
+    ReconcileErrorCode,
     ReconcileRunResponse,
     ReconcileState,
     ReconcileStatus,
@@ -220,6 +223,7 @@ __all__ = [
     "PLATFORM_ROLE_RANK",
     "PROJECT_ROLE_PERMISSIONS",
     "PROJECT_ROLE_RANK",
+    "REDACTED",
     "RESERVED_EXTRA_BODY_KEYS",
     "ROUTES",
     "SLUG_CONSTRAINT",
@@ -324,6 +328,8 @@ __all__ = [
     "ProjectUsageQuery",
     "QuotaHeadroom",
     "QuotaHeadroomList",
+    "ReconcileError",
+    "ReconcileErrorCode",
     "ReconcileRunResponse",
     "ReconcileState",
     "ReconcileStatus",
