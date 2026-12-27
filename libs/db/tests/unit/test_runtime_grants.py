@@ -973,7 +973,7 @@ _PUBLIC_CASES = [
     (
         [_PROCEDURE, "GRANT EXECUTE ON PROCEDURE public.access_p(int) TO PUBLIC"],
         runtime_grants.FUNCTIONS,
-        ["REVOKE EXECUTE ON ROUTINE public.access_p(IN a integer) FROM PUBLIC"],
+        ["REVOKE EXECUTE ON ROUTINE public.access_p(IN integer) FROM PUBLIC"],
     ),
     (
         [_FUNCTION, "GRANT EXECUTE ON FUNCTION public.access_f() TO PUBLIC"],
@@ -1023,7 +1023,7 @@ _PUBLIC_CASES = [
                     "GRANT EXECUTE ON PROCEDURE public.access_p(int) TO {role}",
                 ],
                 runtime_grants.FUNCTIONS,
-                ["REVOKE EXECUTE ON ROUTINE public.access_p(IN a integer) FROM {role}"],
+                ["REVOKE EXECUTE ON ROUTINE public.access_p(IN integer) FROM {role}"],
             ),
             (
                 [_MATVIEW, "GRANT SELECT ON public.access_m TO {role}"],
@@ -1846,7 +1846,7 @@ def test_names_with_a_percent_sign_are_printed_as_they_are(migrated_db: DbEnv) -
             "GRANT EXECUTE ON PROCEDURE public.access_po(int) TO {role}",
             (
                 "REVOKE EXECUTE ON ROUTINE "
-                "public.access_po(IN a integer, OUT b integer) FROM {role}"
+                "public.access_po(IN integer, OUT integer) FROM {role}"
             ),
         ),
     ],
@@ -2549,20 +2549,56 @@ def test_a_signature_is_printed_without_the_search_path(migrated_db: DbEnv) -> N
         f"GRANT EXECUTE ON FUNCTION public.access_ov(public.dup) TO {WORKER}",
         f"GRANT EXECUTE ON FUNCTION public.access_ov(ov.dup) TO {WORKER}",
     )
-    engine = create_sync(migrated_db.owner)
-    try:
-        with engine.connect() as connection:
-            before = connection.execute(text("SHOW search_path")).scalar_one()
-            printed = runtime_grants.repair_statements(connection)
-            after = connection.execute(text("SHOW search_path")).scalar_one()
-    finally:
-        engine.dispose()
 
-    assert after == before
-    assert printed == [
+    assert _repair(migrated_db) == [
         f"REVOKE EXECUTE ON ROUTINE public.access_ov(ov.dup) FROM {WORKER}",
         f"REVOKE EXECUTE ON ROUTINE public.access_ov(public.dup) FROM {WORKER}",
     ]
+
+
+def test_the_check_leaves_the_search_path_of_its_caller_alone(
+    migrated_db: DbEnv,
+) -> None:
+    """A value that the caller set for one transaction still ends with it."""
+    engine = create_sync(migrated_db.owner)
+    show = text("SHOW search_path")
+    try:
+        with engine.connect() as connection:
+            before = connection.execute(show).scalar_one()
+            connection.commit()
+            connection.execute(text("SET LOCAL search_path = pg_catalog, public"))
+
+            runtime_grants.repair_statements(connection)
+
+            assert connection.execute(show).scalar_one() == "pg_catalog, public"
+            connection.commit()
+            assert connection.execute(show).scalar_one() == before
+    finally:
+        engine.dispose()
+
+
+def test_a_procedure_that_differs_from_another_in_an_out_argument_is_named_exactly(
+    migrated_db: DbEnv,
+) -> None:
+    _owner_executes(
+        migrated_db,
+        "CREATE PROCEDURE public.access_q(a int, b int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE public.access_q(a int, OUT b int) LANGUAGE sql AS 'SELECT 1'",
+        "REVOKE EXECUTE ON PROCEDURE public.access_q(IN int, IN int) FROM PUBLIC",
+        "REVOKE EXECUTE ON PROCEDURE public.access_q(IN int, OUT int) FROM PUBLIC",
+        f"GRANT EXECUTE ON PROCEDURE public.access_q(IN int, OUT int) TO {WORKER}",
+    )
+    printed = _repair(migrated_db)
+    assert printed == [
+        (
+            "REVOKE EXECUTE ON ROUTINE public.access_q(IN integer, OUT integer) "
+            f"FROM {WORKER}"
+        )
+    ]
+
+    _owner_executes(migrated_db, *printed)
+
+    assert _gaps(migrated_db) == []
 
 
 def test_a_revision_applied_over_a_healthy_role_keeps_passing(

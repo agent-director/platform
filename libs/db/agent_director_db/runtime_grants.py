@@ -99,15 +99,12 @@ printable and unprintable objects: the error names the role and the kind, and
 the rest is removed by a superuser or by the role that owns or granted it.
 """
 
-import contextlib
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
-from typing import Any
 
 from sqlalchemy import Connection, text
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.exc import DBAPIError
 
 from agent_director_db.migrations import helpers
 
@@ -464,12 +461,12 @@ _COLUMNS = text(
     + _NOT_AN_EXTENSION_MEMBER.format(catalog="pg_class", alias="c")
 )
 
+# The signature spells out the schema of every type outside ``pg_catalog``, so the
+# statement names the same routine whatever the ``search_path`` of whoever runs it.
 _FUNCTIONS = text(
     f"""
     SELECT quote_ident(n.nspname) || '.' || quote_ident(p.proname)
-             || '(' || CASE WHEN p.prokind = 'p'
-                  THEN pg_get_function_identity_arguments(p.oid)
-                  ELSE oidvectortypes(p.proargtypes) END || ')' AS signature,
+             || '(' || coalesce(args.list, '') || ')' AS signature,
            p.proowner {_OWNED_BY_THE_OWNER} AS owned,
            (EXISTS (
              SELECT 1 FROM pg_constraint AS k
@@ -485,6 +482,22 @@ _FUNCTIONS = text(
            acl.own, acl.own_option, acl.other, acl.other_option
     FROM pg_proc AS p
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
+    CROSS JOIN LATERAL (
+      SELECT string_agg(
+        CASE WHEN p.prokind <> 'p' THEN ''
+             WHEN p.proargmodes[a.n] = 'o' THEN 'OUT '
+             WHEN p.proargmodes[a.n] = 'b' THEN 'INOUT '
+             WHEN p.proargmodes[a.n] = 'v' THEN 'VARIADIC '
+             ELSE 'IN ' END
+        || CASE WHEN s.nspname = 'pg_catalog' THEN format_type(t.oid, NULL)
+                ELSE quote_ident(s.nspname) || '.' || quote_ident(t.typname) END,
+        ', ' ORDER BY a.n) AS list
+      FROM unnest(coalesce(
+        CASE WHEN p.prokind = 'p' THEN p.proallargtypes END, p.proargtypes::oid[]
+      )) WITH ORDINALITY AS a(type, n)
+      JOIN pg_type AS t ON t.oid = a.type
+      JOIN pg_namespace AS s ON s.oid = t.typnamespace
+    ) AS args
     CROSS JOIN LATERAL (
       SELECT {_by_grantor("a.privilege_type")}
       FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
@@ -824,25 +837,10 @@ def _column_gaps(
             found.add(kind, ("column", table), statements if owned else [])
 
 
-def _function_rows(conn: Connection, role: _Role) -> list[tuple[Any, ...]]:
-    """The routines with an empty ``search_path``, so that every type outside
-    ``pg_catalog`` is printed qualified and the statement does not depend on the
-    ``search_path`` of whoever runs it. The old value is restored."""
-    previous = conn.execute(text("SELECT current_setting('search_path')")).scalar_one()
-    conn.execute(text("SELECT set_config('search_path', '', false)"))
-    try:
-        return [tuple(row) for row in conn.execute(_FUNCTIONS, role.params)]
-    finally:
-        # An aborted transaction rolls the setting back itself.
-        with contextlib.suppress(DBAPIError):
-            conn.execute(
-                text("SELECT set_config('search_path', :path, false)"),
-                {"path": previous},
-            )
-
-
 def _function_gaps(conn: Connection, role: _Role, found: _Findings) -> None:
-    for signature, owned, is_check, *held in _function_rows(conn, role):
+    for signature, owned, is_check, *held in conn.execute(
+        _FUNCTIONS, role.params
+    ).all():
         kind = _kind(role, FUNCTIONS, owned=owned)
         if kind is None:
             continue

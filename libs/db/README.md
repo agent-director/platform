@@ -119,7 +119,7 @@ A materialized view or foreign table of the owner is compared like a table, in t
 - `session_replication_role` in the server's own configuration, which only a superuser or the `postgresql` manifest sets;
 - other roles of the cluster, and a table that is missing, which gives nobody access.
 
-The runner revokes the default `EXECUTE` on functions from `PUBLIC` before each check. `repair_statements` run on its own does not notice when that revoke is gone.
+The runner revokes the default `EXECUTE` on functions from `PUBLIC` before each check. `repair_statements` run on its own does not notice when that revoke is gone. `director-db check` compares only the revision, not the roles.
 
 `TEMPORARY` on the database and `CREATE` on `public` are held against a checked role like any other privilege; the runner also revokes them from every runtime role and the probe role by name on every run, so only what another role granted is left. Where the check does not look, the append-only triggers still reject `UPDATE`, `DELETE` and `TRUNCATE` on the append-only tables, except for a superuser, who can switch them off, and for the rows of a table that inherits from a protected one, which the triggers do not see.
 
