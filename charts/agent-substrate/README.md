@@ -4,6 +4,8 @@ This chart packages the upstream `v1.0.1` Agent Substrate (`agent-substrate/subs
 control-plane workloads (`ateapi` with its `objectstore-plugin` native sidecar, and
 `atecontroller`) and version-coupled `ate.dev/v1` CRDs.
 
+**A plain `helm install` of this chart installs no image policy**, so nothing checks the images of its pods. `make deploy` installs [charts/image-policy](../image-policy/README.md) first; it is for kind clusters and approves tags. No command approves the images of a release by digest yet.
+
 ## Versions and image tags
 
 `version` and `appVersion` in `Chart.yaml` are the platform release version, as in every chart of this repository. They are not the upstream version. The upstream version is recorded in the chart annotation `agent-director.io/upstream-version` (`1.0.1`) and in the OCI label `io.agent-director.upstream-version` of the images (`v1.0.1`). `AGENT_SUBSTRATE_VERSION` in `images/agent-substrate/Dockerfile` is its single source, and `tools/scripts/update-crds.py` writes the annotation.

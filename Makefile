@@ -15,6 +15,7 @@ NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform 
 CHECKOV_VERSION ?= 3.4.14
 # Public test recipient: dbMigrator.backupEncryption.recipients needs at least one entry, so every charts/platform render passes it.
 PLATFORM_CI := -f charts/platform/ci/test-recipient-values.yaml
+POLICY_CI := -f charts/image-policy/ci/test-images-values.yaml
 # Every schema is in .schemas/, so lint needs no network and a kind without a schema is an error.
 KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location '.schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 # The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
@@ -158,14 +159,14 @@ lint-helm:
 	@$(RUN) helm lint charts/platform -f charts/platform/values-kind.yaml $(PLATFORM_CI)
 	@$(RUN) helm lint charts/agent-substrate
 	@$(RUN) helm lint charts/postgres-operator-rbac
-	@$(RUN) helm lint charts/image-policy
-	@$(RUN) helm lint charts/image-policy -f charts/image-policy/values-kind.yaml
+	@$(RUN) helm lint charts/image-policy $(POLICY_CI)
+	@$(RUN) helm lint charts/image-policy -f charts/image-policy/values-kind.yaml $(POLICY_CI)
 	@$(RUN) helm template platform charts/platform --namespace platform $(PLATFORM_CI) > /dev/null
 	@$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) > /dev/null
 	@$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate > /dev/null
 	@$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform > /dev/null
-	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy > /dev/null
-	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml > /dev/null
+	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy $(POLICY_CI) > /dev/null
+	@$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml $(POLICY_CI) > /dev/null
 
 update-schemas:
 	$(RUN) uv run --locked tools/scripts/update-crds.py all
@@ -179,7 +180,7 @@ lint-checkov:
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/postgres-operator-rbac --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/image-policy --config-file .checkov.yaml --quiet --compact
+	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/image-policy --var-file charts/image-policy/ci/test-images-values.yaml --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 	  $(RUN) uvx "checkov@$(CHECKOV_VERSION)" --framework helm -d charts/platform --var-file charts/platform/values-kind.yaml --var-file charts/platform/ci/test-recipient-values.yaml --config-file .checkov.yaml --quiet --compact
 	env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
@@ -192,8 +193,8 @@ lint-kubernetes:
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform | $(RUN) kube-linter lint - --config .kube-linter.yaml
-	$(RUN) helm template image-policy charts/image-policy --namespace image-policy | $(RUN) kube-linter lint - --config .kube-linter.yaml
-	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy $(POLICY_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml $(POLICY_CI) | $(RUN) kube-linter lint - --config .kube-linter.yaml
 	$(RUN) kube-linter lint $(MOCK_TAILNET_MANIFESTS) --config .kube-linter.yaml
 
 check-schema:
@@ -201,8 +202,8 @@ check-schema:
 	$(RUN) helm template platform charts/platform --namespace platform -f charts/platform/values-kind.yaml $(PLATFORM_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template agent-substrate charts/agent-substrate --namespace agent-substrate | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) helm template postgres-operator-rbac charts/postgres-operator-rbac --namespace platform | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
-	$(RUN) helm template image-policy charts/image-policy --namespace image-policy | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
-	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy $(POLICY_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
+	$(RUN) helm template image-policy charts/image-policy --namespace image-policy -f charts/image-policy/values-kind.yaml $(POLICY_CI) | $(RUN) kubeconform $(KUBECONFORM_FLAGS)
 	$(RUN) kubeconform $(KUBECONFORM_FLAGS) $(MOCK_TAILNET_MANIFESTS)
 
 # Trivy applies --helm-values to every chart, and the schemas of agent-substrate, postgres-operator-rbac and
@@ -212,7 +213,7 @@ scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/platform/ci/test-recipient-values.yaml .
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/agent-substrate
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/postgres-operator-rbac
-	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/image-policy
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/image-policy/ci/test-images-values.yaml charts/image-policy
 
 scan-secrets:
 	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml

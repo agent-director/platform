@@ -17,6 +17,7 @@ from typing import Any, NamedTuple, TextIO, cast
 import pytest
 import yaml
 
+from scripts import image_policy
 from scripts.mock_tailnet import CLIENT, IDENTITIES, ingress_values
 from scripts.mock_tailnet import NAMESPACE as MOCK_NAMESPACE
 from tests.integration import conftest as fixtures
@@ -120,7 +121,10 @@ case "$command" in
         fi
         printf '%s' 1
         ;;
-      *' rollout status '*) [[ "${FAIL_STAGE:-}" != controller ]] || exit 44 ;;
+      *' rollout status '*)
+        [[ "${FAIL_STAGE:-}" != controller ]] || exit 44
+        [[ "${FAIL_STAGE:-}" != substrate-rollout || "$args" != *' --namespace substrate-unit '* ]] || exit 44
+        ;;
       *' wait '*Established*) [[ "${FAIL_STAGE:-}" != established ]] || exit 45 ;;
       *' wait '*) ;;
       *' create namespace '*|*' create secret '*) printf '%s' '{"metadata":{"name":"unit"}}' ;;
@@ -184,7 +188,19 @@ case "$command" in
         fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
         if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
-        if [[ " $* " == *' charts/image-policy '* && "${FAIL_STAGE:-}" == image-policy-upgrade ]]; then exit 56; fi
+        if [[ " $* " == *' charts/image-policy '* ]]; then
+          step=upgrade
+          [[ " $* " != *'/final-values.json '* ]] || step=final
+          if [[ "${FAIL_STAGE:-}" == "image-policy-$step" ]]; then exit 56; fi
+          # The policy that the cluster has from now on, and the one that each step installed.
+          files=()
+          while (($#)); do
+            if [[ "$1" == -f ]]; then files+=(-f "$2"); fi
+            shift
+          done
+          "$FAKE_REAL_HELM" template image-policy charts/image-policy "${files[@]}" > "$FAKE_ROOT/live-policy.yaml"
+          cp "$FAKE_ROOT/live-policy.yaml" "$FAKE_ROOT/live-policy-$step.yaml"
+        fi
         ;;
       *) exit 93 ;;
     esac
@@ -238,30 +254,49 @@ case "$command" in
 esac
 """
 
-# What `uv run python tools/scripts/image_policy.py` does here. `local-list` runs for real, and so
-# does `check-upgrade` with a kubectl that finds no live binding. `wait-active` only reads its
-# arguments with the script's own parser and its --expect file, and never runs kubectl. The last
-# two answer with the status that FAIL_STAGE asks for.
+# What `uv run python tools/scripts/image_policy.py` does here. Every command but `wait-active` runs
+# for real, with a kubectl that reads the policy which the fake helm installed last. `wait-active`
+# compares that policy with its --expect file and never runs kubectl. FAIL_STAGE names a command
+# that fails instead.
 FAKE_IMAGE_POLICY = r"""
+import contextlib
 import io
+import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(os.environ["FAKE_ROOT"]) / "tools/scripts"))
 import image_policy  # noqa: E402
+
+LIVE = Path(os.environ["FAKE_ROOT"]) / "live-policy.yaml"
 
 
 def stage_fails(stage: str) -> bool:
     return os.environ.get("FAIL_STAGE") == stage
 
 
-def no_live_binding(argv, *, stdin, timeout):
-    assert "validatingadmissionpolicybinding" in argv, argv
-    return subprocess.CompletedProcess(argv, 0, "", "")
+def live_objects(argv, *, stdin, timeout):
+    kind = argv[argv.index("get") + 1]
+    if kind.startswith("pods,"):
+        return subprocess.CompletedProcess(argv, 0, '{"items": []}', "")
+    documents = yaml.safe_load_all(LIVE.read_text()) if LIVE.exists() else ()
+    found = [item for item in documents if item["kind"].lower() == kind]
+    return subprocess.CompletedProcess(argv, 0, json.dumps(found[0]) if found else "", "")
+
+
+def local_list(argv: list[str]) -> int:
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        status = image_policy.main(argv)
+    if capture := os.environ.get("FAKE_IMAGE_POLICY_CAPTURE"):
+        Path(capture).write_text(output.getvalue())
+    sys.stdout.write(output.getvalue())
+    return status
 
 
 def check_upgrade(argv: list[str]) -> int:
@@ -272,18 +307,16 @@ def check_upgrade(argv: list[str]) -> int:
         print("image-policy: the fake check refuses the upgrade", file=sys.stderr)
         return 55
     sys.stdin = io.StringIO(text)
-    return image_policy.main(argv, runner=no_live_binding)
+    return image_policy.main(argv, runner=live_objects)
 
 
 def wait_active(argv: list[str]) -> int:
     args = image_policy.build_parser().parse_args(argv)
     image_policy.check_arguments(args)
-    if args.expect is None:
-        print("image-policy: the deploy passed no --expect file", file=sys.stderr)
+    expected = image_policy.read_render(args.expect, args.release)
+    if expected != image_policy.read_render(LIVE, args.release):
+        print("image-policy: the live policy is not the rendered one", file=sys.stderr)
         return 1
-    image_policy.read_expectation(args.expect)
-    if capture := os.environ.get("FAKE_IMAGE_POLICY_CAPTURE"):
-        shutil.copy(args.expect, capture)
     if pid_file := os.environ.get("FAKE_IMAGE_POLICY_PID_FILE"):
         if not args.all:
             Path(pid_file).write_text(str(os.getpid()))
@@ -294,11 +327,24 @@ def wait_active(argv: list[str]) -> int:
     return 0
 
 
-COMMANDS = {"check-upgrade": check_upgrade, "wait-active": wait_active}
-argv = sys.argv[1:]
-sys.exit(COMMANDS.get(argv[0], image_policy.main)(argv))
-"""
+def wait_unused(argv: list[str]) -> int:
+    if stage_fails("image-policy-unused"):
+        print("image-policy: a fake pod still uses an old image", file=sys.stderr)
+        return 1
+    return image_policy.main(argv, runner=live_objects)
 
+
+COMMANDS = {
+    "local-list": local_list,
+    "wait-unused": wait_unused,
+    "check-upgrade": check_upgrade,
+    "wait-active": wait_active,
+}
+argv = sys.argv[1:]
+if argv[0] in COMMANDS:
+    sys.exit(COMMANDS[argv[0]](argv))
+sys.exit(image_policy.main(argv, runner=live_objects))
+"""
 
 # A third-party image as the charts write it, with the tag in front of the digest.
 _ENTRY = yaml.safe_load(
@@ -605,7 +651,7 @@ class ScriptHarness:
             capture_output=True,
             text=True,
             # Only stops a hang; a loaded host needs far longer than an idle one.
-            timeout=60,
+            timeout=110,
             check=False,
         )
 
@@ -1323,6 +1369,8 @@ DEFAULT_SIGINT = (
 def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
     harness: ScriptHarness, signum: signal.Signals
 ) -> None:
+    seed_live_policy(harness, "1.0.0")
+    harness.env["IMAGE_TAG"] = "2.0.0"
     pid_file = harness.root / "platform-helm.pid"
     harness.env["FAKE_PLATFORM_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
@@ -1332,7 +1380,7 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
         cwd=harness.root,
         env=harness.env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=(harness.root / "stderr").open("w"),
     )
     try:
         deadline = time.monotonic() + 10
@@ -1349,6 +1397,7 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
             process.kill()
             process.wait(timeout=5)
     assert event_reads(harness) == []
+    assert KEEPS_EARLIER in (harness.root / "stderr").read_text()
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -1399,7 +1448,8 @@ def test_integration_signal_terminates_only_its_owned_child(
 ) -> None:
     pid_file = harness.root / "test-child.pid"
     harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
-    unrelated = subprocess.Popen(["sleep", "30"])
+    # It must outlive the deploy before the suite, which a loaded host makes slow.
+    unrelated = subprocess.Popen(["sleep", "120"])
     process = subprocess.Popen(
         [
             "/bin/bash",
@@ -1638,7 +1688,7 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
     """The commands that reach a cluster or read a chart, without what differs between runs."""
     text = "\n".join(harness.commands).replace(str(harness.root), "ROOT")
     text = re.sub(
-        r"(verify|private-values|substrate-values|image-policy-values)\.\w{8}",
+        r"(verify|private-values|substrate-values|image-policy)\.\w{8}",
         r"\1.TEMP",
         text,
     )
@@ -1701,10 +1751,12 @@ def normal_deploy_commands() -> list[str]:
         f"--set {component}.{pull}"
         for component in ("ateapi", "atecontroller", "objectstorePlugin")
     )
-    policy_values = (
+    # Once with the images of the version before, and once without.
+    policy_values = [
         "-f charts/image-policy/values-kind.yaml"
-        " -f ROOT/.cache/deploy/image-policy-values.TEMP"
-    )
+        f" -f ROOT/.cache/deploy/image-policy.TEMP/{step}-values.json"
+        for step in ("upgrade", "final")
+    ]
     psql = (
         "bash -c IFS= read -r PGPASSWORD; export PGPASSWORD PGSSLMODE=require"
         ' PGCONNECT_TIMEOUT=5; export PGOPTIONS="-c statement_timeout=5000 -c'
@@ -1746,13 +1798,16 @@ def normal_deploy_commands() -> list[str]:
                 )
             ]
             * 2,
-            (
-                "helm template image-policy charts/image-policy"
-                f" --namespace image-policy {policy_values}"
+            *(
+                f"helm template image-policy charts/image-policy --namespace image-policy {values}"
+                for values in policy_values
             ),
-            (
-                "helm upgrade --install image-policy charts/image-policy"
-                f" --namespace image-policy --create-namespace {policy_values} {cluster}"
+            *(
+                (
+                    "helm upgrade --install image-policy charts/image-policy"
+                    f" --namespace image-policy --create-namespace {values} {cluster}"
+                )
+                for values in policy_values
             ),
             (
                 "helm upgrade --install provider-release-unit-rbac charts/postgres-operator-rbac"
@@ -2499,6 +2554,8 @@ POLICY_TEMPLATE = "helm template image-policy charts/image-policy"
 POLICY_UPGRADE = "helm upgrade --install image-policy charts/image-policy"
 POLICY_SCRIPT = "uv run --locked python tools/scripts/image_policy.py"
 POLICY_CHECK = f"{POLICY_SCRIPT} check-upgrade"
+POLICY_KEEP = f"{POLICY_SCRIPT} keep-live-list"
+POLICY_UNUSED = f"{POLICY_SCRIPT} wait-unused"
 POLICY_WAIT = f"{POLICY_SCRIPT} wait-active"
 # Everything that installs or starts a workload, or its prerequisites.
 WORKLOAD_STARTS = (
@@ -2533,9 +2590,16 @@ def started_workloads(harness: ScriptHarness) -> list[str]:
     ]
 
 
-def generated_file(harness: ScriptHarness, command: str) -> str:
-    (path,) = re.findall(r" -f (\S+/image-policy-values\.\w{8})(?: |$)", command)
-    return path
+def policy_files(command: str) -> list[str]:
+    """The values files of a render or an upgrade of the policy, in order."""
+    return re.findall(r" -f (\S+)", command)
+
+
+def installed_list(harness: ScriptHarness, step: str = "") -> set[str]:
+    """The approved list that the cluster has, or that ``step`` of the last deploy installed."""
+    name = f"live-policy{f'-{step}' if step else ''}.yaml"
+    policy = image_policy.read_render(harness.root / name, "image-policy")
+    return set(policy.approved)
 
 
 def test_the_policy_is_installed_and_proven_before_any_workload_and_again_at_the_end(
@@ -2550,8 +2614,14 @@ def test_the_policy_is_installed_and_proven_before_any_workload_and_again_at_the
     ]
     assert len(namespace_commands) == 2
     check = first_index(harness, POLICY_CHECK)
-    template = first_index(harness, POLICY_TEMPLATE)
-    upgrade = first_index(harness, POLICY_UPGRADE)
+    keep = first_index(harness, POLICY_KEEP)
+    final_render, wide_render = (
+        commands.index(line) for line in policy_lines(harness, POLICY_TEMPLATE)
+    )
+    upgrade, trim = (
+        commands.index(line) for line in policy_lines(harness, POLICY_UPGRADE)
+    )
+    unused = first_index(harness, POLICY_UNUSED)
     first_wait, final_wait = (
         commands.index(" ".join(words)) for words in waits(harness)
     )
@@ -2562,8 +2632,8 @@ def test_the_policy_is_installed_and_proven_before_any_workload_and_again_at_the
     rollout = max(
         index for index, line in enumerate(commands) if " rollout status " in line
     )
-    # Both sides of the pipe are logged before the check ends; both namespaces follow it.
-    assert max(template, check) < min(namespace_commands)
+    # Nothing in the cluster changes before both renders and the check are done.
+    assert final_render < check < keep < wide_render < min(namespace_commands)
     assert (
         max(namespace_commands)
         < upgrade
@@ -2573,6 +2643,8 @@ def test_the_policy_is_installed_and_proven_before_any_workload_and_again_at_the
         < platform
         < substrate
         < rollout
+        < unused
+        < trim
         < final_wait
     )
     assert final_wait == len(commands) - 1
@@ -2606,25 +2678,31 @@ def test_the_first_wait_requires_both_release_namespaces_and_the_final_one_all(
     ] == ["platform-unit", "substrate-unit"]
     assert "--all" not in first
     assert "--all" in final
-    assert (
-        first[first.index("--expect") + 1]
-        == final[final.index("--expect") + 1]
-        == generated_file(harness, policy_lines(harness, POLICY_UPGRADE)[0])
-    )
+    (unused,) = policy_lines(harness, POLICY_UNUSED)
+    assert unused.split()[-2:] == ["--final", final[final.index("--expect") + 1]]
+    # Each wait compares the live policy with the render of the files of its own upgrade.
+    for words, upgrade in zip((first, final), policy_lines(harness, POLICY_UPGRADE)):
+        expected = words[words.index("--expect") + 1]
+        assert expected.removesuffix(".yaml") == policy_files(upgrade)[-1].removesuffix(
+            "-values.json"
+        )
 
 
 def test_the_policy_is_checked_before_it_is_changed_with_the_exact_files_of_the_upgrade(
     deployed: Deployed,
 ) -> None:
     harness = deployed.harness
-    (template,) = policy_lines(harness, POLICY_TEMPLATE)
-    (upgrade,) = policy_lines(harness, POLICY_UPGRADE)
+    # The final list is rendered and checked first, and installed last.
+    renders = policy_lines(harness, POLICY_TEMPLATE)
+    upgrades = policy_lines(harness, POLICY_UPGRADE)
     (check,) = policy_lines(harness, POLICY_CHECK)
-    files = re.compile(r" -f (\S+)")
-    assert files.findall(template) == files.findall(upgrade)
-    assert len(files.findall(upgrade)) == 2
-    assert "--namespace image-policy" in template
-    assert "--namespace image-policy --create-namespace" in upgrade
+    assert [policy_files(line) for line in renders] == [
+        policy_files(line) for line in reversed(upgrades)
+    ]
+    for render, upgrade in zip(renders, upgrades, strict=True):
+        assert len(policy_files(upgrade)) == 2
+        assert "--namespace image-policy" in render
+        assert "--namespace image-policy --create-namespace" in upgrade
     assert check.split()[5:] == [
         "check-upgrade",
         "--context",
@@ -2652,19 +2730,19 @@ def test_the_policy_release_takes_only_files_and_never_keeps_old_values(
     (harness.root / "caller-policy.yaml").write_text("additionalImages: []\n")
     harness.env["IMAGE_POLICY_VALUES"] = str(harness.root / "caller-policy.yaml")
     assert harness.run("deploy.sh", "deploy").returncode == 0
-    for start in (POLICY_TEMPLATE, POLICY_UPGRADE):
-        (command,) = policy_lines(harness, start)
+    upgrades = policy_lines(harness, POLICY_UPGRADE)
+    for command in (*policy_lines(harness, POLICY_TEMPLATE), *upgrades):
         assert not re.search(
             r" --(set|set-string|set-json|set-file|reuse-values|reset-then-reuse-values"
             r"|force-conflicts|force|atomic|dry-run)\b",
             command,
         ), command
-    (upgrade,) = policy_lines(harness, POLICY_UPGRADE)
-    assert " --timeout 600s " in upgrade
-    assert not set(upgrade.split()) & {"--wait", "--atomic"}
+    for upgrade in upgrades:
+        assert " --timeout 600s " in upgrade
+        assert not set(upgrade.split()) & {"--wait", "--atomic"}
 
 
-def test_a_caller_file_comes_between_the_kind_values_and_the_generated_file(
+def test_a_caller_file_comes_before_the_kind_values_and_the_generated_file(
     harness: ScriptHarness,
 ) -> None:
     caller = harness.root / "caller-policy.yaml"
@@ -2673,15 +2751,22 @@ def test_a_caller_file_comes_between_the_kind_values_and_the_generated_file(
     capture = harness.root / "rendered-policy.yaml"
     harness.env["FAKE_IMAGE_POLICY_CHECK_CAPTURE"] = str(capture)
     assert harness.run("deploy.sh", "deploy").returncode == 0
-    for start in (POLICY_TEMPLATE, POLICY_UPGRADE):
-        (command,) = policy_lines(harness, start)
-        files = re.findall(r" -f (\S+)", command)
-        assert files[:2] == ["charts/image-policy/values-kind.yaml", str(caller)]
-        assert re.fullmatch(
-            rf"{re.escape(str(harness.root))}/\.cache/deploy/image-policy-values\.\w{{8}}",
-            files[2],
+    commands = [
+        line
+        for start in (POLICY_TEMPLATE, POLICY_UPGRADE)
+        for line in policy_lines(harness, start)
+    ]
+    assert len(commands) == 4
+    for command in commands:
+        first, second, generated = policy_files(command)
+        assert second == "charts/image-policy/values-kind.yaml"
+        private = (
+            rf"{re.escape(str(harness.root))}/\.cache/deploy/image-policy\.\w{{8}}"
         )
-        assert len(files) == 3
+        # A copy, so that both lists come from the same file whatever happens to it meanwhile.
+        assert re.fullmatch(rf"{private}/caller\.yaml", first)
+        assert re.fullmatch(rf"{private}/(final|upgrade)-values\.json", generated)
+    assert str(caller) not in "\n".join(harness.commands)
     assert "ghcr.io/example/worker:dev" in capture.read_text(encoding="utf-8")
 
 
@@ -2690,7 +2775,8 @@ def test_a_caller_file_cannot_replace_the_generated_list_or_namespaces(
 ) -> None:
     caller = harness.root / "caller-policy.yaml"
     caller.write_text(
-        'firstPartyImages: ["ghcr.io/agent-director/evil:x"]\nnamespaces: [default]\n'
+        'firstPartyImages: ["ghcr.io/agent-director/evil:x"]\n'
+        'namespaces: [elsewhere]\npreviousImages: ["ghcr.io/agent-director/evil:y"]\n'
     )
     harness.env["IMAGE_POLICY_VALUES"] = str(caller)
     capture = harness.root / "rendered-policy.yaml"
@@ -2707,8 +2793,190 @@ def test_a_caller_file_cannot_replace_the_generated_list_or_namespaces(
     (expression,) = binding["spec"]["matchResources"]["namespaceSelector"][
         "matchExpressions"
     ]
-    assert "default" not in expression["values"]
+    assert "elsewhere" not in expression["values"]
     assert "platform-unit" in expression["values"]
+    for step in ("upgrade", "final"):
+        assert not [image for image in installed_list(harness, step) if "evil" in image]
+
+
+def test_a_caller_file_cannot_switch_off_what_a_kind_deploy_needs(
+    mock_harness: ScriptHarness,
+) -> None:
+    caller = mock_harness.root / "caller-policy.yaml"
+    caller.write_text("includeTestImages: false\nallowTagReferences: false\n")
+    mock_harness.env["IMAGE_POLICY_VALUES"] = str(caller)
+    result = mock_harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    for step in ("upgrade", "final"):
+        listed = installed_list(mock_harness, step)
+        assert [image for image in listed if "headscale/headscale@" in image]
+        assert "ghcr.io/agent-director/unit:local" in listed
+
+
+@pytest.mark.parametrize(
+    "variable", ["NAMESPACE", "SUBSTRATE_NAMESPACE", "PROVIDER_NAMESPACE"]
+)
+@pytest.mark.parametrize("name", ["kube-system", "default", "openshift-dns"])
+def test_a_release_in_a_system_namespace_is_refused_before_any_change(
+    harness: ScriptHarness, variable: str, name: str
+) -> None:
+    harness.env[variable] = name
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert f"image-policy: {variable} is {name}, a system namespace" in result.stderr
+    assert cluster_changes(harness) == []
+
+
+OLD_IMAGE = "ghcr.io/agent-director/unit:1.0.0"
+NEW_IMAGE = "ghcr.io/agent-director/unit:2.0.0"
+KEEPS_EARLIER = "The image policy still approves the images of earlier versions"
+MAY_BE_TRIMMED = "The image policy may already approve only the new version"
+
+
+def deploy_version(
+    harness: ScriptHarness, version: str, stage: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """One deploy with a log of its own."""
+    (harness.root / "commands.log").unlink(missing_ok=True)
+    for name in ("platform-renders", "substrate-rendered"):
+        (harness.root / name).unlink(missing_ok=True)
+    harness.env.update({"IMAGE_TAG": version, "FAIL_STAGE": stage})
+    return harness.run("deploy.sh", "deploy")
+
+
+def seed_live_policy(harness: ScriptHarness, version: str, *previous: str) -> None:
+    """The policy that a finished deploy of ``version`` left, or one that still has ``previous``."""
+    values = harness.root / "seed.json"
+    namespaces = ["agent-workloads", "ate-system"]
+    namespaces += [f"{name}-unit" for name in ("platform", "provider", "substrate")]
+    values.write_text(
+        json.dumps(
+            {
+                "firstPartyImages": [f"ghcr.io/agent-director/unit:{version}"],
+                "namespaces": namespaces,
+                "previousImages": previous,
+            }
+        )
+    )
+    chart = harness.root / "charts/image-policy"
+    rendered = subprocess.run(
+        [
+            *(harness.env["FAKE_REAL_HELM"], "template", "image-policy", str(chart)),
+            *("-f", str(chart / "values-kind.yaml"), "-f", str(values)),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    (harness.root / "live-policy.yaml").write_text(rendered.stdout)
+
+
+def test_an_upgrade_approves_both_versions_until_it_is_finished(
+    harness: ScriptHarness,
+) -> None:
+    assert deploy_version(harness, "1.0.0").returncode == 0
+    # A first install has no earlier list.
+    assert installed_list(harness, "upgrade") == installed_list(harness, "final")
+    result = deploy_version(harness, "2.0.0")
+    assert result.returncode == 0, result.stderr
+    assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness, "upgrade")
+    assert NEW_IMAGE in installed_list(harness, "final")
+    assert OLD_IMAGE not in installed_list(harness, "final")
+    assert "The image policy" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "earlier", ["", "2.0.0"], ids=["first-install", "same-version"]
+)
+@pytest.mark.parametrize("stage", ["platform", "image-policy-final"])
+def test_a_failed_deploy_that_kept_no_image_says_nothing_about_earlier_versions(
+    harness: ScriptHarness, stage: str, earlier: str
+) -> None:
+    if earlier:
+        seed_live_policy(harness, earlier)
+    result = deploy_version(harness, "2.0.0", stage)
+    assert result.returncode != 0
+    assert "The image policy" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("stage", "status", "approved"),
+    [
+        ("image-policy-final", 56, {OLD_IMAGE, NEW_IMAGE}),
+        ("image-policy-all", 1, {NEW_IMAGE}),
+    ],
+)
+def test_a_failure_of_the_last_policy_step_says_that_the_list_may_be_trimmed(
+    harness: ScriptHarness, stage: str, status: int, approved: set[str]
+) -> None:
+    seed_live_policy(harness, "1.0.0")
+    result = deploy_version(harness, "2.0.0", stage)
+    assert result.returncode == status
+    assert installed_list(harness) & {OLD_IMAGE, NEW_IMAGE} == approved
+    last = result.stderr.splitlines()[-1]
+    assert last.startswith(MAY_BE_TRIMMED)
+    assert "run the deploy again" in last
+    assert KEEPS_EARLIER not in result.stderr
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "controller",
+        "platform",
+        "sql",
+        "substrate",
+        "substrate-rollout",
+        "image-policy-unused",
+    ],
+)
+def test_an_unfinished_deploy_leaves_the_earlier_versions_approved(
+    harness: ScriptHarness, stage: str
+) -> None:
+    harness.env["FAKE_RUSTFS_TLS"] = "true"
+    seed_live_policy(harness, "1.0.0")
+    result = deploy_version(harness, "2.0.0", stage)
+    assert result.returncode != 0
+    assert len(policy_lines(harness, POLICY_UPGRADE)) == 1
+    assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness)
+    line = result.stderr.splitlines()[-1]
+    assert line.startswith(KEEPS_EARLIER)
+    assert "run the deploy again to finish" in line
+    assert "deploy the previous version to go back" in line
+    assert deploy_leftovers(harness) == []
+
+
+@pytest.mark.parametrize(
+    ("next_version", "kept", "dropped"),
+    [("2.0.0", NEW_IMAGE, OLD_IMAGE), ("1.0.0", OLD_IMAGE, NEW_IMAGE)],
+    ids=["finish", "go-back"],
+)
+def test_the_deploy_after_an_unfinished_one_trims_the_list_at_its_end(
+    harness: ScriptHarness, next_version: str, kept: str, dropped: str
+) -> None:
+    seed_live_policy(harness, "2.0.0", OLD_IMAGE)
+    assert deploy_version(harness, next_version, "platform").returncode == 48
+    assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness)
+    assert deploy_version(harness, next_version).returncode == 0
+    assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness, "upgrade")
+    assert kept in installed_list(harness)
+    assert dropped not in installed_list(harness)
+
+
+def test_a_live_list_that_cannot_be_read_stops_the_deploy_before_any_change(
+    harness: ScriptHarness,
+) -> None:
+    seed_live_policy(harness, "1.0.0")
+    live = harness.root / "live-policy.yaml"
+    text = live.read_text()
+    assert text.count("expression: \"['") == 1
+    live.write_text(text.replace("expression: \"['", "expression: \"['x'] + ['"))
+    result = deploy_version(harness, "2.0.0")
+    assert result.returncode != 0
+    assert "Repairing a manual change" in result.stderr
+    assert cluster_changes(harness) == []
+    assert deploy_leftovers(harness) == []
 
 
 def test_the_generated_values_hold_the_tags_of_the_images_and_the_namespaces(
@@ -2724,9 +2992,8 @@ def test_the_generated_values_hold_the_tags_of_the_images_and_the_namespaces(
             "provider-unit",
             "substrate-unit",
         ],
+        "previousImages": [],
     }
-    # The file lists the images and holds no secret, but nobody else needs to read it.
-    assert capture.stat().st_mode & 0o777 == 0o600
     (local_list,) = policy_lines(harness, f"{POLICY_SCRIPT} local-list")
     assert local_list.split()[5:] == [
         "local-list",
@@ -2794,6 +3061,7 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
     assert "Deployed" not in result.stdout
+    assert "The image policy still" not in result.stderr
 
 
 @pytest.mark.parametrize("events_status", ["0", "1"])
@@ -2860,6 +3128,8 @@ def test_a_failed_final_wait_fails_the_deploy_without_a_second_substrate_upgrade
     assert "Deployed" not in result.stdout
     assert len(substrate_upgrades(harness)) == 1
     assert "--all" in waits(harness)[-1]
+    # Everything runs the new version by now, and the list is already trimmed.
+    assert len(policy_lines(harness, POLICY_UPGRADE)) == 2
     assert deploy_leftovers(harness) == []
 
 

@@ -200,11 +200,14 @@ print_deploy_command() {
 }
 
 # A running platform has a policy that may not list the worker image. Ask the API server,
-# with a dry run, so that the answer is the policy's own.
+# with a dry run, so that the answer is the policy's own. The pod has the security settings of
+# the worker, so that Pod Security has nothing to refuse.
 check_worker_admitted() {
-    local answer
-    if answer=$("${KC[@]}" --request-timeout=20s -n "$NAMESPACE" run "$WORKER-admission" \
-        --image="$NEXUS_IMAGE" --restart=Never --dry-run=server -o name 2>&1); then
+    local answer pod
+    pod=$(printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s-admission"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"worker","image":"%s","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
+        "$WORKER" "$NEXUS_IMAGE")
+    if answer=$("${KC[@]}" --request-timeout=20s -n "$NAMESPACE" create --dry-run=server -f - -o name \
+        <<< "$pod" 2>&1); then
         return 0
     fi
     if [[ "$answer" == *'image not approved'* ]]; then

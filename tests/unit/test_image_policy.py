@@ -41,6 +41,7 @@ IMAGES = sorted([API, RELAY, POSTGRES])
 NAMESPACES = ["platform", "agent-substrate", "agent-workloads", "ate-system"]
 PROBE = "image-policy.invalid/probe@sha256:" + "0" * 64
 MARKER = "SECRET-MARKER-4711"
+USER_KINDS = "pods,deployments.apps,statefulsets.apps,daemonsets.apps"
 
 Answer = subprocess.CompletedProcess[str]
 Pair = dict[str, Any]
@@ -232,6 +233,8 @@ class Kubectl:
     tick: float = 0.0
     calls: list[Call] = field(default_factory=list)
     hooks: list[Hook] = field(default_factory=list)
+    # What runs in each namespace.
+    objects: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def __call__(
         self, argv: Sequence[str], *, stdin: str | None, timeout: float
@@ -267,6 +270,21 @@ class Kubectl:
                 assert name == NAME
                 binding = self.pair["binding"]
                 return done(stdout=json.dumps(binding) if binding else "")
+            case [
+                "get",
+                "validatingadmissionpolicy",
+                name,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ]:
+                assert name == NAME
+                policy = self.pair["policy"]
+                return done(stdout=json.dumps(policy) if policy else "")
+            case ["get", kinds, "--namespace", namespace, "-o", "json"]:
+                assert kinds == USER_KINDS
+                items = self.objects.get(namespace, [])
+                return done(stdout=json.dumps({"kind": "List", "items": items}))
             case ["get", "namespace", name, "--ignore-not-found", "-o", "name"]:
                 return done(
                     stdout=f"namespace/{name}\n" if name in self.existing else ""
@@ -584,16 +602,6 @@ def test_workload_namespaces_leaves_out_the_excluded_namespace() -> None:
     assert EXCLUDED not in namespaces_of(documents)
 
 
-def test_workload_namespaces_keeps_an_excluded_name_that_a_release_uses() -> None:
-    documents = render_of(thing("Deployment", namespace=EXCLUDED))
-    assert EXCLUDED in namespaces_of(documents, operator=EXCLUDED)
-    assert EXCLUDED in namespaces_of(documents, platform=EXCLUDED)
-
-
-def test_workload_namespaces_keeps_an_excluded_name_that_the_caller_adds() -> None:
-    assert EXCLUDED in namespaces_of(render_of(), extra=(EXCLUDED,))
-
-
 @pytest.mark.parametrize(
     "kind", ["Deployment", "Secret", "Role", "ConfigMap", "Job", "Pod"]
 )
@@ -605,17 +613,28 @@ def test_workload_namespaces_refuses_a_workload_in_an_excluded_namespace(
         namespaces_of(documents)
 
 
-@pytest.mark.parametrize("name", ["kube-system", "kube-public", "default"])
-def test_workload_namespaces_refuses_a_system_namespace_that_nobody_named(
-    name: str,
-) -> None:
+SYSTEM = ["default", "kube-system", "kube-x", "openshift", "openshift-dns", EXCLUDED]
+
+
+@pytest.mark.parametrize("name", SYSTEM)
+def test_workload_namespaces_never_covers_a_system_namespace(name: str) -> None:
     documents = render_of(thing("RoleBinding", namespace=name))
     with pytest.raises(ImagePolicyError, match=f"a RoleBinding object .* {name}"):
         namespaces_of(documents)
-    with pytest.raises(ImagePolicyError, match=f"a Namespace object .* {name}"):
-        namespaces_of(render_of(namespace_object(name)))
-    assert name in namespaces_of(documents, extra=(name,))
-    assert name in namespaces_of(documents, operator=name)
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"platform": name}, "NAMESPACE"),
+        ({"substrate": name}, "SUBSTRATE_NAMESPACE"),
+        ({"operator": name}, "PROVIDER_NAMESPACE"),
+        ({"extra": (name,)}, "--namespace"),
+    ]
+    for options, variable in cases:
+        with pytest.raises(ImagePolicyError, match=f"^{variable} is {name}, a system"):
+            namespaces_of(render_of(), **options)
+
+
+def test_workload_namespaces_accepts_names_that_resemble_a_system_namespace() -> None:
+    names = ("defaults", "kubernetes", "my-kube-system", "openshifts")
+    assert set(names) <= set(namespaces_of(render_of(), extra=names))
 
 
 def test_workload_namespaces_adds_the_extra_namespaces() -> None:
@@ -1861,49 +1880,98 @@ def test_lookups_use_ignore_not_found() -> None:
     )
 
 
-# wait-active: the generated values
+# wait-active: the rendered policy
 
 
-def expect_file(tmp_path: Path, images_: list[str], namespaces: list[str]) -> str:
-    path = tmp_path / "values.yaml"
-    path.write_text(
-        yaml.safe_dump({"firstPartyImages": images_, "namespaces": namespaces})
-    )
+def expect_file(tmp_path: Path, pair: Pair) -> str:
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml.safe_dump_all([pair["policy"], pair["binding"]]))
     return str(path)
 
 
-def test_expect_passes_when_the_policy_holds_everything(
+def test_expect_passes_when_the_live_policy_is_the_rendered_one(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    kubectl = world()
-    expect = expect_file(tmp_path, [API, RELAY], NAMESPACES)
-    result = go(capsys, kubectl, *waiting("--expect", expect))
+    kubectl = world(pair=make_pair(defaults=True))
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect_file(tmp_path, make_pair()))
+    )
     assert result.code == 0, result.err
-    assert "additional image" not in result.out
 
 
-def test_expect_fails_when_the_binding_misses_a_namespace(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
+FEWER = NAMESPACES[:-1]
+REPORT = ("Warn", "Audit")
+# (id, live policy, rendered policy, what the last answer names)
+DIFFERENT: list[tuple[str, Pair, Pair, str]] = [
+    (
+        "extra-image",
+        make_pair(sorted([*IMAGES, OLD])),
+        make_pair(),
+        f"has the extra image {OLD}",
+    ),
+    (
+        "missing-image",
+        make_pair(),
+        make_pair(sorted([*IMAGES, OLD])),
+        f"lacks image {OLD}",
+    ),
+    (
+        "extra-namespace",
+        make_pair(),
+        make_pair(namespaces=FEWER),
+        "has the extra namespace ate-system",
+    ),
+    (
+        "missing-namespace",
+        make_pair(namespaces=FEWER),
+        make_pair(),
+        "lacks namespace ate-system",
+    ),
+    ("report-mode", make_pair(actions=REPORT), make_pair(), "does not enforce"),
+]
+
+
+@pytest.mark.parametrize(
+    ("live", "expected", "shown"),
+    [pytest.param(*case[1:], id=case[0]) for case in DIFFERENT],
+)
+@pytest.mark.parametrize("flags", [(), ("--allow-report",)], ids=["", "allow-report"])
+def test_expect_fails_when_the_live_policy_is_another_one(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    live: Pair,
+    expected: Pair,
+    shown: str,
+    flags: tuple[str, ...],
 ) -> None:
-    kubectl = world()
-    kubectl.set_policy(namespaces=["platform", "agent-substrate", "agent-workloads"])
-    expect = expect_file(tmp_path, [API, RELAY], NAMESPACES)
-    result = go(capsys, kubectl, *waiting("--expect", expect, "--timeout", "10"))
+    kubectl = world(pair=copy.deepcopy(live))
+    expect = expect_file(tmp_path, expected)
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect, "--timeout", "10", *flags)
+    )
     assert result.code == 1
-    assert "does not cover namespace ate-system" in result.err
+    assert "not active after 10 s" in result.err
+    assert shown in result.err
     assert kubectl.probes() == []
 
 
-def test_expect_fails_when_the_list_misses_an_image(
+def test_expect_waits_until_the_live_policy_is_the_rendered_one(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    kubectl = world()
-    kubectl.set_policy([RELAY, POSTGRES])
-    expect = expect_file(tmp_path, [API, RELAY], NAMESPACES)
-    result = go(capsys, kubectl, *waiting("--expect", expect, "--timeout", "10"))
-    assert result.code == 1
-    assert f"does not hold {API}" in result.err
-    assert kubectl.probes() == []
+    kubectl = world(existing={"platform"})
+    kubectl.set_policy(sorted([*IMAGES, OLD]))
+
+    def replaced_after_three_seconds(call: Call) -> Answer | None:
+        if kubectl.clock.elapsed >= 3:
+            kubectl.set_policy()
+        return None
+
+    kubectl.on(replaced_after_three_seconds)
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect_file(tmp_path, make_pair()))
+    )
+    assert result.code == 0, result.err
+    assert OLD not in result.out
 
 
 def test_without_expect_the_namespaces_of_the_binding_are_not_compared(
@@ -1914,19 +1982,18 @@ def test_without_expect_the_namespaces_of_the_binding_are_not_compared(
     assert go(capsys, kubectl, *waiting()).code == 0
 
 
-def test_the_proof_names_tag_references_and_images_that_were_not_expected(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
+def test_the_proof_prints_the_whole_list_and_counts_the_tag_references(
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     kubectl = world(existing={"platform"})
-    kubectl.set_policy(sorted([API, RELAY, POSTGRES, OLD, NEXUS]))
-    expect = expect_file(tmp_path, [API, RELAY], NAMESPACES)
-    result = go(capsys, kubectl, *waiting("--expect", expect))
+    listed = sorted([API, RELAY, POSTGRES, OLD, NEXUS])
+    kubectl.set_policy(listed)
+    result = go(capsys, kubectl, *waiting())
     assert result.code == 0, result.err
-    assert "list: 5 entries, 1 tag references" in result.out
-    assert f"additional image not in --expect: {OLD}" in result.out
-    assert f"additional image not in --expect: {NEXUS}" in result.out
-    assert f"additional image not in --expect: {POSTGRES}" not in result.out
-    assert f"additional image not in --expect: {API}" not in result.out
+    assert result.out.endswith(
+        "list: 5 entries, 1 tag references\n"
+        + "".join(f"  {image}\n" for image in listed)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1934,35 +2001,18 @@ def test_the_proof_names_tag_references_and_images_that_were_not_expected(
     [
         "",
         "[]\n",
-        "firstPartyImages: []\nnamespaces: [platform]\n",
-        "firstPartyImages: [x]\nnamespaces: []\n",
-        "firstPartyImages: [x]\n",
-        "firstPartyImages: [x]\nnamespaces: [platform]\nextra: 1\n",
-        "firstPartyImages: x\nnamespaces: [platform]\n",
-        "firstPartyImages: [1]\nnamespaces: [platform]\n",
-        "firstPartyImages: [x]\nnamespaces: [Platform]\n",
-        "firstPartyImages: [x\n",
-        "firstPartyImages: [x]\nnamespaces: platform\n",
+        "kind: [x\n",
+        yaml.safe_dump(make_pair()["policy"]),
+        yaml.safe_dump_all(make_pair(release="other").values()),
+        yaml.safe_dump_all(make_pair(actions=("Audit",)).values()),
     ],
-    ids=[
-        "empty",
-        "list",
-        "no-images",
-        "no-namespaces",
-        "no-key",
-        "extra-key",
-        "text",
-        "number",
-        "bad-namespace",
-        "bad-yaml",
-        "namespaces-as-text",
-    ],
+    ids=["empty", "list", "bad-yaml", "no-binding", "another-name", "audit-only"],
 )
 def test_a_bad_expect_file_fails_before_any_kubectl_call(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
 ) -> None:
     kubectl = world()
-    path = tmp_path / "values.yaml"
+    path = tmp_path / "policy.yaml"
     path.write_text(text)
     result = go(capsys, kubectl, *waiting("--expect", str(path)))
     assert result.code == 1
@@ -2130,7 +2180,7 @@ def test_check_upgrade_refuses_when_the_live_binding_cannot_be_read(
     kubectl.on(lambda call: answer)
     result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
     assert result.code == 1
-    assert "live binding" in result.err
+    assert "validatingadmissionpolicybinding" in result.err
 
 
 def test_check_upgrade_refuses_when_kubectl_hangs(
@@ -2380,6 +2430,329 @@ def test_check_upgrade_refuses_a_container_without_an_image(
     assert MARKER not in result.out + result.err
 
 
+# keep-live-list
+
+FINAL: dict[str, list[str]] = {
+    "firstPartyImages": ["ghcr.io/agent-director/relay:2"],
+    "namespaces": NAMESPACES,
+    "previousImages": [],
+}
+
+
+def keep(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, kubectl: Kubectl
+) -> Result:
+    path = tmp_path / "final.json"
+    path.write_text(json.dumps(FINAL))
+    return go(
+        capsys,
+        kubectl,
+        *("keep-live-list", "--context", CONTEXT, "--release", RELEASE),
+        *("--values", str(path)),
+    )
+
+
+def test_keep_live_list_adds_every_entry_of_the_live_list(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    kubectl.set_policy([RELAY, NEXUS, API])
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out) == {
+        **FINAL,
+        "previousImages": sorted([RELAY, NEXUS, API]),
+    }
+    assert [call.arguments for call in kubectl.calls] == [
+        *[
+            [
+                "get",
+                "validatingadmissionpolicy",
+                NAME,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ]
+        ]
+    ]
+
+
+def test_keep_live_list_of_a_first_install_is_empty(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    kubectl.pair["policy"] = None
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out) == FINAL
+
+
+def test_keep_live_list_reads_only_the_list_of_a_policy_that_was_changed_by_hand(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    spec = kubectl.pair["policy"]["spec"]
+    spec["failurePolicy"] = "Ignore"
+    spec["validations"] = []
+    spec["variables"].reverse()
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out)["previousImages"] == IMAGES
+
+
+VARIABLES = ("policy", "spec", "variables")
+UNREADABLE: list[tuple[tuple[str | int, ...], Change]] = [
+    (("policy", "spec"), "x"),
+    (VARIABLES, DELETE),
+    (VARIABLES, lambda items: items[1:]),
+    (VARIABLES, lambda items: [items[0], *items]),
+    (VARIABLES, [MARKER]),
+    (APPROVED, "[]"),
+    (APPROVED, f"['{MARKER}'] + ['x']"),
+    (APPROVED, None),
+]
+
+
+@pytest.mark.parametrize(
+    ("path", "change"),
+    UNREADABLE,
+    ids=[
+        "no-spec",
+        "no-variables",
+        "no-list",
+        "two-lists",
+        "not-an-object",
+        "empty-list",
+        "expression",
+        "not-text",
+    ],
+)
+def test_keep_live_list_refuses_a_list_that_it_cannot_read(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    path: tuple[str | int, ...],
+    change: Change,
+) -> None:
+    kubectl = world()
+    swap_in(kubectl.pair, path, change)
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert "Repairing a manual change" in result.err
+    assert MARKER not in result.err
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Unable to connect to the server"),
+        done(1, json.dumps(make_pair()["policy"]), "Unable to connect"),
+        done(0, "<html>"),
+    ],
+    ids=["unreachable", "object-with-exit-1", "not-json"],
+)
+def test_keep_live_list_refuses_when_the_read_fails(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, answer: Answer
+) -> None:
+    kubectl = world()
+    kubectl.on(lambda call: answer)
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert "Repairing a manual change" in result.err
+
+
+# wait-unused
+
+
+def unused(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, kubectl: Kubectl, *extra: str
+) -> Result:
+    """With a final list that lacks OLD, and a live one that ``kubectl`` answers."""
+    final = expect_file(tmp_path, make_pair())
+    return go(
+        capsys,
+        kubectl,
+        *("wait-unused", "--context", CONTEXT, "--release", RELEASE),
+        *("--final", final, *extra),
+    )
+
+
+def wide_world(**objects: list[dict[str, Any]]) -> Kubectl:
+    kubectl = world(objects={"platform": [], **objects})
+    kubectl.set_policy(sorted([*IMAGES, OLD]))
+    return kubectl
+
+
+def pod(image: str, phase: str = "Running", **spec: Any) -> dict[str, Any]:
+    return {
+        "kind": "Pod",
+        "metadata": {"name": "db-0"},
+        "spec": {**runs(image), **spec},
+        "status": {"phase": phase},
+    }
+
+
+def reads(kubectl: Kubectl) -> list[str]:
+    return [
+        call.arguments[3] for call in kubectl.calls if call.arguments[1] == USER_KINDS
+    ]
+
+
+def test_wait_unused_reads_no_workload_when_the_final_list_drops_nothing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world(objects={"platform": [pod(OLD)]})
+    kubectl.set_policy([API, RELAY])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert len(kubectl.calls) == 1
+    assert kubectl.clock.elapsed == 0
+
+
+def test_wait_unused_passes_when_nothing_names_a_dropped_image(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world(
+        platform=[
+            pod(OLD, "Succeeded"),
+            pod(OLD, "Failed"),
+            pod(RELAY),
+            workload(runs(API)),
+        ]
+    )
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert reads(kubectl) == NAMESPACES
+    assert kubectl.clock.elapsed == 0
+
+
+USES_OLD: dict[str, tuple[dict[str, Any], str]] = {
+    "running-pod": (pod(OLD), "Pod db-0"),
+    "pending-pod": (pod(OLD, "Pending"), "Pod db-0"),
+    "unknown-pod": (pod(OLD, "Unknown"), "Pod db-0"),
+    "pod-without-a-status": (
+        {key: value for key, value in pod(OLD).items() if key != "status"},
+        "Pod db-0",
+    ),
+    "init-container": (
+        pod(RELAY, initContainers=[{"name": "i", "image": OLD}]),
+        "Pod db-0",
+    ),
+    "tag-and-digest": (pod(OLD.replace("@", ":1.0.0@")), "Pod db-0"),
+    "deployment": (workload(runs(OLD)), "Deployment x"),
+    "stateful-set": (workload(runs(OLD), "StatefulSet"), "StatefulSet x"),
+    "daemon-set": (workload(runs(OLD), "DaemonSet"), "DaemonSet x"),
+}
+
+
+@pytest.mark.parametrize("case", USES_OLD)
+def test_wait_unused_names_what_still_uses_a_dropped_image(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, case: str
+) -> None:
+    user, name = USES_OLD[case]
+    kubectl = wide_world(**{"ate-system": [user]})
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert f"{name} in namespace ate-system uses {OLD}" in result.err
+    assert "IMAGE_POLICY_VALUES" in result.err
+    assert 600 <= kubectl.clock.elapsed < 610
+
+
+def test_wait_unused_waits_until_the_last_pod_is_gone(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world(platform=[pod(OLD)])
+
+    def replaced_after_a_minute(call: Call) -> Answer | None:
+        if kubectl.clock.elapsed >= 60:
+            kubectl.objects["platform"] = [pod(RELAY)]
+        return None
+
+    kubectl.on(replaced_after_a_minute)
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert 60 <= kubectl.clock.elapsed < 70
+
+
+ONE_POD = {"kind": "List", "items": [pod(RELAY)]}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Unable to connect to the server"),
+        done(1, json.dumps(ONE_POD), "daemonsets.apps is forbidden"),
+        done(0, ""),
+        done(0, "null"),
+        done(0, "{}"),
+        done(0, json.dumps({"items": None})),
+        done(0, json.dumps({"items": ["x"]})),
+        done(0, json.dumps({"items": [{"metadata": {"name": "x"}}]})),
+        done(0, json.dumps({"items": [{"kind": "Pod", "spec": {}}]})),
+    ],
+    ids=[
+        "unreachable",
+        "part-of-the-kinds",
+        "empty",
+        "null",
+        "no-items",
+        "items-null",
+        "item-text",
+        "no-kind",
+        "no-name",
+    ],
+)
+def test_wait_unused_never_takes_a_failed_read_for_unused(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, answer: Answer
+) -> None:
+    kubectl = wide_world()
+    broken = [True]
+    kubectl.on(
+        lambda call: answer if broken[0] and call.arguments[1] == USER_KINDS else None
+    )
+    result = unused(capsys, tmp_path, kubectl, "--timeout", "20")
+    assert result.code == 1
+    assert "after 20 s" in result.err
+    assert kubectl.clock.elapsed >= 20
+
+    def recovers(call: Call) -> Answer | None:
+        broken[0] = kubectl.clock.elapsed < 40
+        return None
+
+    kubectl.hooks.insert(0, recovers)
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+
+
+def test_wait_unused_retries_the_live_list_but_not_one_that_it_cannot_parse(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world()
+    failures = [done(1, "", "etcdserver: request timed out")] * 2
+    kubectl.on(lambda call: failures.pop() if failures else None)
+    assert unused(capsys, tmp_path, kubectl).code == 0
+    assert failures == []
+    kubectl = wide_world()
+    swap_in(kubectl.pair, APPROVED, "[]")
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert "Repairing a manual change" in result.err
+    assert kubectl.clock.elapsed == 0
+
+
+def test_wait_unused_refuses_a_bad_render_or_timeout_before_any_kubectl_call(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world()
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("kind: x\n")
+    for extra in (("--timeout", "nan"), ("--final", str(bad))):
+        assert unused(capsys, tmp_path, kubectl, *extra).code == 1
+    assert kubectl.calls == []
+
+
 # local-list
 
 
@@ -2422,7 +2795,7 @@ def stream(*documents: dict[str, Any]) -> str:
     return yaml.safe_dump_all(documents)
 
 
-def test_local_list_prints_both_keys(
+def test_local_list_prints_the_list_the_namespaces_and_no_previous_images(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chart: Path
 ) -> None:
     result = local_list(
@@ -2431,7 +2804,9 @@ def test_local_list_prints_both_keys(
     assert result.code == 0, result.err
     values = yaml.safe_load(result.out)
     names = sorted({definition["name"] for definition in images.image_definitions()})
-    assert list(values) == ["firstPartyImages", "namespaces"]
+    assert list(values) == ["firstPartyImages", "namespaces", "previousImages"]
+    # A caller's file comes earlier, so it cannot set them.
+    assert values["previousImages"] == []
     assert values["firstPartyImages"] == [
         f"ghcr.io/agent-director/{name}:local" for name in names
     ]
@@ -2662,11 +3037,16 @@ KIND_VALUES = CHART_DIRECTORY / "values-kind.yaml"
 def chart_pair(
     *arguments: str | Path, release: str = RELEASE
 ) -> tuple[Pair, dict[str, Any]]:
-    """The policy and binding that the real chart renders, and the policy's annotations."""
+    """The policy and binding that the real chart renders, and the policy's annotations.
+
+    The test list comes first, so that a file with a list replaces it.
+    """
     result = subprocess.run(
         [
             *("helm", "template", release, str(CHART_DIRECTORY)),
-            *("--namespace", "image-policy", *map(str, arguments)),
+            *("--namespace", "image-policy"),
+            *("-f", str(CHART_DIRECTORY / "ci/test-images-values.yaml")),
+            *map(str, arguments),
         ],
         capture_output=True,
         text=True,
@@ -2692,6 +3072,7 @@ def generated_values(
                     for name in ("relay", "unified-api")
                 ],
                 "namespaces": list(namespaces),
+                "previousImages": [],
             }
         ),
         encoding="utf-8",
@@ -2830,20 +3211,42 @@ def test_the_generated_file_gives_the_chart_its_list_and_its_namespaces(
     assert list(policy.namespaces) == ["platform-unit", "substrate-unit"]
 
 
+def test_the_kept_list_approves_the_images_of_both_versions(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    old, _ = chart_pair("-f", KIND_VALUES, "-f", generated_values(tmp_path, "1"))
+    final = generated_values(tmp_path, "2")
+    result = go(
+        capsys,
+        world(pair=old),
+        *("keep-live-list", "--context", CONTEXT, "--release", RELEASE),
+        *("--values", str(final)),
+    )
+    assert result.code == 0, result.err
+    wide = tmp_path / "wide.json"
+    wide.write_text(result.out)
+    lists = {}
+    for name, path in (("final", final), ("wide", wide)):
+        pair, _ = chart_pair("-f", KIND_VALUES, "-f", path)
+        lists[name] = set(parse(pair).approved)
+    assert lists["wide"] == lists["final"] | set(parse(old).approved)
+    assert "ghcr.io/agent-director/relay:1" in lists["wide"] - lists["final"]
+
+
 def test_a_caller_file_before_the_generated_file_cannot_replace_the_list_or_namespaces(
     tmp_path: Path,
 ) -> None:
     caller = tmp_path / "caller.yaml"
     caller.write_text(
-        'firstPartyImages: ["ghcr.io/agent-director/evil:x"]\nnamespaces: [default]\n'
+        'firstPartyImages: ["ghcr.io/agent-director/evil:x"]\nnamespaces: [elsewhere]\n'
     )
     generated = generated_values(tmp_path)
-    pair, _ = chart_pair("-f", KIND_VALUES, "-f", caller, "-f", generated)
+    pair, _ = chart_pair("-f", caller, "-f", KIND_VALUES, "-f", generated)
     policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
     assert "ghcr.io/agent-director/evil:x" not in policy.approved
-    assert "default" not in policy.namespaces
+    assert "elsewhere" not in policy.namespaces
     # In the other order the caller would replace both, which is why the order is fixed.
     pair, _ = chart_pair("-f", KIND_VALUES, "-f", generated, "-f", caller)
     policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
     assert "ghcr.io/agent-director/evil:x" in policy.approved
-    assert list(policy.namespaces) == ["default"]
+    assert list(policy.namespaces) == ["elsewhere"]

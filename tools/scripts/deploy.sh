@@ -50,7 +50,7 @@ MOCK_NAMESPACE=mock-tailnet
 PRIVATE_VALUES_FILE=
 SUBSTRATE_VALUES_FILE=
 KIND_VERIFY_CONFIG=
-IMAGE_POLICY_VALUES_FILE=
+IMAGE_POLICY_DIRECTORY=
 IMAGE_POLICY_ARGS=()
 CONTRACT=
 SUBSTRATE_HELM_ARGS=()
@@ -58,11 +58,13 @@ SUBSTRATE_HELM_ARGS=()
 SUBSTRATE_CATCHUP_ARMED=false
 # True once the first wait has passed: from then on the policy can refuse a pod of this deploy.
 IMAGE_POLICY_PROVEN=false
+# What a deploy that stops now leaves in the live list, when that needs saying.
+IMAGE_POLICY_NOTE=
 remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
-    if [[ -n "$IMAGE_POLICY_VALUES_FILE" ]]; then rm -f "$IMAGE_POLICY_VALUES_FILE"; fi
+    if [[ -n "$IMAGE_POLICY_DIRECTORY" ]]; then rm -rf "$IMAGE_POLICY_DIRECTORY"; fi
 }
 cleanup_private_values() {
     local status=$?
@@ -77,6 +79,7 @@ cleanup_private_values() {
         if [[ "$status" -ne 0 ]]; then print_refused_pods || true; fi
         catch_up_substrate || true
     fi
+    if [[ "$status" -ne 0 && -n "$IMAGE_POLICY_NOTE" ]]; then printf '%s\n' "$IMAGE_POLICY_NOTE" >&2; fi
     remove_private_files
     exit "$status"
 }
@@ -166,7 +169,7 @@ usage() {
         'Existing clusters require REUSE_CLUSTER=true and are not newly owned.' \
         'DEPLOY_VALUES and SUBSTRATE_VALUES optionally name Helm values files.' \
         'IMAGE_POLICY_VALUES optionally names a values file for the image policy chart (an absolute path), for example' \
-        'additionalImages for an image that you built; it comes before the generated list, which it cannot replace.' \
+        'additionalImages for an image that you built; the kind values and the generated list come after it.' \
         'IMAGE_POLICY_ALLOW_TAGS=true is required when CLUSTER_NAME is empty: the approved list then holds mutable tags.' \
         'MOCK_TAILNET=true deploys the Tailscale ingress of a kind cluster against a disposable control server' \
         'and ignores TAILSCALE_AUTH_KEY and TAILSCALE_DOMAIN; make mock-tailnet-down removes it.'
@@ -277,43 +280,64 @@ render_workloads() {
         run helm template "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate -f - "${substrate_args[@]}"
 }
 
-# Writes the images and namespaces of this deploy to a private file, and sets IMAGE_POLICY_ARGS to the files of the
-# policy release. The generated file comes last: a Helm list replaces an earlier one, and the caller's file must not be
-# able to replace the list or the namespaces.
+image_policy_on_cluster() {
+    local kubeconfig=()
+    if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
+    image_policy "$1" --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
+        --release "$IMAGE_POLICY_RELEASE" "${@:2}"
+}
+
+# The policy has two lists. `final` holds the images of this deploy, and `upgrade` also those of the live list, so that
+# the version that runs now is not refused while a deploy is in progress. A Helm list replaces an earlier one, so the
+# caller's file comes first: it can replace neither what a kind deploy needs nor the generated values.
+set_image_policy_args() {
+    IMAGE_POLICY_ARGS=()
+    if [[ -n "$IMAGE_POLICY_VALUES" ]]; then IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_DIRECTORY/caller.yaml"); fi
+    IMAGE_POLICY_ARGS+=(-f charts/image-policy/values-kind.yaml -f "$IMAGE_POLICY_DIRECTORY/$1-values.json")
+}
+
+render_image_policy() {
+    set_image_policy_args "$1"
+    run helm template "$IMAGE_POLICY_RELEASE" charts/image-policy --namespace "$IMAGE_POLICY_NAMESPACE" \
+        "${IMAGE_POLICY_ARGS[@]}" > "$IMAGE_POLICY_DIRECTORY/$1.yaml"
+}
+
+# Writes both lists and their renders to private files. It refuses a policy that would weaken the live one, or whose
+# final list lacks an image of the workloads. It only reads the cluster.
 # Call it as a plain command: inside `if`, `||` or `&&` a failed render would not stop the script.
-build_image_policy_values() {
+prepare_image_policy() {
     mkdir -p "$ROOT/.cache/deploy"
-    IMAGE_POLICY_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/image-policy-values.XXXXXXXX")
-    IMAGE_POLICY_ARGS=(-f charts/image-policy/values-kind.yaml)
-    if [[ -n "$IMAGE_POLICY_VALUES" ]]; then IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_VALUES"); fi
-    IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_VALUES_FILE")
+    IMAGE_POLICY_DIRECTORY=$(umask 077; mktemp -d "$ROOT/.cache/deploy/image-policy.XXXXXXXX")
+    # Both lists must come from the same file, also when the caller changes it during the deploy.
+    if [[ -n "$IMAGE_POLICY_VALUES" ]]; then cp "$IMAGE_POLICY_VALUES" "$IMAGE_POLICY_DIRECTORY/caller.yaml"; fi
     local mock=()
     if [[ "$MOCK_TAILNET" == true ]]; then mock=(--namespace "$MOCK_NAMESPACE"); fi
     render_workloads | image_policy local-list --tag "$IMAGE_TAG" --platform-namespace "$NAMESPACE" \
         --substrate-namespace "$SUBSTRATE_NAMESPACE" --operator-namespace "$PROVIDER_NAMESPACE" \
-        ${mock[@]+"${mock[@]}"} > "$IMAGE_POLICY_VALUES_FILE"
+        ${mock[@]+"${mock[@]}"} > "$IMAGE_POLICY_DIRECTORY/final-values.json"
+    render_image_policy final
+    { cat "$IMAGE_POLICY_DIRECTORY/final.yaml"; render_workloads; } | image_policy_on_cluster check-upgrade
+    image_policy_on_cluster keep-live-list --values "$IMAGE_POLICY_DIRECTORY/final-values.json" \
+        > "$IMAGE_POLICY_DIRECTORY/upgrade-values.json"
+    render_image_policy upgrade
 }
 
-# Refuses a policy that would weaken the live one, or whose list lacks an image of the workloads, before anything in the
-# cluster changes. Call it as a plain command.
-check_image_policy_upgrade() {
-    local kubeconfig=()
-    if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
-    {
-        run helm template "$IMAGE_POLICY_RELEASE" charts/image-policy --namespace "$IMAGE_POLICY_NAMESPACE" \
-            "${IMAGE_POLICY_ARGS[@]}"
-        render_workloads
-    } | image_policy check-upgrade --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
-        --release "$IMAGE_POLICY_RELEASE"
-}
-
-# Proves on the API server that the live policy refuses an unapproved image. It never allows the report mode, so a
-# policy in report mode stops the deploy. The arguments are the namespaces that must be covered, or --all.
-wait_image_policy() {
-    local kubeconfig=()
-    if [[ -n "${KUBECONFIG:-}" ]]; then kubeconfig=(--kubeconfig "$KUBECONFIG"); fi
-    image_policy wait-active --context "$KUBE_CONTEXT" ${kubeconfig[@]+"${kubeconfig[@]}"} \
-        --release "$IMAGE_POLICY_RELEASE" --expect "$IMAGE_POLICY_VALUES_FILE" "$@" ||
+# Installs the policy with the `upgrade` or the `final` list, and proves on the API server that the live policy is the
+# rendered one and refuses an unapproved image. It never allows the report mode, so a policy in report mode stops the
+# deploy. The other arguments are the namespaces that must be covered, or --all.
+install_image_policy() {
+    set_image_policy_args "$1"
+    if [[ "$1" == final && -n "$IMAGE_POLICY_NOTE" ]]; then
+        IMAGE_POLICY_NOTE='The image policy may already approve only the new version: run the deploy again to settle it.'
+    fi
+    helm_context upgrade --install "$IMAGE_POLICY_RELEASE" charts/image-policy \
+        --namespace "$IMAGE_POLICY_NAMESPACE" --create-namespace "${IMAGE_POLICY_ARGS[@]}" \
+        --timeout "$WAIT_TIMEOUT"
+    # The renders differ only when the live list had an image that the final one lacks.
+    if [[ "$1" == upgrade ]] && ! cmp -s "$IMAGE_POLICY_DIRECTORY/upgrade.yaml" "$IMAGE_POLICY_DIRECTORY/final.yaml"; then
+        IMAGE_POLICY_NOTE='The image policy still approves the images of earlier versions: run the deploy again to finish, or deploy the previous version to go back.'
+    fi
+    image_policy_on_cluster wait-active --expect "$IMAGE_POLICY_DIRECTORY/$1.yaml" "${@:2}" ||
         fail 'The image policy is not active.'
 }
 
@@ -735,16 +759,11 @@ deploy() {
         INGRESS_IMAGE=$(check_mock_render)
     fi
 
-    # The image policy comes before any workload, and nothing else is installed until it is proven active. The check
-    # only reads the cluster, so a refusal here changes nothing in it.
-    build_image_policy_values
-    check_image_policy_upgrade
+    # The image policy comes before any workload, and nothing else is installed until it is proven active.
+    prepare_image_policy
     kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
     kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
-    helm_context upgrade --install "$IMAGE_POLICY_RELEASE" charts/image-policy \
-        --namespace "$IMAGE_POLICY_NAMESPACE" --create-namespace "${IMAGE_POLICY_ARGS[@]}" \
-        --timeout "$WAIT_TIMEOUT"
-    wait_image_policy --require "$NAMESPACE" --require "$SUBSTRATE_NAMESPACE"
+    install_image_policy upgrade --require "$NAMESPACE" --require "$SUBSTRATE_NAMESPACE"
     IMAGE_POLICY_PROVEN=true
 
     helm_context upgrade --install "${PROVIDER_RELEASE_NAME}-rbac" charts/postgres-operator-rbac \
@@ -813,8 +832,10 @@ deploy() {
     SUBSTRATE_CATCHUP_ARMED=false
     upgrade_substrate
     wait_deployments "$SUBSTRATE_NAMESPACE" "$SUBSTRATE_RELEASE_NAME"
-    # Every namespace that the policy covers exists now.
-    wait_image_policy --all
+    # Every namespace that the policy covers exists now. The images of earlier versions leave the list only when nothing
+    # uses them any more: the Postgres operator can still be replacing a database pod.
+    image_policy_on_cluster wait-unused --final "$IMAGE_POLICY_DIRECTORY/final.yaml"
+    install_image_policy final --all
     printf 'Deployed %s profile to context %s; namespace=%s release=%s.\n' "$PROFILE" "$KUBE_CONTEXT" "$NAMESPACE" "$RELEASE_NAME"
     if [[ "$MOCK_TAILNET" == true ]]; then print_mock_usage; fi
 }

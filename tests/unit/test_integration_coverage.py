@@ -41,13 +41,18 @@ EXEMPTIONS_FILE = "tests/integration/coverage-exemptions.toml"
 # switches something off: the guard would no longer ask for it.
 REQUIRED_VALUES: dict[str, dict[str, Setting]] = {
     "platform": {"caddyTailscale.tailnet": "example.ts.net"},
+    "image-policy": {
+        "firstPartyImages[0]": f"ghcr.io/agent-director/example@sha256:{'0' * 64}"
+    },
 }
 # Values files that deploy.sh generates in this directory and deletes again. The renders that are
 # compared here do without the ones listed. The first two hold only generated names and secrets.
 # The third holds the list and the namespaces of the image policy, which have tests of their own
 # below.
 GENERATED_DIRECTORY = ".cache/deploy/"
-GENERATED_VALUES = ("private-values.", "substrate-values.", "image-policy-values.")
+GENERATED_VALUES = ("private-values.", "substrate-values.", "image-policy.")
+# The charts whose required values the deploy generates. Their integration render gets them too.
+GENERATED_REQUIREMENTS = ("image-policy",)
 VALUE_OPTIONS = {
     "-f",
     "--values",
@@ -215,19 +220,29 @@ def is_generated(values_file: str) -> bool:
 def recorded_upgrade(commands: Sequence[str], chart: str) -> Upgrade | None:
     """The recorded ``helm upgrade`` of ``charts/<chart>``, or None when there is none.
 
+    The image policy is upgraded twice, with the same options and another generated list.
+
     A command is the line the fake ``helm`` logged: the arguments after the shell removed its
     quotes, joined by blanks. Splitting at blanks restores them; ``shlex`` would strip quotes
     and backslashes that belong to a value.
     """
     recorded = [
-        words
+        parsed_upgrade(words[2:], chart)
         for words in map(str.split, commands)
         if words[:2] == ["helm", "upgrade"] and f"charts/{chart}" in words
     ]
     if not recorded:
         return None
-    assert len(recorded) == 1, f"deploy.sh installs charts/{chart} more than once"
-    words = iter(recorded[0][2:])
+    upgrades = 2 if chart == "image-policy" else 1
+    assert len(recorded) == upgrades, (
+        f"deploy.sh installs charts/{chart} more than once"
+    )
+    assert len(set(recorded)) == 1, f"deploy.sh gives charts/{chart} other options"
+    return recorded[0]
+
+
+def parsed_upgrade(arguments: Sequence[str], chart: str) -> Upgrade:
+    words = iter(arguments)
     positional: list[str] = []
     values: list[str] = []
     namespace = ""
@@ -269,6 +284,12 @@ def render_both(root: Path, chart: str, upgrade: Upgrade) -> RenderedChart:
         [
             *("helm", "template", upgrade.release, f"charts/{chart}"),
             *("--namespace", upgrade.namespace, *upgrade.values),
+            *(
+                word
+                for key, value in REQUIRED_VALUES.get(chart, {}).items()
+                if chart in GENERATED_REQUIREMENTS
+                for word in ("--set", f"{key}={value}")
+            ),
         ],
         cwd=root,
         text=True,
@@ -485,108 +506,11 @@ def test_the_cluster_dependent_template_names_are_found(text: str, found: bool) 
     assert bool(RENDER_DEPENDENT.search(text)) is found
 
 
-# The one use that is allowed: the image policy refuses an upgrade without its list of images,
-# because Helm drops the values of the earlier release as soon as a value is given. The branch
-# only fails and renders nothing, so it cannot change an object. The text must be the helper's
-# in charts/image-policy/templates/_helpers.tpl, word for word.
-REFUSE_EMPTY_LIST = (
-    "{{- if and .Release.IsUpgrade (not .Values.firstPartyImages) -}}\n"
-    '{{- fail "firstPartyImages is empty on an upgrade; pass the generated values file '
-    '(see charts/image-policy/README.md)" -}}\n'
-    "{{- end -}}\n"
-)
-
-
-def cluster_dependent(chart: str, text: str) -> bool:
-    """Whether a template of ``chart`` reads what only a cluster answers.
-
-    The helper of the image policy is removed once, and only for that chart.
-    """
-    if chart == "image-policy":
-        text = text.replace(REFUSE_EMPTY_LIST, "", 1)
-    return RENDER_DEPENDENT.search(text) is not None
-
-
-@pytest.mark.parametrize(
-    ("chart", "text", "found"),
-    [
-        ("image-policy", REFUSE_EMPTY_LIST, False),
-        (
-            "image-policy",
-            f'{{{{- define "x" -}}}}\n{REFUSE_EMPTY_LIST}{{{{- end -}}}}\n',
-            False,
-        ),
-        ("platform", REFUSE_EMPTY_LIST, True),
-        ("agent-substrate", REFUSE_EMPTY_LIST, True),
-        ("image-policy", REFUSE_EMPTY_LIST * 2, True),
-        (
-            "image-policy",
-            REFUSE_EMPTY_LIST + "{{ if .Release.IsUpgrade }}x{{ end }}",
-            True,
-        ),
-        (
-            "image-policy",
-            REFUSE_EMPTY_LIST + "{{ if .Release.IsInstall }}x{{ end }}",
-            True,
-        ),
-        ("image-policy", REFUSE_EMPTY_LIST + "{{ .Capabilities.KubeVersion }}", True),
-        # An object in the branch, an else, another condition and another message.
-        (
-            "image-policy",
-            REFUSE_EMPTY_LIST.replace("{{- fail", "kind: Secret\n{{- fail"),
-            True,
-        ),
-        (
-            "image-policy",
-            REFUSE_EMPTY_LIST.replace(
-                "{{- end -}}", "{{- else -}}\nkind: Secret\n{{- end -}}"
-            ),
-            True,
-        ),
-        (
-            "image-policy",
-            REFUSE_EMPTY_LIST.replace(
-                "(not .Values.firstPartyImages)", "(not .Values.other)"
-            ),
-            True,
-        ),
-        ("image-policy", REFUSE_EMPTY_LIST.replace("is empty", "is full"), True),
-    ],
-    ids=[
-        "the helper",
-        "the helper in a define",
-        "the helper in the platform chart",
-        "the helper in the substrate chart",
-        "the helper twice",
-        "a second IsUpgrade",
-        "IsInstall",
-        "Capabilities",
-        "an object in the branch",
-        "an else",
-        "another condition",
-        "another message",
-    ],
-)
-def test_only_the_helper_of_the_image_policy_may_read_the_release_state(
-    chart: str, text: str, found: bool
-) -> None:
-    assert cluster_dependent(chart, text) is found
-
-
-def test_the_exception_is_the_text_of_the_helper_of_the_image_policy() -> None:
-    helpers = (REPO_ROOT / "charts/image-policy/templates/_helpers.tpl").read_text()
-    assert helpers.count(REFUSE_EMPTY_LIST) == 1
-
-
 def test_no_chart_template_depends_on_the_cluster_it_is_rendered_for() -> None:
     """The guard renders without a cluster, so such a template would escape it."""
     templates = REPO_ROOT.glob("charts/*/templates/**/*.*")
     assert [
-        str(path)
-        for path in templates
-        if cluster_dependent(
-            path.relative_to(REPO_ROOT / "charts").parts[0], path.read_text()
-        )
+        str(path) for path in templates if RENDER_DEPENDENT.search(path.read_text())
     ] == []
 
 
@@ -668,6 +592,25 @@ def test_guard_names_the_list_for_an_unknown_generated_values_file() -> None:
     command = f"helm upgrade p charts/platform -f {GENERATED_DIRECTORY}new.Ab12"
     with pytest.raises(AssertionError, match="GENERATED_VALUES"):
         recorded_upgrade([command], "platform")
+
+
+def test_guard_allows_a_second_upgrade_only_of_the_policy_and_with_the_same_options(
+    commands: list[str],
+) -> None:
+    first, second = [
+        command
+        for command in commands
+        if " charts/image-policy " in command and command.startswith("helm upgrade")
+    ]
+    assert recorded_upgrade([first, second], "image-policy") is not None
+    with pytest.raises(AssertionError, match="other options"):
+        recorded_upgrade([first, f"{second} --set a=b"], "image-policy")
+    for recorded in ([first], [first, second, second]):
+        with pytest.raises(AssertionError, match="more than once"):
+            recorded_upgrade(recorded, "image-policy")
+    platform = "helm upgrade p charts/platform --namespace n"
+    with pytest.raises(AssertionError, match="more than once"):
+        recorded_upgrade([platform, platform], "platform")
 
 
 def test_guard_keeps_quotes_and_backslashes_of_the_recorded_values() -> None:
@@ -909,6 +852,8 @@ def test_guard_accepts_the_list_and_the_revision_that_a_kind_deploy_changes(
 # --- The image policy covers every image and namespace of the integration run ------------
 
 POLICY_RELEASE = "image-policy"
+# The chart refuses an empty list, so a render without a deploy's list needs this one.
+TEST_IMAGES = Path("charts/image-policy/ci/test-images-values.yaml")
 # The IMAGE_TAG that integration_commands gives the deploy.
 INTEGRATION_TAG = "integration"
 
@@ -1241,8 +1186,10 @@ def test_a_test_image_is_not_in_the_default_list_and_is_in_the_kind_list(
     run_commands: tuple[str, ...],
 ) -> None:
     headscale = "docker.io/headscale/headscale"
-    default = rendered_policy(REPO_ROOT)
-    kind = rendered_policy(REPO_ROOT, [Path("charts/image-policy/values-kind.yaml")])
+    default = rendered_policy(REPO_ROOT, [TEST_IMAGES])
+    kind = rendered_policy(
+        REPO_ROOT, [TEST_IMAGES, Path("charts/image-policy/values-kind.yaml")]
+    )
     assert not [image for image in default.approved if image.startswith(headscale)]
     assert [image for image in kind.approved if image.startswith(headscale)]
     missing = image_problems(REPO_ROOT, run_commands, default.approved)
@@ -1262,7 +1209,7 @@ def test_the_default_namespaces_are_those_of_the_default_renders(
     )
     chart = image_policy.chart_namespaces(REPO_ROOT / "charts/image-policy")
     assert sorted(chart) == used
-    assert sorted(rendered_policy(REPO_ROOT).namespaces) == used
+    assert sorted(rendered_policy(REPO_ROOT, [TEST_IMAGES]).namespaces) == used
 
 
 # --- Containers that integration tests start themselves ---------------------------------

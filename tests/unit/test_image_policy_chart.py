@@ -37,6 +37,11 @@ EMERGENCY: Manifest = {
     "review_by": "2026-12-15",
 }
 LISTED: Manifest = {"firstPartyImages": [FIRST]}
+PORT = f"registry.example.com:5000/team/tool@{OTHER_DIGEST}"
+PORT_TAG = "registry.example.com:5000/team/tool:dev"
+# The one first-party digest that a checked-in file may name. No image has it.
+FAKE = f"ghcr.io/agent-director/example@sha256:{'0' * 64}"
+TEST_IMAGES = "ci/test-images-values.yaml"
 
 # The expressions that the policy must hold, with the whitespace collapsed. They were proven on a real
 # API server, so a change to any of them needs the same proof.
@@ -63,7 +68,7 @@ REFS = (
 ONE_DIGEST = "variables.raw.all(r, r.split('@').size() <= 2)"
 ALL_APPROVED = "variables.refs.all(r, r in variables.approved)"
 ONE_DIGEST_MESSAGE = "an image reference holds more than one digest"
-UPGRADE_MESSAGE = "firstPartyImages is empty on an upgrade"
+EMPTY_MESSAGE = "firstPartyImages is empty; pass the generated values file"
 ANNOTATION = "agent-director.io/"
 
 
@@ -96,9 +101,11 @@ def helm(
     skip_schema: bool = False,
     args: Sequence[str] = (),
     release: str = RELEASE_NAME,
+    test_images: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     command = ["helm", "template", release, str(chart), "--namespace", RELEASE_NAME]
-    for file in files:
+    # The chart refuses an empty list. The test list comes first, so that a case can replace it.
+    for file in ([chart / TEST_IMAGES] if test_images else []) + list(files):
         command.extend(["--values", str(file)])
     for key, value in (values or {}).items():
         command.extend(["--set-json", f"{key}={json.dumps(value)}"])
@@ -303,15 +310,21 @@ def test_no_checked_in_file_names_a_first_party_digest_or_a_list() -> None:
     assert values == {
         "firstPartyImages": [],
         "additionalImages": [],
+        "previousImages": [],
         "emergencyImages": [],
         "allowTagReferences": False,
         "includeTestImages": False,
         "enforcement": {"mode": "enforce", "reason": ""},
     }
     first_party_digest = re.compile(r"ghcr\.io/agent-director/\S*@sha256:[0-9a-f]{64}")
-    for path in sorted((ROOT / "charts/image-policy").rglob("*")):
-        if path.is_file():
-            assert not first_party_digest.search(path.read_text()), path
+    found = {
+        str(path.relative_to(ROOT / "charts/image-policy")): images
+        for path in sorted((ROOT / "charts/image-policy").rglob("*"))
+        if path.is_file() and (images := first_party_digest.findall(path.read_text()))
+    }
+    assert found == {TEST_IMAGES: [FAKE]}
+    test_values = (ROOT / "charts/image-policy" / TEST_IMAGES).read_text()
+    assert yaml.safe_load(test_values) == {"firstPartyImages": [FAKE]}
 
 
 def test_the_revision_follows_the_list_and_not_its_order(chart: Path) -> None:
@@ -440,11 +453,44 @@ def test_policy_names_stay_within_63_characters(chart: Path) -> None:
     assert pair(chart, release="true")[0]["metadata"]["name"] == "true-approved-images"
 
 
-def test_a_first_install_with_the_defaults_renders_and_an_upgrade_with_a_list_does_too(
+def test_an_empty_list_is_refused_on_an_install_and_on_an_upgrade(chart: Path) -> None:
+    for args in ((), ("--is-upgrade",)):
+        for skip_schema in (False, True):
+            result = helm(chart, args=args, test_images=False, skip_schema=skip_schema)
+            assert result.returncode != 0
+            assert EMPTY_MESSAGE in result.stderr, result.stderr
+        assert objects(chart, LISTED, args=args)
+
+
+def test_previous_images_join_the_list(chart: Path) -> None:
+    old = f"ghcr.io/agent-director/unified-api@{OTHER_DIGEST}"
+    values = {**LISTED, "previousImages": [THIRD, old, FIRST]}
+    assert approved(pair(chart, values)[0]) == sorted(
+        {FIRST, THIRD, old, *inventory("platform", "runtime")}
+    )
+
+
+@pytest.mark.parametrize("key", ["additionalImages", "previousImages"])
+def test_a_registry_with_a_port_is_accepted(chart: Path, key: str) -> None:
+    assert PORT in approved(pair(chart, {**LISTED, key: [PORT]})[0])
+    tagged = {**LISTED, "allowTagReferences": True, key: [PORT_TAG]}
+    assert PORT_TAG in approved(pair(chart, tagged)[0])
+
+
+def test_an_emergency_image_of_a_registry_with_a_port_is_accepted(chart: Path) -> None:
+    values = {**LISTED, "emergencyImages": [{**EMERGENCY, "image": PORT}]}
+    assert PORT in approved(pair(chart, values)[0])
+
+
+def test_a_namespace_that_only_resembles_a_system_namespace_is_accepted(
     chart: Path,
 ) -> None:
-    assert objects(chart)
-    assert objects(chart, LISTED, args=("--is-upgrade",))
+    names = ["defaults", "kubernetes", "my-kube-system", "openshifts", "my-openshift"]
+    _, binding = pair(chart, {**LISTED, "namespaces": names})
+    (expression,) = binding["spec"]["matchResources"]["namespaceSelector"][
+        "matchExpressions"
+    ]
+    assert expression["values"] == names
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +502,6 @@ class Refusal(NamedTuple):
     values: Mapping[str, Any]
     message: str
     in_schema: bool = True
-    args: tuple[str, ...] = ()
 
 
 ENDINGS = {
@@ -499,9 +544,8 @@ for name, bad in spoiled(FIRST):
         {"firstPartyImages": [bad]}, "firstPartyImages entry"
     )
 for name, bad in spoiled(THIRD):
-    REFUSALS[f"additional-{name}"] = Refusal(
-        {**LISTED, "additionalImages": [bad]}, "additionalImages entry"
-    )
+    for key in ("additionalImages", "previousImages"):
+        REFUSALS[f"{key}-{name}"] = Refusal({**LISTED, key: [bad]}, f"{key} entry")
     REFUSALS[f"emergency-{name}"] = Refusal(
         {**LISTED, "emergencyImages": with_added(image=bad)}, "emergencyImages image"
     )
@@ -515,7 +559,34 @@ for name, bad in spoiled("2026-12-01"):
         {**LISTED, "emergencyImages": with_added(review_by=bad)},
         "emergencyImages review_by",
     )
+for name, bad in {
+    "port-without-digits": PORT.replace("5000", ""),
+    "port-with-letters": PORT.replace("5000", "http"),
+    "port-of-six-digits": PORT.replace("5000", "500000"),
+    "port-on-a-host-without-a-dot": f"localhost:5000/team/tool@{DIGEST}",
+}.items():
+    REFUSALS[f"emergency-{name}"] = Refusal(
+        {**LISTED, "emergencyImages": with_added(image=bad)}, "emergencyImages image"
+    )
+    for key in ("additionalImages", "previousImages"):
+        for tags in (False, True):
+            REFUSALS[f"{key}-{name}-{'tags' if tags else 'digests'}"] = Refusal(
+                {**LISTED, "allowTagReferences": tags, key: [bad]}, f"{key} entry"
+            )
+for name in ("default", "kube-system", "kube-x", "openshift", "openshift-dns"):
+    REFUSALS[f"namespaces-{name}"] = Refusal(
+        {"namespaces": ["platform", name]}, f'namespaces entry "{name}" is a system'
+    )
 REFUSALS |= {
+    "previous-not-a-list": Refusal(
+        {**LISTED, "previousImages": 3}, "previousImages must be a list"
+    ),
+    "previous-not-a-string": Refusal(
+        {**LISTED, "previousImages": [3]}, "previousImages entry 3 is not a string"
+    ),
+    "previous-tag-without-allowTagReferences": Refusal(
+        {**LISTED, "previousImages": [THIRD_TAG]}, "previousImages entry"
+    ),
     "values-unknown-key": Refusal({"surprise": 1}, 'unknown value "surprise"'),
     "enforcement-unknown-key": Refusal(
         {"enforcement": {"surprise": 1}}, 'unknown value "enforcement.surprise"'
@@ -665,24 +736,6 @@ REFUSALS |= {
         "enforcement.reason is required in report mode",
         in_schema=False,
     ),
-    "additional-with-an-empty-first-party-list": Refusal(
-        {"additionalImages": [THIRD]},
-        "additionalImages is set but firstPartyImages is empty",
-        in_schema=False,
-    ),
-    "emergency-with-an-empty-first-party-list": Refusal(
-        {"emergencyImages": [EMERGENCY]},
-        "emergencyImages is set but firstPartyImages is empty",
-        in_schema=False,
-    ),
-    "report-with-an-empty-first-party-list": Refusal(
-        {"enforcement": {"mode": "report", "reason": "Signing is down"}},
-        "report mode is set but firstPartyImages is empty",
-        in_schema=False,
-    ),
-    "upgrade-with-an-empty-first-party-list": Refusal(
-        {}, UPGRADE_MESSAGE, in_schema=False, args=("--is-upgrade",)
-    ),
 }
 
 
@@ -691,7 +744,7 @@ def test_a_refusal_comes_from_the_template_when_the_schema_check_is_off(
     chart: Path, case: str
 ) -> None:
     refusal = REFUSALS[case]
-    result = helm(chart, refusal.values, skip_schema=True, args=refusal.args)
+    result = helm(chart, refusal.values, skip_schema=True)
     assert result.returncode != 0, result.stdout
     assert refusal.message in result.stderr, result.stderr
 
@@ -701,7 +754,7 @@ def test_a_refusal_comes_from_the_schema_first_when_it_covers_the_rule(
     chart: Path, case: str
 ) -> None:
     refusal = REFUSALS[case]
-    result = helm(chart, refusal.values, args=refusal.args)
+    result = helm(chart, refusal.values)
     assert result.returncode != 0, result.stdout
     if refusal.in_schema:
         assert SCHEMA_ERROR in result.stderr, result.stderr
@@ -808,7 +861,7 @@ def template_files() -> list[Path]:
 
 def test_no_template_asks_the_cluster_or_is_a_hook() -> None:
     for path in template_files():
-        for forbidden in (".Capabilities", "lookup", "helm.sh/hook"):
+        for forbidden in (".Capabilities", ".Release.Is", "lookup", "helm.sh/hook"):
             assert forbidden not in path.read_text(), path.name
 
 
@@ -1429,7 +1482,7 @@ DEPLOYMENTS = {
         Render("platform", "platform", files),
         Render("agent-substrate", "agent-substrate"),
         Render("postgres-operator-rbac", operator),
-        Render("image-policy", "image-policy"),
+        Render("image-policy", "image-policy", (TEST_IMAGES,)),
     )
     for profile, files in (("production", ()), ("kind", ("values-kind.yaml",)))
     for operator in ("platform", "operators")

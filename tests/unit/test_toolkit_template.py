@@ -654,7 +654,8 @@ case "$name" in
     case " $* " in
       *' get service '*) printf '7233' ;;
       *' rollout status '*) ;;
-      *' run '*)
+      *' create '*)
+        [[ "$*" != *' -f - '* ]] || cp /dev/stdin "$FAKE_ROOT/admission-pod.json"
         case "${FAKE_ADMISSION:-admitted}" in
           admitted) printf 'pod/worker\n' ;;
           refused)
@@ -764,7 +765,7 @@ def admission_runs(driver: KindDriver) -> list[str]:
     return [
         line
         for line in driver.commands
-        if line.startswith("kubectl") and " run " in line
+        if line.startswith("kubectl") and " create " in line
     ]
 
 
@@ -801,9 +802,25 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
     kubeconfig = driver.platform / f".cache/clusters/{CLUSTER}/kubeconfig"
     assert run == (
         f"kubectl --kubeconfig {kubeconfig} --context kind-{CLUSTER} --request-timeout=20s"
-        f" -n platform run worker-nexus-admission --image={NEXUS_NAME}:dev"
-        " --restart=Never --dry-run=server -o name"
+        " -n platform create --dry-run=server -f - -o name"
     )
+    # The security settings of the worker, so that Pod Security does not answer for the policy.
+    sent = json.loads((driver.root / "admission-pod.json").read_text())
+    assert sent["kind"] == "Pod"
+    assert sent["metadata"] == {"name": "worker-nexus-admission"}
+    (container,) = sent["spec"].pop("containers")
+    assert container["image"] == f"{NEXUS_NAME}:dev"
+    assert sent["spec"] == {
+        "automountServiceAccountToken": False,
+        "securityContext": {
+            "runAsNonRoot": True,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+    }
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
     assert not [
         line
         for line in driver.commands

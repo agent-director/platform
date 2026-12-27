@@ -662,6 +662,7 @@ def _trivy_failures(report: dict[str, Any]) -> set[tuple[str, str]]:
 
 
 PLATFORM_RECIPIENTS = "ci/test-recipient-values.yaml"
+POLICY_TEST_IMAGES = "charts/image-policy/ci/test-images-values.yaml"
 CHECKOV_PLATFORM_VARS = ("--var-file", f"charts/platform/{PLATFORM_RECIPIENTS}")
 
 
@@ -776,9 +777,26 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         for line in lines
     )
     assert any(
-        line.endswith("charts/image-policy") and "--helm-values" not in line
+        line.endswith(f"--helm-values {POLICY_TEST_IMAGES} charts/image-policy")
         for line in lines
     )
+
+
+def test_every_recipe_gives_the_policy_chart_its_test_list() -> None:
+    lines = [
+        line
+        for line in (ROOT / "Makefile").read_text().splitlines()
+        if re.search(
+            r"(helm (lint|template image-policy)|-d|trivy .*) charts/image-policy\b",
+            line,
+        )
+    ]
+    assert len(lines) == 10
+    assert [
+        line
+        for line in lines
+        if "$(POLICY_CI)" not in line and POLICY_TEST_IMAGES not in line
+    ] == []
 
 
 @pytest.mark.parametrize(
@@ -926,48 +944,56 @@ def test_checkov_helm_charts_pass_cleanly(
         )
 
 
-def test_checkov_reads_the_policy_only_chart_and_has_nothing_to_report(
-    tmp_path: Path,
-) -> None:
-    """Checkov has no check for admission policies, so it answers with a bare summary.
+# Only a render turns it into YAML: Trivy also scans a template that is plain YAML.
+PRIVILEGED_DEPLOYMENT = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  selector: {matchLabels: {app: planted}}
+  template:
+    metadata: {labels: {app: planted}}
+    spec:
+      containers:
+        - name: planted
+          image: registry.example.com/planted:1
+          securityContext: {privileged: true}
+"""
 
-    The render tests and the schema check fail first when the chart does not render.
+
+@pytest.mark.parametrize("scanner", ["checkov", "trivy"])
+def test_the_scanners_render_the_policy_chart_with_its_test_list(
+    tmp_path: Path, scanner: str
+) -> None:
+    """Neither has a check for an admission policy, so a render that fails looks like a pass.
+
+    A planted workload shows that the chart renders, and that it needs the test list for that.
     """
     _prepare_checkov_workspace(tmp_path, ("image-policy",))
-    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
-    result = subprocess.run(
-        [
-            "mise",
-            "exec",
-            "--",
-            "uvx",
-            f"checkov@{_makefile_var('CHECKOV_VERSION')}",
-            "--framework",
-            "helm",
-            "-d",
-            "charts/image-policy",
-            "--config-file",
-            ".checkov.yaml",
-            "--quiet",
-            "--compact",
-            "-o",
-            "json",
-        ],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    summary = json.loads(result.stdout)
-    assert {key: summary[key] for key in summary if key != "checkov_version"} == {
-        "passed": 0,
-        "failed": 0,
-        "skipped": 0,
-        "parsing_errors": 0,
-        "resource_count": 0,
-    }
+    planted = tmp_path / "charts/image-policy/templates/planted.yaml"
+    planted.write_text(PRIVILEGED_DEPLOYMENT)
+
+    def failures(*values: str) -> set[str]:
+        if scanner == "trivy":
+            return {
+                check for _, check in _trivy_failures(_trivy_scan(tmp_path, *values)[1])
+            }
+        options = [word for path in values for word in ("--var-file", path)]
+        _, reports = _run_checkov(
+            tmp_path, "helm", "-d", "charts/image-policy", *options
+        )
+        return {
+            check["check_id"]
+            for report in reports
+            for check in report.get("results", {}).get("failed_checks", ())
+        }
+
+    privileged = {"checkov": "CKV_K8S_16", "trivy": "KSV-0017"}[scanner]
+    assert privileged in failures(POLICY_TEST_IMAGES)
+    assert failures() == set()
+    planted.unlink()
+    assert failures(POLICY_TEST_IMAGES) == set()
 
 
 def test_checkov_helm_violation_positive_control(tmp_path: Path) -> None:

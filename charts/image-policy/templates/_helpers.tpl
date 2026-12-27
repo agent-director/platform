@@ -5,25 +5,19 @@ At most 63 characters: the release name is cut to 47 and the suffix adds 16.
 {{- printf "%s-approved-images" (.Release.Name | trunc 47 | trimSuffix "-") -}}
 {{- end -}}
 
-{{/*
-The one place the release state is read. Helm drops the earlier values of a release as soon as
-any value is given, so an upgrade without the generated values file would empty the list.
-*/}}
-{{- define "image-policy.refuseEmptyListOnUpgrade" -}}
-{{- if and .Release.IsUpgrade (not .Values.firstPartyImages) -}}
-{{- fail "firstPartyImages is empty on an upgrade; pass the generated values file (see charts/image-policy/README.md)" -}}
-{{- end -}}
-{{- end -}}
-
 {{/* Patterns of the references. Every one excludes quotes, backslashes, spaces and newlines. */}}
 {{- define "image-policy.pattern.namespace" -}}
 [a-z0-9]([-a-z0-9]*[a-z0-9])?
+{{- end -}}
+{{/* The namespaces of the cluster's own pods, whose images no list names. */}}
+{{- define "image-policy.pattern.systemNamespace" -}}
+(default|kube-.*|openshift(-.*)?)
 {{- end -}}
 {{- define "image-policy.pattern.firstParty" -}}
 ghcr\.io/agent-director/[a-z0-9][a-z0-9._-]*
 {{- end -}}
 {{- define "image-policy.pattern.repository" -}}
-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)+
+[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)+
 {{- end -}}
 {{- define "image-policy.pattern.digest" -}}
 sha256:[0-9a-f]{64}
@@ -100,7 +94,7 @@ empty list and on the inventory exist only here.
 {{- define "image-policy.validate" -}}
 {{- $values := .Values -}}
 {{- range $key, $_ := $values -}}
-{{- if not (has $key (list "namespaces" "firstPartyImages" "additionalImages" "emergencyImages" "allowTagReferences" "includeTestImages" "enforcement")) -}}
+{{- if not (has $key (list "namespaces" "firstPartyImages" "additionalImages" "previousImages" "emergencyImages" "allowTagReferences" "includeTestImages" "enforcement")) -}}
 {{- fail (printf "unknown value %q" $key) -}}
 {{- end -}}
 {{- end -}}
@@ -134,6 +128,7 @@ empty list and on the inventory exist only here.
 {{- fail "namespaces must not be empty" -}}
 {{- end -}}
 {{- $namespace := printf "^%s$" (include "image-policy.pattern.namespace" .) -}}
+{{- $system := printf "^%s$" (include "image-policy.pattern.systemNamespace" .) -}}
 {{- $seen := dict -}}
 {{- range $values.namespaces -}}
 {{- if gt (len .) 63 -}}
@@ -141,6 +136,9 @@ empty list and on the inventory exist only here.
 {{- end -}}
 {{- if not (regexMatch $namespace .) -}}
 {{- fail (printf "namespaces entry %q is not a DNS label" .) -}}
+{{- end -}}
+{{- if regexMatch $system . -}}
+{{- fail (printf "namespaces entry %q is a system namespace; the policy would refuse the cluster's own pods" .) -}}
 {{- end -}}
 {{- if hasKey $seen . -}}
 {{- fail (printf "namespaces entry %q is listed twice" .) -}}
@@ -156,6 +154,9 @@ empty list and on the inventory exist only here.
 {{- end -}}
 
 {{- include "image-policy.stringList" (dict "name" "firstPartyImages" "value" $values.firstPartyImages) -}}
+{{- if not $values.firstPartyImages -}}
+{{- fail "firstPartyImages is empty; pass the generated values file (see charts/image-policy/README.md)" -}}
+{{- end -}}
 {{- $firstParty := printf "^%s%s$" (include "image-policy.pattern.firstParty" .) $reference -}}
 {{- range $values.firstPartyImages -}}
 {{- if not (regexMatch $firstParty .) -}}
@@ -163,11 +164,14 @@ empty list and on the inventory exist only here.
 {{- end -}}
 {{- end -}}
 
-{{- include "image-policy.stringList" (dict "name" "additionalImages" "value" $values.additionalImages) -}}
-{{- $additional := printf "^%s%s$" (include "image-policy.pattern.repository" .) $reference -}}
-{{- range $values.additionalImages -}}
-{{- if not (regexMatch $additional .) -}}
-{{- fail (printf "additionalImages entry %q is not <repository>@sha256:<digest> (a tag only with allowTagReferences)" .) -}}
+{{- $repository := printf "^%s%s$" (include "image-policy.pattern.repository" .) $reference -}}
+{{- range $name := list "additionalImages" "previousImages" -}}
+{{- $list := index $values $name -}}
+{{- include "image-policy.stringList" (dict "name" $name "value" $list) -}}
+{{- range $list -}}
+{{- if not (regexMatch $repository .) -}}
+{{- fail (printf "%s entry %q is not <repository>@sha256:<digest> (a tag only with allowTagReferences)" $name .) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -203,18 +207,6 @@ empty list and on the inventory exist only here.
 {{- end -}}
 {{- end -}}
 
-{{- if not $values.firstPartyImages -}}
-{{- if $values.additionalImages -}}
-{{- fail "additionalImages is set but firstPartyImages is empty; pass the generated values file" -}}
-{{- end -}}
-{{- if $values.emergencyImages -}}
-{{- fail "emergencyImages is set but firstPartyImages is empty; pass the generated values file" -}}
-{{- end -}}
-{{- if eq $enforcement.mode "report" -}}
-{{- fail "report mode is set but firstPartyImages is empty; pass the generated values file" -}}
-{{- end -}}
-{{- end -}}
-
 {{- $_ := include "image-policy.inventory" . -}}
 {{- end -}}
 
@@ -226,7 +218,7 @@ empty list and on the inventory exist only here.
 {{- range .Values.emergencyImages -}}
 {{- $emergency = append $emergency .image -}}
 {{- end -}}
-{{- concat .Values.firstPartyImages .Values.additionalImages $emergency $inventory | sortAlpha | uniq | toJson -}}
+{{- concat .Values.firstPartyImages .Values.additionalImages .Values.previousImages $emergency $inventory | sortAlpha | uniq | toJson -}}
 {{- end -}}
 
 {{/* What helm install prints after the release. */}}

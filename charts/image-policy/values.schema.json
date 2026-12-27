@@ -6,6 +6,7 @@
     "namespaces",
     "firstPartyImages",
     "additionalImages",
+    "previousImages",
     "emergencyImages",
     "allowTagReferences",
     "includeTestImages",
@@ -20,7 +21,10 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 63,
-        "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        "not": {
+          "pattern": "^(default|kube-.*|openshift(-.*)?)$"
+        }
       }
     },
     "firstPartyImages": {
@@ -35,6 +39,12 @@
         "type": "string"
       }
     },
+    "previousImages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "emergencyImages": {
       "type": "array",
       "items": {
@@ -44,7 +54,7 @@
         "properties": {
           "image": {
             "type": "string",
-            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
           },
           "reason": {
             "type": "string",
@@ -100,7 +110,12 @@
           },
           "additionalImages": {
             "items": {
-              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
+            }
+          },
+          "previousImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
             }
           }
         }
@@ -114,7 +129,12 @@
           },
           "additionalImages": {
             "items": {
-              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "previousImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
             }
           }
         }

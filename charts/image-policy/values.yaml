@@ -6,12 +6,17 @@ namespaces:
   - ate-system
 
 # The platform's own images, written ghcr.io/agent-director/<name>@sha256:<digest>.
-# The deploy command writes this list into a generated values file; it is empty here
-# so that no checked-in file pins a digest that a base-image update would change.
+# The deploy command writes this list into a generated values file; the chart refuses to render
+# without one. It is empty here so that no checked-in file pins a digest that a base-image
+# update would change.
 firstPartyImages: []
 
 # Third-party images beyond the inventory, written <repository>@sha256:<digest>.
 additionalImages: []
+
+# Images that the list of an earlier deploy approved, written like additionalImages. The deploy
+# command sets them while an upgrade or a rollback is in progress and empties them at its end.
+previousImages: []
 
 # Exact images admitted for a stated reason, each with image, reason, added and review_by.
 emergencyImages: []

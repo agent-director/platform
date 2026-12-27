@@ -2,8 +2,10 @@
 
 ``local-list`` turns the rendered workload charts into the values that the ``image-policy`` chart
 needs, ``check-upgrade`` refuses an upgrade that would weaken the live policy or refuse a rendered
-workload, and ``wait-active`` proves on a real API server that the policy refuses an image that is
-not on its list. It needs PyYAML, so it runs with ``uv run --locked``.
+workload, ``keep-live-list`` adds the live list to those values, for as long as an upgrade is in
+progress, ``wait-active`` proves on a real API server that the live policy is the rendered one and
+refuses an image that is not on its list, and ``wait-unused`` waits until nothing uses the images
+that the last step of a deploy takes off the list. It needs PyYAML, so it runs with ``uv run --locked``.
 
 The control fails closed. An exit status alone never counts as a refusal, text that is not
 expected never counts as success, and every error of kubectl is retried until the deadline or
@@ -43,15 +45,23 @@ SUBSTRATE = "agent-substrate"
 # The substrate chart creates these. Without a Namespace object of the same name, the chart's
 # value renamed it.
 CHART_CREATED = ("agent-workloads", "ate-system")
-# Namespaces that hold workloads the policy must not cover, with the reason.
-EXCLUDED_NAMESPACES: dict[str, str] = {
-    "openshift-sandboxed-containers-operator": "Red Hat's operator, which OLM installs",
-}
-# What the render may put into an excluded namespace.
+# The namespaces of the cluster's own pods, whose images no list names.
+SYSTEM_NAMESPACE = re.compile(r"default|kube-.*|openshift(-.*)?")
+# The system namespace that a chart uses: OLM installs Red Hat's operator there.
+EXCLUDED_NAMESPACE = "openshift-sandboxed-containers-operator"
+# What the render may put into it.
 EXCLUDED_KINDS = frozenset({"Namespace", "OperatorGroup", "Subscription"})
 
 # The parts of a pod spec that hold containers.
 CONTAINER_LISTS = ("containers", "initContainers", "ephemeralContainers")
+
+# What can start a pod with an image of its own, or runs one. A ReplicaSet follows its Deployment.
+IMAGE_USERS = {
+    "Pod": "pods",
+    "Deployment": "deployments.apps",
+    "StatefulSet": "statefulsets.apps",
+    "DaemonSet": "daemonsets.apps",
+}
 
 COMMAND_TIMEOUT = 30.0
 REQUEST_TIMEOUT = "10s"
@@ -60,6 +70,9 @@ PROBE_TIMEOUT = 20.0
 # The proof is 5 rounds, and with 5 namespaces each is 17 kubectl calls, which a slow node needs
 # minutes for.
 DEFAULT_TIMEOUT = 300.0
+# How long wait-unused gives the operators to replace their pods, and how often it looks.
+UNUSED_TIMEOUT = 600.0
+UNUSED_PAUSE = 5.0
 ROUNDS = 5
 MIN_SECONDS = 5.0
 PAUSE = 1.0
@@ -173,11 +186,6 @@ def is_namespace(value: object) -> bool:
     )
 
 
-def is_system_namespace(name: str) -> bool:
-    """Whether the namespace holds the cluster's own pods, which no list names."""
-    return name == "default" or name.startswith("kube-")
-
-
 def is_tag_reference(image: str) -> bool:
     return "@" not in image
 
@@ -244,6 +252,15 @@ class Cluster:
         except OSError as error:
             reason = error.strerror or type(error).__name__
             raise NotReady(f"kubectl {command} could not run: {reason}") from None
+
+    def find_object(self, kind: str, name: str) -> dict[str, Any] | None:
+        """The object, or None when kubectl says that there is none."""
+        result = self.run("get", kind, name, "--ignore-not-found", "-o", "json")
+        if result.returncode != 0:
+            raise NotReady(f"kubectl get {kind} {name} failed: {detail(result)}")
+        if not result.stdout.strip():
+            return None
+        return json_object(result.stdout, f"kubectl get {kind} {name}")
 
     def get_object(self, kind: str, name: str) -> dict[str, Any]:
         result = self.run("get", kind, name, "-o", "json")
@@ -531,6 +548,47 @@ def parse_policy(policy: object, binding: object, release: str) -> Policy:
     return Policy(name, enforcing, revision, approved, namespaces)
 
 
+def differences(live: Policy, expected: Policy) -> list[str]:
+    """What a live policy has more or less than the expected one."""
+    found: list[str] = []
+    for what, have, want in (
+        ("image", live.approved, expected.approved),
+        ("namespace", live.namespaces, expected.namespaces),
+    ):
+        found += [f"lacks {what} {item}" for item in want if item not in have]
+        found += [f"has the extra {what} {item}" for item in have if item not in want]
+    if live.enforcing != expected.enforcing:
+        found.append("enforces" if live.enforcing else "does not enforce")
+    return found
+
+
+def live_list(cluster: Cluster, release: str) -> list[str]:
+    """The approved list of the live policy, empty when there is no policy.
+
+    Nothing else of the policy is read, so that another change by hand does not stop a repair.
+    """
+    where = "live policy spec"
+    try:
+        live = cluster.find_object("validatingadmissionpolicy", policy_name(release))
+        if live is None:
+            return []
+        spec = mapping(live.get("spec"), where)
+        variables = [
+            mapping(item, f"{where}.variables")
+            for item in sequence(spec.get("variables"), f"{where}.variables")
+        ]
+        lists = [item for item in variables if item.get("name") == "approved"]
+        if len(lists) != 1:
+            raise mismatch(f"{where}.variables", "does not hold one approved list")
+        return sorted(approved_list(lists[0].get("expression")))
+    except ImagePolicyError as error:
+        # The type tells a caller whether another read can help.
+        raise type(error)(
+            f"the live list cannot be read: {error}; see Repairing a manual change in "
+            "charts/image-policy/README.md"
+        ) from None
+
+
 def read_policy(cluster: Cluster, release: str) -> Policy:
     """The live policy and binding of ``release``, accepted by ``parse_policy``."""
     name = policy_name(release)
@@ -641,11 +699,21 @@ def workload_namespaces(
     still uses, those of the render, and the three release namespaces.
 
     A default that the caller replaced is dropped, and so are the namespaces of the substrate
-    chart when the render holds no Namespace object of that name. Excluded namespaces stay out
-    unless the caller names them. An object in a system namespace is refused unless the caller
-    names that namespace.
+    chart when the render holds no Namespace object of that name. A system namespace is refused,
+    whoever names it, and so is an object in one.
     """
-    release = {platform_namespace, substrate_namespace, operator_namespace}
+    named = (
+        ("NAMESPACE", platform_namespace),
+        ("SUBSTRATE_NAMESPACE", substrate_namespace),
+        ("PROVIDER_NAMESPACE", operator_namespace),
+        *(("--namespace", name) for name in extra),
+    )
+    for variable, name in named:
+        if SYSTEM_NAMESPACE.fullmatch(name):
+            raise ImagePolicyError(
+                f"{variable} is {name}, a system namespace: the policy would refuse the "
+                "cluster's own pods there. Use another namespace"
+            )
     created: set[str] = set()
     used: set[str] = set()
     for manifest in rendered_objects(documents):
@@ -654,25 +722,17 @@ def workload_namespaces(
             name = object_name(manifest, "name")
             if name is None:
                 raise ImagePolicyError("a Namespace object has no name")
-            created.add(name)
             namespace = name
-        if namespace is None:
-            continue
-        used.add(namespace)
-        if is_system_namespace(namespace) and namespace not in release | set(extra):
-            raise ImagePolicyError(
-                f"the render puts {describe(manifest)} into the system namespace {namespace}; "
-                "the policy would then refuse the cluster's own pods there. Move the object"
-            )
-        if (
-            namespace in EXCLUDED_NAMESPACES
-            and namespace not in release
-            and manifest.get("kind") not in EXCLUDED_KINDS
+        if namespace is None or (
+            namespace == EXCLUDED_NAMESPACE and manifest.get("kind") in EXCLUDED_KINDS
         ):
+            continue
+        if SYSTEM_NAMESPACE.fullmatch(namespace):
             raise ImagePolicyError(
-                f"the render puts {describe(manifest)} into namespace {namespace}, "
-                "which the policy does not cover"
+                f"the render puts {describe(manifest)} into the system namespace {namespace}, "
+                "which the policy must not cover; use another namespace"
             )
+        (created if manifest.get("kind") == "Namespace" else used).add(namespace)
     if not created:
         raise ImagePolicyError("the render has no Namespace object")
     kept = {
@@ -682,8 +742,7 @@ def workload_namespaces(
         and not (name == SUBSTRATE and substrate_namespace != SUBSTRATE)
         and not (name in CHART_CREATED and name not in created)
     }
-    found = ((created | used) | kept) - EXCLUDED_NAMESPACES.keys()
-    return sorted(found | release | set(extra))
+    return sorted(created | used | kept | {name for _, name in named})
 
 
 def policy_reference(value: object, manifest: Manifest) -> str:
@@ -766,7 +825,10 @@ def local_list(
     chart: Path = CHART,
     root: Path = ROOT,
 ) -> dict[str, list[str]]:
-    """The values of the policy chart for a deploy of ``tag``."""
+    """The values of the policy chart for a deploy of ``tag``.
+
+    ``previousImages`` is there so that no earlier values file can set it.
+    """
     return {
         "firstPartyImages": first_party_references(tag, root),
         "namespaces": workload_namespaces(
@@ -777,50 +839,11 @@ def local_list(
             defaults=chart_namespaces(chart),
             extra=extra,
         ),
+        "previousImages": [],
     }
 
 
 # Proof
-
-
-@dataclass(frozen=True)
-class Expectation:
-    """What the deploy generated: the policy must hold all of it."""
-
-    images: tuple[str, ...]
-    namespaces: tuple[str, ...]
-
-
-def read_expectation(path: Path) -> Expectation:
-    try:
-        loaded = yaml.safe_load(path.read_text())
-    except yaml.YAMLError:
-        raise ImagePolicyError(f"{path} is not valid YAML") from None
-    if not isinstance(loaded, dict) or set(cast(dict[str, Any], loaded)) != {
-        "firstPartyImages",
-        "namespaces",
-    }:
-        raise ImagePolicyError(
-            f"{path} must hold exactly the keys firstPartyImages and namespaces"
-        )
-    values = cast(dict[str, Any], loaded)
-    images, namespaces = values["firstPartyImages"], values["namespaces"]
-    if (
-        not isinstance(images, list)
-        or not images
-        or not all(
-            isinstance(image, str) and image for image in cast(list[Any], images)
-        )
-        or not isinstance(namespaces, list)
-        or not namespaces
-        or not all(is_namespace(name) for name in cast(list[Any], namespaces))
-    ):
-        raise ImagePolicyError(
-            f"{path} must list images and valid namespaces, and at least one of each"
-        )
-    return Expectation(
-        tuple(cast(list[str], images)), tuple(cast(list[str], namespaces))
-    )
 
 
 def probe_pod(namespace: str, image: str) -> str:
@@ -936,23 +959,20 @@ def check_round(
     every: bool,
     require: Sequence[str],
     allow_report: bool,
-    expectation: Expectation | None,
+    expected: Policy | None,
     expired: Callable[[], bool],
 ) -> Round:
     policy = read_policy(cluster, release)
+    # An API server that still serves an older policy shows up here.
+    if expected is not None and (found := differences(policy, expected)):
+        raise NotReady(
+            f"the live policy is not the rendered one: it {', '.join(found)}"
+        )
     if not policy.enforcing and not allow_report:
         raise PolicyMismatch(
             f"{policy.name} is in report mode and does not refuse images; "
             "only an emergency may use --allow-report"
         )
-    if expectation is not None:
-        # An API server that still serves an older policy shows up here.
-        for namespace in expectation.namespaces:
-            if namespace not in policy.namespaces:
-                raise NotReady(f"the live binding does not cover namespace {namespace}")
-        for image in expectation.images:
-            if image not in policy.approved:
-                raise NotReady(f"the live list does not hold {image}")
     for namespace in require:
         if namespace not in policy.namespaces:
             raise NotReady(
@@ -987,7 +1007,6 @@ class Proof:
     seen: Round
     rounds: int
     seconds: float
-    additional: tuple[str, ...]
 
     def lines(self) -> list[str]:
         policy = self.seen.policy
@@ -1008,25 +1027,8 @@ class Proof:
         )
         tags = sum(1 for image in policy.approved if is_tag_reference(image))
         lines.append(f"list: {len(policy.approved)} entries, {tags} tag references")
-        lines.extend(
-            f"additional image not in --expect: {image}" for image in self.additional
-        )
+        lines.extend(f"  {image}" for image in policy.approved)
         return lines
-
-
-def additional_images(
-    policy: Policy, expectation: Expectation | None
-) -> tuple[str, ...]:
-    """Entries of the live list that look first-party or mutable, and that the deploy did not
-    generate."""
-    if expectation is None:
-        return ()
-    return tuple(
-        image
-        for image in policy.approved
-        if (image.startswith(FIRST_PARTY) or is_tag_reference(image))
-        and image not in expectation.images
-    )
 
 
 def wait_active(
@@ -1041,14 +1043,15 @@ def wait_active(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Proof:
-    """Wait until the live policy refuses an unapproved image in every namespace it covers.
+    """Wait until the live policy is the one in the render ``expect`` and refuses an unapproved
+    image in every namespace it covers.
 
     A round succeeds when both probes give the expected answers in every covered namespace that
     exists. The proof needs ``ROUNDS`` successful rounds in a row, with the same policy and the
     same namespaces, and ``MIN_SECONDS`` since the first of them started: an older list refuses
     the probe too, and a cluster can have several API servers.
     """
-    expectation = read_expectation(expect) if expect is not None else None
+    expected = read_render(expect, release) if expect is not None else None
     deadline = clock() + timeout
     streak = 0
     streak_start = 0.0
@@ -1063,7 +1066,7 @@ def wait_active(
                 every=every,
                 require=require,
                 allow_report=allow_report,
-                expectation=expectation,
+                expected=expected,
                 expired=lambda: clock() >= deadline,
             )
         except DeadlinePassed:
@@ -1078,9 +1081,7 @@ def wait_active(
             streak += 1
             elapsed = clock() - streak_start
             if streak >= ROUNDS and elapsed >= MIN_SECONDS:
-                return Proof(
-                    seen, streak, elapsed, additional_images(seen.policy, expectation)
-                )
+                return Proof(seen, streak, elapsed)
             last = (
                 f"{streak} of {ROUNDS} rounds in a row, "
                 f"{elapsed:.1f} of {MIN_SECONDS:.0f} s"
@@ -1090,6 +1091,84 @@ def wait_active(
                 f"not active after {timeout:g} s; last answer: {last}"
             )
         sleep(PAUSE)
+
+
+# wait-unused
+
+
+def image_users(cluster: Cluster, namespace: str, images: Collection[str]) -> list[str]:
+    """What runs one of the images in the namespace, or can start a pod with it.
+
+    Only a complete answer counts: a read that fails must not look like an unused image.
+    """
+    source = f"kubectl get the workloads of namespace {namespace}"
+    kinds = ",".join(IMAGE_USERS.values())
+    result = cluster.run("get", kinds, "--namespace", namespace, "-o", "json")
+    if result.returncode != 0:
+        raise NotReady(f"{source} failed: {detail(result)}")
+    items = json_object(result.stdout, source).get("items")
+    if not isinstance(items, list):
+        raise NotReady(f"{source} gave no list")
+    found: list[str] = []
+    for item in cast(list[Any], items):
+        user = cast(dict[str, Any], item) if isinstance(item, dict) else {}
+        kind, name = user.get("kind"), (user.get("metadata") or {}).get("name")
+        if kind not in IMAGE_USERS or not name:
+            raise NotReady(f"{source} gave an unexpected object")
+        phase = (user.get("status") or {}).get("phase")
+        if kind == "Pod" and phase in ("Succeeded", "Failed"):
+            continue
+        used = {policy_reference(image, user) for image in pod_images(user)}
+        found += [
+            f"{kind} {name} in namespace {namespace} uses {image}"
+            for image in sorted(used.intersection(images))
+        ]
+    return found
+
+
+def wait_unused(
+    cluster: Cluster,
+    release: str,
+    final: Path,
+    *,
+    timeout: float = UNUSED_TIMEOUT,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[str]:
+    """Wait until nothing in the covered namespaces uses an image that the policy in the render
+    ``final`` no longer approves.
+
+    An operator can still be replacing its pods when every rollout of the deploy is finished.
+    Jobs and CronJobs are not read: those of the charts are finished by then.
+    """
+    expected = read_render(final, release)
+    deadline = clock() + timeout
+    while True:
+        try:
+            dropped = set(live_list(cluster, release)) - set(expected.approved)
+            if not dropped:
+                return ["the final list drops no image"]
+            users = [
+                user
+                for namespace in expected.namespaces
+                for user in image_users(cluster, namespace, dropped)
+            ]
+            if not users:
+                return [
+                    f"nothing uses the {len(dropped)} images that the final list drops"
+                ]
+            last = (
+                f"{'; '.join(users)}. The final list lacks these images. Wait until they are "
+                "replaced, delete the objects, or list the images in the file that "
+                "IMAGE_POLICY_VALUES names, and deploy again"
+            )
+        except NotReady as error:
+            last = str(error)
+        if clock() >= deadline:
+            raise ImagePolicyError(
+                f"images that the final list drops may still be in use after {timeout:g} s: {last}"
+            )
+        sleep(UNUSED_PAUSE)
 
 
 # check-upgrade
@@ -1114,6 +1193,13 @@ def rendered_pair(
             f"named {name}, not one of each"
         )
     return policies[0], bindings[0]
+
+
+def read_render(path: Path, release: str) -> Policy:
+    """The policy in a file with the render of the policy chart."""
+    return parse_policy(
+        *rendered_pair(load_documents(path.read_text()), release), release
+    )
 
 
 def check_upgrade(
@@ -1150,19 +1236,9 @@ def check_upgrade(
         f"{len(rendered.namespaces)} namespaces"
     )
     lines = [summary, f"workloads: {len(images)} images, all on the list"]
-    result = cluster.run(
-        "get",
-        "validatingadmissionpolicybinding",
-        rendered.name,
-        "--ignore-not-found",
-        "-o",
-        "json",
-    )
-    if result.returncode != 0:
-        raise NotReady(f"kubectl get the live binding failed: {detail(result)}")
-    if not result.stdout.strip():
+    live = cluster.find_object("validatingadmissionpolicybinding", rendered.name)
+    if live is None:
         return [*lines, "live binding: none, this is a first install"]
-    live = json_object(result.stdout, "kubectl get the live binding")
     try:
         spec = mapping(live.get("spec"), "live binding spec")
         resources = mapping(
@@ -1200,7 +1276,7 @@ def build_parser() -> argparse.ArgumentParser:
         "local-list",
         help="Print the values of the policy chart for a deploy.",
         description="Read both renders as one YAML stream on stdin and print "
-        "firstPartyImages and namespaces.",
+        "firstPartyImages, namespaces and an empty previousImages.",
     )
     command.add_argument("--tag", required=True, help="tag of the first-party images")
     command.add_argument("--platform-namespace", required=True)
@@ -1230,13 +1306,44 @@ def build_parser() -> argparse.ArgumentParser:
     add_cluster(command)
 
     command = commands.add_parser(
+        "keep-live-list",
+        help="Print the values of a deploy with the live list as previousImages.",
+        description="Read the values file of a deploy and the approved list of the live policy. "
+        "While an upgrade is in progress, the policy then also approves the images of earlier "
+        "versions.",
+    )
+    add_cluster(command)
+    command.add_argument(
+        "--values", type=Path, required=True, help="what local-list printed"
+    )
+
+    command = commands.add_parser(
+        "wait-unused",
+        help="Wait until nothing uses an image that the final list drops.",
+        description="Read the pods and the workloads of every covered namespace. A policy that "
+        "drops an image which a pod still runs would refuse that pod when it is replaced.",
+    )
+    add_cluster(command)
+    command.add_argument(
+        "--final",
+        type=Path,
+        required=True,
+        help="render of the policy chart with the final list",
+    )
+    command.add_argument(
+        "--timeout", type=float, default=UNUSED_TIMEOUT, help="seconds"
+    )
+
+    command = commands.add_parser(
         "wait-active",
         help="Wait until the live policy refuses an unapproved image.",
         description="Probe every covered namespace with a server-side dry run.",
     )
     add_cluster(command)
     command.add_argument(
-        "--expect", type=Path, help="values file that the policy must hold"
+        "--expect",
+        type=Path,
+        help="render of the policy chart that the live policy must equal",
     )
     command.add_argument(
         "--all", action="store_true", help="every covered namespace must exist"
@@ -1305,8 +1412,22 @@ def run_command(
         print(json.dumps(values, indent=2))
         return
     cluster = Cluster(args.context, args.kubeconfig, runner)
+    if args.command == "keep-live-list":
+        values = json_object(args.values.read_text(), str(args.values))
+        values["previousImages"] = live_list(cluster, args.release)
+        print(json.dumps(values, indent=2))
+        return
     if args.command == "check-upgrade":
         lines = check_upgrade(cluster, load_documents(sys.stdin.read()), args.release)
+    elif args.command == "wait-unused":
+        lines = wait_unused(
+            cluster,
+            args.release,
+            args.final,
+            timeout=args.timeout,
+            clock=clock,
+            sleep=sleep,
+        )
     else:
         proof = wait_active(
             cluster,

@@ -1,4 +1,3 @@
-{{- include "image-policy.refuseEmptyListOnUpgrade" . -}}
 {{- $approved := include "image-policy.approvedImages" . | fromJsonArray -}}
 {{- $revision := include "image-policy.revision" $approved -}}
 {{- $quoted := list -}}
