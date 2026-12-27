@@ -1,0 +1,42 @@
+{
+  "id": "model-aexample0000000000000002",
+  "version": 1,
+  "is_global": false,
+  "created_at": "2026-01-20T10:00:00Z",
+  "updated_at": "2026-01-20T10:00:00Z",
+  "definition": {
+    "slug": "code-review",
+    "name": "Code review",
+    "description": "A model inside the cluster with a LoRA adapter.",
+    "cache_enabled": false,
+    "deployments": [
+      {
+        "provider": "openai",
+        "upstream_model": "example-small",
+        "api_base": "https://llama-server.models.svc:8443",
+        "query_params": {},
+        "cache_enabled": null,
+        "extra_body": {
+          "cache_prompt": false,
+          "lora": [
+            {
+              "id": 0,
+              "scale": 0.5
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "deployment_credentials": [
+    null
+  ],
+  "reconcile": {
+    "state": "pending",
+    "gateway": "bifrost",
+    "desired_version": 1,
+    "applied_version": null,
+    "last_attempt_at": null,
+    "last_error": null
+  }
+}

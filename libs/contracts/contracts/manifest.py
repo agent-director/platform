@@ -22,6 +22,17 @@ from contracts.admin_jobs import (
     ImportBundleUploaded,
     ImportRequestCreate,
 )
+from contracts.catalog import (
+    CredentialSummaryList,
+    LogicalModelCreate,
+    LogicalModelList,
+    LogicalModelResource,
+    LogicalModelUpdate,
+    ProjectModelBinding,
+    ProjectModelPath,
+    ReconcileRunResponse,
+    ReconcileStatus,
+)
 from contracts.conventions import ApiHealthResponse, ErrorResponse, PageQuery
 from contracts.identity import (
     MemberQuery,
@@ -99,6 +110,23 @@ _ONE_ACTIVE_JOB_CONSTRAINT = "a user has at most one pending or running job"
 
 _BREAK_GLASS_USER_CONSTRAINT = (
     "the break-glass user cannot be changed, linked or added to a project"
+)
+
+_MODEL_CONTENT_CONSTRAINTS = (
+    "each deployment credential must name an existing global credential (422)",
+    (
+        "the host of each deployment must be one that the configuration of the "
+        "platform allows for its provider and its credential (422)"
+    ),
+    (
+        "a deployment without api_base uses the default host of its provider, and "
+        "needs api_base when the provider has none (422)"
+    ),
+    (
+        "extra_body with lora needs cache_prompt false in extra_body and "
+        "cache_enabled false (422)"
+    ),
+    "extra_body nests at most 48 levels (422)",
 )
 
 
@@ -698,6 +726,194 @@ ROUTES: tuple[Route, ...] = (
         responses={200: Binary, **_errors(404, 409, 410, 422)},
         status="planned",
         roadmap_entry="1.2",
+    ),
+    Route(
+        method="GET",
+        path="/api/catalog/models",
+        operation_id="listModels",
+        domain="catalog",
+        summary="List the logical models",
+        auth="human",
+        permissions=(Permission.platform_catalog_view,),
+        query=PageQuery,
+        responses={200: LogicalModelList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="POST",
+        path="/api/catalog/models",
+        operation_id="createModel",
+        domain="catalog",
+        summary="Create a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "the slug must not be in use by another logical model (409)",
+            *_MODEL_CONTENT_CONSTRAINTS,
+        ),
+        request=LogicalModelCreate,
+        responses={201: LogicalModelResource, **_errors(400, 409, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="GET",
+        path="/api/catalog/models/{slug}",
+        operation_id="getModel",
+        domain="catalog",
+        summary="Get a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_view,),
+        constraints=(SLUG_CONSTRAINT,),
+        path_params=ModelSlugPath,
+        responses={200: LogicalModelResource, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="PUT",
+        path="/api/catalog/models/{slug}",
+        operation_id="updateModel",
+        domain="catalog",
+        summary="Replace the definition and the credentials of a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "a slug never changes: definition.slug must equal the one in the path (422)",
+            "expected_version must be the current version of the model (409)",
+            (
+                "the name of a model that overrides another model, or that another "
+                "model overrides, cannot be changed (409)"
+            ),
+            *_MODEL_CONTENT_CONSTRAINTS,
+        ),
+        path_params=ModelSlugPath,
+        request=LogicalModelUpdate,
+        responses={200: LogicalModelResource, **_errors(400, 404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="DELETE",
+        path="/api/catalog/models/{slug}",
+        operation_id="deleteModel",
+        domain="catalog",
+        summary="Delete a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            (
+                "a model cannot be deleted while an agent or a block uses it, another "
+                "model overrides it or a project is bound to it (409)"
+            ),
+        ),
+        path_params=ModelSlugPath,
+        responses={204: None, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="GET",
+        path="/api/catalog/models/{slug}/status",
+        operation_id="getModelStatus",
+        domain="catalog",
+        summary="Get how far the gateway has taken over a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_view,),
+        constraints=(SLUG_CONSTRAINT,),
+        path_params=ModelSlugPath,
+        responses={200: ReconcileStatus, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="POST",
+        path="/api/catalog/reconcile",
+        operation_id="reconcileModels",
+        domain="catalog",
+        summary="Compare the gateway with the catalog now and repair differences",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        responses={202: ReconcileRunResponse, **_errors()},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="GET",
+        path="/api/credentials",
+        operation_id="listCredentials",
+        domain="catalog",
+        summary="List the global credentials, without their secrets",
+        auth="human",
+        permissions=(Permission.platform_catalog_view,),
+        query=PageQuery,
+        responses={200: CredentialSummaryList, **_errors(422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="GET",
+        path="/api/projects/{project_id}/models",
+        operation_id="listProjectModels",
+        domain="catalog",
+        summary="List the logical models that a project is bound to",
+        auth="human",
+        permissions=(Permission.project_view, Permission.platform_catalog_manage),
+        constraints=(NON_MEMBER_CONSTRAINT,),
+        path_params=ProjectPath,
+        query=PageQuery,
+        responses={200: LogicalModelList, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="PUT",
+        path="/api/projects/{project_id}/models/{slug}",
+        operation_id="bindProjectModel",
+        domain="catalog",
+        summary="Allow a project to use a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "a binding that exists already is returned unchanged (200)",
+            "a model cannot be bound to an archived project (409)",
+            (
+                "a project cannot be bound to two models that override the same global "
+                "model (409)"
+            ),
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectModelPath,
+        responses={200: ProjectModelBinding, **_errors(404, 409, 422)},
+        status="planned",
+        roadmap_entry="1.3",
+    ),
+    Route(
+        method="DELETE",
+        path="/api/projects/{project_id}/models/{slug}",
+        operation_id="unbindProjectModel",
+        domain="catalog",
+        summary="Stop a project from using a logical model",
+        auth="human",
+        permissions=(Permission.platform_catalog_manage,),
+        constraints=(
+            SLUG_CONSTRAINT,
+            "a model that the project is not bound to is a 404",
+            (
+                "a model can be unbound from an archived project too, because a "
+                "binding keeps the model from being deleted"
+            ),
+            NON_MEMBER_CONSTRAINT,
+        ),
+        path_params=ProjectModelPath,
+        responses={204: None, **_errors(404, 422)},
+        status="planned",
+        roadmap_entry="1.3",
     ),
     Route(
         method="GET",

@@ -1,0 +1,8 @@
+{
+  "state": "applied",
+  "gateway": "bifrost",
+  "desired_version": 3,
+  "applied_version": 3,
+  "last_attempt_at": "2026-01-18T14:30:04Z",
+  "last_error": null
+}

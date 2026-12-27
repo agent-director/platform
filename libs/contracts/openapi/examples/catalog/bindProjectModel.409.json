@@ -1,0 +1,4 @@
+{
+  "detail": "a model cannot be bound to an archived project",
+  "code": "conflict"
+}

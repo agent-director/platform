@@ -64,6 +64,7 @@ from agent_director_db.models.config_schemas import (
     validate_row,
 )
 from contracts import enums as contract_enums
+from contracts.catalog import CredentialType
 from contracts.definitions import (
     AgentDefinition,
     AgentInstructionProfile,
@@ -399,6 +400,8 @@ def test_the_credential_enums_have_exactly_the_listed_values() -> None:
         "oauth_client",
         "generic",
     }
+    # The API lists credentials with their type, so it needs every value.
+    assert set(CredentialType) == {member.value for member in enums.CredentialType}
 
 
 def test_enum_columns_match_their_check_constraints(migrated_db: DbEnv) -> None:

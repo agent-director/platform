@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Whether the gateway serves a logical model as the catalog describes it.\n\n`pending` has a change that the gateway does not have yet. `failed` could not\nbe applied; `last_error` says why. `drifted` was changed at the gateway itself,\nwhich the platform undoes.",
+  "enum": [
+    "pending",
+    "applied",
+    "failed",
+    "drifted"
+  ],
+  "title": "ReconcileState",
+  "type": "string"
+}

@@ -1,0 +1,4 @@
+{
+  "detail": "definition.slug must equal the slug in the path",
+  "code": "validation_failed"
+}

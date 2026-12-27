@@ -1,0 +1,81 @@
+{
+  "$defs": {
+    "ReconcileState": {
+      "description": "Whether the gateway serves a logical model as the catalog describes it.\n\n`pending` has a change that the gateway does not have yet. `failed` could not\nbe applied; `last_error` says why. `drifted` was changed at the gateway itself,\nwhich the platform undoes.",
+      "enum": [
+        "pending",
+        "applied",
+        "failed",
+        "drifted"
+      ],
+      "title": "ReconcileState",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "How far the gateway has taken over a logical model.",
+  "properties": {
+    "applied_version": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The version that the gateway last took over; null if there is none.",
+      "title": "Applied Version"
+    },
+    "desired_version": {
+      "description": "The version of the model in the catalog.",
+      "title": "Desired Version",
+      "type": "integer"
+    },
+    "gateway": {
+      "const": "bifrost",
+      "title": "Gateway",
+      "type": "string"
+    },
+    "last_attempt_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When the platform last tried to apply the model; null if never.",
+      "title": "Last Attempt At"
+    },
+    "last_error": {
+      "anyOf": [
+        {
+          "maxLength": 500,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Why the last attempt failed; null if it did not. It holds no response of the gateway or a provider, and no key.",
+      "title": "Last Error"
+    },
+    "state": {
+      "$ref": "#/$defs/ReconcileState"
+    }
+  },
+  "required": [
+    "state",
+    "gateway",
+    "desired_version",
+    "applied_version",
+    "last_attempt_at",
+    "last_error"
+  ],
+  "title": "ReconcileStatus",
+  "type": "object"
+}

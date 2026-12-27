@@ -702,13 +702,27 @@ def test_the_checksum_helper_is_not_part_of_the_package_interface() -> None:
 @pytest.mark.parametrize(
     ("owners", "expected"),
     [
-        (["bob", "a b"], "one of: a b, bob"),
-        (["x" * 320, "y" * 320], "one of: " + "x" * 320),
-        (["x" * 320, "y" * 320, "zoe"], "one of: " + "x" * 320 + ", zoe"),
-        (["a\tb", "x" * 321, "bob"], "one of: bob"),
+        (["bob", "a b"], 'one of: "a b", "bob"'),
+        (["a, b", "c"], 'one of: "a, b", "c"'),
+        (["a", "b, c"], 'one of: "a", "b, c"'),
+        (['a", "b', "c\\"], r'one of: "a\", \"b", "c\\"'),
+        (["é"], 'one of: "é"'),
+        (["x" * 320, "y" * 320], 'one of: "' + "x" * 320 + '"'),
+        (["x" * 320, "y" * 320, "zoe"], 'one of: "' + "x" * 320 + '", "zoe"'),
+        (["a\tb", "x" * 321, "bob"], 'one of: "bob"'),
         (["a\tb", "x" * 321], "the login of one of them"),
     ],
-    ids=["sorted", "too-long", "skips-one", "not-sendable", "none"],
+    ids=[
+        "sorted",
+        "comma-in-the-first",
+        "comma-in-the-second",
+        "quote-and-backslash",
+        "not-ascii",
+        "too-long",
+        "skips-one",
+        "not-sendable",
+        "none",
+    ],
 )
 def test_the_shared_slug_detail_names_owners_that_fit(
     owners: list[str], expected: str
