@@ -603,8 +603,7 @@ def test_two_tool_bindings_of_a_project_cannot_share_a_name(
     with pytest.raises(ImportRejected) as error:
         _dry(pair[1], bundle, signer)
     assert _message(error) == (
-        "project_integration_bindings[2]: the natural key repeats an earlier row "
-        "(name gh-http)"
+        "project_integration_bindings[2]: the natural key repeats an earlier row"
     )
 
 

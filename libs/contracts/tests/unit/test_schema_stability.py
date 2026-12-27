@@ -421,10 +421,11 @@ MAXIMAL: dict[str, dict[str, Any]] = {
 # A transport sets either a command or a url, so an integration needs a second
 # document to set the other.
 ALTERNATE: dict[str, dict[str, Any]] = {
+    "block": {**MAXIMAL["block"], "integrations": ["github"]},
     "integration": {
         **MAXIMAL["integration"],
         "transport": {"kind": "stdio", "command": ["server", "--stdio"], "url": None},
-    }
+    },
 }
 
 

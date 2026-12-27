@@ -450,11 +450,11 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     endpoint (``provider``, ``upstream_model``, ``api_base``) and a binding's
     ``integration`` and ``access`` stay in clear and every other field (the
     deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
-    becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only
-    its ``kind`` in clear; its other fields (``url``, ``command``,
-    ``query_params``) are stored the same way. The import's own
-    ``role_grants_sha256`` still binds the whole target, so an operator can tell
-    what was approved.
+    becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
+    ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only its ``kind``
+    in clear; its other fields (``url``, ``command``, ``query_params``) are stored
+    the same way. The import's own ``role_grants_sha256`` still binds the whole
+    target, so an operator can tell what was approved.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:
