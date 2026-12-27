@@ -442,10 +442,7 @@ def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> 
     # Exactly the worker's own pods: without `from`, the rule would admit every source.
     worker_pods = egress["spec"]["podSelector"]
     worker = manifest[f"Deployment/{deployment_name(manifest)}"]
-    assert (
-        worker_pods["matchLabels"].items()
-        <= worker["spec"]["template"]["metadata"]["labels"].items()
-    )
+    assert worker_pods == worker["spec"]["selector"]
     assert ingress["spec"]["ingress"] == [
         {
             "from": [{"podSelector": worker_pods}],

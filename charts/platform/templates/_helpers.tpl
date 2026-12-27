@@ -218,7 +218,8 @@ app.kubernetes.io/component: {{ .component | quote }}
 {{- end -}}
 {{/*
 Body of a NetworkPolicy podSelector for Temporal's servers, but not its Jobs. It uses only labels from the
-Deployments' immutable selectors, so it also covers the pods that an upgrade has yet to replace. Arg: root context.
+Deployments' immutable selectors, so it also covers the pods that an upgrade has yet to replace, unless temporal.nameOverride changes.
+Arg: root context.
 */}}
 {{- define "platform.temporalServerSelector" -}}
 {{- $names := list -}}
