@@ -12,7 +12,6 @@ PostgreSQL with its data under ``.cache/pytest/pg18``. The client tools
 (``bin_dir``) always come from mise.
 """
 
-import asyncio
 import contextlib
 import os
 import shutil
@@ -37,7 +36,7 @@ _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
-_PROBE_TIMEOUT_SECONDS = 10.0
+_CONNECT_TIMEOUT_SECONDS = 10
 _BIND_FAILURE_MARKERS = (
     "Address already in use",
     "address already in use",
@@ -66,9 +65,10 @@ _MAX_CLOCK_SKEW_SECONDS = 0.5
 # ignores it until PostgreSQL has installed its handlers. Connections through the
 # published port arrive from the bridge's gateway, so other containers are refused.
 _CONTAINER_SCRIPT = """\
-initdb --auth=trust --username=postgres --encoding=UTF8 --locale=C --no-sync -D "$PGDATA"
+initdb --auth=trust --username="$1" --encoding=UTF8 --locale=C --no-sync -D "$PGDATA"
 gateway=$(ip route | awk '$1 == "default" { print $3 }')
 echo "host all all $gateway/32 trust" >> "$PGDATA/pg_hba.conf"
+shift
 exec 3<&0
 (cat <&3 >/dev/null; while kill -QUIT 1; do sleep 1; done) &
 exec postgres "$@" 3<&-
@@ -82,7 +82,8 @@ class _Run:
     bin_dir: Path
     run_dir: Path
     data_dir: Path
-    name: str = ""
+    name: str
+    """Unique to this run, and the name of its server's superuser."""
     process: "subprocess.Popen[bytes] | None" = None
     container: str | None = None
 
@@ -164,10 +165,17 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_stale(path: Path) -> bool:
+    """Whether ``path`` is old; one that vanished belongs to a run that cleans up."""
+    try:
+        return time.time() - path.stat().st_mtime > _STALE_AGE_SECONDS
+    except OSError:
+        return False
+
+
 def _remove_stale_runs(base: Path) -> None:
     if not base.is_dir():
         return
-    now = time.time()
     for run_dir in base.iterdir():
         if not run_dir.is_dir():
             continue
@@ -176,21 +184,12 @@ def _remove_stale_runs(base: Path) -> None:
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").splitlines()[0])
             except (OSError, ValueError, IndexError):
-                try:
-                    age = now - pid_file.stat().st_mtime
-                except OSError:
-                    continue
-                if age > _STALE_AGE_SECONDS:
-                    shutil.rmtree(run_dir, ignore_errors=True)
-                continue
-            if not _pid_alive(pid):
-                shutil.rmtree(run_dir, ignore_errors=True)
-            continue
-        try:
-            age = now - run_dir.stat().st_mtime
-        except OSError:
-            continue
-        if age > _STALE_AGE_SECONDS:
+                stale = _is_stale(pid_file)
+            else:
+                stale = not _pid_alive(pid)
+        else:
+            stale = _is_stale(run_dir)
+        if stale:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -200,28 +199,26 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _admin_conninfo(port: int) -> str:
-    return (
-        f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
-        " sslmode=disable connect_timeout=10"
+def _admin_connection(
+    port: int, name: str, timeout: int = _CONNECT_TIMEOUT_SECONDS
+) -> "psycopg.Connection[Any]":
+    """Log in as the superuser called ``name``, which only one run's server has.
+
+    When a server ends, another run's server can take its port. The login then fails,
+    so no statement reaches a server that is not this run's.
+    """
+    return psycopg.connect(
+        host="127.0.0.1",
+        port=port,
+        user=name,
+        dbname="postgres",
+        sslmode="disable",
+        autocommit=True,
+        connect_timeout=timeout,
     )
 
 
-def _admin_connection(port: int, name: str) -> "psycopg.Connection[Any]":
-    """Connect as superuser to the server called ``name``.
-
-    When a server ends, another run's server can take its port. The check is on the
-    returned connection, so no statement reaches a server that is not this run's.
-    """
-    connection = psycopg.connect(_admin_conninfo(port), autocommit=True)
-    found = connection.execute("SHOW cluster_name").fetchone()
-    if found != (name,):
-        connection.close()
-        raise RuntimeError(f"port {port} belongs to another PostgreSQL server: {found}")
-    return connection
-
-
-def _host_command(run: _Run, name: str, port: int) -> list[str]:
+def _host_command(run: _Run, port: int) -> list[str]:
     return [
         str(run.bin_dir / "postgres"),
         "-D",
@@ -232,13 +229,11 @@ def _host_command(run: _Run, name: str, port: int) -> list[str]:
         f"port={port}",
         "-c",
         "unix_socket_directories=",
-        "-c",
-        f"cluster_name={name}",
         *_SERVER_OPTIONS,
     ]
 
 
-def _container_command(name: str, port: int) -> list[str]:
+def _container_command(name: str, superuser: str, port: int) -> list[str]:
     return [
         "docker",
         "run",
@@ -262,12 +257,11 @@ def _container_command(name: str, port: int) -> list[str]:
         "-ec",
         _CONTAINER_SCRIPT,
         "sh",
+        superuser,
         "-c",
         "listen_addresses=*",
         "-c",
         "unix_socket_directories=",
-        "-c",
-        f"cluster_name={name}",
         # Keeps the write-ahead log well inside the tmpfs.
         "-c",
         "max_wal_size=256MB",
@@ -275,37 +269,28 @@ def _container_command(name: str, port: int) -> list[str]:
     ]
 
 
-def _is_ready(name: str, port: int) -> bool:
-    """Whether the server called ``name``, not another one on the port, takes connections."""
+def _is_ready(name: str, port: int, timeout: float) -> bool:
+    """Whether the server of the run called ``name`` accepts a login on the port.
 
-    async def probe() -> bool:
-        async with await psycopg.AsyncConnection.connect(
-            _admin_conninfo(port), autocommit=True
-        ) as connection:
-            found = await connection.execute("SHOW cluster_name")
-            return await found.fetchone() == (name,)
-
-    async def bounded() -> bool:
-        async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-            return await probe()
-
+    psycopg waits at least 2 seconds, so this can take that long for a shorter timeout.
+    """
     try:
-        return asyncio.run(bounded())
-    except (psycopg.OperationalError, TimeoutError):
+        _admin_connection(port, name, max(1, int(timeout))).close()
+    except psycopg.OperationalError:
         return False
+    return True
 
 
 def _launch(run: _Run) -> int:
     """Start the server process on a free port and wait until it takes connections."""
     log_path = run.run_dir / "postgres.log"
-    for _ in range(_START_ATTEMPTS):
+    for attempt in range(_START_ATTEMPTS):
         port = _free_port()
-        name = run.name = f"{_CONTAINER_PREFIX}{uuid.uuid4().hex}"
         if run.container is None:
-            command = _host_command(run, name, port)
+            command = _host_command(run, port)
         else:
-            run.container = name
-            command = _container_command(name, port)
+            run.container = f"{run.name}-{attempt}"
+            command = _container_command(run.container, run.name, port)
         with log_path.open("wb") as log:
             run.process = subprocess.Popen(
                 command,
@@ -317,10 +302,10 @@ def _launch(run: _Run) -> int:
                 start_new_session=run.container is not None,
             )
         deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             if run.process.poll() is not None:
                 break
-            if _is_ready(name, port):
+            if _is_ready(run.name, port, min(remaining, _CONNECT_TIMEOUT_SECONDS)):
                 return port
             time.sleep(0.1)
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -339,7 +324,7 @@ def _start_server(run: _Run) -> int:
         [
             str(run.bin_dir / "initdb"),
             "--auth=trust",
-            "--username=postgres",
+            f"--username={run.name}",
             "--encoding=UTF8",
             "--locale=C",
             "--no-sync",
@@ -392,7 +377,7 @@ def _remove_unstarted_containers() -> None:
 def _start_container(run: _Run) -> int:
     _ensure_image()
     _remove_unstarted_containers()
-    run.container = _CONTAINER_PREFIX
+    run.container = run.name
     port = _launch(run)
     with _admin_connection(port, run.name) as connection:
         row = connection.execute(
@@ -502,12 +487,19 @@ def pytest_configure(config: pytest.Config) -> None:
         base = config.rootpath / ".cache" / "pytest" / "pg18"
         base.mkdir(parents=True, exist_ok=True)
         _remove_stale_runs(base)
-        run_dir = base / uuid.uuid4().hex
-        run = _Run(bin_dir=bin_dir, run_dir=run_dir, data_dir=run_dir / "data")
+        run_id = uuid.uuid4().hex
+        run_dir = base / run_id
+        run = _Run(
+            bin_dir=bin_dir,
+            run_dir=run_dir,
+            data_dir=run_dir / "data",
+            name=f"{_CONTAINER_PREFIX}{run_id}",
+        )
         run_dir.mkdir()
         config.stash[_RUN_STASH] = run
         port, server["where"] = _start(run)
         with _admin_connection(port, run.name) as connection:
+            connection.execute("CREATE ROLE postgres SUPERUSER LOGIN")
             for role in _ROLES:
                 connection.execute(
                     sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role))

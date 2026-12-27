@@ -6,7 +6,6 @@ import re
 import socket
 import subprocess
 import sys
-import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -23,7 +22,10 @@ ROOT = Path(__file__).resolve().parents[4]
 
 def _run(tmp_path: Path) -> Any:
     return fixtures._Run(
-        bin_dir=tmp_path / "bin", run_dir=tmp_path, data_dir=tmp_path / "data"
+        bin_dir=tmp_path / "bin",
+        run_dir=tmp_path,
+        data_dir=tmp_path / "data",
+        name="this-run",
     )
 
 
@@ -38,8 +40,8 @@ def _returns(port: int) -> Callable[[Any], int]:
     return start
 
 
-def _command(script: str) -> Callable[[str, int], list[str]]:
-    def command(_name: str, _port: int) -> list[str]:
+def _command(script: str) -> Callable[[str, str, int], list[str]]:
+    def command(_name: str, _superuser: str, _port: int) -> list[str]:
         return ["sh", "-c", script]
 
     return command
@@ -129,7 +131,7 @@ def test_a_container_that_exits_is_removed_and_reports_its_last_log_lines(
     assert "PostgreSQL exited during startup" in where
     assert "FATAL: out of space" in where
     assert run.process.stdin.closed
-    assert f"rm --force {run.name}" in docker_calls.read_text().splitlines()
+    assert "rm --force this-run-0" in docker_calls.read_text().splitlines()
 
 
 def test_a_failed_host_start_still_names_the_container_problem(
@@ -150,7 +152,7 @@ def test_a_failed_host_start_still_names_the_container_problem(
 
 
 def test_the_container_is_confined_and_keeps_the_server_options() -> None:
-    command = fixtures._container_command("name", 5003)
+    command = fixtures._container_command("name", "superuser", 5003)
 
     assert "--publish=127.0.0.1:5003:5432" in command
     assert {
@@ -168,35 +170,23 @@ def test_the_container_is_confined_and_keeps_the_server_options() -> None:
     )
     options = list(fixtures._SERVER_OPTIONS)
     assert command[-len(options) :] == options
-    host = fixtures._host_command(_run(Path("/run")), "name", 5003)
+    host = fixtures._host_command(_run(Path("/run")), 5003)
     assert host[-len(options) :] == options
 
 
-def test_a_server_that_never_answers_is_not_ready(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(fixtures, "_PROBE_TIMEOUT_SECONDS", 0.3)
-    done = threading.Event()
-
-    def accept_then_hang(listener: socket.socket) -> None:
-        client, _ = listener.accept()
-        with client:
-            client.recv(1024)
-            # AuthenticationOk and ReadyForQuery, then silence.
-            client.sendall(b"R\x00\x00\x00\x08\x00\x00\x00\x00Z\x00\x00\x00\x05I")
-            done.wait(30)
-
+def test_a_server_that_never_answers_is_not_ready() -> None:
+    # The kernel completes the connection; nothing ever reads from it.
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        thread = threading.Thread(target=accept_then_hang, args=(listener,))
-        thread.start()
         started = time.monotonic()
-        ready = fixtures._is_ready("name", listener.getsockname()[1])
+        assert not fixtures._is_ready("this-run", listener.getsockname()[1], 0.4)
         elapsed = time.monotonic() - started
-        done.set()
-        thread.join()
+    # psycopg takes a limit of 0 for its default of 130 seconds.
+    assert elapsed < 30
 
-    assert not ready
-    assert elapsed < 20
+
+def test_only_the_server_of_this_run_is_ready(pg_server: Any) -> None:
+    assert fixtures._is_ready(pg_server.name, pg_server.port, 10)
+    assert not fixtures._is_ready("another-run", pg_server.port, 10)
 
 
 def test_no_statement_reaches_another_runs_server(pg_server: Any) -> None:
@@ -206,7 +196,9 @@ def test_no_statement_reaches_another_runs_server(pg_server: Any) -> None:
     fixtures.create_database(pg_server, database)
     try:
         for change in (fixtures.drop_database, fixtures.create_database):
-            with pytest.raises(RuntimeError, match="another PostgreSQL server"):
+            with pytest.raises(
+                psycopg.OperationalError, match='role "another-run" does not exist'
+            ):
                 change(stranger, database)
         with pg_server.admin_connection() as connection:
             row = connection.execute(
@@ -232,7 +224,11 @@ def test_a_server_that_cannot_start_is_reported_without_a_test_that_needs_it(
         + [selected, f"--basetemp={tmp_path / 'nested'}", "-p", "no:cacheprovider"],
         cwd=ROOT,
         # Without mise on PATH, neither server can start.
-        env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": os.environ["HOME"],
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
         capture_output=True,
         text=True,
         check=False,
