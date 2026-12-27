@@ -231,7 +231,7 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 | Release Prepare says that `main` moved | Dispatch it again. |
 | Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. |
 | Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
-| The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
+| The tag exists but the Release does not | Dispatch promote again, before you prepare another version: the notes of the next version start from this tag. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
 | The Release is already published | Promote refuses. Prepare the next version. |
 | Release Prepare ran before for this version | A failed run deletes its own branch, but a cancelled run can leave `release-prep/X.Y.Z` behind. Delete that branch, and close its pull request, before you dispatch again. |
 
@@ -555,17 +555,19 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 ### Declaring a breaking change
 A change is breaking when an existing installation needs more than a normal deploy to keep working, or when it loses something on the way. Examples are a renamed chart value, a Secret that the operator must create, a workflow type that no longer runs, and data that cannot be carried over.
 
-1. Mark the pull request title with `!`.
+1. Mark the pull request title with `!`. A footer `BREAKING CHANGE: <text>` in the description has the same effect. It starts a paragraph or follows other footers.
 2. Add a directory `upgrades/<YYYY-MM-DD>-<slug>/`. [`upgrades/README.md`](upgrades/README.md) describes its files.
 
-`scan-and-lint` fails when the title has a `!` and the pull request adds no entry. Only the title counts, not a `BREAKING CHANGE` line in the description. If the title is wrong, correct it and re-run the job; it reads the current title. The merge queue checks the squash commit of each pull request in the same way.
+`scan-and-lint` fails when the pull request is marked as breaking and adds no entry. `release.py suggest` uses the same rule. A footer inside `<details>`, a code block or a quote does not count, because dependency bots copy upstream changelogs into the description. A mark on a commit of the branch does not count either, because the squash commit takes only the title and the description. If the mark is wrong, remove it and re-run the job; it reads the current title and description. An edit alone starts no run, but the merge queue checks the squash commit of each pull request in the same way.
 
 The maintainer approves the entry by merging the pull request. The release notes of the next version copy its text. The first release has no such section, because nobody upgrades to it from an earlier release.
 
 Entries are not kept forever:
 - Before the first release, delete all of them. Only `upgrades/README.md` stays.
 - After that, an entry may be deleted once the newest release contains it. `scan-and-lint` refuses to delete it earlier. If the change was reverted before a release, rewrite the entry to say so.
-- `data = "not-carried"` is refused once a release exists. Do not merge one between the release commit and its tag either: the check cannot see that release yet, and the change would break upgrades from it.
+- The content of a release is fixed from its release commit on, hours before its tag exists. From then on `scan-and-lint` refuses to change the entries it contains. To correct one, write a new entry.
+- `data = "not-carried"` is allowed only until the first release commit, even if that version is skipped later. After that a change has to carry the data over.
+- An entry that repeats another one word for word is refused, but one with small edits is not. The reviewer has to notice that.
 
 ### Database Migrations
 Schema changes are forward-only Alembic revisions in `libs/db/agent_director_db/migrations/versions/`.

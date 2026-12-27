@@ -1,9 +1,11 @@
 """Unit tests for tools/scripts/upgrade_entries.py and the CI step that runs it."""
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,13 @@ def commit_all(root: Path, subject: str) -> str:
 
 def head(root: Path) -> str:
     return git(root, "rev-parse", "HEAD")
+
+
+def pull_request(root: Path, title: str, body: str | None = None) -> str:
+    """The option that hands `require` the API's answer for a pull request."""
+    path = root.parent / "pull-request.json"
+    path.write_text(json.dumps({"number": 7, "title": title, "body": body}))
+    return f"--pull-request={path}"
 
 
 Run = Callable[..., tuple[int, str, str]]
@@ -267,6 +276,85 @@ def test_check_refuses_new_text_under_a_released_name(
     assert code == 1 and "already contains an entry of this name" in err
 
 
+def test_check_ignores_a_release_commit_that_is_not_above_the_newest_tag(
+    repo: Path, run: Run
+) -> None:
+    git(repo, "tag", "v0.0.2")
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    base = commit(repo, "chore(release): 0.0.1")
+    add_entry(repo, "2027-01-01-x", MINIMAL.replace('"S"', '"Corrected"'))
+    assert run("check", "--base", base) == (0, "", "")
+
+
+def test_check_accepts_a_revert_that_brings_a_released_entry_back(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    git(repo, "tag", "v0.0.1")
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    base = commit_all(repo, "chore: deletes a released entry")
+    add_entry(repo, "2027-01-01-x")
+    assert run("check", "--base", base) == (0, "", "")
+
+
+def test_check_refuses_a_released_entry_under_a_new_name(repo: Path, run: Run) -> None:
+    add_entry(repo, "2027-01-01-x")
+    base = commit_all(repo, "feat!: adds x")
+    git(repo, "tag", "v0.0.1")
+    shutil.move(repo / "upgrades/2027-01-01-x", repo / "upgrades/2027-01-02-y")
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "repeats upgrades/2027-01-01-x" in err
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_a_release_in_preparation_already_fixes_its_entries(
+    repo: Path, run: Run, earlier: bool
+) -> None:
+    if earlier:
+        git(repo, "tag", "v0.0.1")
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    commit(repo, "chore(release): 0.0.2 (#5)")
+    # Neither is the commit of a newer release.
+    commit(repo, "chore(release): automation")
+    base = commit(repo, "fix: mentions chore(release): 0.0.3")
+    assert run("check", "--base", base) == (0, "", "")
+
+    # Its notes will hold the old text, and the notes after it would skip the name.
+    add_entry(repo, "2027-01-01-x", MINIMAL.replace('"S"', '"Corrected"'))
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "the release commit of 0.0.2 already contains" in err
+    git(repo, "checkout", "-q", "--", "upgrades")
+
+    add_entry(repo, "2027-01-02-y", MINIMAL + 'data = "not-carried"\n')
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "there is the release commit of 0.0.2" in err
+
+    add_entry(repo, "2027-01-02-y", MINIMAL.replace('"S"', '"New"'))
+    later = commit_all(repo, "feat!: adds y")
+    shutil.rmtree(repo / "upgrades/2027-01-02-y")
+    # The version may also have been skipped. If it was to be the first one, the entries
+    # still have to go before the next attempt.
+    code, _, err = run("check", "--base", later)
+    assert code == (1 if earlier else 0) and ("was deleted" in err) == earlier
+    # Once the tag exists, the release commit is the release.
+    git(repo, "tag", "v0.0.2", f"{base}~1")
+    code, _, err = run("check", "--base", later)
+    assert code == 1 and "v0.0.2 does not contain it" in err
+
+
+def test_check_with_a_base_refuses_a_shallow_clone(tmp_path: Path, repo: Path) -> None:
+    git(repo, "tag", "v0.0.1")
+    commit(repo, "fix: later")
+    clone = tmp_path / "shallow"
+    git(repo, "clone", "-q", "--depth=1", "--no-tags", f"file://{repo}", str(clone))
+    sha = head(clone)
+    assert upgrade_entries.main(["check", "--base", sha], root=clone) == 1
+    assert upgrade_entries.main(["check"], root=clone) == 0
+
+
 # --- pending and render ----------------------------------------------------------
 
 
@@ -322,13 +410,114 @@ def test_render_puts_every_text_in_a_code_span(repo: Path, run: Run) -> None:
         "feat(api): adds x",
         "fix: a ! in the text",
         "Update dependency x to v2!",
+        'Revert "feat!: x"',
         "feat: quotes BREAKING CHANGE: x",
         "-x",
         "$(touch pwned) `id` \"'; exit 1",
     ],
 )
 def test_require_ignores_an_ordinary_title(repo: Path, run: Run, title: str) -> None:
-    assert run("require", "--base", head(repo), f"--title={title}") == (0, "", "")
+    option = pull_request(repo, title)
+    assert run("require", "--base", head(repo), option) == (0, "", "")
+
+
+# As in the description of a dependency bot, which folds upstream changelogs.
+QUOTED = (
+    "Updates x.\r\n\r\n<details>\r\n<summary>x</summary>\r\n\r\n"
+    "<details>\r\nBREAKING CHANGE: inner\r\n</details>\r\n"
+    "BREAKING CHANGE: outer\r\n</details>\r\n\r\n"
+    "```\r\nBREAKING CHANGE: code\r\n```\r\n> BREAKING CHANGE: quote\r\n"
+    "This is no BREAKING CHANGE: at all.\r\n"
+)
+
+
+def test_a_quoted_changelog_is_not_a_breaking_change(repo: Path, run: Run) -> None:
+    option = pull_request(repo, "chore(deps): updates x", QUOTED)
+    assert run("require", "--base", head(repo), option) == (0, "", "")
+    base = head(repo)
+    sha = commit(repo, "chore(deps): updates x (#1)", QUOTED)
+    assert run("require", "--base", base) == (0, "", "")
+    (found,) = release.changes(repo, None, f"{base}..{sha}")
+    assert release.commit_bump(found) == "patch"
+
+
+FENCE = "```"
+
+
+@pytest.mark.parametrize(
+    ("before", "found"),
+    [
+        ("", True),
+        ("Text.\n\n", True),
+        ("Refs: #1\nReviewed-by: x\n", True),
+        (f"Refs: https://example.com/{'x' * 60}\n", True),
+        (f"Co-authored-by: {'x' * 50}\n<long@example.com>\n", True),
+        ("Refs: #1\n\nText\n", False),
+        ("## Upgrade\n", True),
+        ("Text\n\n---\n", True),
+        # Blocks that are closed, or that only look like one, hide nothing after them.
+        (f"- {FENCE}bash\n  make x\n  {FENCE}\n\n", True),
+        (f"1. {FENCE}\n   make x\n   {FENCE}\n\n", True),
+        (f"    {FENCE}\n  make x\n  {FENCE}\n\n", True),
+        (f"{FENCE}make x{FENCE} now fails.\n\n", True),
+        (f"{FENCE}\nnever closed\n\n", True),
+        ("<details> is the tag in question.\n\n", True),
+        ("<details><summary>x</summary>y</details>\n", True),
+        # The middle of a paragraph.
+        ("Text about the line\n", False),
+        ("> A quote that GitHub wrapped\n", False),
+        (f"<details>\n{FENCE}\n<details>\n{FENCE}\n</details>\n", True),
+        (f"<details>\n{FENCE}\n</details>\n{FENCE}\n\n", False),
+        # A description that a bot cut off inside of a block.
+        ("<details>\n<summary>x</summary>\n\ntext\n\n", False),
+        ("<details><summary>x</summary>\n\n", False),
+    ],
+)
+def test_a_footer_starts_a_paragraph_outside_of_blocks(
+    before: str, found: bool
+) -> None:
+    assert release.has_breaking_footer(f"{before}BREAKING CHANGE: x") is found
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- `scan-and-lint` also fails when the description has the line BREAKING CHANGE: x",
+        "> The maintainers say in their announcement of the release: BREAKING CHANGE: x",
+        "BREAKING CHANGE: a footer that is so long that GitHub wraps it in the squash",
+    ],
+)
+def test_the_queue_reads_a_wrapped_description_like_the_pull_request(line: str) -> None:
+    wrapped = "\n".join(textwrap.wrap(line, 72))
+    assert "\n" in wrapped
+    expected = line.startswith("BREAKING")
+    assert release.has_breaking_footer(line) is expected
+    assert release.has_breaking_footer(wrapped) is expected
+
+
+@pytest.mark.parametrize("footer", ["BREAKING CHANGE: x", "BREAKING-CHANGE: x"])
+@pytest.mark.parametrize("queued", [False, True])
+def test_require_counts_the_footer_that_the_release_tool_counts(
+    repo: Path, run: Run, footer: str, queued: bool
+) -> None:
+    body = f"{QUOTED}\n{footer}\n\nMore about it."
+
+    def attempt(base: str) -> tuple[int, str, str]:
+        if not queued:
+            option = pull_request(repo, "fix: x", body)
+            return run("require", "--base", base, option)
+        git(repo, "add", "-A")
+        sha = commit(repo, "fix: x (#1)", body)
+        (found, *_) = release.changes(repo, None, sha)
+        assert release.commit_bump(found) == "major"
+        return run("require", "--base", base)
+
+    base = head(repo)
+    code, _, err = attempt(base)
+    assert code == 1 and "BREAKING CHANGE footer in the description" in err
+    base = head(repo)
+    add_entry(repo, "2027-01-01-x")
+    assert attempt(base) == (0, "", "")
 
 
 @pytest.mark.parametrize("title", ["feat!: x", "feat(api)!: $(id) `id`\n::error::x"])
@@ -337,28 +526,58 @@ def test_require_wants_an_entry_for_a_breaking_title(
 ) -> None:
     add_entry(repo, "2027-01-01-old")
     base = commit_all(repo, "feat!: adds an entry")
-    code, _, err = run("require", "--base", base, f"--title={title}")
+    option = pull_request(repo, title)
+    code, _, err = run("require", "--base", base, option)
     assert code == 1 and "re-run this job" in err
-    add_entry(repo, "2027-01-02-new")
-    assert run("require", "--base", base, f"--title={title}") == (0, "", "")
+    add_entry(repo, "2027-01-02-new", MINIMAL.replace("T", "Another"))
+    assert run("require", "--base", base, option) == (0, "", "")
+
+
+def test_require_does_not_accept_a_renamed_or_copied_entry(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-old")
+    base = commit_all(repo, "feat!: adds an entry")
+    option = pull_request(repo, "feat!: another one")
+    add_entry(repo, "2027-01-02-copy")
+    assert run("require", "--base", base, option)[0] == 1
+    shutil.rmtree(repo / "upgrades/2027-01-01-old")
+    assert run("require", "--base", base, option)[0] == 1
+
+
+@pytest.mark.parametrize("answer", ["", "[]", "{}", '{"title": "", "body": null}'])
+def test_require_refuses_an_answer_that_is_not_a_pull_request(
+    repo: Path, run: Run, answer: str
+) -> None:
+    write(repo.parent, "pull-request.json", answer)
+    option = f"--pull-request={repo.parent / 'pull-request.json'}"
+    assert run("require", "--base", head(repo), option)[0] == 1
 
 
 @pytest.mark.parametrize(
-    "title", ["Feat!: x", "feat!(api): x", "feat(api) !: x", "feat(api)!:x"]
+    "title",
+    [
+        *("Feat!: x", "feat!(api): x", "feat(api) !: x", "feat(api)!:x"),
+        *("feat-x!: y", "[api] feat!: x", "feat(a(b))!: x"),
+    ],
 )
 def test_require_refuses_a_breaking_mark_in_the_wrong_form(
     repo: Path, run: Run, title: str
 ) -> None:
-    code, _, err = run("require", "--base", head(repo), f"--title={title}")
-    assert code == 1 and "type(scope)!: text" in err
+    code, _, err = run("require", "--base", head(repo), pull_request(repo, title))
+    assert code == 1 and "type(scope)!: text" in err and "re-run this job" in err
+    base = head(repo)
+    sha = commit(repo, title)
+    code, _, err = run("require", "--base", base)
+    assert code == 1 and sha in err
+    assert "queue it again" in err and "re-run" not in err
 
 
 def test_require_checks_each_commit_of_a_queue_on_its_own(repo: Path, run: Run) -> None:
     base = head(repo)
-    # A description that quotes a changelog does not count.
     write(repo, "a", "x")
     git(repo, "add", ".")
-    commit(repo, "chore(deps): updates x (#1)", "BREAKING CHANGE: upstream text")
+    commit(repo, "chore(deps): updates x (#1)")
     add_entry(repo, "2027-01-01-x")
     commit_all(repo, "feat!: has an entry (#2)")
     assert run("require", "--base", base) == (0, "", "")
@@ -366,16 +585,28 @@ def test_require_checks_each_commit_of_a_queue_on_its_own(repo: Path, run: Run) 
     code, _, err = run("require", "--base", base)
     assert code == 1 and bad in err and "lacks an entry" in err
     # The entry of a later commit does not repair it.
-    add_entry(repo, "2027-01-02-y")
+    add_entry(repo, "2027-01-02-y", MINIMAL.replace("T", "Another"))
     commit_all(repo, "feat!: has an entry too (#4)")
     assert run("require", "--base", base)[0] == 1
     assert run("require", "--base", bad) == (0, "", "")
 
 
+def test_a_later_commit_of_a_queue_cannot_undo_an_entry(repo: Path, run: Run) -> None:
+    git(repo, "tag", "v0.0.1")
+    base = head(repo)
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: has an entry (#1)")
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    bad = commit_all(repo, "chore: tidies (#2)")
+    code, _, err = run("require", "--base", base)
+    assert code == 1 and bad in err and "was deleted" in err
+
+
 def test_a_base_that_cannot_be_read_fails(repo: Path, run: Run) -> None:
     for command in ("check", "pending", "render", "require"):
         assert run(command, "--base", "f" * 40)[0] == 1
-    assert run("require", "--base", "f" * 40, "--title=fix: x")[0] == 1
+    option = pull_request(repo, "fix: x")
+    assert run("require", "--base", "f" * 40, option)[0] == 1
     side = head(repo)
     git(repo, "commit", "-q", "--amend", "--allow-empty", "-m", "chore: other history")
     code, _, err = run("require", "--base", side)
@@ -462,7 +693,12 @@ class CiStep:
         path.chmod(0o755)
 
     def run(
-        self, event: str, *, base: str = "", title: str | None = None
+        self,
+        event: str,
+        *,
+        base: str = "",
+        title: str | None = None,
+        body: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         shutil.rmtree(self.clone, ignore_errors=True)
         url = f"file://{self.origin}"
@@ -474,11 +710,10 @@ class CiStep:
         if title is None:
             self.tool("gh", "exit 1\n")
         else:
-            (self.bin / "title").write_text(title + "\n")
+            (self.bin / "answer").write_text(json.dumps({"title": title, "body": body}))
             self.tool(
                 "gh",
-                '[[ "$*" == "api repos/o/r/pulls/7 --jq .title" ]]\n'
-                f'cat "{self.bin}/title"\n',
+                f'[[ "$*" == "api repos/o/r/pulls/7" ]]\ncat "{self.bin}/answer"\n',
             )
         return subprocess.run(
             ["bash", "-c", ci_step()["run"]],
@@ -489,6 +724,7 @@ class CiStep:
                 "GITHUB_EVENT_NAME": event,
                 "GITHUB_REPOSITORY": "o/r",
                 "GITHUB_SHA": head(self.origin),
+                "RUNNER_TEMP": str(self.bin),
                 "PR_NUMBER": "7" if event == "pull_request" else "",
                 "QUEUE_BASE": base,
             },
@@ -536,6 +772,8 @@ def test_the_ci_step_checks_a_pull_request_by_its_current_title(
     assert (done.returncode == 0) == (entry is not None), done.stderr
     if entry is None:
         assert "adds no entry" in done.stderr
+    done = ci.run("pull_request", title="fix: x", body="BREAKING CHANGE: `$(id)`")
+    assert (done.returncode == 0) == (entry is not None), done.stderr
 
 
 def test_the_ci_step_fails_when_the_title_cannot_be_read(ci: CiStep) -> None:

@@ -4161,6 +4161,21 @@ def test_upgrade_base_ignores_a_release_that_the_base_does_not_contain(
     assert base_record(plan_repo)["kind"] == "main"
 
 
+def test_upgrade_base_refuses_a_base_that_the_change_does_not_contain(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = head(plan_repo)
+    base = commit(plan_repo, "chore(release): 0.0.1")
+    tag(plan_repo, "v0.0.1")
+    git(plan_repo, "switch", "-q", "-c", "not-rebased", old)
+    change = change_file(plan_repo, "charts/platform/values.yaml")
+    registry = FakeRegistry()
+    publish(registry, base, tag="0.0.1")
+    code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, change)
+    assert code == 1 and "rebase the change first" in err
+    assert registry.calls == []
+
+
 def test_upgrade_base_never_falls_back_from_an_incomplete_release(
     plan_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

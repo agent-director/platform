@@ -41,10 +41,9 @@ CHANGE_KEYS = ("kind", "name", "reason")
 CHANGE_KINDS = ("column", "table", "secret", "volume", "workflow")
 # GitHub refuses release notes that are too long, and that shows only at the release.
 MAX_TEXT = 500
-# A title such as `Feat!: x` or `feat!(api): x`, which the conventional pattern misses.
-LOOSE_SUBJECT = re.compile(
-    r"[A-Za-z]+\s*(?P<early>!)?\s*(?:\([^()]*\))?\s*(?P<late>!)?\s*:"
-)
+# A title that means to mark a breaking change and misses the conventional pattern, such as
+# `Feat!: x`, `feat-x!: y` or `feat!(api): x`. A quote starts the title of a revert.
+MISPLACED_MARK = re.compile(r"[^:\"]*!\s*:|[A-Za-z]+\s*!\s*\([^()]*\)\s*:")
 HEADING = "## Breaking changes and upgrade steps"
 
 
@@ -241,105 +240,178 @@ def render(entries: Sequence[Entry]) -> str:
 # --- Rules for a change -----------------------------------------------------
 
 
-def newest_release(root: Path) -> tuple[str, release.Source] | None:
+def require_history(root: Path) -> None:
+    """A shallow clone lacks release tags and commits, which would read as no release."""
+    if release.git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise release.ReleaseError(
+            "this is a shallow clone; fetch the full history and the v* tags first"
+        )
+
+
+def release_trees(root: Path, base: str) -> list[tuple[str, release.Source]]:
+    """The newest release and the one in preparation, each if there is one.
+
+    A release in preparation is the newest release commit on ``base`` whose version is
+    above every tag. Its content is fixed, although its tag follows hours later. A version
+    that was skipped looks the same until the next one is tagged.
+    """
+    trees: list[tuple[str, release.Source]] = []
     tags = release.version_tags(root)
-    if not tags:
-        return None
-    tag = tags[-1][1]
-    return tag, release.GitCommit(root, release.commit_of(root, f"refs/tags/{tag}"))
+    newest, tag = tags[-1] if tags else ((0, 0, 0), None)
+    if tag is not None:
+        commit = release.commit_of(root, f"refs/tags/{tag}")
+        trees.append((tag, release.GitCommit(root, commit)))
+    for commit in release.changes(root, tag, base):
+        match = release.RELEASE_COMMIT.fullmatch(commit.subject)
+        if (
+            match
+            and release.SEMVER.fullmatch(match[1])
+            and release.parse_version(match[1]) > newest
+        ):
+            name = f"the release commit of {match[1]}"
+            trees.append((name, release.GitCommit(root, commit.sha)))
+            break
+    return trees
 
 
 def entry_content(source: release.Source, name: str) -> dict[str, tuple[str, bytes]]:
-    """Mode and bytes of every file of an entry; empty when there is no such entry."""
+    """Mode and bytes of an entry by file name; empty when there is no such entry."""
     directory = f"{DIRECTORY}/{name}"
     return {
-        path: (mode, source.read_bytes(path))
+        path.removeprefix(directory): (mode, source.read_bytes(path))
         for path, mode in source.files(directory).items()
     }
 
 
-def check_against_release(
-    root: Path, base: release.Source, source: release.Source
-) -> None:
+def check_against_releases(root: Path, base: str, source: release.Source) -> None:
     """Fail when a change breaks the entries that an upgrade from a release relies on.
 
     Only what the change itself does counts, so an entry that is already on the base
     never blocks an unrelated change. Without a release everything is allowed, because
     nobody upgrades from one.
     """
-    newest = newest_release(root)
-    if newest is None:
+    trees = release_trees(root, base)
+    if not trees:
         return
-    tag, released_tree = newest
-    released = entry_files(released_tree)
+    base_tree = release.GitCommit(root, base)
     present = read_entries(source)
     names = {entry.name for entry in present}
-    for name in sorted(entry_files(base)):
-        if name not in names and name not in released:
+    # Without a tag the next release is the first one, and its notes have no entries.
+    if release.version_tags(root):
+        tag, tagged_tree = trees[0]
+        needed = entry_files(base_tree).keys() - entry_files(tagged_tree).keys()
+        for name in sorted(needed - names):
             raise release.ReleaseError(
                 f"{DIRECTORY}/{release.one_line(name)} was deleted, but {tag} does not "
                 "contain it; keep it until a release does. If its change was reverted, "
                 "rewrite its text to say so"
             )
     for entry in present:
-        if entry_content(source, entry.name) == entry_content(base, entry.name):
+        content = entry_content(source, entry.name)
+        # An entry that a revert brings back is not new either.
+        if content == entry_content(base_tree, entry.name) or any(
+            content == entry_content(tree, entry.name) for _, tree in trees
+        ):
             continue
-        # The notes and the pending list go by name, so new text under a name that is
-        # already released would reach nobody.
-        if entry.name in released:
-            raise release.ReleaseError(
-                f"{entry.path}: {tag} already contains an entry of this name; leave that "
-                "one as it is and write a new one"
-            )
+        for label, tree in trees:
+            # The notes and the pending list go by name, so new text under a name that is
+            # already released would reach nobody, and old text under a new name would be
+            # announced again.
+            for name in entry_files(tree):
+                if name == entry.name:
+                    raise release.ReleaseError(
+                        f"{entry.path}: {label} already contains an entry of this name; "
+                        "leave that one as it is and write a new one"
+                    )
+                if content == entry_content(tree, name):
+                    raise release.ReleaseError(
+                        f"{entry.path}: repeats {DIRECTORY}/{release.one_line(name)}, "
+                        f"which {label} already contains"
+                    )
         if entry.data == "not-carried":
             raise release.ReleaseError(
                 f'{entry.path}: data = "not-carried" is allowed only before the first '
-                f"release, and {tag} exists"
+                f"release, and there is {trees[-1][0]}"
             )
 
 
 def is_breaking(subject: str) -> bool:
     if match := release.CONVENTIONAL_SUBJECT.match(subject):
         return match["breaking"] is not None
-    loose = LOOSE_SUBJECT.match(subject)
-    if loose and (loose["early"] or loose["late"]):
+    if MISPLACED_MARK.match(subject):
         raise release.ReleaseError(
-            f"{shown(subject)} has a `!` but is not in the form `type(scope)!: text`; "
-            "correct the pull request title and re-run this job"
+            f"the title {shown(subject)} has a `!` but is not in the form "
+            "`type(scope)!: text`"
         )
     return False
 
 
-def require_for_title(title: str, base: release.Source, source: release.Source) -> None:
-    if is_breaking(title) and not pending(base, source):
+def breaking_mark(subject: str, body: str) -> str | None:
+    """What marks a change as breaking, by the rule that ``release.py suggest`` uses."""
+    if is_breaking(subject):
+        return f"the title {shown(subject)}"
+    if release.has_breaking_footer(body):
+        return "a BREAKING CHANGE footer in the description"
+    return None
+
+
+def adds_entry(base: release.Source, source: release.Source) -> bool:
+    """Whether ``source`` has a new entry; a renamed or copied one is not new."""
+    old = [entry_content(base, name) for name in entry_files(base)]
+    return any(
+        entry_content(source, entry.name) not in old for entry in pending(base, source)
+    )
+
+
+def read_pull_request(path: Path) -> tuple[str, str]:
+    """Title and description from the API's answer; an empty description is null."""
+    data = release.read_json_object(path)
+    title, body = data.get("title"), data.get("body")
+    if not isinstance(title, str) or not title or not isinstance(body, str | None):
+        raise release.ReleaseError(f"{path}: not a pull request")
+    return title, body or ""
+
+
+def require_for_pull_request(
+    title: str, body: str, base: release.Source, source: release.Source
+) -> None:
+    again = "re-run this job, which reads the current title and description"
+    try:
+        mark = breaking_mark(title, body)
+    except release.ReleaseError as error:
+        raise release.ReleaseError(f"{error}; correct it and {again}") from error
+    if mark and not adds_entry(base, source):
         raise release.ReleaseError(
-            f"the title {shown(title)} marks a breaking change, but the pull request "
-            f"adds no entry under {DIRECTORY}/ (see {README}); if the title is wrong, "
-            "correct it and re-run this job, which reads the current title"
+            f"{mark} marks a breaking change, but the pull request adds no entry under "
+            f"{DIRECTORY}/ (see {README}); if the mark is wrong, remove it and {again}"
         )
 
 
 def require_for_commits(root: Path, base: str) -> None:
-    """Each first-parent commit in ``base..HEAD`` with a breaking subject adds an entry."""
-    if release.git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise release.ReleaseError(
-            "this is a shallow clone; fetch the full history first"
-        )
+    """Each first-parent commit in ``base..HEAD`` keeps the rules of a pull request.
+
+    A later commit of the same merge group must not undo what an earlier one added.
+    """
+    require_history(root)
     chain = release.first_parent(root, "HEAD")
     if base not in chain:
         raise release.ReleaseError(f"{base} is not on the first-parent history of HEAD")
     for commit in reversed(release.changes(root, None, f"{base}..HEAD")):
-        if not is_breaking(commit.subject):
-            continue
         parent = chain[chain.index(commit.sha) + 1]
-        if not pending(
-            release.GitCommit(root, parent), release.GitCommit(root, commit.sha)
-        ):
+        tree = release.GitCommit(root, commit.sha)
+        try:
+            check_against_releases(root, parent, tree)
+            mark = breaking_mark(commit.subject, commit.body)
+            if mark and not adds_entry(release.GitCommit(root, parent), tree):
+                raise release.ReleaseError(
+                    f"{mark} marks a breaking change, but the commit adds no entry under "
+                    f"{DIRECTORY}/ (see {README})"
+                )
+        except release.ReleaseError as error:
             raise release.ReleaseError(
-                f"{commit.sha} {shown(commit.subject)} marks a breaking change, but adds "
-                f"no entry under {DIRECTORY}/ (see {README}); add one to that pull request "
-                "or correct its title, then queue it again"
-            )
+                f"{commit.sha} {shown(commit.subject)}: {error}; correct that pull "
+                "request, then queue it again"
+            ) from error
 
 
 # --- Commands ---------------------------------------------------------------
@@ -347,7 +419,7 @@ def require_for_commits(root: Path, base: str) -> None:
 Handler = Callable[[argparse.Namespace, Path], None]
 
 
-def base_commit(args: argparse.Namespace, root: Path) -> release.Source:
+def base_commit(args: argparse.Namespace, root: Path) -> release.GitCommit:
     # Resolved first, so a commit that was not fetched is reported as such.
     return release.GitCommit(root, release.commit_of(root, args.base))
 
@@ -356,7 +428,8 @@ def command_check(args: argparse.Namespace, root: Path) -> None:
     source = release.WorkingTree(root)
     read_entries(source)
     if args.base is not None:
-        check_against_release(root, base_commit(args, root), source)
+        require_history(root)
+        check_against_releases(root, base_commit(args, root).sha, source)
 
 
 def command_pending(args: argparse.Namespace, root: Path) -> None:
@@ -371,11 +444,12 @@ def command_render(args: argparse.Namespace, root: Path) -> None:
 
 
 def command_require(args: argparse.Namespace, root: Path) -> None:
-    if args.title is None:
+    if args.pull_request is None:
         require_for_commits(root, args.base)
     else:
-        require_for_title(
-            args.title, base_commit(args, root), release.WorkingTree(root)
+        title, body = read_pull_request(args.pull_request)
+        require_for_pull_request(
+            title, body, base_commit(args, root), release.WorkingTree(root)
         )
 
 
@@ -404,13 +478,15 @@ def build_parser() -> argparse.ArgumentParser:
     add(
         "require",
         command_require,
-        "require a new entry for a breaking title, or for each breaking commit",
+        "require a new entry for a breaking pull request, or for each breaking commit",
         base_required=True,
     )
     commands.choices["require"].add_argument(
-        "--title",
-        type=release.nonempty_argument,
-        help="the pull request title; without it, each commit in BASE..HEAD is checked",
+        "--pull-request",
+        type=Path,
+        metavar="FILE",
+        help="JSON with the title and body of the pull request; without it, each commit "
+        "in BASE..HEAD is checked",
     )
     return parser
 

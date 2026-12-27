@@ -90,7 +90,7 @@ PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
 CONVENTIONAL_SUBJECT = re.compile(
     r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
 )
-BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+BREAKING_FOOTER = re.compile(r"BREAKING[ -]CHANGE: ")
 CI_SKIP_DIRECTIVE = re.compile(
     r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE
 )
@@ -592,9 +592,81 @@ def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
     return [Commit(*fields[index : index + 3]) for index in range(0, len(fields), 3)]
 
 
+# The opening line of a code block, also one inside a list item. A backtick after the
+# opening ones makes the line inline code.
+FENCE = re.compile(r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
+DETAILS_START = re.compile(r"\s*<details\b", re.IGNORECASE)
+# The usual opening line, as opposed to prose about the tag.
+DETAILS_BLOCK = re.compile(r"\s*<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE)
+DETAILS_END = re.compile(r"</details\s*>", re.IGNORECASE)
+TRAILER = re.compile(r"(?:[A-Za-z][A-Za-z-]*|BREAKING CHANGE)(?:: | #)")
+# A Markdown heading or a horizontal rule, which ends a paragraph without a blank line.
+PARAGRAPH_BREAK = re.compile(r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,})")
+
+
+def quoted_block_end(lines: Sequence[str], start: int) -> int | None:
+    """The last line of the code or ``<details>`` block that opens at ``start``.
+
+    None when no block opens there. A code block that never closes is taken as text, but a
+    ``<details>`` block runs to the end: a bot cuts a long description inside of one.
+    """
+    if opened := FENCE.match(lines[start]):
+        fence = opened[1]
+        for index in range(start + 1, len(lines)):
+            text = lines[index].strip()
+            if text.startswith(fence) and not text.strip(fence[0]):
+                return index
+        return None
+    if DETAILS_START.match(lines[start]) is None:
+        return None
+    depth = 0
+    index = start
+    while index < len(lines):
+        # The tags in a code block inside of this one are text.
+        if FENCE.match(lines[index]):
+            index = (quoted_block_end(lines, index) or index) + 1
+            continue
+        depth += DETAILS_START.match(lines[index]) is not None
+        depth -= len(DETAILS_END.findall(lines[index]))
+        if depth <= 0:
+            return index
+        index += 1
+    return len(lines) - 1 if DETAILS_BLOCK.fullmatch(lines[start]) else None
+
+
+def has_breaking_footer(body: str) -> bool:
+    """Whether a commit body or pull request description declares a breaking change.
+
+    A footer starts a paragraph or stands in one that starts with another footer. The same
+    words in the middle of other text are prose, and can reach the start of a line only
+    because GitHub wraps a description when it makes the squash commit. A dependency bot
+    copies upstream changelogs into ``<details>``, so a footer there, or in a code block,
+    is a quote.
+    """
+    lines = body.splitlines()
+    index = 0
+    fresh, footers = True, False
+    while index < len(lines):
+        end = quoted_block_end(lines, index)
+        if end is not None:
+            index = end + 1
+            fresh, footers = True, False
+            continue
+        line = lines[index]
+        if (fresh or footers) and BREAKING_FOOTER.match(line):
+            return True
+        if not line.strip() or PARAGRAPH_BREAK.fullmatch(line):
+            fresh, footers = True, False
+        else:
+            footers = footers or (fresh and TRAILER.match(line) is not None)
+            fresh = False
+        index += 1
+    return False
+
+
 def commit_bump(commit: Commit) -> Bump | None:
     subject = CONVENTIONAL_SUBJECT.match(commit.subject)
-    if BREAKING_FOOTER.search(commit.body) or (subject and subject["breaking"]):
+    if has_breaking_footer(commit.body) or (subject and subject["breaking"]):
         return "major"
     if subject is None:
         return None
@@ -1115,6 +1187,11 @@ def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBas
     """
     if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
         raise ReleaseError("this is a shallow clone; fetch the full history first")
+    if commit_of(root, base) not in git(root, "rev-list", head, "--").split():
+        raise ReleaseError(
+            f"{base} is not in the history of {head}, so an upgrade from it could be a "
+            "downgrade; rebase the change first"
+        )
     # A rename out of these paths changes them too, hence --no-renames.
     changed = git(
         root,

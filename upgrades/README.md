@@ -33,7 +33,7 @@ reason = "The key orchestrator-password moved to platform-orchestrator."
 | `title` | yes | The change in one line |
 | `breaks` | yes | What stops working without the steps, in one line |
 | `steps` | yes | What the operator does, one line per step, in order. It must cover everything that the scripts do |
-| `data` | no | `"kept"` (default), or `"not-carried"` when the new version cannot take over the old data. The second is allowed only before the first release |
+| `data` | no | `"kept"` (default), or `"not-carried"` when the new version cannot take over the old data. The second is allowed only until the first release commit |
 | `expected_changes` | no | Differences that are part of the change. `kind` is `column`, `table`, `secret`, `volume` or `workflow`. `name` and `reason` are one line each |
 
 Each text has at most 500 characters, and an unknown key is refused. An entry never switches a check off: it only holds steps and names expected differences.
@@ -46,9 +46,9 @@ The title, the steps and the rest of the text are copied into the release notes,
 
 Run them with `mise exec -- uv run --no-project tools/scripts/upgrade_entries.py <command>`.
 
-- `check`: validate every entry. With `--base <commit>` it also refuses to delete an entry that the newest release does not contain, to change one that it does contain, and to add `not-carried` once a release exists.
+- `check`: validate every entry. With `--base <commit>` it also refuses to delete an entry that the newest release does not contain, to change or repeat one that a release contains, and to add `not-carried` once there is a release. A release commit counts even before its tag exists. This needs the full history and the `v*` tags.
 - `pending --base <commit>`: list the entries that the commit does not have, oldest first.
 - `render --base <commit>`: print them as in the release notes.
-- `require --base <commit>`: fail when `--title` marks a breaking change and there is no new entry. Without `--title` it checks every commit after the base on its own.
+- `require --base <commit>`: fail when the pull request is marked as breaking and adds no entry. `--pull-request <file>` is the JSON that `gh api repos/<owner>/<name>/pulls/<number>` prints. Without it, every commit after the base is checked on its own, as in the merge queue.
 
 [CONTRIBUTING.md](../CONTRIBUTING.md#declaring-a-breaking-change) says when an entry is needed and when it is deleted.
