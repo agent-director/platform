@@ -18,6 +18,7 @@ from _concurrency_support import wait_until
 from _migration_support import (
     DbEnv,
     NoopHook,
+    PgServer,
     RecordingHook,
     connect,
     packaged_head,
@@ -264,6 +265,7 @@ def test_d_two_runners_contend_and_exactly_one_applies_the_chain(
 
 
 def test_e_lock_held_past_the_timeout_raises_without_ddl(
+    pg_server: PgServer,
     fresh_db: DbEnv,
     side_lock: "psycopg.Connection[Any]",
     caplog: pytest.LogCaptureFixture,
@@ -287,7 +289,7 @@ def test_e_lock_held_past_the_timeout_raises_without_ddl(
     assert f"pid {holder_pid[0]}" in message
     assert "usename=platform" in message
     assert "application_name=lock-holder-test" in message
-    assert "client_addr=127.0.0.1" in message
+    assert f"client_addr={pg_server.client_addr}" in message
 
 
 def test_e_unreachable_database_times_out_as_a_readiness_failure(

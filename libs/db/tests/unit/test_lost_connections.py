@@ -11,6 +11,7 @@ import pytest
 from _import_support import Signer, app_engine, export_signed, owner_engine
 from _migration_support import (
     DbEnv,
+    PgServer,
     connect,
     packaged_head,
     run_sql,
@@ -236,6 +237,7 @@ def test_a_migration_session_keeps_the_probes_while_revisions_run(
 
 
 def test_the_address_of_another_roles_session_is_named_as_hidden(
+    pg_server: PgServer,
     migrated_db: DbEnv,
 ) -> None:
     with connect(migrated_db.app) as holder:
@@ -247,4 +249,4 @@ def test_the_address_of_another_roles_session_is_named_as_hidden(
                 described[role] = found.describe()
     assert "client_addr=hidden" in described["owner"]
     assert "usename=platform_app" in described["owner"]
-    assert "client_addr=127.0.0.1" in described["app"]
+    assert f"client_addr={pg_server.client_addr}" in described["app"]

@@ -540,6 +540,26 @@ def test_renovate_orders_spilo_patch_levels() -> None:
     assert pattern.search("latest") is None
 
 
+def test_renovate_reads_the_postgresql_test_image() -> None:
+    # The shared Renovate configuration ignores every tests directory.
+    image_file = "libs/db/postgres-test-image.txt"
+    renovate = json.loads((ROOT / "renovate.json").read_text())
+    (manager,) = [
+        m
+        for m in renovate["customManagers"]
+        if any(re.search(p.strip("/"), image_file) for p in m["managerFilePatterns"])
+    ]
+    (pattern,) = manager["matchStrings"]
+    source = (ROOT / image_file).read_text()
+    (found,) = re.finditer(pattern.replace("(?<", "(?P<"), source)
+
+    assert found["currentValue"].startswith("18.")
+    settings = _renovate_settings(found["depName"])
+    assert settings["allowedVersions"] == "<19"
+    binaries = _renovate_settings("theseus-rs/postgresql-binaries")
+    assert settings["groupName"] == binaries["groupName"]
+
+
 def test_renovate_offers_langfuse_updates_within_the_pinned_major() -> None:
     values = yaml.safe_load((ROOT / "charts/platform/values.yaml").read_text())
     settings = _renovate_settings(values["langfuse"]["image"]["repository"])

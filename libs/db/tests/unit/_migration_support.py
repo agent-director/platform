@@ -49,6 +49,9 @@ class PgServer(Protocol):
     @property
     def bin_dir(self) -> Path: ...
 
+    @property
+    def client_addr(self) -> str: ...
+
 
 TEST_REVISION_TEMPLATE = '''\
 """test revision {rev_id}"""

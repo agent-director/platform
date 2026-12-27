@@ -3450,7 +3450,7 @@ def test_a_renewed_graduation_needs_a_decision_made_after_the_previous_one(
 
         fresh = later(occurred_at=at(170))
         before_previous = later(occurred_at=first - timedelta(hours=2))
-        after_new_time = later(occurred_at=start)
+        after_new_time = later(occurred_at=at(10))
         newer = later(occurred_at=at(100))
     # The same decision, or one made before the previous graduation began.
     for decision in (old, before_previous):
@@ -3528,7 +3528,7 @@ def test_a_decision_made_after_the_graduation_time_does_not_back_it(
             decision_kind="stratum_graduation",
             subject_type="stratum_calibration_state",
             subject_id=stratum,
-            occurred_at=datetime.now(UTC),
+            occurred_at=_fresh(30),
         )
     error = _raises(
         world,

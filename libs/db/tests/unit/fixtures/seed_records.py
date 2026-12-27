@@ -475,7 +475,10 @@ def _seed_project(
                 "introduced_sha": "d" * 40,
                 "introduced_evaluation_id": evaluation,
                 **(
-                    {"cleared_by_checkpoint_id": checkpoint, "cleared_at": now}
+                    {
+                        "cleared_by_checkpoint_id": checkpoint,
+                        "cleared_at": now - timedelta(seconds=10),
+                    }
                     if cleared
                     else {}
                 ),
