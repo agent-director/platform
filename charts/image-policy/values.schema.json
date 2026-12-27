@@ -1,0 +1,170 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "namespaces",
+    "firstPartyImages",
+    "additionalImages",
+    "previousImages",
+    "emergencyImages",
+    "allowTagReferences",
+    "includeTestImages",
+    "enforcement"
+  ],
+  "properties": {
+    "namespaces": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        "not": {
+          "pattern": "^(default|kube-.*|openshift(-.*)?)$"
+        }
+      }
+    },
+    "firstPartyImages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "additionalImages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "previousImages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "emergencyImages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["image", "reason", "added", "review_by"],
+        "properties": {
+          "image": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+          },
+          "reason": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "added": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+          },
+          "review_by": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+          }
+        }
+      }
+    },
+    "allowTagReferences": {
+      "type": "boolean"
+    },
+    "includeTestImages": {
+      "type": "boolean"
+    },
+    "enforcement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "reason"],
+      "properties": {
+        "mode": {
+          "enum": ["enforce", "report"]
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["allowTagReferences"],
+        "properties": {
+          "allowTagReferences": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "firstPartyImages": {
+            "items": {
+              "pattern": "^ghcr\\.io/agent-director/[a-z0-9][a-z0-9._-]*(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
+            }
+          },
+          "additionalImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
+            }
+          },
+          "previousImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+(@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$"
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "firstPartyImages": {
+            "items": {
+              "pattern": "^ghcr\\.io/agent-director/[a-z0-9][a-z0-9._-]*@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "additionalImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "previousImages": {
+            "items": {
+              "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+((\\.|_|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["enforcement"],
+        "properties": {
+          "enforcement": {
+            "required": ["mode"],
+            "properties": {
+              "mode": {
+                "const": "report"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "enforcement": {
+            "properties": {
+              "reason": {
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

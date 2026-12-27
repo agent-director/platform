@@ -3,6 +3,7 @@ import json
 import keyword
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -617,3 +618,296 @@ def test_publish_guard_does_not_run_the_branch_name_as_code(
     result = run_publish_guard(tmp_path, origin, "v1.0.0", f'x"; touch {marker} #')
     assert result.returncode != 0
     assert not marker.exists()
+
+
+# ---------------------------------------------------------------------------
+# The kind driver and the platform's image policy, run against fake tools. The fakes are the
+# only tools on PATH, so no cluster, container or network is reached. Every run ends at the
+# first `kubectl apply` of the worker manifest, after the steps under test.
+# ---------------------------------------------------------------------------
+
+FAKE_TOOL = r"""#!/bin/bash
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >> "$FAKE_LOG"
+case "$name" in
+  kind)
+    [[ "$1 $2" != 'get clusters' ]] || printf '%s\n' "${FAKE_CLUSTERS:-}"
+    ;;
+  mise)
+    printf 'unit\timages/unit/Dockerfile\t\n'
+    ;;
+  make)
+    case " $* " in
+      *' print-image-names '*) printf 'nexus-name=%s\n' "$FAKE_NEXUS_NAME" ;;
+      *' cluster-up '*)
+        mkdir -p "$FAKE_PLATFORM/.cache/clusters/$FAKE_CLUSTER"
+        printf 'config' > "$FAKE_PLATFORM/.cache/clusters/$FAKE_CLUSTER/kubeconfig"
+        ;;
+      *' deploy '*)
+        for argument in "$@"; do
+          [[ "$argument" != IMAGE_POLICY_VALUES=* ]] || cp "${argument#*=}" "$FAKE_ROOT/seen-values.yaml"
+        done
+        ;;
+    esac
+    ;;
+  kubectl)
+    case " $* " in
+      *' get service '*) printf '7233' ;;
+      *' rollout status '*) ;;
+      *' create '*)
+        [[ "$*" != *' -f - '* ]] || cp /dev/stdin "$FAKE_ROOT/admission-pod.json"
+        case "${FAKE_ADMISSION:-admitted}" in
+          admitted) printf 'pod/worker\n' ;;
+          refused)
+            printf '%s\n' "Error from server (Invalid): ValidatingAdmissionPolicy 'image-policy-approved-images' with binding 'image-policy-approved-images' denied request: image not approved (list 0123456789ab): $FAKE_NEXUS_NAME:dev; see CONTRIBUTING.md" >&2
+            exit 1
+            ;;
+          other)
+            printf '%s\n' 'Error from server (Forbidden): the quota is used up' >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      *' get '*) ;;
+      *' apply '*) printf '%s\n' 'STOP: the worker manifest is applied' >&2; exit 1 ;;
+      *) exit 90 ;;
+    esac
+    ;;
+  docker | helm | temporal) ;;
+esac
+"""
+NEXUS_NAME = "ghcr.io/example/toolkit/worker-nexus"
+CLUSTER = "e2e-unit"
+
+
+class KindDriver:
+    """The driver script in a scratch toolkit, next to a scratch platform checkout."""
+
+    def __init__(self, directory: Path) -> None:
+        self.root = directory.resolve()
+        self.toolkit = self.root / "toolkit"
+        self.platform = self.root / "platform"
+        bin_dir = self.root / "bin"
+        for path in (self.toolkit / "scripts", bin_dir):
+            path.mkdir(parents=True)
+        shutil.copy(KIND_DRIVER, self.toolkit / "scripts/e2e-kind.sh")
+        for name in ("kind", "kubectl", "helm", "docker", "make", "mise", "temporal"):
+            tool = bin_dir / name
+            tool.write_text(FAKE_TOOL, encoding="utf-8")
+            tool.chmod(0o755)
+        for file, text in {
+            "charts/platform/Chart.yaml": "name: platform\n",
+            "charts/platform/values-kind.yaml": "",
+            "charts/platform/templates/temporal-dev.yaml": "",
+            "tools/scripts/deploy.sh": "",
+            "Makefile": "cluster-up:\n",
+            "images/unit/Dockerfile": "FROM scratch\n",
+        }.items():
+            (self.platform / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.platform / file).write_text(text, encoding="utf-8")
+        self.env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(self.root),
+            "PLATFORM_DIR": str(self.platform),
+            "CLUSTER_NAME": CLUSTER,
+            "FAKE_LOG": str(self.root / "commands.log"),
+            "FAKE_ROOT": str(self.root),
+            "FAKE_PLATFORM": str(self.platform),
+            "FAKE_CLUSTER": CLUSTER,
+            "FAKE_CLUSTERS": "",
+            "FAKE_NEXUS_NAME": NEXUS_NAME,
+        }
+        self.write_manifest(f"{NEXUS_NAME}:dev")
+
+    def write_manifest(self, image: str) -> None:
+        manifest = self.toolkit / "deploy/kind/worker.yaml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        name = image.split(":")[0].rsplit("/", 1)[-1]
+        manifest.write_text(
+            f"  name: {name}\n  name: {name}-egress\n  name: {name}-temporal-ingress\n"
+            f"          image: {image}\n",
+            encoding="utf-8",
+        )
+
+    def reuse_cluster(self) -> None:
+        kubeconfig = self.platform / f".cache/clusters/{CLUSTER}/kubeconfig"
+        kubeconfig.parent.mkdir(parents=True)
+        kubeconfig.write_text("config", encoding="utf-8")
+        self.env["FAKE_CLUSTERS"] = CLUSTER
+
+    def run(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/bash", str(self.toolkit / "scripts/e2e-kind.sh")],
+            cwd=self.toolkit,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    @property
+    def commands(self) -> list[str]:
+        log = self.root / "commands.log"
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    @property
+    def values(self) -> Path:
+        return self.toolkit / ".cache/e2e/image-policy-values.yaml"
+
+
+@pytest.fixture
+def driver(tmp_path: Path) -> KindDriver:
+    return KindDriver(tmp_path)
+
+
+def admission_runs(driver: KindDriver) -> list[str]:
+    return [
+        line
+        for line in driver.commands
+        if line.startswith("kubectl") and " create " in line
+    ]
+
+
+def test_a_new_cluster_gets_a_platform_that_lists_the_worker_image(
+    driver: KindDriver,
+) -> None:
+    result = driver.run()
+    assert result.returncode == 1
+    assert "STOP: the worker manifest is applied" in result.stderr
+    assert yaml.safe_load(driver.values.read_text()) == {
+        "additionalImages": [f"{NEXUS_NAME}:dev"]
+    }
+    # The platform's deploy reads the file that the script wrote, and the script keeps it.
+    seen = driver.root / "seen-values.yaml"
+    assert seen.read_text() == driver.values.read_text()
+    (deploy,) = [
+        line
+        for line in driver.commands
+        if line.startswith("make") and " deploy " in line
+    ]
+    assert f"IMAGE_POLICY_VALUES={driver.values}" in deploy.split()
+    assert deploy.split()[1:4] == ["-C", str(driver.platform), "deploy"]
+    # A platform that this run deployed needs no dry run to know that it admits the worker.
+    assert admission_runs(driver) == []
+
+
+def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
+    driver: KindDriver,
+) -> None:
+    driver.reuse_cluster()
+    result = driver.run()
+    assert "STOP: the worker manifest is applied" in result.stderr
+    (run,) = admission_runs(driver)
+    kubeconfig = driver.platform / f".cache/clusters/{CLUSTER}/kubeconfig"
+    assert run == (
+        f"kubectl --kubeconfig {kubeconfig} --context kind-{CLUSTER} --request-timeout=20s"
+        " -n platform create --dry-run=server -f - -o name"
+    )
+    # The security settings of the worker, so that Pod Security does not answer for the policy.
+    sent = json.loads((driver.root / "admission-pod.json").read_text())
+    assert sent["kind"] == "Pod"
+    assert sent["metadata"] == {"name": "worker-nexus-admission"}
+    (container,) = sent["spec"].pop("containers")
+    assert container["image"] == f"{NEXUS_NAME}:dev"
+    assert sent["spec"] == {
+        "automountServiceAccountToken": False,
+        "securityContext": {
+            "runAsNonRoot": True,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+    }
+    # A quota refuses a pod without them.
+    small = {"cpu": "10m", "memory": "16Mi"}
+    assert container["resources"] == {"requests": small, "limits": small}
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert not [
+        line
+        for line in driver.commands
+        if line.startswith("make") and " deploy " in line
+    ]
+    assert not driver.values.exists()
+
+
+def test_a_reused_cluster_that_refuses_the_worker_image_gets_the_deploy_command(
+    driver: KindDriver,
+) -> None:
+    driver.reuse_cluster()
+    driver.env["FAKE_ADMISSION"] = "refused"
+    result = driver.run()
+    assert result.returncode == 1
+    assert "image not approved" in result.stderr
+    deploy = (
+        f"make -C {driver.platform} deploy CLUSTER_NAME={CLUSTER}"
+        f" KUBE_CONTEXT=kind-{CLUSTER} NAMESPACE=platform RELEASE_NAME=platform PROFILE=kind"
+        f" IMAGE_TAG=local IMAGE_POLICY_VALUES={driver.values}"
+    )
+    assert deploy in result.stderr
+    assert "replaces the additional images of an earlier deploy" in result.stderr
+    assert f"add any other local image to {driver.values}" in result.stderr
+    # The command works as printed: the file that it names exists.
+    assert yaml.safe_load(driver.values.read_text()) == {
+        "additionalImages": [f"{NEXUS_NAME}:dev"]
+    }
+    assert "STOP" not in result.stderr
+    assert not [
+        line
+        for line in driver.commands
+        if line.startswith((f"make -C {driver.toolkit} build-image", "kind load"))
+        or " apply " in line
+    ]
+
+
+def test_a_reused_cluster_that_fails_for_another_reason_says_why_and_prints_no_command(
+    driver: KindDriver,
+) -> None:
+    driver.reuse_cluster()
+    driver.env["FAKE_ADMISSION"] = "other"
+    result = driver.run()
+    assert result.returncode == 1
+    assert "the quota is used up" in result.stderr
+    assert "IMAGE_POLICY_VALUES" not in result.stderr
+    assert not driver.values.exists()
+    assert not [line for line in driver.commands if " apply " in line]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        'ghcr.io/example/we"ird',
+        "ghcr.io/example/we'ird",
+        "ghcr.io/example/we\\ird",
+        "ghcr.io/example/we ird",
+        "ghcr.io/example/we$ird",
+        "ghcr.io/example/we\tird",
+        "ghcr.io/example/we\rird",
+    ],
+)
+@pytest.mark.parametrize("cluster", ["new", "reused"])
+def test_a_worker_image_that_could_break_the_values_file_is_refused_before_it_is_written(
+    driver: KindDriver, name: str, cluster: str
+) -> None:
+    if cluster == "reused":
+        driver.reuse_cluster()
+        driver.env["FAKE_ADMISSION"] = "refused"
+    driver.env["FAKE_NEXUS_NAME"] = name
+    driver.write_manifest(f"{name}:dev")
+    result = driver.run()
+    assert result.returncode == 1
+    assert "must not hold a quote, a backslash, a space or a newline" in result.stderr
+    assert not (driver.toolkit / ".cache").exists()
+    # Nothing was created, loaded or deployed for an image that could not be listed.
+    assert not [
+        line
+        for line in driver.commands
+        if " cluster-up" in line or " deploy " in line or line.startswith("kind load")
+    ]
+
+
+def test_the_driver_documents_the_policy_in_its_header() -> None:
+    header = KIND_DRIVER.read_text().split("set -euo pipefail")[0]
+    assert "IMAGE_POLICY_VALUES" in header
+    assert "image-policy-values.yaml" in header

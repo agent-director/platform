@@ -1,0 +1,4 @@
+# A list for lint, render and scanner runs only: the chart refuses an empty one. No image has this
+# digest, so a cluster that got this list would refuse every image of the platform.
+firstPartyImages:
+  - ghcr.io/agent-director/example@sha256:0000000000000000000000000000000000000000000000000000000000000000

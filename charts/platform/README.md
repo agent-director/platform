@@ -22,6 +22,8 @@ so single-pass Helm convergence succeeds alongside the `postgresql` CR.
 CLI development server (`temporalDev.enabled: true`, `temporal.enabled: false`) while
 keeping application workloads, workers, and Langfuse enabled by default.
 
+**A plain `helm install` of this chart installs no image policy**, so nothing checks the images of its pods. `make deploy` installs [charts/image-policy](../image-policy/README.md) first; it is for kind clusters and approves tags. No command approves the images of a release by digest yet.
+
 ## Image tags
 
 The six first-party images (`unifiedApi`, `frontend`, `workers`, `caddyTailscale`, `dbMigrator` and `vikunja`) default to `image.tag: ""`. The helper `platform.firstPartyImage` turns an empty tag into `.Chart.AppVersion`. At a release tag `vX.Y.Z` that is `X.Y.Z`, and the images are the ones that release promoted.
@@ -303,10 +305,12 @@ git diff <previous release> <broken release> -- images/vikunja/Dockerfile
 - Both values are those of the previous release (the old lines of the diff above). Nothing was migrated, and the log says why the dump failed. Fix that and deploy again. The old image does not help, because `vikunja-prepare` would try the same dump.
 - Anything else means that an earlier pod took a dump and started to migrate. Its line is lost with that pod. Look for it in the saved output of the deploy, and keep Vikunja stopped until you have it or a corrected release.
 
-Pass the override after `--`. `<previous-release-tag>` is the tag of the first-party `ghcr.io/agent-director/vikunja` image that the previous platform release was deployed with (its `IMAGE_TAG`), not an upstream Vikunja version. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke:
+Pass the override after `--`. `<previous-release-tag>` is the tag of the first-party `ghcr.io/agent-director/vikunja` image that the previous platform release was deployed with (its `IMAGE_TAG`), not an upstream Vikunja version. `deploy.sh` sets the first-party tags itself, so a tag in a `DEPLOY_VALUES` file is ignored. Use the same environment variables (`CLUSTER_NAME`, `PROFILE` and the rest) as the deploy that broke. The image policy lists the platform's own images with the tag of this deploy only, so list the old image too. This holds also after a deploy that did not finish, when the live policy still approves the old image: `deploy.sh` first checks the images of the charts against the list that will be left at its end, and stops when one is missing. If that deploy already used an `IMAGE_POLICY_VALUES` file, add the image to that file instead of writing a new one (see [When a pod is refused for its image](../../CONTRIBUTING.md#when-a-pod-is-refused-for-its-image)):
 
 ```sh
-tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<previous-release-tag>
+printf 'additionalImages:\n  - ghcr.io/agent-director/vikunja:<previous-release-tag>\n' > "$PWD/.cache/vikunja-policy.yaml"
+IMAGE_POLICY_VALUES="$PWD/.cache/vikunja-policy.yaml" \
+  tools/scripts/deploy.sh deploy -- --set vikunja.image.tag=<previous-release-tag>
 ```
 
 The downgrade guard does not stop this, because the chart still expects the newer schema. For the same reason nothing stops you from starting the old image too early. Remove the override with the next good release.

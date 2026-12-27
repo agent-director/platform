@@ -387,6 +387,61 @@ In this mode `deploy.sh` ignores `TAILSCALE_AUTH_KEY` and `TAILSCALE_DOMAIN`, al
 
 While the mock is installed, `make deploy` without `MOCK_TAILNET=true` stops before it changes anything and names the command that removes the mock. A deploy with the mock stops when its namespace holds the state of an ingress that joined another tailnet and belongs to the same release or to none. It does not look for an ingress in other namespaces or of other releases.
 
+### When a pod is refused for its image
+`make deploy` compares the images of the rendered platform and substrate charts with the list. When one is missing, it stops before it changes anything and names the image. Otherwise it installs the `image-policy` release first. It then waits until the API server refuses an image that is not on the list, and only then installs the rest. A pod in a covered namespace starts only if every image it names is on the list. A refusal reads:
+
+```text
+ValidatingAdmissionPolicy 'image-policy-approved-images' with binding 'image-policy-approved-images' denied request: image not approved (list 3f9a1c0b2d4e): ghcr.io/me/worker:dev; see CONTRIBUTING.md
+```
+
+The images after the colon are the ones that are not on the list. The twelve hex digits name the list that refused them: they are the first twelve of the SHA-256 of the sorted entries. The annotation `agent-director.io/image-list-revision` of the live policy shows them too. For the default cluster, run this from the checkout root:
+
+```sh
+mise exec -- kubectl --kubeconfig .cache/clusters/platform-dev/kubeconfig --context kind-platform-dev \
+    get validatingadmissionpolicy image-policy-approved-images -o yaml
+```
+
+A refused pod of a Deployment, StatefulSet or Job never appears in `get pods`: its controller records a `FailedCreate` event with the refusal. `make deploy` prints these events when it fails.
+
+On kind, `deploy.sh` builds the list from the two chart renders:
+- Every image that `tools/scripts/images.py` finds is listed as `ghcr.io/agent-director/<name>:<IMAGE_TAG>`. `IMAGE_TAG` is `local` unless you set it.
+- Every image of [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml) is listed by digest. Test images, such as Headscale, are listed only when `MOCK_TAILNET=true`.
+- The covered namespaces are those that the renders use, the three release namespaces, and `mock-tailnet` when `MOCK_TAILNET=true`.
+- `values-kind.yaml` allows tags, so a tag approves a name and not content. A production list holds digests only.
+
+To run an image that you built, name it with a registry host that has a dot, with or without a port, put the same name in the pod, and list it in a values file with an absolute path:
+
+```sh
+docker build -t ghcr.io/me/worker:dev .
+mise exec -- kind load docker-image ghcr.io/me/worker:dev --name platform-dev
+printf 'additionalImages:\n  - ghcr.io/me/worker:dev\n' > "$PWD/.cache/worker-policy.yaml"
+make deploy IMAGE_POLICY_VALUES="$PWD/.cache/worker-policy.yaml"
+```
+
+Your file comes before `values-kind.yaml` and the generated one, so it cannot replace `firstPartyImages` or `namespaces`, or switch off the tags that kind needs. It can switch off the test images with `includeTestImages: false`; a deploy with `MOCK_TAILNET=true` then stops before it changes anything. Run `make deploy` again for each new image: a deploy replaces the list, and an image that no values file names is refused again. The toolkit's `make test-e2e` does this for its worker image.
+
+A deploy with another `IMAGE_TAG` also approves every image of the live list, until its last policy step installs the list of the new version alone. Only then is an old image refused. Before that step the deploy waits up to 600 seconds until no pod, Deployment, StatefulSet or DaemonSet in a covered namespace uses an image that the new list lacks. If one still does, the deploy fails, names it and leaves the list as it is. This also happens when a worker with an image that you built still runs, and this deploy got no `IMAGE_POLICY_VALUES` file that lists the image: pass the file again, or delete the worker.
+
+`deploy.sh` stops before it changes anything when `CLUSTER_NAME` is empty, because the list would then approve mutable tags. `IMAGE_POLICY_ALLOW_TAGS=true` accepts that and prints a warning. Use it only for a cluster that you run tests on. Any value other than `true` or `false` is an error.
+
+`NAMESPACE`, `SUBSTRATE_NAMESPACE` and `PROVIDER_NAMESPACE` cannot be `default`, `kube-*`, `openshift` or `openshift-*`: the policy would refuse the cluster's own pods there. Rename one of them on an existing cluster only after you delete the old namespace. The live binding covers the old name, and a deploy that would stop covering a namespace that still exists stops at the check, before the policy changes. Deploy with the old name if you want to keep it.
+
+A Renovate update of a base image changes only the digests of the platform's own images. No checked-in file lists them: `firstPartyImages` is empty in the chart, and kind lists tags. CI's kind run builds the images from the tree and deploys them under the policy, so a refused image fails that run.
+
+### Going back to the previous version
+The image policy decides only which images may start. Whether the old version can run is another question: after a schema migration it cannot, and `helm rollback` of the platform release is never allowed (see [Schema migrations](charts/platform/README.md#schema-migrations)).
+
+- **The deploy stopped before its last policy step.** Its last line then begins `The image policy still approves the images of earlier versions`. If no migration ran, go back with `make deploy IMAGE_TAG=<old>` from a checkout of the old version. `helm rollback` of the substrate release works too. The next deploy that finishes removes the images of the other versions from the list.
+- **The deploy reached its last policy step.** That step revokes the old images, so also a deploy that failed after it approves only the new version. If the step itself failed, the last line begins `The image policy may already approve only the new version`, and running the deploy again settles it. Go back with a new deploy of the old version, which approves both while it runs. `helm rollback` of a workload release would start images that the policy refuses.
+- **The old version is from before the image policy.** Its `make deploy` does not update the list, so its pods would be refused. Remove the policy first. This ends enforcement in every namespace. For the default cluster, run it from the checkout root:
+
+  ```sh
+  mise exec -- helm uninstall image-policy --namespace image-policy \
+      --kubeconfig .cache/clusters/platform-dev/kubeconfig --kube-context kind-platform-dev
+  ```
+
+The first deploy with the policy on a cluster that already runs the platform has no earlier list to keep. Until that deploy ends, a pod of the old version that is recreated is refused.
+
 ### Agent Substrate Sandbox Capabilities
 Temporal workers are control-plane workloads, not the sandbox itself. Agent Substrate manages sandbox execution. When implementing sandbox-bound work:
 - Assume the execution environment drops all elevated capabilities (e.g., `CAP_SYS_ADMIN`).

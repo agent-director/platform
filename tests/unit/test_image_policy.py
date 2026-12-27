@@ -1,0 +1,3314 @@
+"""Unit tests for tools/scripts/image_policy.py.
+
+The policy and its binding are built here from the interface, not from the chart's files, and
+kubectl is a fake that answers like an API server with that policy.
+"""
+
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from scripts import image_policy, images
+from scripts.image_policy import (
+    Cluster,
+    ImagePolicyError,
+    NotReady,
+    PolicyMismatch,
+)
+
+RELEASE = "image-policy"
+NAME = "image-policy-approved-images"
+CONTEXT = "kind-test"
+API = "ghcr.io/agent-director/unified-api@sha256:" + "a" * 64
+RELAY = "ghcr.io/agent-director/relay@sha256:" + "b" * 64
+POSTGRES = "docker.io/library/postgres@sha256:" + "c" * 64
+OLD = "ghcr.io/agent-director/old@sha256:" + "d" * 64
+NEXUS = "localhost:5001/nexus:latest"
+# Sorted, as the chart renders it. The probe uses the first first-party entry.
+IMAGES = sorted([API, RELAY, POSTGRES])
+NAMESPACES = ["platform", "agent-substrate", "agent-workloads", "ate-system"]
+PROBE = "image-policy.invalid/probe@sha256:" + "0" * 64
+MARKER = "SECRET-MARKER-4711"
+USER_KINDS = (
+    "pods,deployments.apps,statefulsets.apps,daemonsets.apps,jobs.batch,cronjobs.batch"
+)
+
+Answer = subprocess.CompletedProcess[str]
+Pair = dict[str, Any]
+
+
+def revision_of(images_: list[str]) -> str:
+    return hashlib.sha256("\n".join(images_).encode()).hexdigest()[:12]
+
+
+REVISION = revision_of(IMAGES)
+
+POLICY_TEMPLATE = """\
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: @NAME@
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, pods/ephemeralcontainers]}
+  matchConditions:
+    - name: images-changed
+      expression: >-
+        request.operation == 'CREATE' ||
+        object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image) ||
+        object.spec.?initContainers.orValue([]).map(c, c.image) != oldObject.spec.?initContainers.orValue([]).map(c, c.image) ||
+        object.spec.?ephemeralContainers.orValue([]).map(c, c.image) != oldObject.spec.?ephemeralContainers.orValue([]).map(c, c.image)
+  variables:
+    - name: approved
+      expression: @APPROVED@
+    - name: raw
+      expression: >-
+        object.spec.containers.map(c, c.image) +
+        object.spec.?initContainers.orValue([]).map(c, c.image) +
+        object.spec.?ephemeralContainers.orValue([]).map(c, c.image) +
+        object.spec.?volumes.orValue([]).filter(v, has(v.image)).map(v, v.image.?reference.orValue(''))
+    - name: refs
+      expression: >-
+        variables.raw.map(r, !r.contains('@') ? r :
+          (r.split('@')[0].lastIndexOf(':') > r.split('@')[0].lastIndexOf('/')
+            ? r.substring(0, r.split('@')[0].lastIndexOf(':')) : r.split('@')[0]) + '@' + r.split('@')[1])
+  validations:
+    - expression: "variables.raw.all(r, r.split('@').size() <= 2)"
+      message: an image reference holds more than one digest
+    - expression: "variables.refs.all(r, r in variables.approved)"
+      messageExpression: @MESSAGE@
+"""
+
+
+def make_pair(
+    images_: list[str] | None = None,
+    namespaces: list[str] | None = None,
+    *,
+    release: str = RELEASE,
+    actions: tuple[str, ...] = ("Deny", "Audit"),
+    defaults: bool = False,
+) -> Pair:
+    """A policy and binding as the chart renders them; ``defaults`` adds what the server fills."""
+    listed = IMAGES if images_ is None else images_
+    name = f"{release}-approved-images"
+    approved = "[" + ", ".join(f"'{image}'" for image in listed) + "]"
+    message = (
+        f"'image not approved (list {revision_of(listed)}): ' + "
+        "variables.refs.filter(r, !(r in variables.approved)).join(', ') + "
+        "'; see CONTRIBUTING.md'"
+    )
+    text = (
+        POLICY_TEMPLATE.replace("@NAME@", name)
+        .replace("@APPROVED@", json.dumps(approved))
+        .replace("@MESSAGE@", json.dumps(message))
+    )
+    policy = yaml.safe_load(text)
+    expression = {
+        "key": "kubernetes.io/metadata.name",
+        "operator": "In",
+        "values": NAMESPACES if namespaces is None else namespaces,
+    }
+    binding: dict[str, Any] = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": name},
+        "spec": {
+            "policyName": name,
+            "validationActions": list(actions),
+            "matchResources": {"namespaceSelector": {"matchExpressions": [expression]}},
+        },
+    }
+    if defaults:
+        constraints = policy["spec"]["matchConstraints"]
+        constraints.update(
+            matchPolicy="Equivalent", namespaceSelector={}, objectSelector={}
+        )
+        constraints["resourceRules"][0]["scope"] = "*"
+        for validation in policy["spec"]["validations"]:
+            validation["reason"] = "Invalid"
+        resources = binding["spec"]["matchResources"]
+        resources.update(matchPolicy="Equivalent", objectSelector={})
+    return {"policy": policy, "binding": binding}
+
+
+def workload(spec: dict[str, Any], kind: str = "Deployment") -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "metadata": {"name": "x"},
+        "spec": {"template": {"spec": spec}},
+    }
+
+
+def runs(image: object) -> dict[str, Any]:
+    """The spec of a pod with one container."""
+    return {"containers": [{"name": "c", "image": image}]}
+
+
+def render(pair: Pair, *workloads: dict[str, Any], image: str = RELAY) -> str:
+    """What a deploy checks: the policy, then the workloads."""
+    return yaml.safe_dump_all(
+        [pair["policy"], pair["binding"], workload(runs(image)), *workloads]
+    )
+
+
+def done(returncode: int = 0, stdout: str = "", stderr: str = "") -> Answer:
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+def denial(
+    image: str, *, revision: str = REVISION, policy: str = NAME, binding: str = NAME
+) -> str:
+    return (
+        'Error from server (Invalid): error when creating "STDIN": pods '
+        '"image-policy-probe-x4k2p" is invalid: : '
+        f"ValidatingAdmissionPolicy '{policy}' with binding '{binding}' denied request: "
+        f"image not approved (list {revision}): {image}; see CONTRIBUTING.md"
+    )
+
+
+def warning(
+    image: str, *, revision: str = REVISION, policy: str = NAME, binding: str = NAME
+) -> str:
+    return (
+        f"Warning: Validation failed for ValidatingAdmissionPolicy '{policy}' with binding "
+        f"'{binding}': image not approved (list {revision}): {image}; see CONTRIBUTING.md"
+    )
+
+
+class Clock:
+    """A clock that only moves when something sleeps or a kubectl call takes time."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.start = self.now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    @property
+    def elapsed(self) -> float:
+        return self.now - self.start
+
+
+@dataclass
+class Call:
+    argv: list[str]
+    stdin: str | None
+    timeout: float
+
+    @property
+    def arguments(self) -> list[str]:
+        return self.argv[self.argv.index("--request-timeout=10s") + 1 :]
+
+
+Hook = Callable[[Call], Answer | None]
+
+
+@dataclass
+class Kubectl:
+    """Answers the kubectl calls of the script as an API server with this policy would."""
+
+    clock: Clock
+    pair: Pair = field(default_factory=make_pair)
+    images: list[str] = field(default_factory=lambda: list(IMAGES))
+    enforcing: bool = True
+    existing: set[str] = field(default_factory=lambda: set(NAMESPACES))
+    kubeconfig: str | None = None
+    # Seconds that each call takes.
+    tick: float = 0.0
+    calls: list[Call] = field(default_factory=list)
+    hooks: list[Hook] = field(default_factory=list)
+    # What runs in each namespace.
+    objects: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+    def __call__(
+        self, argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        owned = ["--kubeconfig", self.kubeconfig] if self.kubeconfig else []
+        prefix = ["kubectl", *owned, "--context", CONTEXT, "--request-timeout=10s"]
+        assert list(argv[: len(prefix)]) == prefix
+        call = Call(list(argv), stdin, timeout)
+        self.calls.append(call)
+        self.clock.now += self.tick
+        for hook in self.hooks:
+            answer = hook(call)
+            if answer is not None:
+                return answer
+        return self.answer(call)
+
+    def answer(self, call: Call) -> Answer:
+        match call.arguments:
+            case ["get", "validatingadmissionpolicy", name, "-o", "json"]:
+                assert name == NAME
+                return done(stdout=json.dumps(self.pair["policy"]))
+            case ["get", "validatingadmissionpolicybinding", name, "-o", "json"]:
+                assert name == NAME
+                return done(stdout=json.dumps(self.pair["binding"]))
+            case [
+                "get",
+                "validatingadmissionpolicybinding",
+                name,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ]:
+                assert name == NAME
+                binding = self.pair["binding"]
+                return done(stdout=json.dumps(binding) if binding else "")
+            case [
+                "get",
+                "validatingadmissionpolicy",
+                name,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ]:
+                assert name == NAME
+                policy = self.pair["policy"]
+                return done(stdout=json.dumps(policy) if policy else "")
+            case ["get", kinds, "--namespace", namespace, "-o", "json"]:
+                assert kinds == USER_KINDS
+                items = self.objects.get(namespace, [])
+                return done(stdout=json.dumps({"kind": "List", "items": items}))
+            case ["get", "namespace", name, "--ignore-not-found", "-o", "name"]:
+                return done(
+                    stdout=f"namespace/{name}\n" if name in self.existing else ""
+                )
+            case [
+                "create",
+                "--dry-run=server",
+                "--namespace",
+                namespace,
+                "-f",
+                "-",
+                "-o",
+                "name",
+            ]:
+                return self.admit(namespace, json.loads(call.stdin or ""))
+        raise AssertionError(f"unexpected kubectl call: {call.arguments}")
+
+    def admit(self, namespace: str, pod: dict[str, Any]) -> Answer:
+        image = pod["spec"]["containers"][0]["image"]
+        revision = revision_of(self.images)
+        if image in self.images:
+            return done(stdout="pod/image-policy-probe-x4k2p\n")
+        if self.enforcing:
+            return done(1, "", denial(image, revision=revision))
+        return done(
+            0, "pod/image-policy-probe-x4k2p\n", warning(image, revision=revision)
+        )
+
+    def on(self, hook: Hook) -> None:
+        self.hooks.append(hook)
+
+    def probes(self) -> list[tuple[str, str]]:
+        """The namespace and image of every dry run, in order."""
+        return [
+            (
+                call.arguments[3],
+                json.loads(call.stdin or "")["spec"]["containers"][0]["image"],
+            )
+            for call in self.calls
+            if call.arguments[0] == "create"
+        ]
+
+    def unapproved(self) -> list[str]:
+        return [namespace for namespace, image in self.probes() if image == PROBE]
+
+    def set_policy(
+        self,
+        images_: list[str] | None = None,
+        namespaces: list[str] | None = None,
+        actions: tuple[str, ...] = ("Deny", "Audit"),
+    ) -> None:
+        self.images = list(IMAGES if images_ is None else images_)
+        self.enforcing = actions == ("Deny", "Audit")
+        self.pair = make_pair(self.images, namespaces, actions=actions)
+
+
+@dataclass
+class Result:
+    code: int
+    out: str
+    err: str
+
+
+def go(capsys: pytest.CaptureFixture[str], kubectl: Kubectl, *argv: str) -> Result:
+    code = image_policy.main(
+        [*argv],
+        runner=kubectl,
+        clock=kubectl.clock,
+        sleep=kubectl.clock.sleep,
+    )
+    captured = capsys.readouterr()
+    return Result(code, captured.out, captured.err)
+
+
+def waiting(*extra: str) -> list[str]:
+    return ["wait-active", "--context", CONTEXT, "--release", RELEASE, *extra]
+
+
+def world(**options: Any) -> Kubectl:
+    return Kubectl(Clock(), **options)
+
+
+def stdin_of(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+
+
+# Names and revision
+
+
+def test_policy_name_is_the_release_with_a_suffix() -> None:
+    assert image_policy.policy_name("image-policy") == "image-policy-approved-images"
+
+
+def test_policy_name_has_at_most_63_characters_for_the_longest_release() -> None:
+    name = image_policy.policy_name("a" * 53)
+    assert name == "a" * 47 + "-approved-images"
+    assert len(name) == 63
+
+
+def test_policy_name_trims_one_dash_after_truncating_like_sprig() -> None:
+    assert image_policy.policy_name("a" * 46 + "-b") == "a" * 46 + "-approved-images"
+    assert image_policy.policy_name("a" * 45 + "--b") == "a" * 45 + "--approved-images"
+
+
+def test_list_revision_is_twelve_hex_digits_of_the_newline_joined_list() -> None:
+    assert (
+        image_policy.list_revision(["a", "b"])
+        == hashlib.sha256(b"a\nb").hexdigest()[:12]
+    )
+    assert (
+        image_policy.list_revision(["a", "b"])
+        != hashlib.sha256(b"a,b").hexdigest()[:12]
+    )
+    assert image_policy.list_revision(["b", "a"]) != image_policy.list_revision(
+        ["a", "b"]
+    )
+    assert re.fullmatch(r"[0-9a-f]{12}", image_policy.list_revision(IMAGES))
+
+
+# First-party images
+
+
+@pytest.mark.parametrize("tag", ["local", "integration", "1.2.3", "0.0.0-rc.1"])
+def test_first_party_references_lists_every_image_that_images_py_finds(
+    tag: str,
+) -> None:
+    names = sorted({definition["name"] for definition in images.image_definitions()})
+    assert names
+    assert image_policy.first_party_references(tag) == [
+        f"ghcr.io/agent-director/{name}:{tag}" for name in names
+    ]
+
+
+def test_first_party_references_reads_the_given_root(tmp_path: Path) -> None:
+    for name in ("zeta", "alpha"):
+        (tmp_path / "images" / name).mkdir(parents=True)
+        (tmp_path / "images" / name / "Dockerfile").write_text("FROM scratch\n")
+    assert image_policy.first_party_references("v1", tmp_path) == [
+        "ghcr.io/agent-director/alpha:v1",
+        "ghcr.io/agent-director/zeta:v1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "",
+        " ",
+        "a b",
+        "v1\n",
+        "-x",
+        ".x",
+        "x:y",
+        "x/y",
+        "x@sha256:" + "a" * 64,
+        "a" * 129,
+        '"',
+        "$(id)",
+    ],
+)
+def test_first_party_references_refuses_a_bad_tag(tag: str) -> None:
+    with pytest.raises(ImagePolicyError, match="tag"):
+        image_policy.first_party_references(tag)
+
+
+def test_first_party_references_refuses_a_root_without_images(tmp_path: Path) -> None:
+    with pytest.raises(ImagePolicyError, match="images.py"):
+        image_policy.first_party_references("v1", tmp_path)
+
+
+def test_chart_namespaces_reads_the_values(tmp_path: Path) -> None:
+    (tmp_path / "values.yaml").write_text("namespaces: [platform, agent-substrate]\n")
+    assert image_policy.chart_namespaces(tmp_path) == ["platform", "agent-substrate"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}\n",
+        "namespaces: []\n",
+        "namespaces: [Bad]\n",
+        "namespaces: [1]\n",
+        "namespaces: x\n",
+        "[]\n",
+    ],
+)
+def test_chart_namespaces_refuses_values_without_a_valid_list(
+    tmp_path: Path, text: str
+) -> None:
+    (tmp_path / "values.yaml").write_text(text)
+    with pytest.raises(ImagePolicyError, match="namespaces"):
+        image_policy.chart_namespaces(tmp_path)
+
+
+# Namespaces of a render
+
+DEFAULTS = ["agent-substrate", "agent-workloads", "ate-system", "platform"]
+EXCLUDED = "openshift-sandboxed-containers-operator"
+
+
+def namespace_object(name: str) -> dict[str, Any]:
+    return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}}
+
+
+def thing(kind: str, name: str = "x", namespace: str | None = None) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"name": name}
+    if namespace is not None:
+        metadata["namespace"] = namespace
+    return {"apiVersion": "v1", "kind": kind, "metadata": metadata}
+
+
+def render_of(
+    *extra: dict[str, Any],
+    created: tuple[str, ...] = ("agent-workloads", "ate-system"),
+    platform: str = "platform",
+) -> list[dict[str, Any]]:
+    return [
+        *(namespace_object(name) for name in created),
+        thing("Deployment", namespace=platform),
+        thing("Service"),
+        *extra,
+    ]
+
+
+def namespaces_of(
+    documents: list[dict[str, Any]],
+    *,
+    platform: str = "platform",
+    substrate: str = "agent-substrate",
+    operator: str = "platform-operators",
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    return image_policy.workload_namespaces(
+        documents,
+        platform_namespace=platform,
+        substrate_namespace=substrate,
+        operator_namespace=operator,
+        defaults=DEFAULTS,
+        extra=extra,
+    )
+
+
+def test_workload_namespaces_of_a_default_render() -> None:
+    assert namespaces_of(render_of()) == sorted([*DEFAULTS, "platform-operators"])
+
+
+def test_workload_namespaces_sees_a_namespace_only_through_a_role_or_network_policy() -> (
+    None
+):
+    documents = render_of(
+        thing("Role", namespace="roles-only"),
+        thing("NetworkPolicy", namespace="policy-only"),
+    )
+    assert {"roles-only", "policy-only"} <= set(namespaces_of(documents))
+
+
+def test_workload_namespaces_reads_the_items_of_a_list() -> None:
+    inner = {
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [thing("Role", namespace="in-a-list")],
+    }
+    assert "in-a-list" in namespaces_of(render_of(inner))
+    outer = {"apiVersion": "v1", "kind": "List", "items": [inner]}
+    assert "in-a-list" in namespaces_of(render_of(outer))
+
+
+@pytest.mark.parametrize("kind", ["PodList", "DeploymentList", "ConfigMap"])
+def test_workload_namespaces_refuses_another_object_with_items(kind: str) -> None:
+    holder = {**thing(kind), "items": [thing("Pod", namespace="hidden")]}
+    nested = {"apiVersion": "v1", "kind": "List", "items": [holder]}
+    for extra in (holder, nested):
+        with pytest.raises(ImagePolicyError, match=f"a {kind} object .* items"):
+            namespaces_of(render_of(extra))
+
+
+def test_workload_namespaces_drops_a_default_that_a_renamed_release_namespace_replaced() -> (
+    None
+):
+    documents = render_of(thing("Role", namespace="substrate-2"), platform="apps")
+    found = namespaces_of(documents, platform="apps", substrate="substrate-2")
+    assert "platform" not in found
+    assert "agent-substrate" not in found
+    assert {"apps", "substrate-2"} <= set(found)
+
+
+def test_workload_namespaces_keeps_the_default_when_the_release_keeps_its_name() -> (
+    None
+):
+    found = namespaces_of(render_of(), platform="platform", substrate="agent-substrate")
+    assert {"platform", "agent-substrate"} <= set(found)
+
+
+def test_workload_namespaces_drops_a_chart_namespace_that_the_render_renamed() -> None:
+    documents = render_of(created=("workloads-2", "ate-system"))
+    found = namespaces_of(documents)
+    assert "agent-workloads" not in found
+    assert {"workloads-2", "ate-system"} <= set(found)
+
+
+def test_workload_namespaces_drops_both_chart_namespaces_when_both_were_renamed() -> (
+    None
+):
+    found = namespaces_of(render_of(created=("w", "s")))
+    assert "agent-workloads" not in found
+    assert "ate-system" not in found
+
+
+def test_workload_namespaces_leaves_out_the_excluded_namespace() -> None:
+    documents = render_of(
+        namespace_object(EXCLUDED),
+        thing("OperatorGroup", namespace=EXCLUDED),
+        thing("Subscription", namespace=EXCLUDED),
+    )
+    assert EXCLUDED not in namespaces_of(documents)
+
+
+@pytest.mark.parametrize(
+    "kind", ["Deployment", "Secret", "Role", "ConfigMap", "Job", "Pod"]
+)
+def test_workload_namespaces_refuses_a_workload_in_an_excluded_namespace(
+    kind: str,
+) -> None:
+    documents = render_of(thing(kind, namespace=EXCLUDED))
+    with pytest.raises(ImagePolicyError, match=EXCLUDED):
+        namespaces_of(documents)
+
+
+SYSTEM = ["default", "kube-system", "kube-x", "openshift", "openshift-dns", EXCLUDED]
+
+
+@pytest.mark.parametrize("name", SYSTEM)
+def test_workload_namespaces_never_covers_a_system_namespace(name: str) -> None:
+    documents = render_of(thing("RoleBinding", namespace=name))
+    with pytest.raises(ImagePolicyError, match=f"a RoleBinding object .* {name}"):
+        namespaces_of(documents)
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"platform": name}, "NAMESPACE"),
+        ({"substrate": name}, "SUBSTRATE_NAMESPACE"),
+        ({"operator": name}, "PROVIDER_NAMESPACE"),
+        ({"extra": (name,)}, "--namespace"),
+    ]
+    for options, variable in cases:
+        with pytest.raises(ImagePolicyError, match=f"^{variable} is {name}, a system"):
+            namespaces_of(render_of(), **options)
+
+
+def test_workload_namespaces_accepts_names_that_resemble_a_system_namespace() -> None:
+    names = ("defaults", "kubernetes", "my-kube-system", "openshifts")
+    assert set(names) <= set(namespaces_of(render_of(), extra=names))
+
+
+def test_workload_namespaces_adds_the_extra_namespaces() -> None:
+    assert "mock-tailnet" in namespaces_of(render_of(), extra=("mock-tailnet",))
+
+
+def test_workload_namespaces_refuses_a_render_without_a_namespace_object() -> None:
+    with pytest.raises(ImagePolicyError, match="Namespace"):
+        namespaces_of([thing("Deployment", namespace="platform")])
+
+
+@pytest.mark.parametrize("name", ["Bad", "a_b", "-a", "a" * 64, "", "a b"])
+def test_workload_namespaces_refuses_an_invalid_namespace(name: str) -> None:
+    with pytest.raises(ImagePolicyError):
+        namespaces_of(render_of(thing("Role", namespace=name)))
+
+
+# The policy that a cluster serves
+
+
+def parse(pair: Pair, release: str = RELEASE) -> image_policy.Policy:
+    return image_policy.parse_policy(pair["policy"], pair["binding"], release)
+
+
+def test_parse_policy_reads_a_rendered_pair() -> None:
+    assert parse(make_pair()) == image_policy.Policy(
+        NAME, True, REVISION, tuple(IMAGES), tuple(NAMESPACES)
+    )
+
+
+def test_parse_policy_reads_report_mode() -> None:
+    policy = parse(make_pair(actions=("Warn", "Audit")))
+    assert policy.enforcing is False
+
+
+def test_parse_policy_accepts_the_values_that_the_server_fills_in() -> None:
+    assert parse(make_pair(defaults=True)).enforcing is True
+
+
+def test_parse_policy_compares_expressions_after_squeezing_whitespace() -> None:
+    pair = make_pair()
+    spec = pair["policy"]["spec"]
+    spec["matchConditions"][0]["expression"] = " ".join(
+        spec["matchConditions"][0]["expression"].split()
+    ).replace(" || ", "  ||\n   ")
+    spec["variables"][2]["expression"] = "\n".join(
+        spec["variables"][2]["expression"].split(" ")
+    )
+    assert parse(pair).enforcing is True
+
+
+def test_parse_policy_takes_the_revision_from_the_list_and_not_from_an_annotation() -> (
+    None
+):
+    pair = make_pair()
+    pair["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-list-revision": "ffffffffffff"
+    }
+    assert parse(pair).revision == REVISION
+
+
+def test_parse_policy_uses_the_release_for_the_names() -> None:
+    pair = make_pair(release="other")
+    assert parse(pair, "other").name == "other-approved-images"
+    with pytest.raises(PolicyMismatch, match="metadata.name"):
+        parse(pair)
+
+
+def test_parse_policy_reads_a_list_of_one_and_tag_references() -> None:
+    listed = [NEXUS, "ghcr.io/agent-director/api:local"]
+    assert parse(make_pair(listed)).approved == tuple(listed)
+
+
+class Delete:
+    """Marks a field that a case removes."""
+
+
+DELETE = Delete()
+Change = Callable[[Any], Any] | Any
+
+
+def swap_in(pair: Pair, path: tuple[str | int, ...], change: Change) -> Pair:
+    target: Any = pair
+    for key in path[:-1]:
+        target = target[key]
+    last = path[-1]
+    if isinstance(change, Delete):
+        del target[last]
+    elif callable(change):
+        target[last] = change(target[last])
+    else:
+        target[last] = change
+    return pair
+
+
+def rule_text(rule: dict[str, Any]) -> list[dict[str, Any]]:
+    return [rule, copy.deepcopy(rule)]
+
+
+APPROVED = ("policy", "spec", "variables", 0, "expression")
+RULE = ("policy", "spec", "matchConstraints", "resourceRules", 0)
+CONSTRAINTS = ("policy", "spec", "matchConstraints")
+SELECTOR = ("binding", "spec", "matchResources", "namespaceSelector")
+EXPRESSION = (*SELECTOR, "matchExpressions", 0)
+VALIDATION_0 = ("policy", "spec", "validations", 0)
+VALIDATION_1 = ("policy", "spec", "validations", 1)
+CONDITION = ("policy", "spec", "matchConditions", 0)
+
+# One broken field each: (id, message fragment, path, new value or function of the old one).
+REFUSED: list[tuple[str, str, tuple[str | int, ...], Change]] = [
+    (
+        "policy-kind",
+        "policy kind",
+        ("policy", "kind"),
+        "ValidatingAdmissionPolicyBinding",
+    ),
+    (
+        "policy-api-version",
+        "policy apiVersion",
+        ("policy", "apiVersion"),
+        "admissionregistration.k8s.io/v1beta1",
+    ),
+    (
+        "policy-name",
+        "policy metadata.name",
+        ("policy", "metadata", "name"),
+        "other-approved-images",
+    ),
+    ("policy-no-metadata", "policy metadata", ("policy", "metadata"), "x"),
+    ("policy-not-an-object", "policy spec", ("policy", "spec"), "x"),
+    ("binding-kind", "binding kind", ("binding", "kind"), "ValidatingAdmissionPolicy"),
+    ("binding-api-version", "binding apiVersion", ("binding", "apiVersion"), "v1"),
+    (
+        "binding-name",
+        "binding metadata.name",
+        ("binding", "metadata", "name"),
+        "other-approved-images",
+    ),
+    (
+        "binding-policy-name",
+        "binding spec.policyName",
+        ("binding", "spec", "policyName"),
+        "other-approved-images",
+    ),
+    (
+        "param-kind",
+        "policy spec",
+        ("policy", "spec", "paramKind"),
+        {"apiVersion": "v1", "kind": "ConfigMap"},
+    ),
+    ("audit-annotations", "policy spec", ("policy", "spec", "auditAnnotations"), []),
+    ("no-validations", "policy spec", ("policy", "spec", "validations"), DELETE),
+    (
+        "param-ref",
+        "binding spec",
+        ("binding", "spec", "paramRef"),
+        {"name": "x", "namespace": "y"},
+    ),
+    (
+        "failure-policy-ignore",
+        "policy spec.failurePolicy",
+        ("policy", "spec", "failurePolicy"),
+        "Ignore",
+    ),
+    (
+        "failure-policy-absent",
+        "policy spec",
+        ("policy", "spec", "failurePolicy"),
+        DELETE,
+    ),
+    (
+        "constraints-extra-field",
+        "policy spec.matchConstraints",
+        (*CONSTRAINTS, "resourceNames"),
+        ["x"],
+    ),
+    (
+        "match-policy-exact",
+        "policy spec.matchConstraints.matchPolicy",
+        (*CONSTRAINTS, "matchPolicy"),
+        "Exact",
+    ),
+    (
+        "policy-namespace-selector",
+        "policy spec.matchConstraints.namespaceSelector",
+        (*CONSTRAINTS, "namespaceSelector"),
+        {"matchLabels": {"a": "b"}},
+    ),
+    (
+        "policy-object-selector",
+        "policy spec.matchConstraints.objectSelector",
+        (*CONSTRAINTS, "objectSelector"),
+        {"matchExpressions": [{"key": "a", "operator": "Exists"}]},
+    ),
+    (
+        "exclude-resource-rules",
+        "policy spec.matchConstraints.excludeResourceRules",
+        (*CONSTRAINTS, "excludeResourceRules"),
+        [{"resources": ["pods"]}],
+    ),
+    (
+        "two-rules",
+        "policy spec.matchConstraints.resourceRules",
+        (*CONSTRAINTS, "resourceRules"),
+        rule_text,
+    ),
+    (
+        "no-rule",
+        "policy spec.matchConstraints.resourceRules",
+        (*CONSTRAINTS, "resourceRules"),
+        [],
+    ),
+    ("rule-api-groups", "resourceRules[0].apiGroups", (*RULE, "apiGroups"), ["apps"]),
+    (
+        "rule-api-versions",
+        "resourceRules[0].apiVersions",
+        (*RULE, "apiVersions"),
+        ["v1", "v1beta1"],
+    ),
+    (
+        "rule-no-update",
+        "resourceRules[0].operations",
+        (*RULE, "operations"),
+        ["CREATE"],
+    ),
+    (
+        "rule-delete",
+        "resourceRules[0].operations",
+        (*RULE, "operations"),
+        ["CREATE", "UPDATE", "DELETE"],
+    ),
+    ("rule-no-ephemeral", "resourceRules[0].resources", (*RULE, "resources"), ["pods"]),
+    (
+        "rule-more-resources",
+        "resourceRules[0].resources",
+        (*RULE, "resources"),
+        ["pods", "pods/ephemeralcontainers", "pods/exec"],
+    ),
+    (
+        "rule-resources-not-text",
+        "resourceRules[0].resources",
+        (*RULE, "resources"),
+        [1, 2],
+    ),
+    ("rule-scope", "resourceRules[0].scope", (*RULE, "scope"), "Namespaced"),
+    ("rule-extra-field", "resourceRules[0]", (*RULE, "resourceNames"), ["x"]),
+    (
+        "no-condition",
+        "policy spec.matchConditions",
+        ("policy", "spec", "matchConditions"),
+        [],
+    ),
+    (
+        "two-conditions",
+        "policy spec.matchConditions",
+        ("policy", "spec", "matchConditions"),
+        rule_text,
+    ),
+    ("condition-name", "matchConditions[0].name", (*CONDITION, "name"), "always"),
+    (
+        "condition-false",
+        "matchConditions[0].expression",
+        (*CONDITION, "expression"),
+        "false",
+    ),
+    (
+        "condition-create-only",
+        "matchConditions[0].expression",
+        (*CONDITION, "expression"),
+        lambda text: text.replace("request.operation == 'CREATE' ||", ""),
+    ),
+    ("condition-extra-field", "matchConditions[0]", (*CONDITION, "message"), "x"),
+    (
+        "variables-swapped",
+        "policy spec.variables",
+        ("policy", "spec", "variables"),
+        lambda items: [items[1], items[0], items[2]],
+    ),
+    (
+        "variables-without-refs",
+        "policy spec.variables",
+        ("policy", "spec", "variables"),
+        lambda items: items[:2],
+    ),
+    (
+        "variable-extra-field",
+        "policy spec.variables[0]",
+        ("policy", "spec", "variables", 0, "x"),
+        "y",
+    ),
+    ("approved-empty", "policy spec.variables.approved", APPROVED, "[]"),
+    ("approved-double-quotes", "policy spec.variables.approved", APPROVED, '["a"]'),
+    ("approved-unclosed", "policy spec.variables.approved", APPROVED, "['a'"),
+    ("approved-no-space", "policy spec.variables.approved", APPROVED, "['a','b']"),
+    (
+        "approved-concatenated",
+        "policy spec.variables.approved",
+        APPROVED,
+        lambda text: text + " + ['x']",
+    ),
+    ("approved-empty-entry", "policy spec.variables.approved", APPROVED, "['']"),
+    ("approved-backslash", "policy spec.variables.approved", APPROVED, "['a\\']"),
+    ("approved-space", "policy spec.variables.approved", APPROVED, "['a b']"),
+    ("approved-newline", "policy spec.variables.approved", APPROVED, "['a\nb']"),
+    ("approved-not-text", "policy spec.variables.approved", APPROVED, ["a"]),
+    (
+        "raw-without-volumes",
+        "policy spec.variables.raw",
+        ("policy", "spec", "variables", 1, "expression"),
+        lambda text: text.replace(
+            " + object.spec.?volumes.orValue([]).filter(v, has(v.image)).map(v, v.image.?reference.orValue(''))",
+            "",
+        ),
+    ),
+    (
+        "refs-keeps-the-tag",
+        "policy spec.variables.refs",
+        ("policy", "spec", "variables", 2, "expression"),
+        "variables.raw",
+    ),
+    (
+        "one-validation",
+        "policy spec.validations",
+        ("policy", "spec", "validations"),
+        lambda items: items[:1],
+    ),
+    (
+        "three-validations",
+        "policy spec.validations",
+        ("policy", "spec", "validations"),
+        lambda items: [*items, items[0]],
+    ),
+    (
+        "validation-0-expression",
+        "validations[0].expression",
+        (*VALIDATION_0, "expression"),
+        "true",
+    ),
+    (
+        "validation-0-message",
+        "validations[0].message",
+        (*VALIDATION_0, "message"),
+        "fine",
+    ),
+    (
+        "validation-0-reason",
+        "validations[0].reason",
+        (*VALIDATION_0, "reason"),
+        "Forbidden",
+    ),
+    (
+        "validation-0-extra-field",
+        "validations[0]",
+        (*VALIDATION_0, "messageExpression"),
+        "'x'",
+    ),
+    (
+        "validation-1-expression",
+        "validations[1].expression",
+        (*VALIDATION_1, "expression"),
+        "true",
+    ),
+    (
+        "validation-1-reason",
+        "validations[1].reason",
+        (*VALIDATION_1, "reason"),
+        "Unauthorized",
+    ),
+    (
+        "validation-1-extra-field",
+        "validations[1]",
+        (*VALIDATION_1, "message"),
+        "fine",
+    ),
+    (
+        "message-with-another-revision",
+        "validations[1].messageExpression",
+        (*VALIDATION_1, "messageExpression"),
+        lambda text: text.replace(REVISION, "0" * 12),
+    ),
+    (
+        "message-without-the-pointer",
+        "validations[1].messageExpression",
+        (*VALIDATION_1, "messageExpression"),
+        lambda text: text.replace(" + '; see CONTRIBUTING.md'", ""),
+    ),
+    (
+        "message-filter-always",
+        "validations[1].messageExpression",
+        (*VALIDATION_1, "messageExpression"),
+        lambda text: text.replace("!(r in variables.approved)", "true"),
+    ),
+    (
+        "actions-audit-only",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        ["Audit"],
+    ),
+    (
+        "actions-deny-only",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        ["Deny"],
+    ),
+    (
+        "actions-warn-deny",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        ["Warn", "Deny"],
+    ),
+    (
+        "actions-three",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        ["Deny", "Audit", "Warn"],
+    ),
+    (
+        "actions-duplicate",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        ["Deny", "Deny"],
+    ),
+    (
+        "actions-text",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        "Deny",
+    ),
+    (
+        "actions-empty",
+        "binding spec.validationActions",
+        ("binding", "spec", "validationActions"),
+        [],
+    ),
+    (
+        "no-match-resources",
+        "binding spec",
+        ("binding", "spec", "matchResources"),
+        DELETE,
+    ),
+    (
+        "binding-resource-rules",
+        "binding spec.matchResources.resourceRules",
+        ("binding", "spec", "matchResources", "resourceRules"),
+        [{"resources": ["pods"]}],
+    ),
+    (
+        "binding-exclude-rules",
+        "binding spec.matchResources.excludeResourceRules",
+        ("binding", "spec", "matchResources", "excludeResourceRules"),
+        [{"resources": ["pods"]}],
+    ),
+    (
+        "binding-object-selector",
+        "binding spec.matchResources.objectSelector",
+        ("binding", "spec", "matchResources", "objectSelector"),
+        {"matchLabels": {"a": "b"}},
+    ),
+    (
+        "binding-match-policy",
+        "binding spec.matchResources.matchPolicy",
+        ("binding", "spec", "matchResources", "matchPolicy"),
+        "Exact",
+    ),
+    (
+        "binding-extra-field",
+        "binding spec.matchResources",
+        ("binding", "spec", "matchResources", "x"),
+        "y",
+    ),
+    (
+        "selector-match-labels",
+        "namespaceSelector.matchLabels",
+        (*SELECTOR, "matchLabels"),
+        {"a": "b"},
+    ),
+    ("selector-extra-field", "namespaceSelector", (*SELECTOR, "x"), "y"),
+    (
+        "selector-two-expressions",
+        "namespaceSelector.matchExpressions",
+        (*SELECTOR, "matchExpressions"),
+        rule_text,
+    ),
+    (
+        "selector-no-expression",
+        "namespaceSelector.matchExpressions",
+        (*SELECTOR, "matchExpressions"),
+        [],
+    ),
+    ("selector-key", "matchExpressions[0].key", (*EXPRESSION, "key"), "name"),
+    (
+        "selector-operator",
+        "matchExpressions[0].operator",
+        (*EXPRESSION, "operator"),
+        "NotIn",
+    ),
+    ("selector-no-values", "matchExpressions[0].values", (*EXPRESSION, "values"), []),
+    (
+        "selector-invalid-value",
+        "matchExpressions[0].values",
+        (*EXPRESSION, "values"),
+        ["Platform"],
+    ),
+    ("selector-number", "matchExpressions[0].values", (*EXPRESSION, "values"), [1]),
+    (
+        "selector-duplicate",
+        "matchExpressions[0].values",
+        (*EXPRESSION, "values"),
+        ["platform", "platform"],
+    ),
+    (
+        "selector-not-a-list",
+        "matchExpressions[0].values",
+        (*EXPRESSION, "values"),
+        "platform",
+    ),
+    ("selector-expression-extra-field", "matchExpressions[0]", (*EXPRESSION, "x"), "y"),
+]
+
+
+@pytest.mark.parametrize(
+    ("fragment", "path", "change"),
+    [pytest.param(*case[1:], id=case[0]) for case in REFUSED],
+)
+@pytest.mark.parametrize("defaults", [False, True], ids=["rendered", "served"])
+def test_parse_policy_refuses_each_changed_field(
+    fragment: str, path: tuple[str | int, ...], change: Change, defaults: bool
+) -> None:
+    pair = swap_in(make_pair(defaults=defaults), path, change)
+    with pytest.raises(PolicyMismatch) as refusal:
+        parse(pair)
+    assert fragment in str(refusal.value)
+
+
+@pytest.mark.parametrize("pair", [None, "x", [], 1])
+def test_parse_policy_refuses_what_is_not_an_object(pair: Any) -> None:
+    good = make_pair()
+    with pytest.raises(PolicyMismatch, match="policy"):
+        image_policy.parse_policy(pair, good["binding"], RELEASE)
+    with pytest.raises(PolicyMismatch, match="binding"):
+        image_policy.parse_policy(good["policy"], pair, RELEASE)
+
+
+def test_parse_policy_never_shows_a_value_of_the_object() -> None:
+    pair = make_pair()
+    pair["policy"]["spec"]["failurePolicy"] = MARKER
+    with pytest.raises(PolicyMismatch) as refusal:
+        parse(pair)
+    assert MARKER not in str(refusal.value)
+
+
+def test_read_policy_reads_the_policy_and_then_the_binding() -> None:
+    kubectl = world()
+    policy = image_policy.read_policy(Cluster(CONTEXT, None, kubectl), RELEASE)
+    assert policy.revision == REVISION
+    assert [call.arguments for call in kubectl.calls] == [
+        ["get", "validatingadmissionpolicy", NAME, "-o", "json"],
+        ["get", "validatingadmissionpolicybinding", NAME, "-o", "json"],
+    ]
+
+
+def test_read_policy_refuses_an_edited_live_policy() -> None:
+    kubectl = world()
+    kubectl.pair["policy"]["spec"]["failurePolicy"] = "Ignore"
+    with pytest.raises(PolicyMismatch, match="failurePolicy"):
+        image_policy.read_policy(Cluster(CONTEXT, None, kubectl), RELEASE)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Error from server (NotFound)"),
+        done(0, "", ""),
+        done(0, "[]"),
+        done(0, "<html>"),
+        done(0, "null"),
+        done(1, json.dumps(make_pair()["policy"]), "Unable to connect to the server"),
+    ],
+    ids=["failed", "empty", "list", "not-json", "null", "object-with-exit-1"],
+)
+def test_read_policy_is_not_ready_when_kubectl_gives_no_object(answer: Answer) -> None:
+    kubectl = world()
+    kubectl.on(
+        lambda call: (
+            answer
+            if call.arguments[:2] == ["get", "validatingadmissionpolicy"]
+            else None
+        )
+    )
+    with pytest.raises(NotReady, match="validatingadmissionpolicy"):
+        image_policy.read_policy(Cluster(CONTEXT, None, kubectl), RELEASE)
+
+
+# Cluster calls
+
+
+def test_run_tool_returns_the_exit_status_and_both_streams() -> None:
+    code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+    result = image_policy.run_tool(
+        [sys.executable, "-c", code], stdin=None, timeout=30.0
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (3, "out\n", "err\n")
+
+
+@pytest.mark.parametrize(("stdin", "read"), [(None, "''"), ("text", "'text'")])
+def test_run_tool_never_passes_on_its_own_standard_input(
+    tmp_path: Path, stdin: str | None, read: str
+) -> None:
+    code = "import sys; print(repr(sys.stdin.read()))"
+    inherited = tmp_path / "stdin"
+    inherited.write_text("inherited")
+    saved = os.dup(0)
+    try:
+        with inherited.open() as file:
+            os.dup2(file.fileno(), 0)
+        result = image_policy.run_tool(
+            [sys.executable, "-c", code], stdin=stdin, timeout=30.0
+        )
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+    assert result.stdout.strip() == read
+
+
+def test_run_tool_stops_a_process_that_does_not_answer() -> None:
+    code = "import time; time.sleep(30)"
+    with pytest.raises(subprocess.TimeoutExpired):
+        image_policy.run_tool([sys.executable, "-c", code], stdin=None, timeout=0.2)
+
+
+def test_every_call_names_the_context_and_the_kubeconfig_when_given() -> None:
+    assert Cluster("c").argv("get", "x") == [
+        "kubectl",
+        "--context",
+        "c",
+        "--request-timeout=10s",
+        "get",
+        "x",
+    ]
+    assert Cluster("c", "/k/config").argv("get", "x") == [
+        "kubectl",
+        "--kubeconfig",
+        "/k/config",
+        "--context",
+        "c",
+        "--request-timeout=10s",
+        "get",
+        "x",
+    ]
+
+
+def test_wait_active_passes_the_kubeconfig_on_every_call(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(kubeconfig="/k/config")
+    result = go(capsys, kubectl, *waiting("--kubeconfig", "/k/config"))
+    assert result.code == 0
+    assert kubectl.calls
+    assert all(
+        call.argv[1:3] == ["--kubeconfig", "/k/config"] for call in kubectl.calls
+    )
+
+
+# wait-active: what a proof is
+
+
+def test_wait_active_proves_an_active_policy(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert result.err == ""
+    assert f"{NAME}: enforcing [Deny, Audit], list revision {REVISION}" in result.out
+    for namespace in NAMESPACES:
+        assert f"namespace {namespace}: refused {PROBE}, admitted {RELAY}" in result.out
+    assert "list: 3 entries, 0 tag references" in result.out
+
+
+def test_wait_active_probes_with_the_first_first_party_entry_of_the_live_list(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    assert go(capsys, kubectl, *waiting()).code == 0
+    assert {image for _, image in kubectl.probes()} == {PROBE, RELAY}
+
+
+def test_the_probe_is_a_restricted_dry_run_pod_in_the_namespace_of_each_call() -> None:
+    kubectl = world()
+    image_policy.wait_active(
+        Cluster(CONTEXT, None, kubectl),
+        RELEASE,
+        clock=kubectl.clock,
+        sleep=kubectl.clock.sleep,
+    )
+    call = next(call for call in kubectl.calls if call.arguments[0] == "create")
+    assert call.arguments == [
+        "create",
+        "--dry-run=server",
+        "--namespace",
+        call.arguments[3],
+        "-f",
+        "-",
+        "-o",
+        "name",
+    ]
+    assert call.timeout == 20.0
+    pod = json.loads(call.stdin or "")
+    spec = pod["spec"]
+    assert pod["metadata"] == {
+        "generateName": "image-policy-probe-",
+        "namespace": call.arguments[3],
+    }
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["securityContext"] == {
+        "runAsNonRoot": True,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    (container,) = spec["containers"]
+    # A quota refuses a pod without them.
+    small = {"cpu": "10m", "memory": "16Mi"}
+    assert container["resources"] == {"requests": small, "limits": small}
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+
+
+def test_five_fast_rounds_do_not_pass_before_five_seconds(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    # Rounds start at 0, 1, 2, ... s. The fifth is at 4 s, so a sixth is needed.
+    assert len(kubectl.unapproved()) == 6
+    assert kubectl.clock.elapsed >= 5.0
+    assert "6 rounds in a row over 5.0 s" in result.out
+
+
+def test_a_slow_round_counts_from_the_start_of_the_first_round_of_the_streak() -> None:
+    kubectl = world(existing={"platform"}, tick=0.5)
+    proof = image_policy.wait_active(
+        Cluster(CONTEXT, None, kubectl),
+        RELEASE,
+        clock=kubectl.clock,
+        sleep=kubectl.clock.sleep,
+    )
+    # Eight calls make a round of 4 s, and 1 s passes between rounds. The fifth ends at 24 s.
+    assert (proof.rounds, proof.seconds) == (5, 24.0)
+
+
+def test_a_failed_round_resets_the_streak(capsys: pytest.CaptureFixture[str]) -> None:
+    kubectl = world(existing={"platform"})
+
+    def fail_the_third(call: Call) -> Answer | None:
+        if (
+            call.arguments[0] == "create"
+            and len(kubectl.unapproved()) == 3
+            and not seen
+        ):
+            seen.append(True)
+            return done(1, "", "Unable to connect to the server: EOF")
+        return None
+
+    seen: list[bool] = []
+    kubectl.on(fail_the_third)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    # Two good rounds, the failure, and then five in a row over five seconds: rounds 4 to 9.
+    assert len(kubectl.unapproved()) == 9
+
+
+def test_a_changed_set_of_namespaces_restarts_the_streak(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+
+    def create_a_namespace(call: Call) -> Answer | None:
+        if call.arguments[0] == "create" and len(kubectl.unapproved()) == 2:
+            kubectl.existing.add("ate-system")
+        return None
+
+    kubectl.on(create_a_namespace)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    # Two rounds with one namespace, then a new set: five rounds over five seconds.
+    assert kubectl.unapproved().count("ate-system") == 6
+    assert "namespace ate-system: refused" in result.out
+
+
+def test_a_changed_list_restarts_the_streak(capsys: pytest.CaptureFixture[str]) -> None:
+    kubectl = world(existing={"platform"})
+
+    def replace_the_list(call: Call) -> Answer | None:
+        if call.arguments[0] == "get" and len(kubectl.unapproved()) == 2 and not seen:
+            seen.append(True)
+            kubectl.set_policy(sorted([*IMAGES, OLD]))
+        return None
+
+    seen: list[bool] = []
+    kubectl.on(replace_the_list)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert len(kubectl.unapproved()) == 8
+    assert revision_of(sorted([*IMAGES, OLD])) in result.out
+
+
+def test_read_errors_are_retried_until_the_deadline(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    failures = [
+        done(1, "", "Unable to connect to the server"),
+        done(1, "", "etcdserver: request timed out"),
+    ]
+
+    def fail_twice(call: Call) -> Answer | None:
+        if call.arguments[:2] == ["get", "validatingadmissionpolicy"] and failures:
+            return failures.pop(0)
+        return None
+
+    kubectl.on(fail_twice)
+    assert go(capsys, kubectl, *waiting()).code == 0
+    assert not failures
+
+
+# wait-active: answers that are not a proof
+
+
+def refuses(text: str, code: int = 1) -> Hook:
+    def hook(call: Call) -> Answer | None:
+        if call.arguments[0] == "create" and PROBE in (call.stdin or ""):
+            return done(code, "", text)
+        return None
+
+    return hook
+
+
+def answers_the_approved_probe(answer: Answer) -> Hook:
+    def hook(call: Call) -> Answer | None:
+        if call.arguments[0] == "create" and PROBE not in (call.stdin or ""):
+            return answer
+        return None
+
+    return hook
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "exceeded quota: small, requested: pods=1, used: pods=9, limited: pods=9",
+        "failed quota: small: must specify requests.storage for: probe",
+        'violates PodSecurity "restricted:latest": runAsNonRoot != true',
+        "[minimum cpu usage per Container is 100m, but request is 10m]",
+        "maximum memory usage per Pod is 8Mi, but limit is 16777216",
+    ],
+    ids=["quota-used-up", "quota-needs-more", "pod-security", "minimum", "maximum"],
+)
+def test_a_probe_that_a_rule_of_the_namespace_rejects_fails_at_once(
+    capsys: pytest.CaptureFixture[str], reason: str
+) -> None:
+    text = f'Error from server (Forbidden): pods "p" is forbidden: {reason}'
+    for hook in (refuses(text), answers_the_approved_probe(done(1, "", text))):
+        kubectl = world(existing={"platform"})
+        kubectl.on(hook)
+        result = go(capsys, kubectl, *waiting())
+        assert result.code == 1
+        assert "a rule of namespace platform other than the image policy" in result.err
+        assert reason in result.err
+        assert kubectl.clock.elapsed == 0
+
+
+def hangs(call: Call) -> Answer | None:
+    if call.arguments[0] == "create" and PROBE in (call.stdin or ""):
+        raise subprocess.TimeoutExpired(call.argv, call.timeout)
+    return None
+
+
+def cannot_start(call: Call) -> Answer | None:
+    if call.arguments[0] == "create":
+        raise FileNotFoundError(2, "No such file or directory", "kubectl")
+    return None
+
+
+# (id, hook, text that the failure message must show)
+NOT_A_PROOF: list[tuple[str, Hook, str]] = [
+    (
+        "another-policy",
+        refuses(denial(PROBE, policy="other-policy", binding="other-policy")),
+        "other-policy",
+    ),
+    (
+        "another-policy-with-this-binding",
+        refuses(denial(PROBE, policy="other-policy")),
+        "other-policy",
+    ),
+    (
+        "another-binding",
+        refuses(denial(PROBE, binding="other-binding")),
+        "other-binding",
+    ),
+    ("stale-revision", refuses(denial(PROBE, revision="f" * 12)), "f" * 12),
+    (
+        "another-image",
+        refuses(denial("ghcr.io/agent-director/other:1")),
+        "ghcr.io/agent-director/other:1",
+    ),
+    (
+        "missing-service-account",
+        refuses(
+            'Error from server (Forbidden): error looking up service account platform/default: serviceaccount "default" not found'
+        ),
+        "serviceaccount",
+    ),
+    (
+        "terminating-namespace",
+        refuses(
+            "Error from server (Forbidden): unable to create new content in namespace platform because it is being terminated"
+        ),
+        "being terminated",
+    ),
+    (
+        "transport-error",
+        refuses(
+            "Unable to connect to the server: dial tcp 127.0.0.1:6443: connect: connection refused"
+        ),
+        "connection refused",
+    ),
+    ("exit-status-alone", refuses("boom"), "boom"),
+    ("exit-zero-without-text", refuses("", code=0), "exit 0"),
+    ("exit-zero-with-the-refusal-text", refuses(denial(PROBE), code=0), "exit 0"),
+    ("hung-kubectl", hangs, "timed out"),
+    ("kubectl-cannot-start", cannot_start, "could not run"),
+    (
+        "refuses-everything",
+        answers_the_approved_probe(done(1, "", denial(RELAY))),
+        "approved image",
+    ),
+    (
+        "approved-without-a-pod",
+        answers_the_approved_probe(done(0, "", "")),
+        "approved image",
+    ),
+    (
+        "approved-names-the-policy",
+        answers_the_approved_probe(done(0, "pod/x\n", warning(RELAY))),
+        "approved image",
+    ),
+    (
+        "approved-fails-for-another-reason",
+        answers_the_approved_probe(done(1, "", "Unable to connect")),
+        "Unable to connect",
+    ),
+    (
+        "approved-fails-after-printing-a-pod",
+        answers_the_approved_probe(done(1, "pod/x\n", "Unable to connect")),
+        "Unable to connect",
+    ),
+]
+
+# What a report-mode policy must not be taken for: (id, hook, text that the message must show).
+NOT_A_WARNING: list[tuple[str, Hook, str]] = [
+    ("admitted-without-a-warning", refuses("", code=0), "exit 0"),
+    ("refused-with-the-warning-text", refuses(warning(PROBE), code=1), "exit 1"),
+    (
+        "stale-revision",
+        refuses(warning(PROBE, revision="f" * 12), code=0),
+        "f" * 12,
+    ),
+    (
+        "another-policy",
+        refuses(warning(PROBE, policy="other-policy"), code=0),
+        "other-policy",
+    ),
+    (
+        "another-binding",
+        refuses(warning(PROBE, binding="other-binding"), code=0),
+        "other-binding",
+    ),
+    (
+        "another-image",
+        refuses(warning("ghcr.io/agent-director/other:1"), code=0),
+        "ghcr.io/agent-director/other:1",
+    ),
+    ("a-refusal", refuses(denial(PROBE), code=1), "denied request"),
+]
+
+
+@pytest.mark.parametrize(
+    ("hook", "shown"),
+    [pytest.param(case[1], case[2], id=case[0]) for case in NOT_A_PROOF],
+)
+def test_wait_active_does_not_pass_on_an_answer_that_is_not_the_proof(
+    capsys: pytest.CaptureFixture[str], hook: Hook, shown: str
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.on(hook)
+    result = go(capsys, kubectl, *waiting("--timeout", "20"))
+    assert result.code == 1
+    assert result.out == ""
+    assert result.err.startswith("image-policy: not active after 20 s; last answer: ")
+    assert "namespace platform" in result.err
+    assert shown in result.err
+    assert kubectl.clock.elapsed < 40
+
+
+def test_a_hung_round_stops_at_the_deadline() -> None:
+    kubectl = world(existing=set(NAMESPACES), tick=20.0)
+    kubectl.on(hangs)
+    with pytest.raises(ImagePolicyError, match="not active"):
+        image_policy.wait_active(
+            Cluster(CONTEXT, None, kubectl),
+            RELEASE,
+            timeout=30.0,
+            clock=kubectl.clock,
+            sleep=kubectl.clock.sleep,
+        )
+    assert kubectl.clock.elapsed < 100
+
+
+def test_a_warning_is_not_a_refusal_in_enforce_mode(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.on(refuses(warning(PROBE), code=0))
+    assert go(capsys, kubectl, *waiting("--timeout", "10")).code == 1
+
+
+@pytest.mark.parametrize(
+    ("hook", "shown"),
+    [pytest.param(case[1], case[2], id=case[0]) for case in NOT_A_WARNING],
+)
+def test_report_mode_does_not_pass_on_an_answer_that_is_not_the_warning(
+    capsys: pytest.CaptureFixture[str], hook: Hook, shown: str
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.set_policy(actions=("Warn", "Audit"))
+    kubectl.on(hook)
+    result = go(capsys, kubectl, *waiting("--allow-report", "--timeout", "10"))
+    assert result.code == 1
+    assert result.out == ""
+    assert shown in result.err
+
+
+def test_the_deadline_stops_the_probes_of_a_round(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+
+    def slow_first_answer(call: Call) -> Answer | None:
+        if call.arguments[0] == "create":
+            kubectl.clock.now += 100.0
+        return None
+
+    kubectl.on(slow_first_answer)
+    result = go(capsys, kubectl, *waiting("--timeout", "30"))
+    assert result.code == 1
+    assert "not active after 30 s" in result.err
+    assert len(kubectl.probes()) == 2
+
+
+# wait-active: report mode and edited policies
+
+
+def test_report_mode_fails_before_any_probe_without_allow_report(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    kubectl.set_policy(actions=("Warn", "Audit"))
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 1
+    assert "report mode" in result.err
+    assert kubectl.probes() == []
+
+
+def test_report_mode_passes_with_allow_report_when_the_policy_warns(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.set_policy(actions=("Warn", "Audit"))
+    result = go(capsys, kubectl, *waiting("--allow-report"))
+    assert result.code == 0, result.err
+    assert "report [Warn, Audit]" in result.out
+    assert (
+        f"namespace platform: admitted with a warning {PROBE}, admitted {RELAY}"
+        in result.out
+    )
+
+
+def test_allow_report_does_not_excuse_an_enforcing_policy_that_admits(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.on(refuses("", code=0))
+    assert go(capsys, kubectl, *waiting("--allow-report", "--timeout", "10")).code == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "change"),
+    [
+        (("binding", "spec", "validationActions"), ["Audit"]),
+        (("binding", "spec", "validationActions"), ["Deny"]),
+        (("policy", "spec", "failurePolicy"), "Ignore"),
+        (
+            ("binding", "spec", "matchResources", "objectSelector"),
+            {"matchLabels": {"a": "b"}},
+        ),
+        (("binding", "spec", "paramRef"), {"name": "x"}),
+        (("policy", "spec", "matchConditions"), []),
+    ],
+    ids=[
+        "audit-only",
+        "deny-only",
+        "fail-open",
+        "object-selector",
+        "param-ref",
+        "no-condition",
+    ],
+)
+def test_an_edited_live_policy_fails_at_once_without_a_probe(
+    capsys: pytest.CaptureFixture[str], path: tuple[str, ...], change: Any
+) -> None:
+    kubectl = world()
+    swap_in(kubectl.pair, path, change)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 1
+    assert kubectl.probes() == []
+    assert kubectl.clock.elapsed == 0
+
+
+# wait-active: namespaces
+
+
+def test_namespaces_that_do_not_exist_are_skipped_and_named(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform", "agent-substrate"})
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert "namespace agent-workloads: skipped, it does not exist" in result.out
+    assert "namespace ate-system: skipped, it does not exist" in result.out
+    assert {namespace for namespace, _ in kubectl.probes()} == {
+        "platform",
+        "agent-substrate",
+    }
+
+
+def test_no_existing_covered_namespace_is_an_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing=set())
+    result = go(capsys, kubectl, *waiting("--timeout", "5"))
+    assert result.code == 1
+    assert "no covered namespace exists" in result.err
+    assert kubectl.probes() == []
+
+
+def test_all_needs_every_covered_namespace(capsys: pytest.CaptureFixture[str]) -> None:
+    kubectl = world(existing={"platform", "agent-substrate", "agent-workloads"})
+    result = go(capsys, kubectl, *waiting("--all", "--timeout", "5"))
+    assert result.code == 1
+    assert "namespace ate-system does not exist" in result.err
+    assert kubectl.probes() == []
+
+
+def test_all_passes_when_every_namespace_exists(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    result = go(capsys, kubectl, *waiting("--all"))
+    assert result.code == 0, result.err
+    assert "skipped" not in result.out
+
+
+def test_require_needs_the_namespace_without_all(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    result = go(
+        capsys,
+        kubectl,
+        *waiting(
+            "--require", "platform", "--require", "agent-substrate", "--timeout", "5"
+        ),
+    )
+    assert result.code == 1
+    assert "namespace agent-substrate does not exist" in result.err
+
+
+def test_require_passes_when_the_namespaces_exist(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform", "agent-substrate"})
+    result = go(
+        capsys,
+        kubectl,
+        *waiting("--require", "platform", "--require", "agent-substrate"),
+    )
+    assert result.code == 0, result.err
+
+
+def test_require_needs_the_binding_to_cover_the_namespace(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform", "elsewhere"})
+    result = go(capsys, kubectl, *waiting("--require", "elsewhere", "--timeout", "5"))
+    assert result.code == 1
+    assert "required namespace elsewhere" in result.err
+
+
+def test_a_failed_namespace_lookup_is_not_a_missing_namespace(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform", "agent-substrate"})
+
+    def lookup_fails(call: Call) -> Answer | None:
+        if call.arguments[:3] == ["get", "namespace", "agent-substrate"]:
+            return done(1, "", "Unable to connect to the server: EOF")
+        return None
+
+    kubectl.on(lookup_fails)
+    result = go(capsys, kubectl, *waiting("--timeout", "10"))
+    assert result.code == 1
+    assert "kubectl get namespace agent-substrate failed" in result.err
+    assert kubectl.probes() == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(0, "namespace/someone-else\n"),
+        done(0, "platform\n"),
+        done(0, "namespace/platform\nnamespace/x\n"),
+    ],
+    ids=["other-name", "bare-name", "two-lines"],
+)
+def test_an_unexpected_lookup_answer_is_not_an_existing_namespace(
+    capsys: pytest.CaptureFixture[str], answer: Answer
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.on(
+        lambda call: answer if call.arguments[:2] == ["get", "namespace"] else None
+    )
+    result = go(capsys, kubectl, *waiting("--timeout", "5"))
+    assert result.code == 1
+    assert "unexpected answer" in result.err
+
+
+def test_lookups_use_ignore_not_found() -> None:
+    kubectl = world()
+    image_policy.wait_active(
+        Cluster(CONTEXT, None, kubectl),
+        RELEASE,
+        clock=kubectl.clock,
+        sleep=kubectl.clock.sleep,
+    )
+    lookups = [
+        call.arguments for call in kubectl.calls if call.arguments[1] == "namespace"
+    ]
+    assert lookups
+    assert all(
+        arguments[3:] == ["--ignore-not-found", "-o", "name"] for arguments in lookups
+    )
+
+
+# wait-active: the rendered policy
+
+
+def expect_file(tmp_path: Path, pair: Pair) -> str:
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml.safe_dump_all([pair["policy"], pair["binding"]]))
+    return str(path)
+
+
+def test_expect_passes_when_the_live_policy_is_the_rendered_one(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world(pair=make_pair(defaults=True))
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect_file(tmp_path, make_pair()))
+    )
+    assert result.code == 0, result.err
+
+
+FEWER = NAMESPACES[:-1]
+REPORT = ("Warn", "Audit")
+# (id, live policy, rendered policy, what the last answer names)
+DIFFERENT: list[tuple[str, Pair, Pair, str]] = [
+    (
+        "extra-image",
+        make_pair(sorted([*IMAGES, OLD])),
+        make_pair(),
+        f"has the extra image {OLD}",
+    ),
+    (
+        "missing-image",
+        make_pair(),
+        make_pair(sorted([*IMAGES, OLD])),
+        f"lacks image {OLD}",
+    ),
+    (
+        "extra-namespace",
+        make_pair(),
+        make_pair(namespaces=FEWER),
+        "has the extra namespace ate-system",
+    ),
+    (
+        "missing-namespace",
+        make_pair(namespaces=FEWER),
+        make_pair(),
+        "lacks namespace ate-system",
+    ),
+    ("report-mode", make_pair(actions=REPORT), make_pair(), "does not enforce"),
+]
+
+
+@pytest.mark.parametrize(
+    ("live", "expected", "shown"),
+    [pytest.param(*case[1:], id=case[0]) for case in DIFFERENT],
+)
+@pytest.mark.parametrize("flags", [(), ("--allow-report",)], ids=["", "allow-report"])
+def test_expect_fails_when_the_live_policy_is_another_one(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    live: Pair,
+    expected: Pair,
+    shown: str,
+    flags: tuple[str, ...],
+) -> None:
+    kubectl = world(pair=copy.deepcopy(live))
+    expect = expect_file(tmp_path, expected)
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect, "--timeout", "10", *flags)
+    )
+    assert result.code == 1
+    assert "not active after 10 s" in result.err
+    assert shown in result.err
+    assert kubectl.probes() == []
+
+
+def test_expect_waits_until_the_live_policy_is_the_rendered_one(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.set_policy(sorted([*IMAGES, OLD]))
+
+    def replaced_after_three_seconds(call: Call) -> Answer | None:
+        if kubectl.clock.elapsed >= 3:
+            kubectl.set_policy()
+        return None
+
+    kubectl.on(replaced_after_three_seconds)
+    result = go(
+        capsys, kubectl, *waiting("--expect", expect_file(tmp_path, make_pair()))
+    )
+    assert result.code == 0, result.err
+    assert OLD not in result.out
+
+
+def test_without_expect_the_namespaces_of_the_binding_are_not_compared(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    kubectl.set_policy(namespaces=["platform"])
+    assert go(capsys, kubectl, *waiting()).code == 0
+
+
+def test_the_proof_prints_the_whole_list_and_counts_the_tag_references(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    listed = sorted([API, RELAY, POSTGRES, OLD, NEXUS])
+    kubectl.set_policy(listed)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert result.out.endswith(
+        "list: 5 entries, 1 tag references\n"
+        + "".join(f"  {image}\n" for image in listed)
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "[]\n",
+        "kind: [x\n",
+        yaml.safe_dump(make_pair()["policy"]),
+        yaml.safe_dump_all(make_pair(release="other").values()),
+        yaml.safe_dump_all(make_pair(actions=("Audit",)).values()),
+    ],
+    ids=["empty", "list", "bad-yaml", "no-binding", "another-name", "audit-only"],
+)
+def test_a_bad_expect_file_fails_before_any_kubectl_call(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, text: str
+) -> None:
+    kubectl = world()
+    path = tmp_path / "policy.yaml"
+    path.write_text(text)
+    result = go(capsys, kubectl, *waiting("--expect", str(path)))
+    assert result.code == 1
+    assert "image-policy:" in result.err
+    assert kubectl.calls == []
+
+
+def test_a_missing_expect_file_fails_before_any_kubectl_call(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    result = go(capsys, kubectl, *waiting("--expect", str(tmp_path / "none.yaml")))
+    assert result.code == 1
+    assert kubectl.calls == []
+
+
+def test_a_list_without_a_first_party_entry_has_nothing_to_probe_with(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.set_policy([POSTGRES])
+    result = go(capsys, kubectl, *waiting("--timeout", "5"))
+    assert result.code == 1
+    assert "no first-party image" in result.err
+    assert kubectl.probes() == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--timeout", "0"),
+        ("--timeout", "-1"),
+        ("--timeout", "nan"),
+        ("--timeout", "inf"),
+        ("--require", "Bad"),
+        ("--release", "Bad_Release"),
+    ],
+)
+def test_wait_active_refuses_bad_arguments(
+    capsys: pytest.CaptureFixture[str], extra: tuple[str, ...]
+) -> None:
+    kubectl = world()
+    argv = waiting(*extra)
+    if extra[0] == "--release":
+        argv = ["wait-active", "--context", CONTEXT, *extra]
+    assert go(capsys, kubectl, *argv).code == 1
+    assert kubectl.calls == []
+
+
+def test_a_release_name_of_more_than_53_characters_is_refused(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world()
+    argv = ["wait-active", "--context", CONTEXT, "--release", "a" * 54]
+    assert go(capsys, kubectl, *argv).code == 1
+    assert kubectl.calls == []
+
+
+# check-upgrade
+
+
+def upgrade(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    kubectl: Kubectl,
+    rendered: str,
+) -> Result:
+    stdin_of(monkeypatch, rendered)
+    return go(
+        capsys, kubectl, "check-upgrade", "--context", CONTEXT, "--release", RELEASE
+    )
+
+
+def test_check_upgrade_passes_a_first_install(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    kubectl.pair["binding"] = None
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
+    assert result.code == 0, result.err
+    assert "first install" in result.out
+    assert [call.arguments for call in kubectl.calls] == [
+        [
+            "get",
+            "validatingadmissionpolicybinding",
+            NAME,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ]
+    ]
+
+
+def test_check_upgrade_passes_when_the_live_binding_is_covered(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair([*IMAGES, OLD])))
+    assert result.code == 0, result.err
+    assert NAME in result.out
+
+
+def test_check_upgrade_passes_when_the_rendered_binding_covers_more(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    kubectl.pair = make_pair(namespaces=["platform"])
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
+    assert result.code == 0, result.err
+
+
+def test_check_upgrade_refuses_to_drop_a_namespace_that_still_exists(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world(existing={"platform", "old-name"})
+    kubectl.pair = make_pair(namespaces=["platform", "old-name"])
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(namespaces=["platform"]))
+    )
+    assert result.code == 1
+    assert "old-name" in result.err
+    assert "delete the namespace, or deploy with the old name" in result.err
+
+
+def test_check_upgrade_passes_when_the_dropped_namespace_is_gone(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.pair = make_pair(namespaces=["platform", "old-name"])
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(namespaces=["platform"]))
+    )
+    assert result.code == 0, result.err
+
+
+def test_check_upgrade_refuses_when_the_lookup_of_a_dropped_namespace_fails(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.pair = make_pair(namespaces=["platform", "old-name"])
+    kubectl.on(
+        lambda call: (
+            done(1, "", "boom") if call.arguments[:2] == ["get", "namespace"] else None
+        )
+    )
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(namespaces=["platform"]))
+    )
+    assert result.code == 1
+    assert "old-name" in result.err
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Unable to connect to the server"),
+        done(1, "", "Error from server (NotFound): not found"),
+    ],
+    ids=["unreachable", "not-found-error"],
+)
+def test_check_upgrade_refuses_when_the_live_binding_cannot_be_read(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, answer: Answer
+) -> None:
+    kubectl = world()
+    kubectl.on(lambda call: answer)
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
+    assert result.code == 1
+    assert "validatingadmissionpolicybinding" in result.err
+
+
+def test_check_upgrade_refuses_when_kubectl_hangs(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+
+    def hang(call: Call) -> Answer | None:
+        raise subprocess.TimeoutExpired(call.argv, call.timeout)
+
+    kubectl.on(hang)
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
+    assert result.code == 1
+    assert "timed out" in result.err
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        {
+            "spec": {
+                "matchResources": {"namespaceSelector": {"matchLabels": {"a": "b"}}}
+            }
+        },
+        {"spec": {}},
+        {"kind": "x"},
+        {"spec": {"matchResources": "x"}},
+    ],
+    ids=["labels", "no-match-resources", "no-spec", "text"],
+)
+def test_check_upgrade_refuses_a_live_binding_whose_namespaces_cannot_be_read(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    live: dict[str, Any],
+) -> None:
+    kubectl = world()
+    kubectl.pair["binding"] = live
+    result = upgrade(capsys, monkeypatch, kubectl, render(make_pair()))
+    assert result.code == 1
+    assert "namespaces of the live binding cannot be read" in result.err
+
+
+def test_check_upgrade_reads_only_the_namespaces_of_the_live_binding(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    live = make_pair(actions=("Audit",))
+    live["binding"]["spec"]["paramRef"] = {"name": "x"}
+    live["binding"]["spec"]["matchResources"]["objectSelector"] = {
+        "matchLabels": {"a": "b"}
+    }
+    kubectl.pair = live
+    assert upgrade(capsys, monkeypatch, kubectl, render(make_pair())).code == 0
+
+
+def test_check_upgrade_refuses_a_rendered_report_mode(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(actions=("Warn", "Audit")))
+    )
+    assert result.code == 1
+    assert "not enforcing" in result.err
+    assert kubectl.calls == []
+
+
+def test_check_upgrade_refuses_a_rendered_pair_that_parse_policy_refuses(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    pair = make_pair()
+    pair["policy"]["spec"]["failurePolicy"] = "Ignore"
+    result = upgrade(capsys, monkeypatch, kubectl, render(pair))
+    assert result.code == 1
+    assert "failurePolicy" in result.err
+    assert kubectl.calls == []
+
+
+Documents = Callable[[Pair], list[dict[str, Any]]]
+WRONG_COUNTS: list[Documents] = [
+    lambda pair: [pair["policy"]],
+    lambda pair: [pair["binding"]],
+    lambda pair: [pair["policy"], pair["policy"], pair["binding"]],
+    lambda pair: [pair["policy"], pair["binding"], pair["binding"]],
+    lambda pair: [namespace_object("platform")],
+    lambda pair: list(make_pair(release="other").values()),
+]
+
+
+@pytest.mark.parametrize(
+    "documents",
+    WRONG_COUNTS,
+    ids=[
+        "no-binding",
+        "no-policy",
+        "two-policies",
+        "two-bindings",
+        "neither",
+        "another-name",
+    ],
+)
+def test_check_upgrade_needs_exactly_one_policy_and_one_binding(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    documents: Callable[[Pair], list[dict[str, Any]]],
+) -> None:
+    kubectl = world()
+    result = upgrade(
+        capsys, monkeypatch, kubectl, yaml.safe_dump_all(documents(make_pair()))
+    )
+    assert result.code == 1
+    assert "not one of each" in result.err
+    assert kubectl.calls == []
+
+
+def test_check_upgrade_ignores_other_objects_of_the_render(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    pair = make_pair()
+    other = make_pair(release="other")
+    other["policy"]["spec"]["failurePolicy"] = "Ignore"
+    text = render(
+        pair, namespace_object("image-policy"), other["policy"], other["binding"]
+    )
+    assert upgrade(capsys, monkeypatch, kubectl, text).code == 0
+
+
+def pod_with(key: str) -> dict[str, Any]:
+    """A pod that runs an approved image, and OLD in the list ``key``."""
+    if key == "volumes":
+        return {**runs(RELAY), key: [{"name": "v", "image": {"reference": OLD}}]}
+    first = runs(RELAY)["containers"] if key == "containers" else []
+    return {**runs(RELAY), key: [*first, {"name": "x", "image": OLD}]}
+
+
+STARTS_OLD: dict[str, dict[str, Any]] = {
+    "container": workload(pod_with("containers")),
+    "init-container": workload(pod_with("initContainers")),
+    "ephemeral-container": workload(pod_with("ephemeralContainers")),
+    "image-volume": workload(pod_with("volumes")),
+    "pod": {"kind": "Pod", "metadata": {"name": "x"}, "spec": runs(OLD)},
+    "cron-job": {
+        "kind": "CronJob",
+        "metadata": {"name": "x"},
+        "spec": {"jobTemplate": workload(runs(OLD))},
+    },
+    "in-a-list": {"kind": "List", "items": [workload(runs(OLD))]},
+    "database": {
+        "kind": "postgresql",
+        "metadata": {"name": "x"},
+        "spec": {"dockerImage": OLD},
+    },
+}
+
+
+@pytest.mark.parametrize("case", STARTS_OLD)
+def test_check_upgrade_refuses_a_workload_whose_image_is_not_on_the_list(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    kubectl = world()
+    result = upgrade(
+        capsys, monkeypatch, kubectl, render(make_pair(), STARTS_OLD[case])
+    )
+    assert result.code == 1
+    assert OLD in result.err
+    assert RELAY not in result.err
+    assert "IMAGE_POLICY_VALUES" in result.err
+    assert "third-party-images.yaml" in result.err
+    assert kubectl.calls == []
+    listed = render(make_pair(sorted([*IMAGES, OLD])), STARTS_OLD[case])
+    result = upgrade(capsys, monkeypatch, kubectl, listed)
+    assert result.code == 0, result.err
+    assert "workloads: 2 images, all on the list" in result.out
+
+
+def test_check_upgrade_compares_an_image_as_the_policy_does(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    local = "localhost:5001/nexus@sha256:" + "e" * 64
+    pair = make_pair(sorted([*IMAGES, local, NEXUS]))
+    for image in (RELAY.replace("@", ":1.2.3@"), local, NEXUS):
+        text = render(pair, workload(runs(image)))
+        result = upgrade(capsys, monkeypatch, kubectl, text)
+        assert result.code == 0, result.err
+    for image in (RELAY.split("@")[0], "localhost:5001/nexus:other"):
+        text = render(pair, workload(runs(image)))
+        assert upgrade(capsys, monkeypatch, kubectl, text).code == 1
+    text = render(pair, workload(runs(f"{RELAY}@sha256:{'b' * 64}")))
+    result = upgrade(capsys, monkeypatch, kubectl, text)
+    assert result.code == 1
+    assert "more than one digest" in result.err
+
+
+def test_check_upgrade_refuses_a_stream_without_a_workload(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kubectl = world()
+    pair = make_pair()
+    database = STARTS_OLD["database"] | {"spec": {"dockerImage": RELAY}}
+    for extra in (namespace_object("x"), database, thing("Secret")):
+        text = yaml.safe_dump_all([pair["policy"], pair["binding"], extra])
+        result = upgrade(capsys, monkeypatch, kubectl, text)
+        assert result.code == 1
+        assert "no pod" in result.err
+    assert kubectl.calls == []
+
+
+NO_IMAGE = {"name": "c", "env": [{"name": "KEY", "value": MARKER}]}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"containers": [NO_IMAGE]},
+        {"containers": [{**NO_IMAGE, "image": None}]},
+        {"containers": [{**NO_IMAGE, "image": ""}]},
+        {"containers": [{**NO_IMAGE, "image": {"tag": MARKER}}]},
+        {"containers": [MARKER]},
+        {**runs(RELAY), "initContainers": [NO_IMAGE]},
+        {**runs(RELAY), "volumes": [{"name": MARKER, "image": {}}]},
+    ],
+    ids=[
+        "missing",
+        "null",
+        "empty",
+        "not-text",
+        "container-not-an-object",
+        "init-container",
+        "volume",
+    ],
+)
+def test_check_upgrade_refuses_a_container_without_an_image(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    spec: dict[str, Any],
+) -> None:
+    kubectl = world()
+    text = render(make_pair(), SECRET, workload(spec))
+    result = upgrade(capsys, monkeypatch, kubectl, text)
+    assert result.code == 1
+    assert (
+        "a Deployment object has a container or volume without an image" in result.err
+    )
+    assert MARKER not in result.out + result.err
+
+
+# keep-live-list
+
+FINAL: dict[str, list[str]] = {
+    "firstPartyImages": ["ghcr.io/agent-director/relay:2"],
+    "namespaces": NAMESPACES,
+    "previousImages": [],
+}
+
+
+def keep(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, kubectl: Kubectl
+) -> Result:
+    path = tmp_path / "final.json"
+    path.write_text(json.dumps(FINAL))
+    return go(
+        capsys,
+        kubectl,
+        *("keep-live-list", "--context", CONTEXT, "--release", RELEASE),
+        *("--values", str(path)),
+    )
+
+
+def test_keep_live_list_adds_every_entry_of_the_live_list(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    kubectl.set_policy([RELAY, NEXUS, API])
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out) == {
+        **FINAL,
+        "previousImages": sorted([RELAY, NEXUS, API]),
+    }
+    assert [call.arguments for call in kubectl.calls] == [
+        *[
+            [
+                "get",
+                "validatingadmissionpolicy",
+                NAME,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ]
+        ]
+    ]
+
+
+def test_keep_live_list_of_a_first_install_is_empty(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    kubectl.pair["policy"] = None
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out) == FINAL
+
+
+def test_keep_live_list_reads_only_the_list_of_a_policy_that_was_changed_by_hand(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world()
+    spec = kubectl.pair["policy"]["spec"]
+    spec["failurePolicy"] = "Ignore"
+    spec["validations"] = []
+    spec["variables"].reverse()
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert json.loads(result.out)["previousImages"] == IMAGES
+
+
+VARIABLES = ("policy", "spec", "variables")
+UNREADABLE: list[tuple[tuple[str | int, ...], Change]] = [
+    (("policy", "spec"), "x"),
+    (VARIABLES, DELETE),
+    (VARIABLES, lambda items: items[1:]),
+    (VARIABLES, lambda items: [items[0], *items]),
+    (VARIABLES, [MARKER]),
+    (APPROVED, "[]"),
+    (APPROVED, f"['{MARKER}'] + ['x']"),
+    (APPROVED, None),
+]
+
+
+@pytest.mark.parametrize(
+    ("path", "change"),
+    UNREADABLE,
+    ids=[
+        "no-spec",
+        "no-variables",
+        "no-list",
+        "two-lists",
+        "not-an-object",
+        "empty-list",
+        "expression",
+        "not-text",
+    ],
+)
+def test_keep_live_list_refuses_a_list_that_it_cannot_read(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    path: tuple[str | int, ...],
+    change: Change,
+) -> None:
+    kubectl = world()
+    swap_in(kubectl.pair, path, change)
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert "Repairing a manual change" in result.err
+    assert MARKER not in result.err
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Unable to connect to the server"),
+        done(1, json.dumps(make_pair()["policy"]), "Unable to connect"),
+        done(0, "<html>"),
+    ],
+    ids=["unreachable", "object-with-exit-1", "not-json"],
+)
+def test_keep_live_list_refuses_when_the_read_fails(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, answer: Answer
+) -> None:
+    kubectl = world()
+    kubectl.on(lambda call: answer)
+    result = keep(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert "Repairing a manual change" in result.err
+
+
+# wait-unused
+
+
+def unused(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, kubectl: Kubectl, *extra: str
+) -> Result:
+    """With a final list that lacks OLD, and a live one that ``kubectl`` answers."""
+    final = expect_file(tmp_path, make_pair())
+    return go(
+        capsys,
+        kubectl,
+        *("wait-unused", "--context", CONTEXT, "--release", RELEASE),
+        *("--final", final, *extra),
+    )
+
+
+def wide_world(**objects: list[dict[str, Any]]) -> Kubectl:
+    kubectl = world(objects={"platform": [], **objects})
+    kubectl.set_policy(sorted([*IMAGES, OLD]))
+    return kubectl
+
+
+def pod(image: str, phase: str = "Running", **spec: Any) -> dict[str, Any]:
+    return {
+        "kind": "Pod",
+        "metadata": {"name": "db-0"},
+        "spec": {**runs(image), **spec},
+        "status": {"phase": phase},
+    }
+
+
+def reads(kubectl: Kubectl) -> list[str]:
+    return [
+        call.arguments[3] for call in kubectl.calls if call.arguments[1] == USER_KINDS
+    ]
+
+
+def test_wait_unused_reads_no_workload_when_the_final_list_drops_nothing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = world(objects={"platform": [pod(OLD)]})
+    kubectl.set_policy([API, RELAY])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert len(kubectl.calls) == 1
+    assert kubectl.clock.elapsed == 0
+
+
+def test_wait_unused_passes_when_nothing_names_a_dropped_image(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world(
+        platform=[
+            pod(OLD, "Succeeded"),
+            pod(OLD, "Failed"),
+            pod(RELAY),
+            workload(runs(API)),
+        ]
+    )
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert reads(kubectl) == NAMESPACES
+    assert kubectl.clock.elapsed == 0
+
+
+USES_OLD: dict[str, tuple[dict[str, Any], str]] = {
+    "running-pod": (pod(OLD), "Pod db-0"),
+    "pending-pod": (pod(OLD, "Pending"), "Pod db-0"),
+    "unknown-pod": (pod(OLD, "Unknown"), "Pod db-0"),
+    "pod-without-a-status": (
+        {key: value for key, value in pod(OLD).items() if key != "status"},
+        "Pod db-0",
+    ),
+    "init-container": (
+        pod(RELAY, initContainers=[{"name": "i", "image": OLD}]),
+        "Pod db-0",
+    ),
+    "tag-and-digest": (pod(OLD.replace("@", ":1.0.0@")), "Pod db-0"),
+    "deployment": (workload(runs(OLD)), "Deployment x"),
+    "stateful-set": (workload(runs(OLD), "StatefulSet"), "StatefulSet x"),
+    "daemon-set": (workload(runs(OLD), "DaemonSet"), "DaemonSet x"),
+    "job": (workload(runs(OLD), "Job"), "Job x"),
+    "retrying-job": (
+        {
+            **workload(runs(OLD), "Job"),
+            "status": {
+                "failed": 1,
+                "conditions": [{"type": "Failed", "status": "False"}],
+            },
+        },
+        "Job x",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", USES_OLD)
+def test_wait_unused_names_what_still_uses_a_dropped_image(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, case: str
+) -> None:
+    user, name = USES_OLD[case]
+    kubectl = wide_world(**{"ate-system": [user]})
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert result.out == ""
+    assert f"{name} in namespace ate-system uses {OLD}" in result.err
+    assert "IMAGE_POLICY_VALUES" in result.err
+    assert 600 <= kubectl.clock.elapsed < 610
+
+
+def test_wait_unused_stops_at_once_at_a_cron_job(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    nightly = {
+        "kind": "CronJob",
+        "metadata": {"name": "nightly"},
+        "spec": {"jobTemplate": {"spec": {"template": {"spec": runs(OLD)}}}},
+    }
+    kubectl = wide_world(platform=[nightly])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert "the next run of a CronJob would be refused" in result.err
+    assert f"CronJob nightly in namespace platform uses {OLD}" in result.err
+    assert kubectl.clock.elapsed == 0
+
+
+@pytest.mark.parametrize("state", ["Complete", "Failed"])
+def test_wait_unused_ignores_a_finished_job(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, state: str
+) -> None:
+    conditions = [{"type": state, "status": "True"}]
+    job = {**workload(runs(OLD), "Job"), "status": {"conditions": conditions}}
+    kubectl = wide_world(platform=[job])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert kubectl.clock.elapsed == 0
+
+
+def test_wait_unused_waits_until_the_last_pod_is_gone(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world(platform=[pod(OLD)])
+
+    def replaced_after_a_minute(call: Call) -> Answer | None:
+        if kubectl.clock.elapsed >= 60:
+            kubectl.objects["platform"] = [pod(RELAY)]
+        return None
+
+    kubectl.on(replaced_after_a_minute)
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert 60 <= kubectl.clock.elapsed < 70
+
+
+ONE_POD = {"kind": "List", "items": [pod(RELAY)]}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        done(1, "", "Unable to connect to the server"),
+        done(1, json.dumps(ONE_POD), "daemonsets.apps is forbidden"),
+        done(0, ""),
+        done(0, "null"),
+        done(0, "{}"),
+        done(0, json.dumps({"items": None})),
+        done(0, json.dumps({"items": ["x"]})),
+        done(0, json.dumps({"items": [{"metadata": {"name": "x"}}]})),
+        done(0, json.dumps({"items": [{"kind": "Pod", "spec": {}}]})),
+    ],
+    ids=[
+        "unreachable",
+        "part-of-the-kinds",
+        "empty",
+        "null",
+        "no-items",
+        "items-null",
+        "item-text",
+        "no-kind",
+        "no-name",
+    ],
+)
+def test_wait_unused_never_takes_a_failed_read_for_unused(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, answer: Answer
+) -> None:
+    kubectl = wide_world()
+    broken = [True]
+    kubectl.on(
+        lambda call: answer if broken[0] and call.arguments[1] == USER_KINDS else None
+    )
+    result = unused(capsys, tmp_path, kubectl, "--timeout", "20")
+    assert result.code == 1
+    assert "after 20 s" in result.err
+    assert kubectl.clock.elapsed >= 20
+
+    def recovers(call: Call) -> Answer | None:
+        broken[0] = kubectl.clock.elapsed < 40
+        return None
+
+    kubectl.hooks.insert(0, recovers)
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+
+
+def test_wait_unused_retries_the_live_list_but_not_one_that_it_cannot_parse(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world()
+    failures = [done(1, "", "etcdserver: request timed out")] * 2
+    kubectl.on(lambda call: failures.pop() if failures else None)
+    assert unused(capsys, tmp_path, kubectl).code == 0
+    assert failures == []
+    kubectl = wide_world()
+    swap_in(kubectl.pair, APPROVED, "[]")
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert "Repairing a manual change" in result.err
+    assert kubectl.clock.elapsed == 0
+
+
+def test_wait_unused_refuses_a_bad_render_or_timeout_before_any_kubectl_call(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    kubectl = wide_world()
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("kind: x\n")
+    for extra in (("--timeout", "nan"), ("--final", str(bad))):
+        assert unused(capsys, tmp_path, kubectl, *extra).code == 1
+    assert kubectl.calls == []
+
+
+# local-list
+
+
+@pytest.fixture
+def chart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "chart"
+    directory.mkdir()
+    (directory / "values.yaml").write_text(
+        "namespaces: [platform, agent-substrate, agent-workloads, ate-system]\n"
+    )
+    monkeypatch.setattr(image_policy, "CHART", directory)
+    return directory
+
+
+def local_list(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    *extra: str,
+    tag: str = "local",
+) -> Result:
+    stdin_of(monkeypatch, text)
+    argv = [
+        "local-list",
+        f"--tag={tag}",
+        "--platform-namespace",
+        "platform",
+        "--substrate-namespace",
+        "agent-substrate",
+        "--operator-namespace",
+        "platform-operators",
+        *extra,
+    ]
+    code = image_policy.main(argv)
+    captured = capsys.readouterr()
+    return Result(code, captured.out, captured.err)
+
+
+def stream(*documents: dict[str, Any]) -> str:
+    return yaml.safe_dump_all(documents)
+
+
+def test_local_list_prints_the_list_the_namespaces_and_no_previous_images(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chart: Path
+) -> None:
+    result = local_list(
+        capsys, monkeypatch, stream(*render_of()), "--namespace", "mock-tailnet"
+    )
+    assert result.code == 0, result.err
+    values = yaml.safe_load(result.out)
+    names = sorted({definition["name"] for definition in images.image_definitions()})
+    assert list(values) == ["firstPartyImages", "namespaces", "previousImages"]
+    # A caller's file comes earlier, so it cannot set them.
+    assert values["previousImages"] == []
+    assert values["firstPartyImages"] == [
+        f"ghcr.io/agent-director/{name}:local" for name in names
+    ]
+    assert values["namespaces"] == sorted(
+        [*DEFAULTS, "platform-operators", "mock-tailnet"]
+    )
+
+
+def test_local_list_lists_every_image_with_a_release_tag(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chart: Path
+) -> None:
+    result = local_list(capsys, monkeypatch, stream(*render_of()), tag="1.2.3")
+    assert result.code == 0, result.err
+    assert all(
+        image.endswith(":1.2.3")
+        for image in yaml.safe_load(result.out)["firstPartyImages"]
+    )
+
+
+@pytest.mark.parametrize("tag", ["", "a b", "v1\n", "-x", "x@sha256:" + "a" * 64])
+def test_local_list_refuses_a_bad_tag(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    chart: Path,
+    tag: str,
+) -> None:
+    result = local_list(capsys, monkeypatch, stream(*render_of()), tag=tag)
+    assert result.code == 1
+    assert result.out == ""
+    assert "tag" in result.err
+
+
+def test_local_list_quotes_every_string_so_that_no_reader_turns_it_into_a_value(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chart: Path
+) -> None:
+    names = ["null", "true", "123", "1e3", "on", "y", "0x1f", "1-2"]
+    extra = [argument for name in names for argument in ("--namespace", name)]
+    result = local_list(capsys, monkeypatch, stream(*render_of()), *extra)
+    assert result.code == 0, result.err
+    assert set(names) <= set(yaml.safe_load(result.out)["namespaces"])
+    assert all(
+        isinstance(name, str) for name in yaml.safe_load(result.out)["namespaces"]
+    )
+    # A YAML 1.2 reader takes a bare 1e3 for a number, which PyYAML does not.
+    assert all(f'"{name}"' in result.out for name in names)
+
+
+@pytest.mark.parametrize(
+    ("text", "fragment"),
+    [
+        ("", "empty"),
+        ("# nothing\n", "empty"),
+        ("a: [unclosed\n", "not valid YAML"),
+        ("- a\n- b\n", "document 1"),
+        ("kind: Namespace\nmetadata: {name: x}\n---\n- a\n", "document 2"),
+        ("kind: Namespace\nmetadata: {name: x}\n---\n", "document 2"),
+        (
+            "kind: Deployment\nmetadata: {name: x, namespace: platform}\n",
+            "no Namespace object",
+        ),
+        ("kind: Namespace\nmetadata: {}\n", "no name"),
+        ("kind: Namespace\nmetadata: x\n", "no metadata"),
+    ],
+    ids=[
+        "empty",
+        "comment",
+        "bad-yaml",
+        "list",
+        "second-document",
+        "empty-document",
+        "no-namespace-object",
+        "no-name",
+        "no-metadata",
+    ],
+)
+def test_local_list_refuses_a_stream_it_cannot_use(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    chart: Path,
+    text: str,
+    fragment: str,
+) -> None:
+    result = local_list(capsys, monkeypatch, text)
+    assert result.code == 1
+    assert result.out == ""
+    assert fragment in result.err
+
+
+def test_local_list_refuses_when_images_py_finds_no_image(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    chart: Path,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(image_policy, "ROOT", tmp_path)
+    result = local_list(capsys, monkeypatch, stream(*render_of()))
+    assert result.code == 1
+    assert "images.py" in result.err
+
+
+def test_local_list_refuses_a_chart_without_namespaces(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chart: Path
+) -> None:
+    (chart / "values.yaml").write_text("other: 1\n")
+    result = local_list(capsys, monkeypatch, stream(*render_of()))
+    assert result.code == 1
+    assert "namespaces" in result.err
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--platform-namespace",
+        "--substrate-namespace",
+        "--operator-namespace",
+        "--namespace",
+    ],
+)
+@pytest.mark.parametrize("name", ["Bad_Name", "", "-a", "a" * 64])
+def test_local_list_refuses_an_invalid_namespace_in_every_option(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    chart: Path,
+    option: str,
+    name: str,
+) -> None:
+    # The last use of an option counts.
+    result = local_list(capsys, monkeypatch, stream(*render_of()), f"{option}={name}")
+    assert result.code == 1
+    assert result.out == ""
+    assert f"{name!r} is not a namespace name" in result.err
+
+
+# A malformed render holds Secrets and is never quoted
+
+SECRET = {
+    "apiVersion": "v1",
+    "kind": "Secret",
+    "metadata": {"name": "keys", "namespace": "platform"},
+    "stringData": {"key": MARKER},
+}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        yaml.safe_dump(SECRET) + f"---\napiVersion: v1\nstringData: {{key: {MARKER}\n",
+        yaml.safe_dump(SECRET) + f"---\n- {MARKER}\n",
+        yaml.safe_dump(SECRET) + f"---\nkey: [{MARKER}\n\t{MARKER}: x\n",
+        yaml.safe_dump(
+            {**SECRET, "metadata": {"name": "keys", "namespace": f"Bad-{MARKER}"}}
+        ),
+        yaml.safe_dump(
+            {
+                **SECRET,
+                "kind": f"Secret {MARKER}",
+                "metadata": {"name": "k", "namespace": MARKER},
+            }
+        ),
+        yaml.safe_dump(
+            {**SECRET, "metadata": {"name": MARKER, "namespace": "platform"}}
+        ),
+        yaml.safe_dump({**SECRET, "metadata": {"name": "k", "namespace": EXCLUDED}}),
+        yaml.safe_dump(SECRET),
+        yaml.safe_dump({"kind": "List", "items": [SECRET, MARKER]}),
+        yaml.safe_dump({"kind": "Namespace", "metadata": {"name": f"Bad-{MARKER}"}}),
+        yaml.safe_dump({"kind": "SecretList", "items": [SECRET]}),
+        f"a: !!bool {MARKER}\n",
+    ],
+    ids=[
+        "unclosed-flow",
+        "not-a-mapping",
+        "tab",
+        "invalid-namespace",
+        "odd-kind",
+        "odd-name",
+        "excluded",
+        "no-namespace-object",
+        "list-item",
+        "invalid-namespace-name",
+        "secret-list",
+        "odd-tag",
+    ],
+)
+def test_a_malformed_render_never_reaches_the_output(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    chart: Path,
+    text: str,
+) -> None:
+    result = local_list(capsys, monkeypatch, text)
+    assert result.code == 1
+    assert MARKER not in result.out
+    assert MARKER not in result.err
+    kubectl = world()
+    stdin_of(monkeypatch, text)
+    result = go(
+        capsys, kubectl, "check-upgrade", "--context", CONTEXT, "--release", RELEASE
+    )
+    assert result.code == 1
+    assert MARKER not in result.out
+    assert MARKER not in result.err
+
+
+# Usage
+
+
+def test_a_command_is_required() -> None:
+    with pytest.raises(SystemExit) as stop:
+        image_policy.main([])
+    assert stop.value.code == 2
+
+
+def test_the_default_timeout_is_300_seconds() -> None:
+    args = image_policy.build_parser().parse_args(waiting())
+    assert args.timeout == 300.0
+    assert args.all is False
+    assert args.allow_report is False
+    assert args.require == []
+
+
+# The chart and the script agree
+
+CHART_DIRECTORY = image_policy.CHART
+KIND_VALUES = CHART_DIRECTORY / "values-kind.yaml"
+
+
+def chart_pair(
+    *arguments: str | Path, release: str = RELEASE
+) -> tuple[Pair, dict[str, Any]]:
+    """The policy and binding that the real chart renders, and the policy's annotations.
+
+    The test list comes first, so that a file with a list replaces it.
+    """
+    result = subprocess.run(
+        [
+            *("helm", "template", release, str(CHART_DIRECTORY)),
+            *("--namespace", "image-policy"),
+            *("-f", str(CHART_DIRECTORY / "ci/test-images-values.yaml")),
+            *map(str, arguments),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    documents = [item for item in yaml.safe_load_all(result.stdout) if item]
+    policy, binding = image_policy.rendered_pair(documents, release)
+    return {"policy": policy, "binding": binding}, policy["metadata"]["annotations"]
+
+
+def generated_values(
+    tmp_path: Path,
+    tag: str = "ci",
+    namespaces: Sequence[str] = ("platform", "agent-substrate"),
+) -> Path:
+    path = tmp_path / "generated.yaml"
+    path.write_text(
+        json.dumps(
+            {
+                "firstPartyImages": [
+                    f"ghcr.io/agent-director/{name}:{tag}"
+                    for name in ("relay", "unified-api")
+                ],
+                "namespaces": list(namespaces),
+                "previousImages": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+ChartCase = Callable[[Path], list[str | Path]]
+
+
+def default_values(tmp_path: Path) -> list[str | Path]:
+    return []
+
+
+def kind_values(tmp_path: Path) -> list[str | Path]:
+    return ["-f", KIND_VALUES]
+
+
+def kind_values_with_a_list(tmp_path: Path) -> list[str | Path]:
+    return ["-f", KIND_VALUES, "-f", generated_values(tmp_path)]
+
+
+def kind_values_with_a_release_tag(tmp_path: Path) -> list[str | Path]:
+    return ["-f", KIND_VALUES, "-f", generated_values(tmp_path, "1.2.3")]
+
+
+CHART_CASES: dict[str, ChartCase] = {
+    "default": default_values,
+    "kind": kind_values,
+    "kind with a list": kind_values_with_a_list,
+    "kind with a release tag": kind_values_with_a_release_tag,
+}
+
+
+@pytest.fixture(params=sorted(CHART_CASES))
+def chart_case(request: pytest.FixtureRequest, tmp_path: Path) -> list[str | Path]:
+    return CHART_CASES[request.param](tmp_path)
+
+
+@pytest.mark.parametrize(
+    "release", ["image-policy", "x", "a" * 53, "a" * 46 + "-b" * 3 + "c", "a-b" * 17]
+)
+def test_the_chart_and_the_script_give_the_same_names(release: str) -> None:
+    pair, _ = chart_pair(release=release)
+    name = image_policy.policy_name(release)
+    assert pair["policy"]["metadata"]["name"] == name
+    assert pair["binding"]["metadata"]["name"] == name
+    assert pair["binding"]["spec"]["policyName"] == name
+    assert len(name) <= 63
+
+
+def test_the_chart_and_the_script_give_the_same_revision(
+    chart_case: list[str | Path],
+) -> None:
+    pair, annotations = chart_pair(*chart_case)
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    revision = image_policy.list_revision(policy.approved)
+    assert annotations["agent-director.io/image-list-revision"] == revision
+    assert policy.revision == revision
+    assert list(policy.approved) == sorted(set(policy.approved))
+    (message,) = [
+        item["messageExpression"]
+        for item in pair["policy"]["spec"]["validations"]
+        if "messageExpression" in item
+    ]
+    assert image_policy.squeeze(message) == image_policy.message_expression(revision)
+
+
+def test_the_script_reads_the_policy_of_the_chart(chart_case: list[str | Path]) -> None:
+    pair, _ = chart_pair(*chart_case)
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    assert policy.enforcing
+    assert policy.name == image_policy.policy_name(RELEASE)
+    binding = pair["binding"]["spec"]["matchResources"]["namespaceSelector"]
+    assert list(policy.namespaces) == binding["matchExpressions"][0]["values"]
+    kubectl = world(pair=pair)
+    assert image_policy.read_policy(Cluster(CONTEXT, None, kubectl), RELEASE) == policy
+
+
+def test_the_script_reads_the_report_mode_of_the_chart(tmp_path: Path) -> None:
+    pair, _ = chart_pair(
+        *("-f", KIND_VALUES, "-f", generated_values(tmp_path)),
+        *("--set", "enforcement.mode=report", "--set-string", "enforcement.reason=why"),
+    )
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    assert not policy.enforcing
+    assert pair["binding"]["spec"]["validationActions"] == ["Warn", "Audit"]
+
+
+def test_the_script_names_the_refusal_that_the_chart_gives(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """The fake API server denies as the chart's message says; the proof accepts only that text."""
+    pair, _ = chart_pair("-f", KIND_VALUES, "-f", generated_values(tmp_path))
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    kubectl = world(
+        pair=pair, images=list(policy.approved), existing=set(policy.namespaces)
+    )
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert f"list revision {policy.revision}" in result.out
+    for namespace in policy.namespaces:
+        assert f"namespace {namespace}: refused {PROBE}" in result.out
+
+
+def test_a_rendered_policy_passes_the_check_of_an_upgrade_and_report_mode_does_not(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    arguments = ["-f", KIND_VALUES, "-f", generated_values(tmp_path)]
+    report = [
+        "--set",
+        "enforcement.mode=report",
+        "--set-string",
+        "enforcement.reason=why",
+    ]
+    cases: list[tuple[list[str], int]] = [([], 0), (report, 1)]
+    for extra, code in cases:
+        pair, _ = chart_pair(*arguments, *extra)
+        stdin_of(monkeypatch, render(pair, image="ghcr.io/agent-director/relay:ci"))
+        kubectl = world(pair={"policy": pair["policy"], "binding": None})
+        result = go(
+            capsys, kubectl, "check-upgrade", "--context", CONTEXT, "--release", RELEASE
+        )
+        assert result.code == code, result.err
+
+
+def test_the_generated_file_gives_the_chart_its_list_and_its_namespaces(
+    tmp_path: Path,
+) -> None:
+    generated = generated_values(tmp_path, "1.2.3", ["platform-unit", "substrate-unit"])
+    pair, _ = chart_pair("-f", KIND_VALUES, "-f", generated)
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    assert "ghcr.io/agent-director/relay:1.2.3" in policy.approved
+    assert list(policy.namespaces) == ["platform-unit", "substrate-unit"]
+
+
+def test_the_kept_list_approves_the_images_of_both_versions(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    old, _ = chart_pair("-f", KIND_VALUES, "-f", generated_values(tmp_path, "1"))
+    final = generated_values(tmp_path, "2")
+    result = go(
+        capsys,
+        world(pair=old),
+        *("keep-live-list", "--context", CONTEXT, "--release", RELEASE),
+        *("--values", str(final)),
+    )
+    assert result.code == 0, result.err
+    wide = tmp_path / "wide.json"
+    wide.write_text(result.out)
+    lists = {}
+    for name, path in (("final", final), ("wide", wide)):
+        pair, _ = chart_pair("-f", KIND_VALUES, "-f", path)
+        lists[name] = set(parse(pair).approved)
+    assert lists["wide"] == lists["final"] | set(parse(old).approved)
+    assert "ghcr.io/agent-director/relay:1" in lists["wide"] - lists["final"]
+
+
+def test_a_caller_file_before_the_generated_file_cannot_replace_the_list_or_namespaces(
+    tmp_path: Path,
+) -> None:
+    caller = tmp_path / "caller.yaml"
+    caller.write_text(
+        'firstPartyImages: ["ghcr.io/agent-director/evil:x"]\nnamespaces: [elsewhere]\n'
+    )
+    generated = generated_values(tmp_path)
+    pair, _ = chart_pair("-f", caller, "-f", KIND_VALUES, "-f", generated)
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    assert "ghcr.io/agent-director/evil:x" not in policy.approved
+    assert "elsewhere" not in policy.namespaces
+    # In the other order the caller would replace both, which is why the order is fixed.
+    pair, _ = chart_pair("-f", KIND_VALUES, "-f", generated, "-f", caller)
+    policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
+    assert "ghcr.io/agent-director/evil:x" in policy.approved
+    assert list(policy.namespaces) == ["elsewhere"]
