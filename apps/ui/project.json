@@ -8,7 +8,12 @@
   "targets": {
     "lint": {
       "command": "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts tools/contracts-codegen/generate.mjs",
-      "inputs": ["default", "nodeWorkspace"]
+      "inputs": [
+        "default",
+        "{workspaceRoot}/tools/contracts-codegen/generate.mjs",
+        "{workspaceRoot}/mise.toml",
+        "{workspaceRoot}/mise.lock"
+      ]
     },
     "typecheck": {
       "command": "mise exec -- pnpm --filter platform-ui run typecheck",

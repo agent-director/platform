@@ -80,7 +80,7 @@ function renderRoutes(document) {
 	const ids = entries.map(([id]) => `\n  | ${JSON.stringify(id)}`);
 	const table = entries.map(([id, route]) => [id, json(route, "  ")]);
 	return `${HEADER}//
-// What the OpenAPI document says about each route and the generated types leave out.
+// The routes of the OpenAPI document as data, with what the generated types leave out.
 // \`permissions\` are alternatives: holding any one of them gives access to the route.
 // The list is empty for a route with the auth "public", which needs none.
 // \`constraints\` are further conditions that the handler enforces.
