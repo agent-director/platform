@@ -3171,17 +3171,32 @@ def test_status_marks_an_overdue_emergency_image(
     assert ("PROBLEM: OVERDUE" in result.out) == (code == 1)
 
 
-@pytest.mark.parametrize("record", [None, "x", "1", "{}", "[1]", '[{"image": "a"}]'])
-def test_an_unknown_record_of_emergency_images_is_a_problem(
-    capsys: pytest.CaptureFixture[str], record: str | None
+UNREADABLE_RECORDS = {
+    "emergency-images": [None, "x", "1", "{}", "[1]", '[{"image": "a"}]'],
+    "previous-images": [None, "", "x"],
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "record"),
+    [
+        (key, record)
+        for key, records in UNREADABLE_RECORDS.items()
+        for record in records
+    ],
+)
+def test_a_record_that_is_missing_or_unreadable_is_a_problem(
+    capsys: pytest.CaptureFixture[str], key: str, record: str | None
 ) -> None:
     live = Live()
-    del live.annotations[f"{RECORD}image-policy-emergency-images"]
+    del live.annotations[f"{RECORD}image-policy-{key}"]
     if record is not None:
-        live.note(emergency_images=record)
+        live.annotations[f"{RECORD}image-policy-{key}"] = record
     result = status(capsys, live)
     assert result.code == 1
-    assert "emergency images" in result.out
+    (problem,) = [line for line in result.out.splitlines() if "PROBLEM" in line]
+    assert ("emergency images" in problem) == (key == "emergency-images")
+    assert ("images of earlier versions" in problem) == (key == "previous-images")
 
 
 def test_an_emergency_image_that_the_list_lacks_is_a_problem(
@@ -3192,19 +3207,6 @@ def test_an_emergency_image_that_the_list_lacks_is_a_problem(
     result = status(capsys, live)
     assert result.code == 1
     assert f"the list lacks the emergency image {OLD}" in result.out
-
-
-@pytest.mark.parametrize("record", [None, "", "x"])
-def test_an_unknown_number_of_earlier_images_is_a_problem(
-    capsys: pytest.CaptureFixture[str], record: str | None
-) -> None:
-    live = Live()
-    del live.annotations[f"{RECORD}image-policy-previous-images"]
-    if record is not None:
-        live.note(previous_images=record)
-    result = status(capsys, live)
-    assert result.code == 1
-    assert "how many images of earlier versions" in result.out
 
 
 def test_an_unfinished_deploy_is_named_and_is_no_problem(
@@ -3270,7 +3272,12 @@ RECOVERED = {
     "finished-job": owner(
         "Job",
         {"parallelism": 1, "completions": 1},
-        {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
+        {
+            "failed": 7,
+            "conditions": [
+                {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
+            ],
+        },
     ),
     "complete-job": owner(
         "Job",
@@ -3299,15 +3306,16 @@ def test_status_names_an_owner_whose_pod_was_refused(
     ) in result.out
 
 
+@pytest.mark.parametrize("ended", [{}, {"failed": 1}], ids=["no-pod", "evicted-pod"])
 def test_status_names_a_job_that_failed_because_its_pods_were_refused(
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], ended: dict[str, int]
 ) -> None:
     deadline = {
         "type": "Failed",
         "status": "True",
         "reason": "DeadlineExceeded",
     }
-    job = owner("Job", {"completions": 1}, {"conditions": [deadline]})
+    job = owner("Job", {"completions": 1}, {**ended, "conditions": [deadline]})
     result = status(capsys, Live(events=[refusal()], owners=[job]))
     assert result.code == 1
     assert (

@@ -10,6 +10,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -122,10 +123,19 @@ def scratch(
 
 
 def test_the_deployed_policy_is_clean(guard: Guard) -> None:
-    report = image_policy.policy_status(
-        cluster_of(guard.contract), RELEASE, kind=True, today=image_policy.utc_today()
-    )
-    assert report.code == image_policy.CLEAN, "\n".join(report.lines)
+    def status() -> image_policy.Report:
+        return image_policy.policy_status(
+            cluster_of(guard.contract),
+            RELEASE,
+            kind=True,
+            today=image_policy.utc_today(),
+        )
+
+    # A pod of an earlier run on this cluster can still be going away.
+    deadline = time.monotonic() + 60
+    while (report := status()).code != image_policy.CLEAN:
+        assert time.monotonic() < deadline, "\n".join(report.lines)
+        time.sleep(1)
 
 
 def test_an_unlisted_image_is_refused_in_every_covered_namespace(guard: Guard) -> None:
@@ -283,16 +293,21 @@ def test_every_image_that_runs_in_a_covered_namespace_is_admitted(
 
 # Changes of a policy, on a scratch release
 
-EMERGENCY = {
-    "emergencyImages": [
-        {
-            "image": PREVIOUS,
-            "reason": "test of the emergency path",
-            "added": "2026-12-27",
-            "review_by": "2026-12-28",
-        }
-    ]
-}
+
+def emergency(review_in_days: int) -> dict[str, Any]:
+    today = image_policy.utc_today()
+    return {
+        "emergencyImages": [
+            {
+                "image": PREVIOUS,
+                "reason": "test of the emergency path",
+                "added": today.isoformat(),
+                "review_by": (today + timedelta(days=review_in_days)).isoformat(),
+            }
+        ]
+    }
+
+
 REPORT = {"enforcement": {"mode": "report", "reason": "test of the report mode"}}
 
 
@@ -315,13 +330,18 @@ def test_the_emergency_path(scratch: ScratchRelease) -> None:
     strict = guard_of(scratch, scratch.install({}))
     strict.assert_refused(strict.create(strict.pod(PREVIOUS)), PREVIOUS)
 
-    listed = guard_of(scratch, scratch.install(EMERGENCY))
+    listed = guard_of(scratch, scratch.install(emergency(30)))
     assert listed.policy.enforcing
     listed.assert_admitted(listed.create(listed.pod(PREVIOUS)))
     code, lines = lines_of(scratch)
     assert code == image_policy.NEEDS_ATTENTION
     assert "changed by hand" not in lines
-    assert f"emergency image {PREVIOUS}, added 2026-12-27" in lines
+    assert f"\nemergency image {PREVIOUS}, added " in lines
+
+    # An overdue image stays approved, and the status asks for the review.
+    overdue = guard_of(scratch, scratch.install(emergency(-1)))
+    overdue.assert_admitted(overdue.create(overdue.pod(PREVIOUS)))
+    assert f"PROBLEM: OVERDUE emergency image {PREVIOUS}, " in lines_of(scratch)[1]
 
     report = scratch.install(REPORT)
     assert not report.enforcing
@@ -461,7 +481,48 @@ def test_status_names_a_deployment_whose_pods_are_refused_until_it_needs_none(
         *("scale", "deployment/refused", "--replicas=0", "--namespace", scratch.name)
     )
     # The event stays, and does not count any more.
-    until(lambda: blocked.search(lines_of(scratch)[1]) is None, "the recovery")
+    until(lambda: image_policy.NO_REFUSED_POD in lines_of(scratch)[1], "the recovery")
+
+
+def create_rule(scratch: ScratchRelease, kind: str, spec: dict[str, Any]) -> None:
+    rule = {
+        "apiVersion": "v1",
+        "kind": kind,
+        "metadata": {"name": "rule", "namespace": scratch.name},
+        "spec": spec,
+    }
+    scratch.contract.kubectl("create", "--filename", "-", stdin=json.dumps(rule))
+
+
+def test_the_policy_is_proven_where_a_limit_range_asks_for_more_than_the_probe(
+    scratch: ScratchRelease,
+) -> None:
+    limits = [
+        {"type": "Container", "min": {"cpu": "20m", "memory": "32Mi"}},
+        {"type": "Pod", "min": {"cpu": "0.05", "memory": "64Mi"}},
+    ]
+    create_rule(scratch, "LimitRange", {"limits": limits})
+    refused = image_policy.dry_run(
+        scratch.cluster, scratch.name, CURRENT, image_policy.PROBE_RESOURCES
+    )
+    assert "minimum cpu usage per" in refused.stderr
+    assert scratch.install({}).enforcing
+
+
+def test_the_probe_knows_a_quota_that_is_used_up(scratch: ScratchRelease) -> None:
+    policy = scratch.install({})
+    create_rule(scratch, "ResourceQuota", {"hard": {"pods": "0"}})
+
+    def used_up() -> bool:
+        try:
+            image_policy.probe(scratch.cluster, scratch.name, CURRENT)
+        except image_policy.QuotaUsedUp:
+            return True
+        return False
+
+    until(used_up, "the quota")
+    # The policy refuses first, so a full quota does not hide a missing refusal.
+    image_policy.check_unapproved(scratch.cluster, policy, scratch.name)
 
 
 def until(condition: Callable[[], bool], what: str, seconds: float = 60) -> None:

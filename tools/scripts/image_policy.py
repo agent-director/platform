@@ -106,7 +106,7 @@ BINDING_KIND = "ValidatingAdmissionPolicyBinding"
 NAMESPACE_KEY = "kubernetes.io/metadata.name"
 ENFORCING = ("Audit", "Deny")
 REPORTING = ("Audit", "Warn")
-ANNOTATION = "agent-director.io/"
+ANNOTATION_PREFIX = "agent-director.io/"
 REPAIR = "see Repairing a manual change in charts/image-policy/README.md"
 
 # The exit codes of status. Argparse uses 2 for a usage error.
@@ -114,6 +114,7 @@ CLEAN = 0
 NEEDS_ATTENTION = 1
 NOT_ENFORCING = 3
 KIND_ONLY = 4
+NO_REFUSED_POD = "no Deployment, StatefulSet, DaemonSet or Job waits for a refused pod"
 
 
 def squeeze(text: str) -> str:
@@ -1121,6 +1122,24 @@ class Proof:
         return lines
 
 
+@dataclass
+class QuotaPatience:
+    """Ends a wait once a quota has had no room for ``QUOTA_PATIENCE`` seconds without a break."""
+
+    since: float | None = None
+
+    def check(self, error: NotReady | None, started: float, now: float) -> None:
+        """Take the result of a round that began at ``started``."""
+        if not isinstance(error, QuotaUsedUp):
+            self.since = None
+        elif self.since is None:
+            self.since = started
+        elif now - self.since >= QUOTA_PATIENCE:
+            raise ImagePolicyError(
+                f"{error}; it had none for {QUOTA_PATIENCE:.0f} s, so nothing can be proven there"
+            ) from None
+
+
 def wait_active(
     cluster: Cluster,
     release: str,
@@ -1147,7 +1166,7 @@ def wait_active(
     streak = 0
     streak_start = 0.0
     previous: Round | None = None
-    quota_since: float | None = None
+    patience = QuotaPatience()
     last = "no round finished"
     while True:
         started = clock()
@@ -1167,16 +1186,9 @@ def wait_active(
             ) from None
         except NotReady as error:
             streak, previous, last = 0, None, str(error)
-            if not isinstance(error, QuotaUsedUp):
-                quota_since = None
-            elif quota_since is None:
-                quota_since = started
-            elif clock() - quota_since >= QUOTA_PATIENCE:
-                raise ImagePolicyError(
-                    f"{last}; it had none for {QUOTA_PATIENCE:.0f} s, so nothing can be proven there"
-                ) from None
+            patience.check(error, started, clock())
         else:
-            quota_since = None
+            patience.check(None, started, clock())
             if seen != previous:
                 streak, streak_start, previous = 0, started, seen
             streak += 1
@@ -1512,15 +1524,44 @@ def missing_pods(owner: Manifest) -> int:
     return wanted - status.get("active", 0)
 
 
-def failed_without_a_pod(owner: Manifest) -> bool:
-    """Whether this is a Job that has failed and never had a pod that ended."""
+def failed_without_its_pods(owner: Manifest) -> bool:
+    """Whether this is a Job that failed because it could not get its pods: no pod of it ever
+    ended, or it ran out of time."""
     status = owner.get("status") or {}
-    return (
-        finished(owner)
-        and not status.get("completionTime")
-        and not status.get("failed")
-        and not status.get("succeeded")
+    failures = [
+        condition
+        for condition in status.get("conditions") or []
+        if condition.get("type") == "Failed" and condition.get("status") == "True"
+    ]
+    return owner.get("kind") == "Job" and any(
+        condition.get("reason") == "DeadlineExceeded"
+        or not (status.get("failed") or status.get("succeeded"))
+        for condition in failures
     )
+
+
+def refusals_by_owner(cluster: Cluster, name: str) -> dict[str, str]:
+    """Why the policy refused a pod, by the uid of the owner that wanted to create it.
+
+    Only the newest event of an owner says why it lacks a pod now.
+    """
+    events = read_items(
+        cluster,
+        "the events",
+        "events",
+        "--all-namespaces",
+        "--field-selector",
+        "reason=FailedCreate",
+    )
+    refusals: dict[str, str] = {}
+    for event in sorted(events, key=event_time):
+        uid = str((event.get("involvedObject") or {}).get("uid"))
+        refusals.pop(uid, None)
+        message = squeeze(str(event.get("message")))
+        _, refused, reason = message.partition(denied_by(name))
+        if refused:
+            refusals[uid] = reason[:DETAIL_LIMIT]
+    return refusals
 
 
 def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
@@ -1528,75 +1569,52 @@ def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
 
     An event outlives its cause, so it counts only while its owner still lacks a pod.
     """
-    refusals: dict[str, str] = {}
-    events = read_items(
-        cluster,
-        "the events",
-        *("events", "--all-namespaces", "--field-selector", "reason=FailedCreate"),
+    refusals = refusals_by_owner(cluster, name)
+    owners = (
+        read_items(cluster, "the owners of pods", POD_OWNERS, "--all-namespaces")
+        if refusals
+        else []
     )
-    for event in sorted(events, key=event_time):
-        uid = str((event.get("involvedObject") or {}).get("uid"))
-        # Only the newest event of an owner says why it lacks a pod now.
-        refusals.pop(uid, None)
-        _, refused, reason = squeeze(str(event.get("message"))).partition(
-            denied_by(name)
+    blocked = False
+    for owner in owners:
+        metadata = owner.get("metadata") or {}
+        reason = refusals.get(str(metadata.get("uid")))
+        if reason is None:
+            continue
+        if failed_without_its_pods(owner):
+            state = "has failed"
+        elif (missing := missing_pods(owner)) > 0:
+            state = f"lacks {missing} pods"
+        else:
+            continue
+        blocked = True
+        parents = "".join(
+            f" of {parent.get('kind')} {parent.get('name')}"
+            for parent in metadata.get("ownerReferences") or []
         )
-        if refused:
-            refusals[uid] = reason[:DETAIL_LIMIT]
-    blocked = 0
-    if refusals:
-        for owner in read_items(
-            cluster, "the owners of pods", POD_OWNERS, "--all-namespaces"
-        ):
-            metadata = owner.get("metadata") or {}
-            reason = refusals.get(str(metadata.get("uid")))
-            if reason is None:
-                continue
-            missing = missing_pods(owner)
-            failed = failed_without_a_pod(owner)
-            if missing <= 0 and not failed:
-                continue
-            state = "has failed" if failed else f"lacks {missing} pods"
-            blocked += 1
-            parents = "".join(
-                f" of {parent.get('kind')} {parent.get('name')}"
-                for parent in metadata.get("ownerReferences") or []
-            )
-            report.problem(
-                f"{owner.get('kind')} {metadata.get('name')}{parents} in namespace "
-                f"{metadata.get('namespace')} {state}, because the policy refused its pods: "
-                f"{reason}"
-            )
+        report.problem(
+            f"{owner.get('kind')} {metadata.get('name')}{parents} in namespace "
+            f"{metadata.get('namespace')} {state}, because the policy refused its pods: {reason}"
+        )
     if not blocked:
-        report.say(
-            "no Deployment, StatefulSet, DaemonSet or Job waits for a refused pod"
-        )
+        report.say(NO_REFUSED_POD)
 
 
-def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) -> Report:
-    """Whether the live policy enforces, and everything about it that needs attention.
-
-    The mode is what the binding does and not what an annotation says. A policy that was changed
-    by hand is reported, and what can still be read of it is used. A part that cannot be read
-    counts as a problem.
-    """
-    report = Report()
-    name = policy_name(release)
-    policy = cluster.find_object("validatingadmissionpolicy", name)
-    binding = cluster.find_object("validatingadmissionpolicybinding", name)
-    if policy is None or binding is None:
-        missing = "policy" if policy is None else "binding"
-        report.say(f"NOT ENFORCING: the {missing} {name} does not exist")
-        return report
-
+def annotation_of(policy: Mapping[str, Any], key: str) -> str | None:
+    """What the chart recorded under this key, None when it is missing."""
     annotations = (policy.get("metadata") or {}).get("annotations") or {}
+    value = annotations.get(f"{ANNOTATION_PREFIX}{key}")
+    return value if isinstance(value, str) else None
 
-    def annotation(key: str) -> str | None:
-        value = annotations.get(f"{ANNOTATION}{key}")
-        return value if isinstance(value, str) else None
 
-    actions = sorted_texts((binding.get("spec") or {}).get("validationActions")) or []
-    bound = (binding.get("spec") or {}).get("policyName") == name
+def report_mode(
+    report: Report, policy: Manifest, binding: Manifest, release: str
+) -> None:
+    """Whether the policy enforces. The binding decides that, not what an annotation says."""
+    name = policy_name(release)
+    spec = binding.get("spec") or {}
+    actions = sorted_texts(spec.get("validationActions")) or []
+    bound = spec.get("policyName") == name
     report.enforcing = bound and "Deny" in actions
     changed: PolicyMismatch | None = None
     try:
@@ -1612,31 +1630,34 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     else:
         mode = "NOT ENFORCING, the binding belongs to another policy"
     report.say(f"{name}: {mode} [{', '.join(actions)}]")
-    if reason := annotation("image-policy-reason"):
+    if reason := annotation_of(policy, "image-policy-reason"):
         report.say(f"reason: {json.dumps(reason)}")
-
     if changed:
         report.problem(f"changed by hand: {changed}; {REPAIR}")
-    recorded_mode = annotation("image-policy-mode")
-    if recorded_mode != ("enforce" if report.enforcing else "report"):
+    recorded = annotation_of(policy, "image-policy-mode")
+    if recorded != ("enforce" if report.enforcing else "report"):
         report.problem(
-            f"changed by hand: the policy says that its mode is {recorded_mode}, and the binding "
+            f"changed by hand: the policy says that its mode is {recorded}, and the binding "
             f"does something else; {REPAIR}"
         )
 
+
+def report_list(report: Report, policy: Manifest) -> list[str] | None:
+    """The approved list, None when it cannot be read."""
     approved: list[str] | None = None
     try:
         approved = approved_images(policy)
+    except PolicyMismatch as error:
+        report.problem(f"the approved images cannot be read: {error}")
+    else:
         revision = list_revision(approved)
         report.say(f"list revision {revision}, {len(approved)} approved images")
-        if annotation("image-list-revision") != revision:
+        if annotation_of(policy, "image-list-revision") != revision:
             report.problem(
                 "changed by hand: the list is not the one whose revision the policy records; "
                 f"{REPAIR}"
             )
-    except PolicyMismatch as error:
-        report.problem(f"the approved images cannot be read: {error}")
-    earlier = annotation("image-policy-previous-images")
+    earlier = annotation_of(policy, "image-policy-previous-images")
     if earlier is None or not earlier.isdecimal():
         report.problem(
             "the policy does not say how many images of earlier versions it approves: it was "
@@ -1647,40 +1668,62 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
             f"unfinished deploy: {earlier} images of earlier versions are still approved; run "
             "the deploy again to finish it"
         )
+    return approved
 
-    switches = [
-        switch
-        for switch, on in (
-            (
-                "allowTagReferences",
-                annotation("image-policy-allows-tags") == "true"
-                or any(is_tag_reference(image) for image in approved or ()),
-            ),
-            (
-                "includeTestImages",
-                annotation("image-policy-includes-test-images") == "true",
-            ),
-        )
-        if on
-    ]
+
+def report_switches(
+    report: Report, policy: Manifest, approved: Iterable[str], *, kind: bool
+) -> None:
+    """The switches that only a kind cluster may have."""
+    switches: list[str] = []
+    if annotation_of(policy, "image-policy-allows-tags") == "true" or any(
+        is_tag_reference(image) for image in approved
+    ):
+        switches.append("allowTagReferences")
+    if annotation_of(policy, "image-policy-includes-test-images") == "true":
+        switches.append("includeTestImages")
     report.kind_only = bool(switches) and not kind
     if switches:
         hint = "" if kind else ", which only a kind cluster may have"
         report.say(f"kind-only switches that are on: {', '.join(switches)}{hint}")
 
-    report_emergency_images(
-        report, annotation("image-policy-emergency-images"), approved, today
-    )
+
+def report_namespaces(
+    report: Report, policy: Manifest, binding: Manifest
+) -> tuple[str, ...]:
+    """The namespaces that the binding covers."""
+    covered = covered_namespaces(binding)
+    report.say(f"covered namespaces: {', '.join(sorted(covered))}")
+    recorded = annotation_of(policy, "image-policy-namespaces")
+    if recorded != json.dumps(sorted(covered), separators=(",", ":")):
+        report.problem(
+            "the covered namespaces are not the ones that the policy records: it was changed "
+            f"by hand or comes from an older chart; {REPAIR}"
+        )
+    return covered
+
+
+def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) -> Report:
+    """Whether the live policy enforces, and everything about it that needs attention.
+
+    A policy that was changed by hand is reported, and what can still be read of it is used. A
+    part that cannot be read counts as a problem.
+    """
+    report = Report()
+    name = policy_name(release)
+    policy = cluster.find_object("validatingadmissionpolicy", name)
+    binding = cluster.find_object("validatingadmissionpolicybinding", name)
+    if policy is None or binding is None:
+        missing = "policy" if policy is None else "binding"
+        report.say(f"NOT ENFORCING: the {missing} {name} does not exist")
+        return report
+    report_mode(report, policy, binding, release)
+    approved = report_list(report, policy)
+    report_switches(report, policy, approved or (), kind=kind)
+    emergency = annotation_of(policy, "image-policy-emergency-images")
+    report_emergency_images(report, emergency, approved, today)
     try:
-        covered = covered_namespaces(binding)
-        report.say(f"covered namespaces: {', '.join(sorted(covered))}")
-        if annotation("image-policy-namespaces") != json.dumps(
-            sorted(covered), separators=(",", ":")
-        ):
-            report.problem(
-                "the covered namespaces are not the ones that the policy records: it was changed "
-                f"by hand or comes from an older chart; {REPAIR}"
-            )
+        covered = report_namespaces(report, policy, binding)
         report_pods(report, cluster, covered, approved)
     except ImagePolicyError as error:
         report.problem(f"the pods were not checked: {error}")

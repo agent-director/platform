@@ -2299,9 +2299,21 @@ def test_make_pytest_integration_uses_the_base_directory_of_the_script() -> None
     ) in makefile
 
 
-def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> None:
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("mock-tailnet-down", f"{MOCK_COMMAND} down --context"),
+        (
+            "image-policy-status",
+            "uv run --locked python tools/scripts/image_policy.py status --kind --context",
+        ),
+    ],
+)
+def test_a_make_target_checks_the_cluster_and_uses_its_kubeconfig(
+    target: str, command: str
+) -> None:
     result = subprocess.run(
-        ["make", "--dry-run", "mock-tailnet-down", "CLUSTER_NAME=owned-unit"],
+        ["make", "--dry-run", target, "CLUSTER_NAME=owned-unit"],
         cwd=REPO_ROOT,
         env={
             key: value
@@ -2314,7 +2326,7 @@ def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> 
     )
     assert result.stdout.splitlines() == [
         "./tools/scripts/deploy.sh check-cluster",
-        f'mise exec -- {MOCK_COMMAND} down --context "kind-owned-unit"',
+        f'mise exec -- {command} "kind-owned-unit"',
     ]
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert re.search(r"(?m)^export .*\bMOCK_TAILNET\b", makefile)
@@ -3101,7 +3113,10 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     assert "the fake policy is not active" in result.stderr
     assert "image policy is not active" in result.stderr
     assert started_workloads(harness) == []
-    assert harness.commands[-1].startswith(POLICY_WAIT)
+    # Only the reads that explain the failure come after the wait.
+    after = harness.commands[harness.commands.index(" ".join(waits(harness)[0])) + 1 :]
+    assert after[0] == status_reads(harness)[0]
+    assert [line for line in after[1:] if " get events " not in line] == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
     assert "Deployed" not in result.stdout
@@ -3162,7 +3177,8 @@ def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
     assert result.returncode == 56
     assert started_workloads(harness) == []
     assert not policy_lines(harness, POLICY_WAIT)
-    assert status_reads(harness) == []
+    # The status names a manual change, which is what makes such an upgrade fail.
+    assert len(status_reads(harness)) == 1
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 

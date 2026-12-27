@@ -149,7 +149,7 @@ deploy:
 
 # Make turns every exit status into 2. Call the script itself to tell report mode from a problem.
 image-policy-status: check-cluster
-	$(RUN) uv run --locked python tools/scripts/image_policy.py status --context "$(KUBE_CONTEXT)" $(if $(CLUSTER_NAME),--kind)
+	$(RUN) uv run --locked python tools/scripts/image_policy.py status $(if $(CLUSTER_NAME),--kind) --context "$(KUBE_CONTEXT)"
 
 mock-tailnet-down: check-cluster
 	$(RUN) uv run --locked python tools/scripts/mock_tailnet.py down --context "$(KUBE_CONTEXT)"

@@ -56,8 +56,8 @@ CONTRACT=
 SUBSTRATE_HELM_ARGS=()
 # Armed immediately before the platform helm upgrade and cleared when the normal flow reaches the substrate step.
 SUBSTRATE_CATCHUP_ARMED=false
-# True once the first wait has passed: from then on the policy can refuse a pod of this deploy.
-IMAGE_POLICY_PROVEN=false
+# True once this deploy starts to install the policy: from then on its status can explain a failure.
+IMAGE_POLICY_STARTED=false
 # What a deploy that stops now leaves in the live list, when that needs saying.
 IMAGE_POLICY_NOTE=
 remove_private_files() {
@@ -86,7 +86,7 @@ cleanup_private_values() {
 # A pod that the policy refuses never exists, so no list of pods shows the refusal. The status names what waits for one.
 # The events also show a pod that a quota or another rule refused.
 print_image_policy_status() {
-    [[ "$IMAGE_POLICY_PROVEN" == true ]] || return 0
+    [[ "$IMAGE_POLICY_STARTED" == true ]] || return 0
     printf '%s\n' 'The status of the image policy follows; a pod that the policy refused never appears in a list of pods.' >&2
     image_policy_on_cluster status --kind >&2 || true
     printf '%s\n' 'Recent FailedCreate events of all namespaces follow; they also show refusals by a quota or another rule.' >&2
@@ -772,8 +772,8 @@ deploy() {
     prepare_image_policy
     kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
     kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
+    IMAGE_POLICY_STARTED=true
     install_image_policy upgrade --require "$NAMESPACE" --require "$SUBSTRATE_NAMESPACE"
-    IMAGE_POLICY_PROVEN=true
 
     helm_context upgrade --install "${PROVIDER_RELEASE_NAME}-rbac" charts/postgres-operator-rbac \
         --namespace "$PROVIDER_NAMESPACE" --create-namespace \
