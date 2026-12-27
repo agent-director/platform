@@ -1,10 +1,14 @@
 import importlib.metadata
 import os
 import shutil
+import socket
+from collections.abc import Callable
 
 import pytest
 
+from director import main as cli
 from director.main import main
+from git_remote import EXTRA_BLOCKED_ENV, GitError, GitErrorReason, GitResult
 
 
 def test_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
@@ -36,6 +40,116 @@ def test_cli_run(capsys: pytest.CaptureFixture[str]) -> None:
     main(["run", "test_workflow"])
     captured = capsys.readouterr()
     assert "Running workflow: test_workflow" in captured.out
+
+
+REPO = "https://Git.Example.test/o/r/"
+STORED = "https://git.example.test/o/r"
+
+
+@pytest.fixture
+def answer(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Make every host name resolve to one address."""
+    monkeypatch.delenv(EXTRA_BLOCKED_ENV, raising=False)
+
+    def install(address: str) -> None:
+        def lookup(host: str, port: int, **_kwargs: object) -> list[object]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+
+    return install
+
+
+def run_check(
+    capsys: pytest.CaptureFixture[str], *args: str
+) -> tuple[object, str, str]:
+    with pytest.raises(SystemExit) as e:
+        main(["repo", "check", *args])
+    captured = capsys.readouterr()
+    return e.value.code, captured.out, captured.err
+
+
+def test_cli_repo_check_prints_the_stored_form(
+    capsys: pytest.CaptureFixture[str], answer: Callable[[str], None]
+) -> None:
+    answer("140.82.121.4")
+    assert run_check(capsys, REPO) == (0, f"{STORED} ok\n", "")
+
+
+def test_cli_repo_check_refuses_with_the_reason(
+    capsys: pytest.CaptureFixture[str],
+    answer: Callable[[str], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer("10.0.0.1")
+    code, out, err = run_check(capsys, REPO)
+    assert (code, out) == (1, "")
+    assert "(blocked_address)" in err
+    code, out, err = run_check(capsys, "git@git.example.test:o/r")
+    assert (code, out) == (1, "")
+    assert "ssh://git@host/path" in err
+    monkeypatch.setenv(EXTRA_BLOCKED_ENV, "not-a-network")
+    code, out, err = run_check(capsys, REPO)
+    assert (code, out) == (1, "")
+    assert EXTRA_BLOCKED_ENV in err
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            GitResult(0, "ref: refs/heads/trunk\tHEAD\n1111\tHEAD\n", ""),
+            (0, f"{STORED} ok\ndefault branch: trunk\n", ""),
+        ),
+        (GitResult(0, "", ""), (0, f"{STORED} ok\ndefault branch: none\n", "")),
+        (
+            GitResult(0, "ref: refs/heads/\x1b[2J\tHEAD\n", ""),
+            (0, f"{STORED} ok\ndefault branch: none\n", ""),
+        ),
+        (
+            GitResult(128, "", "remote: \x1b[2Jno\nfatal: gone\n"),
+            (1, "", "refused: remote: ?[2Jno fatal: gone\n"),
+        ),
+        (GitResult(3, "", ""), (1, "", "refused: git ended with exit code 3\n")),
+        (GitError(GitErrorReason.TIMEOUT, "too slow"), (1, "", "refused: too slow\n")),
+    ],
+)
+def test_cli_repo_check_connect(
+    capsys: pytest.CaptureFixture[str],
+    answer: Callable[[str], None],
+    monkeypatch: pytest.MonkeyPatch,
+    result: GitResult | GitError,
+    expected: tuple[int, str, str],
+) -> None:
+    def fake_run_git(
+        _pinned: object, git_dir: object, args: list[str], *, timeout_s: float
+    ) -> GitResult:
+        assert (git_dir, args) == (None, ["ls-remote", "--symref", "HEAD"])
+        assert timeout_s > 0
+        if isinstance(result, GitError):
+            raise result
+        return result
+
+    answer("140.82.121.4")
+    monkeypatch.setattr(cli, "run_git", fake_run_git)
+    assert run_check(capsys, "--connect", REPO) == expected
+
+
+def test_cli_repo_check_connects_over_https_only(
+    capsys: pytest.CaptureFixture[str],
+    answer: Callable[[str], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("git must not run")
+
+    answer("140.82.121.4")
+    monkeypatch.setattr(cli, "run_git", unexpected)
+    ssh = "ssh://git@git.example.test/o/r"
+    assert run_check(capsys, ssh) == (0, f"{ssh} ok\n", "")
+    code, out, err = run_check(capsys, "--connect", ssh)
+    assert (code, out) == (1, "")
+    assert "https only" in err
 
 
 def found_on_path(name: str) -> str:

@@ -141,6 +141,13 @@ from contracts.manifest import (
     routes_by_domain,
 )
 from contracts.openapi import ContractError, build_openapi, resolve_examples
+from contracts.remotes import (
+    MAX_REMOTE_LENGTH,
+    Remote,
+    RemoteAddressError,
+    RemoteScheme,
+    parse_remote,
+)
 from contracts.schemas import (
     ConfigUpdateRequest,
     ConfigUpdateResponse,
@@ -186,6 +193,7 @@ __all__ = [
     "INVITATION_TTL",
     "LEGACY_UNMANIFESTED",
     "MAX_BUNDLE_BYTES",
+    "MAX_REMOTE_LENGTH",
     "MAX_USAGE_POINTS",
     "MONEY_DECIMALS",
     "NON_MEMBER_CONSTRAINT",
@@ -287,6 +295,9 @@ __all__ = [
     "ProjectUsageQuery",
     "QuotaHeadroom",
     "QuotaHeadroomList",
+    "Remote",
+    "RemoteAddressError",
+    "RemoteScheme",
     "RequiresManifest",
     "RoleGrant",
     "Route",
@@ -321,6 +332,7 @@ __all__ = [
     "format_validation_detail",
     "is_forbidden_key",
     "is_unsafe",
+    "parse_remote",
     "resolve_examples",
     "routes_by_domain",
     "scan_secret_values",

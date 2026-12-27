@@ -8,7 +8,7 @@ The API currently proxies model requests and manages its existing configuration 
 
 | Path | Responsibility |
 |---|---|
-| `apps/core/` | Control-plane Python package (`agent-director-core`): FastAPI `unified_api` (`unified_api.main:app`), Temporal `orchestrator` workflows/activities/worker, `director` CLI, and unit tests (`apps/core/tests/unit/`). |
+| `apps/core/` | Control-plane Python package (`agent-director-core`): FastAPI `unified_api` (`unified_api.main:app`), Temporal `orchestrator` workflows/activities/worker, `director` CLI, `git_remote` (git connections kept away from private addresses), and unit tests (`apps/core/tests/unit/`). |
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
@@ -86,6 +86,19 @@ Deploy notes for any cluster:
 - **RustFS speaks TLS only.** Clients trust the CA in the `<fullname>-rustfs-trust` ConfigMap (`<fullname>` is the chart's resource-name prefix, see the chart README) (Helm-generated CA, or the OpenShift service CA) and use `https://` endpoints. Until the substrate release follows the platform upgrade, snapshots fail; `deploy.sh` handles the order, including after a failed platform upgrade, but operators who upgrade without it must upgrade the substrate release right after the platform release.
 
 See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/platform/README.md) for test and deployment profiles.
+
+## Repository addresses
+
+`director repo check` tells whether a repository address leads into a private network. No service applies this check yet.
+
+```sh
+mise exec -- uv run --locked director repo check https://github.com/agent-director/platform
+mise exec -- uv run --locked director repo check --connect https://github.com/agent-director/platform
+```
+
+The command resolves the host, prints the form to store and `ok`, and exits 0. It refuses an address with exit code 1 and prints the reason. One private address in the DNS answer refuses the host, even when others are public. `--connect` also connects over `https`, without credentials, and prints the default branch. It needs git 2.37 or later.
+
+Set `GIT_EXTRA_BLOCKED_CIDRS` to networks that look public but lead inside, separated by commas, such as the public address of your own site. Private git hosts are not supported, and there is no exception.
 
 ## Database
 

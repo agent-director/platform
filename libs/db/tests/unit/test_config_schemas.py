@@ -6,6 +6,8 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from hypothesis import given, reject, settings
+from hypothesis import strategies as st
 from pydantic import ConfigDict, Field, TypeAdapter
 from schema_asserts import jsonb_column_problems
 from sqlalchemy import Text
@@ -21,6 +23,7 @@ from agent_director_db.models.config_schemas import (
     RowValidationError,
     ValidationCommand,
     ValidationPipeline,
+    clone_url_is_valid,
     guard_keys_and_urls,
     is_forbidden_key,
     json_depth_exceeds,
@@ -33,8 +36,9 @@ from agent_director_db.models.config_schemas import (
     registered_json_columns,
     validate_row,
 )
-from contracts import definitions
+from contracts import definitions, remotes
 from contracts.definitions import JsonPassthrough
+from contracts.remotes import RemoteAddressError, parse_remote
 
 SENTINEL = "SENTINEL-leak-7f3a"
 
@@ -619,3 +623,29 @@ def test_the_identity_json_column_is_registered_and_canonical() -> None:
     pipeline = [{"command": "make test"}, {"command": "make lint"}]
     row = validate_row(Project, {"validation_pipeline": pipeline})
     assert row["validation_pipeline"] == pipeline
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://github.com/agent-director/platform",
+        "https://GitHub.com:443/agent-director/platform.git/",
+        "https://git.example.com:8443/a/b",
+        "https://git.example.com/~user/a+b,c=d:e@f",
+        "ssh://git@github.com/agent-director/platform.git",
+        "ssh://git@git.example.com:2222/a",
+        "ssh://git.example.com/a:b@c",
+    ],
+)
+def test_the_stored_form_of_a_parsed_remote_is_a_valid_clone_url(address: str) -> None:
+    assert clone_url_is_valid(str(parse_remote(address)))
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.from_regex(remotes._REMOTE, fullmatch=True))
+def test_every_address_the_parser_accepts_is_a_valid_clone_url(address: str) -> None:
+    try:
+        stored = str(parse_remote(address))
+    except RemoteAddressError:
+        reject()
+    assert clone_url_is_valid(stored)
