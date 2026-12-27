@@ -402,7 +402,7 @@ mise exec -- kubectl --kubeconfig .cache/clusters/platform-dev/kubeconfig --cont
     get validatingadmissionpolicy image-policy-approved-images -o yaml
 ```
 
-A refused pod of a Deployment, StatefulSet or Job never appears in `get pods`: its controller records a `FailedCreate` event with the refusal. `make image-policy-status` names every owner that lacks a pod for this reason, together with the mode of the policy and anything else that needs attention. `make deploy` prints the same when it fails after the policy is active. The [chart README](charts/image-policy/README.md#status) explains the output.
+A refused pod of a Deployment, StatefulSet or Job never appears in `get pods`: its controller records a `FailedCreate` event with the refusal. `make image-policy-status` names every owner that lacks a pod for this reason, together with the mode of the policy and anything else that needs attention. `make deploy` prints the same when it fails after the policy is active, followed by all `FailedCreate` events, because a quota or another rule can refuse a pod too. The [chart README](charts/image-policy/README.md#status) explains the output.
 
 On kind, `deploy.sh` builds the list from the two chart renders:
 - Every image that `tools/scripts/images.py` finds is listed as `ghcr.io/agent-director/<name>:<IMAGE_TAG>`. `IMAGE_TAG` is `local` unless you set it.

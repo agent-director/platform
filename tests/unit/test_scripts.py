@@ -86,6 +86,10 @@ case "$command" in
           unknown) exit 47 ;;
         esac
         ;;
+      *' get events '*)
+        printf '%s\n' 'platform-unit FailedCreate replicaset/unit exceeded quota'
+        exit "${FAKE_EVENTS_STATUS:-0}"
+        ;;
       *' get configmap '*)
         if [[ "${FAIL_STAGE:-}" == ca ]]; then printf '%s' '{"data":{}}';
         elif [[ -n "${FAKE_SERVICE_CA:-}" && "$args" != *' kube-root-ca.crt '* ]]; then printf '%s' '{"data":{"service-ca.crt":"public-ca"}}';
@@ -3134,6 +3138,9 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_status_of_the_polic
     assert (refused in result.stderr) == (events_status == "0")
     assert (unread in result.stderr) == (events_status == "1")
     assert "enforcing [" not in result.stdout
+    # The status is about the policy alone, so the events of other refusals come after it.
+    events = result.stderr.index("replicaset/unit exceeded quota")
+    assert result.stderr.index("covered namespaces: ") < events
     if stage == "platform":
         # The catch-up comes after it.
         (catch_up,) = substrate_upgrades(harness)

@@ -1482,6 +1482,12 @@ def report_pods(
     report.say(f"pods in the covered namespaces: {checked}")
 
 
+def event_time(event: Manifest) -> str:
+    """When the event was last seen. The times are UTC in one format, so they sort as text."""
+    created = (event.get("metadata") or {}).get("creationTimestamp")
+    return str(event.get("lastTimestamp") or event.get("eventTime") or created or "")
+
+
 def missing_pods(owner: Manifest) -> int:
     """How many pods the owner still has to create. A refused pod never exists."""
     spec, status = owner.get("spec") or {}, owner.get("status") or {}
@@ -1494,8 +1500,12 @@ def missing_pods(owner: Manifest) -> int:
     if finished(owner) or spec.get("suspend"):
         return 0
     wanted = spec.get("parallelism", 1)
+    succeeded = status.get("succeeded", 0)
     if (completions := spec.get("completions")) is not None:
-        wanted = min(wanted, completions - status.get("succeeded", 0))
+        wanted = min(wanted, completions - succeeded)
+    elif succeeded:
+        # A Job without completions creates no pod after the first one that succeeded.
+        return 0
     return wanted - status.get("active", 0)
 
 
@@ -1505,17 +1515,20 @@ def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
     An event outlives its cause, so it counts only while its owner still lacks a pod.
     """
     refusals: dict[str, str] = {}
-    for event in read_items(
+    events = read_items(
         cluster,
         "the events",
         *("events", "--all-namespaces", "--field-selector", "reason=FailedCreate"),
-    ):
+    )
+    for event in sorted(events, key=event_time):
+        uid = str((event.get("involvedObject") or {}).get("uid"))
+        # Only the newest event of an owner says why it lacks a pod now.
+        refusals.pop(uid, None)
         _, refused, reason = squeeze(str(event.get("message"))).partition(
             denied_by(name)
         )
         if refused:
-            uid = (event.get("involvedObject") or {}).get("uid")
-            refusals[str(uid)] = reason[:DETAIL_LIMIT]
+            refusals[uid] = reason[:DETAIL_LIMIT]
     blocked = 0
     if refusals:
         for owner in read_items(
@@ -1566,7 +1579,12 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     actions = sorted_texts((binding.get("spec") or {}).get("validationActions")) or []
     bound = (binding.get("spec") or {}).get("policyName") == name
     report.enforcing = bound and "Deny" in actions
-    mode = "enforcing" if report.enforcing else "NOT ENFORCING, report mode"
+    if report.enforcing:
+        mode = "enforcing"
+    elif bound:
+        mode = "NOT ENFORCING, report mode"
+    else:
+        mode = "NOT ENFORCING, the binding belongs to another policy"
     report.say(f"{name}: {mode} [{', '.join(actions)}]")
     if reason := annotation("image-policy-reason"):
         report.say(f"reason: {json.dumps(reason)}")
@@ -1585,9 +1603,13 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     approved: list[str] | None = None
     try:
         approved = approved_images(policy)
-        report.say(
-            f"list revision {list_revision(approved)}, {len(approved)} approved images"
-        )
+        revision = list_revision(approved)
+        report.say(f"list revision {revision}, {len(approved)} approved images")
+        if annotation("image-list-revision") != revision:
+            report.problem(
+                "changed by hand: the list is not the one whose revision the policy records; "
+                f"{REPAIR}"
+            )
     except PolicyMismatch as error:
         report.problem(f"the approved images cannot be read: {error}")
     earlier = annotation("image-policy-previous-images")
@@ -1621,7 +1643,16 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
         report, annotation("image-policy-emergency-images"), approved, today
     )
     try:
-        report_pods(report, cluster, covered_namespaces(binding), approved)
+        covered = covered_namespaces(binding)
+        report.say(f"covered namespaces: {', '.join(sorted(covered))}")
+        if annotation("image-policy-namespaces") != json.dumps(
+            sorted(covered), separators=(",", ":")
+        ):
+            report.problem(
+                "the covered namespaces are not the ones that the policy records: it was changed "
+                f"by hand or comes from an older chart; {REPAIR}"
+            )
+        report_pods(report, cluster, covered, approved)
     except ImagePolicyError as error:
         report.problem(f"the pods were not checked: {error}")
     try:

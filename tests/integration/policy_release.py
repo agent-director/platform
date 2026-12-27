@@ -116,8 +116,8 @@ def scratch_release(
 ) -> Generator[ScratchRelease]:
     """A namespace that the platform's own policy does not cover, and a release for it.
 
-    The name is random: the policy belongs to the cluster, so one that an interrupted run left
-    behind must not be in the way.
+    The name is random, because the policy belongs to the cluster and an interrupted run can leave
+    one behind. Delete its namespace by hand then: ``status`` names a platform image that runs there.
     """
     name = f"image-policy-test-{secrets.token_hex(3)}"
     labels = {"app.kubernetes.io/managed-by": "integration-tests"}

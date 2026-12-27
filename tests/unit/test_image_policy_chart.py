@@ -372,6 +372,9 @@ def test_the_policy_carries_the_mode_the_reason_and_both_switches(chart: Path) -
         f"{ANNOTATION}image-policy-allows-tags": "false",
         f"{ANNOTATION}image-policy-includes-test-images": "false",
         f"{ANNOTATION}image-policy-emergency-images": "[]",
+        f"{ANNOTATION}image-policy-namespaces": json.dumps(
+            sorted(COVERED), separators=(",", ":")
+        ),
         f"{ANNOTATION}image-policy-previous-images": "0",
     }
     # A delete character and a line separator are not printable in a YAML scalar.

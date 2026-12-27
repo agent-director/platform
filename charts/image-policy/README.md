@@ -41,7 +41,7 @@ No other keys are accepted (`additionalProperties: false`). A string such as `nu
 
 ## What is rendered
 
-- `ValidatingAdmissionPolicy/<release>-approved-images` with `failurePolicy: Fail`. It matches CREATE and UPDATE of `pods` and `pods/ephemeralcontainers`. Annotations carry the list revision, the mode and reason, both kind-only switches, the emergency images as JSON, and the number of images that only `previousImages` approves.
+- `ValidatingAdmissionPolicy/<release>-approved-images` with `failurePolicy: Fail`. It matches CREATE and UPDATE of `pods` and `pods/ephemeralcontainers`. Annotations carry the list revision, the mode and reason, both kind-only switches, the emergency images and the namespaces as JSON, and the number of images that only `previousImages` approves.
 - `ValidatingAdmissionPolicyBinding/<release>-approved-images` with the namespace selector and the validation actions.
 
 The policy has no `paramKind`, no `objectSelector`, no `namespaceSelector` and no `excludeResourceRules`. The revision is the first 12 characters of the SHA-256 of the sorted list joined by newlines; a refusal names it.
@@ -60,12 +60,12 @@ The `images-changed` condition lets a pod update that does not change an image (
 mise exec -- uv run --locked python tools/scripts/image_policy.py status --context <context>
 ```
 
-It prints the mode and its reason, the list revision, the emergency images, and each problem on a line that starts with `PROBLEM:`. The mode is what the binding does, not what an annotation says: without `Deny` nothing is refused.
+It prints the mode and its reason, the list revision, the emergency images, the covered namespaces, and each problem on a line that starts with `PROBLEM:`. The mode is what the binding does, not what an annotation says: without `Deny` nothing is refused.
 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | The policy enforces, and there is no problem. |
-| 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods because the policy refused them; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy was changed by hand; or something could not be read. |
+| 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods because the policy refused them; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy, its list or its namespaces were changed by hand; or something could not be read. |
 | 3 | Report mode, or the policy or its binding does not exist. Nothing is refused. |
 | 4 | `allowTagReferences` or `includeTestImages` is on, and `--kind` was not given. |
 
@@ -82,7 +82,7 @@ A `kubectl patch` or `kubectl edit` of a field that the chart sets takes the fie
     --type=merge -p '{"spec":{"validationActions":["Audit"]}}'
   ```
 
-- For any other change, delete the policy and the binding and upgrade. This includes an added field, which an upgrade would keep, and a changed `approved` variable, which stops the deploy because it cannot read the live list. That deploy has no earlier list, so a pod of the running version that restarts before the deploy has finished is refused.
+- For any other change, delete the policy and the binding and upgrade. This includes an added field, which an upgrade keeps or stops at, and a changed `approved` variable, which stops the deploy because it cannot read the live list. That deploy has no earlier list, so a pod of the running version that restarts before the deploy has finished is refused.
 
 Nothing is enforced between the two commands of either repair, so run them together.
 
@@ -100,6 +100,6 @@ Uninstalling the release, or rolling back to a revision in report mode, ends enf
 - Whoever can change the policy, its binding or the Helm release can switch it off. Uninstalling the release, or rolling back to a report-mode revision, ends enforcement.
 - With `allowTagReferences` the list approves a name, not content. Kind only.
 - `review_by` of an emergency image is a reminder; an expired entry is still admitted.
-- The test pods ask for 10m CPU and 16Mi of memory, or for the minimum of the namespace's `LimitRange`. A quota without room for that is tried again for a minute and then stops the deploy.
+- The test pods ask for 10m CPU and 16Mi of memory, or for the minimum of the namespace's `LimitRange`. A quota without room for that is tried again for a minute and then stops the deploy. A `LimitRange` maximum below that, or a quota that needs other fields, stops it at once.
 - `status` finds a refused pod through the event of its owner, which Kubernetes keeps for about an hour. The owner tries again and records a new one. A pod that a program creates itself leaves no such event.
 - The RBAC guard in `tests/unit/test_image_policy_chart.py` checks this repository's charts, not rights that already exist in the cluster. The vendor operator chart is outside it; its `rbac.create` is held false by a chart contract test.

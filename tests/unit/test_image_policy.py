@@ -2917,6 +2917,9 @@ CLEAN = {
     f"{RECORD}image-policy-allows-tags": "false",
     f"{RECORD}image-policy-includes-test-images": "false",
     f"{RECORD}image-policy-emergency-images": "[]",
+    f"{RECORD}image-policy-namespaces": (
+        '["agent-substrate","agent-workloads","ate-system","platform"]'
+    ),
     f"{RECORD}image-policy-previous-images": "0",
 }
 
@@ -3011,6 +3014,7 @@ def test_status_of_a_clean_policy_exits_0(capsys: pytest.CaptureFixture[str]) ->
         f"{NAME}: enforcing [Audit, Deny]",
         f"list revision {REVISION}, 3 approved images",
         "emergency images: none",
+        "covered namespaces: agent-substrate, agent-workloads, ate-system, platform",
         "pods in the covered namespaces: 1",
         "no Deployment, StatefulSet, DaemonSet or Job waits for a refused pod",
     ]
@@ -3066,6 +3070,19 @@ def test_status_takes_the_mode_from_the_binding_and_names_a_manual_change(
     assert ("NOT ENFORCING" in result.out) == (code == 3)
 
 
+def test_a_namespace_or_an_image_that_was_changed_by_hand_is_a_problem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live(make_pair(namespaces=["platform"]))
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "PROBLEM: the covered namespaces are not the ones" in result.out
+    # With a matching message, so that the policy is a valid one of another list.
+    result = status(capsys, Live(make_pair([*IMAGES, OLD])))
+    assert result.code == 1
+    assert "PROBLEM: changed by hand: the list is not the one" in result.out
+
+
 def test_a_binding_of_another_policy_does_not_enforce(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -3074,6 +3091,8 @@ def test_a_binding_of_another_policy_does_not_enforce(
     result = status(capsys, live)
     assert result.code == 3
     assert "changed by hand: binding spec.policyName" in result.out
+    assert "the binding belongs to another policy" in result.out
+    assert "report mode" not in result.out
 
 
 def test_status_reports_a_weakened_policy_and_still_checks_the_pods(
@@ -3108,7 +3127,9 @@ def test_a_kind_only_switch_needs_the_kind_option(
 ) -> None:
     live = Live()
     if change == "tag":
-        live.pair = make_pair([*IMAGES, "ghcr.io/agent-director/relay:local"])
+        listed = [*IMAGES, "ghcr.io/agent-director/relay:local"]
+        live.pair = make_pair(listed)
+        live.annotations[f"{RECORD}image-list-revision"] = revision_of(sorted(listed))
     else:
         live.note(**{change: "true"})
     result = status(capsys, live, *extra)
@@ -3136,7 +3157,9 @@ def test_report_mode_comes_before_a_kind_only_switch_and_that_before_a_problem(
 def test_status_marks_an_overdue_emergency_image(
     capsys: pytest.CaptureFixture[str], review_by: str, code: int
 ) -> None:
-    live = Live(make_pair([*IMAGES, OLD]), pods=[runs_in("platform", OLD)])
+    listed = sorted([*IMAGES, OLD])
+    live = Live(make_pair(listed), pods=[runs_in("platform", OLD)])
+    live.annotations[f"{RECORD}image-list-revision"] = revision_of(listed)
     live.note(emergency_images=json.dumps([{**EMERGENCY, "review_by": review_by}]))
     result = status(capsys, live)
     assert result.code == code, result.out
@@ -3238,6 +3261,7 @@ RECOVERED = {
     "last-pods-of-a-job": owner(
         "Job", {"parallelism": 3, "completions": 3}, {"succeeded": 2, "active": 1}
     ),
+    "drained-work-queue": owner("Job", {"parallelism": 3}, {"succeeded": 1}),
     "same-name-later": owner("StatefulSet", {"replicas": 1}, {}, uid="u2"),
 }
 
@@ -3286,6 +3310,21 @@ def test_an_owner_that_waits_for_another_reason_does_not_count(
 ) -> None:
     result = status(capsys, Live(events=[event], owners=[SHORT["ReplicaSet"]]))
     assert result.code == 0, result.out
+
+
+@pytest.mark.parametrize(("quota_at", "code"), [("10:00:00", 1), ("12:00:00", 0)])
+def test_only_the_newest_event_of_an_owner_counts(
+    capsys: pytest.CaptureFixture[str], quota_at: str, code: int
+) -> None:
+    quota = {
+        "message": "exceeded quota: small",
+        "involvedObject": {"uid": "u1"},
+        "lastTimestamp": f"2026-12-27T{quota_at}Z",
+    }
+    refused = {**refusal(), "lastTimestamp": "2026-12-27T11:00:00Z"}
+    for events in ([quota, refused], [refused, quota]):
+        live = Live(events=events, owners=[SHORT["ReplicaSet"]])
+        assert status(capsys, live).code == code
 
 
 @pytest.mark.parametrize("broken", ["pods", "events", image_policy.POD_OWNERS])

@@ -202,7 +202,7 @@ def test_an_image_volume_is_refused(guard: Guard) -> None:
 
 
 def test_an_image_with_two_digests_is_refused(guard: Guard) -> None:
-    """The first digest is a listed one. kubectl refuses such a name itself, so this is a raw request."""
+    """The first digest is a listed one. A raw request, so that only the server can refuse it."""
     listed = next(image for image in guard.policy.approved if "@" in image)
     pod = guard.pod(f"{listed}@sha256:{'0' * 64}")
     result = guard.contract.kubectl(
@@ -315,6 +315,7 @@ def test_the_emergency_path(scratch: ScratchRelease) -> None:
     listed.assert_admitted(listed.create(listed.pod(PREVIOUS)))
     code, lines = lines_of(scratch)
     assert code == image_policy.NEEDS_ATTENTION
+    assert "changed by hand" not in lines
     assert f"emergency image {PREVIOUS}, added 2026-12-27" in lines
 
     report = scratch.install(REPORT)
@@ -352,18 +353,38 @@ def test_a_field_that_was_added_by_hand_is_repaired_by_a_new_install(
     scratch: ScratchRelease,
 ) -> None:
     scratch.install({})
+    note = {"key": "added", "valueExpression": "'by hand'"}
+    scratch.patch("validatingadmissionpolicy", {"spec": {"auditAnnotations": [note]}})
+    # An upgrade keeps the field, so the deploy must not take it for a repair.
+    scratch.upgrade({})
+    with pytest.raises(image_policy.PolicyMismatch, match="other fields"):
+        scratch.wait({})
+    code, lines = lines_of(scratch)
+    assert code == image_policy.NEEDS_ATTENTION
+    assert "changed by hand: policy spec has other fields than expected" in lines
+    repair_by_a_new_install(scratch)
+
+
+def test_a_selector_that_was_added_by_hand_stops_the_upgrade(
+    scratch: ScratchRelease,
+) -> None:
+    """The API server treats the whole ``matchConstraints`` as one value with one owner."""
+    scratch.install({})
     selector = {"matchLabels": {"checked": "true"}}
     scratch.patch(
         "validatingadmissionpolicy",
         {"spec": {"matchConstraints": {"objectSelector": selector}}},
     )
-    # An upgrade keeps the field, so the deploy must not take it for a repair.
-    scratch.upgrade({})
-    with pytest.raises(image_policy.PolicyMismatch, match="objectSelector"):
-        scratch.wait({})
     code, lines = lines_of(scratch)
     assert code == image_policy.NEEDS_ATTENTION
     assert "changed by hand: policy spec.matchConstraints.objectSelector" in lines
+    failed = scratch.upgrade({}, check=False)
+    assert failed.returncode != 0
+    assert "matchConstraints" in failed.stderr
+    repair_by_a_new_install(scratch)
+
+
+def repair_by_a_new_install(scratch: ScratchRelease) -> None:
 
     scratch.remove_policy()
     assert lines_of(scratch)[0] == image_policy.NOT_ENFORCING
