@@ -56,6 +56,7 @@ from agent_director_db.backup_types import (
     BackupTimeoutError,
     BackupUploadError,
     BackupVerificationError,
+    DumpBlockedError,
     LazyBackupHook,
 )
 
@@ -785,6 +786,35 @@ def test_a_failed_pg_dump_reports_one_line_and_leaves_no_files(
     with pytest.raises(BackupVerificationError, match="exited 1: pg_dump: error: boom"):
         _hook(environ).before_upgrade(packaged_head(), _NEXT_REVISION)
     assert list(_scratch(environ).iterdir()) == []
+
+
+def test_only_a_dump_of_a_snapshot_can_be_blocked_by_a_waiting_session(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked = (
+        "pg_dump: error: query failed: ERROR:  canceling statement due to statement "
+        "timeout\npg_dump: detail: Query was: LOCK TABLE public.tasks IN ACCESS SHARE "
+        "MODE\n"
+    )
+
+    def lock_wait_ends(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        Path(argv[-1].removeprefix("--file=")).write_bytes(b"partial")
+        return _completed(argv, returncode=1, stderr=blocked)
+
+    spy = _spy(monkeypatch, override=lock_wait_ends)
+    target = tmp_path / "platform.dump"
+    budget = backup.Budget(60)
+    with pytest.raises(DumpBlockedError):
+        backup.dump_database(
+            "/bin/pg_dump", target, environ, budget, snapshot="00000003-1"
+        )
+    assert not target.exists()
+    with pytest.raises(BackupVerificationError, match="statement timeout"):
+        backup.dump_database("/bin/pg_dump", target, environ, budget)
+    with_snapshot, without = spy.tool_calls("pg_dump")
+    assert "--snapshot=00000003-1" in with_snapshot
+    assert "--lock-wait-timeout=10000" in with_snapshot
+    assert not any(a.startswith(("--snapshot", "--lock-wait")) for a in without)
 
 
 def test_a_client_without_zstd_falls_back_to_default_compression(

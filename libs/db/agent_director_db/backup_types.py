@@ -55,6 +55,14 @@ class BackupUploadError(BackupError):
     """The object store did not confirm a byte-identical upload."""
 
 
+class DumpBlockedError(BackupError):
+    """``pg_dump`` waited too long for a table that another session wants to change."""
+
+
+class BackupSetError(BackupError):
+    """A backup set's folder or one of its files cannot be used."""
+
+
 class NoBackupConfigured:
     """Refuses every upgrade that needs a backup, failing closed."""
 

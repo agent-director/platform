@@ -37,6 +37,7 @@ from agent_director_db.backup_types import (
     BackupTimeoutError,
     BackupUploadError,
     BackupVerificationError,
+    DumpBlockedError,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
 from agent_director_db.termination import write_termination_message
@@ -59,6 +60,8 @@ UPLOAD_BACKOFF_S = 1.0
 MAX_SINGLE_PUT_BYTES = 5 * 1024**3
 DUMP_ARGS = ("--format=custom", "--schema=public")
 ZSTD_ARGS = ("--compress=zstd:3",)
+SNAPSHOT_LOCK_WAIT_MS = 10_000
+MIGRATOR_SPACE_HINT = "raise dbMigrator.scratchSizeLimit"
 
 _BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _DATABASE_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
@@ -67,6 +70,8 @@ _VERSION_PATTERN = re.compile(r"\(PostgreSQL\)\s+(\d+)")
 _VERSION_TABLE_PATTERN = re.compile(r"[a-z_]+")
 _RUN_DIR_PATTERN = re.compile(r"^backup-[0-9a-f]{32}$")
 _STDERR_LIMIT = 300
+# "canceling statement due to statement timeout", then "Query was: LOCK TABLE ...".
+_LOCK_WAIT_PATTERN = re.compile(r"timeout.*LOCK TABLE", re.DOTALL)
 _RELATION_BYTES = (
     "SELECT coalesce(sum(pg_table_size(c.oid)), 0)::bigint FROM pg_class c "
     "JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -365,7 +370,7 @@ def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-def _resolve_tool(name: str, path: str | None) -> str:
+def resolve_tool(name: str, path: str | None) -> str:
     found = shutil.which(name, path=path)
     if found is None:
         raise BackupPreflightError(f"{name} was not found on PATH")
@@ -389,6 +394,168 @@ def _monotonic() -> float:
 
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
+
+
+class Budget:
+    """One deadline that every step of a backup shares."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._deadline = _monotonic() + seconds
+
+    def remaining(self, step: str) -> float:
+        """The seconds left for ``step``; raises ``BackupTimeoutError`` at zero."""
+        left = self._deadline - _monotonic()
+        if left <= 0:
+            raise BackupTimeoutError(
+                f"backup budget exhausted before {step}; the whole backup is "
+                f"limited to {self.seconds:g} seconds"
+            )
+        return left
+
+
+def _run_tool(
+    argv: list[str], label: str, environ: Mapping[str, str], budget: Budget
+) -> "subprocess.CompletedProcess[str]":
+    try:
+        return subprocess.run(
+            argv,
+            env=child_environment(environ),
+            capture_output=True,
+            text=True,
+            timeout=budget.remaining(label),
+            check=False,
+            shell=False,
+            umask=0o077,
+        )
+    except subprocess.TimeoutExpired:
+        raise BackupTimeoutError(
+            f"{label} exceeded the {budget.seconds:g} second backup budget"
+        ) from None
+
+
+def scratch_limit(environ: Mapping[str, str], directory: Path) -> int:
+    """How many bytes ``directory`` may take: the configured limit, or its free space."""
+    raw = environ.get(SCRATCH_LIMIT_VARIABLE, "")
+    if not raw:
+        return shutil.disk_usage(directory).free
+    try:
+        limit = int(raw)
+    except ValueError:
+        limit = 0
+    if limit <= 0:
+        raise BackupConfigError(
+            f"{SCRATCH_LIMIT_VARIABLE} must be a positive integer byte count"
+        )
+    return limit
+
+
+def preflight(
+    pg_dump: str,
+    environ: Mapping[str, str],
+    budget: Budget,
+    directory: Path,
+    *,
+    used_bytes: int = 0,
+    space_hint: str = MIGRATOR_SPACE_HINT,
+) -> None:
+    """Refuse a ``pg_dump`` older than the server and a database too big to dump.
+
+    ``used_bytes`` is what earlier dumps of the same run already take of the limit.
+    """
+    version = _run_tool([pg_dump, "--version"], "pg_dump --version", environ, budget)
+    if version.returncode != 0:
+        raise BackupPreflightError("pg_dump --version failed")
+    client_major = _major(version.stdout, "pg_dump")
+    engine = create_sync(environ)
+    try:
+        with engine.connect() as connection:
+            server_num = connection.exec_driver_sql(
+                "SHOW server_version_num"
+            ).scalar_one()
+            relation_bytes = int(
+                connection.exec_driver_sql(_RELATION_BYTES).scalar_one()
+            )
+    finally:
+        engine.dispose()
+    server_major = int(server_num) // 10000
+    if client_major < server_major:
+        raise BackupPreflightError(
+            f"pg_dump {client_major} is older than server {server_major}; "
+            "it would produce an unusable dump"
+        )
+    limit = scratch_limit(environ, directory)
+    if environ.get(SCRATCH_LIMIT_VARIABLE):
+        # The free space already excludes the earlier dumps; the limit does not.
+        limit -= used_bytes
+    if relation_bytes > limit:
+        raise BackupPreflightError(
+            f"the public relations total {relation_bytes} bytes, above the "
+            f"{limit} byte scratch limit; {space_hint}"
+        )
+
+
+def dump_database(
+    pg_dump: str,
+    target: Path,
+    environ: Mapping[str, str],
+    budget: Budget,
+    *,
+    snapshot: str | None = None,
+) -> None:
+    """Write a custom-format dump of ``public`` to the new file ``target``.
+
+    With ``snapshot`` the dump holds what that exported snapshot sees. The session
+    that exported it holds locks and is idle, so a ``pg_dump`` that queues behind a
+    third session, which itself waits for those locks, would never go on. It gives
+    up after ``SNAPSHOT_LOCK_WAIT_MS`` and ``DumpBlockedError`` is raised.
+    """
+    args = [*DUMP_ARGS]
+    if snapshot is not None:
+        args += [
+            f"--snapshot={snapshot}",
+            f"--lock-wait-timeout={SNAPSHOT_LOCK_WAIT_MS}",
+        ]
+    file_arg = f"--file={target}"
+    result = _run_tool(
+        [pg_dump, *args, *ZSTD_ARGS, file_arg], "pg_dump", environ, budget
+    )
+    if result.returncode != 0 and "zstd" in result.stderr.lower():
+        _logger.warning("pg_dump lacks zstd support; using its default compression")
+        target.unlink(missing_ok=True)
+        result = _run_tool([pg_dump, *args, file_arg], "pg_dump", environ, budget)
+    if result.returncode == 0:
+        return
+    if snapshot is not None and _LOCK_WAIT_PATTERN.search(result.stderr):
+        target.unlink(missing_ok=True)
+        raise DumpBlockedError(
+            "pg_dump could not lock a table that another session wants to change"
+        )
+    raise BackupVerificationError(
+        f"pg_dump exited {result.returncode}: {_first_line(result.stderr)}"
+    )
+
+
+def verify_archive(
+    pg_restore: str,
+    dump: Path,
+    version_table: str,
+    environ: Mapping[str, str],
+    budget: Budget,
+) -> None:
+    """Refuse an archive that cannot be listed or lacks ``version_table``."""
+    listing = _run_tool(
+        [pg_restore, "--list", str(dump)], "pg_restore --list", environ, budget
+    )
+    if listing.returncode != 0:
+        raise BackupVerificationError(
+            f"pg_restore --list exited {listing.returncode}: "
+            f"{_first_line(listing.stderr)}"
+        )
+    if not re.search(rf"\bTABLE public {re.escape(version_table)}\b", listing.stdout):
+        raise BackupVerificationError(
+            f"the dump's table of contents has no public.{version_table} entry"
+        )
 
 
 def format_receipt_line(bucket: str, receipt: BackupReceipt) -> str:
@@ -432,68 +599,16 @@ class PgDumpBackup:
         version_table: str = "alembic_version",
     ) -> None:
         self._version_table = _validate_version_table(version_table)
-        self._version_table_entry = re.compile(
-            rf"\bTABLE public {re.escape(self._version_table)}\b"
-        )
         self._config = config
         self._writer = writer
         self._environ = os.environ if environ is None else environ
         self._timeout = dump_timeout_s
         self._clock = clock
-        self._deadline = 0.0
-
-    def _remaining(self, step: str) -> float:
-        left = self._deadline - _monotonic()
-        if left <= 0:
-            raise BackupTimeoutError(
-                f"backup budget exhausted before {step}; the whole backup is "
-                f"limited to {self._timeout:g} seconds"
-            )
-        return left
-
-    def _run(self, argv: list[str], label: str) -> "subprocess.CompletedProcess[str]":
-        try:
-            return subprocess.run(
-                argv,
-                env=child_environment(self._environ),
-                capture_output=True,
-                text=True,
-                timeout=self._remaining(label),
-                check=False,
-                shell=False,
-                umask=0o077,
-            )
-        except subprocess.TimeoutExpired:
-            raise BackupTimeoutError(
-                f"{label} exceeded the {self._timeout:g} second backup budget"
-            ) from None
-
-    def _scratch_limit(self) -> int:
-        raw = self._environ.get(SCRATCH_LIMIT_VARIABLE, "")
-        if not raw:
-            return shutil.disk_usage(self._config.scratch_dir).free
-        try:
-            limit = int(raw)
-        except ValueError:
-            limit = 0
-        if limit <= 0:
-            raise BackupConfigError(
-                f"{SCRATCH_LIMIT_VARIABLE} must be a positive integer byte count"
-            )
-        return limit
-
-    def _check_database_fits(self, relation_bytes: int) -> None:
-        limit = self._scratch_limit()
-        if relation_bytes > limit:
-            raise BackupPreflightError(
-                f"the public relations total {relation_bytes} bytes, above the "
-                f"{limit} byte scratch limit; raise dbMigrator.scratchSizeLimit"
-            )
 
     def _check_cipher_fits(self, dump_bytes: int) -> None:
         """The plain dump and its ciphertext are on disk together."""
         needed = backup_crypto.max_cipher_bytes(dump_bytes, self._config.recipients)
-        limit = self._scratch_limit()
+        limit = scratch_limit(self._environ, self._config.scratch_dir)
         if self._environ.get(SCRATCH_LIMIT_VARIABLE):
             # The free space already excludes the dump; the volume's limit does not.
             needed += dump_bytes
@@ -501,32 +616,8 @@ class PgDumpBackup:
             raise BackupPreflightError(
                 f"the dump is {dump_bytes} bytes and needs {needed} bytes of scratch "
                 f"space with its ciphertext, above the {limit} byte limit; "
-                "raise dbMigrator.scratchSizeLimit"
+                f"{MIGRATOR_SPACE_HINT}"
             )
-
-    def _preflight(self, pg_dump: str) -> None:
-        version = self._run([pg_dump, "--version"], "pg_dump --version")
-        if version.returncode != 0:
-            raise BackupPreflightError("pg_dump --version failed")
-        client_major = _major(version.stdout, "pg_dump")
-        engine = create_sync(self._environ)
-        try:
-            with engine.connect() as connection:
-                server_num = connection.exec_driver_sql(
-                    "SHOW server_version_num"
-                ).scalar_one()
-                relation_bytes = connection.exec_driver_sql(
-                    _RELATION_BYTES
-                ).scalar_one()
-        finally:
-            engine.dispose()
-        server_major = int(server_num) // 10000
-        if client_major < server_major:
-            raise BackupPreflightError(
-                f"pg_dump {client_major} is older than server {server_major}; "
-                "it would produce an unusable dump"
-            )
-        self._check_database_fits(int(relation_bytes))
 
     def _clear_stale_runs(self) -> None:
         for entry in self._config.scratch_dir.iterdir():
@@ -537,49 +628,25 @@ class PgDumpBackup:
             else:
                 shutil.rmtree(entry)
 
-    def _dump(self, pg_dump: str, target: Path) -> None:
-        file_arg = f"--file={target}"
-        result = self._run([pg_dump, *DUMP_ARGS, *ZSTD_ARGS, file_arg], "pg_dump")
-        if result.returncode != 0 and "zstd" in result.stderr.lower():
-            _logger.warning("pg_dump lacks zstd support; using its default compression")
-            target.unlink(missing_ok=True)
-            result = self._run([pg_dump, *DUMP_ARGS, file_arg], "pg_dump")
-        if result.returncode != 0:
-            raise BackupVerificationError(
-                f"pg_dump exited {result.returncode}: {_first_line(result.stderr)}"
-            )
-
-    def _verify(self, pg_restore: str, dump: Path) -> None:
-        listing = self._run([pg_restore, "--list", str(dump)], "pg_restore --list")
-        if listing.returncode != 0:
-            raise BackupVerificationError(
-                f"pg_restore --list exited {listing.returncode}: "
-                f"{_first_line(listing.stderr)}"
-            )
-        if not self._version_table_entry.search(listing.stdout):
-            raise BackupVerificationError(
-                f"the dump's table of contents has no public.{self._version_table} entry"
-            )
-
     def before_upgrade(self, from_rev: str, to_rev: str) -> BackupReceipt:
         database = self._environ.get("PGDATABASE", "")
         if not _DATABASE_PATTERN.fullmatch(database) or ".." in database:
             raise BackupNotConfigured("PGDATABASE")
-        self._deadline = _monotonic() + self._timeout
+        budget = Budget(self._timeout)
         # First of all: a killed run leaves its plaintext dump, which must not stay
         # when this run is refused, nor count against the space it may use.
         self._clear_stale_runs()
         earlier = self._earlier_receipt(database, to_rev)
         if earlier is not None:
             return earlier
-        pg_dump = _resolve_tool("pg_dump", self._environ.get("PATH"))
-        pg_restore = _resolve_tool("pg_restore", self._environ.get("PATH"))
-        self._preflight(pg_dump)
+        pg_dump = resolve_tool("pg_dump", self._environ.get("PATH"))
+        pg_restore = resolve_tool("pg_restore", self._environ.get("PATH"))
+        preflight(pg_dump, self._environ, budget, self._config.scratch_dir)
 
         run_dir = self._config.scratch_dir / f"backup-{uuid.uuid4().hex}"
         run_dir.mkdir(mode=0o700)
         try:
-            return self._backup(pg_dump, pg_restore, run_dir, from_rev, to_rev)
+            return self._backup(pg_dump, pg_restore, run_dir, from_rev, to_rev, budget)
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -646,7 +713,9 @@ class PgDumpBackup:
                 "could not record the backup receipt: %s", type(exc).__name__
             )
 
-    def _upload(self, cipher: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+    def _upload(
+        self, cipher: Path, key: str, sha256_hex: str, md5_b64: str, budget: Budget
+    ) -> None:
         """At most ``UPLOAD_ATTEMPTS`` single attempts, all inside the budget.
 
         A writer that offers ``put_within`` gets, for each attempt, what is left
@@ -660,8 +729,8 @@ class PgDumpBackup:
         failure: BackupUploadError | None = None
         for attempt in range(UPLOAD_ATTEMPTS):
             if attempt:
-                _sleep(min(UPLOAD_BACKOFF_S * attempt, self._remaining("a retry")))
-            left = self._remaining("the upload")
+                _sleep(min(UPLOAD_BACKOFF_S * attempt, budget.remaining("a retry")))
+            left = budget.remaining("the upload")
             try:
                 if put_within is not None:
                     put_within(
@@ -687,19 +756,25 @@ class PgDumpBackup:
         raise failure
 
     def _backup(
-        self, pg_dump: str, pg_restore: str, run_dir: Path, from_rev: str, to_rev: str
+        self,
+        pg_dump: str,
+        pg_restore: str,
+        run_dir: Path,
+        from_rev: str,
+        to_rev: str,
+        budget: Budget,
     ) -> BackupReceipt:
         plain = run_dir / "platform.dump"
         cipher = run_dir / "platform.dump.age"
-        self._dump(pg_dump, plain)
-        self._verify(pg_restore, plain)
+        dump_database(pg_dump, plain, self._environ, budget)
+        verify_archive(pg_restore, plain, self._version_table, self._environ, budget)
         self._check_cipher_fits(plain.stat().st_size)
 
         plain_sha256 = backup_crypto.encrypt_file(
             plain, cipher, self._config.recipients
         )
         plain.unlink()
-        self._remaining("the upload")
+        budget.remaining("the upload")
         digests = backup_crypto.digest_file(cipher)
 
         stamp = self._clock().strftime("%Y%m%dT%H%M%SZ")
@@ -708,7 +783,7 @@ class PgDumpBackup:
             f"{database}/{from_rev}_to_{to_rev}/"
             f"{stamp}-{digests.sha256_hex[:12]}.dump.age"
         )
-        self._upload(cipher, key, digests.sha256_hex, digests.md5_b64)
+        self._upload(cipher, key, digests.sha256_hex, digests.md5_b64, budget)
         receipt = BackupReceipt(
             key=key,
             cipher_sha256=digests.sha256_hex,

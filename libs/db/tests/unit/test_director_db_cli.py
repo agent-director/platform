@@ -467,3 +467,42 @@ def test_vikunja_provision_unreachable_database_exits_75(
     assert result.returncode == 75
     assert "database not reachable" in result.stderr
     assert SENTINEL not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["dump", "--work", "/w", "--installation", "home"],
+        ["dump", "--work", "/w", "--no-vikunja"],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--vikunja-credentials", "/c"),
+        ],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--lock-timeout", "0"),
+        ],
+        ["seal", "--work", "/w"],
+    ],
+)
+def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
+def test_backup_dump_with_an_unreachable_database_exits_75(
+    fresh_db: DbEnv, tmp_path: Path
+) -> None:
+    env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1", "PLATFORM_RELEASE": "1.2.3"}
+    result = _run(
+        [
+            *("backup", "dump", "--work", str(tmp_path / "work")),
+            *("--installation", "home", "--no-vikunja"),
+        ],
+        env,
+    )
+    assert result.returncode == 75
+    assert "retry the backup dump" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr

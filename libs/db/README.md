@@ -37,6 +37,8 @@
 | `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
+| `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |
+| `agent_director_db/digests.py` | `snapshot_digests`: the row count and content hash of every table in one exported snapshot; `compare` |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
 | `agent_director_db/vikunja.py` | Pre-migration inspection, backup coordination, and service-account provisioning behind `director-db vikunja` (see "Vikunja database tooling") |
 | `agent_director_db/cli.py` | The `director-db` console script |
@@ -57,6 +59,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
+| `director-db backup dump`, `backup seal` | Dump both databases with a digest of every table, and encrypt them as one set (see "Backup sets") |
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
@@ -209,11 +212,12 @@ Code that runs as the worker names its columns: an ORM insert that names every c
 
 **Workers and the schema gate.** The workers' gate applies at startup only. A worker starts polling Temporal once `alembic_version` equals the head recorded in its image; after that, a head change only makes it report not ready (expand-only migrations keep it compatible, so a running worker is not broken by one). The gate compares only the revision: it does not check privileges, so when a deploy is refused for a role on a database that already is at head, workers still start, with the access their login has anyway. When the two differ the worker logs `schema revision mismatch: the database is at <stored>, expected <expected>`, once for each change. Workers hold only the probe credential, which can read `alembic_version` and nothing else, and write nothing today. Workers will write as the worker role (`database.workerUser`), which no workload uses yet. Continuous gating or a worker scale-down around migrations, and gating the workers on a first-run restore having finished, are open until the first change in which workers write to the database.
 
-**Interactions with deploys.** A purge, an export and an import all take the migration lock, so each one blocks a deploy while it runs and a deploy blocks each of them:
+**Interactions with deploys.** A purge, an export, a backup set and an import all take the migration lock, so each one blocks a deploy while it runs and a deploy blocks each of them:
 
 - `director-db import --apply` (a definitions or records import, and the first-run restore) holds the lock exclusively for its apply transaction.
 - `director-db export` holds it in shared mode for its whole run, and each purge function takes it in shared mode as its first statement (`pg_advisory_xact_lock_shared`). Shared holders run together, and each excludes the migrator and an apply.
-- The migrator's exclusive try-lock polls for `--lock-timeout` seconds. If one of these is still running, `db-migrate` exits 75 and `unified-api` stays down until the kubelet's retry finds the lock free, so do not deploy during an export, an import or a purge.
+- `director-db backup dump` holds it in shared mode while it dumps and hashes the platform database.
+- The migrator's exclusive try-lock polls for `--lock-timeout` seconds. If one of these is still running, `db-migrate` exits 75 and `unified-api` stays down until the kubelet's retry finds the lock free, so do not deploy during an export, an import, a purge or a backup.
 - In the other direction an export waits for a running migration or import for `--lock-timeout` seconds and exits 75 on expiry, and a purge waits for them for as long as the caller's `lock_timeout` allows and then fails with `55P03`. A dry run takes no lock: it only needs the schema at head, which it checks.
 - There is no probe for this in `deploy.sh`: it has no database credential, and a credential on the host would widen the trust boundary. A guard that refuses a deploy while one of these runs belongs to in-cluster admin import and export Jobs, which would be the first callers that run them in the cluster.
 
@@ -349,7 +353,7 @@ The sequence is fixed:
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` and `vikunja-prepare` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
 
-**Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `_verify` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup object keys already use `PGDATABASE` as their prefix (`<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
+**Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `verify_archive` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup object keys already use `PGDATABASE` as their prefix (`<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
 
 ### Keys
 
@@ -418,6 +422,52 @@ Times are UTC with microseconds (`2026-12-27T11:44:03.000000Z`). `database_mark.
 Only `director-db upgrade` handles the mark. A direct `alembic upgrade` neither checks nor sets it, and the Vikunja database has none. The mark does not notice a copy of the whole server (a volume snapshot, a disk image, a point-in-time recovery), nor a dump that is loaded into a database that already has a mark: one whose tables were dropped, or an empty one that a failed first install left behind. Nor does it notice records that `director-db import` or `first-run-restore` brings into a marked database. It also does not show that a restore by hand stopped half-way: only `loading` says that, and the steps above do not write it.
 
 To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()`.
+
+## Backup sets
+
+`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule or uploads their output yet.
+
+The work is split into two commands so that no process holds both a database login and what comes after it. They can run in two containers that share the work folder.
+
+```sh
+director-db backup dump --work DIR --installation NAME (--vikunja-credentials DIR | --no-vikunja)
+                        [--vikunja-database NAME] [--lock-timeout SECONDS] [--dump-timeout SECONDS]
+director-db backup seal --work DIR --out DIR [--keep-plain]
+```
+
+| Setting | Meaning |
+|---|---|
+| `PG*` | Server, TLS settings and owner login of the platform database (`dump` only) |
+| `--vikunja-credentials DIR` | Folder with the files `username` and `password` of Vikunja's owner, as its Secret is mounted. The database `--vikunja-database` (default `vikunja`) is on the same server; a set from two servers is refused |
+| `--installation NAME` | Names the installation in the set and in its upload prefix: 1 to 40 characters of `a-z`, `0-9` and `-` |
+| `PLATFORM_RELEASE` | The platform release, in the form of an image tag (`dump` only) |
+| `DB_BACKUP_AGE_RECIPIENTS` | As for the pre-migration backup, but at least **two** different recipients: with a single one, a lost key makes every backup worthless (`seal` only) |
+| `DB_BACKUP_SCRATCH_LIMIT_BYTES` | Optional size limit of the folder that the command writes: both dumps for `dump`, the encrypted files for `seal`. Without it the free space is the limit |
+| `--lock-timeout` | Default 300. How long `dump` waits for a running migration, and for a table lock |
+| `--dump-timeout` | Default 600. Budget for each database, from the moment the migration lock is held: `pg_dump`, the digests and `pg_restore --list` |
+
+**`dump`** writes `platform.dump`, `vikunja.dump` and `facts.json` into the work folder (`0600`; the folder is created with, or set to, `0700`). A folder that another user owns, such as the root of an `emptyDir`, is refused: name a folder below it. For each database it
+
+1. locks every ordinary table of `public` with `ACCESS SHARE`, before its transaction takes a snapshot, and exports that snapshot. It starts again when the set of tables changed meanwhile. A table that is rewritten between the snapshot and the lock would otherwise look empty;
+2. reads every sequence, then runs `pg_dump --snapshot` with the arguments of the pre-migration backup;
+3. counts and hashes every table in the same snapshot (`agent_director_db/digests.py`), with fixed settings for everything that changes the text of a row;
+4. checks the archive with `pg_restore --list`.
+
+A row written meanwhile is in neither the dump nor the digest, so a database restored from the dump gives the same digests. `digests.compare` reports a missing or unexpected table, a different row count, or `content differs`, and never a stored value. Sequences do not follow a snapshot, so a value that is equal or higher is accepted. A digest finds loss and damage. It does not protect against somebody who forges a dump.
+
+**Locks.** Writes go on during a backup; changes of the structure wait. The platform database is read under the shared migration lock, like an export: a migrator waits for its own `--lock-timeout`, and `dump` waits for a running migration and exits `75` on expiry. Vikunja has no such lock, so a migration of its own that meets a backup waits for the table locks. `pg_dump` would then queue behind that migration, which waits for the backup, so it gives up after 10 seconds; the backup lets the migration pass and takes a new snapshot, at most five times.
+
+**`seal`** needs no database. It encrypts both dumps and `set.json` for every recipient into the output folder and deletes the plain files, also after an error. `--keep-plain` leaves the dumps and `facts.json` after a success, for a check that restores them; whoever runs it deletes them. After an error the output folder holds none of the files.
+
+| File | Content |
+|---|---|
+| `platform.dump.age`, `vikunja.dump.age` | The encrypted dumps |
+| `set.json.age` | Encrypted. Installation, the server's `system_identifier`, time, platform release, PostgreSQL version and, for each database, the schema head or Vikunja's newest migration, sizes, SHA-256 of the plain and the encrypted dump, the count and digest of every table, and the sequences |
+| `upload.json` | The only readable file: the object prefix `<installation>/<system_identifier>/<UTC time>-<8 hex>/`, the time, and the SHA-256 and MD5 of the other files in upload order, `set.json.age` last. A set without `set.json.age` is incomplete |
+
+`time` is when the snapshot of the platform database was taken; Vikunja's follows seconds later. Both JSON files have `version: 1`, and `backup_set.parse_set` and `parse_upload` refuse an unknown field or version.
+
+Exit codes are those of "Migrations and the `director-db` CLI".
 
 ## Identity schema
 

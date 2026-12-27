@@ -1,0 +1,590 @@
+"""A backup set: both databases dumped, counted, hashed, and encrypted together.
+
+``dump_set`` holds the database logins and writes plain dumps and ``facts.json`` into
+a private work folder. ``seal_set`` needs no login: it encrypts everything for the
+public recipients and writes ``set.json.age``, which describes the set, and
+``upload.json``, the only readable file, which tells the uploader what to send. The
+two steps can run in separate containers that share the work folder.
+
+Imported lazily by the CLI, because it needs the ``ops`` extra.
+"""
+
+import contextlib
+import logging
+import os
+import re
+import secrets
+import stat
+from collections.abc import Callable, Generator, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Final, Literal, Self, TypeVar, get_args
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
+from sqlalchemy import Connection
+
+from agent_director_db import backup, backup_crypto, migrate, vikunja
+from agent_director_db.backup_types import (
+    DEFAULT_DUMP_TIMEOUT_S,
+    BackupConfigError,
+    BackupPreflightError,
+    BackupSetError,
+)
+from agent_director_db.digests import DatabaseDigests, snapshot_digests
+from agent_director_db.engine import create_sync
+from agent_director_db.locks import (
+    acquire_migration_shared_lock,
+    release_migration_shared_lock,
+)
+
+RELEASE_VARIABLE = "PLATFORM_RELEASE"
+VIKUNJA_DATABASE = "vikunja"
+MIN_RECIPIENTS = 2
+
+FACTS_FILE = "facts.json"
+SET_FILE = "set.json"
+SEALED_SET_FILE = "set.json.age"
+UPLOAD_FILE = "upload.json"
+
+DatabaseName = Literal["platform", "vikunja"]
+SealedName = Literal["platform.dump.age", "vikunja.dump.age", "set.json.age"]
+DATABASE_NAMES: Final[tuple[DatabaseName, ...]] = get_args(DatabaseName)
+
+_PRIVATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+_MAX_CREDENTIAL_BYTES = 1024
+_MAX_FACTS_BYTES = 16 * 1024**2
+_SPACE_HINT = "give the volume of the backup more space"
+_INSTALLATION = r"^[a-z0-9-]{1,40}$"
+_RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+_SHA256 = r"^[0-9a-f]{64}$"
+_STAMP = "%Y%m%dT%H%M%SZ"
+
+_logger = logging.getLogger("agent_director_db.backup_set")
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
+    )
+
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+Sha256 = Annotated[str, Field(pattern=_SHA256)]
+
+
+class DatabaseFacts(DatabaseDigests):
+    """One database at the moment of its snapshot.
+
+    ``revision`` is the schema head of the platform database, or Vikunja's newest
+    migration.
+    """
+
+    revision: str = Field(min_length=1)
+    database_bytes: int = Field(ge=0)
+
+
+class SealedDatabase(DatabaseFacts):
+    plain_bytes: int = Field(ge=0)
+    plain_sha256: Sha256
+    cipher_bytes: int = Field(ge=0)
+    cipher_sha256: Sha256
+
+
+class _Header(_Strict):
+    version: Literal[1]
+    installation: str = Field(pattern=_INSTALLATION)
+    system_identifier: str = Field(pattern=r"^[0-9]{1,20}$")
+    taken_at: AwareDatetime
+    platform_release: str = Field(pattern=_RELEASE)
+    postgresql_version_num: int
+
+
+def _require_platform(databases: Mapping[DatabaseName, object]) -> None:
+    if "platform" not in databases:
+        raise ValueError("the platform database is missing")
+
+
+class SetFacts(_Header):
+    """``facts.json``: what ``dump_set`` saw, for ``seal_set`` and the restore check."""
+
+    databases: dict[DatabaseName, DatabaseFacts]
+
+    @model_validator(mode="after")
+    def _has_platform(self) -> Self:
+        _require_platform(self.databases)
+        return self
+
+
+class BackupSet(_Header):
+    """``set.json``: the whole description of a set. It exists only encrypted."""
+
+    databases: dict[DatabaseName, SealedDatabase]
+
+    @model_validator(mode="after")
+    def _has_platform(self) -> Self:
+        _require_platform(self.databases)
+        return self
+
+
+class UploadFile(_Strict):
+    name: SealedName
+    sha256: Sha256
+    md5: str = Field(pattern=r"^[A-Za-z0-9+/]{22}==$")
+
+
+class UploadManifest(_Strict):
+    """``upload.json``: what the uploader sends, in this order, and under which prefix.
+
+    It is not encrypted, so it holds no table name, count or size.
+    """
+
+    version: Literal[1]
+    prefix: str = Field(
+        pattern=r"^[a-z0-9-]{1,40}/[0-9]{1,20}/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/$"
+    )
+    taken_at: AwareDatetime
+    files: tuple[UploadFile, ...] = Field(min_length=2, max_length=3)
+
+    @model_validator(mode="after")
+    def _set_comes_last(self) -> Self:
+        names = [file.name for file in self.files]
+        if len(set(names)) != len(names) or names[-1] != SEALED_SET_FILE:
+            raise ValueError("every file is named once and the set comes last")
+        return self
+
+
+def _read_model(model: type[ModelT], raw: bytes, name: str) -> ModelT:
+    try:
+        return model.model_validate_json(raw)
+    except ValidationError as exc:
+        first = exc.errors(include_url=False, include_input=False)[0]
+        where = ".".join(str(part) for part in first["loc"]) or "the file"
+        raise BackupSetError(f"{name} is not valid: {where}: {first['msg']}") from None
+
+
+def parse_facts(raw: bytes) -> SetFacts:
+    return _read_model(SetFacts, raw, FACTS_FILE)
+
+
+def parse_set(raw: bytes) -> BackupSet:
+    return _read_model(BackupSet, raw, SET_FILE)
+
+
+def parse_upload(raw: bytes) -> UploadManifest:
+    return _read_model(UploadManifest, raw, UPLOAD_FILE)
+
+
+def _dump_name(name: DatabaseName) -> str:
+    return f"{name}.dump"
+
+
+_PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
+_SEALED_FILES: Final = (*get_args(SealedName), UPLOAD_FILE)
+
+
+def _remove(directory: Path, names: Iterable[str]) -> None:
+    """Remove what is there, and try every name before the first error is raised."""
+    failure: OSError | None = None
+    for name in names:
+        try:
+            (directory / name).unlink(missing_ok=True)
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise BackupSetError(
+            f"cannot remove a file from {directory}: {failure.strerror}"
+        ) from None
+
+
+def _private_directory(path: Path) -> None:
+    """Create ``path`` with mode ``0700``, or make an own directory private."""
+    try:
+        with contextlib.suppress(FileExistsError):
+            path.mkdir(mode=0o700)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise BackupSetError(f"{path} is not a directory")
+        if info.st_uid != os.geteuid():
+            raise BackupSetError(
+                f"{path} belongs to another user; name a folder below it, which is "
+                "then created"
+            )
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            path.chmod(0o700)
+    except OSError as exc:
+        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+
+
+def _write_private(path: Path, model: BaseModel) -> None:
+    with os.fdopen(os.open(path, _PRIVATE_FILE, 0o600), "wb") as handle:
+        handle.write(model.model_dump_json(indent=2).encode() + b"\n")
+
+
+def _credential(directory: Path, name: str) -> str:
+    """One line from a mounted Secret's file. Errors name the file, never its content."""
+    path = directory / name
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_MAX_CREDENTIAL_BYTES + 1)
+    except OSError as exc:
+        raise BackupConfigError(f"cannot read {path}: {exc.strerror}") from None
+    try:
+        value = data.decode("utf-8").removesuffix("\n")
+    except UnicodeDecodeError:
+        value = ""
+    if not value or not value.isprintable() or len(data) > _MAX_CREDENTIAL_BYTES:
+        raise BackupConfigError(f"{path} must hold one line of printable text")
+    return value
+
+
+def _matching(value: str, pattern: str, message: str) -> str:
+    if re.fullmatch(pattern, value) is None:
+        raise BackupConfigError(message)
+    return value
+
+
+@dataclass(frozen=True)
+class _Source:
+    name: DatabaseName
+    environ: Mapping[str, str]
+    version_table: str
+    revision: Callable[[Connection], str | None]
+    takes_migration_lock: bool
+
+
+@dataclass(frozen=True)
+class _ServerFacts:
+    system_identifier: str
+    version_num: int
+
+
+def _vikunja_revision(connection: Connection) -> str | None:
+    state = vikunja.read_state(connection)
+    return state.head if state is not None else None
+
+
+@contextlib.contextmanager
+def _shared_migration_lock(connection: Connection, timeout_s: float) -> Generator[None]:
+    acquire_migration_shared_lock(connection, timeout_s=timeout_s)
+    try:
+        yield
+    finally:
+        try:
+            release_migration_shared_lock(connection)
+        except Exception:  # noqa: BLE001 - the lock ends with the session
+            connection.invalidate()
+
+
+class _Dumper:
+    """Dumps one source after the other into ``work``."""
+
+    def __init__(
+        self,
+        work: Path,
+        *,
+        lock_timeout_s: float,
+        dump_timeout_s: float,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self._work = work
+        self._lock_timeout_s = lock_timeout_s
+        self._dump_timeout_s = dump_timeout_s
+        self._clock = clock
+        self._used_bytes = 0
+
+    def dump(self, source: _Source) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
+        engine = create_sync(source.environ)
+        try:
+            with engine.connect() as raw:
+                connection = raw.execution_options(isolation_level="AUTOCOMMIT")
+                lock = (
+                    _shared_migration_lock(connection, self._lock_timeout_s)
+                    if source.takes_migration_lock
+                    else contextlib.nullcontext()
+                )
+                with lock:
+                    return self._dump_locked(source, connection)
+        finally:
+            engine.dispose()
+
+    def _dump_locked(
+        self, source: _Source, connection: Connection
+    ) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
+        search_path = source.environ.get("PATH")
+        pg_dump = backup.resolve_tool("pg_dump", search_path)
+        pg_restore = backup.resolve_tool("pg_restore", search_path)
+        budget = backup.Budget(self._dump_timeout_s)
+        backup.preflight(
+            pg_dump,
+            source.environ,
+            budget,
+            self._work,
+            used_bytes=self._used_bytes,
+            space_hint=_SPACE_HINT,
+        )
+        target = self._work / _dump_name(source.name)
+        taken_at = self._clock()
+        revision: str | None = None
+
+        def dump(snapshot: str) -> None:
+            nonlocal taken_at, revision
+            taken_at = self._clock()
+            revision = source.revision(connection)
+            if not revision:
+                raise BackupPreflightError(
+                    f"the {source.name} database holds no finished schema to back up"
+                )
+            backup.dump_database(
+                pg_dump, target, source.environ, budget, snapshot=snapshot
+            )
+
+        digests = snapshot_digests(
+            connection,
+            lock_timeout_s=self._lock_timeout_s,
+            during=dump,
+            remaining=budget.remaining,
+        )
+        backup.verify_archive(
+            pg_restore, target, source.version_table, source.environ, budget
+        )
+        self._used_bytes += target.stat().st_size
+        row = connection.exec_driver_sql(
+            "SELECT pg_database_size(current_database()), "
+            "(SELECT system_identifier::text FROM pg_control_system()), "
+            "current_setting('server_version_num')::int"
+        ).one()
+        assert revision is not None
+        facts = DatabaseFacts(
+            tables=digests.tables,
+            sequences=digests.sequences,
+            revision=revision,
+            database_bytes=row[0],
+        )
+        return facts, _ServerFacts(row[1], row[2]), taken_at
+
+
+def _vikunja_environment(
+    environ: Mapping[str, str], credentials: Path, database: str
+) -> dict[str, str]:
+    """The platform's server and TLS settings with Vikunja's database and login."""
+    return {
+        **environ,
+        "PGDATABASE": database,
+        "PGUSER": _credential(credentials, "username"),
+        "PGPASSWORD": _credential(credentials, "password"),
+    }
+
+
+def dump_set(
+    environ: Mapping[str, str],
+    work: Path,
+    *,
+    installation: str,
+    vikunja_credentials: Path | None,
+    vikunja_database: str = VIKUNJA_DATABASE,
+    lock_timeout_s: float,
+    dump_timeout_s: float = DEFAULT_DUMP_TIMEOUT_S,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> SetFacts:
+    """Dump the platform database, and Vikunja's unless it has no credentials.
+
+    ``environ`` holds the platform's ``PG*`` variables and ``PLATFORM_RELEASE``.
+    The platform database is read under the shared migration lock, so no migration
+    runs meanwhile. ``dump_timeout_s`` is the budget of each database, counted from
+    the moment that lock is held. After an error no plain file is left in ``work``.
+    """
+    _matching(
+        installation,
+        _INSTALLATION,
+        "the installation name must be 1 to 40 lowercase letters, digits or '-'",
+    )
+    release = _matching(
+        environ.get(RELEASE_VARIABLE, ""),
+        _RELEASE,
+        f"{RELEASE_VARIABLE} must hold the platform release of this image",
+    )
+    sources = [
+        _Source(
+            "platform",
+            environ,
+            "alembic_version",
+            migrate.current_revision,
+            takes_migration_lock=True,
+        )
+    ]
+    if vikunja_credentials is not None:
+        sources.append(
+            _Source(
+                "vikunja",
+                _vikunja_environment(environ, vikunja_credentials, vikunja_database),
+                "migration",
+                _vikunja_revision,
+                takes_migration_lock=False,
+            )
+        )
+    _private_directory(work)
+    # A run that was killed leaves its plain files behind.
+    _remove(work, _PLAIN_FILES)
+    dumper = _Dumper(
+        work,
+        lock_timeout_s=lock_timeout_s,
+        dump_timeout_s=dump_timeout_s,
+        clock=clock,
+    )
+    try:
+        results = {source.name: dumper.dump(source) for source in sources}
+        servers = {server for _, server, _ in results.values()}
+        if len(servers) != 1:
+            raise BackupSetError("the databases are not on the same server")
+        (server,) = servers
+        facts = SetFacts(
+            version=1,
+            installation=installation,
+            system_identifier=server.system_identifier,
+            taken_at=results["platform"][2],
+            platform_release=release,
+            postgresql_version_num=server.version_num,
+            databases={name: result[0] for name, result in results.items()},
+        )
+        _write_private(work / FACTS_FILE, facts)
+    except BaseException:
+        _remove(work, _PLAIN_FILES)
+        raise
+    return facts
+
+
+def _recipients(environ: Mapping[str, str]) -> tuple[str, ...]:
+    recipients = backup_crypto.parse_recipients(
+        environ.get(backup_crypto.RECIPIENTS_VARIABLE, "")
+    )
+    if len(recipients) < MIN_RECIPIENTS:
+        raise BackupConfigError(
+            f"{backup_crypto.RECIPIENTS_VARIABLE} must name at least "
+            f"{MIN_RECIPIENTS} different recipients; with a single one, a lost key "
+            "makes every backup worthless"
+        )
+    return recipients
+
+
+def _read_facts(work: Path) -> SetFacts:
+    try:
+        with (work / FACTS_FILE).open("rb") as handle:
+            raw = handle.read(_MAX_FACTS_BYTES + 1)
+    except OSError as exc:
+        raise BackupSetError(f"cannot read {FACTS_FILE}: {exc.strerror}") from None
+    if len(raw) > _MAX_FACTS_BYTES:
+        raise BackupSetError(f"{FACTS_FILE} is larger than {_MAX_FACTS_BYTES} bytes")
+    return parse_facts(raw)
+
+
+def _check_space(
+    environ: Mapping[str, str],
+    out: Path,
+    plain: Iterable[Path],
+    recipients: tuple[str, ...],
+) -> None:
+    needed = sum(
+        backup_crypto.max_cipher_bytes(path.stat().st_size, recipients)
+        for path in plain
+    )
+    limit = backup.scratch_limit(environ, out)
+    if needed > limit:
+        raise BackupPreflightError(
+            f"the encrypted dumps need {needed} bytes, above the {limit} byte limit "
+            f"of {out}; {_SPACE_HINT}"
+        )
+
+
+def _seal(
+    environ: Mapping[str, str], work: Path, out: Path, *, keep_plain: bool
+) -> UploadManifest:
+    recipients = _recipients(environ)
+    facts = _read_facts(work)
+    plain = {name: work / _dump_name(name) for name in facts.databases}
+    for path in plain.values():
+        if not path.is_file():
+            raise BackupSetError(f"{path.name} is missing from {work}")
+    _check_space(environ, out, plain.values(), recipients)
+
+    files: list[UploadFile] = []
+
+    def encrypt(source: Path) -> tuple[Path, str, str]:
+        cipher = out / f"{source.name}.age"
+        plain_sha256 = backup_crypto.encrypt_file(source, cipher, recipients)
+        digests = backup_crypto.digest_file(cipher)
+        files.append(
+            UploadFile.model_validate(
+                {
+                    "name": cipher.name,
+                    "sha256": digests.sha256_hex,
+                    "md5": digests.md5_b64,
+                }
+            )
+        )
+        return cipher, plain_sha256, digests.sha256_hex
+
+    databases: dict[DatabaseName, SealedDatabase] = {}
+    for name, path in plain.items():
+        cipher, plain_sha256, cipher_sha256 = encrypt(path)
+        databases[name] = SealedDatabase(
+            **dict(facts.databases[name]),
+            plain_bytes=path.stat().st_size,
+            plain_sha256=plain_sha256,
+            cipher_bytes=cipher.stat().st_size,
+            cipher_sha256=cipher_sha256,
+        )
+        if not keep_plain:
+            path.unlink()
+    header = {name: getattr(facts, name) for name in _Header.model_fields}
+    # In the work folder, so that nothing readable is ever in the output folder.
+    description = work / SET_FILE
+    _write_private(description, BackupSet(**header, databases=databases))
+    encrypt(description)
+    stamp = facts.taken_at.astimezone(UTC).strftime(_STAMP)
+    manifest = UploadManifest(
+        version=1,
+        prefix=(
+            f"{facts.installation}/{facts.system_identifier}/"
+            f"{stamp}-{secrets.token_hex(4)}/"
+        ),
+        taken_at=facts.taken_at,
+        files=tuple(files),
+    )
+    _write_private(out / UPLOAD_FILE, manifest)
+    return manifest
+
+
+def seal_set(
+    environ: Mapping[str, str], work: Path, out: Path, *, keep_plain: bool = False
+) -> UploadManifest:
+    """Encrypt what ``dump_set`` wrote for every recipient, without a database login.
+
+    The plain files are deleted, also after an error. Only ``keep_plain`` leaves the
+    dumps and ``facts.json`` after success, for the check that restores them. After an
+    error ``out`` holds none of the set's files.
+    """
+    kept = False
+    try:
+        _private_directory(out)
+        if work.exists() and out.samefile(work):
+            raise BackupSetError("the work folder and the output folder must differ")
+        _remove(out, _SEALED_FILES)
+        try:
+            manifest = _seal(environ, work, out, keep_plain=keep_plain)
+        except BaseException:
+            _remove(out, _SEALED_FILES)
+            raise
+        kept = keep_plain
+        return manifest
+    finally:
+        _remove(work, (SET_FILE,) if kept else _PLAIN_FILES)

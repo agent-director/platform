@@ -1,4 +1,4 @@
-"""``director-db``: migration, definitions and records export/import, first-run restore.
+"""``director-db``: migration, export/import, first-run restore, backup sets.
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
@@ -38,6 +38,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_TEMPFAIL = 75
 DEFAULT_LOCK_TIMEOUT_S = 120
+DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
 
 _VERSION_COLUMN_LENGTH = 32
 _REVISION_NUMBER = re.compile(r"^(\d{4})_")
@@ -413,6 +414,118 @@ def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_backup_dump(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup_set
+
+    facts = backup_set.dump_set(
+        os.environ,
+        Path(args.work),
+        installation=args.installation,
+        vikunja_credentials=(
+            None if args.no_vikunja else Path(args.vikunja_credentials)
+        ),
+        vikunja_database=args.vikunja_database,
+        lock_timeout_s=args.lock_timeout,
+        dump_timeout_s=args.dump_timeout,
+    )
+    for name, database in facts.databases.items():
+        rows = sum(table.rows for table in database.tables.values())
+        sys.stdout.write(
+            f"dumped {name} at {database.revision}: "
+            f"{len(database.tables)} tables, {rows} rows\n"
+        )
+    return EXIT_OK
+
+
+def _cmd_backup_seal(args: argparse.Namespace) -> int:
+    from agent_director_db import backup_set
+
+    manifest = backup_set.seal_set(
+        os.environ, Path(args.work), Path(args.out), keep_plain=args.keep_plain
+    )
+    sys.stdout.write(f"sealed {len(manifest.files)} files for {manifest.prefix}\n")
+    return EXIT_OK
+
+
+def _add_backup_parser(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    backup_parser = commands.add_parser(
+        "backup", help="back up the platform and Vikunja databases as one set"
+    )
+    backup_commands = backup_parser.add_subparsers(dest="backup_command", required=True)
+
+    dump = backup_commands.add_parser(
+        "dump",
+        help="dump both databases and count and hash every table; writes plain files",
+    )
+    dump.add_argument(
+        "--work",
+        required=True,
+        metavar="DIR",
+        help="private folder for the plain dumps; created with mode 0700",
+    )
+    dump.add_argument(
+        "--installation",
+        required=True,
+        metavar="NAME",
+        help="name of this installation: 1 to 40 lowercase letters, digits or '-'",
+    )
+    vikunja_source = dump.add_mutually_exclusive_group(required=True)
+    vikunja_source.add_argument(
+        "--vikunja-credentials",
+        metavar="DIR",
+        help="folder with the files 'username' and 'password' of Vikunja's owner",
+    )
+    vikunja_source.add_argument(
+        "--no-vikunja", action="store_true", help="back up the platform database only"
+    )
+    dump.add_argument(
+        "--vikunja-database",
+        default="vikunja",
+        metavar="NAME",
+        help="name of Vikunja's database, on the platform's server (default vikunja)",
+    )
+    dump.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_BACKUP_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for a running migration, and for a table lock "
+        f"(default {DEFAULT_BACKUP_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    dump.add_argument(
+        "--dump-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_DUMP_TIMEOUT_S,
+        metavar="SECONDS",
+        help="time budget for each database: pg_dump, the digests and pg_restore "
+        f"--list (default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    dump.set_defaults(handler=_cmd_backup_dump, action="backup dump")
+
+    seal = backup_commands.add_parser(
+        "seal", help="encrypt the dumped files and delete them; needs no database"
+    )
+    seal.add_argument(
+        "--work", required=True, metavar="DIR", help="the folder 'backup dump' wrote"
+    )
+    seal.add_argument(
+        "--out",
+        required=True,
+        metavar="DIR",
+        help="private folder for the encrypted files and upload.json; created with "
+        "mode 0700",
+    )
+    seal.add_argument(
+        "--keep-plain",
+        action="store_true",
+        help="leave the plain dumps and facts.json in the work folder on success",
+    )
+    seal.set_defaults(handler=_cmd_backup_seal, action="backup seal")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="director-db", description="Agent Director database migrations."
@@ -580,6 +693,8 @@ def build_parser() -> argparse.ArgumentParser:
         "bundle holds role grants",
     )
     restore.set_defaults(handler=_cmd_first_run_restore)
+
+    _add_backup_parser(commands)
 
     vikunja_parser = commands.add_parser(
         "vikunja", help="Vikunja task tracker database operations"

@@ -29,6 +29,7 @@ _BASE_MODULES = (
     "agent_director_db.vikunja",
     "agent_director_db.locks",
     "agent_director_db.backup_types",
+    "agent_director_db.digests",
     "agent_director_db.yamlio",
     "agent_director_db.cli",
 )
