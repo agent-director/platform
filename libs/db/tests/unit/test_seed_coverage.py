@@ -51,7 +51,11 @@ EXCEPTION_FIELDS = {"table", "column", "value", "reason"}
 # What stands before a list of values in SQL. For a plain column that is its name.
 VALUE_LIST = re.compile(r'(\w+|\S)"?\s*(?:\bIN\s*\(|=\s*ANY\s*\()', re.IGNORECASE)
 # The same list, spelled as comparisons of one column.
-VALUE_CHAIN = re.compile(r"(\w+)\s*=\s*'[^']*'[\s)]+OR[\s(]+\1\s*=\s*'", re.IGNORECASE)
+VALUE_CHAIN = re.compile(
+    r"""(\w+)"?(?:::\w+|\s*->>\s*'\w+')?\s*=\s*'[^']*'(?:::\w+)?[\s)]+
+    OR[\s(]+(?:\w+\.)?"?\1"?(?:::\w+|\s*->>\s*'\w+')?\s*=\s*'""",
+    re.IGNORECASE | re.VERBOSE,
+)
 # A default that is one literal, with or without a cast.
 LITERAL_DEFAULT = re.compile(r"'(?P<text>[^']*)'(?:::\w+)?|(?P<bare>[\w.]+)")
 # The binding tables whose config accepts only the default ``{}``.
@@ -176,7 +180,8 @@ def report(gaps: set[Gap], exceptions: set[Gap]) -> list[str]:
 def unreadable_value_lists(metadata: MetaData) -> list[str]:
     """CHECKs that list values in plain SQL for a column whose values nothing can read.
 
-    A rule across columns may name some values of a column that has a readable list.
+    A rule across columns may name some values of a column that has a readable list. Values
+    in a regular expression or behind a function are not found.
     """
     found: list[str] = []
     for table in metadata.tables.values():
@@ -367,6 +372,10 @@ def test_an_exception_covers_its_gap_only(metadata: MetaData) -> None:
         "(auto_note ->> 'kind') IN ('a')",
         "title = 'a' OR title = 'b'",
         "(title = 'a') OR (title = 'b')",
+        "\"title\" = 'a' OR \"title\" = 'b'",
+        "tasks.title::text = 'a' OR tasks.title::text = 'b'",
+        "title = 'a'::text OR title = 'b'::text",
+        "auto_note ->> 'kind' = 'a' OR auto_note ->> 'kind' = 'b'",
     ],
 )
 def test_a_value_list_in_plain_sql_is_reported(metadata: MetaData, sql: str) -> None:

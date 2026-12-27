@@ -54,6 +54,12 @@ STORELESS_KINDS = {
     *("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"),
 }
 
+# Types of pod volume that pod_stores reads, and those that hold nothing of their own.
+KNOWN_VOLUMES = {
+    *("hostPath", "persistentVolumeClaim", "secret", "projected"),
+    *("configMap", "downwardAPI", "emptyDir"),
+}
+
 
 def secret_references(node: Any) -> Iterator[tuple[str, set[str], bool]]:
     """Each Secret that a pod names, the keys it reads, and whether the pod needs it."""
@@ -119,6 +125,18 @@ def pod_stores(
             yield Store("volume", claim, namespace)
 
 
+def unknown_types(documents: list[Manifest]) -> set[str]:
+    """Kinds of object and of pod volume that may store something nobody reads."""
+    volumes = {
+        kind
+        for template in all_pod_templates(documents)
+        for volume in template["spec"].get("volumes") or []
+        for kind in volume.keys() - {"name"} - KNOWN_VOLUMES
+    }
+    kinds = {item["kind"] for item in documents} - STORING_KINDS - STORELESS_KINDS
+    return kinds | {f"volume type {kind}" for kind in volumes}
+
+
 def chart_stores(documents: list[Manifest]) -> set[Store]:
     """Everything that holds data in the rendered ``documents``, or that they need."""
     rendered = {
@@ -181,12 +199,11 @@ def problems(
         entry.store: entry for entry in entries if entry.store.kind in CHART_KINDS
     }
     found: list[str] = []
-    unknown = {item["kind"] for item in documents} - STORING_KINDS - STORELESS_KINDS
     found += [
-        f"{kind}: this guard does not know whether such an object stores something or "
-        "creates something that does. Teach chart_stores to read it, or add it to "
-        "STORELESS_KINDS, both in tests/unit/test_persistence_list.py."
-        for kind in sorted(unknown)
+        f"{kind}: this guard does not know whether it stores something or creates "
+        "something that does. Teach chart_stores to read it, or add it to STORELESS_KINDS "
+        "or KNOWN_VOLUMES, all in tests/unit/test_persistence_list.py."
+        for kind in sorted(unknown_types(documents))
     ]
     if missing := stores - listed.keys():
         found.append(undecided(missing))
@@ -309,17 +326,6 @@ def pod_with(**spec: Any) -> Manifest:
         (
             pod_with(
                 volumes=[
-                    {
-                        "name": "csi",
-                        "csi": {"nodePublishSecretRef": {"name": "driver-key"}},
-                    }
-                ]
-            ),
-            "secret/driver-key",
-        ),
-        (
-            pod_with(
-                volumes=[
                     {"name": "own", "persistentVolumeClaim": {"claimName": "by-hand"}}
                 ]
             ),
@@ -415,6 +421,21 @@ def test_a_kind_that_the_guard_does_not_know_is_reported(
         document = {"kind": kind, "metadata": metadata}
         (problem,) = problems([*production, document], read_stores(), set())
         assert problem.startswith(f"{kind}: this guard does not know")
+
+
+@pytest.mark.parametrize("kind", ["nfs", "iscsi", "csi", "azureFile", "ephemeral"])
+def test_a_volume_type_that_the_guard_does_not_know_is_reported(
+    production: list[Manifest], kind: str
+) -> None:
+    document = pod_with(volumes=[{"name": "new", kind: {}}])
+    (problem,) = problems([*production, document], read_stores(), set())
+    assert problem.startswith(f"volume type {kind}: this guard does not know")
+
+
+def test_the_secret_of_a_csi_driver_is_read() -> None:
+    driver = {"driver": "d", "nodePublishSecretRef": {"name": "driver-key"}}
+    document = pod_with(volumes=[{"name": "new", "csi": driver}])
+    assert chart_stores([document]) == {Store("secret", "driver-key", "platform")}
 
 
 def test_the_database_credentials_count_as_one_store() -> None:
