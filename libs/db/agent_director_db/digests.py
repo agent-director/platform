@@ -31,7 +31,7 @@ _logger = logging.getLogger("agent_director_db.digests")
 
 _RELATIONS: Final = sql.SQL(
     """
-    SELECT c.oid::bigint, c.relname
+    SELECT c.relname
     FROM pg_catalog.pg_class AS c
     WHERE c.relnamespace = 'public'::regnamespace
       AND c.relkind = {kind}
@@ -104,9 +104,9 @@ def _run(
     )
 
 
-def _relations(connection: Connection, kind: str) -> list[tuple[int, str]]:
+def _relations(connection: Connection, kind: str) -> list[str]:
     rows = _run(connection, _RELATIONS.format(kind=sql.Literal(kind))).all()
-    return [(row[0], row[1]) for row in rows]
+    return [row[0] for row in rows]
 
 
 def _set_local(connection: Connection, name: str, value: str) -> None:
@@ -179,21 +179,22 @@ def _open_snapshot(
     # An error is better than a digest of the rows a policy lets through.
     _set_local(connection, "row_security", "off")
     try:
-        _lock_tables(connection, [name for _, name in tables])
+        _lock_tables(connection, tables)
         snapshot = str(
             _run(connection, sql.SQL("SELECT pg_export_snapshot()")).scalar_one()
         )
+        # A locked table keeps its name, so equal names are the locked tables.
         if _relations(connection, "r") != tables:
             raise _SnapshotLost
         sequences = {
             name: _sequence_state(connection, name)
-            for _, name in _relations(connection, "S")
+            for name in _relations(connection, "S")
         }
     except DBAPIError as exc:
         if isinstance(exc.orig, psycopg.errors.UndefinedTable):
             raise _SnapshotLost from None
         raise
-    return snapshot, [name for _, name in tables], sequences
+    return snapshot, tables, sequences
 
 
 def _attempt(

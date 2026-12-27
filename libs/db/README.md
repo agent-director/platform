@@ -446,7 +446,7 @@ director-db backup seal --work DIR --out DIR [--keep-plain]
 | `--lock-timeout` | Default 300. How long `dump` waits for a running migration, and for a table lock |
 | `--dump-timeout` | Default 600. One budget for both databases, from the moment the migration lock is held: `pg_dump`, the digests and `pg_restore --list`. Exits `1` when it is spent. The backup's own queries notice within about 80 seconds that a server has disappeared without closing the connection; a `pg_dump` in that situation ends with the budget |
 
-**`dump`** writes `platform.dump`, `vikunja.dump` and `facts.json` into the work folder (`0600`; the folder is created with, or set to, `0700`). A folder that another user owns, such as the root of an `emptyDir`, is refused: name a folder below it. Every process that uses the folders must run as the same user. For each database it
+**`dump`** writes `platform.dump`, `vikunja.dump` and `facts.json` into the work folder (`0600`; the folder is created with, or set to, `0700`). A folder that another user owns, such as the root of an `emptyDir`, is refused: name a folder below it. Every process that uses the folders must run as the same user, and only one run may use them at a time. For each database it
 
 1. locks every ordinary table of `public` with `ACCESS SHARE`, before its transaction takes a snapshot, and exports that snapshot. It starts again when the set of tables changed meanwhile. A table that is rewritten between the snapshot and the lock would otherwise look empty;
 2. reads every sequence, then runs `pg_dump --snapshot` with the arguments of the pre-migration backup;

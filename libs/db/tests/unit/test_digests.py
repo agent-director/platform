@@ -1,5 +1,6 @@
 """Digests: one snapshot for the dump and the hashes, and what a comparison reports."""
 
+import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -278,6 +279,47 @@ def test_a_statement_that_somebody_cancelled_can_be_retried(
     with _autocommit(fresh_db.owner) as connection, pytest.raises(DBAPIError) as caught:
         snapshot_digests(connection, lock_timeout_s=5, remaining=lambda _: 60)
     assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
+
+
+def test_the_session_survives_a_long_dump_whatever_the_database_sets(
+    fresh_db: DbEnv,
+) -> None:
+    _notes(fresh_db.owner)
+    with connect(fresh_db.owner) as connection:
+        for name in ("idle_in_transaction_session_timeout", "transaction_timeout"):
+            connection.execute(
+                sql.SQL("ALTER DATABASE {} SET {} = '2s'").format(
+                    sql.Identifier(fresh_db.database), sql.Identifier(name)
+                )
+            )
+    assert scalar(fresh_db.owner, "SHOW transaction_timeout") == "2s"
+    taken = _read(fresh_db.owner, lambda _snapshot: time.sleep(2.5))
+    assert taken.tables["notes"].rows == 2
+
+
+def test_rows_that_a_policy_hides_are_an_error_and_not_left_out(
+    fresh_db: DbEnv,
+) -> None:
+    _notes(fresh_db.owner)
+    _execute(
+        fresh_db.owner,
+        "ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE public.notes FORCE ROW LEVEL SECURITY",
+    )
+    assert scalar(fresh_db.owner, "SELECT count(*) FROM public.notes") == 0
+    with pytest.raises(DBAPIError, match="row-level security"):
+        _read(fresh_db.owner)
+
+
+def test_a_table_does_not_count_the_rows_of_its_children(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    _execute(
+        fresh_db.owner,
+        "CREATE TABLE public.child () INHERITS (public.notes)",
+        "INSERT INTO public.child (id, a) VALUES (9, 'nine')",
+    )
+    tables = _read(fresh_db.owner).tables
+    assert (tables["notes"].rows, tables["child"].rows) == (2, 1)
 
 
 def test_a_lost_connection_is_reported_as_what_it_is(

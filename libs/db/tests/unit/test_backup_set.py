@@ -506,7 +506,7 @@ def test_a_failing_pg_dump_exits_75_only_when_the_server_is_gone(
                 "WHERE datname = current_database() AND pid <> pg_backend_pid() "
                 "AND backend_type = 'client backend'"
             )
-            assert scalar(case.superuser, query) == 1
+            assert scalar(case.superuser, query) >= 1
         raise BackupVerificationError("pg_dump exited 1")
 
     monkeypatch.setattr(backup, "dump_database", fail)

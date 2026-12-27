@@ -350,35 +350,33 @@ class _Dumper:
                     else contextlib.nullcontext()
                 )
                 with lock:
-                    result = self._dump_locked(source, connection)
+                    if self._budget is None:
+                        # Not earlier, so that waiting for a migration does not count.
+                        self._budget = backup.Budget(self._dump_timeout_s)
+                    budget = self._budget
+                    dumped = self._dump_locked(source, connection, budget)
         finally:
             engine.dispose()
-        self._verify(source)
-        return result
-
-    def _verify(self, source: _Source) -> None:
-        """Check the archive once a waiting migration can go on."""
-        assert self._budget is not None
+        # Not earlier, so that a waiting migration can go on.
         backup.verify_archive(
             backup.resolve_tool("pg_restore", source.environ.get("PATH")),
             self._work / _dump_name(source.name),
             source.version_table,
             source.environ,
-            self._budget,
+            budget,
         )
+        return dumped
 
-    def _dump_locked(self, source: _Source, connection: Connection) -> _Dumped:
+    def _dump_locked(
+        self, source: _Source, connection: Connection, budget: backup.Budget
+    ) -> _Dumped:
         pg_dump = backup.resolve_tool("pg_dump", source.environ.get("PATH"))
-        if self._budget is None:
-            # Not earlier, so that waiting for a migration does not count.
-            self._budget = backup.Budget(self._dump_timeout_s)
-        budget = self._budget
         client = backup.client_major(pg_dump, source.environ, budget)
         target = self._work / _dump_name(source.name)
         taken_at: datetime | None = None
         revision: str | None = None
 
-        def dump(snapshot: str) -> None:
+        def dump_at(snapshot: str) -> None:
             nonlocal taken_at, revision
             taken_at = self._clock()
             revision = source.revision(connection)
@@ -407,7 +405,7 @@ class _Dumper:
         digests = snapshot_digests(
             connection,
             lock_timeout_s=self._lock_timeout_s,
-            during=dump,
+            during=dump_at,
             remaining=budget.remaining,
         )
         self._used_bytes += target.stat().st_size
@@ -570,32 +568,29 @@ def _seal(
             raise BackupSetError(f"{path.name} is missing from {work}")
     _check_space(environ, out, plain.values(), recipients)
 
-    files: list[UploadFile] = []
-
-    def encrypt(source: Path) -> tuple[Path, str, str]:
+    def encrypt(source: Path) -> tuple[str, UploadFile]:
+        """The SHA-256 of ``source``, and its encrypted file in ``out``."""
         cipher = out / f"{source.name}.age"
         plain_sha256 = backup_crypto.encrypt_file(source, cipher, recipients)
         digests = backup_crypto.digest_file(cipher)
-        files.append(
-            UploadFile.model_validate(
-                {
-                    "name": cipher.name,
-                    "sha256": digests.sha256_hex,
-                    "md5": digests.md5_b64,
-                }
-            )
-        )
-        return cipher, plain_sha256, digests.sha256_hex
+        file = {
+            "name": cipher.name,
+            "sha256": digests.sha256_hex,
+            "md5": digests.md5_b64,
+        }
+        return plain_sha256, UploadFile.model_validate(file)
 
+    dumps: list[UploadFile] = []
     databases: dict[DatabaseName, SealedDatabase] = {}
     for name, path in plain.items():
-        cipher, plain_sha256, cipher_sha256 = encrypt(path)
+        plain_sha256, sealed = encrypt(path)
+        dumps.append(sealed)
         databases[name] = SealedDatabase(
             **dict(facts.databases[name]),
             plain_bytes=path.stat().st_size,
             plain_sha256=plain_sha256,
-            cipher_bytes=cipher.stat().st_size,
-            cipher_sha256=cipher_sha256,
+            cipher_bytes=(out / sealed.name).stat().st_size,
+            cipher_sha256=sealed.sha256,
         )
         if not keep_plain:
             path.unlink()
@@ -603,7 +598,7 @@ def _seal(
     # In the work folder, so that nothing readable is ever in the output folder.
     description = work / SET_FILE
     _write_private(description, BackupSet(**header, databases=databases))
-    encrypt(description)
+    _, sealed_description = encrypt(description)
     stamp = facts.taken_at.astimezone(UTC).strftime(backup.STAMP_FORMAT)
     manifest = UploadManifest(
         version=1,
@@ -612,7 +607,7 @@ def _seal(
             f"{stamp}-{secrets.token_hex(4)}/"
         ),
         taken_at=facts.taken_at,
-        files=tuple(files),
+        files=(*dumps, sealed_description),
     )
     _write_private(out / UPLOAD_FILE, manifest)
     return manifest

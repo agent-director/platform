@@ -33,8 +33,8 @@ A backup counts only if it can be restored without the machine that made it, and
 
 ### Restore
 - A backup is loaded into a **new database beside the live one**, compared, and only then renamed into place. The old database stays, closed for connections, until the operator removes it. Dropping the live database first would reveal a wrong key when nothing is left.
-- A **comment on the database** marks it as known and holds its state: open, being loaded by a restore, or locked for writes to outside systems. Only the owner of the database can change it, so no login of the API or the workers can remove the lock. Loading a dump into a newly created database does not set the comment, so a database without it was filled from a dump. A dump must never create the platform database itself (`pg_dump --create`, `pg_restore --create`, `pg_dumpall`), because that sets the comment too. A table would need new rights and a turn on the baseline migration, which has one editor at a time, so backup and restore change no schema.
-- Before the workers start after a restore, interrupted runs are closed and writes to outside systems are locked. Outside accounts are unusable until their owner confirms them, and saved browser sign-ins are deleted.
+- A **comment on the database** marks it as known and holds its state: open, being loaded by a restore, or locked for writes to outside systems. Only the owner of the database and a superuser can change it, so no login of the API or the workers can remove the lock. Loading a dump into a newly created database does not set the comment, so a database without it was filled from a dump. A dump must never create the platform database itself (`pg_dump --create`, `pg_restore --create`, `pg_dumpall`), because that sets the comment too. A table would need new rights and a turn on the baseline migration, which has one editor at a time, so backup and restore change no schema.
+- Before the workers start after a restore, interrupted runs are closed and writes to outside systems are locked. Outside accounts are unusable until their owner confirms them, because the backup cannot know that one was disabled later. Saved browser sign-ins are deleted, because a restored row would find the earlier one by its id.
 - A deleted project cannot be restored into the running platform. The importer takes records only into an empty database. An export of the project stays readable, and can be imported into a fresh installation.
 - No store name is written out a second time, so that a store can move to another chart. Names, logins, certificates and network rules of Postgres and RustFS come from the shared chart helpers. The restore script cannot call a helper, so it reads the names from a ConfigMap that the chart renders.
 
@@ -44,7 +44,7 @@ A backup counts only if it can be restored without the machine that made it, and
 |---|---|
 | Platform database, Vikunja database | Restored from a set |
 | Task results | Restored from a backup of their own. The feature that stores them is not finished without it |
-| Key of the run-state bucket | Kept outside the cluster by the operator. The bucket itself needs no backup |
+| Key of the run-state bucket | Kept outside the cluster by the operator, because a restored cluster cannot read the details of a run without it. The bucket itself is disposable and needs no backup |
 | Temporal's workflows | Lost on purpose: a restored workflow could repeat an outside action |
 | Sandbox snapshots, the Agent Substrate database, Langfuse traces | Lost on purpose. The services start empty |
 | The Tailscale volume, generated passwords and certificates | Lost on purpose, and created again |
