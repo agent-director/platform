@@ -29,7 +29,7 @@ Never edit these files by hand, and never merge them by hand after a rebase. Run
 - Import a model with `import type { MeResponse } from "../contracts/index.ts"`.
 - A field with a default in the API is optional in the types. That holds for request fields such as `LogicalModelCreate.is_global`, and in a response only for the fields of `LogicalModelDefinition` and `ModelDeployment`. Treat a missing one as its default, which its comment names.
 - An amount of money is a decimal string. Show it as text and never pass it to `parseFloat`.
-- `permissions` in `ROUTES` lists alternatives: any one of them gives access. `constraints` are further conditions, in words. The server enforces both. Use them only to decide what to show.
+- `permissions` in `ROUTES` lists alternatives: any one of them gives access. The list is empty for a route with the `auth` `public`, which needs none. `constraints` are further conditions, in words. The server enforces both. Use them only to decide what to show.
 - The budget and quota routes need `platform.usage.view`, which a `viewer` does not have, because spending is more sensitive than the catalog. A viewer sees the catalog pages without budget panels.
 - A route with the status `planned` has no backend yet.
 - `EXAMPLES` is for mocks and tests. Do not import it from a page.

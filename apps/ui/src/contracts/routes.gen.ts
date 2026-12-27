@@ -3,6 +3,7 @@
 //
 // What the OpenAPI document says about each route and the generated types leave out.
 // `permissions` are alternatives: holding any one of them gives access to the route.
+// The list is empty for a route with the auth "public", which needs none.
 // `constraints` are further conditions that the handler enforces.
 // The server enforces every rule; this table grants nothing.
 

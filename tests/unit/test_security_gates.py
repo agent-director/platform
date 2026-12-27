@@ -1162,6 +1162,10 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         " ../../tools/contracts-codegen/generate.mjs"
     )
     assert ui_pkg["scripts"]["test"] == 'node --test "src/**/*.test.ts"'
+    # The first tsc run skips declaration files, so only this one checks api.d.ts.
+    assert ui_pkg["scripts"]["typecheck"].endswith(
+        " && tsc --ignoreConfig --noEmit --strict src/contracts/api.d.ts"
+    )
 
     project_paths = {
         "contracts": "libs/contracts/project.json",
