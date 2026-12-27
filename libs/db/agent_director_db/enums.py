@@ -9,6 +9,7 @@ from sqlalchemy import CheckConstraint
 from contracts.enums import (
     BlockKind,
     InstructionCategory,
+    IntegrationAccess,
     IntegrationKind,
     TransportKind,
     WorkflowNodeKind,
@@ -128,6 +129,7 @@ __all__ = [
     "GradeSeverity",
     "GradeVerdict",
     "InstructionCategory",
+    "IntegrationAccess",
     "IntegrationKind",
     "LadderPhase",
     "LandingPosture",

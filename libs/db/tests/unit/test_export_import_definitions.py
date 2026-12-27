@@ -590,6 +590,48 @@ def test_a_secret_shaped_config_key_is_rejected(pair: Any, tmp_path: Path) -> No
     assert secret not in _message(error)
 
 
+def test_two_tool_bindings_of_a_project_cannot_share_a_name(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer = _signed(pair, tmp_path)
+
+    def edit(rows: list[Any]) -> None:
+        (row,) = [row for row in rows if row["name"] == "local-stdio"]
+        row["name"] = "gh-http"
+
+    rewrite_rows(bundle, signer, "project_integration_bindings.yaml", edit)
+    with pytest.raises(ImportRejected) as error:
+        _dry(pair[1], bundle, signer)
+    assert _message(error) == (
+        "project_integration_bindings[2]: the natural key repeats an earlier row "
+        "(name gh-http)"
+    )
+
+
+def test_an_export_writes_the_long_form_and_an_import_reads_both(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer = _signed(pair, tmp_path)
+    written: list[Any] = []
+
+    def edit(rows: list[Any]) -> None:
+        (row,) = [row for row in rows if row["slug"] == "ask"]
+        written.extend(row["integrations"])
+        row["integrations"] = ["gh-http", row["integrations"][0]]
+
+    rewrite_rows(bundle, signer, "blocks.yaml", edit)
+    assert written == [
+        {"name": "a-tracker", "integration": "gh-http", "access": "change"},
+        {"name": "gh-http", "integration": "gh-http", "access": "read"},
+        {"name": "local-stdio", "integration": "local-stdio", "access": "read"},
+    ]
+    _dry(pair[1], bundle, signer, apply=True, allow_role_grants=True)
+    export_definitions(app_engine(pair[1]), tmp_path / "again", kinds=["blocks"])
+    rows = yaml.safe_load((tmp_path / "again" / "blocks.yaml").read_bytes())
+    (block,) = [row for row in rows if row["slug"] == "ask"]
+    assert block["integrations"] == written[:2]
+
+
 # --- Export options and output hygiene -----------------------------------------------
 
 

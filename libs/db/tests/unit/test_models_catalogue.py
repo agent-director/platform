@@ -47,6 +47,7 @@ from agent_director_db.models.bindings import (
 from agent_director_db.models.catalogue import (
     Agent,
     Block,
+    BlockIntegrationRequirement,
     CatalogueDefinition,
     Credential,
     InstructionProfile,
@@ -291,6 +292,9 @@ class Builder:
             "project_id": project,
             column: definition,
         }
+        if entity == "integrations":
+            # One name for each definition, unless the test chooses one.
+            row["name"] = "tool-" + definition.rpartition("-")[2]
         row.update(c)
         return self._put(table, row)
 
@@ -454,7 +458,7 @@ def test_join_tables_are_composite_key_tables_without_an_id() -> None:
     keys = {
         "agent_instruction_profiles": ["agent_id", "instruction_profile_id"],
         "agent_variants": ["agent_id", "variant_id"],
-        "block_integration_requirements": ["block_id", "integration_id"],
+        "block_integration_requirements": ["block_id", "name"],
     }
     for name, columns in keys.items():
         assert [c.name for c in _meta(name).primary_key.columns] == columns
@@ -517,7 +521,9 @@ def test_natural_keys_and_deferred_positions() -> None:
     assert_unique(_meta("credentials"), ("secret_name",))
     for name in BINDING_TABLES:
         assert_unique(_meta(name), ("project_id", "id"))
-        assert_unique(_meta(name), ("project_id", bindings.entity_column(name)))
+        tool = name == "project_integration_bindings"
+        key = "name" if tool else bindings.entity_column(name)
+        assert_unique(_meta(name), ("project_id", key))
     for name, columns in (
         ("model_deployments", ("logical_model_id", "position")),
         ("agent_instruction_profiles", ("agent_id", "position")),
@@ -1166,6 +1172,12 @@ def test_a_block_command_must_be_a_json_array(world: World) -> None:
         )
 
 
+_REQUIRE = (
+    "INSERT INTO block_integration_requirements"
+    " (block_id, name, integration_id, owner_id) "
+)
+
+
 def test_a_block_can_override_the_model_and_require_integrations(
     world: World,
 ) -> None:
@@ -1178,17 +1190,64 @@ def test_a_block_can_override_the_model_and_require_integrations(
         )
         run_sql(
             connection,
-            "INSERT INTO block_integration_requirements (block_id, integration_id,"
-            " owner_id) VALUES (%s, %s, %s)",
-            (block, world.integration, world.owner),
+            _REQUIRE + "VALUES (%s, 'work', %s, %s), (%s, 'home', %s, %s)",
+            (block, world.integration, world.owner) * 2,
         )
+    assert scalar(
+        world.env,
+        "SELECT string_agg(name || ':' || access, ',' ORDER BY name)"
+        " FROM block_integration_requirements",
+    ) == ("home:read,work:read")
     error = error_of_sql(
         world.env,
-        "INSERT INTO block_integration_requirements (block_id, integration_id,"
-        " owner_id) VALUES (%s, %s, %s)",
+        _REQUIRE + "VALUES (%s, 'work', %s, %s)",
         (block, world.integration, world.owner),
     )
     assert isinstance(error, psycopg.errors.UniqueViolation)
+    error = error_of_sql(
+        world.env, "DELETE FROM integrations WHERE id = %s", (world.integration,)
+    )
+    assert isinstance(error, psycopg.errors.RestrictViolation)
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "rule"),
+    [
+        ("name", "Work", "name_format"),
+        ("name", "w" * 64, "name_format"),
+        ("name", "", "name_format"),
+        ("name", "integ-" + "a" * 24, "name_not_an_id"),
+        ("name", "platform", "name_not_reserved"),
+        ("access", "write", "access_values"),
+    ],
+)
+@pytest.mark.parametrize(
+    "table", ["project_integration_bindings", "block_integration_requirements"]
+)
+def test_a_tool_name_and_access_follow_the_same_rules_in_both_tables(
+    world: World, table: str, column: str, value: str, rule: str
+) -> None:
+    with _transaction(world.env) as connection:
+        Builder(connection, world.owner).binding(
+            "integrations", world.project, world.integration
+        )
+        run_sql(
+            connection,
+            _REQUIRE + "VALUES (%s, 'work', %s, %s)",
+            (world.block, world.integration, world.owner),
+        )
+    assert_check_rejects(
+        world.env, f"UPDATE {table} SET {column} = %s", (value,), f"ck_{table}_{rule}"
+    )
+    if column == "name":
+        model = {
+            "project_integration_bindings": ProjectIntegrationBinding,
+            "block_integration_requirements": BlockIntegrationRequirement,
+        }[table]
+        with pytest.raises(RowValidationError) as caught:
+            validate_row(model, {"name": value})
+        assert caught.value.column == "name"
+        assert validate_row(model, {"name": "w" * 63}) == {"name": "w" * 63}
 
 
 # --- Workflows --------------------------------------------------------------------------
@@ -1665,7 +1724,10 @@ def _entity_definitions(world: World) -> dict[str, str]:
 
 
 def test_a_binding_is_unique_per_project_and_definition(world: World) -> None:
-    for entity, definition in _entity_definitions(world).items():
+    definitions = _entity_definitions(world)
+    # An integration is bound by name; every other definition once per project.
+    del definitions["integrations"]
+    for entity, definition in definitions.items():
         table = BINDING_ENTITIES[entity].__tablename__
         with _transaction(world.env) as connection:
             builder = Builder(connection, world.owner)
@@ -1677,6 +1739,39 @@ def test_a_binding_is_unique_per_project_and_definition(world: World) -> None:
             world.owner,
         )
         assert isinstance(error, psycopg.errors.UniqueViolation), table
+
+
+def test_a_project_binds_one_integration_under_several_names(world: World) -> None:
+    def bind(project: str, name: str | None) -> Callable[[Builder], object]:
+        return lambda b: b.binding(
+            "integrations", project, world.integration, name=name
+        )
+
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        bind(world.project, "work")(builder)
+        bind(world.project, "home")(builder)
+        bind(world.other_project, "work")(builder)
+    assert (
+        scalar(
+            world.env,
+            "SELECT string_agg(access, ',') FROM project_integration_bindings",
+        )
+        == "read,read,read"
+    )
+    error = _commit_error(world.env, bind(world.project, "work"), world.owner)
+    assert isinstance(error, psycopg.errors.UniqueViolation)
+    assert error.diag.constraint_name == (
+        "uq_project_integration_bindings_project_id_name"
+    )
+    error = _commit_error(world.env, bind(world.project, None), world.owner)
+    assert isinstance(error, psycopg.errors.NotNullViolation)
+    assert error.diag.column_name == "name"
+
+
+def test_the_default_binding_name_is_the_slug_a_block_asks_for() -> None:
+    assert bindings.default_binding_name("jira") == "jira"
+    assert bindings.default_binding_name("my-jira", "jira") == "jira"
 
 
 def test_a_binding_cannot_cross_owners_or_name_a_missing_definition(
@@ -1967,6 +2062,7 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
             {
                 "owner_id": world.owner,
                 "project_id": world.project,
+                "name": "tool",
                 "integration_id": world.integration,
                 "credential_id": credential,
             },
@@ -2025,8 +2121,8 @@ def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_
             run_sql(
                 binder,
                 "INSERT INTO project_integration_bindings "
-                "(id, owner_id, project_id, integration_id, credential_id) VALUES "
-                f"('{binding}', '{world.owner}', '{world.project}', "
+                "(id, owner_id, project_id, name, integration_id, credential_id) "
+                f"VALUES ('{binding}', '{world.owner}', '{world.project}', 'tool', "
                 f"'{world.integration}', '{credential}')",
             )
 
@@ -2635,6 +2731,7 @@ def test_an_orm_write_stores_the_canonical_form_of_an_equal_number(
                 ProjectIntegrationBinding(
                     owner_id=world.owner,
                     project_id=world.project,
+                    name="tool",
                     integration_id=world.integration,
                     config={"settings": {"limit": 3.0}},
                 )
@@ -2944,6 +3041,8 @@ def test_repeats_agree_with_contracts(world: World) -> None:
         row: dict[str, object] = {"owner_id": b.owner, first: one, second: two}
         if table == "agent_instruction_profiles":
             row.update(priority=1, position=0)
+        if table == "block_integration_requirements":
+            row["name"] = "a"
         _insert_row(b.connection, table, row)
         row2 = dict(row)
         if table == "agent_instruction_profiles":
@@ -3700,6 +3799,62 @@ def test_two_overrides_of_one_global_bound_at_once_into_one_project_cannot_both_
     )
 
 
+def _tool_with_two_overrides(world: World) -> tuple[str, str, str]:
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        target = builder.integration(slug="g", name="same", is_global=True)
+        first = builder.integration(slug="d1", name="same", overrides_id=target)
+        second = builder.integration(slug="d2", name="same", overrides_id=target)
+    return target, first, second
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_tool_bound_twice_keeps_the_single_override_rule(
+    world: World, reverse: bool
+) -> None:
+    target, *overrides = _tool_with_two_overrides(world)
+    if reverse:
+        overrides.reverse()
+    bound, other = overrides
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        for name, definition in (("a", target), ("b", bound), ("c", bound)):
+            builder.binding("integrations", world.project, definition, name=name)
+    error = _commit_error(
+        world.env,
+        lambda b: b.binding("integrations", world.project, other, name="d"),
+        world.owner,
+    )
+    assert isinstance(error, psycopg.errors.RaiseException)
+    assert error.sqlstate == "P0001"
+    assert "overrides" in str(error)
+    # Moving one of the two bindings leaves the other in the way.
+    error = error_of_sql(
+        world.env,
+        "UPDATE project_integration_bindings SET integration_id = %s WHERE name = 'b'",
+        (other,),
+    )
+    assert error.sqlstate == "P0001"
+
+
+def test_two_named_overrides_of_one_tool_bound_at_once_cannot_both_win(
+    world: World,
+) -> None:
+    _, first, second = _tool_with_two_overrides(world)
+    error = race(
+        world.env,
+        lambda holder: Builder(holder, world.owner).binding(
+            "integrations", world.project, first, name="a"
+        ),
+        lambda other: Builder(other, world.owner).binding(
+            "integrations", world.project, second, name="b"
+        ),
+    )
+    assert isinstance(error, psycopg.errors.RaiseException)
+    assert error.sqlstate == "P0001"
+    assert scalar(world.env, "SELECT name FROM project_integration_bindings") == "a"
+
+
 def test_two_definitions_retargeted_at_once_in_one_project_cannot_both_win(
     world: World,
 ) -> None:
@@ -3772,8 +3927,7 @@ def test_an_override_does_not_block_ordinary_references_to_its_target(
             run_sql(other, "SET lock_timeout = '3s'")
             run_sql(
                 other,
-                "INSERT INTO block_integration_requirements"
-                " (block_id, integration_id, owner_id) VALUES (%s, %s, %s)",
+                _REQUIRE + "VALUES (%s, 'tool', %s, %s)",
                 (world.block, target, world.owner),
             )
         holder.commit()

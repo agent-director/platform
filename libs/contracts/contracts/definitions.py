@@ -34,6 +34,7 @@ from pydantic import (
 from contracts.enums import (
     BlockKind,
     InstructionCategory,
+    IntegrationAccess,
     IntegrationKind,
     TransportKind,
     WorkflowNodeKind,
@@ -335,6 +336,9 @@ _NON_BLANK = r"[^ \t\r\n]"
 Name = Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=256)]
 """1 to 256 characters, at least one of them not a space, tab or line break."""
 
+BUILTIN_TOOL_SOURCE = "platform"
+"""The name kept for the tools the platform provides."""
+
 _CREDENTIAL_PARAMS = frozenset({"code", "key", "sig", "signature", "subscriptionkey"})
 _CREDENTIAL_PARAM_SUFFIXES = ("_sig", "_signature", "_subscription_key")
 _MAX_PARAM_VALUE = 2048
@@ -425,6 +429,21 @@ _UniqueNames = Annotated[
     list[Name],
     AfterValidator(_require_unique),
     Field(json_schema_extra={"uniqueItems": True}),
+]
+
+
+def _reject_builtin_source(value: str) -> str:
+    if value == BUILTIN_TOOL_SOURCE:
+        raise ValueError(
+            f"{BUILTIN_TOOL_SOURCE} is reserved for tools the platform provides"
+        )
+    return value
+
+
+_RequirementName = Annotated[
+    Slug,
+    AfterValidator(_reject_builtin_source),
+    Field(json_schema_extra={"not": {"pattern": f"^{BUILTIN_TOOL_SOURCE}$"}}),
 ]
 
 
@@ -520,6 +539,51 @@ class BlockContract(DefinitionModel):
     inputs: _JsonObject
     outputs: _JsonObject
     required_inputs: _UniqueNames = []
+
+
+class IntegrationRequirement(DefinitionModel):
+    """An integration a block requires, under a name of the block's own.
+
+    A project meets the requirement with the integration it binds under the same
+    `name`, so one block can require one integration twice under two names.
+    `access` is what the block needs: `read`, or `change` for a tool that changes
+    something outside the workspace.
+    """
+
+    name: _RequirementName
+    integration: Slug
+    access: IntegrationAccess = Field(default=IntegrationAccess.read, strict=False)
+
+
+def _expand_requirement(value: object) -> object:
+    """Turn the short form, a slug, into the requirement it stands for."""
+    if isinstance(value, str):
+        return {"name": value, "integration": value}
+    return value
+
+
+def _require_unique_names(
+    requirements: list[IntegrationRequirement],
+) -> list[IntegrationRequirement]:
+    message = _repeat_message([item.name for item in requirements])
+    if message is not None:
+        raise ValueError(message)
+    return requirements
+
+
+_IntegrationRequirements = Annotated[
+    list[
+        Annotated[
+            IntegrationRequirement,
+            BeforeValidator(
+                _expand_requirement,
+                json_schema_input_type=_RequirementName | IntegrationRequirement,
+            ),
+        ]
+    ],
+    AfterValidator(_require_unique_names),
+    Field(json_schema_extra={"uniqueItems": True}),
+]
 
 
 class ToolScope(DefinitionModel):
@@ -674,7 +738,9 @@ class BlockDefinition(DefinitionBase):
 
     An `llm` block must name an `agent`. A `deterministic` block must set
     `command`, and no other kind may set it. `command` and `inline_script` run
-    only inside the platform's sandbox.
+    only inside the platform's sandbox. An entry of `integrations` is a slug, or
+    an object that gives the requirement its own `name` and `access`; names are
+    unique within the block.
     """
 
     model_config = ConfigDict(
@@ -701,7 +767,7 @@ class BlockDefinition(DefinitionBase):
     inline_script: _LongText | None = None
     override_logical_model: Slug | None = None
     override_instructions: _LongText | None = None
-    integrations: _UniqueSlugs = []
+    integrations: _IntegrationRequirements = []
 
     @model_validator(mode="after")
     def _kind_requirements(self) -> Self:

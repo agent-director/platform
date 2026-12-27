@@ -415,8 +415,8 @@ class _Run:
             elif isinstance(model, BlockDefinition):
                 need(item.path, "agents", model.agent)
                 need(item.path, "logical_models", model.override_logical_model)
-                for integration in model.integrations:
-                    need(item.path, "integrations", integration)
+                for requirement in model.integrations:
+                    need(item.path, "integrations", requirement.integration)
             elif isinstance(model, WorkflowDefinition):
                 for node in model.nodes:
                     need(item.path, "blocks", node.block)

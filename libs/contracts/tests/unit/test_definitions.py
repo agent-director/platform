@@ -46,8 +46,10 @@ from contracts import (
     EndpointUrlStr,
     GuardedModel,
     InstructionCategory,
+    IntegrationAccess,
     IntegrationDefinition,
     IntegrationKind,
+    IntegrationRequirement,
     IntegrationTransport,
     JsonPassthrough,
     LogicalModelDefinition,
@@ -221,6 +223,7 @@ def _deterministic(command: list[str]) -> dict[str, Any]:
             {"identity", "domain", "imperatives", "behaviors", "tools"},
         ),
         (BlockKind, {"llm", "deterministic", "decision"}),
+        (IntegrationAccess, {"read", "change"}),
         (WorkflowNodeKind, {"block", "workflow"}),
     ],
 )
@@ -1796,6 +1799,95 @@ def test_a_repeated_slug_in_a_list_is_rejected_with_its_position() -> None:
         AuthoredBlock.model_validate(_block(integrations=["x", "x"]))
 
 
+# Integration requirements
+
+
+def _requirement(**values: Any) -> dict[str, Any]:
+    return {"name": "work", "integration": "jira", **values}
+
+
+def _requirements(*entries: Any) -> list[IntegrationRequirement]:
+    block = AuthoredBlock.model_validate(_block(integrations=list(entries)))
+    assert all(type(item) is IntegrationRequirement for item in block.integrations)
+    return block.integrations
+
+
+def test_a_slug_stands_for_a_read_requirement_of_that_name() -> None:
+    (short,) = _requirements("slack")
+    assert short.model_dump(mode="json") == {
+        "name": "slack",
+        "integration": "slack",
+        "access": "read",
+    }
+    assert short.access is IntegrationAccess.read
+    assert _requirements(short) == [short]
+
+
+def test_a_block_can_require_one_integration_under_two_names() -> None:
+    both = _requirements(
+        _requirement(name="work"),
+        _requirement(name="home", access="change"),
+        "jira",
+    )
+    assert [(item.name, item.integration, item.access) for item in both] == [
+        ("work", "jira", IntegrationAccess.read),
+        ("home", "jira", IntegrationAccess.change),
+        ("jira", "jira", IntegrationAccess.read),
+    ]
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        ["jira", _requirement(name="jira", integration="other")],
+        [_requirement(), _requirement(integration="other")],
+        [_requirement(), _requirement(access="change")],
+    ],
+    ids=["slug and object", "two integrations", "two accesses"],
+)
+def test_two_requirements_of_a_block_cannot_share_a_name(entries: list[Any]) -> None:
+    with pytest.raises(ValidationError, match="item 1 repeats an earlier item"):
+        AuthoredBlock.model_validate(_block(integrations=entries))
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        (_requirement(account="x"), "Extra inputs are not permitted"),
+        ({"name": "work"}, "Field required"),
+        ({"integration": "jira"}, "Field required"),
+        (_requirement(access="write"), "Input should be 'read' or 'change'"),
+        (_requirement(access=None), "Input should be 'read' or 'change'"),
+        (_requirement(name="Work"), "String should match pattern"),
+        (_requirement(name="agent-" + "a" * 24), "must not be an id"),
+        (_requirement(integration="agent-" + "a" * 24), "must not be an id"),
+        (_requirement(name="platform"), "platform is reserved"),
+        ("platform", "platform is reserved"),
+        ("agent-" + "a" * 24, "must not be an id"),
+        ("Jira", "String should match pattern"),
+        (7, "valid dictionary"),
+        (None, "valid dictionary"),
+    ],
+)
+def test_a_malformed_requirement_is_refused(entry: Any, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        AuthoredBlock.model_validate(_block(integrations=[entry]))
+
+
+def test_a_strict_model_reads_both_forms_of_a_requirement() -> None:
+    model = _strict(BlockDefinition)
+    block = cast(
+        "BlockDefinition",
+        model.model_validate(
+            _bare(_block(integrations=["slack", _requirement(access="change")]))
+        ),
+    )
+    assert [(item.name, item.access) for item in block.integrations] == [
+        ("slack", IntegrationAccess.read),
+        ("work", IntegrationAccess.change),
+    ]
+
+
 def test_a_repeated_instruction_profile_is_rejected_whatever_its_priority() -> None:
     profiles = [
         {"profile": "p", "priority": 1},
@@ -1830,11 +1922,21 @@ def test_distinct_slugs_and_repeated_workflow_references_are_accepted() -> None:
 def test_unique_slug_lists_export_unique_items_without_changing_type_or_default() -> (
     None
 ):
-    for model, field in ((AuthoredAgent, "variants"), (AuthoredBlock, "integrations")):
+    slug = {"pattern": "^[a-z0-9][a-z0-9-]{0,62}$", "type": "string"}
+    requirement = {
+        "anyOf": [
+            {**slug, "not": {"pattern": "^platform$"}},
+            {"$ref": "#/$defs/IntegrationRequirement"},
+        ]
+    }
+    for model, field, items in (
+        (AuthoredAgent, "variants", slug),
+        (AuthoredBlock, "integrations", requirement),
+    ):
         prop = model.model_json_schema()["properties"][field]
         assert prop == {
             "default": [],
-            "items": {"pattern": "^[a-z0-9][a-z0-9-]{0,62}$", "type": "string"},
+            "items": items,
             "title": field.capitalize(),
             "type": "array",
             "uniqueItems": True,

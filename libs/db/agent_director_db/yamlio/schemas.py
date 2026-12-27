@@ -78,6 +78,7 @@ from agent_director_db.enums import (
     USER_IDENTITY_SURFACE,
     VERIFICATION_ORACLE,
     WORKFLOW_PROFILE,
+    IntegrationAccess,
     TextEnum,
 )
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
@@ -413,7 +414,7 @@ def binding_model(entity: str) -> type[BaseModel]:
     """The bundle model of ``project_<entity>_bindings`` for a binding entity table.
 
     The reference field is the entity column without ``_id``; an integration
-    binding also carries its credential.
+    binding also carries its name, its access and its credential.
     """
     binding = BINDING_ENTITIES[entity]
     reference = entity_column(binding.__tablename__).removesuffix("_id")
@@ -429,6 +430,8 @@ def binding_model(entity: str) -> type[BaseModel]:
         "version": (int, ...),
     }
     if entity == "integrations":
+        fields["name"] = (Slug, ...)
+        fields["access"] = (IntegrationAccess, Field(strict=False))
         fields["credential_ref"] = (BundleCredentialRef | None, ...)
     return create_model(  # type: ignore[call-overload]
         f"Bundle{binding.__name__}", __base__=BundleModel, **fields

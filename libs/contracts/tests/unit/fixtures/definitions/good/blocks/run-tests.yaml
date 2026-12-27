@@ -6,3 +6,9 @@ command: ["make", "test"]
 contract:
   inputs: {}
   outputs: {}
+integrations:
+  - name: files
+    integration: toolkit-fs
+  - name: files-write
+    integration: toolkit-fs
+    access: change

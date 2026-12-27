@@ -998,6 +998,8 @@ EXPECTED_WORKER_COLUMN_PRIVILEGES = {
             "owner_id",
             "project_id",
             "integration_id",
+            "name",
+            "access",
             "auto_created",
             "config",
             "version",

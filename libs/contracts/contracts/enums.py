@@ -10,6 +10,17 @@ class IntegrationKind(StrEnum):
     sandbox_mcp = "sandbox_mcp"
 
 
+class IntegrationAccess(StrEnum):
+    """What a use of an integration may do.
+
+    `read` allows the tools that only read, or that change nothing but the
+    workspace. `change` also allows the tools that change something outside it.
+    """
+
+    read = "read"
+    change = "change"
+
+
 class TransportKind(StrEnum):
     """How a client reaches an integration."""
 

@@ -134,6 +134,16 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
     blocks = _slugs(bundle, "blocks")
     assert "ask" in blocks
     assert "beta-only" not in blocks
+    # A tool that the project binds twice comes once, with both of its bindings.
+    assert _slugs(bundle, "integrations") == ["gh-http", "local-stdio"]
+    assert [
+        (row["name"], row["integration"], row["access"])
+        for row in _load(bundle, "project_integration_bindings.yaml")
+    ] == [
+        ("a-tracker", "gh-http", "change"),
+        ("gh-http", "gh-http", "read"),
+        ("local-stdio", "local-stdio", "read"),
+    ]
     # The shared agent comes with its model, and the model with its credential.
     assert "reviewer" in _slugs(bundle, "agents")
     assert "code-writer" in _slugs(bundle, "logical_models")

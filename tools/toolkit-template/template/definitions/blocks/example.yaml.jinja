@@ -47,6 +47,17 @@ contract:
 
 {%- if include_mcp %}
 
+# An entry of `integrations` is a slug, or an object with `name`, `integration` and
+# `access`. A project binds its tools under names, and an entry is met by the binding
+# of the same name. A slug alone uses itself as the name and only asks to read. Use the
+# object to require one integration twice under two names, or to ask for tools that
+# change something outside the workspace. Names may not repeat, and `platform` is
+# reserved:
+#
+#     - name: work-tracker
+#       integration: {{ project_slug }}-mcp
+#       access: change  # or read, the default
+
 # Optional. The integrations the block requires, by slug. A slug may not repeat.
 integrations:
   - {{ project_slug }}-mcp

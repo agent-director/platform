@@ -298,7 +298,10 @@ def _assign_ids(
             dumped = model.model_dump(by_alias=True)
             key = _key_of(kind, dumped)
             if (kind.name, key) in index:
-                raise _refuse(f"{label}: the natural key repeats an earlier row")
+                named = (
+                    f" (name {dumped['name']})" if "name" in kind.natural_key else ""
+                )
+                raise _refuse(f"{label}: the natural key repeats an earlier row{named}")
             if writes_id(kind.id_policy, scope):
                 identifier = str(dumped["id"])
                 if identifier in seen_ids:

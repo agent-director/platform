@@ -385,6 +385,15 @@ def test_merge_conflicts_name_the_natural_key_and_the_credential_id(
     assert any(item.startswith("credentials: id=cred-") for item in conflicts)
     assert "repo_bindings: alice/alpha#position=0" in conflicts
     assert "repo_bindings: alice/alpha/app" in conflicts
+    # A tool binding is named by its own name, not by the tool it binds.
+    assert {
+        item for item in conflicts if item.startswith("project_integration_bindings:")
+    } == {
+        "project_integration_bindings: alice/alpha/a-tracker",
+        "project_integration_bindings: alice/alpha/gh-http",
+        "project_integration_bindings: alice/alpha/local-stdio",
+        "project_integration_bindings: alice/omega/gh-http",
+    }
     error = _rejected(
         lambda: import_bundle(
             app_engine(source),
@@ -622,6 +631,51 @@ def test_a_changed_binding_config_changes_the_hash(pair: Any, tmp_path: Path) ->
     assert before != after
 
 
+def test_a_changed_binding_access_changes_the_hash(pair: Any, tmp_path: Path) -> None:
+    def edit(rows: list[Any]) -> None:
+        (row,) = [
+            row for row in rows if (row["project"], row["name"]) == ("alpha", "gh-http")
+        ]
+        assert row["access"] == "read"
+        row["access"] = "change"
+
+    before, after = _hash_after(
+        pair[0], pair[1], tmp_path, "project_integration_bindings.yaml", edit
+    )
+    assert before != after
+
+
+def test_a_binding_name_that_moves_to_another_tool_changes_the_hash(
+    pair: Any, tmp_path: Path
+) -> None:
+    """The name says nothing about the tool, so the grant shows the tool's slug,
+    also when both tools are reached in the same way."""
+    source, target = pair
+    bundle, signer = _bundle(source, tmp_path)
+
+    def same_transport(rows: list[Any]) -> None:
+        tools = {row["slug"]: row for row in rows}
+        tools["local-stdio"]["transport"] = copy.deepcopy(tools["gh-http"]["transport"])
+
+    def rebind(rows: list[Any]) -> None:
+        (row,) = [row for row in rows if row["name"] == "a-tracker"]
+        row["integration"] = "local-stdio"
+
+    def grant() -> tuple[Any, str | None]:
+        report = _run(target, bundle, signer)
+        used_by = "project_integration_bindings:alice/alpha/a-tracker"
+        (entry,) = [e for e in report.role_grants if e["used_by"] == used_by]
+        return cast("dict[str, Any]", entry["target"]), report.role_grants_sha256
+
+    rewrite_rows(bundle, signer, "integrations.yaml", same_transport)
+    before, before_hash = grant()
+    rewrite_rows(bundle, signer, "project_integration_bindings.yaml", rebind)
+    after, after_hash = grant()
+    assert before["integration"] == "gh-http"
+    assert after == {**before, "integration": "local-stdio"}
+    assert before_hash != after_hash
+
+
 def test_a_stale_hash_is_refused_and_a_current_one_applies(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -839,7 +893,7 @@ def test_a_concurrent_new_membership_waits_for_the_import(
 
 
 def _integration_binding(rows: list[Any]) -> None:
-    rows[:] = [row for row in rows if row["integration"] == "gh-http"]
+    rows[:] = [row for row in rows if row["name"] == "gh-http"]
 
 
 def _credentialed_model(rows: list[Any]) -> None:

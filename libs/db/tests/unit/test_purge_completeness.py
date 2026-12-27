@@ -224,6 +224,7 @@ def _binding_seeder(entity: str) -> Seeder:
             column: seed.shared.definitions[entity],
         }
         if entity == "integrations":
+            row["name"] = "tool"
             row["credential_id"] = seed.credential
         seed.put(BINDING_ENTITIES[entity].__tablename__, row)
 

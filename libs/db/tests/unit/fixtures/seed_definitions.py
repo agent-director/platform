@@ -26,7 +26,11 @@ from sqlalchemy.orm import Session
 
 from agent_director_db import enums
 from agent_director_db.base import Base
-from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
+from agent_director_db.models.bindings import (
+    BINDING_ENTITIES,
+    default_binding_name,
+    entity_column,
+)
 from agent_director_db.models.catalogue import (
     Agent,
     AgentInstructionProfile,
@@ -578,12 +582,22 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 BlockIntegrationRequirement(
                     owner_id=owner,
                     block_id=blocks["ask"].id,
+                    name="local-stdio",
                     integration_id=integrations["local-stdio"].id,
                 ),
                 BlockIntegrationRequirement(
                     owner_id=owner,
                     block_id=blocks["ask"].id,
+                    name="gh-http",
                     integration_id=integrations["gh-http"].id,
+                ),
+                # One integration required twice, under two names.
+                BlockIntegrationRequirement(
+                    owner_id=owner,
+                    block_id=blocks["ask"].id,
+                    name="a-tracker",
+                    integration_id=integrations["gh-http"].id,
+                    access="change",
                 ),
             ]
         )
@@ -843,6 +857,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             )
             setattr(row, entity_column(cls.__tablename__), subjects[entity].id)
             if entity == "integrations":
+                row.name = default_binding_name(integrations["gh-http"].slug)
                 row.credential_id = credentials["global"].id
                 row.config = {
                     "settings": {"zeta": "z", "alpha": ["a", "b"], "on": True}
@@ -856,6 +871,8 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             # A model without a credential, so that ``omega`` is granted none.
             subject = {**subjects, "logical_models": models["base-model"]}[entity]
             setattr(other, entity_column(cls.__tablename__), subject.id)
+            if entity == "integrations":
+                other.name = default_binding_name(subject.slug)
             binding_rows.append(other)
         # The second integration binding uses the project credential of the same slug.
         second = binding_classes["integrations"](
@@ -863,9 +880,21 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             project_id=alpha,
             auto_created=False,
         )
+        second.name = default_binding_name(integrations["local-stdio"].slug)
         second.integration_id = integrations["local-stdio"].id
         second.credential_id = credentials["project"].id
         binding_rows.append(second)
+        # One integration bound twice in a project, under two names.
+        tracker = binding_classes["integrations"](
+            owner_id=owner,
+            project_id=alpha,
+            auto_created=False,
+        )
+        tracker.name = "a-tracker"
+        tracker.access = "change"
+        tracker.integration_id = integrations["gh-http"].id
+        tracker.credential_id = credentials["global"].id
+        binding_rows.append(tracker)
         add(binding_rows)
 
         profile = ProjectRiskProfile(

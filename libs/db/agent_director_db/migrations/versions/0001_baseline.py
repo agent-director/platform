@@ -2049,6 +2049,10 @@ END
     )
     op.create_table(
         "project_integration_bindings",
+        sa.Column("name", sa.Text(), nullable=False),
+        sa.Column(
+            "access", sa.Text(), server_default=sa.text("'read'"), nullable=False
+        ),
         sa.Column("credential_id", _id_text(), nullable=True),
         sa.Column("integration_id", _id_text(), nullable=False),
         sa.Column("project_id", _id_text(), nullable=False),
@@ -2087,6 +2091,22 @@ END
         sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
             name=op.f("ck_project_integration_bindings_origin_batch_consistent"),
+        ),
+        sa.CheckConstraint(
+            "access IN ('read', 'change')",
+            name=op.f("ck_project_integration_bindings_access_values"),
+        ),
+        sa.CheckConstraint(
+            "name !~ '^(agent|approval|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_project_integration_bindings_name_not_an_id"),
+        ),
+        sa.CheckConstraint(
+            "name <> 'platform'",
+            name=op.f("ck_project_integration_bindings_name_not_reserved"),
+        ),
+        sa.CheckConstraint(
+            "name ~ '^[a-z0-9][a-z0-9-]{0,62}$'",
+            name=op.f("ck_project_integration_bindings_name_format"),
         ),
         sa.CheckConstraint(
             "id ~ '^binding-[a-z][a-z0-9]{23}$'",
@@ -2143,15 +2163,35 @@ END
         ),
         sa.UniqueConstraint(
             "project_id",
-            "integration_id",
-            name=op.f("uq_project_integration_bindings_project_id_integration_id"),
+            "name",
+            name=op.f("uq_project_integration_bindings_project_id_name"),
         ),
     )
     op.create_table(
         "block_integration_requirements",
         sa.Column("block_id", _id_text(), nullable=False),
+        sa.Column("name", sa.Text(), nullable=False),
         sa.Column("integration_id", _id_text(), nullable=False),
+        sa.Column(
+            "access", sa.Text(), server_default=sa.text("'read'"), nullable=False
+        ),
         sa.Column("owner_id", _id_text(), nullable=False),
+        sa.CheckConstraint(
+            "access IN ('read', 'change')",
+            name=op.f("ck_block_integration_requirements_access_values"),
+        ),
+        sa.CheckConstraint(
+            "name !~ '^(agent|approval|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_block_integration_requirements_name_not_an_id"),
+        ),
+        sa.CheckConstraint(
+            "name <> 'platform'",
+            name=op.f("ck_block_integration_requirements_name_not_reserved"),
+        ),
+        sa.CheckConstraint(
+            "name ~ '^[a-z0-9][a-z0-9-]{0,62}$'",
+            name=op.f("ck_block_integration_requirements_name_format"),
+        ),
         sa.ForeignKeyConstraint(
             ["owner_id", "block_id"],
             ["blocks.owner_id", "blocks.id"],
@@ -2173,7 +2213,7 @@ END
             ondelete="RESTRICT",
         ),
         sa.PrimaryKeyConstraint(
-            "block_id", "integration_id", name=op.f("pk_block_integration_requirements")
+            "block_id", "name", name=op.f("pk_block_integration_requirements")
         ),
     )
     op.create_index(

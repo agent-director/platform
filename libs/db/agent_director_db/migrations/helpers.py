@@ -173,6 +173,8 @@ WORKER_TABLES: TableListing = {
                 "owner_id",
                 "project_id",
                 "integration_id",
+                "name",
+                "access",
                 "auto_created",
                 "config",
                 "version",
