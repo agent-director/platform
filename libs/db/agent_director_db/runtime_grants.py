@@ -77,8 +77,8 @@ kind of difference of its own:
 - every other ACL that names the role, from ``pg_shdepend``: other schemas and
   what they hold, ``pg_catalog``, types, languages, foreign servers and
   wrappers, parameters, tablespaces and the owner's default privileges for
-  another schema or other objects. Large objects and the default privileges of
-  a role other than the owner are left out: any login creates them and can name
+  another schema or other objects. Large objects and default privileges of a
+  role other than the owner are left out: any login creates them and can name
   the role in them.
 
 A CHECK function that is an extension member is expected for nobody, because
@@ -346,9 +346,9 @@ _SETTINGS_QUERY = text(
 # database as ``dbid``; the shared ones that count have 0: tablespaces and
 # parameters. What the other queries compare is left out: relations, columns and
 # routines of ``public``, the schema ``public`` and the default privileges of the
-# owner that they read. Large objects, and default privilege entries that any role
-# other than the owner defined, are left out because any login creates them and can
-# name the role in them.
+# owner that they read. Large objects and default privilege entries of any role other
+# than the owner are left out because any login creates them and can name the role in
+# them.
 _UNCOMPARED_ACLS = text(
     f"""
     SELECT d.classid::regclass::text AS class, d.objid, d.objsubid
@@ -363,7 +363,9 @@ _UNCOMPARED_ACLS = text(
         d.dbid = db.oid
         OR (d.dbid = 0
             AND d.classid IN ('pg_tablespace'::regclass, 'pg_parameter_acl'::regclass)))
-      AND d.classid <> 'pg_largeobject'::regclass
+      AND NOT (d.classid = 'pg_largeobject'::regclass AND EXISTS (
+        SELECT 1 FROM pg_largeobject_metadata AS l
+        WHERE l.oid = d.objid AND l.lomowner <> {_OWNER}))
       AND NOT (d.classid = 'pg_namespace'::regclass
                AND d.objid = 'public'::regnamespace)
       AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (

@@ -2082,16 +2082,6 @@ _OUTSIDE = [
         "REVOKE USAGE ON LANGUAGE plpgsql FROM {role}",
     ),
     (
-        "SELECT 1",
-        "GRANT SET ON PARAMETER work_mem TO {role}",
-        "REVOKE SET ON PARAMETER work_mem FROM {role}",
-    ),
-    (
-        "SELECT 1",
-        "GRANT CREATE ON TABLESPACE pg_default TO {role}",
-        "REVOKE CREATE ON TABLESPACE pg_default FROM {role}",
-    ),
-    (
         "CREATE SCHEMA out_s",
         (
             "ALTER DEFAULT PRIVILEGES FOR ROLE platform IN SCHEMA out_s "
@@ -2136,6 +2126,29 @@ def test_a_grant_by_name_that_nothing_else_compares_is_refused(
     assert _gaps(fresh_db) == []
 
 
+@pytest.mark.parametrize("role", [WORKER, PROBE])
+@pytest.mark.parametrize(
+    "target", ["SET ON PARAMETER work_mem", "CREATE ON TABLESPACE pg_default"]
+)
+def test_a_grant_on_a_parameter_or_a_tablespace_is_refused(
+    migrated_db: DbEnv, role: str, target: str
+) -> None:
+    gaps = _gaps_uncommitted(migrated_db, f"GRANT {target} TO {role}")
+
+    assert _kinds(gaps) == [(role, runtime_grants.UNCOMPARED)]
+
+
+@pytest.mark.parametrize("role", [WORKER, PROBE])
+def test_a_grant_on_a_large_object_of_the_owner_is_refused(
+    migrated_db: DbEnv, role: str
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        (oid,) = run_sql(connection, "SELECT lo_create(0)").fetchone() or (0,)
+        run_sql(connection, f"GRANT SELECT ON LARGE OBJECT {oid} TO {role}")
+
+    assert _kinds(_gaps(migrated_db)) == [(role, runtime_grants.UNCOMPARED)]
+
+
 def test_a_grant_by_name_that_nothing_else_compares_counts_each_object(
     fresh_db: DbEnv, checked_role: str
 ) -> None:
@@ -2144,9 +2157,10 @@ def test_a_grant_by_name_that_nothing_else_compares_counts_each_object(
     _superuser_executes(
         fresh_db,
         "CREATE SCHEMA out_s",
+        "CREATE TYPE out_s.ty AS ENUM ('a')",
         f"GRANT USAGE ON SCHEMA out_s TO {role}",
         f"GRANT USAGE ON LANGUAGE plpgsql TO {role}",
-        f"GRANT SET ON PARAMETER work_mem TO {role}",
+        f"GRANT USAGE ON TYPE out_s.ty TO {role}",
     )
 
     (gap,) = _gaps(fresh_db)
@@ -2490,11 +2504,8 @@ def test_a_refused_fresh_install_leaves_nothing_behind_and_installs_after_the_re
     assert not scalar(
         fresh_db.owner,
         "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace "
-        "AND relkind = 'r' AND relname <> 'alembic_version'",
+        "AND relkind = 'r'",
     )
-    assert scalar(
-        fresh_db.owner, "SELECT to_regclass('public.alembic_version')"
-    ) is None or (_stored(fresh_db) is None)
 
     _drift_for_a_fresh_install(fresh_db, renamed_worker_role, "REVOKE")
 
