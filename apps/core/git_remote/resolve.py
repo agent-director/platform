@@ -57,6 +57,17 @@ BLOCKED_IPV4_CIDRS: tuple[IPv4Network, ...] = (
 """The ranges for a network policy. ``is_public`` refuses all of them as well."""
 
 _GLOBAL_UNICAST = IPv6Network("2000::/3")
+# Parts of it that are not the public internet. ``is_global`` does not know all of
+# them in every Python version.
+_BLOCKED_IPV6_CIDRS = (
+    # Protocol assignments, among them Teredo, which carries an IPv4 address.
+    IPv6Network("2001::/23"),
+    # Documentation.
+    IPv6Network("2001:db8::/32"),
+    IPv6Network("3fff::/20"),
+    # 6to4, which carries an IPv4 address.
+    IPv6Network("2002::/16"),
+)
 
 # getaddrinfo cannot be cancelled, so a stuck lookup keeps its place until the
 # system gives up. At most four run at once. Their threads are daemons, so a stuck
@@ -129,7 +140,7 @@ def is_public(address: IPAddress, extra_blocked: Iterable[IPNetwork] = ()) -> bo
     ``ipaddress.is_global`` alone also accepts multicast, NAT64 and other forms
     that lead to a private IPv4 address.
     """
-    blocked = tuple(extra_blocked)
+    blocked = tuple(_unmapped(network) for network in extra_blocked)
     if _in_any(address, blocked):
         return False
     if isinstance(address, IPv6Address):
@@ -139,8 +150,7 @@ def is_public(address: IPAddress, extra_blocked: Iterable[IPNetwork] = ()) -> bo
             return (
                 address in _GLOBAL_UNICAST
                 and address.is_global
-                and address.sixtofour is None
-                and address.teredo is None
+                and not _in_any(address, _BLOCKED_IPV6_CIDRS)
             )
         address = address.ipv4_mapped
     return (
@@ -148,6 +158,15 @@ def is_public(address: IPAddress, extra_blocked: Iterable[IPNetwork] = ()) -> bo
         and not _in_any(address, BLOCKED_IPV4_CIDRS)
         and not _in_any(address, blocked)
     )
+
+
+def _unmapped(network: IPNetwork) -> IPNetwork:
+    """Turn a range of IPv4-mapped addresses into the IPv4 range it stands for."""
+    if isinstance(network, IPv6Network):
+        first = network.network_address.ipv4_mapped
+        if first is not None:
+            return IPv4Network((first, network.prefixlen - 96))
+    return network
 
 
 def _in_any(address: IPAddress, networks: Iterable[IPNetwork]) -> bool:

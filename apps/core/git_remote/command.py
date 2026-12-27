@@ -1,11 +1,12 @@
 """Run git against a checked remote, tied to the addresses that passed the check."""
 
 import base64
-import functools
 import os
 import re
 import shlex
+import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -22,12 +23,15 @@ from contracts.remotes import Remote
 from git_remote.resolve import IPAddress, PinnedRemote
 
 MAX_AGE_S = 60
+# For stdout and stderr each. Nothing here limits the memory git uses or what a
+# fetch writes to disk: the pod's own limits must.
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 # The first version that knows http.curloptResolve. An older one ignores the
 # setting without a word and resolves the name itself.
 MIN_GIT_VERSION = (2, 37)
 
 _STOP_GRACE_S = 2
+_PROBE_S = 10
 _MAX_CONFIG_BYTES = 4096
 
 # git finds long options by any unique prefix, so only exact, known options pass.
@@ -83,10 +87,6 @@ _ALWAYS = (
     "fetch.recurseSubmodules=false",
     "transfer.bundleURI=false",
     "fetch.uriprotocols=",
-    # A server can name another address in the middle of a fetch, and git connects
-    # to it without being asked to. Every address but the pinned one therefore gets
-    # a proxy that does not exist. Nothing listens on port 1 of this machine.
-    "http.proxy=http://127.0.0.1:1",
     # Automatic maintenance would leave a process behind.
     "maintenance.auto=false",
     "gc.auto=0",
@@ -151,7 +151,12 @@ class HttpsToken:
 
 @dataclass(frozen=True, slots=True)
 class GitResult:
-    """What git printed. Both texts can hold whatever the server chose to send."""
+    """What git printed. Both texts can hold whatever the server chose to send.
+
+    A token is replaced where it appears as it was sent. A server that knows it can
+    send it back in another form, so do not log or show these texts for a remote
+    that got one.
+    """
 
     returncode: int
     stdout: str
@@ -165,12 +170,13 @@ def create_bare(path: Path) -> None:
             GitErrorReason.UNSAFE_REPOSITORY,
             "a new repository needs an absolute path where nothing exists yet",
         )
-    _require_git_version(_search_path())
+    git, search_path = _find_git()
     with _scratch() as scratch:
+        _require_version(git, search_path, scratch, _PROBE_S)
         # An empty template keeps sample hooks and local templates out.
-        argv = ["git", "init", "--bare", "--quiet", "--template="]
+        argv = [git, "init", "--bare", "--quiet", "--template="]
         argv += ["--initial-branch=main", "--", str(path)]
-        result = _run(argv, _base_env(scratch, _search_path()), scratch, 30)
+        result = _run(argv, _base_env(scratch, search_path), scratch, 30)
     if result.returncode != 0:
         raise GitError(
             GitErrorReason.GIT_UNUSABLE, f"git init failed: {result.stderr.strip()}"
@@ -193,27 +199,30 @@ def run_git(
     ``args``. ``git_dir`` is a repository made by ``create_bare``; ``ls-remote``
     also takes ``None``. Nothing but this function may write to that repository
     while it runs, because its configuration is checked before git starts.
+
+    ``timeout_s`` covers everything here. Stopping a git that does not react takes
+    a few seconds more.
     """
     deadline = time.monotonic() + timeout_s
-    search_path = _search_path()
-    _require_git_version(search_path)
+    git, search_path = _find_git()
     attempts = (
         [pinned.addresses]
         if pinned.remote.scheme == "https"
         else [(address,) for address in pinned.addresses]
     )
     result: GitResult | None = None
-    for addresses in attempts:
-        if not 0 <= time.monotonic() - pinned.resolved_at <= MAX_AGE_S:
-            if result is not None:
-                break
-            raise GitError(
-                GitErrorReason.STALE,
-                f"the host was resolved more than {MAX_AGE_S} seconds ago",
-            )
-        if git_dir is not None:
-            _check_repository(git_dir)
-        with _scratch() as scratch:
+    with _scratch() as scratch, _closed_port() as holder:
+        _require_version(git, search_path, scratch, deadline - time.monotonic())
+        for addresses in attempts:
+            if not 0 <= time.monotonic() - pinned.resolved_at <= MAX_AGE_S:
+                if result is not None:
+                    break
+                raise GitError(
+                    GitErrorReason.STALE,
+                    f"the host was resolved more than {MAX_AGE_S} seconds ago",
+                )
+            if git_dir is not None:
+                _check_repository(git_dir)
             argv, env = git_command(
                 pinned.remote,
                 addresses,
@@ -221,11 +230,15 @@ def run_git(
                 args,
                 auth,
                 scratch=scratch,
+                git=git,
                 search_path=search_path,
+                closed_port=holder.getsockname()[1],
             )
-            result = _run(argv, env, scratch, deadline - time.monotonic())
-        if result.returncode == 0 or not _NOT_CONNECTED.search(result.stderr):
-            break
+            remaining = deadline - time.monotonic()
+            # git keeps the port as well, in case it outlives this process.
+            result = _run(argv, env, scratch, remaining, keep=(holder.fileno(),))
+            if result.returncode == 0 or not _NOT_CONNECTED.search(result.stderr):
+                break
     if result is None:
         raise GitError(GitErrorReason.STALE, "the remote has no checked address")
     if result.returncode != 0 and _REDIRECT.search(result.stderr):
@@ -246,11 +259,14 @@ def git_command(
     auth: SshFiles | HttpsToken | None,
     *,
     scratch: Path,
+    git: str,
     search_path: str,
+    closed_port: int,
 ) -> tuple[list[str], dict[str, str]]:
     """Return the exact command line and environment. Starts nothing.
 
-    ``scratch`` holds the empty directories ``home`` and ``work``.
+    ``scratch`` holds the empty directories ``home`` and ``work``. ``git`` is the
+    program whose version was checked. ``closed_port`` comes from ``_closed_port``.
     """
     command, options, refs = _split_args(args)
     if git_dir is None and command != "ls-remote":
@@ -262,7 +278,10 @@ def git_command(
 
     env = _base_env(scratch, search_path)
     env["GIT_ALLOW_PROTOCOL"] = remote.scheme
-    settings = list(_ALWAYS)
+    # A server can name another address in the middle of a fetch, and git connects to
+    # it without being asked to. Every address but the pinned one therefore gets a
+    # proxy on a port that this process holds and that answers nobody.
+    settings = [*_ALWAYS, f"http.proxy=http://127.0.0.1:{closed_port}"]
     if remote.scheme == "https":
         if isinstance(auth, SshFiles):
             raise GitError(GitErrorReason.BAD_AUTH, "an https remote takes a token")
@@ -290,7 +309,7 @@ def git_command(
         env["GIT_SSH_VARIANT"] = "ssh"
         env["GIT_SSH_COMMAND"] = _ssh_command(remote, addresses[0], auth)
 
-    argv = ["git"]
+    argv = [git]
     for setting in settings:
         argv += ["-c", setting]
     if git_dir is not None:
@@ -363,8 +382,16 @@ def _redirect_text(remote: Remote) -> str:
     return "the server redirects this address: add .git to the end of it"
 
 
-def _search_path() -> str:
-    return os.environ.get("PATH") or os.defpath
+@contextmanager
+def _closed_port() -> Generator[socket.socket]:
+    """Hold a local port on which nothing listens, and nothing else can.
+
+    No connection to a port that is bound and not listening succeeds. Linux refuses
+    it at once, macOS lets it time out after some seconds.
+    """
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield holder
 
 
 @contextmanager
@@ -391,21 +418,36 @@ def _base_env(scratch: Path, search_path: str) -> dict[str, str]:
     }
 
 
-@functools.lru_cache(maxsize=8)
-def _require_git_version(search_path: str) -> None:
-    try:
-        text = subprocess.run(
-            ["git", "version"],
-            env={"PATH": search_path, "LANG": "C.UTF-8"},
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise GitError(GitErrorReason.GIT_UNUSABLE, "git cannot be started") from None
-    match = re.match(r"git version (\d+)\.(\d+)", text)
-    if match is None or (int(match[1]), int(match[2])) < MIN_GIT_VERSION:
+def _find_git() -> tuple[str, str]:
+    """Return the path of git, and the PATH for it and its helpers.
+
+    Only absolute entries of ``PATH`` count. git runs in another directory than this
+    process, where a relative entry would lead to another program.
+    """
+    entries = (os.environ.get("PATH") or os.defpath).split(os.pathsep)
+    search_path = os.pathsep.join(entry for entry in entries if os.path.isabs(entry))
+    git = shutil.which("git", path=search_path) if search_path else None
+    if git is None:
+        raise GitError(GitErrorReason.GIT_UNUSABLE, "git is not on the PATH")
+    return git, search_path
+
+
+def _require_version(
+    git: str, search_path: str, scratch: Path, timeout_s: float
+) -> None:
+    """Refuse a git that is too old to know every setting it gets.
+
+    It runs where the real command will run and with the same variables. The program
+    can be a version manager, which picks a git by its directory and environment.
+    """
+    env = _base_env(scratch, search_path)
+    result = _run([git, "version"], env, scratch, min(timeout_s, _PROBE_S))
+    match = re.match(r"git version (\d+)\.(\d+)", result.stdout)
+    if (
+        result.returncode != 0
+        or match is None
+        or (int(match[1]), int(match[2])) < MIN_GIT_VERSION
+    ):
         wanted = ".".join(str(part) for part in MIN_GIT_VERSION)
         raise GitError(
             GitErrorReason.GIT_UNUSABLE, f"git {wanted} or later is required"
@@ -470,8 +512,15 @@ def _config_problem(content: bytes) -> str | None:
 
 
 def _run(
-    argv: Sequence[str], env: dict[str, str], scratch: Path, timeout_s: float
+    argv: Sequence[str],
+    env: dict[str, str],
+    scratch: Path,
+    timeout_s: float,
+    *,
+    keep: tuple[int, ...] = (),
 ) -> GitResult:
+    if timeout_s <= 0:
+        raise GitError(GitErrorReason.TIMEOUT, "no time is left to start git")
     deadline = time.monotonic() + timeout_s
     try:
         # Its own session, so that a timeout stops git's helpers and ssh as well.
@@ -483,6 +532,7 @@ def _run(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
+            pass_fds=keep,
         )
     except OSError:
         raise GitError(GitErrorReason.GIT_UNUSABLE, "git cannot be started") from None

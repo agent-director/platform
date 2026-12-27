@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv6Address, ip_address, ip_network
@@ -152,13 +153,20 @@ def test_resolve_accepts_a_public_address(address: str) -> None:
     assert pinned.addresses == (ip_address(address),)
 
 
-def test_resolve_refuses_tunnels_whatever_the_standard_library_says() -> None:
+@pytest.mark.parametrize(
+    "address",
+    ["2002:808:808::", "2001:0:808:808::", "2001:1ff::1", "2001:db8::1", "3fff::1"],
+)
+def test_resolve_refuses_ipv6_ranges_whatever_the_standard_library_says(
+    address: str,
+) -> None:
+    # Python 3.12.3, for one, calls 3fff::1 global.
     class Claimed(IPv6Address):
         is_global = True
 
     assert is_public(Claimed(PUBLIC_6))
-    assert not is_public(Claimed("2002:808:808::"))
-    assert not is_public(Claimed("2001:0:808:808::"))
+    assert is_public(Claimed("2001:200::1"))
+    assert not is_public(Claimed(address))
 
 
 def test_resolve_refuses_every_range_of_the_network_policy_list() -> None:
@@ -187,6 +195,16 @@ def test_resolve_refuses_an_extra_range(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv(resolve.EXTRA_BLOCKED_ENV, "203.0.113.7, 140.82.0.0/16")
     with pytest.raises(HostRefused):
         resolve_public(REMOTE, resolver=answering(PUBLIC))
+
+
+def test_resolve_reads_a_range_of_mapped_addresses_as_ipv4() -> None:
+    address = ip_address(PUBLIC)
+    for text in (f"::ffff:{PUBLIC}/128", "::ffff:140.82.0.0/112"):
+        extra = extra_blocked_from_env({resolve.EXTRA_BLOCKED_ENV: text})
+        assert not is_public(address, extra)
+        assert not is_public(ip_address(f"::ffff:{PUBLIC}"), extra)
+        assert is_public(ip_address("8.8.8.8"), extra)
+    assert is_public(address, (ip_network("2000::/3"), ip_network("::/64")))
 
 
 def test_resolve_reads_the_extra_ranges_strictly() -> None:
@@ -311,16 +329,16 @@ def test_resolve_alone_makes_a_pinned_remote() -> None:
 
 _SCRATCH = Path("/scratch")
 _ALWAYS_ARGV = [
-    "git",
+    "/bin/git",
     *("-c", "credential.helper="),
     *("-c", "core.hooksPath=/dev/null"),
     *("-c", "submodule.recurse=false"),
     *("-c", "fetch.recurseSubmodules=false"),
     *("-c", "transfer.bundleURI=false"),
     *("-c", "fetch.uriprotocols="),
-    *("-c", "http.proxy=http://127.0.0.1:1"),
     *("-c", "maintenance.auto=false"),
     *("-c", "gc.auto=0"),
+    *("-c", "http.proxy=http://127.0.0.1:4321"),
 ]
 _ALWAYS_ENV = {
     "PATH": "/bin",
@@ -348,7 +366,9 @@ def build(
         args,
         auth,
         scratch=_SCRATCH,
+        git="/bin/git",
         search_path="/bin",
+        closed_port=4321,
     )
 
 
@@ -414,7 +434,14 @@ def test_command_opens_the_pinned_origin_only(port: int) -> None:
 
     def setting(name: str, url: str) -> str:
         return subprocess.run(
-            [*argv[: argv.index("ls-remote")], "config", "--get-urlmatch", name, url],
+            [
+                "git",
+                *argv[1 : argv.index("ls-remote")],
+                "config",
+                "--get-urlmatch",
+                name,
+                url,
+            ],
             env={key: v for key, v in env.items() if key != "HOME"},
             capture_output=True,
             text=True,
@@ -429,7 +456,7 @@ def test_command_opens_the_pinned_origin_only(port: int) -> None:
         f"https://10.0.0.5:{port}/o/r.git",
         f"http://{HOST}/o/r.git",
     ):
-        assert setting("http.proxy", other) == "http://127.0.0.1:1"
+        assert setting("http.proxy", other) == "http://127.0.0.1:4321"
         assert setting("http.extraHeader", other) == ""
 
 
@@ -581,14 +608,27 @@ def bare(tmp_path: Path) -> Path:
     return path
 
 
+def replace_run(
+    monkeypatch: pytest.MonkeyPatch, fake: Callable[..., GitResult]
+) -> None:
+    """Let ``fake`` answer for git, except when git is asked for its version."""
+    run = command._run
+
+    def choose(argv: list[str], *args: Any, **kwargs: Any) -> GitResult:
+        answer = run if argv[1:] == ["version"] else fake
+        return answer(argv, *args, **kwargs)
+
+    monkeypatch.setattr(command, "_run", choose)
+
+
 @pytest.fixture
 def no_git(bare: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test when git starts. ``bare`` exists by then."""
 
-    def refuse(*_args: object) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> GitResult:
         raise AssertionError("git was started")
 
-    monkeypatch.setattr(command, "_run", refuse)
+    replace_run(monkeypatch, refuse)
 
 
 @pytest.mark.usefixtures("no_git")
@@ -694,6 +734,7 @@ class Listener:
     redirect_to: str | None = None
     status: int = 200
     pack_uri: str | None = None
+    connections: int = 0
     seen: list[tuple[str, str | None]] = field(default_factory=list)
 
     def remote(self, path: str = "/o/r.git") -> Remote:
@@ -806,10 +847,17 @@ def listener(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Listen
             self.end_headers()
             self.wfile.write(body)
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    class Server(HTTPServer):
+        def get_request(  # pyrefly: ignore[missing-override-decorator]
+            self,
+        ) -> tuple[socket.socket, Any]:
+            raw, address = self.socket.accept()
+            state.connections += 1
+            return context.wrap_socket(raw, server_side=True), address
+
+    server = Server(("127.0.0.1", 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert_file, key_file)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
     state = Listener(server.server_port)
 
     # The library has no setting for a private CA, so the test adds one.
@@ -925,7 +973,11 @@ def test_command_pins_the_host_name_with_a_dot_at_the_end(
     pinned = pin(listener.remote(), "127.0.0.1")
     result = run_git(pinned, bare, ["fetch", "refs/heads/trunk"], timeout_s=30)
     assert "Could not resolve" not in result.stderr
-    assert ("/dotted", None) in listener.seen
+    # Some TLS libraries refuse the certificate for this name, so the request may
+    # not arrive. The server closes every connection after one request.
+    others = [path for path, _ in listener.seen if path != "/dotted"]
+    assert len(others) == 3
+    assert listener.connections == 4
 
 
 def test_command_sends_the_token_and_hides_it(
@@ -936,10 +988,10 @@ def test_command_sends_the_token_and_hides_it(
     assert run_git(pinned, None, ["ls-remote"], auth=auth, timeout_s=30).returncode == 0
     assert listener.seen[0][1] == f"Basic {auth.basic()}"
 
-    def leaking(*_args: object) -> GitResult:
+    def leaking(*_args: object, **_kwargs: object) -> GitResult:
         return GitResult(0, auth.basic(), f"{auth.token} and {auth.basic()} are bad")
 
-    monkeypatch.setattr(command, "_run", leaking)
+    replace_run(monkeypatch, leaking)
     result = run_git(pinned, None, ["ls-remote"], auth=auth, timeout_s=30)
     assert result == GitResult(0, "***", "*** and *** are bad")
 
@@ -984,11 +1036,13 @@ def test_command_tries_the_next_address_only_when_ssh_cannot_connect(
     answers = [unreachable, denied]
     commands: list[str] = []
 
-    def fake(_argv: object, env: dict[str, str], *_rest: object) -> GitResult:
+    def fake(
+        _argv: object, env: dict[str, str], *_rest: object, **_kwargs: object
+    ) -> GitResult:
         commands.append(env["GIT_SSH_COMMAND"])
         return answers[len(commands) - 1]
 
-    monkeypatch.setattr(command, "_run", fake)
+    replace_run(monkeypatch, fake)
     pinned = pin(SSH_REMOTE, "140.82.121.3", PUBLIC, "140.82.121.5")
     result = run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=30)
     assert result == denied
@@ -1003,11 +1057,11 @@ def test_command_does_not_repeat_a_run_that_succeeded(
     success = GitResult(0, "", "ssh: connect to host x: said the server\n")
     calls: list[object] = []
 
-    def fake(argv: object, *_rest: object) -> GitResult:
+    def fake(argv: object, *_rest: object, **_kwargs: object) -> GitResult:
         calls.append(argv)
         return success
 
-    monkeypatch.setattr(command, "_run", fake)
+    replace_run(monkeypatch, fake)
     pinned = pin(SSH_REMOTE, PUBLIC, "140.82.121.5")
     assert run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=9) == success
     assert len(calls) == 1
@@ -1019,12 +1073,12 @@ def test_command_starts_no_new_attempt_with_an_old_pin(
     failure = GitResult(128, "", "ssh: connect to host x port 22: timed out\n")
     calls: list[object] = []
 
-    def slow(argv: object, *_rest: object) -> GitResult:
+    def slow(argv: object, *_rest: object, **_kwargs: object) -> GitResult:
         calls.append(argv)
         monkeypatch.setattr(command, "MAX_AGE_S", -1)
         return failure
 
-    monkeypatch.setattr(command, "_run", slow)
+    replace_run(monkeypatch, slow)
     pinned = pin(SSH_REMOTE, PUBLIC, "140.82.121.5")
     assert run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=9) == failure
     assert len(calls) == 1
@@ -1055,11 +1109,20 @@ def fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGit:
 
 
 def _is_running(process_id: int) -> bool:
-    try:
-        os.kill(process_id, 0)
-    except ProcessLookupError:
-        return False
-    return True
+    # A finished process that nobody has reaped still answers to a signal.
+    if Path("/proc/self/stat").exists():
+        try:
+            text = Path(f"/proc/{process_id}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        return text.rpartition(")")[2].split()[0] != "Z"
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(process_id)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return state != "" and not state.startswith("Z")
 
 
 def test_command_stops_the_whole_process_group_at_the_timeout(
@@ -1068,7 +1131,6 @@ def test_command_stops_the_whole_process_group_at_the_timeout(
     # The child ignores SIGTERM and holds the pipes, as a stuck helper would.
     pid_file = tmp_path / "child"
     fake_git("2.56.1", f"(trap '' TERM; exec sleep 60) &\necho $! > '{pid_file}'\nwait")
-    command._require_git_version(os.environ["PATH"])
     started = time.monotonic()
     with pytest.raises(GitError) as caught:
         run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
@@ -1086,7 +1148,6 @@ def test_command_stops_git_when_a_thread_cannot_start(
     fake_git: FakeGit, monkeypatch: pytest.MonkeyPatch, started: int
 ) -> None:
     fake_git("2.56.1", "while :; do sleep 1; done")
-    command._require_git_version(os.environ["PATH"])
     monkeypatch.setattr(command, "_STOP_GRACE_S", 0.1)
     processes: list[subprocess.Popen[bytes]] = []
     popen, start = subprocess.Popen, threading.Thread.start
@@ -1097,7 +1158,8 @@ def test_command_stops_git_when_a_thread_cannot_start(
         return processes[-1]
 
     def limited(thread: threading.Thread) -> None:
-        if len(starts) == started:
+        # Asking for the version takes the first two threads.
+        if len(starts) == 2 + started:
             raise RuntimeError("can't start new thread")
         starts.append(thread)
         start(thread)
@@ -1107,7 +1169,7 @@ def test_command_stops_git_when_a_thread_cannot_start(
     with pytest.raises(RuntimeError, match="can't start new thread"):
         run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=30)
     # Either signal may end it first. None would mean that it was left behind.
-    (process,) = processes
+    *_, process = processes
     assert process.returncode in {-signal.SIGTERM, -signal.SIGKILL}
 
 
@@ -1129,6 +1191,132 @@ def test_command_refuses_a_git_that_would_ignore_the_pinned_address(
     with pytest.raises(GitError) as caught:
         run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
     assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
+
+
+def test_command_runs_the_git_whose_version_it_checked(
+    fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Here "near/git" is new enough. From the directory where git runs, the same
+    # entry leads nowhere, and the next one holds a git that ignores the pin.
+    fake_git("2.36.9", f"echo ran > '{tmp_path}/ran'")
+    old = tmp_path / "bin"
+    near = tmp_path / "near"
+    near.mkdir()
+    script = near / "git"
+    script.write_text((old / "git").read_text().replace("2.36.9", "2.56.1"))
+    script.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"near::{old}:/usr/bin:/bin")
+    with pytest.raises(GitError) as caught:
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+    assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
+    assert not (tmp_path / "ran").exists()
+
+    monkeypatch.setenv("PATH", f"near:{near}:{old}:/usr/bin:/bin")
+    assert command._find_git() == (str(script), f"{near}:{old}:/usr/bin:/bin")
+
+
+def test_command_checks_the_version_where_git_will_run(
+    fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A version manager: the directory and HOME decide which git this is.
+    fake_git("2.56.1", f"echo ran > '{tmp_path}/ran'")
+    shim = tmp_path / "bin" / "git"
+    text = shim.read_text()
+    choice = 'if [ -e .versions ] || [ -e "$HOME/.versions" ]; then v=2.56.1; else v=2.30.0; fi'
+    shim.write_text(
+        text.replace("#!/bin/sh\n", f"#!/bin/sh\n{choice}\n").replace(
+            'echo "git version 2.56.1"', 'echo "git version $v"'
+        )
+    )
+    (tmp_path / ".versions").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(GitError) as caught:
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+    assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
+    assert not (tmp_path / "ran").exists()
+
+
+def test_command_lets_git_keep_the_held_port(
+    fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_git("2.56.1", f"touch '{tmp_path}/started'; sleep 3")
+    holders: list[socket.socket] = []
+    closed_port = command._closed_port
+
+    @contextmanager
+    def remembered() -> Iterator[socket.socket]:
+        with closed_port() as holder:
+            holders.append(holder)
+            yield holder
+
+    monkeypatch.setattr(command, "_closed_port", remembered)
+    results: list[GitResult] = []
+
+    def work() -> None:
+        pinned = pin(REMOTE, PUBLIC)
+        results.append(run_git(pinned, None, ["ls-remote"], timeout_s=30))
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    limit = time.monotonic() + 20
+    while not (tmp_path / "started").exists() and time.monotonic() < limit:
+        time.sleep(0.02)
+    port = holders[0].getsockname()[1]
+    # As if this process had ended.
+    holders[0].close()
+    with socket.socket() as other, pytest.raises(OSError, match="in use"):
+        other.bind(("127.0.0.1", port))
+    thread.join()
+    assert results[0].returncode == 0
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", port))
+
+
+def test_command_does_not_start_git_after_the_deadline(
+    fake_git: FakeGit, tmp_path: Path
+) -> None:
+    ran = tmp_path / "ran"
+    fake_git("2.56.1", f"echo ran > '{ran}'")
+    slow = tmp_path / "bin" / "git"
+    slow.write_text(slow.read_text().replace("then echo", "then sleep 3; echo"))
+    for timeout_s in (0.2, 0, -1):
+        started = time.monotonic()
+        with pytest.raises(GitError) as caught:
+            run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=timeout_s)
+        assert caught.value.reason is GitErrorReason.TIMEOUT
+        assert time.monotonic() - started < 2.5
+    with pytest.raises(GitError) as caught:
+        command._run([str(slow)], {}, tmp_path, 0)
+    assert caught.value.reason is GitErrorReason.TIMEOUT
+    time.sleep(0.2)
+    assert not ran.exists()
+
+
+def test_command_holds_the_port_that_every_other_address_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ports: list[int] = []
+
+    def fake(argv: list[str], *_rest: object, **_kwargs: object) -> GitResult:
+        prefix = "http.proxy=http://127.0.0.1:"
+        (setting,) = [word for word in argv if word.startswith(prefix)]
+        port = int(setting.removeprefix(prefix))
+        ports.append(port)
+        with socket.socket() as client:
+            client.settimeout(1)
+            with pytest.raises((ConnectionRefusedError, TimeoutError)):
+                client.connect(("127.0.0.1", port))
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError, match="in use"):
+                other.bind(("127.0.0.1", port))
+        return GitResult(0, "", "")
+
+    replace_run(monkeypatch, fake)
+    run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+    assert len(ports) == 1
 
 
 # --- ssh against a real server -------------------------------------------------
