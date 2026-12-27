@@ -3647,7 +3647,9 @@ def test_local_scan_links_to_the_shared_database(tmp_path: Path) -> None:
     shared = tmp_path / "home/.cache/agent-director-platform/trivy"
     # The update names the shared directory, because Trivy replaces a linked one.
     complete = '.DownloadedAt // "0001" | startswith("0001") | not'
-    assert _scan_commands(run) == [
+    commands = _scan_commands(run)
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[2:] == [
         _lock_command("LOCK_EX"),
         f"trivy image --config trivy.yaml --cache-dir {shared} --download-db-only",
         _lock_command("LOCK_SH"),
@@ -3728,7 +3730,7 @@ def test_local_scan_with_its_own_cache_directory_leaves_the_shared_one_alone(
         env={"CI": None, "XDG_CACHE_HOME": None, "HOME": str(home)},
     )
     assert run.proc.returncode == 0, run.proc.stderr
-    assert _scan_commands(run) == _gate_commands(flags=flags)
+    assert _scan_commands(run)[2:] == _gate_commands(flags=flags)
     assert not home.exists()
 
 
@@ -4404,6 +4406,9 @@ def test_makefile_scan_mock_images_scans_every_platform(
         FAKE_MANIFEST=json.dumps({"manifests": entries}),
         REAL_JQ=_tool_binary("jq"),
         REAL_PYTHON=sys.executable,
+        # Outside CI a scan updates the database that all local worktrees share.
+        CI="true",
+        HOME=str(tmp_path / "home"),
     )
     if bad:
         env["FAKE_BAD_IMAGE"] = second
