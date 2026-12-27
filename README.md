@@ -8,7 +8,7 @@ The API currently proxies model requests and manages its existing configuration 
 
 | Path | Responsibility |
 |---|---|
-| `apps/core/` | Control-plane Python package (`agent-director-core`): FastAPI `unified_api` (`unified_api.main:app`), Temporal `orchestrator` workflows/activities/worker, `director` CLI, `git_remote` (git connections kept away from private addresses), `temporal_access` (TLS settings for Temporal clients), and unit tests (`apps/core/tests/unit/`). |
+| `apps/core/` | Control-plane Python package (`agent-director-core`): FastAPI `unified_api` (`unified_api.main:app`), Temporal `orchestrator` workflows/activities/worker, `director` CLI, `git_remote` (git connections kept away from private addresses), `repo_scan` (the lowest risk tier that a repository's files allow), `temporal_access` (TLS settings for Temporal clients), and unit tests (`apps/core/tests/unit/`). |
 | `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, MSW contract mocks & tests (`apps/ui/src/mocks/`), and types generated from the API contracts. See [apps/ui/README.md](apps/ui/README.md). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
@@ -100,6 +100,21 @@ mise exec -- uv run --locked director repo check --connect https://github.com/ag
 The command resolves the host, prints the form to store and `ok`, and exits 0. It refuses an address with exit code 1 and prints the reason. One private address in the DNS answer refuses the host, even when others are public. `--connect` also connects over `https`, without credentials, and prints the default branch. It needs git 2.37 or later.
 
 Set `GIT_EXTRA_BLOCKED_CIDRS` to networks that look public but lead inside, separated by commas, such as the public address of your own site. Private git hosts are not supported, and there is no exception.
+
+## Repository scan
+
+`director repo scan` reads the files of a local repository and prints, as JSON, what it found and the lowest risk tier (`T0` to `T3`) that follows from it. It writes nothing to the platform.
+
+```sh
+mise exec -- uv run --locked director repo scan .
+mise exec -- uv run --locked director repo scan --commit v1.2.0 ~/mirrors/platform.git
+```
+
+A git checkout is scanned as it is on disk, tracked files only. A bare repository is read at `--commit`, by default `HEAD`; with `--commit`, a checkout is read from its history as well. Any other directory, also one inside a checkout, is read whole, without folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
+
+The scan runs nothing from the repository and follows no link or submodule. It reads at most 200,000 paths, the first 256 KiB of a file and 64 MiB in all, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`.
+
+The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. The scan of a git repository needs git 2.45 or later. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them.
 
 ## Database
 

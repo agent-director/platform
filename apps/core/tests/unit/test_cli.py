@@ -1,8 +1,11 @@
 import importlib.metadata
+import json
 import os
 import shutil
 import socket
+import subprocess
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -225,3 +228,71 @@ def test_cli_db_without_director_db_exits_127(
         captured.err
         == "director-db not found; install agent-director-db (uv sync --all-packages)\n"
     )
+
+
+def run_scan(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[object, str, str]:
+    with pytest.raises(SystemExit) as e:
+        main(["repo", "scan", *args])
+    captured = capsys.readouterr()
+    return e.value.code, captured.out, captured.err
+
+
+def test_cli_repo_scan_prints_json(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    (tmp_path / "fly.toml").touch()
+    code, out, err = run_scan(capsys, str(tmp_path))
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "commit": None,
+        "facts": {
+            "detected_surfaces": ["public_ingress"],
+            "fan_in": None,
+            "ci_maturity": "none",
+            "flag_maturity": "none",
+            "otel_maturity": "none",
+        },
+        "floor_tier": "T2",
+        "rules_version": 1,
+        "incomplete": False,
+        "gaps": [],
+    }
+
+
+def test_cli_repo_scan_chooses_the_files_or_a_commit(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def git(*args: str) -> None:
+        identity = ["-c", "user.name=a", "-c", "user.email=a@example.test"]
+        command = ["git", *identity, "-c", "commit.gpgSign=false", *args]
+        subprocess.run(command, cwd=tmp_path, check=True, capture_output=True)
+
+    def floor(*args: str) -> str:
+        code, out, _ = run_scan(capsys, *args)
+        assert code == 0
+        return str(json.loads(out)["floor_tier"])
+
+    checkout = tmp_path / "r"
+    git("init", "--quiet", "r")
+    git("-C", "r", "commit", "--quiet", "--allow-empty", "--message=x")
+    (checkout / "fly.toml").touch()
+    git("-C", "r", "add", "fly.toml")
+    assert floor(str(checkout)) == "T2"
+    assert floor(str(checkout), "--commit", "HEAD") == "T0"
+    git("-C", "r", "commit", "--quiet", "--message=x")
+    git("clone", "--quiet", "--mirror", "r", "bare")
+    assert floor(str(tmp_path / "bare")) == "T2"
+    assert floor(str(tmp_path / "bare"), "--commit", "HEAD~1") == "T0"
+    _, out, _ = run_scan(capsys, str(tmp_path / "bare"))
+    assert len(json.loads(out)["commit"]) == 40
+
+
+def test_cli_repo_scan_says_why_it_cannot(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    code, out, err = run_scan(capsys, str(tmp_path / "missing"))
+    assert (code, out) == (1, "")
+    assert err == "cannot scan: there is no such directory\n"
+    code, out, err = run_scan(capsys, str(tmp_path), "--commit", "HEAD")
+    assert (code, out) == (1, "")
+    assert "no such commit" in err

@@ -103,6 +103,7 @@ from contracts.enums import (
     InstructionCategory,
     IntegrationAccess,
     IntegrationKind,
+    RepoSurface,
     TransportKind,
     WorkflowNodeKind,
 )
@@ -344,6 +345,7 @@ __all__ = [
     "Remote",
     "RemoteAddressError",
     "RemoteScheme",
+    "RepoSurface",
     "RequiresManifest",
     "RoleGrant",
     "Route",

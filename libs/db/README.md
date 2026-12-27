@@ -5,7 +5,7 @@
 ## Boundary
 
 - Depends on `agent-director-contracts` only among first-party packages (`implicitDependencies: ["contracts"]` in `project.json`).
-- Never imports `unified_api`, `orchestrator`, `director`, `git_remote`, `temporal_access`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
+- Never imports `unified_api`, `orchestrator`, `director`, `git_remote`, `repo_scan`, `temporal_access`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
 - Base dependencies are what a runtime consumer needs (SQLAlchemy, Alembic, psycopg, Pydantic). Operational tooling lives in the `ops` extra, which the root workspace and CI install.
 - Besides the canonical data model, the package holds operations code for a backing service on the same cluster, the Vikunja task tracker (`agent_director_db/vikunja.py`, behind `director-db vikunja`). That code has no ORM models, and the tracker's database is separate from the `platform` database.
 - Supports Python 3.11 and later. Ids are TEXT `<prefix>-<cuid2>` values generated client-side by `agent_director_db.ids.make_id` (`cuid2==3.1.0`); the prefixes and the id pattern come from `contracts.uids`, and no column has a database default for an id.
