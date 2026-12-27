@@ -12,9 +12,9 @@ PostgreSQL with its data under ``.cache/pytest/pg18``. The client tools
 (``bin_dir``) always come from mise.
 """
 
-import asyncio
 import contextlib
 import os
+import select
 import shutil
 import signal
 import socket
@@ -37,7 +37,7 @@ _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
-_PROBE_TIMEOUT_SECONDS = 10.0
+_IDENTITY_TIMEOUT_SECONDS = 10.0
 _BIND_FAILURE_MARKERS = (
     "Address already in use",
     "address already in use",
@@ -164,10 +164,17 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_stale(path: Path) -> bool:
+    """Whether ``path`` is old; one that vanished belongs to a run that cleans up."""
+    try:
+        return time.time() - path.stat().st_mtime > _STALE_AGE_SECONDS
+    except OSError:
+        return False
+
+
 def _remove_stale_runs(base: Path) -> None:
     if not base.is_dir():
         return
-    now = time.time()
     for run_dir in base.iterdir():
         if not run_dir.is_dir():
             continue
@@ -176,21 +183,12 @@ def _remove_stale_runs(base: Path) -> None:
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").splitlines()[0])
             except (OSError, ValueError, IndexError):
-                try:
-                    age = now - pid_file.stat().st_mtime
-                except OSError:
-                    continue
-                if age > _STALE_AGE_SECONDS:
-                    shutil.rmtree(run_dir, ignore_errors=True)
-                continue
-            if not _pid_alive(pid):
-                shutil.rmtree(run_dir, ignore_errors=True)
-            continue
-        try:
-            age = now - run_dir.stat().st_mtime
-        except OSError:
-            continue
-        if age > _STALE_AGE_SECONDS:
+                stale = _is_stale(pid_file)
+            else:
+                stale = not _pid_alive(pid)
+        else:
+            stale = _is_stale(run_dir)
+        if stale:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -200,24 +198,55 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _admin_conninfo(port: int) -> str:
-    return (
-        f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
-        " sslmode=disable connect_timeout=10"
-    )
+class _AnotherServerError(RuntimeError):
+    """The port belongs to a server that this run did not start."""
 
 
-def _admin_connection(port: int, name: str) -> "psycopg.Connection[Any]":
+def _cluster_name(connection: "psycopg.Connection[Any]", timeout: float) -> str:
+    """The server's name; raises if it does not answer within ``timeout`` seconds."""
+    pgconn = connection.pgconn
+    deadline = time.monotonic() + timeout
+    found = ""
+    pgconn.send_query(b"SHOW cluster_name")
+    pgconn.flush()
+    while True:
+        while pgconn.is_busy():
+            remaining = max(deadline - time.monotonic(), 0)
+            if not select.select([connection], [], [], remaining)[0]:
+                raise psycopg.OperationalError("the server does not answer")
+            pgconn.consume_input()
+        result = pgconn.get_result()
+        if result is None:
+            return found
+        found = (result.get_value(0, 0) or b"").decode()
+
+
+def _admin_connection(
+    port: int, name: str, timeout: float = _IDENTITY_TIMEOUT_SECONDS
+) -> "psycopg.Connection[Any]":
     """Connect as superuser to the server called ``name``.
 
     When a server ends, another run's server can take its port. The check is on the
     returned connection, so no statement reaches a server that is not this run's.
     """
-    connection = psycopg.connect(_admin_conninfo(port), autocommit=True)
-    found = connection.execute("SHOW cluster_name").fetchone()
-    if found != (name,):
+    connection = psycopg.connect(
+        host="127.0.0.1",
+        port=port,
+        user="postgres",
+        dbname="postgres",
+        sslmode="disable",
+        autocommit=True,
+        connect_timeout=max(1, round(timeout)),
+    )
+    try:
+        found = _cluster_name(connection, timeout)
+        if found != name:
+            raise _AnotherServerError(
+                f"port {port} belongs to another PostgreSQL server: {found!r}"
+            )
+    except BaseException:
         connection.close()
-        raise RuntimeError(f"port {port} belongs to another PostgreSQL server: {found}")
+        raise
     return connection
 
 
@@ -275,24 +304,13 @@ def _container_command(name: str, port: int) -> list[str]:
     ]
 
 
-def _is_ready(name: str, port: int) -> bool:
+def _is_ready(name: str, port: int, timeout: float) -> bool:
     """Whether the server called ``name``, not another one on the port, takes connections."""
-
-    async def probe() -> bool:
-        async with await psycopg.AsyncConnection.connect(
-            _admin_conninfo(port), autocommit=True
-        ) as connection:
-            found = await connection.execute("SHOW cluster_name")
-            return await found.fetchone() == (name,)
-
-    async def bounded() -> bool:
-        async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
-            return await probe()
-
     try:
-        return asyncio.run(bounded())
-    except (psycopg.OperationalError, TimeoutError):
+        _admin_connection(port, name, timeout).close()
+    except (psycopg.OperationalError, _AnotherServerError):
         return False
+    return True
 
 
 def _launch(run: _Run) -> int:
@@ -317,10 +335,10 @@ def _launch(run: _Run) -> int:
                 start_new_session=run.container is not None,
             )
         deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             if run.process.poll() is not None:
                 break
-            if _is_ready(name, port):
+            if _is_ready(name, port, min(remaining, _IDENTITY_TIMEOUT_SECONDS)):
                 return port
             time.sleep(0.1)
         log_text = log_path.read_text(encoding="utf-8", errors="replace")

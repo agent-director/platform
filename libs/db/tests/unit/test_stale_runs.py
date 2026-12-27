@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -80,23 +81,6 @@ def test_run_without_pid_file_is_removed_only_when_old(tmp_path: Path) -> None:
     assert young.exists()
 
 
-def test_run_vanishing_before_stat_is_tolerated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run_dir = _run_dir(tmp_path, "racy", None, age=OLD)
-    original_stat = Path.stat
-
-    def flaky_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
-        if self == run_dir:
-            raise FileNotFoundError(self)
-        return original_stat(self)
-
-    monkeypatch.setattr(Path, "stat", flaky_stat)
-    fixtures._remove_stale_runs(tmp_path)
-
-    assert run_dir.exists()
-
-
 def test_stray_files_in_base_directory_are_ignored(tmp_path: Path) -> None:
     stray = tmp_path / "note.txt"
     stray.write_text("keep", encoding="utf-8")
@@ -106,18 +90,23 @@ def test_stray_files_in_base_directory_are_ignored(tmp_path: Path) -> None:
     assert stray.read_text(encoding="utf-8") == "keep"
 
 
-def test_pid_file_vanishing_before_stat_is_tolerated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_path_that_vanished_is_not_stale(tmp_path: Path) -> None:
+    assert not fixtures._is_stale(tmp_path / "absent")
+
+
+@pytest.mark.parametrize("pid_text", [None, "not-a-pid\n"])
+def test_a_run_that_vanishes_during_the_check_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid_text: str | None
 ) -> None:
-    run_dir = _run_dir(tmp_path, "racy", "not-a-pid\n", age=OLD)
-    original_stat = Path.stat
+    """Another run's teardown removes its directory after this run has listed it."""
+    run_dir = _run_dir(tmp_path, "racy", pid_text, age=OLD)
+    is_stale = fixtures._is_stale
 
-    def flaky_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
-        if self.name == "postmaster.pid":
-            raise FileNotFoundError(self)
-        return original_stat(self)
+    def vanish(path: Path) -> bool:
+        shutil.rmtree(run_dir)
+        return is_stale(path)
 
-    monkeypatch.setattr(Path, "stat", flaky_stat)
+    monkeypatch.setattr(fixtures, "_is_stale", vanish)
     fixtures._remove_stale_runs(tmp_path)
 
-    assert run_dir.exists()
+    assert not run_dir.exists()

@@ -3491,7 +3491,8 @@ def test_a_first_graduation_by_update_cannot_reuse_the_decision_of_the_row(
 
 
 def test_a_graduation_cannot_start_in_the_future(world: World) -> None:
-    future = datetime.now(UTC) + timedelta(hours=1)
+    # Less than an hour ahead, so the decision an hour earlier is in the past.
+    future = datetime.now(UTC) + timedelta(minutes=30)
     stratum = make_id("stratum")
     with connect(world.env) as connection:
         rows = Rows(connection, world)

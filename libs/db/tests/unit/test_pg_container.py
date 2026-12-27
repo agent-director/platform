@@ -172,10 +172,7 @@ def test_the_container_is_confined_and_keeps_the_server_options() -> None:
     assert host[-len(options) :] == options
 
 
-def test_a_server_that_never_answers_is_not_ready(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(fixtures, "_PROBE_TIMEOUT_SECONDS", 0.3)
+def test_a_server_that_never_answers_does_not_outlast_the_timeout() -> None:
     done = threading.Event()
 
     def accept_then_hang(listener: socket.socket) -> None:
@@ -190,13 +187,13 @@ def test_a_server_that_never_answers_is_not_ready(
         thread = threading.Thread(target=accept_then_hang, args=(listener,))
         thread.start()
         started = time.monotonic()
-        ready = fixtures._is_ready("name", listener.getsockname()[1])
+        ready = fixtures._is_ready("name", listener.getsockname()[1], 0.3)
         elapsed = time.monotonic() - started
         done.set()
         thread.join()
 
     assert not ready
-    assert elapsed < 20
+    assert elapsed < 3
 
 
 def test_no_statement_reaches_another_runs_server(pg_server: Any) -> None:
@@ -232,7 +229,11 @@ def test_a_server_that_cannot_start_is_reported_without_a_test_that_needs_it(
         + [selected, f"--basetemp={tmp_path / 'nested'}", "-p", "no:cacheprovider"],
         cwd=ROOT,
         # Without mise on PATH, neither server can start.
-        env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": os.environ["HOME"],
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
         capture_output=True,
         text=True,
         check=False,
