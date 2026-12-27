@@ -10,16 +10,18 @@ The closure is a fixed point over the registry's own column renderers: every
 column that names another definition (``Col.target``) adds that row, whether it
 is rendered as a login, a slug or a credential reference, and so does every
 column of a nested child. A new kind or column therefore takes part as soon as
-it is registered. One reverse rule is added, because nothing refers to an
-identity from its user: the identities of every included user are included, and
-so on until nothing is added (a visited set ends cycles such as a workflow that
-nests another). With records, the users, workflows and identities that the
-project's records name, and the global decisions that an included record points
-at, are added the same way; the records of other projects, other global
-decisions and other audit rows are not. A record counts as the project's only when
-the project's owner owns it too: an audit row names a project without a foreign key,
-so a row of another owner can point at it, and that owner's text must not travel in
-this bundle. A pointer to a row that is left out stays as the id it is.
+it is registered, until nothing is added (a visited set ends cycles such as a
+workflow that nests another). With records, the users and workflows that the
+project's records name are added the same way; the records of other projects and of
+no project are not. A record counts as the project's only when the project's owner
+owns it too: an audit row names a project without a foreign key, so a row of another
+owner can point at it, and that owner's text must not travel in this bundle. A
+pointer to a row that is left out stays as the id it is.
+
+What belongs to the platform and not to the project stays out: a ``withheld``
+column is not followed and is written as its fixed value. So every user is a viewer,
+no linked account (``user_identities``) is carried, and an audit row does not name
+the one its actor used.
 """
 
 from collections import defaultdict
@@ -32,10 +34,8 @@ from sqlalchemy import (
     Connection,
     Table,
     and_,
-    or_,
     select,
     true,
-    union,
 )
 
 from agent_director_db.yamlio.errors import ExportRefused
@@ -132,7 +132,9 @@ def _primary_key(table: Table, row: Row) -> Hashable:
 
 
 def _references(items: Iterable[Col]) -> tuple[Col, ...]:
-    return tuple(col for col in items if col.target in _TOP_TABLES)
+    return tuple(
+        col for col in items if col.target in _TOP_TABLES and col.withheld is None
+    )
 
 
 def _reference_columns(kind: ExportKind) -> tuple[Col, ...]:
@@ -160,9 +162,6 @@ def compute_closure(
         by_key[table] = {
             _primary_key(_model_table(kind), row): row for row in snapshot.table(table)
         }
-    identities: dict[str, list[str]] = defaultdict(list)
-    for row in snapshot.table("user_identities"):
-        identities[row["user_id"]].append(row["id"])
 
     def add(table: str, key: Hashable) -> None:
         if key not in closure.keys[table]:
@@ -196,18 +195,16 @@ def compute_closure(
                     if value is not None:
                         assert col.target is not None
                         add(col.target, value)
-        if table == "users":
-            for identity in identities.get(row["id"], []):
-                add("user_identities", identity)
     return closure
 
 
 def restrict(snapshot: Snapshot, closure: Closure) -> Snapshot:
-    """A snapshot holding only the included rows (lookups still see every row)."""
+    """A project's snapshot, holding only the included rows (lookups still see every row)."""
     restricted = Snapshot(
         by_id=snapshot.by_id,
         children=snapshot.children,
         exact_numbers=snapshot.exact_numbers,
+        project_only=True,
     )
     for table, rows in snapshot.rows.items():
         kind = _TOP_TABLES.get(table)
@@ -230,14 +227,11 @@ def restrict(snapshot: Snapshot, closure: Closure) -> Snapshot:
 class RecordSelection:
     """Which record rows an export writes.
 
-    ``project`` limits every kind to that project's rows of its own owner;
-    ``global_decisions`` are the ids of the owner's project-less decisions an
-    included record points at. Without a project every row is written, apart from
-    each kind's omitted rows.
+    ``project`` limits every kind to that project's rows of its own owner. Without
+    a project every row is written, apart from each kind's omitted rows.
     """
 
     project: ProjectRef | None = None
-    global_decisions: tuple[str, ...] = ()
 
 
 def record_filter(kind: RecordKind, selection: RecordSelection) -> ColumnElement[bool]:
@@ -247,48 +241,17 @@ def record_filter(kind: RecordKind, selection: RecordSelection) -> ColumnElement
         table.c[column] != value for column, value in kind.omitted
     ]
     if selection.project is not None:
-        inside = table.c.project_id == selection.project.id
-        if kind.name == "decisions" and selection.global_decisions:
-            inside = or_(inside, table.c.id.in_(selection.global_decisions))
-        clauses.extend([table.c.owner_id == selection.project.owner_id, inside])
+        clauses.extend(
+            [
+                table.c.owner_id == selection.project.owner_id,
+                table.c.project_id == selection.project.id,
+            ]
+        )
     return and_(*clauses) if clauses else true()
-
-
-def _global_decisions(connection: Connection, project: ProjectRef) -> tuple[str, ...]:
-    """The owner's project-less decisions that an included audit row or decision
-    points at."""
-    decisions = _table("decisions")
-    pointed = union(
-        *(
-            select(table.c.subject_id).where(
-                table.c.owner_id == project.owner_id,
-                table.c.project_id == project.id,
-                table.c.subject_type == "decisions",
-            )
-            for table in (_table("audit_events"), decisions)
-        )
-    )
-    found = connection.execute(
-        select(decisions.c.id)
-        .where(
-            decisions.c.owner_id == project.owner_id,
-            decisions.c.project_id.is_(None),
-            decisions.c.id.in_(pointed),
-        )
-        .order_by(decisions.c.id)
-    )
-    return tuple(row[0] for row in found)
 
 
 def _model_table(kind: ExportKind) -> Table:
     return cast(Table, kind.model.__table__)
-
-
-def _table(name: str) -> Table:
-    for kind in RECORD_KINDS:
-        if kind.table == name:
-            return _model_table(kind)
-    raise KeyError(name)
 
 
 def record_references(
@@ -300,7 +263,7 @@ def record_references(
     for the values of every column that names a definition, so no record is
     loaded. The result feeds ``compute_closure`` as its ``extra`` argument.
     """
-    selection = RecordSelection(project, _global_decisions(connection, project))
+    selection = RecordSelection(project)
     found: dict[str, set[str]] = defaultdict(set)
     for kind in RECORD_KINDS:
         table = kind.model.__table__

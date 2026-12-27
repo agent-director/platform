@@ -27,6 +27,10 @@ depend on the server collation), written to numbered files, and references
 other records by id (``plain``) and definitions by login or slug. A column that
 points at a row with no foreign key (the pointers of the audit trail) is
 ``plain`` as well, because the row it names may be gone.
+
+A column whose value belongs to the platform and not to a project is ``withheld``:
+a project export (``--project``) writes a fixed value for it and does not follow it
+to another row. Every other export writes what is stored.
 """
 
 from collections.abc import Mapping
@@ -98,6 +102,7 @@ __all__ = [
     "ExportKind",
     "RecordKind",
     "Render",
+    "Withheld",
     "kind_by_name",
     "record_kind_by_name",
     "registered_tables",
@@ -129,13 +134,24 @@ PROVENANCE: Final[Mapping[str, str]] = MappingProxyType(
 
 
 @dataclass(frozen=True)
+class Withheld:
+    """What a project export writes in place of a column's stored value."""
+
+    value: str | None
+
+
+@dataclass(frozen=True)
 class Col:
-    """One exported column: the bundle field, the ORM column and how it is written."""
+    """One exported column: the bundle field, the ORM column and how it is written.
+
+    ``withheld`` marks a column whose stored value does not belong to a project.
+    """
 
     bundle: str
     column: str
     render: Render = "plain"
     target: str | None = None
+    withheld: Withheld | None = None
 
 
 @dataclass(frozen=True)
@@ -477,7 +493,11 @@ def _build_kinds() -> tuple[ExportKind, ...]:
             Col("display_name", "display_name"),
             Col("is_active", "is_active"),
             Col("is_break_glass", "is_break_glass"),
-            Col("platform_role", "platform_role"),
+            Col(
+                "platform_role",
+                "platform_role",
+                withheld=Withheld("viewer"),
+            ),
             *_STAMPS,
             _VERSION,
         ),
@@ -1012,7 +1032,13 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
             Col("event_type", "event_type"),
             Col("actor_kind", "actor_kind"),
             _user("actor", "actor_user_id"),
-            Col("actor_identity_id", "actor_identity_id", "plain", "user_identities"),
+            Col(
+                "actor_identity_id",
+                "actor_identity_id",
+                "plain",
+                "user_identities",
+                withheld=Withheld(None),
+            ),
             Col("surface", "surface"),
             Col("subject_type", "subject_type"),
             Col("subject_id", "subject_id"),

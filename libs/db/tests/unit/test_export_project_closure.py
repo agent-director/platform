@@ -23,7 +23,7 @@ from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.catalogue import Agent, Block
-from agent_director_db.models.identity import Project, User
+from agent_director_db.models.identity import Project, User, UserIdentity
 from agent_director_db.yamlio import ImportRejected
 from agent_director_db.yamlio.errors import ExportRefused
 from agent_director_db.yamlio.export import export_definitions
@@ -140,13 +140,8 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
     assert {row["project"] for row in _load(bundle, "project_block_bindings.yaml")} == {
         "alpha"
     }
-    # The owner and the members come with every identity they have; nobody else.
+    # The owner and the members come along; nobody else.
     assert _slugs(bundle, "users", "login") == ["alice", "bob", "carol"]
-    assert {row["user"] for row in _load(bundle, "user_identities.yaml")} == {
-        "alice",
-        "bob",
-        "carol",
-    }
     for kind in RECORD_KINDS:
         assert not list(bundle.glob(f"{kind.name}.*"))
 
@@ -232,17 +227,89 @@ def test_a_project_bundle_with_records_holds_only_that_projects_records(
             assert {row["project_id"] for row in rows} == {alpha.project}
             continue
         if kind.name == "decisions":
-            assert {row["project"] for row in rows} == {"alpha", None}
-            assert [row["id"] for row in rows if row["project"] is None] == [
-                info.global_decision
-            ]
-            continue
+            assert info.global_decision not in {row["id"] for row in rows}
         assert {row["project"] for row in rows} == {"alpha"}, kind.name
     runs = {row["id"] for row in _record_rows(bundle, "runs")}
     assert runs == set(alpha.runs)
     assert runs.isdisjoint(beta.runs)
-    # The global decision's actor comes with it.
-    assert "carol" in _slugs(bundle, "users", "login")
+
+
+@pytest.mark.parametrize("include_records", [False, True])
+def test_a_project_bundle_holds_no_platform_role_and_no_linked_account(
+    include_records: bool, pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    info = _seed(source)
+    signer = Signer(tmp_path)
+    whole = export_signed(
+        app_engine(source), signer, tmp_path / "whole", include_records=include_records
+    )
+    bundle = _export(
+        source, signer, tmp_path / "alpha", "alpha", include_records=include_records
+    )
+    # The database holds every platform role and a linked account of each user, and
+    # a whole export carries them.
+    assert {row["platform_role"] for row in _load(whole, "users.yaml")} == {
+        "admin",
+        "operator",
+        "viewer",
+    }
+    assert len(_load(whole, "user_identities.yaml")) == 5
+    assert _load(bundle, "user_identities.yaml") == []
+    stored = {row["login"]: row for row in _load(whole, "users.yaml")}
+    for row in _load(bundle, "users.yaml"):
+        assert row == {**stored[row["login"]], "platform_role": "viewer"}
+    if not include_records:
+        return
+    before, after = (
+        next(
+            row
+            for row in _record_rows(directory, "audit_events")
+            if row["event_type"] == "test.pointer"
+        )
+        for directory in (whole, bundle)
+    )
+    assert before["actor_identity_id"] is not None
+    # The user and the surface stay, and so does the id of the decision left out.
+    assert after == {**before, "actor_identity_id": None}
+    assert after["actor"] == "alice"
+    assert after["subject_id"] == info.global_decision
+
+
+def test_the_people_behind_an_audit_rows_linked_account_stay_out(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    info = _seed(source)
+    alice = info.definitions.users["alice"]
+    with Session(owner_engine(source.owner)) as session:
+        mapped, holder = (
+            User(login=login, display_name=login) for login in ("mapped", "holder")
+        )
+        session.add_all([mapped, holder])
+        session.flush()
+        identity = UserIdentity(
+            owner_id=holder.id, user_id=mapped.id, surface="cli", external_id="x"
+        )
+        session.add(identity)
+        session.flush()
+        session.execute(
+            insert(Base.metadata.tables["audit_events"]).values(
+                id=make_id("audit"),
+                owner_id=alice,
+                project_id=info.projects["alpha"].project,
+                event_type="test.identity",
+                actor_kind="human",
+                actor_user_id=alice,
+                actor_identity_id=identity.id,
+                surface="cli",
+                details={},
+            )
+        )
+        session.commit()
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha", include_records=True)
+    assert _slugs(bundle, "users", "login") == ["alice", "bob", "carol"]
 
 
 def _foreign_rows(env: DbEnv, info: RecordsInfo) -> str:
@@ -302,18 +369,51 @@ def test_rows_of_another_owner_that_name_the_project_stay_out_of_its_bundle(
     assert _dry(target, bundle, signer).conflicts == []
 
 
+def _older_bundle(env: DbEnv, info: RecordsInfo, base: Path) -> tuple[Path, Signer]:
+    """``alpha`` with its records and the project-less decision that one of its audit
+    rows points at. Export leaves that decision out; import accepts it."""
+    base.mkdir()
+    signer = Signer(base)
+    whole = export_signed(app_engine(env), signer, base / "whole", include_records=True)
+    (decision,) = (
+        row
+        for row in _record_rows(whole, "decisions")
+        if row["id"] == info.global_decision
+    )
+    bundle = _export(env, signer, base / "alpha", "alpha", include_records=True)
+
+    def add(rows: list[Any]) -> None:
+        rows.append(decision)
+        rows.sort(key=lambda row: row["id"])
+
+    rewrite_rows(bundle, signer, "decisions.0001.yaml", add)
+    return bundle, signer
+
+
+def test_a_project_bundle_that_carries_a_pointed_at_decision_still_imports(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = _seed(source)
+    bundle, signer = _older_bundle(source, info, tmp_path / "older")
+    assert _apply(target, bundle, signer).applied is True
+    assert (
+        scalar(target.owner, "SELECT id FROM decisions WHERE project_id IS NULL")
+        == info.global_decision
+    )
+
+
 def test_a_row_of_another_owner_is_refused_by_the_import_of_a_project_bundle(
     pair: Any, tmp_path: Path
 ) -> None:
     source, target = pair
-    signer = Signer(tmp_path)
-    _seed(source)
-    for kind, project in (("audit_events", "project_id"), ("decisions", "project")):
-        bundle = _export(source, signer, tmp_path / kind, "alpha", include_records=True)
+    info = _seed(source)
+    for kind in ("audit_events", "decisions"):
+        bundle, signer = _older_bundle(source, info, tmp_path / kind)
 
-        def edit(rows: list[Any], kind: str = kind, project: str = project) -> None:
+        def edit(rows: list[Any], kind: str = kind) -> None:
             row = next(
-                row for row in rows if kind == "audit_events" or row[project] is None
+                row for row in rows if kind == "audit_events" or row["project"] is None
             )
             row["owner"] = "bob"
 
@@ -568,7 +668,7 @@ def test_a_project_less_decision_pointed_at_only_by_another_one_is_refused(
     pair: Any, tmp_path: Path
 ) -> None:
     source, target = pair
-    bundle, signer = _records_closure(source, tmp_path)
+    bundle, signer = _older_bundle(source, _seed(source), tmp_path / "older")
 
     def edit(rows: list[Any]) -> None:
         first = next(row for row in rows if row["project"] is None)

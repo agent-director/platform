@@ -248,9 +248,10 @@ def export_definitions(
     ``users.yaml`` and ``user_identities.yaml`` empty (login references stay), and
     ``kinds`` writes only the named kinds, the rest empty. ``project`` is a slug
     or ``<owner login>/<slug>`` and limits the bundle to that project and what it
-    needs; the manifest records the qualified form. ``include_records`` adds the
-    record kinds (and so ids, which a records bundle preserves) and cannot be
-    combined with the two narrowing options. Byte identity holds for an export
+    needs, without platform roles, linked accounts and decisions of no project
+    (``closure.py``); the manifest records the qualified form. ``include_records``
+    adds the record kinds (and so ids, which a records bundle preserves) and cannot
+    be combined with the two narrowing options. Byte identity holds for an export
     made with the same options.
 
     A records bundle holds personal data, audit rows and anything that leaked

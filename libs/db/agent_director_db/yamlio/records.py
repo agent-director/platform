@@ -690,8 +690,9 @@ class RecordImport:
         elif dumped["project"] is None:
             if kind.name != "decisions":
                 raise outside
-            # A project-less decision is carried only because a row of the named
-            # project points at it; what it points at does not widen the set.
+            # Export leaves a project-less decision out. One in a bundle is accepted
+            # only when a row of the named project points at it; what it points at
+            # does not widen the set.
             self._global_decisions.add(dumped["id"])
             return
         elif dumped["project"] != self._slug:
