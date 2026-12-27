@@ -858,7 +858,7 @@ if [ "$IMAGES" -eq 1 ]; then
     [ "$(< "$DUMMY/dist/nexus.digest")" != "$(< "$DUMMY/dist/mcp.digest")" ] || die "both images were recorded with one digest"
     note "make publish built, scanned and pushed both images, and dist/*.digest match the registry"
 
-    DOCKER_RUN=(docker run --rm --read-only --cap-drop=ALL --tmpfs "/workspace:uid=65532,gid=65532")
+    DOCKER_RUN=(docker run --rm --read-only --cap-drop=ALL --tmpfs "/tmp:uid=65532,gid=65532,size=256m")
     # Prints what it found, so a failure says which package or file was there.
     read -r -d '' IMAGE_CHECK << 'PY' || true
 import importlib.util

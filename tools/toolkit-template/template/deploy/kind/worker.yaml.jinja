@@ -48,9 +48,9 @@ spec:
             - name: TEMPORAL_NAMESPACE
               value: default
             - name: HOME
-              value: /workspace
+              value: /tmp
             - name: TMPDIR
-              value: /workspace
+              value: /tmp
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -65,10 +65,10 @@ spec:
               cpu: 500m
               memory: 512Mi
           volumeMounts:
-            - name: workspace
-              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
       volumes:
-        - name: workspace
+        - name: tmp
           emptyDir:
             sizeLimit: 256Mi
 ---
