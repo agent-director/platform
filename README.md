@@ -87,7 +87,7 @@ See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/pl
 
 ## Repository addresses
 
-The platform refuses a repository address that leads into a private network. To check one:
+`director repo check` tells whether a repository address leads into a private network. No service applies this check yet.
 
 ```sh
 mise exec -- uv run --locked director repo check https://github.com/agent-director/platform

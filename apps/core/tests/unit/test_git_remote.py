@@ -13,6 +13,7 @@ import os
 import pickle
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -614,6 +615,7 @@ _HOSTILE_CONFIG = {
     "comment": "# comment\n",
     "carriage return": "[core]\r\n",
     "second value": "[core]\n\tbare = false\n",
+    "beyond the limit": "\n" * 5000 + "[include]\n\tpath = /elsewhere\n",
     "not ascii": "[core]\n\tignorecase = trüe\n",
 }
 
@@ -645,6 +647,16 @@ def test_command_refuses_a_hostile_configuration(bare: Path, name: str) -> None:
 def test_command_refuses_a_hostile_file(bare: Path, name: str) -> None:
     (bare / name).parent.mkdir(exist_ok=True)
     (bare / name).write_text("/elsewhere\n")
+    _assert_unsafe(bare)
+
+
+@pytest.mark.usefixtures("no_git")
+@pytest.mark.parametrize("name", ["objects", "refs"])
+def test_command_refuses_a_directory_that_leads_elsewhere(
+    bare: Path, tmp_path: Path, name: str
+) -> None:
+    (bare / name).rename(tmp_path / name)
+    (bare / name).symlink_to(tmp_path / name)
     _assert_unsafe(bare)
 
 
@@ -900,8 +912,9 @@ def test_command_does_not_go_where_the_server_sends_it_during_a_fetch(
     )
     assert _settled(connections) == []
     assert result.returncode != 0
-    # git did follow the address, and got no further than the missing proxy.
-    assert "127.0.0.1 port 1 " in result.stderr
+    # git did follow the address, and got no further than the missing proxy. The
+    # rest of this message depends on the version of curl.
+    assert "Failed to connect to " in result.stderr
     assert len(listener.seen) == 3
 
 
@@ -1066,6 +1079,35 @@ def test_command_stops_the_whole_process_group_at_the_timeout(
     while _is_running(child) and time.monotonic() < limit:
         time.sleep(0.05)
     assert not _is_running(child)
+
+
+@pytest.mark.parametrize("started", [0, 1])
+def test_command_stops_git_when_a_thread_cannot_start(
+    fake_git: FakeGit, monkeypatch: pytest.MonkeyPatch, started: int
+) -> None:
+    fake_git("2.56.1", "while :; do sleep 1; done")
+    command._require_git_version(os.environ["PATH"])
+    monkeypatch.setattr(command, "_STOP_GRACE_S", 0.1)
+    processes: list[subprocess.Popen[bytes]] = []
+    popen, start = subprocess.Popen, threading.Thread.start
+    starts: list[threading.Thread] = []
+
+    def remembered(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        processes.append(popen(*args, **kwargs))
+        return processes[-1]
+
+    def limited(thread: threading.Thread) -> None:
+        if len(starts) == started:
+            raise RuntimeError("can't start new thread")
+        starts.append(thread)
+        start(thread)
+
+    monkeypatch.setattr(command.subprocess, "Popen", remembered)
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=30)
+    # None would mean that the process was left behind.
+    assert [process.returncode for process in processes] == [-signal.SIGTERM]
 
 
 def test_command_stops_git_when_it_prints_too_much(

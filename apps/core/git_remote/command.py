@@ -118,8 +118,9 @@ class GitError(Exception):
 class SshFiles:
     """The private key and the known host keys for an ``ssh`` remote.
 
-    ssh looks the host key up under the plain host name, whatever the port. Write ``git.example.com ssh-ed25519 AAAA…``. The usual form
-    for another port, ``[git.example.com]:2222``, never matches here.
+    ssh looks the host key up under the plain host name, whatever the port. Write
+    ``git.example.com ssh-ed25519 AAAA…``. The usual form for another port,
+    ``[git.example.com]:2222``, never matches here.
     """
 
     identity_file: Path
@@ -546,10 +547,12 @@ def _stop(process: subprocess.Popen[bytes], readers: Sequence[_Reader]) -> None:
     # given to another group. SIGTERM first lets git remove its lock files.
     _signal_group(process.pid, signal.SIGTERM)
     limit = time.monotonic() + _STOP_GRACE_S
-    for reader in readers:
+    # A thread that could not be started cannot be joined.
+    running = [reader for reader in readers if reader.is_alive()]
+    for reader in running:
         reader.join(max(0, limit - time.monotonic()))
     _signal_group(process.pid, signal.SIGKILL)
-    for reader in readers:
+    for reader in running:
         reader.join(_STOP_GRACE_S)
     # Ends git itself even when the group could not be signalled.
     process.kill()
