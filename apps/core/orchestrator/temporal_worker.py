@@ -97,18 +97,22 @@ class WorkerSettings(BaseModel):
     @field_validator("temporal_url")
     @classmethod
     def validate_temporal_url(cls, value: str) -> str:
-        parsed = urlsplit(f"//{value}")
-        if (
-            any(char.isspace() for char in value)
-            or not parsed.hostname
-            or parsed.port is None
-            or parsed.port == 0
-            or parsed.path
-            or "?" in value
-            or "#" in value
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
+        try:
+            parsed = urlsplit(f"//{value}")
+            valid = (
+                not any(char.isspace() for char in value)
+                and parsed.hostname
+                and parsed.port
+                and not parsed.path
+                and "?" not in value
+                and "#" not in value
+                and parsed.username is None
+                and parsed.password is None
+            )
+        except ValueError:
+            # Its message quotes a part of the address.
+            valid = False
+        if not valid:
             raise ValueError(
                 "TEMPORAL_URL must be a host:port address without a scheme"
             )

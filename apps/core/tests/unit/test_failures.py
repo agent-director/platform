@@ -4,6 +4,7 @@ import asyncio
 import gc
 import logging
 import signal
+import threading
 from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -50,6 +51,11 @@ class Unsendable:
 
     def __iter__(self) -> Iterator[str]:
         raise ValueError(PLANTED)
+
+
+class FailingFinalizer:
+    def __del__(self) -> None:
+        raise KeyError(PLANTED)
 
 
 class StubbornError(Exception):
@@ -110,6 +116,28 @@ async def abandon_failing_task() -> None:
 
 
 @activity.defn
+async def fail_with_broken_type() -> None:
+    raise ApplicationError(PLANTED, type=ValueError)  # pyrefly: ignore[bad-argument-type]
+
+
+@activity.defn
+async def log_failures() -> None:
+    error = RuntimeError(PLANTED)
+    activity.logger.error(error)
+    activity.logger.error("results: %s", [error])
+    activity.logger.error("Result:\nstatus: %s after %d", "ok", 3)
+
+    def fail() -> NoReturn:
+        raise error
+
+    thread = threading.Thread(target=fail)
+    thread.start()
+    await asyncio.to_thread(thread.join)
+    unraisable = FailingFinalizer()
+    del unraisable
+
+
+@activity.defn
 async def fail_stubbornly() -> None:
     raise StubbornError(PLANTED)
 
@@ -128,7 +156,7 @@ class RunActivity:
         await workflow.execute_activity(
             name,
             start_to_close_timeout=timedelta(minutes=5),
-            heartbeat_timeout=timedelta(seconds=1),
+            heartbeat_timeout=timedelta(seconds=3),
             cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
             retry_policy=RetryPolicy(
                 initial_interval=timedelta(seconds=retry_seconds),
@@ -161,6 +189,7 @@ class FailingWorkflow:
             del task
             gc.collect()
             return
+        workflow.logger.error(ValueError(PLANTED))
         await workflow.wait_condition(lambda: self.stopped)
 
     @workflow.signal
@@ -193,6 +222,8 @@ ACTIVITIES = [
     return_unsendable,
     heartbeat_unsendable,
     abandon_failing_task,
+    fail_with_broken_type,
+    log_failures,
     fail_stubbornly,
     wait_for_cancel,
 ]
@@ -290,6 +321,7 @@ def output(
         ("fail_with_cancelled_error", None, ["CancelledError"]),
         ("return_unsendable", "ValueError", ["ValueError"]),
         ("heartbeat_unsendable", "ValueError", ["ValueError"]),
+        ("fail_with_broken_type", "ApplicationError", ["ApplicationError"]),
     ],
 )
 async def test_activity_failure_shows_its_type_and_place_only(
@@ -304,9 +336,10 @@ async def test_activity_failure_shows_its_type_and_place_only(
     assert PLANTED not in stored
     assert PLANTED not in log
     assert WITHHELD in stored
-    assert "stack_trace" not in stored
+    assert "raise " not in stored
     if error_type is not None:
         assert f'type: "{error_type}"' in stored
+        assert __file__ in stored
     for error in logged:
         assert f": {error}\n" in log
     assert f'{__file__}", line ' in log
@@ -330,6 +363,20 @@ async def test_pending_retry_shows_no_text(output: Output) -> None:
 
 
 @pytest.mark.asyncio
+async def test_logged_exceptions_of_an_activity_show_no_text(output: Output) -> None:
+    async with worker_from_main() as client:
+        handle = await start(client, RunActivity.run, ["log_failures", 1.0])
+        await handle.result()
+    log = output.read()
+    assert "RuntimeError ({'activity_id': " in log
+    assert "results: ['RuntimeError']" in log
+    assert "Result:\nstatus: ok after 3" in log
+    assert "Uncaught exception in a thread\nError: RuntimeError\n" in log
+    assert "Exception ignored by Python\nError: KeyError\n" in log
+    assert PLANTED not in log
+
+
+@pytest.mark.asyncio
 async def test_abandoned_task_of_an_activity_shows_no_text(output: Output) -> None:
     async with worker_from_main() as client:
         handle = await start(client, RunActivity.run, ["abandon_failing_task", 1.0])
@@ -349,6 +396,7 @@ async def test_failed_workflow_shows_no_text(output: Output) -> None:
         stored = await everything_stored(handle)
     assert isinstance(error.value.cause, ApplicationError)
     assert error.value.cause.type == "Rejected"
+    assert f'{__file__}\\", line ' in stored
     assert PLANTED not in stored
     assert PLANTED not in output.read()
 
@@ -403,9 +451,12 @@ async def test_handlers_of_a_workflow_show_no_text(output: Output) -> None:
         assert error.value.cause.type == error_type
         assert error.value.cause.message == WITHHELD
         assert not error.value.cause.details
+        assert error.value.cause.failure is not None
+        assert __file__ in error.value.cause.failure.stack_trace
     assert PLANTED not in stored
     log = output.read()
     assert "Failed deserializing signal input" in log
+    assert "ValueError ({'attempt': " in log
     assert PLANTED not in log
 
 
@@ -466,9 +517,17 @@ def test_converter_keeps_what_decides_about_retries() -> None:
     assert info.next_retry_delay.ToTimedelta() == timedelta(seconds=7)
     assert info.category == ApplicationErrorCategory.BENIGN
     unsendable = convert(
-        ApplicationError(PLANTED, Unsendable(), type="Rejected", non_retryable=True)
+        ApplicationError(
+            PLANTED,
+            Unsendable(),
+            type="Rejected",
+            non_retryable=True,
+            next_retry_delay=timedelta(seconds=7),
+        )
     )
     assert unsendable.message == WITHHELD
+    delay = unsendable.application_failure_info.next_retry_delay
+    assert delay.ToTimedelta() == timedelta(seconds=7)
     assert unsendable.application_failure_info.type == "Rejected"
     assert unsendable.application_failure_info.non_retryable
 
@@ -518,10 +577,25 @@ def test_log_withholds_exceptions_given_as_message_or_argument(output: Output) -
     logger.error(error)
     logger.error("step %s: %s", 7, error)
     logger.error("step %(error)s", {"error": error})
+    logger.error("with stack", stack_info=True)
     logging.getLogger("temporalio.activity").error(
-        f"Exception handling failed, original error: {error}"
+        f"Exception handling failed, original error: {error} ({{'activity_id': '5'}})"
     )
+    logging.getLogger("asyncio").error(f"Task <Task exception={error!r}> has errored")
     log = output.read()
     assert "step 7: ValueError" in log
-    assert "Exception handling failed" in log
+    assert "Exception handling failed ({'activity_id': '5'})" in log
+    assert "logger.error(" not in log
+    assert PLANTED not in log
+
+
+def test_log_call_never_raises(output: Output) -> None:
+    withhold_failures_from_log()
+    loop: list[Any] = []
+    loop.append(loop)
+    logging.getLogger("some.library").error("%s %s", loop, ValueError(PLANTED))
+    record = logging.makeLogRecord({"msg": "copied"})
+    assert record.getMessage() == "copied"
+    log = output.read()
+    assert "could not be checked" in log
     assert PLANTED not in log

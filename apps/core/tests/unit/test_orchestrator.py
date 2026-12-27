@@ -117,12 +117,19 @@ def test_worker_settings_require_explicit_temporal_endpoint() -> None:
         "user:pass@localhost:7233",
         "localhost:7233?",
         "localhost:7233#",
+        "user:hunter2",
+        "user:hunter2/x@localhost:7233",
+        "user:hunter2@localhost:7233",
+        "[hunter2]:7233",
+        "hunter2℀:7233",
     ],
 )
 def test_worker_settings_reject_invalid_temporal_endpoint(endpoint: str) -> None:
     with pytest.raises(ValidationError) as error:
         WorkerSettings(temporal_url=endpoint)
+    assert "must be a host:port address" in str(error.value)
     assert endpoint not in str(error.value)
+    assert "hunter2" not in str(error.value)
 
 
 def test_worker_settings_custom_environment() -> None:

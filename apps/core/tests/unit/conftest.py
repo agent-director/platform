@@ -1,9 +1,12 @@
 import logging
+import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from temporalio import activity, workflow
 
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
 from unified_api.main import app, get_admin_allowlist, get_cached_yaml
@@ -25,11 +28,15 @@ def _no_temporal_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _restore_log_records() -> Iterator[None]:
+def _restore_failure_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Undo what the worker's ``main`` changes for the whole process."""
     factory = logging.getLogRecordFactory()
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
     yield
     logging.setLogRecordFactory(factory)
+    for adapter in (activity.logger, workflow.logger):
+        vars(adapter).pop("process", None)
 
 
 @pytest.fixture
