@@ -115,7 +115,7 @@ Names that the key rule rejects are refused here, and so are `key`, `code`, `sig
 
 An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. All three parts are required:
 
-- the integration is a slug, and it must not be shaped like a registered id;
+- the integration is the integration's own slug, never the name of a block's requirement or of a project's binding, and it must not be shaped like a registered id. The reference does not say which binding is used;
 - the tool is letters, digits, `_`, `.` and `-`, in either case;
 - the major version is a whole number from 1, with no leading zero.
 
@@ -186,7 +186,7 @@ The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v
 
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
 
-The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The slug `platform` is refused for an integration through `not`. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator written in Python also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
+The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, that a requirement cannot set `integration: platform`, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator written in Python also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 
