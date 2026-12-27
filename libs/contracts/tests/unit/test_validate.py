@@ -825,7 +825,10 @@ def test_a_block_cannot_name_platform_as_an_integration(
     code, lines = _run(capsys, tmp_path)
     assert code == 1
     assert lines == [
-        f"{tmp_path}/blocks/b.yaml: undeclared reference to integrations/platform"
+        (
+            f"{tmp_path}/blocks/b.yaml: integrations.0.integration: platform is "
+            "reserved for tools the platform provides"
+        )
     ]
 
 
@@ -860,7 +863,6 @@ def test_a_bare_tool_name_is_an_error_that_does_not_show_the_value(
     _write(tmp_path, {"agents/a.yaml": _tool_agent("zq9marker")})
     code, lines = _run(capsys, tmp_path)
     assert code == 1
-    assert len(lines) == 1
     assert lines == [
         (
             f"{tmp_path}/agents/a.yaml: default_tool_scope.tools.0: must be "

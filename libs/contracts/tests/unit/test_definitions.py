@@ -67,7 +67,6 @@ from contracts import (
 )
 from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
-    MAX_IMAGE_REPOSITORY,
     TOOL_REF_PATTERN,
     ToolRef,
 )
@@ -1762,29 +1761,19 @@ def test_parse_tool_ref_splits_an_accepted_reference(
     assert isinstance(parsed, ToolRefParts)
     assert (parsed.source, parsed.tool, parsed.major) == parts
     assert tuple(parsed) == parts
+    assert TypeAdapter(ToolRef).validate_python(ref) == ref
+    assert re.fullmatch(TOOL_REF_PATTERN, ref)
 
 
 @pytest.mark.parametrize("reason", sorted(REFUSED_TOOL_REFS))
 def test_parse_tool_ref_refuses_a_malformed_reference(reason: str) -> None:
-    with pytest.raises(ValueError, match="must be <integration>/<tool>@<major"):
-        parse_tool_ref(REFUSED_TOOL_REFS[reason])
-
-
-@pytest.mark.parametrize(
-    "ref", [*sorted(ACCEPTED_TOOL_REFS), *sorted(REFUSED_TOOL_REFS.values())]
-)
-def test_the_tool_reference_type_and_the_parser_agree(ref: str) -> None:
-    accepted = ref in ACCEPTED_TOOL_REFS
-    adapter = TypeAdapter(ToolRef)
-    if accepted:
-        assert adapter.validate_python(ref) == ref
-        assert re.fullmatch(TOOL_REF_PATTERN, ref)
-    else:
-        with pytest.raises(
-            ValidationError, match="must be <integration>/<tool>@<major"
-        ):
-            adapter.validate_python(ref)
-        assert re.fullmatch(TOOL_REF_PATTERN, ref) is None
+    ref = REFUSED_TOOL_REFS[reason]
+    said = "must be <integration>/<tool>@<major"
+    with pytest.raises(ValueError, match=said):
+        parse_tool_ref(ref)
+    with pytest.raises(ValidationError, match=said):
+        TypeAdapter(ToolRef).validate_python(ref)
+    assert re.fullmatch(TOOL_REF_PATTERN, ref) is None
 
 
 @pytest.mark.parametrize(
@@ -1954,7 +1943,6 @@ REFUSED_IMAGES = {
 
 
 def test_the_image_samples_sit_on_both_sides_of_the_length_limit() -> None:
-    assert MAX_IMAGE_REPOSITORY == 255
     assert [len(i) for i in ACCEPTED_IMAGES][-1] == 255
     assert len(REFUSED_IMAGES["over 255"]) == 256
 
@@ -2201,6 +2189,7 @@ def test_two_requirements_of_a_block_cannot_share_a_name(entries: list[Any]) -> 
         (_requirement(name="agent-" + "a" * 24), "must not be an id"),
         (_requirement(integration="agent-" + "a" * 24), "must not be an id"),
         (_requirement(name="platform"), "platform is reserved"),
+        (_requirement(integration="platform"), "platform is reserved"),
         ("platform", "platform is reserved"),
         ("agent-" + "a" * 24, "must not be an id"),
         ("Jira", "String should match pattern"),

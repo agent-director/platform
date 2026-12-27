@@ -65,6 +65,9 @@
           "default": "read"
         },
         "integration": {
+          "not": {
+            "pattern": "^platform$"
+          },
           "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
           "title": "Integration",
           "type": "string"

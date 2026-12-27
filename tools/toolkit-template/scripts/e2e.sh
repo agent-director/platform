@@ -586,10 +586,11 @@ expect_absent "$SWITCH" switch-template-owned images/mcp
 [ -d "$SWITCH/src/$MODULE/mcp" ] && [ -f "$SWITCH/tests/mcp/test_server.py" ] && [ -f "$SWITCH/definitions/integrations/example.yaml" ] \
     || die "switch: the update removed files the user owns"
 # The deletions the README lists: the server, its tests, its integration, every
-# `integrations` entry that names it and its tools in every agent's tool list.
+# `integrations` entry that names it and its tools in every agent's tool list. A list
+# left without entries becomes `[]`.
 rm -r "$SWITCH/src/$MODULE/mcp" "$SWITCH/tests/mcp" "$SWITCH/definitions/integrations"
 edit_file "$SWITCH/definitions/blocks/example.yaml" \
-    "/^# Optional. The integrations the block requires/d; /^integrations:\$/d; /^  - $SLUG-mcp\$/d"
+    "s/^integrations:\$/integrations: []/; /^  - $SLUG-mcp\$/d"
 edit_file "$SWITCH/definitions/agents/example.yaml" \
     "s/^  tools:\$/  tools: []/; /^    - $SLUG-mcp\\/echo@1\$/d"
 expect_absent "$SWITCH" switch "${MCP_PATHS[@]}"

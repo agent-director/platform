@@ -25,7 +25,7 @@ Two questions, `include_nexus` and `include_mcp`, both true by default, choose t
 
 The Makefile builds one list, `IMAGES`, and `build-image`, `scan-local`, `publish` and `print-image-names` loop over it. `print-image-names` prints `<name>-name=<image>` and `publish` writes `dist/<name>.digest` for the listed images only; the generated workflow reads those.
 
-To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, the integration definition, the `integrations` entries that name it and its entries in agents' tool lists. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render.
+To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, the integration definition, the `integrations` entries that name it and its entries in agents' tool lists. A list left without entries must be written as `[]`. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render.
 
 ## Definitions
 
@@ -41,7 +41,7 @@ requires:
 
 The platform resolves declared references against its catalogue when the toolkit is ingested. A reference that is neither defined in the toolkit nor declared is an error.
 
-An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. The slug `platform` is reserved, so no integration may use it.
+An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. No such tool exists yet, and the validator does not report an unknown one. The slug `platform` is reserved, so no integration may use it and no block may require it.
 
 ### Two layers of validation
 
@@ -70,7 +70,7 @@ The optional `make test-e2e` runs the worker on a local kind cluster next to the
 
 `make build-image` tags them `<image_registry>/<project_slug>-nexus:<VERSION>` and `<image_registry>/<project_slug>-mcp:<VERSION>`, and labels them with `org.opencontainers.image.source` set to the repository URL. `VERSION` is `dev` or a release tag `vMAJOR.MINOR.PATCH`, and nothing else is accepted. `make scan-local` runs Trivy over both images and fails on a HIGH or CRITICAL finding that has a fix. A finding in the base image is fixed by a template update that moves the digest. Before that update exists, list the finding in `.trivyignore` with a reason, and remove the entry after the update. `make publish` refuses `VERSION=dev`, builds and scans the images by running `build-image` and `scan-local` first, so nothing unscanned is pushed, then pushes them. Before the first push it removes the digest files of an earlier publish, and afterwards each digest is in `dist/nexus.digest` and `dist/mcp.digest`. The Makefile is not run in parallel (`.NOTPARALLEL`), which keeps that order.
 
-The sample integration names its image in `transport.image`, as `<image_registry>/<project_slug>-mcp` with no tag or digest. A definition is committed before its image is built, so it cannot hold a digest. The name alone pins no version. The name is a claim, not proof of what the image holds. Whoever publishes to another `REGISTRY` changes `image` too.
+The sample integration names its image in `transport.image`, as `<image_registry>/<project_slug>-mcp` with no tag or digest. A definition is committed before its image is built, so it cannot hold a digest, and the name proves nothing about what the image holds. Whoever publishes to another `REGISTRY` changes `image` too.
 
 ## Generated CI
 

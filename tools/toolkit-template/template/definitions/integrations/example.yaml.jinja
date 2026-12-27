@@ -40,8 +40,7 @@ transport:
   # stdio only, optional: the container image that holds `command`, as a registry
   # host and path in lowercase, without a port, tag or digest. The host holds a dot,
   # as in ghcr.io. This file is committed before the image is built, so it cannot
-  # name a digest. The name alone pins no version. The name is a claim, not proof of
-  # what the image holds.
+  # name a digest.
   image: {{ image_registry }}/{{ project_slug }}-mcp
 
 # To reach a server over HTTP instead, replace the lines under `transport` (kind,

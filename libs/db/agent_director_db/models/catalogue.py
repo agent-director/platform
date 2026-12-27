@@ -9,8 +9,9 @@ Every contracts limit has a database counterpart here, so a row the database
 accepts can be exported and imported again. The endpoint URL rule is built from
 the contracts constants; the other limits are literals, and the boundary test
 that runs each value through the database and the contracts model is their drift
-guard. The exceptions are the limits inside JSONB values and the reserved
-integration slug, which only the write-time validation enforces.
+guard. The exceptions are the reserved integration slug and most limits inside
+JSONB values, such as the shape of a tool reference: only the write-time
+validation enforces them.
 """
 
 from datetime import datetime
@@ -655,8 +656,8 @@ register_tool_name(BlockIntegrationRequirement)
 register_text_rule(Integration, "slug", "not reserved", is_not_reserved)
 
 # The text rule: a column that is wholly a URL with userinfo is refused on write,
-# so the exported bundle never fails to import later. A URL inside longer text,
-# and ``git@host:path``, are accepted.
+# so the exported bundle never fails to import because of one. A URL inside longer
+# text, and ``git@host:path``, are accepted.
 for _model in (
     Integration,
     LogicalModel,

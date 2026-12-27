@@ -199,7 +199,9 @@ PINNED: dict[str, dict[str, str]] = {
         "integrations": "array uniqueItems default=[]",
         "integrations[]": "object|string pattern=slug not-pattern=^platform$",
         "integrations[].access": 'string enum=change,read default="read"',
-        "integrations[].integration": "string pattern=slug required",
+        "integrations[].integration": (
+            "string pattern=slug not-pattern=^platform$ required"
+        ),
         "integrations[].name": ("string pattern=slug not-pattern=^platform$ required"),
         "name": "string pattern=name maxLength=256 required",
         "override_instructions": "string maxLength=65536 nullable",

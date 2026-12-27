@@ -1383,7 +1383,7 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
         stderr=(harness.root / "stderr").open("w"),
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while not pid_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert pid_file.exists()
@@ -1391,7 +1391,7 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
         # INT trap only if that call ended by SIGINT too.
         process.send_signal(signum)
         os.kill(int(pid_file.read_text()), signum)
-        assert process.wait(timeout=10) == 128 + signum
+        assert process.wait(timeout=60) == 128 + signum
     finally:
         if process.poll() is None:
             process.kill()

@@ -359,11 +359,7 @@ IMAGE_REPOSITORY_PATTERN = (
     r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
     r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
 )
-"""The shape of a container image name without a tag or digest.
-
-The pattern is anchored. A Python caller uses ``re.fullmatch``, because ``$`` also
-matches before a final newline.
-"""
+"""The shape of a container image name, anchored like ``TOOL_REF_PATTERN``."""
 
 MAX_IMAGE_REPOSITORY = 255
 
@@ -535,7 +531,7 @@ def _reject_builtin_source(value: str) -> str:
     return value
 
 
-# The slug of an integration, and the name of a block's requirement.
+# The slug of an integration, and the name and integration of a block's requirement.
 _UnreservedSlug = Annotated[
     Slug,
     AfterValidator(_reject_builtin_source),
@@ -660,7 +656,7 @@ class IntegrationRequirement(DefinitionModel):
     """
 
     name: _UnreservedSlug
-    integration: Slug
+    integration: _UnreservedSlug
     access: IntegrationAccess = Field(default=IntegrationAccess.read, strict=False)
 
 
