@@ -3982,6 +3982,257 @@ def test_images_plan_escapes_untrusted_registry_text(
     assert "\\n::error::x" in err
 
 
+# --- upgrade-base ------------------------------------------------------------
+
+
+DENIED = "Error: GET https://ghcr.io/token?scope=x: DENIED: requested access is denied"
+
+
+def publish(
+    registry: FakeRegistry, sha: str, *names: str, tag: str | None = None
+) -> None:
+    """Publish the images of ``sha`` at a digest of their own."""
+    for name in names or PLAN_NAMES:
+        digest = image_digest(f"{name}@{sha}")
+        registry.tags[f"{REGISTRY_PREFIX}/{name}:{tag or sha}"] = digest
+        labels = {REVISION: sha}
+        if name.startswith("ate"):
+            labels[UPSTREAM] = "v1.0.1"
+        registry.labels[digest] = labels
+
+
+def run_upgrade_base(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    registry: FakeRegistry,
+    base: str,
+    change: str,
+) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = release.main(
+        ["upgrade-base", "--base", base, "--head", change, "--out", str(root / "out")],
+        root=root,
+        runner=registry,
+    )
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def base_record(root: Path) -> dict[str, Any]:
+    return json.loads((root / "out/base.json").read_text())
+
+
+def change_file(root: Path, path: str) -> str:
+    write(root, path, "changed\n")
+    git(root, "add", path)
+    return commit(root, f"fix: changes {path}")
+
+
+def test_upgrade_base_is_the_base_when_all_its_images_are_published(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(plan_repo)
+    registry = FakeRegistry()
+    publish(registry, base)
+    # Without a release, a schema change starts from main like any other.
+    change = change_file(plan_repo, "libs/db/agent_director_db/x.py")
+    code, out, err = run_upgrade_base(plan_repo, capsys, registry, base, change)
+    assert (code, err) == (0, "")
+    assert out == f"upgrade from main at {base}\n"
+    assert base_record(plan_repo) == {
+        "commit": base,
+        "kind": "main",
+        "version": None,
+        "skipped": [],
+    }
+    assert release.read_expected_digests(plan_repo / "out/digests.tsv") == {
+        name: image_digest(f"{name}@{base}") for name in PLAN_NAMES
+    }
+    assert {call[1] for call in registry.calls} == {"digest", "config"}
+
+
+@pytest.mark.parametrize("how", ["not found", "wrong revision", "denied"])
+def test_upgrade_base_steps_back_over_a_commit_with_an_unusable_image(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], how: str
+) -> None:
+    earlier = head(plan_repo)
+    base = commit(plan_repo, "fix: the base")
+    registry = FakeRegistry()
+    publish(registry, earlier)
+    publish(registry, base)
+    reference = f"{REGISTRY_PREFIX}/relay:{base}"
+    if how == "not found":
+        del registry.tags[reference]
+    elif how == "denied":
+        registry.failures[reference] = (1, DENIED)
+    else:
+        registry.labels[image_digest(f"relay@{base}")] = {REVISION: earlier}
+    code, out, err = run_upgrade_base(plan_repo, capsys, registry, base, base)
+    assert (code, err) == (0, "")
+    assert f"skipped {base}: relay: {how}" in out
+    record = base_record(plan_repo)
+    assert record["commit"] == earlier
+    assert record["skipped"] == [{"commit": base, "images": {"relay": how}}]
+
+
+def test_upgrade_base_of_a_queue_commit_is_the_nearest_published_ancestor(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main = head(plan_repo)
+    git(plan_repo, "switch", "-q", "-c", "queue")
+    commit(plan_repo, "feat: first in the queue")
+    base = commit(plan_repo, "feat: second in the queue")
+    change = commit(plan_repo, "feat: this change")
+    registry = FakeRegistry()
+    publish(registry, main)
+    code, _, _ = run_upgrade_base(plan_repo, capsys, registry, base, change)
+    assert code == 0
+    record = base_record(plan_repo)
+    assert record["commit"] == main and len(record["skipped"]) == 2
+
+
+def test_upgrade_base_does_not_expect_an_image_that_the_change_adds(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(plan_repo)
+    registry = FakeRegistry()
+    publish(registry, base)
+    change = change_file(plan_repo, "images/extra/Dockerfile")
+    assert run_upgrade_base(plan_repo, capsys, registry, base, change)[0] == 0
+    assert "extra" not in (plan_repo / "out/digests.tsv").read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [
+        ("charts/platform/values.yaml", "release"),
+        ("libs/db/agent_director_db/models/x.py", "release"),
+        ("libs/db/tests/x.py", "main"),
+        ("apps/core/x.py", "main"),
+    ],
+)
+def test_upgrade_base_after_a_release_depends_on_what_the_change_touches(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], path: str, kind: str
+) -> None:
+    released = head(plan_repo)
+    tag(plan_repo, "v0.0.9")
+    newest = commit(plan_repo, "fix: released later")
+    tag(plan_repo, "v0.0.10")
+    base = commit(plan_repo, "fix: on main")
+    registry = FakeRegistry()
+    publish(registry, released, tag="0.0.9")
+    publish(registry, newest, tag="0.0.10")
+    publish(registry, base)
+    change = change_file(plan_repo, path)
+    code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, change)
+    assert (code, err) == (0, "")
+    record = base_record(plan_repo)
+    expected = (newest, "0.0.10") if kind == "release" else (base, None)
+    assert (record["commit"], record["version"]) == expected
+    assert record["kind"] == kind
+    digests = release.read_expected_digests(plan_repo / "out/digests.tsv")
+    assert digests["relay"] == image_digest(f"relay@{expected[0]}")
+
+
+def test_upgrade_base_counts_a_file_that_moves_out_of_the_charts(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(plan_repo)
+    tag(plan_repo, "v0.0.1")
+    registry = FakeRegistry()
+    publish(registry, base, tag="0.0.1")
+    git(plan_repo, "mv", "charts/platform/Chart.yaml", "moved.yaml")
+    change = commit(plan_repo, "fix: moves a file")
+    assert run_upgrade_base(plan_repo, capsys, registry, base, change)[0] == 0
+    assert base_record(plan_repo)["kind"] == "release"
+
+
+def test_upgrade_base_ignores_a_release_that_the_base_does_not_contain(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(plan_repo)
+    commit(plan_repo, "chore(release): 0.0.1")
+    tag(plan_repo, "v0.0.1")
+    git(plan_repo, "switch", "-q", "-c", "older", base)
+    change = change_file(plan_repo, "charts/platform/values.yaml")
+    registry = FakeRegistry()
+    publish(registry, base)
+    assert run_upgrade_base(plan_repo, capsys, registry, base, change)[0] == 0
+    assert base_record(plan_repo)["kind"] == "main"
+
+
+def test_upgrade_base_never_falls_back_from_an_incomplete_release(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(plan_repo)
+    tag(plan_repo, "v0.0.1")
+    registry = FakeRegistry()
+    publish(registry, base)
+    publish(registry, base, tag="0.0.1")
+    registry.failures[f"{REGISTRY_PREFIX}/relay:0.0.1"] = (1, DENIED)
+    change = change_file(plan_repo, "charts/platform/values.yaml")
+    code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, change)
+    assert code == 1
+    assert "v0.0.1" in err and "relay: denied (make this package public)" in err
+    assert not (plan_repo / "out").exists()
+
+
+def test_upgrade_base_gives_up_after_20_earlier_commits(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    published = head(plan_repo)
+    registry = FakeRegistry()
+    publish(registry, published)
+    for number in range(20):
+        commit(plan_repo, f"fix: change {number}")
+    base = head(plan_repo)
+    assert run_upgrade_base(plan_repo, capsys, registry, base, base)[0] == 0
+    assert base_record(plan_repo)["commit"] == published
+
+    base = commit(plan_repo, "fix: one more")
+    registry.failures[f"{REGISTRY_PREFIX}/relay:{base}"] = (1, DENIED)
+    code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, base)
+    assert code == 1
+    assert err.count("\n") == 1
+    assert "relay: denied (make this package public)" in err
+    assert "unified-api: not found" in err
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error: GET https://ghcr.io/v2/x: unexpected status code 503",
+        "dial tcp: i/o timeout",
+        "Error: GET https://ghcr.io/v2/x: TOOMANYREQUESTS: rate limited",
+        # The answer to the HEAD is not the final one.
+        "HEAD request failed: HEAD x: DENIED: denied\nError: GET x: connection reset",
+    ],
+)
+def test_upgrade_base_stops_at_once_when_the_registry_is_out(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], stderr: str
+) -> None:
+    earlier = head(plan_repo)
+    base = commit(plan_repo, "fix: the base")
+    registry = FakeRegistry()
+    publish(registry, earlier)
+    first = f"{REGISTRY_PREFIX}/{PLAN_NAMES[0]}:{base}"
+    registry.failures[first] = (1, stderr)
+    code, out, err = run_upgrade_base(plan_repo, capsys, registry, base, base)
+    assert (code, out) == (1, "")
+    assert err.count("\n") == 1
+    assert [call[-1] for call in registry.calls] == [first]
+
+
+def test_upgrade_base_refuses_a_shallow_clone(
+    plan_repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    clone = tmp_path_factory.mktemp("shallow") / "clone"
+    git(plan_repo, "clone", "-q", "--depth=1", f"file://{plan_repo}", str(clone))
+    sha = head(clone)
+    with pytest.raises(release.ReleaseError, match="shallow"):
+        release.upgrade_base(clone, sha, sha, FakeRegistry())
+
+
 def test_images_plan_keeps_only_one_leading_v_off_the_upstream(
     plan_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -5755,6 +6006,54 @@ def test_notes_cannot_write_into_a_missing_directory(
         root=repo,
     )
     assert code == 1
+
+
+def add_upgrade_entry(root: Path, name: str) -> None:
+    write(
+        root,
+        f"upgrades/{name}/entry.toml",
+        f'title = "@user | {name}"\nbreaks = "The `old` value"\nsteps = ["One", "Two"]\n',
+    )
+    git(root, "add", "upgrades")
+    commit(root, f"feat!: adds {name}")
+
+
+UPGRADE_HEADING = "## Breaking changes and upgrade steps"
+
+
+def test_notes_list_the_breaking_changes_since_the_previous_release(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release_notes_repo(repo)
+    add_upgrade_entry(repo, "2027-01-01-old")
+    tag(repo, "v0.0.1")
+    add_upgrade_entry(repo, "2027-03-01-later")
+    add_upgrade_entry(repo, "2027-02-01-earlier")
+    sha = head(repo)
+    # The notes describe the release commit, not what the checkout holds now.
+    add_upgrade_entry(repo, "2027-04-01-unreleased")
+    assert run_notes(repo, capsys, sha, version="0.0.2") == (0, "")
+    text = (repo / "notes.md").read_text()
+    section = text.split(f"{UPGRADE_HEADING}\n\n")[1].split("\n\n## Images")[0]
+    assert section == "\n\n".join(
+        f"### `@user | {name}`\n\n"
+        "What breaks: ``The `old` value``\n\n1. `One`\n2. `Two`"
+        for name in ("2027-02-01-earlier", "2027-03-01-later")
+    )
+
+
+def test_notes_have_no_section_without_a_new_entry_or_an_earlier_release(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release_notes_repo(repo)
+    add_upgrade_entry(repo, "2027-01-01-old")
+    first = head(repo)
+    assert run_notes(repo, capsys, first, version="0.0.1") == (0, "")
+    assert UPGRADE_HEADING not in (repo / "notes.md").read_text()
+    tag(repo, "v0.0.1")
+    second = commit(repo, "fix: later")
+    assert run_notes(repo, capsys, second, version="0.0.2") == (0, "")
+    assert UPGRADE_HEADING not in (repo / "notes.md").read_text()
 
 
 # --- tag-state, images-equal and build-status ----------------------------------

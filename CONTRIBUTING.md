@@ -23,7 +23,7 @@ type(scope): description
 | `build` | Build system, CI |
 | `ci` | CI/CD config only |
 
-Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route endpoint`
+Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route endpoint`. Such a pull request also needs an entry under `upgrades/`; see [Declaring a breaking change](#declaring-a-breaking-change).
 
 ### Scopes
 - `workspace`: Python `uv` workspaces, `pnpm` workspace configuration, lockfiles
@@ -77,7 +77,7 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `libs/db/`: Canonical PostgreSQL data model (`agent-director-db`): models, forward-only Alembic revisions, the migration runner, the pre-migration backup, the YAML export and import, and the `director-db` CLI. Unit tests (`libs/db/tests/unit/`) run against a PostgreSQL 18 server that `mise` installs, or on macOS against one in a Docker container. See [Database Migrations](#database-migrations) and [`libs/db/README.md`](libs/db/README.md).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `upgrade_entries.py`, `update-crds.py`, `mock_tailnet.py`).
 - `tools/contracts-codegen/`: The TypeScript type generator with its own TypeScript 5, run by `make contracts-export`.
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
@@ -340,9 +340,10 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `exercised`: list the images that ran in the integration cluster. `--exemptions FILE` lists the images allowed not to run and makes any other image that did not run, or an exempt image that did, exit 1; `--ignore-namespace NS` (repeatable) leaves the pods of a namespace out.
 - `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
 - `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
+- `upgrade-base`: find the published version that an upgrade to a change starts from. `--base` is the commit the change is on and `--head` the commit with the change. When the change touches `charts/` or `libs/db/agent_director_db/` and `--base` contains a release, that is the newest such release. Otherwise it is `--base`, or the nearest earlier first-parent commit whose images are all published, at most 20 commits back. It writes `digests.tsv` (the format of `IMAGE_DIGESTS_FILE`) and `base.json` to the directory `--out`. It needs the full history and the `v*` tags. It reads the registry with the login that `crane` finds, if any, and says so when a package cannot be read without one.
 - `verify-attestations`: require provenance, SBOM, and scan attestations for every image of a plan.
 - `retag`: tag every image digest with the version, and never move an existing tag.
-- `notes`: write the GitHub Release notes.
+- `notes`: write the GitHub Release notes. Entries under `upgrades/` that are new since the previous release become the section "Breaking changes and upgrade steps".
 - `commit-payload`: print the GraphQL request that commits the version bump of the working tree.
 - `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1.
 - `images-equal`: exit 1 unless two image plans are identical.
@@ -550,6 +551,21 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 2. Add an integration test that checks its behavior. The guard proves only that the workload runs.
 3. If the workload is off by default, the guard cannot see it. Give it its own integration coverage.
 4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
+
+### Declaring a breaking change
+A change is breaking when an existing installation needs more than a normal deploy to keep working, or when it loses something on the way. Examples are a renamed chart value, a Secret that the operator must create, a workflow type that no longer runs, and data that cannot be carried over.
+
+1. Mark the pull request title with `!`.
+2. Add a directory `upgrades/<YYYY-MM-DD>-<slug>/`. [`upgrades/README.md`](upgrades/README.md) describes its files.
+
+`scan-and-lint` fails when the title has a `!` and the pull request adds no entry. Only the title counts, not a `BREAKING CHANGE` line in the description. If the title is wrong, correct it and re-run the job; it reads the current title. The merge queue checks the squash commit of each pull request in the same way.
+
+The maintainer approves the entry by merging the pull request. The release notes of the next version copy its text. The first release has no such section, because nobody upgrades to it from an earlier release.
+
+Entries are not kept forever:
+- Before the first release, delete all of them. Only `upgrades/README.md` stays.
+- After that, an entry may be deleted once the newest release contains it. `scan-and-lint` refuses to delete it earlier. If the change was reverted before a release, rewrite the entry to say so.
+- `data = "not-carried"` is refused once a release exists. Do not merge one between the release commit and its tag either: the check cannot see that release yet, and the change would break upgrades from it.
 
 ### Database Migrations
 Schema changes are forward-only Alembic revisions in `libs/db/agent_director_db/migrations/versions/`.

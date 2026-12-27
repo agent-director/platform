@@ -90,6 +90,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: mise exec -- uv run --locked tools/scripts/image_inventory.py check --changed-since 'HEAD^1'
 
+      # The title comes from the API, because a re-run keeps the title of the first run.
+      # The merge queue has no title, so there each commit is checked by its subject.
+      - name: Check breaking-change entries
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          entries=(mise exec -- uv run --no-project tools/scripts/upgrade_entries.py)
+          # The commit is fetched along with the release tags, because a shallow fetch that
+          # matches nothing fails, as it would before the first release.
+          tags='refs/tags/v*:refs/tags/v*'
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA" "$tags"
+            "${entries[@]}" check --base "$QUEUE_BASE"
+            "${entries[@]}" require --base "$QUEUE_BASE"
+          else
+            git fetch --no-tags --depth=2 origin "$GITHUB_SHA" "$tags"
+            base=$(git rev-parse 'HEAD^1')
+            title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title)
+            "${entries[@]}" check --base "$base"
+            "${entries[@]}" require --base "$base" --title="$title"
+          fi
+
       - name: Run remaining commit gates
         env:
           GH_TOKEN: ${{ github.token }}

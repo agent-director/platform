@@ -9,6 +9,7 @@ import argparse
 import base64
 import fnmatch
 import functools
+import importlib
 import importlib.util
 import json
 import os
@@ -191,6 +192,10 @@ class Source(ABC):
     def mode(self, path: str) -> str | None:
         """The git mode of ``path`` (``100644``, ``100755``, ``120000``...), None if absent."""
 
+    @abstractmethod
+    def files(self, directory: str) -> dict[str, str]:
+        """Every file below ``directory``, as path to git mode; links are not followed."""
+
     def read_text(self, path: str) -> str:
         # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
         return self.read_bytes(path).decode("utf-8")
@@ -238,6 +243,23 @@ class WorkingTree(Source):
             return "100755" if status & stat.S_IXUSR else "100644"
         return f"{stat.S_IFMT(status):o}"
 
+    def files(self, directory: str) -> dict[str, str]:
+        # Git lists what a commit could hold, so an ignored file such as .DS_Store is
+        # left out. A tracked file that was deleted is still listed and has no mode.
+        listing = git(
+            self.root,
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            directory,
+        )
+        modes = {path: self.mode(path) for path in listing.split("\0") if path}
+        return {path: mode for path, mode in sorted(modes.items()) if mode is not None}
+
 
 @functools.lru_cache(maxsize=2048)
 def commit_blob(root: Path, sha: str, path: str) -> bytes:
@@ -283,6 +305,13 @@ class GitCommit(Source):
 
     def mode(self, path: str) -> str | None:
         return self._tree().get(path)
+
+    def files(self, directory: str) -> dict[str, str]:
+        return {
+            path: mode
+            for path, mode in sorted(self._tree().items())
+            if path == directory or path.startswith(f"{directory}/")
+        }
 
 
 @dataclass(frozen=True, order=True)
@@ -996,6 +1025,133 @@ def image_plan(
                 raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
         plan.append(Image(name, digest, status is not None, upstream))
     return plan
+
+
+# --- Upgrade base -----------------------------------------------------------
+
+# How many earlier commits may stand in for a base whose images are not all published.
+MAX_BASE_STEPS = 20
+# A change to one of these is tested from the last release instead of from main.
+RELEASE_BASE_PATHS = ("charts", "libs/db/agent_director_db")
+CRANE_ERROR = re.compile(r"^Error: .*$", re.MULTILINE)
+CRANE_NOT_FOUND = re.compile(r": (MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
+CRANE_DENIED = re.compile(r": (DENIED|UNAUTHORIZED)\b")
+
+ImageState = Literal["found", "not found", "denied", "wrong revision"]
+
+
+@dataclass(frozen=True)
+class UpgradeBase:
+    commit: str
+    version: str | None  # None for a commit of main that is not a release.
+    images: list[Image]
+    skipped: list[dict[str, Any]]
+
+
+def image_state(runner: Runner, name: str, tag: str, sha: str) -> ImageState:
+    """Whether the registry has ``name:<tag>`` built from ``sha``.
+
+    Only the registry's own "not found" and "denied" codes are states. Any other failure,
+    such as a timeout, a rate limit or a server error, raises, because it says nothing
+    about the image. A private package and one that does not exist yet are both denied.
+    crane retries a failed HEAD as a GET and reports both; its last ``Error:`` line is
+    the answer that counts.
+    """
+    result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
+    if result.returncode != 0:
+        errors = CRANE_ERROR.findall(result.stderr)
+        answer = errors[-1] if errors else ""
+        if CRANE_NOT_FOUND.search(answer):
+            return "not found"
+        if CRANE_DENIED.search(answer):
+            return "denied"
+        raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
+    digest = result.stdout.removesuffix("\n")
+    if DIGEST.fullmatch(digest) is None:
+        raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
+    labels = image_labels(runner, name, digest)
+    return "found" if labels.get(REVISION_LABEL) == sha else "wrong revision"
+
+
+def unusable_images(
+    root: Path, sha: str, runner: Runner, tag: str | None = None
+) -> dict[str, ImageState]:
+    """The images that ``sha`` defines and the registry cannot supply, with the reason."""
+    names = [image["name"] for image in images_at(GitCommit(root, sha))]
+    if not names:
+        raise ReleaseError(f"{sha} defines no images")
+    states = {name: image_state(runner, name, tag or sha, sha) for name in names}
+    return {name: state for name, state in states.items() if state != "found"}
+
+
+def describe_unusable(images: dict[str, ImageState]) -> str:
+    return ", ".join(
+        f"{name}: {state}"
+        + (" (make this package public)" if state == "denied" else "")
+        for name, state in images.items()
+    )
+
+
+def newest_release_before(root: Path, base: str) -> tuple[str, str] | None:
+    """Version and commit of the newest release that ``base`` contains.
+
+    A release that is not in the history of ``base`` is newer than the change, and
+    starting there would test a downgrade.
+    """
+    chain = set(git(root, "rev-list", base, "--").split())
+    for _, tag in reversed(version_tags(root)):
+        commit = commit_of(root, f"refs/tags/{tag}")
+        if commit in chain:
+            return tag.removeprefix("v"), commit
+    return None
+
+
+def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBase:
+    """The published version that an upgrade to ``head`` starts from.
+
+    That is the newest release when the change touches the schema or the charts, and
+    otherwise ``base`` or the nearest earlier first-parent commit whose images are all
+    published. The images are those that the chosen commit defines.
+    """
+    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    # A rename out of these paths changes them too, hence --no-renames.
+    changed = git(
+        root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        commit_of(root, base),
+        commit_of(root, head),
+        "--",
+        *RELEASE_BASE_PATHS,
+    )
+    newest = newest_release_before(root, base) if changed else None
+    if newest is not None:
+        version, commit = newest
+        if unusable := unusable_images(root, commit, runner, tag=version):
+            raise ReleaseError(
+                f"the images of v{version} are not usable: {describe_unusable(unusable)}"
+            )
+        return UpgradeBase(
+            commit, version, image_plan(root, commit, runner, tag=version), []
+        )
+    skipped: list[dict[str, Any]] = []
+    for sha in first_parent(root, base)[: MAX_BASE_STEPS + 1]:
+        unusable = unusable_images(root, sha, runner)
+        if not unusable:
+            return UpgradeBase(sha, None, image_plan(root, sha, runner), skipped)
+        print(f"skipped {sha}: {describe_unusable(unusable)}")
+        skipped.append({"commit": sha, "images": unusable})
+    raise ReleaseError(
+        f"no commit has a complete set of images, from {base} back to "
+        f"{skipped[-1]['commit']}: "
+        + "; ".join(
+            f"{item['commit'][:12]}: {describe_unusable(item['images'])}"
+            for item in skipped
+        )
+    )
 
 
 def reject_json_constant(token: str) -> Any:
@@ -2076,7 +2232,9 @@ def render_notes(
     exercised: dict[str, bool],
     previous: str | None,
     commits: Sequence[Commit],
+    upgrade_steps: str = "",
 ) -> str:
+    """The Markdown of a GitHub Release; ``upgrade_steps`` is a rendered section or empty."""
     tag = f"v{version}"
     rows = [
         "| image | digest | tags | integration |",
@@ -2094,6 +2252,7 @@ def render_notes(
     blocks = [
         f"# {tag}",
         f"Commit: {md_code(commit)}",
+        *([upgrade_steps] if upgrade_steps else []),
         "## Images\n\n" + "\n".join(rows),
     ]
     skipped = [
@@ -2697,6 +2856,29 @@ def command_images(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
+def command_upgrade_base(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    found = upgrade_base(root, args.base, args.head, runner)
+    kind = "main" if found.version is None else "release"
+    out = cast(Path, args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "digests.tsv").write_text(
+        "".join(f"{image.name}\t{image.digest}\n" for image in found.images),
+        encoding="utf-8",
+    )
+    record = {
+        "commit": found.commit,
+        "kind": kind,
+        "version": found.version,
+        "skipped": found.skipped,
+    }
+    (out / "base.json").write_text(
+        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    )
+    shown = f"release v{found.version}" if found.version else "main"
+    print(f"upgrade from {shown} at {found.commit}")
+    return 0
+
+
 def command_verify_attestations(
     args: argparse.Namespace, root: Path, runner: Runner
 ) -> int:
@@ -2707,6 +2889,21 @@ def command_verify_attestations(
 def command_retag(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     retag(args.version, read_images(args.images), runner)
     return 0
+
+
+def upgrade_steps_since(root: Path, previous: str | None, commit: str) -> str:
+    """The section on breaking changes that ``commit`` adds to the ``previous`` tag.
+
+    The first release has none: there is no earlier release to upgrade from.
+    """
+    if previous is None:
+        return ""
+    # Loaded here because upgrade_entries imports this module. Under pytest only `tools`
+    # is on the path, and when this file runs as a script only `tools/scripts` is.
+    package = f"{__package__}." if __package__ else ""
+    entries: Any = importlib.import_module(f"{package}upgrade_entries")
+    base = GitCommit(root, commit_of(root, f"refs/tags/{previous}"))
+    return entries.render(entries.pending(base, GitCommit(root, commit)))
 
 
 def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
@@ -2720,6 +2917,7 @@ def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
         exercised,
         previous,
         changes(root, previous, args.commit),
+        upgrade_steps_since(root, previous, args.commit),
     )
     args.out.write_text(text, encoding="utf-8")
     return 0
@@ -2948,6 +3146,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan.add_argument("sha", type=sha_argument)
     plan.set_defaults(run=command_images)
+
+    base = commands.add_parser(
+        "upgrade-base",
+        help="find the published version that an upgrade to a change starts from",
+    )
+    base.add_argument(
+        "--base", type=sha_argument, required=True, help="the commit the change is on"
+    )
+    base.add_argument(
+        "--head", type=sha_argument, required=True, help="the commit with the change"
+    )
+    base.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="directory for digests.tsv and base.json",
+    )
+    base.set_defaults(run=command_upgrade_base)
 
     verify = commands.add_parser(
         "verify-attestations",
