@@ -15,8 +15,8 @@ make deploy PROFILE=kind
 ```
 
 `PROFILE=full` (the chart's default in `values.yaml`) deploys first-party
-`charts/platform/templates/temporal.yaml` templates (`temporalio/server:1.32.0` with
-`passwordCommand` and non-hook `temporalio/admin-tools:1.32.0` schema/namespace Jobs)
+`charts/platform/templates/temporal.yaml` templates (`temporalio/server` with
+`passwordCommand` and non-hook `temporalio/admin-tools` schema/namespace Jobs, both at the version pinned in `values.yaml`)
 so single-pass Helm convergence succeeds alongside the `postgresql` CR.
 `PROFILE=kind` (`values-kind.yaml`) switches to the lightweight in-cluster Temporal
 CLI development server (`temporalDev.enabled: true`, `temporal.enabled: false`) while
@@ -373,6 +373,19 @@ Each enabled workload has a pod-label-scoped `NetworkPolicy` (`templates/network
 - Internet: only `caddy-tailscale`, `unified-api` and `litellm` may reach it (TCP 443; `caddy-tailscale` also UDP 443/3478 and direct-peer UDP), and every such rule excludes RFC 1918 and link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 
 The Temporal Deployments and Jobs accept `nodeSelector`, `tolerations`, `affinity` and `podAnnotations` under `temporal.server` and `temporal.schema`.
+
+## Temporal configuration changes
+
+Temporal's servers read their configuration file only at start. The `checksum/config` annotation on the pods of the four server Deployments is the SHA-256 of the rendered `templates/temporal-config.yaml`, so a deploy that changes a setting in it restarts them. A `checksum/config` under `temporal.server.podAnnotations` has no effect. While the servers restart, workflows wait and then continue, because their state is in PostgreSQL. A step whose result could not be delivered in that time can run again.
+
+The first deploy that adds this annotation to an existing installation restarts the four servers once.
+
+The checksum does not cover the PostgreSQL password or CA. After either is rotated, neither the rotation nor a deploy restarts Temporal by itself. The servers get the password as an environment variable at start, so they keep the old one, and new database connections fail. Restart them once PostgreSQL uses the new password or certificate (with `temporal.nameOverride`, use that name instead of `temporal`):
+
+```sh
+kubectl rollout restart -n <ns> deployment \
+  -l app.kubernetes.io/name=temporal,app.kubernetes.io/instance=<release>
+```
 
 ## Ingress
 
