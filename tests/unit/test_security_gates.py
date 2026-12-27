@@ -3087,7 +3087,11 @@ def _lock_command(mode: str) -> str:
 def _run_local_scan(
     tmp_path: Path, command: str = "scan-image", **env: str | None
 ) -> _ScanRun:
-    """Run a scan outside CI, with a home in the sandbox and two images to build."""
+    """Run a scan outside CI, with a home in the sandbox and two images to build.
+
+    IMAGE names every image, because the default selection asks git, which would answer
+    for the checkout around the sandbox.
+    """
     for name in ("frontend", "sandbox"):
         image = tmp_path / "repo/images" / name
         image.mkdir(parents=True)
@@ -3096,7 +3100,7 @@ def _run_local_scan(
     return _run_scan(
         tmp_path,
         command=command,
-        env={"CI": None, "XDG_CACHE_HOME": None, "HOME": home, **env},
+        env={"CI": None, "IMAGE": "all", "XDG_CACHE_HOME": None, "HOME": home, **env},
     )
 
 
@@ -3980,9 +3984,17 @@ def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci
         "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
         encoding="utf-8",
     )
-    unset = ("CI", "XDG_CACHE_HOME", *names)
-    env = {k: v for k, v in os.environ.items() if k not in unset}
-    env |= {"HOME": str(tmp_path), "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path)}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
+    }
+    env |= {
+        "HOME": str(tmp_path),
+        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
+        # Keeps mise from also reading the mise.toml of the checkout around this directory.
+        "MISE_CEILING_PATHS": str(tmp_path.parent),
+    }
     if xdg is not None:
         env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
     if ci is not None:
