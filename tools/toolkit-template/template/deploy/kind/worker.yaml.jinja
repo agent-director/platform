@@ -110,7 +110,7 @@ spec:
         - protocol: TCP
           port: 53
 ---
-# NetworkPolicies add up. The platform's own policy admits only its workers and API to
+# NetworkPolicies add up. The platform's own policy admits only its workers to
 # temporal-dev, so this one additionally admits this worker.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

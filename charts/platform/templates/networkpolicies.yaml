@@ -121,19 +121,6 @@ spec:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "langfuse") }}
     {{- end }}
-    {{- if or .Values.temporalDev.enabled .Values.temporal.enabled }}
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- if .Values.temporalDev.enabled }}
-              {{- include "platform.selectorLabels" (dict "root" . "component" "temporal-dev") | nindent 14 }}
-              {{- else }}
-              {{- include "platform.temporalLabels" (dict "root" . "component" "frontend") | nindent 14 }}
-              {{- end }}
-      ports:
-        - protocol: TCP
-          port: {{ include "platform.temporalPort" . }}
-    {{- end }}
     - to:
         - podSelector:
             matchLabels:
@@ -277,19 +264,12 @@ spec:
     matchLabels:
       {{- include "platform.selectorLabels" (dict "root" . "component" "temporal-dev") | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if or .Values.workers.enabled .Values.unifiedApi.enabled }}
+  {{- if .Values.workers.enabled }}
   ingress:
     - from:
-        {{- if .Values.workers.enabled }}
         - podSelector:
             matchLabels:
               {{- include "platform.selectorLabels" (dict "root" . "component" "workers") | nindent 14 }}
-        {{- end }}
-        {{- if .Values.unifiedApi.enabled }}
-        - podSelector:
-            matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 14 }}
-        {{- end }}
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "temporalDev") }}
@@ -307,32 +287,14 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
-    matchLabels:
-      {{- include "platform.temporalSelectorLabels" . | nindent 6 }}
+    {{- include "platform.temporalServerSelector" . | nindent 4 }}
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - podSelector:
-            matchLabels:
-              {{- include "platform.temporalSelectorLabels" . | nindent 14 }}
+            {{- include "platform.temporalServerSelector" . | nindent 12 }}
       ports:
         {{- include "platform.temporalPeerPorts" . | trim | nindent 8 }}
-    {{- if or .Values.workers.enabled .Values.unifiedApi.enabled }}
-    - from:
-        {{- if .Values.workers.enabled }}
-        - podSelector:
-            matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" . "component" "workers") | nindent 14 }}
-        {{- end }}
-        {{- if .Values.unifiedApi.enabled }}
-        - podSelector:
-            matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 14 }}
-        {{- end }}
-      ports:
-        - protocol: TCP
-          port: {{ include "platform.temporalPort" . }}
-    {{- end }}
   egress:
     {{- with include "platform.dnsEgress" . }}
     {{- . | nindent 4 }}
@@ -346,10 +308,87 @@ spec:
           port: {{ .Values.database.port }}
     - to:
         - podSelector:
-            matchLabels:
-              {{- include "platform.temporalSelectorLabels" . | nindent 14 }}
+            {{- include "platform.temporalServerSelector" . | nindent 12 }}
       ports:
         {{- include "platform.temporalPeerPorts" . | trim | nindent 8 }}
+{{- if or .Values.workers.enabled .Values.temporal.server.config.namespaces.create }}
+---
+# Adds the callers from outside Temporal to temporal-netpol's rules, on the frontend pods alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "temporal-frontend-netpol") }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "platform.temporalLabels" (dict "root" . "component" "frontend") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- if .Values.workers.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "platform.selectorLabels" (dict "root" . "component" "workers") | nindent 14 }}
+        {{- end }}
+        {{- if .Values.temporal.server.config.namespaces.create }}
+        - podSelector:
+            matchLabels:
+              {{- include "platform.temporalLabels" (dict "root" . "component" "namespace") | nindent 14 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.temporalPort" . }}
+  egress: []
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "temporal-schema-netpol") }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "platform.temporalLabels" (dict "root" . "component" "database") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cluster-name: {{ include "platform.databaseName" . | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.database.port }}
+{{- if .Values.temporal.server.config.namespaces.create }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "temporal-namespace-netpol") }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "platform.temporalLabels" (dict "root" . "component" "namespace") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- with include "platform.dnsEgress" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "platform.temporalLabels" (dict "root" . "component" "frontend") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "platform.temporalPort" . }}
+{{- end }}
 {{ end -}}
 {{ if .Values.vikunja.enabled -}}
 ---

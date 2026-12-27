@@ -82,8 +82,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "platform.temporalServerLabels" $ | nindent 8 }}
-        app.kubernetes.io/component: {{ $role.name | quote }}
+        {{- include "platform.temporalLabels" (dict "root" $ "component" $role.name) | nindent 8 }}
       annotations:
         {{- toYaml $serverAnnotations | nindent 8 }}
     spec:
@@ -298,7 +297,7 @@ metadata:
   name: {{ $temporalFullname }}-namespace-{{ .Release.Revision }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "platform.temporalLabels" (dict "root" . "component" "database") | nindent 4 }}
+    {{- include "platform.temporalLabels" (dict "root" . "component" "namespace") | nindent 4 }}
   annotations:
     {{- include "platform.temporalJobAnnotations" . | nindent 4 }}
 spec:
@@ -308,7 +307,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "platform.temporalLabels" (dict "root" . "component" "database") | nindent 8 }}
+        {{- include "platform.temporalLabels" (dict "root" . "component" "namespace") | nindent 8 }}
       {{- with .Values.temporal.schema.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}

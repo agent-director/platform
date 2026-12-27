@@ -423,8 +423,8 @@ def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> 
     assert pod_labels == service["spec"]["selector"]
     assert pod_labels == {"app": "temporal-dev", "app.kubernetes.io/instance": release}
 
-    # The platform's own policy admits only its workers and API to these pods and lets
-    # them send nothing, so the worker manifest must select the same pods.
+    # The platform's own policy admits only its workers to these pods and lets them
+    # send nothing, so the worker manifest must select the same pods.
     platform_policies = [
         d
         for d in documents
@@ -439,8 +439,17 @@ def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> 
     ingress = next(
         d for key, d in manifest.items() if key.endswith("-temporal-ingress")
     )
-    assert ingress["spec"]["podSelector"]["matchLabels"] == pod_labels
-    assert [p["port"] for p in ingress["spec"]["ingress"][0]["ports"]] == [port]
+    assert ingress["spec"]["podSelector"] == {"matchLabels": pod_labels}
+    # Exactly the worker's own pods: without `from`, the rule would admit every source.
+    worker_pods = egress["spec"]["podSelector"]
+    worker = manifest[f"Deployment/{deployment_name(manifest)}"]
+    assert worker_pods == worker["spec"]["selector"]
+    assert ingress["spec"]["ingress"] == [
+        {
+            "from": [{"podSelector": worker_pods}],
+            "ports": [{"protocol": "TCP", "port": port}],
+        }
+    ]
     to_temporal = egress["spec"]["egress"][0]
     assert to_temporal["to"] == [{"podSelector": {"matchLabels": pod_labels}}]
     assert [p["port"] for p in to_temporal["ports"]] == [port]
