@@ -57,7 +57,7 @@ mise exec -- uv run --locked director --help
 mise exec -- pnpm run typecheck
 mise exec -- pnpm run test
 mise exec -- pnpm run build
-mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts
+mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts tools/contracts-codegen/generate.mjs
 ```
 
 ## Local kind validation

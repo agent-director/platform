@@ -1097,9 +1097,9 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["ruff"]["entry"] == "mise exec -- ruff check --fix"
     assert hooks["ruff-format"]["priority"] == 1
     assert hooks["ruff-format"]["entry"] == "mise exec -- ruff format"
-    assert (
-        hooks["biome"]["entry"]
-        == "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts"
+    assert hooks["biome"]["entry"] == (
+        "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src"
+        " apps/ui/scripts tools/contracts-codegen/generate.mjs"
     )
     assert hooks["biome"]["priority"] == 1
     assert hooks["actionlint"]["entry"] == "mise exec -- actionlint"
@@ -1157,8 +1157,9 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert biome_cfg["linter"]["rules"]["recommended"] is True
     assert biome_cfg["linter"]["rules"]["security"]["recommended"] is True
     ui_pkg = json.loads((ROOT / "apps/ui/package.json").read_text())
-    assert (
-        ui_pkg["scripts"]["lint"] == "biome check --config-path biome.json src scripts"
+    assert ui_pkg["scripts"]["lint"] == (
+        "biome check --config-path biome.json src scripts"
+        " ../../tools/contracts-codegen/generate.mjs"
     )
     assert ui_pkg["scripts"]["test"] == 'node --test "src/**/*.test.ts"'
 

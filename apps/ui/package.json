@@ -7,7 +7,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "biome check --config-path biome.json src scripts",
+    "lint": "biome check --config-path biome.json src scripts ../../tools/contracts-codegen/generate.mjs",
     "typecheck": "next typegen && tsc --noEmit && tsc --ignoreConfig --noEmit --strict src/contracts/api.d.ts",
     "test": "node --test \"src/**/*.test.ts\"",
     "contracts:types": "node scripts/generate-contracts.mjs"

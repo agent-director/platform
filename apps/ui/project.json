@@ -7,7 +7,8 @@
   "tags": ["scope:ui", "type:app"],
   "targets": {
     "lint": {
-      "command": "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts"
+      "command": "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts tools/contracts-codegen/generate.mjs",
+      "inputs": ["default", "nodeWorkspace"]
     },
     "typecheck": {
       "command": "mise exec -- pnpm --filter platform-ui run typecheck",
