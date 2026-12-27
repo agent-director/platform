@@ -380,6 +380,13 @@ Temporal's servers read their configuration file only at start. The `checksum/co
 
 The first deploy that adds this annotation to an existing installation restarts the four servers once.
 
+The checksum does not cover the PostgreSQL password or CA. After either is rotated, neither the rotation nor a deploy restarts Temporal by itself. The servers get the password as an environment variable at start, so they keep the old one, and new database connections fail. Restart them once PostgreSQL uses the new password or certificate (with `temporal.nameOverride`, use that name instead of `temporal`):
+
+```sh
+kubectl rollout restart -n <ns> deployment \
+  -l app.kubernetes.io/name=temporal,app.kubernetes.io/instance=<release>
+```
+
 ## Ingress
 
 Caddy authenticates through its Tailscale plugin and **overwrites**
