@@ -9,6 +9,9 @@ Run `mise exec -- uv run --locked -m orchestrator.temporal_worker` after setting
 - `TEMPORAL_NAMESPACE`: defaults to `default`.
 - `TEMPORAL_TASK_QUEUE`: defaults to `agent-task-queue`; clients must use the same queue.
 - `WORKER_HEALTH_PORT`: defaults to `8081`; `/health` reports a running worker and `/ready` also checks Temporal's service health with a bounded timeout.
+- `TEMPORAL_TLS_CA_FILE`, `TEMPORAL_TLS_CERT_FILE`, `TEMPORAL_TLS_KEY_FILE`: PEM files with the CA that signed Temporal's certificate, the worker's client certificate, and its unencrypted private key. Set all three to connect with mutual TLS, or none for a plaintext connection. The server's certificate must contain the host name in `TEMPORAL_URL`. The worker reads the files once at start and refuses to start if only some variables are set or a file cannot be used. The chart does not set these variables.
+
+At start the worker waits for Temporal: it repeats a failed connection for up to 90 seconds and then exits with the last error, preferring one that names a cause over a timeout. Each failure is logged with its error type only. SIGINT or SIGTERM ends the wait at once. The health endpoint opens after the connection, within the 120 seconds that the chart's startup probe allows.
 
 The health endpoint is implemented in-process, requiring no shell or extra utilities in the distroless runtime. Readiness is not a guarantee that an individual workflow has completed. SIGINT/SIGTERM shut down a running worker through the SDK. Pre-start validation failures propagate directly rather than waiting on a shutdown event that the SDK cannot signal.
 

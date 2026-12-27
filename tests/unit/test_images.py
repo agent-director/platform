@@ -391,6 +391,32 @@ def copy_sources(stage: list[str], *, from_stage: bool) -> set[str]:
     return sources
 
 
+def test_platform_worker_image_ships_every_core_package_it_imports() -> None:
+    root = Path(__file__).resolve().parents[2]
+    final = dockerfile_stages(root / "images/platform-worker/Dockerfile")[-1]
+    shipped = {
+        source
+        for source in copy_sources(final, from_stage=False)
+        if source.startswith("apps/core/")
+    }
+    assert shipped == {"apps/core/orchestrator", "apps/core/temporal_access"}
+
+    core_packages = {path.parent.name for path in root.glob("apps/core/*/__init__.py")}
+    imported = {
+        name.split(".")[0]
+        for source in shipped
+        for path in (root / source).rglob("*.py")
+        for name in re.findall(
+            r"^\s*(?:from|import)\s+([\w.]+)", path.read_text("utf-8"), re.MULTILINE
+        )
+    }
+    assert imported & core_packages <= {Path(source).name for source in shipped}
+
+    scan_script = (root / "tools/scripts/scan-images.sh").read_text(encoding="utf-8")
+    for source in shipped:
+        assert f"|{source}/|" in scan_script, f"scan-images.sh ignores {source}"
+
+
 def test_db_migrator_image_ships_db_and_contracts_sources_only() -> None:
     root = Path(__file__).resolve().parents[2]
     members = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[

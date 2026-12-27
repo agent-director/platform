@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from pydantic import ValidationError
 from temporalio import workflow
-from temporalio.client import WorkflowFailureError, WorkflowHistory
+from temporalio.client import Client, TLSConfig, WorkflowFailureError, WorkflowHistory
 from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
@@ -23,6 +23,7 @@ from orchestrator.temporal_worker import (
     JobInput,
     PMStandupWorkflow,
     WorkerSettings,
+    connect_with_retry,
     execute_block,
     health_response,
     main,
@@ -346,13 +347,12 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
     loop = asyncio.get_running_loop()
     real_start_server = asyncio.start_server
 
-    def register(stop_signal: int, callback: Callable[[], None]) -> None:
-        if stop_signal == signal.SIGTERM:
-            callback()
+    handlers: dict[int, Callable[[], None]] = {}
 
     async def bind_health(*args: object, **kwargs: object) -> asyncio.Server:
         if binding_fails:
             raise OSError("health bind failed")
+        handlers[signal.SIGTERM]()
         return await real_start_server(empty_health_connection, "127.0.0.1", 0)
 
     with (
@@ -365,7 +365,7 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
         patch(
             "orchestrator.temporal_worker.asyncio.start_server", new_callable=AsyncMock
         ) as bind,
-        patch.object(loop, "add_signal_handler", side_effect=register),
+        patch.object(loop, "add_signal_handler", side_effect=handlers.__setitem__),
         patch.object(loop, "remove_signal_handler") as remove_signal,
     ):
         connect.return_value = Mock()
@@ -376,7 +376,10 @@ async def test_worker_main_injects_settings_and_cleans_signal_handlers(
         else:
             await main(settings)
         connect.assert_awaited_once_with(
-            "custom-temporal.test:8233", namespace="custom-namespace"
+            "custom-temporal.test:8233",
+            namespace="custom-namespace",
+            tls=False,
+            connect_timeout=timedelta(seconds=5),
         )
         assert create_worker.call_args.kwargs["task_queue"] == "custom-queue"
         assert bind.call_args.kwargs["port"] == 8089
@@ -638,6 +641,184 @@ async def test_wait_for_schema_returns_false_when_stopped() -> None:
 
     assert not await asyncio.wait_for(wait_for_schema(check, stop, initial=30.0), 1)
     assert not await wait_for_schema(check, stop)
+
+
+class FakeTime:
+    """Replaces the clock, the pause and the time limit that the retry loop uses."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+        self.limits: list[float] = []
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: self.now)
+        monkeypatch.setattr("orchestrator.temporal_worker.asyncio.sleep", self.sleep)
+        monkeypatch.setattr(
+            "orchestrator.temporal_worker.asyncio.wait_for", self.wait_for
+        )
+
+    async def sleep(self, pause: float) -> None:
+        self.pauses.append(pause)
+        self.now += pause
+
+    async def wait_for(self, attempt: Awaitable[Client], timeout: float) -> Client:
+        self.limits.append(timeout)
+        return await attempt
+
+
+@pytest.mark.asyncio
+async def test_connect_with_retry_returns_after_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = Mock(spec=Client)
+    connect = AsyncMock(
+        side_effect=[RuntimeError("detail-1"), OSError("detail-2"), client]
+    )
+    time = FakeTime(monkeypatch)
+    assert await connect_with_retry(connect, "temporal.test:7233") is client
+    assert connect.await_count == 3
+    assert 1 <= time.pauses[0] <= 2 <= time.pauses[1] <= 4
+    assert [record.getMessage() for record in caplog.records] == [
+        "connection to Temporal at temporal.test:7233 failed: RuntimeError",
+        "connection to Temporal at temporal.test:7233 failed: OSError",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_connect_with_retry_stops_at_the_total_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Always the longest pause.
+    monkeypatch.setattr("orchestrator.temporal_worker.random.uniform", max)
+    time = FakeTime(monkeypatch)
+    calls = 0
+
+    async def connect() -> Client:
+        nonlocal calls
+        calls += 1
+        time.now += min(7.0, time.limits[-1])
+        raise RuntimeError(f"attempt {calls}")
+
+    with pytest.raises(RuntimeError) as error:
+        await connect_with_retry(connect, "temporal.test:7233")
+    assert str(error.value) == f"attempt {calls}"
+    assert time.pauses == [2, 4, 8, 10, 10, 10]
+    # The last attempt starts after 86 of the 90 seconds.
+    assert time.limits == [10, 10, 10, 10, 10, 10, 4]
+    assert time.now == 90
+
+
+@pytest.mark.asyncio
+async def test_connect_with_retry_prefers_a_cause_over_a_later_timeout() -> None:
+    attempts = iter([RuntimeError("wrong host name"), TimeoutError()])
+
+    async def connect() -> Client:
+        raise next(attempts)
+
+    with (
+        patch("orchestrator.temporal_worker.random.uniform", side_effect=[0.0, 60.0]),
+        pytest.raises(RuntimeError, match="wrong host name"),
+    ):
+        await connect_with_retry(connect, "temporal.test:7233", limit=30)
+
+
+@pytest.mark.asyncio
+async def test_connect_with_retry_cuts_off_an_attempt_that_never_returns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cancelled = 0
+
+    async def connect() -> Client:
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+        raise AssertionError("unreachable")
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            connect_with_retry(
+                connect, "temporal.test:7233", limit=0.5, attempt_limit=0.05
+            ),
+            5,
+        )
+    assert cancelled == 1
+    # The outer limit of this test would end the attempt without a log line.
+    assert [record.getMessage() for record in caplog.records] == [
+        "connection to Temporal at temporal.test:7233 failed: TimeoutError"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_connect_with_retry_does_not_repeat_a_mistake() -> None:
+    connect = AsyncMock(side_effect=ValueError("invalid target URL"))
+    with pytest.raises(ValueError, match="invalid target URL"):
+        await connect_with_retry(connect, "temporal.test:7233")
+    connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["attempt", "pause"])
+async def test_sigterm_ends_the_wait_for_temporal(phase: str) -> None:
+    settings = WorkerSettings(temporal_url="temporal.test:7233")
+    loop = asyncio.get_running_loop()
+    handlers: dict[int, Callable[[], None]] = {}
+
+    async def connect(*args: object, **kwargs: object) -> Client:
+        loop.call_later(0.05, handlers[signal.SIGTERM])
+        if phase == "attempt":
+            await asyncio.Event().wait()
+        raise RuntimeError("Failed client connect")
+
+    with (
+        patch("orchestrator.temporal_worker.Client.connect", side_effect=connect),
+        patch("orchestrator.temporal_worker.random.uniform", return_value=60.0),
+        patch("orchestrator.temporal_worker.Worker") as create_worker,
+        patch.object(loop, "add_signal_handler", side_effect=handlers.__setitem__),
+        patch.object(loop, "remove_signal_handler") as remove_signal,
+    ):
+        await asyncio.wait_for(main(settings), 10)
+    create_worker.assert_not_called()
+    assert remove_signal.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_main_does_not_retry_an_unusable_certificate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("CA", "CERT", "KEY"):
+        monkeypatch.setenv(f"TEMPORAL_TLS_{name}_FILE", str(tmp_path / "missing"))
+    with (
+        patch(
+            "orchestrator.temporal_worker.Client.connect", new_callable=AsyncMock
+        ) as connect,
+        pytest.raises(ValueError, match="TEMPORAL_TLS_CA_FILE"),
+    ):
+        await main(WorkerSettings(temporal_url="temporal.test:7233"))
+    connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_main_passes_the_tls_settings_to_the_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tls = TLSConfig(server_root_ca_cert=b"ca")
+    monkeypatch.setattr(
+        "orchestrator.temporal_worker.tls_from_environment", Mock(return_value=tls)
+    )
+    # A ValueError ends main after one attempt.
+    with (
+        patch(
+            "orchestrator.temporal_worker.Client.connect",
+            new=AsyncMock(side_effect=ValueError("stop here")),
+        ) as connect,
+        pytest.raises(ValueError, match="stop here"),
+    ):
+        await main(WorkerSettings(temporal_url="temporal.test:7233"))
+    assert connect.await_args is not None
+    assert connect.await_args.kwargs["tls"] is tls
 
 
 @pytest.mark.asyncio

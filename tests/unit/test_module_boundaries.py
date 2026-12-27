@@ -20,7 +20,13 @@ from unified_api.main import create_app
 from unified_api.settings import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_PLANE_MODULES = {"unified_api", "orchestrator", "director", "git_remote"}
+CONTROL_PLANE_MODULES = {
+    "unified_api",
+    "orchestrator",
+    "director",
+    "git_remote",
+    "temporal_access",
+}
 SANDBOX_MODULES = {"sandbox_exec"}
 DB_MODULES = {"agent_director_db"}
 
@@ -108,6 +114,18 @@ def test_sandbox_exec_never_imports_control_plane_packages() -> None:
         )
 
 
+def test_temporal_access_imports_no_other_control_plane_package() -> None:
+    files = _python_files_under("apps/core/temporal_access")
+    assert files, "Expected Python files in apps/core/temporal_access"
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & (
+            CONTROL_PLANE_MODULES - {"temporal_access"}
+        )
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+        )
+
+
 def test_core_and_scripts_never_import_sandbox_exec() -> None:
     core_files = _python_files_under("apps/core")
     script_files = _python_files_under("tools/scripts")
@@ -158,6 +176,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "orchestrator"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
@@ -167,6 +186,8 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/db/agent_director_db/engine.py", "unified_api"),
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
+        ("libs/db/agent_director_db/engine.py", "temporal_access"),
+        ("libs/contracts/contracts/schemas.py", "temporal_access"),
     ):
         result = subprocess.run(
             [
@@ -216,6 +237,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 "apps/core/git_remote",
                 "apps/core/unified_api",
                 "apps/core/orchestrator",
+                "apps/core/temporal_access",
             ),
             set(CONTROL_PLANE_MODULES),
         ),

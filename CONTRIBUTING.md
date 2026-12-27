@@ -30,7 +30,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `layout`: Repository directory structure and package relocations
 - `nx`: Nx build graph (`nx.json`, `project.json`), task orchestration
 - `dx`: Developer experience, Ripwire code intelligence, editor/MCP tooling
-- `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`, `git_remote`)
+- `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`, `git_remote`, `temporal_access`)
 - `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks
 - `sandbox-exec`: In-sandbox Robyn execution daemon (`apps/sandbox-exec`)
 - `contracts`: Shared Pydantic schemas (`libs/contracts`)
@@ -72,7 +72,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 ## Architecture & Monorepo Structure
 
 The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
-- `apps/core/`: Control-plane Python package (`agent-director-core`) containing `unified_api/`, `orchestrator/`, `director/`, `git_remote/`, and co-located unit tests (`apps/core/tests/unit/`).
+- `apps/core/`: Control-plane Python package (`agent-director-core`) containing `unified_api/`, `orchestrator/`, `director/`, `git_remote/`, `temporal_access/`, and co-located unit tests (`apps/core/tests/unit/`).
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
