@@ -233,12 +233,21 @@ scan-local:
 
 # The mock tailnet's third-party images get the same thresholds as the repository's own, and
 # no scan evidence: a directory that is set for the first image is not empty for the second.
+# A scan covers one platform, so each platform of a listed image is scanned by its own digest.
 scan-mock-images:
 	unset SCAN_EVIDENCE_DIR SCAN_EVIDENCE_COMMIT; \
 	images="$$($(RUN) uv run --locked --no-sync python tools/scripts/mock_tailnet.py images)" || exit 1; \
 	[[ -n "$$images" ]] || { printf '%s\n' 'ERROR: no image listed for the mock tailnet' >&2; exit 1; }; \
 	for image in $$images; do \
-	  $(MAKE) --no-print-directory scan-image IMAGE_REF="$$image" || exit 1; \
+	  refs="$$($(RUN) crane manifest "$$image" | $(RUN) jq -r --arg image "$$image" ' \
+	    if has("manifests") then .manifests[] \
+	      | select((.platform.os == "unknown" and .annotations["vnd.docker.reference.type"] == "attestation-manifest") | not) \
+	      | ($$image | sub("@.*"; "")) + "@" + .digest \
+	    else $$image end')" || exit 1; \
+	  [[ -n "$$refs" ]] || { printf 'ERROR: no platform found for %s\n' "$$image" >&2; exit 1; }; \
+	  for ref in $$refs; do \
+	    $(MAKE) --no-print-directory scan-image IMAGE_REF="$$ref" || exit 1; \
+	  done; \
 	done
 
 actions-lock:

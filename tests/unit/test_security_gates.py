@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import pty
 import re
 import shlex
 import shutil
@@ -2400,10 +2401,14 @@ case "$cmd" in
     exec "$REAL_PYTHON" "$FAKE_REPO_ROOT/tools/scripts/images.py" --format tsv
     ;;
   docker)
+    [[ "$*" != "image inspect "* ]] || exit "${FAKE_INSPECT_EXIT:-0}"
     exit 0
     ;;
   crane)
-    printf '%s\n' "$FAKE_MANIFEST"
+    manifest='{"config": {}}'
+    # A digest that the manifest lists is one platform of it.
+    [[ "${FAKE_MANIFEST:-}" != *"${2##*@}"* ]] || FAKE_MANIFEST=""
+    printf '%s\n' "${FAKE_MANIFEST:-$manifest}"
     ;;
   trivy)
     subcmd="$1"
@@ -2458,7 +2463,7 @@ case "$cmd" in
         fi
         exit "${FAKE_SBOM_EXIT:-0}"
       fi
-      printf '%b' "${FAKE_TRIVY_LOG:-}" >&2
+      printf '%b' "${FAKE_TRIVY_LOG:-T\tDEBUG\tstarted\n}" >&2
       cp "$FAKE_TRIVY_REPORT" "$out"
       exit "${FAKE_SCAN_EXIT:-0}"
     elif [[ "$subcmd" == convert ]]; then
@@ -2623,7 +2628,8 @@ _SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
     "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files "
     "outside base image layers, "
-    "AWS sample keys excepted"
+    "AWS sample keys excepted; "
+    "package records without a name or version are not checked"
 )
 _SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
@@ -2704,7 +2710,6 @@ def _run_scan(
         FAKE_TRIVY_VERSION=_SCAN_VERSION,
         FAKE_DB_METADATA='{"DownloadedAt": "2026-12-22T07:00:00Z"}',
         FAKE_LOCK_PROBE=FAKE_LOCK_PROBE,
-        FAKE_MANIFEST='{"config": {}}',
         FAKE_REPO_ROOT=str(repo),
         REAL_JQ=_tool_binary("jq"),
         REAL_PYTHON=sys.executable,
@@ -2840,7 +2845,10 @@ def test_scan_image_without_evidence_runs_the_gate_commands_only(
 ) -> None:
     run = _run_scan(tmp_path)
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
-    assert _scan_commands(run) == _gate_commands()
+    commands = _scan_commands(run)
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[1].startswith("jq -e ")
+    assert commands[2:] == _gate_commands()
     assert run.reports == []
 
 
@@ -3130,13 +3138,27 @@ _ATTESTATION = {
         pytest.param({}, False, id="neither-image-nor-index"),
     ],
 )
-def test_scan_evidence_needs_a_digest_with_one_platform(
-    tmp_path: Path, manifest: dict[str, Any], accepted: bool
+@pytest.mark.parametrize(
+    "kind", ["evidence", "gate-only", "gate-only-tag", "gate-only-local"]
+)
+def test_an_image_scan_needs_an_image_with_one_platform(
+    tmp_path: Path, manifest: dict[str, Any], accepted: bool, kind: str
 ) -> None:
-    evidence = _lay_out(tmp_path, "missing")
+    evidence = _lay_out(tmp_path, "missing") if kind == "evidence" else None
+    tagged = kind in ("gate-only-tag", "gate-only-local")
     run = _run_scan(
-        tmp_path, evidence=evidence, env={"FAKE_MANIFEST": json.dumps(manifest)}
+        tmp_path,
+        ref="ghcr.io/agent-director/unified-api:latest" if tagged else _SCAN_REF,
+        evidence=evidence,
+        env={
+            "FAKE_MANIFEST": json.dumps(manifest),
+            "FAKE_INSPECT_EXIT": "0" if kind == "gate-only-local" else "1",
+        },
     )
+    if kind == "gate-only-local":
+        # The local Docker holds one platform, whatever the registry says.
+        accepted = True
+        assert not [c for c in run.log if c.startswith("crane")]
     scanned = [c for c in run.log if c.startswith("trivy")]
     if accepted:
         assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
@@ -3145,7 +3167,7 @@ def test_scan_evidence_needs_a_digest_with_one_platform(
         assert run.proc.returncode != 0
         assert "exactly one platform" in run.proc.stderr
         assert not scanned
-        assert os.listdir(evidence) == []
+        assert evidence is None or os.listdir(evidence) == []
 
 
 @pytest.mark.parametrize(
@@ -3154,6 +3176,7 @@ def test_scan_evidence_needs_a_digest_with_one_platform(
         ("INFO\tDetected OS\tfamily=debian", True),
         ("DEBUG\t[dpkg] Unable to parse the available file\terr=x", True),
         ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
+        ("WARN\t[secret] The size of the scanned file is too large. Use x", True),
         ("WARN\tUnsupported os\tfamily=none", False),
         ("WARN\tVersion matching error\terr=x", False),
         ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
@@ -3164,13 +3187,20 @@ def test_scan_image_refuses_a_scan_that_logs_trouble(
     tmp_path: Path, line: str, accepted: bool
 ) -> None:
     evidence = _lay_out(tmp_path, "missing")
-    log = f"2026-12-26T00:00:00Z\t{line}\n"
+    log = f"T\tDEBUG\tstarted\nT\t{line}\n"
     run = _run_scan(tmp_path, evidence=evidence, env={"FAKE_TRIVY_LOG": log})
     assert (run.proc.returncode == 0) is accepted, run.proc.stderr
     assert bool(os.listdir(evidence)) is accepted
     # Trouble is shown even where Trivy itself logs it only for debugging.
     assert (line in run.proc.stderr) is not (accepted and line.startswith("DEBUG"))
     assert run.reports == []
+
+
+def test_scan_image_refuses_a_log_it_cannot_read(tmp_path: Path) -> None:
+    log = "T\\t\\033[33mWARN\\033[0m\\tUnsupported os\\n"
+    run = _run_scan(tmp_path, env={"FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "unknown format" in run.proc.stderr
 
 
 def test_scan_image_fails_when_trivy_fails(tmp_path: Path) -> None:
@@ -3218,6 +3248,7 @@ set -euo pipefail
 shift 2
 cmd="$1"
 shift
+[[ "$cmd" != docker ]] || exit 0
 [[ "$cmd" == trivy ]] || exec "$REAL_JQ" "$@"
 if [[ "$1" == image ]]; then
   args=("${@:1:$#-1}")
@@ -3228,7 +3259,11 @@ exec "$REAL_TRIVY" "$@"
 
 
 def _scan_archive(
-    tmp_path: Path, name: str, layers: list[dict[str, bytes]], base: bool = False
+    tmp_path: Path,
+    name: str,
+    layers: list[dict[str, bytes]],
+    base: bool = False,
+    stdout: int = subprocess.PIPE,
 ) -> subprocess.CompletedProcess[str]:
     repo = tmp_path / "repo"
     (repo / "tools/scripts").mkdir(parents=True, exist_ok=True)
@@ -3260,7 +3295,8 @@ def _scan_archive(
         [str(repo / "tools/scripts/scan-images.sh"), "scan-image"],
         cwd=repo,
         env=env,
-        capture_output=True,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
@@ -3313,6 +3349,31 @@ def test_scan_image_refuses_package_lists_that_trivy_cannot_read(
     proc = _scan_archive(tmp_path, "image", [files])
     assert (proc.returncode == 0) is accepted, proc.stdout + proc.stderr
     assert ("could not read everything" in proc.stderr) is not accepted
+
+
+def test_scan_image_reads_the_log_of_trivy_on_a_terminal(tmp_path: Path) -> None:
+    files = {**_DEBIAN, "var/lib/dpkg/status": b"no colon\n" * 9}
+    controller, terminal = pty.openpty()
+    try:
+        proc = _scan_archive(tmp_path, "image", [files], stdout=terminal)
+    finally:
+        os.close(terminal)
+        os.close(controller)
+    assert proc.returncode != 0
+    assert "could not read everything" in proc.stderr
+
+
+@pytest.mark.parametrize("secret", [False, True], ids=["clean", "secret-at-the-end"])
+def test_scan_image_reads_a_large_text_file_to_its_end(
+    tmp_path: Path, secret: bool
+) -> None:
+    text = b"hello world\n" * 920_000
+    if secret:
+        text += b'key = "ghp_' + b"a1B2" * 9 + b'"\n'
+    proc = _scan_archive(tmp_path, "image", [{"app/large.txt": text}])
+    assert "The size of the scanned file is too large" in proc.stderr
+    assert (proc.returncode != 0) is secret, proc.stdout + proc.stderr
+    assert ("app/large.txt" in proc.stdout) is secret
 
 
 def test_scan_image_does_not_reuse_a_layer_that_was_a_base_layer(
@@ -3408,7 +3469,8 @@ def test_scan_image_policy_text_states_the_gates() -> None:
         f"no {fixable}{either(library)} library finding, "
         f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
         f"no {either(','.join(secrets))} secret finding in UTF-8 text files "
-        "outside base image layers, AWS sample keys excepted"
+        "outside base image layers, AWS sample keys excepted; "
+        "package records without a name or version are not checked"
     )
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
     assert policy == expected
@@ -4296,6 +4358,69 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
             assert scanned == []
         else:
             assert scanned[-1] == (listing or ())[bad_index]
+
+
+@pytest.mark.parametrize("bad", [False, True], ids=["clean", "second-platform-bad"])
+def test_makefile_scan_mock_images_scans_every_platform(
+    tmp_path: Path, bad: bool
+) -> None:
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, tmp_path / rel)
+    fake_mise = tmp_path / "fake-mock-mise"
+    fake_mise.write_text(FAKE_MOCK_SCAN_MISE, encoding="utf-8")
+    fake_mise.chmod(0o755)
+    clean_report = tmp_path / "clean-report.json"
+    clean_report.write_text(json.dumps({"Results": []}), encoding="utf-8")
+    bad_report = tmp_path / "bad-report.json"
+    bad_report.write_text(
+        json.dumps({"Results": HIGH_LIBRARY_FINDING}), encoding="utf-8"
+    )
+    name = "docker.io/headscale/headscale:v1"
+    first, second = (f"{name}@sha256:{digit * 64}" for digit in "12")
+    entries = [
+        {**_AMD64, "digest": "sha256:" + "1" * 64},
+        {**_ARM64, "digest": "sha256:" + "2" * 64},
+        {**_ATTESTATION, "digest": "sha256:" + "3" * 64},
+    ]
+    log = tmp_path / "scan.log"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_", "FAKE_"))
+    }
+    env.update(
+        FAKE_SCAN_LOG=str(log),
+        FAKE_SCAN_MISE=str(_write_fake_scan_mise(tmp_path)),
+        FAKE_TRIVY_REPORT=str(clean_report),
+        FAKE_BAD_REPORT=str(bad_report),
+        FAKE_REPO_ROOT=str(tmp_path),
+        FAKE_MOCK_IMAGES=f"{name}@sha256:{'0' * 64}",
+        FAKE_MANIFEST=json.dumps({"manifests": entries}),
+        REAL_JQ=_tool_binary("jq"),
+        REAL_PYTHON=sys.executable,
+    )
+    if bad:
+        env["FAKE_BAD_IMAGE"] = second
+    result = subprocess.run(
+        ["make", "-C", str(tmp_path), f"MISE={fake_mise}", "scan-mock-images"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    scanned = [
+        line.split()[-1]
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("trivy image ")
+    ]
+    assert scanned == [first, second], result.stdout + result.stderr
+    assert (result.returncode != 0) is bad
 
 
 def _renovate_pattern(pattern: str) -> re.Pattern[str]:

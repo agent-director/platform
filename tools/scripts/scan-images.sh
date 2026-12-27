@@ -15,7 +15,7 @@ MISE="${MISE:-mise}"
 run() { "$MISE" exec -- "$@"; }
 
 # The gates in scan_image, as the scan evidence states them.
-SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files outside base image layers, AWS sample keys excepted"
+SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files outside base image layers, AWS sample keys excepted; package records without a name or version are not checked"
 SECRET_CONFIG="trivy-image-secrets.yaml"
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
@@ -112,10 +112,14 @@ check_evidence_request() {
     [[ -z "$entries" ]] || scan_error "SCAN_EVIDENCE_DIR is not empty: $evidence_dir"
 }
 
-# Trivy scans one platform of a multi-platform digest, and the evidence speaks for the digest.
+# Trivy scans one platform of a multi-platform image, and would pass the others unread.
 # BuildKit adds an attestation entry of an unknown platform, which nothing can run.
 check_single_platform() {
     local manifest
+    # Trivy prefers an image of the local Docker, which holds one platform, to the registry.
+    if [[ "$1" != *@sha256:* ]] && run docker image inspect "$1" > /dev/null 2>&1; then
+        return 0
+    fi
     manifest="$(run crane manifest "$1")"
     run jq -e '
         if has("manifests") then
@@ -124,14 +128,17 @@ check_single_platform() {
              and .annotations["vnd.docker.reference.type"] == "attestation-manifest") | not)]
           | length == 1 and (.[0].mediaType | test("image\\.manifest|distribution\\.manifest\\.v2"))
         else has("config") end' > /dev/null <<< "$manifest" ||
-        scan_error "scan evidence needs a digest with exactly one platform"
+        scan_error "an image scan needs an image with exactly one platform"
 }
 
-# Trivy only logs a package list that it cannot read, and reports no finding for it.
+# Trivy only logs a package list that it cannot read, and reports no finding for it. Any warning
+# or error therefore fails the scan, except these advisories, after which Trivy still reads all.
 check_scan_log() {
     local tab=$'\t' trouble
+    grep -q "${tab}DEBUG$tab" "$1" || scan_error "the log of Trivy has an unknown format"
     trouble="$(grep -E "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
-        grep -vF "${tab}Using severities from other vendors" || true)"
+        grep -vF -e "${tab}Using severities from other vendors" \
+            -e "$tab[secret] The size of the scanned file is too large." || true)"
     [[ -z "$trouble" ]] || {
         printf '%s\n' "$trouble" >&2
         scan_error "Trivy could not read everything in the image, see the lines above"
@@ -220,9 +227,9 @@ scan_image() {
     if [[ -n "${SCAN_EVIDENCE_DIR+set}" ]]; then
         evidence=1
         check_evidence_request "$image_ref"
-        check_single_platform "$image_ref"
         started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
+    check_single_platform "$image_ref"
 
     # A caller that names its own cache directory brings its own database.
     [[ " ${TRIVY_IMAGE_FLAGS:-}" == *" --cache-dir"* ]] || link_shared_database
@@ -248,8 +255,8 @@ scan_image() {
         }
     fi
     # The layer cache on disk would reuse a layer that was a base layer, and so not searched for
-    # secrets, in another image.
-    run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --debug --cache-backend memory \
+    # secrets, in another image. Trivy colours its log when stdout is a terminal.
+    NO_COLOR=1 run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --debug --cache-backend memory \
         --scanners vuln,secret --secret-config "$secret_rules" --pkg-types os,library \
         --severity HIGH,CRITICAL --exit-code 0 --format json --output "$full_report" "$image_ref" \
         2> "$scan_log" || scan_status=$?
