@@ -20,7 +20,7 @@
         {
           "maxLength": 256,
           "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+          "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f]+\\s*$",
           "type": "string"
         },
         {
@@ -35,7 +35,7 @@
       "description": "The Tailscale login. It is trimmed and lowercased, and holds no whitespace, control or invisible character and no `/`.",
       "maxLength": 320,
       "minLength": 1,
-      "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+$",
+      "pattern": "^\\s*[^\\s\\x00-\\x1f\\x7f-\\x9f/\\u212a]+\\s*$",
       "title": "Login",
       "type": "string"
     },

@@ -15,7 +15,9 @@ from contracts.admin_jobs import (
     EXPORT_TTL,
     AdminJob,
     AdminJobKind,
+    ExportRequestCreate,
     ImportBundleUploaded,
+    shared_slug_detail,
 )
 from contracts.conventions import (
     ERROR_STATUS,
@@ -315,6 +317,20 @@ def test_the_invitation_examples_belong_together() -> None:
     fields = ("project_id", "project_slug", "project_name", "role")
     accepted = load(INDEX["acceptInvitation"]["200"])
     assert accepted == {field: listed["items"][0][field] for field in fields}
+
+
+def test_a_shared_slug_names_owners_that_a_request_can_send() -> None:
+    error = load(INDEX["createExport"]["409.shared_slug"])
+    assert error["code"] == "conflict"
+    owners = error["detail"].rpartition(": ")[2].split(", ")
+    assert len(owners) == 2
+    assert error["detail"] == shared_slug_detail(owners)
+    recipient = "age1grhnukav5mpa5u3r8jzlka2d727fuzuq44xjy9q725yzchx9pspqvw7mn0"
+    for owner in owners:
+        request = ExportRequestCreate(
+            project_slug="payments", project_owner=owner, recipient=recipient
+        )
+        assert request.project_owner == owner
 
 
 def test_a_new_project_has_no_members() -> None:

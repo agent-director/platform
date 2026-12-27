@@ -68,7 +68,7 @@
       "description": "What an export produced.",
       "properties": {
         "download_path": {
-          "description": "The path of this API that returns the encrypted file.",
+          "description": "The path of this API that returns the encrypted file of this job.",
           "pattern": "^/api/admin/jobs/job-[a-z][a-z0-9]{23}/download$",
           "title": "Download Path",
           "type": "string"
@@ -127,7 +127,7 @@
       "description": "What an import did or, for a dry run, would do.",
       "properties": {
         "applied": {
-          "description": "False for a dry run, which writes nothing.",
+          "description": "False for a dry run, which writes nothing. True only with a `valid` signature.",
           "title": "Applied",
           "type": "boolean"
         },

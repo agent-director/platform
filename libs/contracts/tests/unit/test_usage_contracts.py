@@ -5,6 +5,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -261,6 +262,74 @@ def test_a_time_can_be_a_datetime_or_have_a_fraction() -> None:
     assert (schema["type"], schema["format"]) == ("string", "date-time")
 
 
+NEW_YORK = ZoneInfo("America/New_York")
+HOUR = timedelta(hours=1)
+
+
+def new_york(*parts: int, fold: int = 0) -> datetime:
+    return datetime(*parts, tzinfo=NEW_YORK, fold=fold)
+
+
+# The clock goes back one hour on 1 November 2026, so a range across it is one hour
+# longer than the clock says.
+@pytest.mark.parametrize(
+    ("start", "end", "granularity", "expected"),
+    [
+        (
+            new_york(2026, 11, 1, 1, 30),
+            new_york(2026, 11, 1, 1, 15, fold=1),
+            "day",
+            None,
+        ),
+        (
+            new_york(2026, 11, 1, 1, 30, fold=1),
+            new_york(2026, 11, 1, 1, 45),
+            "day",
+            AFTER,
+        ),
+        (
+            new_york(2026, 10, 15),
+            new_york(2026, 10, 15) + timedelta(days=400) - HOUR,
+            "day",
+            None,
+        ),
+        (
+            new_york(2026, 10, 15),
+            new_york(2026, 10, 15) + timedelta(days=400),
+            "day",
+            TOO_LONG,
+        ),
+        (
+            new_york(2026, 10, 1),
+            new_york(2026, 10, 1) + timedelta(hours=2000) - HOUR,
+            "hour",
+            None,
+        ),
+        (
+            new_york(2026, 10, 1),
+            new_york(2026, 10, 1) + timedelta(hours=2000),
+            "hour",
+            TOO_FINE,
+        ),
+    ],
+)
+def test_a_clock_change_does_not_bend_the_range(
+    start: datetime, end: datetime, granularity: str, expected: str | None
+) -> None:
+    payload = query(range_start=start, range_end=end, granularity=granularity)
+    if expected is None:
+        UsageQuery.model_validate(payload)
+    else:
+        assert refused(UsageQuery, payload) == expected
+
+
+def test_a_range_at_the_edge_of_the_calendar_is_no_error_of_its_own() -> None:
+    first = query(
+        range_start="0001-01-01T00:00:00+14:00", range_end="0001-01-02T00:00:00Z"
+    )
+    UsageQuery.model_validate(first)
+
+
 def test_an_impossible_time_is_refused() -> None:
     detail = refused(UsageQuery, query(range_start="2026-13-01T00:00:00Z"))
     assert detail.startswith("range_start: Input should be a valid datetime")
@@ -344,8 +413,40 @@ def test_usage_response_round_trip() -> None:
     )
 
 
-def test_the_limit_on_points() -> None:
+def test_the_limit_on_points_counts_every_series() -> None:
     assert MAX_USAGE_POINTS == 50_000
+    point = CostPoint.model_validate(POINT)
+    half: dict[str, Any] = {"group": {}, "points": [point] * 25_000}
+    one: dict[str, Any] = {"group": {}, "points": [point]}
+    UsageResponse.model_validate({**RESPONSE, "series": [half, half]})
+    assert refused(UsageResponse, {**RESPONSE, "series": [half, half, one]}) == (
+        "series: Value error, must hold at most 50,000 points over all series"
+    )
+
+
+RUN = "run-aexample0000000000000001"
+
+
+@pytest.mark.parametrize(
+    ("dimension", "valid", "invalid", "message"),
+    [
+        ("project", PROJECT, USER, "project must be a project id"),
+        ("user", USER, PROJECT, "user must be a user id"),
+        ("run", RUN, "run-1", "run must be a run id"),
+        ("logical_model", "code-writer", PROJECT, "logical_model must be a slug"),
+        ("logical_model", "code-writer", "Code Writer", "logical_model must be a slug"),
+    ],
+)
+def test_the_values_of_a_group(
+    dimension: str, valid: str, invalid: str, message: str
+) -> None:
+    series: dict[str, Any] = {
+        "group": {"deployment": "Any / label", dimension: valid},
+        "points": [],
+    }
+    CostSeries.model_validate(series)
+    detail = refused(CostSeries, {**series, "group": {dimension: invalid}})
+    assert detail == f"group: Value error, {message}"
 
 
 def test_a_group_is_keyed_by_dimension() -> None:

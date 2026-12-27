@@ -31,6 +31,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "409": "examples/_errors/409.json",
+    "409.shared_slug": "examples/admin_jobs/createExport.409.shared_slug.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json",
     "503": "examples/_errors/503.json"

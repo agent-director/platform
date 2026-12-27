@@ -3,6 +3,22 @@
   "additionalProperties": false,
   "description": "An export to start.\n\nThe result is encrypted to `recipient`, so only the holder of the matching\nprivate key can read it. Generate the key pair on the client and never send\nthe private key.",
   "properties": {
+    "project_owner": {
+      "anyOf": [
+        {
+          "maxLength": 320,
+          "minLength": 1,
+          "pattern": "^\\s*[^\\x00-\\x1f\\x7f-\\x9f/]+\\s*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The login of the owner of the project that `project_slug` names, which is needed with it. The login is trimmed and lowercased, and holds no control character and no `/`.",
+      "title": "Project Owner"
+    },
     "project_slug": {
       "anyOf": [
         {
@@ -14,7 +30,7 @@
         }
       ],
       "default": null,
-      "description": "Export only this project. Left out or null: every project.",
+      "description": "Export only the project with this slug. Left out or null: every project. Projects of several owners can share a slug; then `project_owner` is needed too.",
       "title": "Project Slug"
     },
     "recipient": {
@@ -35,5 +51,8 @@
     "recipient"
   ],
   "title": "ExportRequestCreate",
-  "type": "object"
+  "type": "object",
+  "x-constraints": [
+    "project_owner needs project_slug"
+  ]
 }

@@ -201,6 +201,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 - A boolean in a request body is typed `StrictBool`, so that text such as `"off"` or a number is refused and not guessed. A boolean in a query string is text by nature and stays `bool`.
 - A query field is never null. Write `owner: UserId | None = None` to make it optional; the document lists it as an optional parameter of type string. Do not put `None` inside a `Literal` or a named type alias: the assembler removes only the null of the field's own union.
 - A rule that JSON Schema cannot express, such as a limit across two fields, is written as a sentence. Put it in `Route.constraints`, or declare it on the model with `model_config = ConfigDict(json_schema_extra={"x-constraints": ["..."]})`. The operation's `x-constraints` lists the route's constraints followed by those of its path, query and request models, without repeats. A subclass that sets its own `json_schema_extra` replaces the `x-constraints` of its parent: repeat them, or use `Route.constraints`. A rule across query fields goes in the `description` of each field it concerns as well as in `x-constraints`, so a reader of one parameter sees it.
+- A request type that trims its text publishes a pattern that allows whitespace at both ends. The published schema can still refuse text that the API accepts: `maxLength` counts the padding, and regular expression engines disagree on whether U+0085 and U+FEFF are whitespace. The API decides, so a client trims before it checks.
 - Docstrings of models and enums are published as the descriptions in the schemas, so write them for the readers of the API.
 - A validator message must never contain a submitted value. The message goes into the `detail` of a 422 response.
 - `hide_input_in_errors` only affects the text of a `ValidationError`. Its `errors()` still hold the submitted value, so a handler never logs them without `include_input=False`.
@@ -247,10 +248,12 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
+An export covers every project, or the one that `project_slug` names. A slug is unique only per owner, so when projects of several owners share it, `project_owner` names the login of the owner, as `<owner login>/<slug>` does for `director-db export`. Without it the request is a 409 whose `detail` names owners to choose from, as many as fit; `contracts.admin_jobs.shared_slug_detail` writes it. `project_owner` accepts a login that `Login` refuses, such as `a b`, because an import can store one. A stored login with a control character or more than 320 characters cannot be named here; use `director-db export` for its projects.
+
 **An import is reviewed before it is applied:**
 
 1. Upload the signed bundle. `POST /api/admin/import-bundles` returns its `bundle_id` and `sha256`.
-2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default: true adds to a database that already holds data, and false is meant for an empty one. This dry run writes nothing. It reports the row counts, the conflicts and the grants (below).
+2. Start an import with both, with `merge`, and with `apply` false, the default. `merge` is required and has no default. With false, the importer refuses a bundle when a table that it writes to already holds rows, and `conflicts` of a dry run lists such tables, within its limit of 200. With true, it adds to those tables. A bundle with records, such as runs, is refused with either value: this API imports definitions only, and `director-db import` takes the others. This dry run writes nothing. It reports the row counts, the conflicts and the grants (below).
 3. Send the request again with `apply` true. If the dry run listed grants, set `allow_role_grants` to true and `expected_role_grants_sha256` to the `role_grants_sha256` of the dry run. The import is refused when its grants are not exactly those. With `allow_role_grants` false, the importer refuses a bundle that holds any grant and writes nothing.
 
 These rows of a bundle are grants:
@@ -302,7 +305,7 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 
 | File | Use |
 |------|-----|
-| `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when it differs from the shared one |
+| `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when its text differs from the shared one. It keeps the code of the shared one: an example with another code is a variant |
 | `_errors/<status>.json` | The shared primary example of an error status |
 | `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
 | `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |

@@ -1,15 +1,17 @@
 """Tests for the identity, project and membership contracts."""
 
+import dataclasses
 import itertools
 import sys
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from contracts import identity
+from contracts import admin_jobs, identity
 from contracts.conventions import format_validation_detail
 from contracts.identity import (
     BREAK_GLASS_STRIPPED,
@@ -444,11 +446,76 @@ def test_the_length_is_checked_again_after_lowercasing() -> None:
     )
 
 
+# The types that trim their text.
+TRIMMED: dict[str, Any] = {
+    "login": Login,
+    "external-id": ExternalId,
+    "display-text": identity._DisplayText,
+    "project-owner": admin_jobs._ProjectOwner,
+}
+# Every whitespace and control character is below 0x3100. Beyond that a sample does.
+CHARACTERS = [*range(0x3100), *range(0x3100, sys.maxunicode + 1, 97)]
+
+
+@pytest.mark.parametrize("trimmed", TRIMMED.values(), ids=list(TRIMMED))
+def test_whitespace_in_a_pattern_changes_no_verdict(trimmed: Any) -> None:
+    constraints, *checks = trimmed.__metadata__
+    pattern = constraints.pattern.replace(r"^\s*", "^").replace(r"\s*$", "$")
+    assert len(pattern) == len(constraints.pattern) - 6
+    strict = dataclasses.replace(constraints, pattern=pattern)
+    adapters: tuple[TypeAdapter[str], ...] = (
+        TypeAdapter(trimmed),
+        TypeAdapter(Annotated[str, strict, *checks]),
+    )
+
+    def verdict(adapter: TypeAdapter[str], text: str) -> str | None:
+        try:
+            return adapter.validate_python(text)
+        except ValidationError:
+            return None
+
+    changed = []
+    for char in map(chr, CHARACTERS):
+        for text in (char, f"{char}ab", f"a{char}b", f"ab{char}"):
+            found, expected = (verdict(adapter, text) for adapter in adapters)
+            if found != expected:
+                changed.append(text)
+    assert changed == []
+
+
+@pytest.mark.parametrize("trimmed", TRIMMED.values(), ids=list(TRIMMED))
+@pytest.mark.parametrize(
+    ("text", "valid"),
+    [
+        (" Alice@Example.com ", True),
+        ("\talice\n", True),
+        ("alice", True),
+        ("a\nb", False),
+        ("", False),
+    ],
+)
+def test_the_schema_takes_what_the_model_trims(
+    trimmed: Any, text: str, valid: bool
+) -> None:
+    adapter: TypeAdapter[str] = TypeAdapter(trimmed)
+    assert Draft202012Validator(adapter.json_schema()).is_valid(text) is valid
+    if valid:
+        adapter.validate_python(text)
+    else:
+        with pytest.raises(ValidationError):
+            adapter.validate_python(text)
+
+
+@pytest.mark.parametrize("text", ["a b", " ", "a/b"])
+def test_the_login_schema_refuses_what_the_model_refuses(text: str) -> None:
+    assert not Draft202012Validator(LOGIN.json_schema()).is_valid(text)
+
+
 @pytest.mark.parametrize(
     ("model", "field", "pattern"),
     [
-        (UserCreate, "login", r"^[^\s\x00-\x1f\x7f-\x9f/\u212a]+$"),
-        (SurfaceIdentityLink, "external_id", r"^[^\x00-\x1f\x7f-\x9f\u212a]+$"),
+        (UserCreate, "login", r"^\s*[^\s\x00-\x1f\x7f-\x9f/\u212a]+\s*$"),
+        (SurfaceIdentityLink, "external_id", r"^\s*[^\x00-\x1f\x7f-\x9f\u212a]+\s*$"),
     ],
 )
 def test_the_schema_shows_the_pattern_of_the_normalised_types(
@@ -824,9 +891,30 @@ def test_a_response_takes_a_stored_identity_and_project() -> None:
         "name": "",
         "state": "active",
         "goals": "a" * 20_000,
-        "my_role": None,
+        "my_role": "observer",
     }
     assert ProjectSummary.model_validate(project).name == ""
+
+
+@pytest.mark.parametrize("goals", [None, "", "a"])
+@pytest.mark.parametrize("role", [None, "observer"])
+def test_goals_are_only_for_members(goals: str | None, role: str | None) -> None:
+    project = {
+        "id": PROJECT,
+        "slug": "payments",
+        "name": "Payments",
+        "state": "active",
+        "goals": goals,
+        "my_role": role,
+    }
+    if role is None and goals is not None:
+        with pytest.raises(ValidationError) as caught:
+            ProjectSummary.model_validate(project)
+        assert format_validation_detail(caught.value.errors()) == (
+            "Value error, goals must be null when my_role is null"
+        )
+    else:
+        assert ProjectSummary.model_validate(project).goals == goals
 
 
 def test_a_time_needs_an_offset() -> None:
@@ -923,3 +1011,8 @@ def test_an_unknown_field_is_refused() -> None:
     assert error_types(lambda: ProjectMemberUpsert.model_validate(payload)) == [
         "extra_forbidden"
     ]
+
+
+@pytest.mark.parametrize("padded", ["\x85alice", " " + "x" * 320, "x" * 320 + " "])
+def test_the_api_accepts_padding_that_a_schema_check_can_refuse(padded: str) -> None:
+    assert TypeAdapter(Login).validate_python(padded) == padded.strip()

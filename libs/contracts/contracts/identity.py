@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     AfterValidator,
@@ -26,6 +26,7 @@ from pydantic import (
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 from pydantic.config import JsonDict
 
@@ -266,7 +267,10 @@ def effective_permissions(
 
 # Field types of requests
 
-_NO_CONTROL = r"^[^\x00-\x1f\x7f-\x9f]+$"
+# A type that trims its text is matched after trimming. Its pattern still allows
+# whitespace at both ends, for clients that check the published schema before they
+# send.
+_NO_CONTROL = r"^\s*[^\x00-\x1f\x7f-\x9f]+\s*$"
 
 
 # Characters that show nothing although `str.isprintable` accepts them: the
@@ -286,14 +290,14 @@ def _require_visible(value: str) -> str:
     return value
 
 
-def _require_length(value: str, limit: int) -> str:
+def require_length(value: str, limit: int) -> str:
     """Check the length again, because lowercasing can make a text longer."""
     if len(value) > limit:
         raise ValueError(f"must be at most {limit} characters once lowercased")
     return value
 
 
-_LOGIN_LENGTH = 320
+LOGIN_LENGTH = 320
 _EXTERNAL_ID_LENGTH = 256
 
 # Both patterns refuse U+212A KELVIN SIGN, which lowercases to an ASCII `k`. A
@@ -304,11 +308,11 @@ Login = Annotated[
         strip_whitespace=True,
         to_lower=True,
         min_length=1,
-        max_length=_LOGIN_LENGTH,
-        pattern=r"^[^\s\x00-\x1f\x7f-\x9f/\u212a]+$",
+        max_length=LOGIN_LENGTH,
+        pattern=r"^\s*[^\s\x00-\x1f\x7f-\x9f/\u212a]+\s*$",
     ),
     AfterValidator(_require_visible),
-    AfterValidator(lambda value: _require_length(value, _LOGIN_LENGTH)),
+    AfterValidator(lambda value: require_length(value, LOGIN_LENGTH)),
 ]
 """A login, trimmed and lowercased.
 
@@ -335,7 +339,7 @@ ExternalId = Annotated[
         strip_whitespace=True,
         min_length=1,
         max_length=_EXTERNAL_ID_LENGTH,
-        pattern=r"^[^\x00-\x1f\x7f-\x9f\u212a]+$",
+        pattern=r"^\s*[^\x00-\x1f\x7f-\x9f\u212a]+\s*$",
     ),
     AfterValidator(_require_visible),
 ]
@@ -481,7 +485,7 @@ class SurfaceIdentityLink(BaseModel):
     def _lowercase_cli(cls, value: str, info: ValidationInfo) -> str:
         if info.data.get("surface") != "cli":
             return value
-        return _require_length(value.lower(), _EXTERNAL_ID_LENGTH)
+        return require_length(value.lower(), _EXTERNAL_ID_LENGTH)
 
 
 class UserAdminView(BaseModel):
@@ -688,6 +692,12 @@ class ProjectSummary(BaseModel):
             "`project_permissions` of the session decides what they may do."
         )
     )
+
+    @model_validator(mode="after")
+    def _hide_goals(self) -> Self:
+        if self.my_role is None and self.goals is not None:
+            raise ValueError("goals must be null when my_role is null")
+        return self
 
 
 class ProjectList(BaseModel):
