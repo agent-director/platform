@@ -438,8 +438,20 @@ def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> 
     ingress = next(
         d for key, d in manifest.items() if key.endswith("-temporal-ingress")
     )
-    assert ingress["spec"]["podSelector"]["matchLabels"] == pod_labels
-    assert [p["port"] for p in ingress["spec"]["ingress"][0]["ports"]] == [port]
+    assert ingress["spec"]["podSelector"] == {"matchLabels": pod_labels}
+    # Exactly the worker's own pods: without `from`, the rule would admit every source.
+    worker_pods = egress["spec"]["podSelector"]
+    worker = manifest[f"Deployment/{deployment_name(manifest)}"]
+    assert (
+        worker_pods["matchLabels"].items()
+        <= worker["spec"]["template"]["metadata"]["labels"].items()
+    )
+    assert ingress["spec"]["ingress"] == [
+        {
+            "from": [{"podSelector": worker_pods}],
+            "ports": [{"protocol": "TCP", "port": port}],
+        }
+    ]
     to_temporal = egress["spec"]["egress"][0]
     assert to_temporal["to"] == [{"podSelector": {"matchLabels": pod_labels}}]
     assert [p["port"] for p in to_temporal["ports"]] == [port]

@@ -31,22 +31,10 @@
 {{- fail "vikunja.enabled requires dbMigrator.enabled=true (and with it unifiedApi.enabled and rustfs.enabled): vikunja-prepare is the migrator's image and uploads its dumps to RustFS; set vikunja.enabled=false to run without the task tracker" }}
 {{- end }}
 {{- if .Values.temporal.enabled }}
-{{- /* temporal-netpol opens the frontend port on every server pod, so reusing an internal port for it would let callers reach history or matching. */}}
-{{- $temporalPort := include "platform.temporalPort" . | int }}
-{{- $internalPorts := list (include "platform.temporalMetricsPort" . | int) (include "platform.temporalPprofPort" . | int) }}
-{{- range $role := include "platform.temporalRoles" . | fromJsonArray }}
-{{- $internalPorts = concat $internalPorts (list (int $role.httpPort) (int $role.membershipPort)) }}
-{{- if ne $role.name "frontend" }}
-{{- $internalPorts = append $internalPorts (int $role.rpcPort) }}
-{{- end }}
-{{- end }}
-{{- if has $temporalPort $internalPorts }}
-{{- fail (printf "temporal.server.frontend.service.port must not be %d: Temporal's servers use that port internally" $temporalPort) }}
-{{- end }}
 {{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. */}}
 {{- $platformName := include "platform.fullname" . }}
 {{- $temporalName := include "platform.temporalFullname" . }}
-{{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "db-backup-policy" "db-backup-writer" "db-restore-trust" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "rustfs-tls" "rustfs-trust" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-jobs-netpol" "temporal-netpol" "temporal-schema" "unified-api" "unified-api-ingress" "vikunja" "vikunja-netpol" "vikunja-token-dashboard" "vikunja-token-orchestrator" "workers" "workers-netpol" }}
+{{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "db-backup-policy" "db-backup-writer" "db-restore-trust" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "rustfs-tls" "rustfs-trust" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-frontend-netpol" "temporal-namespace-netpol" "temporal-netpol" "temporal-schema" "temporal-schema-netpol" "unified-api" "unified-api-ingress" "vikunja" "vikunja-netpol" "vikunja-token-dashboard" "vikunja-token-orchestrator" "workers" "workers-netpol" }}
 {{- $temporalSuffixes := list "config" "dynamic-config" "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" }}
 {{- range $component := $platformComponents }}
 {{- range $suffix := $temporalSuffixes }}
