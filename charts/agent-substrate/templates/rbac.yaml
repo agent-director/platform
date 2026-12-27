@@ -5,6 +5,9 @@ metadata:
   name: {{ .Values.workloadNamespace | quote }}
   labels:
     {{- include "agent-substrate.labels" . | nindent 4 }}
+  annotations:
+    {{- /* Another workloadNamespace must not delete the old one with everything in it. */}}
+    helm.sh/resource-policy: keep
 
 ---
 apiVersion: v1

@@ -56,8 +56,8 @@ For local self-signed mode, the chart generates/reuses `<fullname>-tls` (or
 certificates (`bundle.pem`). Pod-template checksum annotations (`checksum/config` and
 `checksum/tls`) roll `ateapi` and `atecontroller` when chart-managed TLS material
 changes or when a `tls.existingBundleSecret` Secret visible to Helm `lookup` changes;
-`podAnnotations` must not override the reserved `checksum/config`, `checksum/tls` or
-`checksum/rustfs` keys, and `ateapi` passes `--pod-identity-ca-certs=/etc/tls/ca.crt`.
+`podAnnotations` must not override the reserved `checksum/config`, `checksum/tls`,
+`checksum/rustfs` or `checksum/database` keys, and `ateapi` passes `--pod-identity-ca-certs=/etc/tls/ca.crt`.
 
 Under chart-managed TLS, SPIFFE URI SANs are absent, so `atecontroller` logs a
 `ListWorkers` retry warning about every 30s and does not sync `WorkerPool`s. Real
@@ -95,6 +95,15 @@ CA fills. Connections verify the server against
 `--postgres-owner-connection-string`, `--postgres-read-write-role`, and
 `--postgres-owner-role`. The URI excludes its password; `pgx` reads the Secret-backed
 `PGPASSWORD` environment variable directly.
+
+`ateapi` reads the database credential only at start. The `checksum/database` annotation
+restarts it on the first `helm upgrade` after its copy in this namespace changed, so refresh
+the copy before the upgrade, as `deploy.sh` does. The first upgrade to a chart version with this annotation restarts `ateapi` once. A render without cluster access omits the
+annotation: restart `ateapi` yourself there.
+
+Helm keeps a Namespace that a changed `workloadNamespace` replaces
+(`helm.sh/resource-policy: keep`), also after `helm uninstall`; delete it yourself. Helm reads
+the annotation from the live Namespace, so upgrade once with the old name before changing it.
 
 `ateapi.postgres.poolMaxConns` (default `8`, minimum `4`) caps `ateapi`'s shared
 read/write pool (also used by embedded OpenFGA). `ateapi` holds `poolMaxConns + 6`

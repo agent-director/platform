@@ -198,6 +198,13 @@ through scrypt (derivePassword) first: a plain hash would let them test guesses 
 {{- dict "auth" $slowKey "trust" $trust.data | toJson | sha256sum -}}
 {{- end -}}
 {{- end -}}
+{{/* The same for the database credential, which ateapi reads only at start. Arg: root context. */}}
+{{- define "agent-substrate.databaseChecksum" -}}
+{{- $credential := lookup "v1" "Secret" .Release.Namespace (include "agent-substrate.databaseCredential" .) | default dict -}}
+{{- with $credential.data -}}
+{{- derivePassword 1 "maximum" (toJson (pick . "username" "password")) "database" "database-rollout-checksum" | sha256sum -}}
+{{- end -}}
+{{- end -}}
 {{- define "agent-substrate.databaseDNS" -}}
 {{- printf "%s.%s.svc.cluster.local" .Values.database.host .Values.platformNamespace -}}
 {{- end -}}

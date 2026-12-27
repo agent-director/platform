@@ -23,6 +23,9 @@ spec:
         {{- with include "agent-substrate.rustfsChecksum" . }}
         checksum/rustfs: {{ . }}
         {{- end }}
+        {{- with include "agent-substrate.databaseChecksum" . }}
+        checksum/database: {{ . }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

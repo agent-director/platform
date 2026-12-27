@@ -45,5 +45,5 @@ metadata:
     app.kubernetes.io/name: sandboxed-containers-operator
 spec:
   # Default empty spec provisions Kata across all eligible worker nodes
-  checkNodeEligibility: {{ .Values.sandboxedContainers.checkNodeEligibility | default true }}
+  checkNodeEligibility: {{ .Values.sandboxedContainers.checkNodeEligibility }}
 {{- end }}

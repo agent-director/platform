@@ -363,7 +363,7 @@ temporal:
 sandboxedContainers:
   enabled: true
   channel: stable
-  checkNodeEligibility: false
+  checkNodeEligibility: true
 
 # Headless task tracker. Single replica by design: Vikunja does not lock its migrations.
 # Keep the tag in step with the chart: another version voids the downgrade guard.
