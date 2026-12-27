@@ -26,10 +26,12 @@ from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_definitions import seed_definitions
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 import agent_director_db.yamlio as yamlio_package
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import DatabaseUnavailable, LockConflict, LockTimeout
+from agent_director_db.models.identity import Project, ProjectMember, User
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio import import_ as importer
 from agent_director_db.yamlio import snapshot as snapshot_module
@@ -1135,6 +1137,41 @@ def test_a_break_glass_viewer_alone_is_a_platform_grant(
         for e in report.role_grants
     ] == [("platform", "glass", "viewer", True)]
     _refused_then_nothing_written(target, bundle, signer, "users")
+
+
+@pytest.mark.parametrize("with_break_glass", [False, True])
+def test_a_project_bundle_grants_no_identity_and_no_platform_role(
+    with_break_glass: bool, exported: Any, tmp_path: Path
+) -> None:
+    full, signer, source, target = exported
+    if with_break_glass:
+        with Session(owner_engine(source.owner)) as session:
+            alpha = session.query(Project).filter_by(slug="alpha").one()
+            glass = session.query(User).filter_by(login="glass").one()
+            glass.platform_role = "admin"
+            session.add(
+                ProjectMember(
+                    owner_id=alpha.owner_id,
+                    project_id=alpha.id,
+                    user_id=glass.id,
+                    role="observer",
+                )
+            )
+            session.commit()
+    # A whole bundle of the same database grants both kinds.
+    assert {"identity", "platform"} <= set(_grant_scopes(_dry(target, full, signer)))
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "alpha", project="alpha"
+    )
+    granted = [
+        (entry["scope"], entry["login"], entry["role"], entry["break_glass"])
+        for entry in _dry(target, bundle, signer).role_grants
+        if entry["scope"] in ("identity", "platform")
+    ]
+    # An import must not turn a break-glass user into an ordinary one.
+    assert granted == (
+        [("platform", "glass", "viewer", True)] if with_break_glass else []
+    )
 
 
 def _identity_bundle(

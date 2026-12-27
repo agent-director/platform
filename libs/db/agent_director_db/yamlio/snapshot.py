@@ -126,12 +126,17 @@ def _holds_inexact_number(value: object) -> bool:
 
 @dataclass
 class Snapshot:
-    """Every row of every registered table, with the indexes rendering needs."""
+    """Every row of every registered table, with the indexes rendering needs.
+
+    ``project_only`` marks the snapshot of a project export: its ``withheld``
+    columns are written as their fixed value.
+    """
 
     rows: dict[str, list[Row]] = field(default_factory=dict)
     by_id: dict[str, dict[str, Row]] = field(default_factory=dict)
     children: dict[str, dict[str, list[Row]]] = field(default_factory=dict)
     exact_numbers: bool = False
+    project_only: bool = False
 
     def table(self, name: str) -> list[Row]:
         return self.rows.get(name, [])
@@ -236,7 +241,12 @@ def _render_cols(
                     f"{table}.{col.column} holds a number that a bundle cannot carry "
                     "without rounding it; use pg_dump to copy this database"
                 )
-    return {col.bundle: _render_value(col, row[col.column], snapshot) for col in cols}
+    return {
+        col.bundle: col.withheld.value
+        if snapshot.project_only and col.withheld is not None
+        else _render_value(col, row[col.column], snapshot)
+        for col in cols
+    }
 
 
 def _order_key(

@@ -265,15 +265,23 @@ def check_claims(manifest: Manifest, documents: Mapping[str, list[Any]]) -> None
 def check_project_claim(
     manifest: Manifest, rows_by_kind: Mapping[str, Sequence[BaseModel]]
 ) -> None:
-    """With a named project, every row that carries a project reference names it."""
+    """With a named project, every row that carries an owner or a project names its.
+
+    A reference never crosses owners, so whatever the project uses has its owner. A
+    linked account (``user_identities``) is the exception: any user can own it.
+    """
     if manifest.project is None:
         return
     owner, slug = manifest.project.split("/")
     for kind in DEFINITION_KINDS:
-        carries_project = any(col.bundle == "project" for col in kind.cols)
-        if kind.name != "projects" and not carries_project:
+        fields = {col.bundle for col in kind.cols}
+        if "owner" not in fields or kind.name == "user_identities":
             continue
         for row in rows_by_kind.get(kind.name, ()):
+            if getattr(row, "owner", None) != owner:
+                raise _refuse(f"a row of {kind.name} is outside the named project")
+            if kind.name != "projects" and "project" not in fields:
+                continue
             row_project = (
                 getattr(row, "slug", None)
                 if kind.name == "projects"
@@ -282,5 +290,5 @@ def check_project_claim(
             # A credential with no project is a global one that a deployment uses.
             if row_project is None and kind.name == "credentials":
                 continue
-            if row_project != slug or getattr(row, "owner", None) != owner:
+            if row_project != slug:
                 raise _refuse(f"a row of {kind.name} is outside the named project")
