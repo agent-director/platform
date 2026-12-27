@@ -162,7 +162,7 @@ image_registry:
   default: "ghcr.io/{{ repo_url.split('/')[3] | lower }}"
   validator: >-
     {% if not (image_registry | regex_search('\\Aghcr[.]io/(?=.{1,192}\\Z)[a-z0-9]+(?:(?:[.]|_|__|-+)[a-z0-9]+)*\\Z')) %}
-    image_registry must look like ghcr.io/<lowercase-owner>. The owner is at most 192 lowercase letters and digits, joined by a dot, one or two underscores, or hyphens.
+    image_registry must look like ghcr.io/<lowercase-owner>. The owner is at most 192 characters: lowercase letters and digits, joined by a dot, one or two underscores, or hyphens.
     {% endif %}
 
 schema_base_url:
