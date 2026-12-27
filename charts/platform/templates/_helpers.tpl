@@ -178,7 +178,7 @@ at most 45 characters; headless membership Services append -matching-headless (1
 {{- end -}}
 {{/*
 Temporal listener ports are fixed by the server image; only the frontend gRPC port is configurable.
-Single source for temporal.yaml, temporal-config.yaml and the Temporal NetworkPolicies. A port of 0 means the role does not
+Single source for temporal.yaml, temporal-config.yaml, validation.yaml and the Temporal NetworkPolicies. A port of 0 means the role does not
 expose it; probePortName names the container port that the role's TCP probes target. JSON-encoded
 because defines return strings: consume with `fromJsonArray` and wrap numbers in `int`.
 */}}
@@ -192,6 +192,8 @@ because defines return strings: consume with `fromJsonArray` and wrap numbers in
 {{- end -}}
 {{/* Prometheus port of every Temporal server: its listener, container port and Service port. */}}
 {{- define "platform.temporalMetricsPort" -}}9090{{- end -}}
+{{/* Go profiling port of every Temporal server; it listens on localhost only. */}}
+{{- define "platform.temporalPprofPort" -}}7936{{- end -}}
 {{/* NetworkPolicy port entries (rpc ports, then membership ports) for Temporal peer traffic. Use: `| trim | nindent N`. */}}
 {{- define "platform.temporalPeerPorts" -}}
 {{- $roles := include "platform.temporalRoles" . | fromJsonArray -}}

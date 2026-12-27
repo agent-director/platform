@@ -31,6 +31,12 @@
 {{- fail "vikunja.enabled requires dbMigrator.enabled=true (and with it unifiedApi.enabled and rustfs.enabled): vikunja-prepare is the migrator's image and uploads its dumps to RustFS; set vikunja.enabled=false to run without the task tracker" }}
 {{- end }}
 {{- if .Values.temporal.enabled }}
+{{- /* Only the frontend pod's own listeners count: every other role runs in its own pod and may use the same number. */}}
+{{- $frontend := include "platform.temporalRoles" . | fromJsonArray | first }}
+{{- $frontendPort := int $frontend.rpcPort }}
+{{- if has $frontendPort (list (int $frontend.httpPort) (int $frontend.membershipPort) (include "platform.temporalMetricsPort" . | int) (include "platform.temporalPprofPort" . | int)) }}
+{{- fail (printf "temporal.server.frontend.service.port must not be %d: Temporal's frontend already listens on that port for another purpose" $frontendPort) }}
+{{- end }}
 {{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. */}}
 {{- $platformName := include "platform.fullname" . }}
 {{- $temporalName := include "platform.temporalFullname" . }}

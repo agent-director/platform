@@ -1578,6 +1578,34 @@ def test_temporal_reach_notices_missing_rules_and_new_paths(chart_dir: str) -> N
     } <= reach_with(second) - expected
 
 
+def frontend_listeners(documents: list[Manifest]) -> list[int]:
+    """Every port the Temporal frontend pod listens on, the configured pprof port included."""
+    deployment = resource(documents, "Deployment", TEMPORAL_FRONTEND)
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    config = resource(documents, "ConfigMap", f"{RELEASE}-temporal-config")["data"]
+    (pprof,) = re.findall(r"pprof:\n\s+port: (\d+)\n", config["config_template.yaml"])
+    return [*(port["containerPort"] for port in container["ports"]), int(pprof)]
+
+
+def test_temporal_frontend_port_is_refused_only_when_the_frontend_already_uses_it(
+    chart_dir: str,
+) -> None:
+    chart, key = Path(chart_dir), "temporal.server.frontend.service.port"
+    taken = set(frontend_listeners(render(chart))) - {7233}
+    assert taken == {6933, 7243, 7936, 9090}
+    for port in sorted(taken):
+        assert f"{key} must not be {port}:" in render_error(chart, {key: port})
+    # The ports of the other servers, each in its own pod, and an unrelated one.
+    for port in (7234, 7235, 6934, 6935, 6939, 7338):
+        documents = render(chart, {key: port})
+        listeners = frontend_listeners(documents)
+        assert port in listeners
+        assert len(listeners) == len(set(listeners)), port
+        _, service = frontend_services(documents)
+        numbers = [entry["port"] for entry in service["spec"]["ports"]]
+        assert len(numbers) == len(set(numbers)), port
+
+
 def test_network_policies_omit_disabled_components(chart_dir: str) -> None:
     documents = render(
         Path(chart_dir), {"litellm.enabled": False, "langfuse.enabled": False}
