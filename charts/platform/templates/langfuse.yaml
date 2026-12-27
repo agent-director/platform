@@ -12,6 +12,10 @@ spec:
       {{- include "platform.selectorLabels" (dict "root" . "component" "langfuse") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        {{- /* Read only at start. scrypt (derivePassword) keeps readers of the Deployment from testing guesses quickly. */}}
+        {{- $keys := list .Values.secrets.langfuseNextauthSecret .Values.secrets.langfuseSalt | toJson }}
+        checksum/secrets: {{ derivePassword 1 "maximum" $keys "langfuse" "langfuse-rollout-checksum" | sha256sum }}
       labels:
         {{- include "platform.selectorLabels" (dict "root" . "component" "langfuse") | nindent 8 }}
     spec:

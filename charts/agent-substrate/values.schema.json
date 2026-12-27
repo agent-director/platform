@@ -122,7 +122,8 @@
         "anyOf": [
           { "required": ["checksum/config"] },
           { "required": ["checksum/tls"] },
-          { "required": ["checksum/rustfs"] }
+          { "required": ["checksum/rustfs"] },
+          { "required": ["checksum/database"] }
         ]
       }
     },

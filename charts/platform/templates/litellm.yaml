@@ -22,6 +22,10 @@ spec:
       {{- include "platform.selectorLabels" (dict "root" . "component" "litellm") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        {{- /* Read only at start. Only the chart's own key counts: an offline render cannot see keys added to the live
+        Secret. scrypt (derivePassword) keeps readers of the Deployment from testing guesses quickly. */}}
+        checksum/secrets: {{ derivePassword 1 "maximum" (toJson .Values.secrets.litellmMasterKey) "litellm" "litellm-rollout-checksum" | sha256sum }}
       labels:
         {{- include "platform.selectorLabels" (dict "root" . "component" "litellm") | nindent 8 }}
     spec:
