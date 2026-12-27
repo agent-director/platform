@@ -39,6 +39,7 @@ from agent_director_db.base import (
 from agent_director_db.enums import (
     ACTOR_KIND,
     APPROVAL_ACTION,
+    APPROVER_KIND,
     ARTIFACT_CLASS,
     ARTIFACT_KIND,
     AUTO_ADVANCE_BASIS,
@@ -325,10 +326,7 @@ class SpecArtifactApproval(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, 
             ),
             APPROVAL_ACTION.check("action", name="action_values"),
             CLIENT_SURFACE.check("surface", name="surface_values"),
-            CheckConstraint(
-                "actor_kind IN ('human', 'virtual_developer')",
-                name="actor_kind_values",
-            ),
+            APPROVER_KIND.check("actor_kind", name="actor_kind_values"),
             CheckConstraint(
                 "((actor_kind = 'human') = (user_id IS NOT NULL))",
                 name="human_has_user",

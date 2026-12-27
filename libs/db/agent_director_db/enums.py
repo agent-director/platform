@@ -51,7 +51,12 @@ def _in_check(
         if _VALUE_PATTERN.fullmatch(value) is None:
             raise ValueError(f"{label}: invalid value {value!r}")
     literals = ", ".join(f"'{value}'" for value in values)
-    return CheckConstraint(f"{column} IN ({literals})", name=name)
+    # The seed coverage test reads the allowed values from here.
+    return CheckConstraint(
+        f"{column} IN ({literals})",
+        name=name,
+        info={"column": column, "values": tuple(values)},
+    )
 
 
 def enum_check(enum: type[Enum], column: str, *, name: str) -> CheckConstraint:
@@ -70,6 +75,7 @@ def enum_check(enum: type[Enum], column: str, *, name: str) -> CheckConstraint:
 __all__ = [
     "ACTOR_KIND",
     "APPROVAL_ACTION",
+    "APPROVER_KIND",
     "ARTIFACT_CLASS",
     "ARTIFACT_KIND",
     "AUDIENCE",
@@ -104,6 +110,7 @@ __all__ = [
     "WORKFLOW_PROFILE",
     "ActorKind",
     "ApprovalAction",
+    "ApproverKind",
     "ArtifactClass",
     "ArtifactKind",
     "Audience",
@@ -191,6 +198,8 @@ CLIENT_SURFACE = TextEnum(
     "ClientSurface", ["ui", "cli", "acp", "slack", "api", "break_glass"]
 )
 APPROVAL_ACTION = TextEnum("ApprovalAction", ["approve", "revoke"])
+# The part of ACTOR_KIND that may approve an artifact.
+APPROVER_KIND = TextEnum("ApproverKind", ["human", "virtual_developer"])
 AUTO_ADVANCE_BASIS = TextEnum(
     "AutoAdvanceBasis", ["project_flag", "task_override", "graduation_6_7b"]
 )
@@ -221,6 +230,7 @@ LadderPhase = LADDER_PHASE.enum
 ActorKind = ACTOR_KIND.enum
 ClientSurface = CLIENT_SURFACE.enum
 ApprovalAction = APPROVAL_ACTION.enum
+ApproverKind = APPROVER_KIND.enum
 AutoAdvanceBasis = AUTO_ADVANCE_BASIS.enum
 RunStatus = RUN_STATUS.enum
 DecisionKind = DECISION_KIND.enum

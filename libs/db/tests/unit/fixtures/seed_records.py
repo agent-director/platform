@@ -7,7 +7,9 @@ developer, transitions including a graduated publish, runs with a fork parent an
 events, decisions (one with no project), audit rows (one written by the purge
 function for a project that no longer exists), risk evaluations, a cleared and an
 active dormant symbol, grades with an outcome, and calibration state with a
-graduation. The order in which independent rows are inserted depends on
+graduation. The archived project ``omega`` has the rows of ``_seed_every_value``, so
+that each column has a value somewhere and each allowed value is used
+(``test_seed_coverage.py``). The order in which independent rows are inserted depends on
 ``order_seed``, so two databases built from different seeds hold the same data in a
 different physical layout.
 """
@@ -19,6 +21,7 @@ from typing import Any
 
 from sqlalchemy import Engine, insert, select, text
 
+from agent_director_db import enums
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from fixtures.seed_definitions import SeedInfo, seed_definitions
@@ -101,6 +104,15 @@ def seed_records(engine: Engine, order_seed: int = 0) -> RecordsInfo:
             _seed_project(
                 connection, order, records, name, workflow, alice, bob, carol, now
             )
+        omega = definitions.projects["omega"]
+        _seed_every_value(
+            connection,
+            order,
+            {"owner_id": alice, "project_id": omega},
+            repo_ids[(omega, "attic")],
+            [alice, bob, carol],
+            now,
+        )
         global_decision = make_id("decision")
         _insert(
             connection,
@@ -343,6 +355,8 @@ def _seed_project(
                 "run_id": run_id,
                 "seq": seq,
                 "event_type": "node.started",
+                "node_key": "start",
+                "payload_object_key": f"events/{seq}",
                 "payload": {"n": seq, "text": "multi\nline  "},
             }
             for run_id in (first, forked)
@@ -562,3 +576,298 @@ def _seed_project(
         ],
     )
     records.stratum = stratum
+
+
+def _seed_every_value(
+    connection: Any,
+    order: random.Random,
+    base: dict[str, str],
+    repo: str,
+    users: list[str],
+    now: datetime,
+) -> None:
+    """Records with the columns and allowed values that ``_seed_project`` leaves out."""
+    alice = users[0]
+
+    def rows(table: str, items: list[dict[str, Any]]) -> None:
+        _insert(connection, order, table, [{**base, **item} for item in items])
+
+    def actor(
+        position: int, kind: str = "actor_kind", user: str = "actor_user_id"
+    ) -> dict[str, Any]:
+        """The kinds of actor in turn, in the given columns. Only a human has a user."""
+        kinds = enums.ACTOR_KIND.values
+        value = kinds[position % len(kinds)]
+        return {kind: value, **({user: alice} if value == "human" else {})}
+
+    def task(**more: Any) -> dict[str, Any]:
+        identifier = make_id("task")
+        return {
+            "id": identifier,
+            "title": "omega",
+            "lineage_root_id": identifier,
+            "task_origin": "operator",
+            "workflow_profile": "full",
+            **more,
+        }
+
+    # Only an operator may pick a lighter profile than ``full``.
+    tasks = [
+        *(task(task_origin=origin) for origin in enums.TASK_ORIGIN.values),
+        *(
+            task(workflow_profile=profile, workflow_profile_overridden_by_user_id=alice)
+            for profile in enums.WORKFLOW_PROFILE.values
+        ),
+        *(task(change_class=change) for change in enums.CHANGE_CLASS.values),
+        *(
+            task(
+                version=2,
+                auto_advance_questions_to_research_override=skip,
+                auto_advance_research_to_design_override=skip,
+                auto_advance_design_to_outline_override=skip,
+                auto_advance_outline_to_implement_override=skip,
+                auto_advance_overridden_by_user_id=alice,
+            )
+            for skip in (True, False)
+        ),
+    ]
+    rows("tasks", tasks)
+    root = tasks[0]["id"]
+
+    artifacts: list[dict[str, Any]] = []
+    for position, kind in enumerate(enums.ARTIFACT_KIND.values):
+        seq = position + 1
+        artifacts.append(
+            {
+                "id": make_id("artifact"),
+                "task_id": root,
+                "seq": seq,
+                "kind": kind,
+                "artifact_class": "result",
+                "slug": "omega",
+                "shadow_repo_path": f"{root}/{seq:02d}-{kind}-omega.md",
+                "content_sha256": "b" * 64,
+                "blob_object_key": f"artifacts/{root}/{seq}",
+                "auto_advanced": True,
+                "auto_advanced_actor_kind": actor(position)["actor_kind"],
+                **actor(position, "created_by_actor_kind", "created_by_user_id"),
+            }
+        )
+    rows("spec_artifacts", artifacts)
+    outline = next(item["id"] for item in artifacts if item["kind"] == "outline")
+    changes, doors = enums.CHANGE_CLASS.values, enums.DOOR_CLASS.values
+    rows(
+        "spec_artifact_phases",
+        [
+            {
+                "artifact_id": outline,
+                "position": position,
+                "change_class": changes[position % len(changes)],
+                "door_class": doors[position % len(doors)],
+            }
+            for position in range(max(len(changes), len(doors)))
+        ],
+    )
+    rows(
+        "spec_artifact_approvals",
+        [
+            {
+                "id": make_id("approval"),
+                "artifact_id": outline,
+                "action": "approve",
+                "actor_kind": "human",
+                "user_id": alice,
+                "surface": surface,
+            }
+            for surface in enums.CLIENT_SURFACE.values
+        ],
+    )
+
+    terminal = {"succeeded", "failed", "cancelled"}
+    profiles = enums.WORKFLOW_PROFILE.values
+    runs = [
+        {
+            "id": make_id("run"),
+            "temporal_workflow_id": f"wf-omega-{status}",
+            "temporal_run_id": f"tr-omega-{status}",
+            "status": status,
+            "workflow_profile": profiles[position % len(profiles)],
+            "current_node_key": "start",
+            "state_object_key": f"runs/omega/{status}",
+            **({"ended_at": now - timedelta(days=2)} if status in terminal else {}),
+        }
+        for position, status in enumerate(enums.RUN_STATUS.values)
+    ]
+    rows("runs", runs)
+
+    # Every phase to the next one, and from the last back to the first. A flag never
+    # publishes, so the moves without a basis are the last two.
+    phases = enums.LADDER_PHASE.values
+    bases = enums.AUTO_ADVANCE_BASIS.values
+    moves = [
+        (
+            source,
+            phases[(position + 1) % len(phases)],
+            bases[position % len(bases)] if position < len(phases) - 2 else None,
+        )
+        for position, source in enumerate(phases)
+    ]
+    rows(
+        "phase_transitions",
+        [
+            {
+                "id": make_id("transition"),
+                "task_id": root,
+                "from_phase": source,
+                "to_phase": target,
+                "auto_advanced": basis is not None,
+                "auto_advance_basis": basis,
+                **actor(position),
+            }
+            for position, (source, target, basis) in enumerate(moves)
+        ],
+    )
+
+    # The two kinds with a rule about their subject are in ``_seed_project``; here the
+    # graduation decision names the calibration row below.
+    stratum, graduation = make_id("stratum"), make_id("decision")
+    graduated = now - timedelta(seconds=30)
+    plain = [
+        kind
+        for kind in enums.DECISION_KIND.values
+        if kind not in ("module_review_approval", "stratum_graduation")
+    ]
+    surfaces = enums.CLIENT_SURFACE.values
+    rows(
+        "decisions",
+        [
+            *(
+                {
+                    "id": make_id("decision"),
+                    "decision_kind": kind,
+                    "subject_type": "tasks",
+                    "subject_id": root,
+                    "outcome": "reject",
+                    "reason": "Not needed.",
+                    "surface": surfaces[position % len(surfaces)],
+                    "prompt_object_key": f"decisions/{kind}/prompt",
+                    "reasoning": "The project is archived.\n",
+                    "research_object_key": f"decisions/{kind}/research",
+                    **actor(position),
+                }
+                for position in range(max(len(plain), len(surfaces)))
+                for kind in (plain[position % len(plain)],)
+            ),
+            {
+                "id": graduation,
+                "decision_kind": "stratum_graduation",
+                "subject_type": "stratum_calibration_state",
+                "subject_id": stratum,
+                "outcome": "accept",
+                "reason": "Graduated.",
+                "actor_kind": "human",
+                "actor_user_id": alice,
+                "surface": "ui",
+                "occurred_at": graduated - timedelta(hours=1),
+            },
+        ],
+    )
+    rows(
+        "audit_events",
+        [
+            {
+                "id": make_id("audit"),
+                "event_type": "test.omega",
+                "surface": surface,
+                **actor(position),
+            }
+            for position, surface in enumerate(surfaces)
+        ],
+    )
+
+    evaluations = [
+        {
+            "id": make_id("riskeval"),
+            "repo_binding_id": repo,
+            "pr_number": number,
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 40,
+            "change_stratum": "behavioral",
+            "routing_mode": mode,
+            "stage_facts": {
+                "stage0": {"files": number},
+                "stage1": None,
+                "stage1_5": None,
+                "stage2": None,
+            },
+            "verdict": "review",
+            "verdict_rule_version": "v1",
+        }
+        for number, mode in enumerate(enums.ROUTING_MODE.values, start=1)
+    ]
+    rows("pr_risk_evaluations", evaluations)
+    rows(
+        "dormant_symbol_registry",
+        [
+            {
+                "id": make_id("symbol"),
+                "repo_binding_id": repo,
+                "module_path": "src/omega",
+                "symbol": f"omega_{kind}",
+                "symbol_kind": kind,
+                "introduced_sha": "d" * 40,
+                "introduced_evaluation_id": evaluations[0]["id"],
+            }
+            for kind in enums.SYMBOL_KIND.values
+        ],
+    )
+    # A person grades an evaluation once.
+    graders = [(item["id"], user) for item in evaluations for user in users]
+    severities = enums.GRADE_SEVERITY.values
+    grades = [
+        {
+            "id": make_id("grade"),
+            "evaluation_id": evaluation,
+            "verdict": "REVIEW_IN_FUTURE",
+            "severity": severities[position % len(severities)],
+            "miss_tag": tag,
+            "grader_user_id": user,
+        }
+        for position, (tag, (evaluation, user)) in enumerate(
+            zip(enums.MISS_TAG.values, graders, strict=False)
+        )
+    ]
+    rows("pr_operator_grades", grades)
+    rows(
+        "pr_grade_outcomes",
+        [
+            {
+                "id": make_id("outcome"),
+                "grade_id": grades[0]["id"],
+                "outcome": outcome,
+                "evidence_ref": f"{outcome} of the change",
+            }
+            for outcome in enums.GRADE_OUTCOME.values
+        ],
+    )
+    rows(
+        "stratum_calibration_state",
+        [
+            {
+                "id": stratum,
+                "repo_binding_id": repo,
+                "zone": "core",
+                "change_stratum": "behavioral",
+                "author_family": "agent-a",
+                "version": 2,
+                "mode": "AUTO_APPROVE_HUMAN_MERGE",
+                "alpha": "0.1000",
+                "n_min": 30,
+                "graduated_at": graduated,
+                "graduation_expires_at": graduated + timedelta(days=30),
+                "graduation_decision_id": graduation,
+                "breaker_tripped_at": now - timedelta(seconds=20),
+                "honeypot_frozen_at": now - timedelta(seconds=10),
+            }
+        ],
+    )

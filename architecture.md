@@ -63,6 +63,16 @@ The task tracker has its own database. The role `vikunja` owns the database `vik
 
 Production deployment or data migration is not implied by local validation.
 
+### What survives
+
+A deploy of a new version keeps every database, claim and bucket. The charts read the Secrets that they generated earlier and reuse the values. Workflows in progress continue from Temporal's database. With `PROFILE=kind` they are lost when the pod of the development server is replaced.
+
+Losing the machine is different: production is one node, so everything in the cluster is gone. `tests/integration/persistence.toml` lists every store with its fate, and tests fail for a store that is not on the list.
+
+- **Restored from a backup:** the databases `platform` and `vikunja`. Their dumps go into a new database volume; the old volume with the other databases is lost.
+- **Lost on purpose:** workflows in progress, sandbox snapshots and the Agent Substrate database, Langfuse traces, the tailnet identity of the ingress, and all generated passwords, tokens and certificates. The bucket `platform-db-backups` is lost too, so a recovery needs a copy of the dumps outside the cluster. The platform does not make that copy yet.
+- **Kept by the operator outside the cluster:** the Tailscale auth key, the registry token, the GitHub token for configuration updates, the Secrets that stored credentials point to, and the private half of the backup key. Without that key no dump can be read.
+
 ## Data layer
 
 `libs/db` (`agent-director-db`) is the canonical data model: SQLAlchemy models, a forward-only Alembic chain (a single `0001_baseline` revision until the first release), the advisory-lock migration runner, the pre-migration backup and the `director-db` CLI. Besides the canonical data model, it holds operations code for a backing service on the same cluster, the Vikunja task tracker (`director-db vikunja`), without ORM models. [libs/db/README.md](libs/db/README.md) is the reference for every table, [ADR 005](docs/adr/005-db-canonical-data-model.md) records the decisions, and this section records the shape.

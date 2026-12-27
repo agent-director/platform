@@ -332,7 +332,7 @@ def test_a_non_empty_target_table_is_a_conflict_without_merge(
     seed_definitions(owner_engine(source.owner), 1)
     seed_definitions(owner_engine(target.owner), 2)
     signer = Signer(tmp_path)
-    # Variants reference only their owner, a user that only the target has.
+    # Variants reference only each other and their owner, whom the target has too.
     bundle = export_signed(
         app_engine(source),
         signer,
@@ -344,6 +344,8 @@ def test_a_non_empty_target_table_is_a_conflict_without_merge(
     def rename(rows: list[Any]) -> None:
         for row in rows:
             row["slug"] = row["slug"] + "-new"
+            if row["overrides"] is not None:
+                row["overrides"] += "-new"
 
     rewrite_rows(bundle, signer, "variants.yaml", rename)
     report = _run(target, bundle, signer)
@@ -351,7 +353,7 @@ def test_a_non_empty_target_table_is_a_conflict_without_merge(
     error = _rejected(lambda: _apply(target, bundle, signer))
     assert error.code is ImportRejectCode.CONFLICT
     assert str(error) == "target not empty: variants"
-    assert _rows(target.owner, "SELECT count(*) FROM variants") == [(2,)]
+    assert _rows(target.owner, "SELECT count(*) FROM variants") == [(4,)]
 
 
 def test_merge_adds_rows_with_new_keys_to_a_non_empty_table(
@@ -361,11 +363,11 @@ def test_merge_adds_rows_with_new_keys_to_a_non_empty_table(
     bundle, signer = _blocks_only(source, target, tmp_path)
     report = _apply(target, bundle, signer, merge=True)
     assert report.conflicts == []
-    assert report.counts["blocks"] == 3
-    assert _rows(target.owner, "SELECT count(*) FROM blocks") == [(6,)]
+    assert report.counts["blocks"] == 5
+    assert _rows(target.owner, "SELECT count(*) FROM blocks") == [(10,)]
     assert _rows(
         target.owner, "SELECT count(*) FROM blocks WHERE origin = 'import'"
-    ) == [(3,)]
+    ) == [(5,)]
 
 
 def test_merge_conflicts_name_the_natural_key_and_the_credential_id(
@@ -425,7 +427,7 @@ def test_risk_profile_versions_listed_out_of_order_are_inserted_in_sequence(
     bundle, signer = _bundle(source, tmp_path)
 
     def newest_first(rows: list[Any]) -> None:
-        (first,) = rows
+        (first,) = (row for row in rows if row["project"] == "alpha")
         rows.insert(0, {**copy.deepcopy(first), "profile_version": 2})
 
     rewrite_rows(bundle, signer, "project_risk_profiles.yaml", newest_first)
@@ -435,6 +437,7 @@ def test_risk_profile_versions_listed_out_of_order_are_inserted_in_sequence(
         target.owner,
         "SELECT p.profile_version, count(*) FROM project_risk_profiles AS p "
         "JOIN path_zone_overrides AS z ON z.risk_profile_id = p.id "
+        "JOIN projects ON projects.id = p.project_id AND projects.slug = 'alpha' "
         "GROUP BY p.profile_version ORDER BY p.profile_version",
     ) == [(1, 2), (2, 2)]
 
@@ -747,14 +750,15 @@ def test_an_imported_risk_override_never_counts_as_a_fresh_attestation(
     source, target = pair
     bundle, signer = _bundle(source, tmp_path)
     query = "SELECT override_applied FROM effective_project_risk_tier"
-    assert _rows(source.owner, query) == [(True,)]
+    # One row per project with a profile.
+    assert _rows(source.owner, query) == [(True,), (True,)]
     _apply(target, bundle, signer, allow_role_grants=True)
-    assert _rows(target.owner, query) == [(False,)]
+    assert _rows(target.owner, query) == [(False,), (False,)]
     assert _rows(
         target.owner,
         "SELECT count(*) FROM project_risk_profiles WHERE override_tier IS NOT NULL "
         "AND origin = 'import'",
-    ) == [(1,)]
+    ) == [(3,)]
 
 
 # --- Concurrency ----------------------------------------------------------------------
