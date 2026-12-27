@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { ROUTES } from "./routes.gen.ts";
 
 const uiRoot = path.resolve(import.meta.dirname, "../..");
 const EXAMPLES_FILE = "src/mocks/examples.gen.ts";
@@ -52,4 +53,22 @@ for (const file of GENERATED) {
 test("the example index stays below 2 MiB", () => {
 	const { size } = fs.statSync(path.join(outRoot, EXAMPLES_FILE));
 	assert.ok(size < 2 * 1024 * 1024, `${size} bytes`);
+});
+
+// A mistake in the generator would be in the committed files too, so comparing
+// them cannot show it.
+test("every route has its MSW path and a rule for each path parameter", () => {
+	for (const [id, route] of Object.entries(ROUTES)) {
+		const names = [...route.path.matchAll(/\{([^}]+)\}/g)].map(
+			([, name]) => name,
+		);
+		const parts = route.mswPath
+			.split("/")
+			.map((part) => (part.startsWith(":") ? `{${part.slice(1)}}` : part));
+		assert.equal(parts.join("/"), route.path, id);
+		assert.deepEqual(Object.keys(route.params).sort(), names.sort(), id);
+		for (const rule of Object.values(route.params)) {
+			assert.ok(rule.pattern ?? rule.format, id);
+		}
+	}
 });

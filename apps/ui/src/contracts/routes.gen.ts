@@ -2,6 +2,8 @@
 // Regenerate with `make contracts-export`.
 //
 // What the OpenAPI document says about each route and the generated types leave out.
+// `permissions` are alternatives: holding any one of them gives access to the route.
+// `constraints` are further conditions that the handler enforces.
 // The server enforces every rule; this table grants nothing.
 
 export interface ApiRoute {
@@ -14,9 +16,7 @@ export interface ApiRoute {
   readonly params: Readonly<
     Record<string, { readonly pattern?: string; readonly format?: string }>
   >;
-  /** Holding any one of these permissions gives access to the route. */
   readonly permissions: readonly string[];
-  /** Conditions that the handler enforces on top of the permissions. */
   readonly constraints: readonly string[];
   readonly auth: "public" | "human";
   readonly status: "planned" | "implemented";

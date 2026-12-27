@@ -39,7 +39,7 @@ function objectLiteral(entries, indent = "") {
 const json = (value, indent) =>
 	JSON.stringify(value, null, 2).replaceAll("\n", `\n${indent}`);
 
-function typeIndex(document) {
+function renderTypeAliases(document) {
 	const names = sortedEntries(document.components.schemas).map(
 		([name]) => name,
 	);
@@ -53,7 +53,7 @@ export type { components, paths } from "./api.d.ts";
 ${aliases.join("")}`;
 }
 
-function routeIndex(document) {
+function renderRoutes(document) {
 	const routes = {};
 	for (const [template, operations] of Object.entries(document.paths)) {
 		for (const [method, operation] of Object.entries(operations)) {
@@ -81,6 +81,8 @@ function routeIndex(document) {
 	const table = entries.map(([id, route]) => [id, json(route, "  ")]);
 	return `${HEADER}//
 // What the OpenAPI document says about each route and the generated types leave out.
+// \`permissions\` are alternatives: holding any one of them gives access to the route.
+// \`constraints\` are further conditions that the handler enforces.
 // The server enforces every rule; this table grants nothing.
 
 export interface ApiRoute {
@@ -93,9 +95,7 @@ export interface ApiRoute {
   readonly params: Readonly<
     Record<string, { readonly pattern?: string; readonly format?: string }>
   >;
-  /** Holding any one of these permissions gives access to the route. */
   readonly permissions: readonly string[];
-  /** Conditions that the handler enforces on top of the permissions. */
   readonly constraints: readonly string[];
   readonly auth: "public" | "human";
   readonly status: "planned" | "implemented";
@@ -109,7 +109,7 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = ${objectLiteral(t
 `;
 }
 
-function exampleIndex() {
+function renderExamples() {
 	const index = readJson(path.join(openapiDir, "examples.index.json"));
 	const operations = sortedEntries(index).map(([operationId, files]) => {
 		const bodies = sortedEntries(files).map(([key, file]) => [
@@ -149,6 +149,6 @@ execFileSync(
 	],
 	{ cwd: uiRoot, stdio: "inherit" },
 );
-writeFileSync(path.join(contractsDir, "index.ts"), typeIndex(openapi));
-writeFileSync(path.join(contractsDir, "routes.gen.ts"), routeIndex(openapi));
-writeFileSync(path.join(mocksDir, "examples.gen.ts"), exampleIndex());
+writeFileSync(path.join(contractsDir, "index.ts"), renderTypeAliases(openapi));
+writeFileSync(path.join(contractsDir, "routes.gen.ts"), renderRoutes(openapi));
+writeFileSync(path.join(mocksDir, "examples.gen.ts"), renderExamples());
