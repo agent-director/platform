@@ -20,11 +20,12 @@ The health endpoint is implemented in-process, requiring no shell or extra utili
 The message of an exception can quote a password or a token, so `failures.py` keeps it inside the worker. `main` turns this on for every worker it starts.
 
 - **In Temporal,** a failed activity, workflow, query or update shows a fixed text, its type, the file, line and function of each call, and the types of its causes. When a workflow fails because of an activity, the place is in the activity's own event. There is no message, detail or source line. Retries work as before: the type name still matches `non_retryable_error_types`, and `non_retryable` and the retry delay are kept. An `ApplicationError` whose `type` is not a plain name appears as `ApplicationError`.
-- **In the worker's log,** a logged exception shows its type and the file, line and function of each call, without the message and the source lines. This holds for every logger in the process, and for exceptions that end a thread. The SDK logs failed activities and repeated workflow errors. It does not log a failed workflow, query or update, so look at those in Temporal.
+- **In the worker's log,** a logged exception shows its type and the file, line and function of each call, without the message and the source lines. This holds for every logger in the process, and for exceptions that end a thread. The SDK logs failed activities and repeated workflow errors. It does not log a failed workflow or update; look at those in Temporal. An update that its validator refused is reported to its caller only. A failed query is recorded nowhere, and its caller gets only the fixed text, so a query that can fail should log the error itself.
 
 This does not cover:
 
-- text that code builds or prints itself, such as `logger.warning(f"... {error}")`. Pass the exception as an argument instead, then only its type is logged;
+- text that code builds or prints itself, such as `logger.warning(f"... {error}")`. Pass the exception as an argument instead (`logger.warning("... %s", error)`), then only its type is logged;
+- an exception inside an object of another class that is given to a logger;
 - inputs, results and heartbeats;
 - Temporal's built-in stack trace queries, which show source code to whoever may query the workflow;
 - the error that ends the whole worker process, such as an unreachable Temporal, which is printed in full.

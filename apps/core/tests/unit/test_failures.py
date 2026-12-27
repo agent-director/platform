@@ -9,8 +9,9 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, NoReturn
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import nexusrpc
 import pytest
 from temporalio import activity, workflow
 from temporalio.api.enums.v1 import EventType
@@ -56,6 +57,11 @@ class Unsendable:
 class FailingFinalizer:
     def __del__(self) -> None:
         raise KeyError(PLANTED)
+
+
+class UnfinishedError(ApplicationError):
+    def __init__(self) -> None:
+        pass
 
 
 class StubbornError(Exception):
@@ -121,10 +127,20 @@ async def fail_with_broken_type() -> None:
 
 
 @activity.defn
+async def fail_with_circular_cause() -> None:
+    error = RuntimeError(PLANTED)
+    raise error from error
+
+
+@activity.defn
 async def log_failures() -> None:
     error = RuntimeError(PLANTED)
     activity.logger.error(error)
     activity.logger.error("results: %s", [error])
+    try:
+        raise error
+    except RuntimeError as handled:
+        activity.logger.error("placeholder forgotten", handled)
     activity.logger.error("Result:\nstatus: %s after %d", "ok", 3)
 
     def fail() -> NoReturn:
@@ -223,6 +239,7 @@ ACTIVITIES = [
     heartbeat_unsendable,
     abandon_failing_task,
     fail_with_broken_type,
+    fail_with_circular_cause,
     log_failures,
     fail_stubbornly,
     wait_for_cancel,
@@ -272,7 +289,8 @@ async def worker_from_main() -> AsyncGenerator[Client]:
                 yield env.client
             finally:
                 waiting.cancel()
-                handlers[signal.SIGTERM]()
+                if stop := handlers.get(signal.SIGTERM):
+                    stop()
                 await asyncio.wait_for(running, 30)
 
 
@@ -322,6 +340,7 @@ def output(
         ("return_unsendable", "ValueError", ["ValueError"]),
         ("heartbeat_unsendable", "ValueError", ["ValueError"]),
         ("fail_with_broken_type", "ApplicationError", ["ApplicationError"]),
+        ("fail_with_circular_cause", "RuntimeError", ["RuntimeError"]),
     ],
 )
 async def test_activity_failure_shows_its_type_and_place_only(
@@ -370,9 +389,10 @@ async def test_logged_exceptions_of_an_activity_show_no_text(output: Output) -> 
     log = output.read()
     assert "RuntimeError ({'activity_id': " in log
     assert "results: ['RuntimeError']" in log
+    assert "placeholder forgotten ({'activity_id': " in log
     assert "Result:\nstatus: ok after 3" in log
-    assert "Uncaught exception in a thread\nError: RuntimeError\n" in log
-    assert "Exception ignored by Python\nError: KeyError\n" in log
+    assert "Uncaught RuntimeError in a thread\nError: RuntimeError\n" in log
+    assert "KeyError ignored by Python\nError: KeyError\n" in log
     assert PLANTED not in log
 
 
@@ -553,6 +573,13 @@ def test_converter_withholds_text_received_from_another_worker() -> None:
     assert failure.cause.application_failure_info.type == "Rejected"
 
 
+def test_nexus_handler_error_keeps_its_kind() -> None:
+    error = nexusrpc.HandlerError(PLANTED, type=nexusrpc.HandlerErrorType.NOT_FOUND)
+    failure = convert(error)
+    assert failure.nexus_handler_failure_info.type == "NOT_FOUND"
+    assert PLANTED not in str(failure)
+
+
 def test_free_text_in_the_type_of_an_application_error_is_replaced() -> None:
     error = ApplicationError("text", type=f"refused {PLANTED}")
     assert convert(error).application_failure_info.type == "ApplicationError"
@@ -567,7 +594,48 @@ def test_describe_handles_groups_and_loops() -> None:
         "Related: ValueError",
         "Related: KeyError",
     ]
-    assert convert(first).message == WITHHELD
+    failure = convert(first)
+    assert failure.cause.application_failure_info.type == "KeyError"
+    assert not failure.cause.HasField("cause")
+
+
+def test_a_long_chain_of_causes_is_cut_so_that_temporal_accepts_it() -> None:
+    error = ValueError(PLANTED)
+    received = Failure(message=PLANTED)
+    for _ in range(500):
+        following = ValueError(PLANTED)
+        following.__cause__ = error
+        error = following
+    # Protobuf itself accepts at most 100 levels.
+    for _ in range(50):
+        received = Failure(message=PLANTED, cause=received)
+    foreign = CancelledError(PLANTED)
+    foreign._failure = received
+    for failure in (convert(error), convert(foreign)):
+        assert str(failure).count(WITHHELD) in (10, 11)
+        assert PLANTED not in str(failure)
+        assert Failure.FromString(failure.SerializeToString()) == failure
+
+
+def test_text_that_cannot_be_encoded_changes_nothing_else() -> None:
+    failure = convert(
+        ApplicationError(
+            "bad \udcff", type="Rejected", next_retry_delay=timedelta(seconds=7)
+        )
+    )
+    info = failure.application_failure_info
+    assert info.type == "Rejected"
+    assert info.next_retry_delay.ToTimedelta() == timedelta(seconds=7)
+
+
+def test_error_that_skipped_its_constructor_is_converted_and_logged(
+    output: Output,
+) -> None:
+    withhold_failures_from_log()
+    error = UnfinishedError()
+    assert convert(error).application_failure_info.type == "UnfinishedError"
+    activity.logger.error(error)
+    assert "UnfinishedError" in output.read()
 
 
 def test_log_withholds_exceptions_given_as_message_or_argument(output: Output) -> None:
@@ -589,13 +657,29 @@ def test_log_withholds_exceptions_given_as_message_or_argument(output: Output) -
     assert PLANTED not in log
 
 
-def test_log_call_never_raises(output: Output) -> None:
+def test_log_call_never_raises(output: Output, monkeypatch: pytest.MonkeyPatch) -> None:
     withhold_failures_from_log()
     loop: list[Any] = []
     loop.append(loop)
-    logging.getLogger("some.library").error("%s %s", loop, ValueError(PLANTED))
+    failed: asyncio.Future[None] = asyncio.Future(loop=Mock())
+    failed.set_exception(ValueError(PLANTED))
+    failed.exception()
+    logger = logging.getLogger("some.library")
+    logger.error("nested %s %s", loop, ValueError(PLANTED))
+    logger.error("finished %s", failed)
+    activity.logger.error(loop)
+    logging.getLogger("temporalio.worker._workflow_instance").error(
+        f"Exception in callback run({ValueError(PLANTED)!r})"
+    )
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            "orchestrator.failures._without_text", Mock(side_effect=KeyError)
+        )
+        logger.error("%s", ValueError(PLANTED))
     record = logging.makeLogRecord({"msg": "copied"})
     assert record.getMessage() == "copied"
     log = output.read()
+    assert "nested [[" in log
+    assert "finished <Future>" in log
     assert "could not be checked" in log
     assert PLANTED not in log

@@ -8,6 +8,7 @@ also reports failures that no interceptor sees: an argument, a result or a heart
 cannot be converted, and an error in workflow code that Temporal repeats.
 """
 
+import asyncio
 import dataclasses
 import logging
 import re
@@ -17,8 +18,9 @@ from collections.abc import Iterator, MutableMapping, Sequence
 from types import TracebackType
 from typing import Any
 
-from temporalio import activity, workflow
+from temporalio import activity, nexus, workflow
 from temporalio.api.common.v1 import Payload
+from temporalio.api.enums.v1 import ApplicationErrorCategory
 from temporalio.api.failure.v1 import Failure
 from temporalio.converter import (
     DataConverter,
@@ -29,6 +31,8 @@ from temporalio.exceptions import ApplicationError, FailureError
 
 logger = logging.getLogger(__name__)
 
+SDK_LOGGERS = (activity.logger, workflow.logger, nexus.logger)
+
 WITHHELD = "Failure text withheld by the worker"
 
 _TYPE_NAME = re.compile(r"[\w.:-]{1,200}")
@@ -38,6 +42,7 @@ _PAYLOAD_TYPES = {
 }
 _MAX_EXCEPTIONS = 10
 _MAX_FRAMES = 20
+_MAX_DEPTH = 5
 
 # Messages in which the SDK and asyncio quote an exception or a task themselves.
 _SDK_QUOTE = re.compile(
@@ -49,7 +54,7 @@ _ACTIVITY_INFO = " ({'activity_id': "
 _LOOP_QUOTES = {
     "asyncio": re.compile(r"[\n<(].*", re.DOTALL),
     "temporalio.worker._workflow_instance": re.compile(
-        r"(?:\n\w+: |<Task ).*", re.DOTALL
+        r"(?:\n\w+: |<Task |(?<=^Exception in callback )).*", re.DOTALL
     ),
 }
 
@@ -62,9 +67,26 @@ def _checked_type(name: object) -> str:
 
 
 def _type_name(error: BaseException) -> str:
-    if isinstance(error, ApplicationError) and error.type:
-        return _checked_type(error.type)
+    if isinstance(error, ApplicationError):
+        error_type = getattr(error, "type", None)
+        if error_type:
+            return _checked_type(error_type)
     return type(error).__name__
+
+
+def _causes(error: BaseException) -> Iterator[BaseException]:
+    """Yield ``error`` and what led to it, each once and not too many."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while (
+        current is not None and id(current) not in seen and len(seen) < _MAX_EXCEPTIONS
+    ):
+        seen.add(id(current))
+        yield current
+        if current.__cause__ is not None or current.__suppress_context__:
+            current = current.__cause__
+        else:
+            current = current.__context__
 
 
 def _places(traceback: TracebackType | None) -> list[str]:
@@ -91,6 +113,24 @@ class _NoPayloads(PayloadConverter):
         return []
 
 
+class _FirstErrorConverter(DefaultFailureConverter):
+    """Converts one error and skips its causes, for which the SDK calls it again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._called = False
+
+    def to_failure(  # pyrefly: ignore[missing-override-decorator]
+        self,
+        exception: BaseException,
+        payload_converter: PayloadConverter,
+        failure: Failure,
+    ) -> None:
+        if not self._called:
+            self._called = True
+            super().to_failure(exception, payload_converter, failure)
+
+
 def _withhold(failure: Failure, stack_trace: str = "") -> None:
     failure.message = WITHHELD
     failure.stack_trace = stack_trace
@@ -109,6 +149,31 @@ def _withhold(failure: Failure, stack_trace: str = "") -> None:
         info.type = _checked_type(info.type)
 
 
+def _withhold_received(failure: Failure) -> None:
+    """Clean a failure that came from Temporal with its causes and foreign places."""
+    _withhold(failure)
+    for _ in range(_MAX_EXCEPTIONS):
+        if not failure.HasField("cause"):
+            return
+        failure = failure.cause
+        _withhold(failure)
+    failure.ClearField("cause")
+
+
+def _describe_application_error(error: BaseException, failure: Failure) -> None:
+    info = failure.application_failure_info
+    info.type = _type_name(error)
+    if isinstance(error, ApplicationError):
+        # An error of a subclass that skips the constructor has none of these.
+        info.non_retryable = getattr(error, "non_retryable", False) is True
+        info.category = ApplicationErrorCategory.ValueType(
+            getattr(error, "category", 0)
+        )
+        delay = getattr(error, "next_retry_delay", None)
+        if delay:
+            info.next_retry_delay.FromTimedelta(delay)
+
+
 class WithheldFailureConverter(DefaultFailureConverter):
     """Reports the type, the place and the causes of a failure, but no free text.
 
@@ -121,27 +186,29 @@ class WithheldFailureConverter(DefaultFailureConverter):
         payload_converter: PayloadConverter,
         failure: Failure,
     ) -> None:
-        try:
-            # Comes back here for each cause.
-            super().to_failure(exception, _NoPayloads(), failure)
-        except Exception:  # noqa: BLE001 -- the SDK would send the text of this second error
-            failure.Clear()
-            failure.application_failure_info.type = _type_name(exception)
-            failure.application_failure_info.non_retryable = (
-                isinstance(exception, ApplicationError)
-                and exception.non_retryable is True
-            )
-        if (isinstance(exception, FailureError) and exception.failure) or getattr(
-            exception, "original_failure", None
-        ):
-            # Received from Temporal and copied with its causes and foreign source lines.
-            _withhold(failure)
-            cause = failure
-            while cause.HasField("cause"):
-                cause = cause.cause
-                _withhold(cause)
-        else:
-            _withhold(failure, "\n".join(_places(exception.__traceback__)))
+        # Temporal refuses a deeply nested failure, and the task would never complete.
+        for depth, error in enumerate(_causes(exception)):
+            if depth:
+                failure = failure.cause
+            try:
+                received = getattr(error, "failure", None) or getattr(
+                    error, "original_failure", None
+                )
+                # Only the handler error of Nexus has the second attribute.
+                known = isinstance(error, FailureError) or hasattr(
+                    error, "retryable_override"
+                )
+                if known and (received or not isinstance(error, ApplicationError)):
+                    _FirstErrorConverter().to_failure(error, _NoPayloads(), failure)
+                    if received:
+                        _withhold_received(failure)
+                        return
+                else:
+                    _describe_application_error(error, failure)
+            except Exception:  # noqa: BLE001 -- the SDK would send the text of this second error
+                failure.Clear()
+                failure.application_failure_info.type = _type_name(error)
+            _withhold(failure, "\n".join(_places(error.__traceback__)))
 
 
 WITHHOLDING_DATA_CONVERTER = dataclasses.replace(
@@ -175,14 +242,19 @@ def describe(error: BaseException) -> str:
     return "\n".join(lines)
 
 
-def _without_text(value: Any) -> Any:
-    """Replace exceptions by their type names, also inside lists, tuples and dicts."""
+def _without_text(value: Any, depth: int = 0) -> Any:
+    """Replace exceptions by their type names, also inside plain containers."""
     if isinstance(value, BaseException):
         return _type_name(value)
-    if type(value) in (list, tuple):
-        return type(value)(_without_text(item) for item in value)
-    if type(value) is dict:
-        return {key: _without_text(item) for key, item in value.items()}
+    if isinstance(value, asyncio.Future):
+        # Its text quotes the exception that it ended with.
+        return f"<{type(value).__name__}>"
+    if type(value) in (list, tuple, set, frozenset, dict):
+        if depth == _MAX_DEPTH:
+            return "..."
+        if type(value) is dict:
+            return {key: _without_text(item, depth + 1) for key, item in value.items()}
+        return type(value)(_without_text(item, depth + 1) for item in value)
     return value
 
 
@@ -202,6 +274,13 @@ def _withhold_from_record(record: logging.LogRecord) -> None:
     record.msg = _without_text(record.msg)
     if record.args:
         record.args = _without_text(record.args)
+        try:
+            record.getMessage()
+        except Exception:  # noqa: BLE001 -- logging would print the exception being handled
+            record.msg = (
+                f"{record.msg} [arguments withheld: they do not fit the message]"
+            )
+            record.args = None
     elif isinstance(record.msg, str):
         record.msg = _without_quote(record.name, record.msg)
     if record.exc_info:
@@ -236,11 +315,15 @@ def _withhold_before_details(adapter: logging.LoggerAdapter[logging.Logger]) -> 
 
 def _log_thread_failure(args: threading.ExceptHookArgs) -> None:
     if not issubclass(args.exc_type, SystemExit):
-        logger.error("Uncaught exception in a thread", exc_info=args.exc_value)
+        logger.error(
+            "Uncaught %s in a thread", args.exc_type.__name__, exc_info=args.exc_value
+        )
 
 
 def _log_unraisable(args: Any) -> None:
-    logger.error("Exception ignored by Python", exc_info=args.exc_value)
+    logger.error(
+        "%s ignored by Python", args.exc_type.__name__, exc_info=args.exc_value
+    )
 
 
 def withhold_failures_from_log() -> None:
@@ -249,7 +332,9 @@ def withhold_failures_from_log() -> None:
     Exceptions that Python itself prints, from threads and finalizers, are logged instead.
     """
     logging.setLogRecordFactory(_withholding_record)
-    _withhold_before_details(activity.logger)
-    _withhold_before_details(workflow.logger)
+    # A handler that fails would print its error with the exception being handled.
+    logging.raiseExceptions = False
+    for adapter in SDK_LOGGERS:
+        _withhold_before_details(adapter)
     threading.excepthook = _log_thread_failure
     sys.unraisablehook = _log_unraisable

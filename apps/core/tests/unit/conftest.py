@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from temporalio import activity, workflow
 
+from orchestrator.failures import SDK_LOGGERS
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
 from unified_api.main import app, get_admin_allowlist, get_cached_yaml
 
@@ -31,11 +31,12 @@ def _no_temporal_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
 def _restore_failure_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Undo what the worker's ``main`` changes for the whole process."""
     factory = logging.getLogRecordFactory()
+    monkeypatch.setattr(logging, "raiseExceptions", logging.raiseExceptions)
     monkeypatch.setattr(threading, "excepthook", threading.excepthook)
     monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
     yield
     logging.setLogRecordFactory(factory)
-    for adapter in (activity.logger, workflow.logger):
+    for adapter in SDK_LOGGERS:
         vars(adapter).pop("process", None)
 
 
