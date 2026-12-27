@@ -161,13 +161,23 @@ class UploadManifest(_Strict):
         return self
 
 
+def _location(parts: tuple[int | str, ...]) -> str:
+    """Where a document is wrong, without the name of a table or a sequence."""
+    shown = [
+        "<name>" if before in ("tables", "sequences") else str(part)
+        for before, part in zip((None, *parts), parts, strict=False)
+    ]
+    return ".".join(shown) or "the file"
+
+
 def _read_model(model: type[ModelT], raw: bytes, name: str) -> ModelT:
     try:
         return model.model_validate_json(raw)
     except ValidationError as exc:
         first = exc.errors(include_url=False, include_input=False)[0]
-        where = ".".join(str(part) for part in first["loc"]) or "the file"
-        raise BackupSetError(f"{name} is not valid: {where}: {first['msg']}") from None
+        raise BackupSetError(
+            f"{name} is not valid: {_location(first['loc'])}: {first['msg']}"
+        ) from None
 
 
 def parse_facts(raw: bytes) -> SetFacts:
@@ -204,6 +214,14 @@ def _remove(directory: Path, names: Iterable[str]) -> None:
         raise BackupSetError(
             f"cannot remove a file from {directory}: {failure.strerror}"
         ) from None
+
+
+def _remove_after_error(directory: Path, names: Iterable[str]) -> None:
+    """``_remove`` that logs a failure, so that the first error is the one raised."""
+    try:
+        _remove(directory, names)
+    except BackupSetError as exc:
+        _logger.error("cleaning up after an error failed: %s", exc)
 
 
 def _private_directory(path: Path) -> None:
@@ -458,7 +476,7 @@ def dump_set(
         )
         _write_private(work / FACTS_FILE, facts)
     except BaseException:
-        _remove(work, _PLAIN_FILES)
+        _remove_after_error(work, _PLAIN_FILES)
         raise
     return facts
 
@@ -573,7 +591,6 @@ def seal_set(
     dumps and ``facts.json`` after success, for the check that restores them. After an
     error ``out`` holds none of the set's files.
     """
-    kept = False
     try:
         _private_directory(out)
         if work.exists() and out.samefile(work):
@@ -582,9 +599,10 @@ def seal_set(
         try:
             manifest = _seal(environ, work, out, keep_plain=keep_plain)
         except BaseException:
-            _remove(out, _SEALED_FILES)
+            _remove_after_error(out, _SEALED_FILES)
             raise
-        kept = keep_plain
-        return manifest
-    finally:
-        _remove(work, (SET_FILE,) if kept else _PLAIN_FILES)
+    except BaseException:
+        _remove_after_error(work, _PLAIN_FILES)
+        raise
+    _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
+    return manifest

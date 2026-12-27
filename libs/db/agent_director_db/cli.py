@@ -430,10 +430,8 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
         dump_timeout_s=args.dump_timeout,
     )
     for name, database in facts.databases.items():
-        rows = sum(table.rows for table in database.tables.values())
         sys.stdout.write(
-            f"dumped {name} at {database.revision}: "
-            f"{len(database.tables)} tables, {rows} rows\n"
+            f"dumped {name} at {database.revision}: {len(database.tables)} tables\n"
         )
     return EXIT_OK
 

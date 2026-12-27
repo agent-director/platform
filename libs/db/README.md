@@ -446,7 +446,7 @@ director-db backup seal --work DIR --out DIR [--keep-plain]
 | `--lock-timeout` | Default 300. How long `dump` waits for a running migration, and for a table lock |
 | `--dump-timeout` | Default 600. Budget for each database, from the moment the migration lock is held: `pg_dump`, the digests and `pg_restore --list` |
 
-**`dump`** writes `platform.dump`, `vikunja.dump` and `facts.json` into the work folder (`0600`; the folder is created with, or set to, `0700`). A folder that another user owns, such as the root of an `emptyDir`, is refused: name a folder below it. For each database it
+**`dump`** writes `platform.dump`, `vikunja.dump` and `facts.json` into the work folder (`0600`; the folder is created with, or set to, `0700`). A folder that another user owns, such as the root of an `emptyDir`, is refused: name a folder below it. Every process that uses the folders must run as the same user. For each database it
 
 1. locks every ordinary table of `public` with `ACCESS SHARE`, before its transaction takes a snapshot, and exports that snapshot. It starts again when the set of tables changed meanwhile. A table that is rewritten between the snapshot and the lock would otherwise look empty;
 2. reads every sequence, then runs `pg_dump --snapshot` with the arguments of the pre-migration backup;
@@ -457,7 +457,7 @@ A row written meanwhile is in neither the dump nor the digest, so a database res
 
 **Locks.** Writes go on during a backup; changes of the structure wait. The platform database is read under the shared migration lock, like an export: a migrator waits for its own `--lock-timeout`, and `dump` waits for a running migration and exits `75` on expiry. Vikunja has no such lock, so a migration of its own that meets a backup waits for the table locks. `pg_dump` would then queue behind that migration, which waits for the backup, so it gives up after 10 seconds; the backup lets the migration pass and takes a new snapshot, at most five times.
 
-**`seal`** needs no database. It encrypts both dumps and `set.json` for every recipient into the output folder and deletes the plain files, also after an error. `--keep-plain` leaves the dumps and `facts.json` after a success, for a check that restores them; whoever runs it deletes them. After an error the output folder holds none of the files.
+**`seal`** needs no database. It encrypts both dumps and `set.json` for every recipient into the output folder and deletes the plain files, also after an error. `--keep-plain` leaves the dumps and `facts.json` after a success, for a check that restores them; whoever runs it deletes them. After an error the output folder holds none of the files. A process that is killed cannot clean up; the next run with the same folders does.
 
 | File | Content |
 |---|---|

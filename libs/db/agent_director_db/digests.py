@@ -23,7 +23,7 @@ from sqlalchemy import Connection, CursorResult
 from sqlalchemy.exc import DBAPIError
 
 from agent_director_db.backup_types import BackupTimeoutError, DumpBlockedError
-from agent_director_db.locks import LockTimeout
+from agent_director_db.locks import LockConflict, LockTimeout
 
 SNAPSHOT_ATTEMPTS = 5
 
@@ -207,6 +207,13 @@ def _attempt(
         if isinstance(exc.orig, psycopg.errors.QueryCanceled):
             raise BackupTimeoutError(
                 "locking or reading the tables exceeded the time budget"
+            ) from None
+        if isinstance(
+            exc.orig,
+            (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected),
+        ):
+            raise LockConflict(
+                "another session is changing the structure of a table; retry the backup"
             ) from None
         raise
     finally:

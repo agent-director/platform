@@ -492,6 +492,15 @@ def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> No
             )
 
 
+def test_a_folder_of_another_user_is_refused_with_the_cure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = os.geteuid() + 1
+    monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
+    with pytest.raises(BackupSetError, match="name a folder below it"):
+        backup_set._private_directory(tmp_path)
+
+
 # --- sealing -------------------------------------------------------------------------
 
 
@@ -530,6 +539,39 @@ def test_a_failure_in_any_encryption_leaves_nothing(
         dumped.seal(keep_plain=keep_plain)
     assert _names(dumped.work) == set()
     assert _names(dumped.out) == set()
+
+
+def test_a_failing_cleanup_does_not_hide_the_first_error(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (dumped.work / "platform.dump").unlink()
+    real = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.name == "vikunja.dump":
+            raise PermissionError(1, "Operation not permitted")
+        real(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(BackupSetError, match="platform.dump is missing"):
+        dumped.seal()
+    assert "cleaning up after an error failed" in caplog.text
+    assert _names(dumped.work) == {"vikunja.dump"}
+
+
+def test_plain_files_that_cannot_be_deleted_are_an_error(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.unlink
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.name == "facts.json":
+            raise PermissionError(1, "Operation not permitted")
+        real(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(BackupSetError, match="cannot remove"):
+        dumped.seal()
 
 
 @pytest.mark.parametrize("failing", ["set.json", "upload.json"])
@@ -622,6 +664,7 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
         with pytest.raises(BackupSetError, match="set.json is not valid") as caught:
             backup_set.parse_set(_changed(described, *path, value=value))
         assert "No Good" not in str(caught.value)
+        assert "secret_table" not in str(caught.value)
     del described["databases"]["platform"]
     with pytest.raises(BackupSetError, match="platform database is missing"):
         backup_set.parse_set(json.dumps(described).encode())

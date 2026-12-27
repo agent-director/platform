@@ -22,7 +22,7 @@ from agent_director_db.digests import (
     snapshot_digests,
 )
 from agent_director_db.engine import create_sync
-from agent_director_db.locks import LockTimeout
+from agent_director_db.locks import LockConflict, LockTimeout
 
 
 @contextmanager
@@ -263,6 +263,19 @@ def test_a_spent_budget_stops_a_slow_statement(fresh_db: DbEnv) -> None:
         run_sql(holder, "LOCK TABLE public.notes IN ACCESS EXCLUSIVE MODE")
         with pytest.raises(BackupTimeoutError):
             snapshot_digests(connection, lock_timeout_s=30, remaining=lambda _: 0.2)
+
+
+def test_a_table_lock_that_stays_held_is_a_retryable_error(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    with (
+        connect(fresh_db.owner, autocommit=False) as holder,
+        _autocommit(fresh_db.owner) as connection,
+    ):
+        run_sql(holder, "LOCK TABLE public.notes IN ACCESS EXCLUSIVE MODE")
+        with pytest.raises(LockConflict, match="retry the backup"):
+            snapshot_digests(connection, lock_timeout_s=0.3)
+        holder.rollback()
+        assert snapshot_digests(connection, lock_timeout_s=5).tables["notes"].rows == 2
 
 
 @pytest.mark.parametrize(
