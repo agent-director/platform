@@ -80,6 +80,23 @@ def test_run_without_pid_file_is_removed_only_when_old(tmp_path: Path) -> None:
     assert young.exists()
 
 
+def test_run_vanishing_before_stat_is_tolerated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _run_dir(tmp_path, "racy", None, age=OLD)
+    original_stat = Path.stat
+
+    def flaky_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if self == run_dir:
+            raise FileNotFoundError(self)
+        return original_stat(self)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    fixtures._remove_stale_runs(tmp_path)
+
+    assert run_dir.exists()
+
+
 def test_stray_files_in_base_directory_are_ignored(tmp_path: Path) -> None:
     stray = tmp_path / "note.txt"
     stray.write_text("keep", encoding="utf-8")

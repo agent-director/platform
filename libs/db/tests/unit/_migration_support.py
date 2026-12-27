@@ -52,6 +52,8 @@ class PgServer(Protocol):
     @property
     def client_addr(self) -> str: ...
 
+    def admin_connection(self) -> "psycopg.Connection[Any]": ...
+
 
 TEST_REVISION_TEMPLATE = '''\
 """test revision {rev_id}"""

@@ -12,6 +12,8 @@ PostgreSQL with its data under ``.cache/pytest/pg18``. The client tools
 (``bin_dir``) always come from mise.
 """
 
+import asyncio
+import contextlib
 import os
 import shutil
 import signal
@@ -35,6 +37,7 @@ _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
+_PROBE_TIMEOUT_SECONDS = 10.0
 _BIND_FAILURE_MARKERS = (
     "Address already in use",
     "address already in use",
@@ -79,6 +82,7 @@ class _Run:
     bin_dir: Path
     run_dir: Path
     data_dir: Path
+    name: str = ""
     process: "subprocess.Popen[bytes] | None" = None
     container: str | None = None
 
@@ -91,8 +95,13 @@ class PgServer:
     host: str
     port: int
     bin_dir: Path
+    name: str
     client_addr: str
     """The address the server sees for this process's connections."""
+
+    def admin_connection(self) -> "psycopg.Connection[Any]":
+        """A superuser connection to this server, not to another one on its port."""
+        return _admin_connection(self.port, self.name)
 
 
 @dataclass(frozen=True)
@@ -176,7 +185,12 @@ def _remove_stale_runs(base: Path) -> None:
                 continue
             if not _pid_alive(pid):
                 shutil.rmtree(run_dir, ignore_errors=True)
-        elif now - run_dir.stat().st_mtime > _STALE_AGE_SECONDS:
+            continue
+        try:
+            age = now - run_dir.stat().st_mtime
+        except OSError:
+            continue
+        if age > _STALE_AGE_SECONDS:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -186,16 +200,25 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _admin_connection(port: int, dbname: str = "postgres") -> "psycopg.Connection[Any]":
-    return psycopg.connect(
-        host="127.0.0.1",
-        port=port,
-        user="postgres",
-        dbname=dbname,
-        sslmode="disable",
-        autocommit=True,
-        connect_timeout=10,
+def _admin_conninfo(port: int) -> str:
+    return (
+        f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
+        " sslmode=disable connect_timeout=10"
     )
+
+
+def _admin_connection(port: int, name: str) -> "psycopg.Connection[Any]":
+    """Connect as superuser to the server called ``name``.
+
+    When a server ends, another run's server can take its port. The check is on the
+    returned connection, so no statement reaches a server that is not this run's.
+    """
+    connection = psycopg.connect(_admin_conninfo(port), autocommit=True)
+    found = connection.execute("SHOW cluster_name").fetchone()
+    if found != (name,):
+        connection.close()
+        raise RuntimeError(f"port {port} belongs to another PostgreSQL server: {found}")
+    return connection
 
 
 def _host_command(run: _Run, name: str, port: int) -> list[str]:
@@ -254,10 +277,21 @@ def _container_command(name: str, port: int) -> list[str]:
 
 def _is_ready(name: str, port: int) -> bool:
     """Whether the server called ``name``, not another one on the port, takes connections."""
+
+    async def probe() -> bool:
+        async with await psycopg.AsyncConnection.connect(
+            _admin_conninfo(port), autocommit=True
+        ) as connection:
+            found = await connection.execute("SHOW cluster_name")
+            return await found.fetchone() == (name,)
+
+    async def bounded() -> bool:
+        async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
+            return await probe()
+
     try:
-        with _admin_connection(port) as connection:
-            return connection.execute("SHOW cluster_name").fetchone() == (name,)
-    except psycopg.OperationalError:
+        return asyncio.run(bounded())
+    except (psycopg.OperationalError, TimeoutError):
         return False
 
 
@@ -266,7 +300,7 @@ def _launch(run: _Run) -> int:
     log_path = run.run_dir / "postgres.log"
     for _ in range(_START_ATTEMPTS):
         port = _free_port()
-        name = f"{_CONTAINER_PREFIX}{uuid.uuid4().hex}"
+        name = run.name = f"{_CONTAINER_PREFIX}{uuid.uuid4().hex}"
         if run.container is None:
             command = _host_command(run, name, port)
         else:
@@ -360,7 +394,7 @@ def _start_container(run: _Run) -> int:
     _remove_unstarted_containers()
     run.container = _CONTAINER_PREFIX
     port = _launch(run)
-    with _admin_connection(port) as connection:
+    with _admin_connection(port, run.name) as connection:
         row = connection.execute(
             "SELECT extract(epoch FROM clock_timestamp())::float8"
         ).fetchone()
@@ -394,6 +428,16 @@ def _start(run: _Run) -> tuple[int, str]:
         raise RuntimeError(f"{exc}\nPostgreSQL test server: {where}") from exc
 
 
+def _remove_container(name: str) -> None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["docker", "rm", "--force", name],
+            capture_output=True,
+            check=False,
+            timeout=_DOCKER_TIMEOUT_SECONDS,
+        )
+
+
 def _stop_process(run: _Run) -> None:
     process = run.process
     if process is None:
@@ -401,6 +445,10 @@ def _stop_process(run: _Run) -> None:
     if process.stdin is not None:
         process.stdin.close()
     if process.poll() is not None:
+        # A Docker client that fails between creating and starting the container
+        # leaves it behind, and nothing else would stop or remove it.
+        if run.container is not None:
+            _remove_container(run.container)
         return
     if run.container is None:
         subprocess.run(
@@ -421,12 +469,7 @@ def _stop_process(run: _Run) -> None:
         process.send_signal(signal.SIGKILL)
         process.wait()
         if run.container is not None:
-            subprocess.run(
-                ["docker", "rm", "--force", run.container],
-                capture_output=True,
-                check=False,
-                timeout=_DOCKER_TIMEOUT_SECONDS,
-            )
+            _remove_container(run.container)
             raise RuntimeError(
                 f"{run.container} did not stop when its standard input closed"
             ) from None
@@ -464,7 +507,7 @@ def pytest_configure(config: pytest.Config) -> None:
         run_dir.mkdir()
         config.stash[_RUN_STASH] = run
         port, server["where"] = _start(run)
-        with _admin_connection(port) as connection:
+        with _admin_connection(port, run.name) as connection:
             for role in _ROLES:
                 connection.execute(
                     sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role))
@@ -477,6 +520,7 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     server["host"] = "127.0.0.1"
     server["port"] = str(port)
+    server["name"] = run.name
     server["bin_dir"] = str(bin_dir)
 
 
@@ -486,17 +530,27 @@ def pytest_report_header(config: pytest.Config) -> str | None:
     return f"PostgreSQL test server: {where}" if where else None
 
 
+def _server_problem(config: pytest.Config) -> str | None:
+    """What to report about a server that fell back to the host or did not start."""
+    server: dict[str, str] = config.stash.get(_SERVER_STASH, {})
+    if "error" in server:
+        return f"PostgreSQL test server failed to start: {server['error']}"
+    where = server.get("where", "")
+    return f"PostgreSQL test server: {where}" if where.startswith(_FALLBACK) else None
+
+
 def pytest_terminal_summary(
     terminalreporter: pytest.TerminalReporter, config: pytest.Config
 ) -> None:
-    """Report a fallback at the end too, because ``-q`` hides the header."""
-    server: dict[str, str] = config.stash.get(_SERVER_STASH, {})
-    where = server.get("where", "")
-    if where.startswith(_FALLBACK):
-        terminalreporter.write_line(f"PostgreSQL test server: {where}", yellow=True)
+    """Report a problem at the end too, because ``-q`` hides the header."""
+    if problem := _server_problem(config):
+        terminalreporter.write_line(problem, yellow=True)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    problem = _server_problem(config)
+    if problem and not config.pluginmanager.hasplugin("terminalreporter"):
+        sys.stderr.write(f"{problem}\n")
     run = config.stash.get(_RUN_STASH, None)
     if run is not None and not hasattr(config, "workerinput"):
         _stop_server(run)
@@ -522,8 +576,8 @@ def pg_server(request: pytest.FixtureRequest) -> PgServer:
             "PostgreSQL test server was not started; run pytest with libs/db/tests "
             f"in its arguments after `{_INSTALL_HINT}`"
         )
-    port = int(info["port"])
-    with _admin_connection(port) as connection:
+    port, name = int(info["port"]), info["name"]
+    with _admin_connection(port, name) as connection:
         row = connection.execute(
             "SELECT current_setting('server_version_num')::int, host(inet_client_addr())"
         ).fetchone()
@@ -534,6 +588,7 @@ def pg_server(request: pytest.FixtureRequest) -> PgServer:
         host=info["host"],
         port=port,
         bin_dir=Path(info["bin_dir"]),
+        name=name,
         client_addr=client_addr,
     )
 
@@ -549,7 +604,7 @@ def pg_env(server: PgServer, database: str, user: str) -> dict[str, str]:
 
 
 def create_database(server: PgServer, name: str, owner: str = "platform") -> None:
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} OWNER {}").format(
                 sql.Identifier(name), sql.Identifier(owner)
@@ -558,7 +613,7 @@ def create_database(server: PgServer, name: str, owner: str = "platform") -> Non
 
 
 def drop_database(server: PgServer, name: str) -> None:
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
                 sql.Identifier(name)
@@ -700,7 +755,7 @@ def _clone_migrated(server: PgServer, template: str, database: str) -> None:
     """
     from agent_director_db.migrations import helpers
 
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
                 sql.Identifier(database),
@@ -754,8 +809,7 @@ def pair(
 @pytest.fixture(scope="session")
 def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    database = f"test_{worker}"
-    drop_database(pg_server, database)
+    database = f"test_{worker}_{uuid.uuid4().hex[:16]}"
     create_database(pg_server, database)
     yield DbEnv(
         database=database,
