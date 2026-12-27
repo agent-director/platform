@@ -44,10 +44,11 @@ _OBJECT_ID = re.compile(rb"[0-9a-f]{40,64}")
 
 _SETTINGS = (
     # A repository's own configuration can name programs. Of the commands used here,
-    # git starts one only for these two settings and to fetch a missing object, which
+    # git starts one only for the first two settings and to fetch a missing object, which
     # the environment below rules out.
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
+    "fetch.bundleURI=",
     # Lets git stream a large file where it can, instead of loading it.
     "core.bigFileThreshold=256k",
 )
@@ -110,7 +111,11 @@ class FileTree(Protocol):
 
 
 class BareRepoTree:
-    """The files of one commit, read from the object store of a repository."""
+    """The files of one commit, read from the object store of a repository.
+
+    git does not check that a stored directory matches its id. A fetch does, so the
+    result speaks for the commit only if the objects came through one.
+    """
 
     def __init__(self, git_dir: Path, commit: str = "HEAD") -> None:
         self._git_dir = Path(os.path.abspath(git_dir))
@@ -180,6 +185,8 @@ class DirectoryTree:
         root = self._open()
         try:
             while waiting:
+                if time.monotonic() > deadline:
+                    raise TreeGap(ScanGap.TOO_SLOW)
                 directory = waiting.pop()
                 below = _open_directory(root, directory.split("/")[:-1])
                 try:

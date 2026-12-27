@@ -230,7 +230,9 @@ def _declared(document: object) -> Iterator[str]:
             yield from _strings(value)
             if isinstance(value, dict):
                 for name, wanted in value.items():
-                    yield name
+                    if not isinstance(wanted, list):
+                        # With a list, it is the name of a group.
+                        yield name
                     # Cargo and npm can give a package another name.
                     renamed = (
                         wanted.get("package") if isinstance(wanted, dict) else wanted
@@ -240,8 +242,9 @@ def _declared(document: object) -> Iterator[str]:
 
 def _parse_toml(text: str) -> object:
     # tomllib walks from the top for each key, so many keys below one long dotted name
-    # take seconds.
-    if any(line.count(".") > _MAX_DOTS for line in text.splitlines()):
+    # take seconds. Only a line feed ends a name: splitlines() would also break at
+    # characters that TOML allows inside one.
+    if any(line.count(".") > _MAX_DOTS for line in text.split("\n")):
         raise ValueError("a name with too many parts")
     return tomllib.loads(text)
 

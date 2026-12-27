@@ -222,6 +222,7 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("package.json", '{"name": "stripe-fan", "description": "passport"}'),
         ("pyproject.toml", '[project]\nname = "cryptography-notes"'),
         ("requirements.txt", "# stripe\n-r stripe.txt\n"),
+        ("pyproject.toml", '[project.optional-dependencies]\nstripe = ["requests"]'),
     ],
 )
 def test_a_file_shows_nothing(path: str, content: str) -> None:
@@ -372,6 +373,10 @@ def test_other_encodings_are_read(encoding: str) -> None:
     [
         # Many keys below one long name.
         "["
+        + ".".join('"\u2028"' if n % 90 == 0 else "a" for n in range(990))
+        + "]\n"
+        + "".join(f"{'b.' * 19}k{n}=1\n" for n in range(5000)),
+        "["
         + "a." * 989
         + "a]\n"
         + "".join(f"{'b.' * 19}k{n}=1\n" for n in range(5000)),
@@ -386,7 +391,7 @@ def test_other_encodings_are_read(encoding: str) -> None:
         "birth_" * 40_000,
         "@" * 250_000,
     ],
-    ids=range(11),
+    ids=range(12),
 )
 def test_no_content_makes_a_rule_slow(text: str) -> None:
     started = time.monotonic()
@@ -394,7 +399,7 @@ def test_no_content_makes_a_rule_slow(text: str) -> None:
     for name in (*names, "requirements.txt"):
         rules._check_content(name, text, rules._Findings())
     rules._check_content(".gitlab-ci.yml", text, rules._Findings())
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 4
 
 
 # --- Floor --------------------------------------------------------------------------
@@ -514,6 +519,9 @@ def test_listing_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 def test_a_directory_of_directories_is_limited(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    with pytest.raises(TreeGap) as error:
+        list(DirectoryTree(tmp_path).entries(0))
+    assert error.value.reason is ScanGap.TOO_SLOW
     for name in ("a", "b", "c"):
         (tmp_path / name / name).mkdir(parents=True)
     with pytest.raises(TreeGap) as error:

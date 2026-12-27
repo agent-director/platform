@@ -112,7 +112,7 @@ mise exec -- uv run --locked director repo scan --commit v1.2.0 ~/mirrors/platfo
 
 A git checkout is scanned as it is on disk, tracked files only. A bare repository is read at `--commit`, by default `HEAD`; with `--commit`, a checkout is read from its history as well. Any other directory, also one inside a checkout, is read whole, without folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
 
-The scan runs nothing from the repository and follows no link or submodule. It reads at most 200,000 paths, the first 256 KiB of a file and 64 MiB in all, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`.
+The scan runs nothing from the repository and follows no link or submodule. It reads at most 200,000 paths, the first 256 KiB of a file and 64 MiB in all, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`. A checkout with no tracked file counts as incomplete too.
 
 The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. The scan of a git repository needs git 2.45 or later. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them.
 
