@@ -15,6 +15,9 @@ from tests.integration.policy_release import (
     scratch_release,
 )
 
+# Every change of a policy waits for its own proof.
+pytestmark = pytest.mark.timeout(600)
+
 
 @pytest.fixture
 def scratch(

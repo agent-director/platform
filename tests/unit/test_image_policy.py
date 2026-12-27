@@ -3385,16 +3385,38 @@ def test_an_owner_that_waits_for_another_reason_does_not_count(
     assert result.code == 0, result.out
 
 
-@pytest.mark.parametrize(("quota_at", "code"), [("10:00:00", 1), ("12:00:00", 0)])
+def at(clock: str) -> str:
+    return f"2026-12-27T{clock}Z"
+
+
+@pytest.mark.parametrize(
+    ("quota_time", "code"),
+    [
+        ({"lastTimestamp": at("10:59:59")}, 1),
+        ({"lastTimestamp": at("11:00:01")}, 0),
+        # The same second as the refusal, with a fraction.
+        ({"eventTime": at("11:00:00.200000"), "lastTimestamp": None}, 0),
+        ({"metadata": {"creationTimestamp": at("11:00:01")}}, 0),
+        (
+            {
+                "eventTime": at("09:00:00.000000"),
+                "series": {"count": 4, "lastObservedTime": at("11:30:00.000000")},
+            },
+            0,
+        ),
+        ({}, 1),
+        ({"lastTimestamp": "yesterday"}, 1),
+    ],
+)
 def test_only_the_newest_event_of_an_owner_counts(
-    capsys: pytest.CaptureFixture[str], quota_at: str, code: int
+    capsys: pytest.CaptureFixture[str], quota_time: dict[str, Any], code: int
 ) -> None:
     quota = {
         "message": "exceeded quota: small",
         "involvedObject": {"uid": "u1"},
-        "lastTimestamp": f"2026-12-27T{quota_at}Z",
+        **quota_time,
     }
-    refused = {**refusal(), "lastTimestamp": "2026-12-27T11:00:00Z"}
+    refused = {**refusal(), "lastTimestamp": at("11:00:00")}
     for events in ([quota, refused], [refused, quota]):
         live = Live(events=events, owners=[SHORT["ReplicaSet"]])
         assert status(capsys, live).code == code

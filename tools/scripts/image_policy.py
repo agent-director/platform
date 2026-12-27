@@ -1497,10 +1497,18 @@ def report_pods(
     report.say(f"pods in the covered namespaces: {checked}")
 
 
-def event_time(event: Manifest) -> str:
-    """When the event was last seen. The times are UTC in one format, so they sort as text."""
-    created = (event.get("metadata") or {}).get("creationTimestamp")
-    return str(event.get("lastTimestamp") or event.get("eventTime") or created or "")
+def event_time(event: Manifest) -> datetime:
+    """When the event was last seen. Which field says so depends on what recorded it."""
+    seen = (
+        (event.get("series") or {}).get("lastObservedTime")
+        or event.get("lastTimestamp")
+        or event.get("eventTime")
+        or (event.get("metadata") or {}).get("creationTimestamp")
+    )
+    try:
+        return datetime.fromisoformat(str(seen)).astimezone(UTC)
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
 
 
 def missing_pods(owner: Manifest) -> int:

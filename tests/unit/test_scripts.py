@@ -2347,6 +2347,29 @@ def test_a_make_target_checks_the_cluster_and_uses_its_kubeconfig(
     assert re.search(r"(?m)^export .*\bKUBECONFIG\b", makefile)
 
 
+def test_make_image_policy_status_accepts_kind_switches_only_on_a_kind_cluster() -> (
+    None
+):
+    result = subprocess.run(
+        ["make", "--dry-run", "image-policy-status", "CLUSTER_NAME="],
+        cwd=REPO_ROOT,
+        env={
+            **{
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL"}
+            },
+            "KUBE_CONTEXT": "other",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "image_policy.py status" in result.stdout
+    assert '--context "other"' in result.stdout
+    assert "--kind" not in result.stdout
+
+
 @pytest.mark.parametrize("port", [None, 51159])
 def test_substrate_chart_port_owns_script_and_workers_egress(
     substrate_chart_harness: ScriptHarness, port: int | None
