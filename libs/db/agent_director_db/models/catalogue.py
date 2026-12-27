@@ -65,7 +65,7 @@ from agent_director_db.models.config_schemas import (
     register_text_list_guard,
     register_text_rule,
 )
-from contracts.conditions import ConditionError, parse
+from contracts.conditions import ConditionError, parsecontracts.catalog import is_generated_key
 from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
@@ -108,11 +108,11 @@ def endpoint_check_sql(expression: str) -> str:
     )
 
 
-def _non_blank(column: str) -> CheckConstraint:
+def non_blank_check(column: str) -> CheckConstraint:
     return CheckConstraint(f"{column} ~ '{_NON_BLANK_SQL}'", name=f"{column}_non_blank")
 
 
-def _max_length(column: str, limit: int) -> CheckConstraint:
+def max_length_check(column: str, limit: int) -> CheckConstraint:
     return CheckConstraint(f"length({column}) <= {limit}", name=f"{column}_max_length")
 
 
@@ -141,7 +141,7 @@ def tool_name_checks() -> tuple[CheckConstraint, ...]:
     the same names.
     """
     return (
-        *_slug_checks("name"),
+        *slug_checks("name"),
         CheckConstraint(
             f"name <> '{_checked_pattern(BUILTIN_TOOL_SOURCE)}'",
             name="name_not_reserved",
@@ -149,7 +149,7 @@ def tool_name_checks() -> tuple[CheckConstraint, ...]:
     )
 
 
-def _slug_checks(column: str = "slug") -> tuple[CheckConstraint, CheckConstraint]:
+def slug_checks(column: str = "slug") -> tuple[CheckConstraint, CheckConstraint]:
     return (
         CheckConstraint(f"{column} ~ '{_SLUG_FORMAT_SQL}'", name=f"{column}_format"),
         CheckConstraint(not_an_id_sql(column), name=f"{column}_not_an_id"),
@@ -162,7 +162,7 @@ def _is_object(column: str) -> CheckConstraint:
     )
 
 
-def _owner_fk(column: str, target: str) -> ForeignKeyConstraint:
+def owner_fk(column: str, target: str) -> ForeignKeyConstraint:
     """``(owner_id, <column>)`` references ``<target> (owner_id, id)``."""
     return ForeignKeyConstraint(
         ["owner_id", column],
@@ -199,10 +199,10 @@ class CatalogueDefinition(
         return (
             UniqueConstraint("owner_id", "id"),
             UniqueConstraint("owner_id", "slug"),
-            *_slug_checks(),
-            _non_blank("name"),
-            _max_length("name", NAME_MAX),
-            _max_length("description", DESCRIPTION_MAX),
+            *slug_checks(),
+            non_blank_check("name"),
+            max_length_check("name", NAME_MAX),
+            max_length_check("description", DESCRIPTION_MAX),
             CheckConstraint(
                 "overrides_id IS NULL OR NOT is_global", name="override_not_global"
             ),
@@ -218,7 +218,12 @@ class CatalogueDefinition(
 
 
 class Integration(CatalogueDefinition, Base):
-    """A tool server that blocks can require, and how to reach it."""
+    """A tool server that blocks can require, and how to reach it.
+
+    ``provider`` is the outside service whose account the tool signs in with. A tool
+    without one takes no account and so no credential. It can be set once and then
+    never changes. Only a tool that runs on the platform may have one.
+    """
 
     __tablename__ = "integrations"
 
@@ -226,6 +231,7 @@ class Integration(CatalogueDefinition, Base):
     transport: Mapped[dict[str, Any]] = mapped_column(
         JSONB(none_as_null=True), nullable=False
     )
+    provider: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     @declared_attr.directive
     @classmethod
@@ -239,6 +245,11 @@ class Integration(CatalogueDefinition, Base):
             CheckConstraint(
                 endpoint_check_sql("(transport ->> 'url')"), name="transport_url"
             ),
+            *slug_checks("provider"),
+            CheckConstraint(
+                "(provider IS NULL OR kind = 'platform_mcp')",
+                name="provider_needs_platform_mcp",
+            ),
         )
 
 
@@ -250,6 +261,9 @@ class Credential(
     ``secret_name`` is the id, which is already a valid Kubernetes Secret name; it
     is generated, so it cannot be written. A credential keeps its id across export
     and import, so ``secret_name`` still names the existing Secret after a restore.
+
+    ``account_id`` is the outside account the credential signs in as. It is empty for
+    a secret that is nobody's account, such as the key of a model provider.
     """
 
     __tablename__ = "credentials"
@@ -259,6 +273,7 @@ class Credential(
     project_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     credential_type: Mapped[str] = mapped_column(Text, nullable=False)
     integration_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    account_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     secret_name: Mapped[str] = mapped_column(
         IdText, Computed("id", persisted=True), nullable=False
     )
@@ -281,15 +296,16 @@ class Credential(
             UniqueConstraint(
                 "owner_id", "project_id", "slug", postgresql_nulls_not_distinct=True
             ),
-            *_slug_checks(),
+            *slug_checks(),
             CREDENTIAL_SCOPE.check("scope", name="scope_values"),
             CREDENTIAL_TYPE.check("credential_type", name="credential_type_values"),
             CheckConstraint(
                 "((scope = 'project') = (project_id IS NOT NULL))",
                 name="scope_matches_project",
             ),
-            _owner_fk("project_id", "projects"),
-            _owner_fk("integration_id", "integrations"),
+            owner_fk("project_id", "projects"),
+            owner_fk("integration_id", "integrations"),
+            owner_fk("account_id", "outside_accounts"),
         )
 
 
@@ -342,12 +358,12 @@ class ModelDeployment(
             UniqueConstraint(
                 "logical_model_id", "position", deferrable=True, initially="DEFERRED"
             ),
-            _owner_fk("logical_model_id", "logical_models"),
-            _owner_fk("credential_id", "credentials"),
-            _non_blank("provider"),
-            _non_blank("upstream_model"),
-            _max_length("provider", NAME_MAX),
-            _max_length("upstream_model", NAME_MAX),
+            owner_fk("logical_model_id", "logical_models"),
+            owner_fk("credential_id", "credentials"),
+            non_blank_check("provider"),
+            non_blank_check("upstream_model"),
+            max_length_check("provider", NAME_MAX),
+            max_length_check("upstream_model", NAME_MAX),
             _is_object("extra_body"),
             _is_object("query_params"),
             CheckConstraint(
@@ -374,8 +390,8 @@ class InstructionProfile(CatalogueDefinition, Base):
         return (
             *mixin_table_args(cls),
             enum_check(InstructionCategory, "category", name="category_values"),
-            _non_blank("body"),
-            _max_length("body", LONG_TEXT_MAX),
+            non_blank_check("body"),
+            max_length_check("body", LONG_TEXT_MAX),
         )
 
 
@@ -393,8 +409,8 @@ class Variant(CatalogueDefinition, Base):
     ) -> tuple[SchemaItem, ...]:
         return (
             *mixin_table_args(cls),
-            _non_blank("prompt_prefix"),
-            _max_length("prompt_prefix", LONG_TEXT_MAX),
+            non_blank_check("prompt_prefix"),
+            max_length_check("prompt_prefix", LONG_TEXT_MAX),
         )
 
 
@@ -415,7 +431,7 @@ class Agent(CatalogueDefinition, Base):
     ) -> tuple[SchemaItem, ...]:
         return (
             *mixin_table_args(cls),
-            _owner_fk("logical_model_id", "logical_models"),
+            owner_fk("logical_model_id", "logical_models"),
             _is_object("default_tool_scope"),
         )
 
@@ -439,8 +455,8 @@ class AgentInstructionProfile(OwnerScoped, Base):
             UniqueConstraint(
                 "agent_id", "position", deferrable=True, initially="DEFERRED"
             ),
-            _owner_fk("agent_id", "agents"),
-            _owner_fk("instruction_profile_id", "instruction_profiles"),
+            owner_fk("agent_id", "agents"),
+            owner_fk("instruction_profile_id", "instruction_profiles"),
             Index("ix_agent_instruction_profiles_owner_id", "owner_id"),
         )
 
@@ -459,8 +475,8 @@ class AgentVariant(OwnerScoped, Base):
         cls,
     ) -> tuple[SchemaItem, ...]:
         return (
-            _owner_fk("agent_id", "agents"),
-            _owner_fk("variant_id", "variants"),
+            owner_fk("agent_id", "agents"),
+            owner_fk("variant_id", "variants"),
             Index("ix_agent_variants_owner_id", "owner_id"),
         )
 
@@ -491,8 +507,8 @@ class Block(CatalogueDefinition, Base):
         return (
             *mixin_table_args(cls),
             enum_check(BlockKind, "block_kind", name="block_kind_values"),
-            _owner_fk("agent_id", "agents"),
-            _owner_fk("override_logical_model_id", "logical_models"),
+            owner_fk("agent_id", "agents"),
+            owner_fk("override_logical_model_id", "logical_models"),
             # An llm block needs an agent (implication, written as a disjunction).
             CheckConstraint(
                 "(block_kind <> 'llm' OR agent_id IS NOT NULL)",
@@ -507,9 +523,9 @@ class Block(CatalogueDefinition, Base):
                 f"public.{COMMAND_FUNCTION}(command)", name="command_valid"
             ),
             _is_object("contract"),
-            _max_length("workspace_mode", NAME_MAX),
-            _max_length("inline_script", LONG_TEXT_MAX),
-            _max_length("override_instructions", LONG_TEXT_MAX),
+            max_length_check("workspace_mode", NAME_MAX),
+            max_length_check("inline_script", LONG_TEXT_MAX),
+            max_length_check("override_instructions", LONG_TEXT_MAX),
         )
 
 
@@ -531,8 +547,8 @@ class BlockIntegrationRequirement(OwnerScoped, Base):
         cls,
     ) -> tuple[SchemaItem, ...]:
         return (
-            _owner_fk("block_id", "blocks"),
-            _owner_fk("integration_id", "integrations"),
+            owner_fk("block_id", "blocks"),
+            owner_fk("integration_id", "integrations"),
             *tool_name_checks(),
             enum_check(IntegrationAccess, "access", name="access_values"),
             Index("ix_block_integration_requirements_owner_id", "owner_id"),
@@ -576,10 +592,10 @@ class WorkflowNode(PrefixedIdPrimaryKey, OwnerScoped, Base):
             UniqueConstraint("owner_id", "id"),
             UniqueConstraint("workflow_id", "id"),
             UniqueConstraint("workflow_id", "node_key"),
-            _owner_fk("workflow_id", "workflows"),
-            _owner_fk("block_id", "blocks"),
-            _owner_fk("child_workflow_id", "workflows"),
-            *_slug_checks("node_key"),
+            owner_fk("workflow_id", "workflows"),
+            owner_fk("block_id", "blocks"),
+            owner_fk("child_workflow_id", "workflows"),
+            *slug_checks("node_key"),
             enum_check(WorkflowNodeKind, "node_kind", name="node_kind_values"),
             CheckConstraint(
                 "((node_kind = 'block') = (block_id IS NOT NULL))"
@@ -613,7 +629,7 @@ class WorkflowEdge(PrefixedIdPrimaryKey, OwnerScoped, Base):
             UniqueConstraint(
                 "from_node_id", "position", deferrable=True, initially="DEFERRED"
             ),
-            _owner_fk("workflow_id", "workflows"),
+            owner_fk("workflow_id", "workflows"),
             ForeignKeyConstraint(
                 ["workflow_id", "from_node_id"],
                 ["workflow_nodes.workflow_id", "workflow_nodes.id"],
@@ -624,7 +640,7 @@ class WorkflowEdge(PrefixedIdPrimaryKey, OwnerScoped, Base):
                 ["workflow_nodes.workflow_id", "workflow_nodes.id"],
                 ondelete="RESTRICT",
             ),
-            _max_length("condition", CONDITION_MAX),
+            max_length_check("condition", CONDITION_MAX),
         )
 
 
@@ -658,6 +674,12 @@ for _model in (
     Workflow,
 ):
     register_slug(_model, "slug")
+register_slug(Integration, "provider")
+# The API refuses such a slug, because the list of models shows it to everyone who
+# can read the catalog. The database holds no CHECK for it.
+register_text_rule(
+    LogicalModel, "slug", "not a credential", lambda slug: not is_generated_key(slug)
+)
 register_slug(WorkflowNode, "node_key")
 register_tool_name(BlockIntegrationRequirement)
 # The bundle model refuses this slug, so a stored one could be exported and then

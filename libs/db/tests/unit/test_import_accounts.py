@@ -1,0 +1,507 @@
+"""Outside accounts and data areas in a bundle: ids, role grants, closure and locks."""
+
+import hashlib
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from _concurrency_support import Waiter, pause
+from _import_support import (
+    Signer,
+    app_engine,
+    export_signed,
+    owner_engine,
+    rewrite_rows,
+)
+from _migration_support import DbEnv, connect, run_sql, scalar
+from fixtures.seed_definitions import seed_definitions
+from pydantic import TypeAdapter
+
+from agent_director_db.ids import make_id
+from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio.grants import audit_view, role_grants_sha256
+from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
+from contracts.admin_jobs import RoleGrant
+
+ACTOR = "tests@host"
+BINDINGS = "project_integration_bindings"
+PERSONAL_BINDING = f"{BINDINGS}:alice/alpha/gh-personal"
+Edit = Callable[[list[Any]], None]
+
+
+def _load(bundle: Path, kind: str) -> list[Any]:
+    rows = yaml.safe_load((bundle / f"{kind}.yaml").read_bytes())
+    assert isinstance(rows, list)
+    return rows
+
+
+def _slugs(bundle: Path, kind: str) -> list[str]:
+    return sorted(row["slug"] for row in _load(bundle, kind))
+
+
+def _run(target: DbEnv, bundle: Path, signer: Signer, **options: Any) -> ImportReport:
+    return import_bundle(
+        app_engine(target), bundle, actor=ACTOR, trusted_keys=signer.trusted, **options
+    )
+
+
+def _apply(target: DbEnv, bundle: Path, signer: Signer, **options: Any) -> ImportReport:
+    return _run(target, bundle, signer, apply=True, allow_role_grants=True, **options)
+
+
+def _whole(source: DbEnv, tmp_path: Path) -> tuple[Path, Signer]:
+    seed_definitions(owner_engine(source.owner), 1)
+    signer = Signer(tmp_path)
+    return export_signed(app_engine(source), signer, tmp_path / "whole"), signer
+
+
+def _merge_bundle(
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path, kind: str, edit: Edit
+) -> tuple[Path, Signer, DbEnv]:
+    """A bundle of one kind for a target that holds the seed but no tool binding."""
+    source, target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, f"DELETE FROM {BINDINGS}")
+    signer = Signer(tmp_path)
+    bundle = export_signed(app_engine(source), signer, tmp_path / "b", kinds=[kind])
+    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
+    return bundle, signer, target
+
+
+def _only_personal(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["name"] == "gh-personal"]
+
+
+def _areas_of(project: str, *areas: str) -> Edit:
+    def edit(rows: list[Any]) -> None:
+        rows[:] = [{**rows[0], "project": project, "area": area} for area in areas]
+
+    return edit
+
+
+def _account_grants(report: ImportReport) -> list[Any]:
+    return [entry for entry in report.role_grants if entry["scope"] == "account"]
+
+
+def _account_id(env: DbEnv, slug: str) -> str:
+    return str(
+        scalar(env.owner, f"SELECT id FROM outside_accounts WHERE slug = '{slug}'")
+    )
+
+
+def _sha256(value: object) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+# --- Ids -----------------------------------------------------------------------------
+
+
+def test_an_account_keeps_its_id_and_an_area_gets_a_new_one(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    _apply(target, bundle, signer)
+
+    def ids(env: DbEnv, table: str) -> set[str]:
+        with connect(env.owner) as connection:
+            return {
+                row[0]
+                for row in run_sql(connection, f"SELECT id FROM {table}").fetchall()
+            }
+
+    assert len(ids(source, "outside_accounts")) == 3
+    assert ids(target, "outside_accounts") == ids(source, "outside_accounts")
+    assert len(ids(target, "data_areas")) == 2
+    assert ids(target, "data_areas").isdisjoint(ids(source, "data_areas"))
+
+
+def test_an_account_without_its_id_is_refused(pair: Any, tmp_path: Path) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    rewrite_rows(
+        bundle, signer, "outside_accounts.yaml", lambda rows: rows[0].pop("id")
+    )
+    with pytest.raises(ImportRejected) as error:
+        _run(target, bundle, signer)
+    assert str(error.value) == "outside_accounts[0]: id is required"
+
+
+# --- Role grants -----------------------------------------------------------------------
+
+
+def test_the_grants_show_who_a_tool_acts_as(pair: Any, tmp_path: Path) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    report = _run(target, bundle, signer)
+    bot = {
+        "id": _account_id(source, "gh-bot"),
+        "slug": "gh-bot",
+        "provider": "github",
+        "kind": "bot",
+        "represents": None,
+        "area": "work",
+    }
+    bob = {
+        "id": _account_id(source, "gh-bob"),
+        "slug": "gh-bob",
+        "provider": "github",
+        "kind": "person",
+        "represents": "bob",
+        "area": "personal",
+    }
+
+    entries = {
+        (entry["credential_ref"], entry["used_by"]): entry
+        for entry in report.role_grants
+        if entry["scope"] == "credential"
+    }
+    # The credential itself, one that is nobody's account, and a use of the first.
+    assert entries["alice/gh-token", None]["target"] == {"account": bot}
+    assert entries["alice/model-key", None]["target"] is None
+    used = entries["alice/gh-token", f"{BINDINGS}:alice/alpha/gh-http"]["target"]
+    assert used is not None
+    assert used["account"] == bot
+
+    # A binding of an account that has no credential yet, and the mixed project once.
+    # ``beta`` has one area, and ``omega`` binds a tool without an account.
+    binding, mixed = sorted(
+        _account_grants(report), key=lambda entry: entry["used_by"] is None
+    )
+    unset = dict.fromkeys(binding)
+    assert binding == {
+        **unset,
+        "scope": "account",
+        "login": "bob",
+        "break_glass": False,
+        "used_by": PERSONAL_BINDING,
+        "target": {
+            "integration": "gh-http",
+            "transport": {
+                "kind": "http",
+                "url": "https://mcp.example.com/gh",
+                "command": None,
+                "query_params": {"z": "1", "a": "2"},
+            },
+            "config": {"settings": {}},
+            "access": "read",
+            "account": bob,
+        },
+    }
+    assert mixed == {
+        **unset,
+        "scope": "account",
+        "break_glass": False,
+        "project_owner": "alice",
+        "project_slug": "alpha",
+        "target": {"areas": ["personal", "work"]},
+    }
+
+    # The API returns the list, and a client computes the hash from what it gets.
+    read = TypeAdapter(list[RoleGrant]).validate_python(report.role_grants)
+    sent = [json.loads(entry.model_dump_json()) for entry in read]
+    assert role_grants_sha256(sent) == report.role_grants_sha256
+
+
+def test_the_account_of_a_credential_that_nothing_uses_is_part_of_the_hash(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    before = _run(target, bundle, signer).role_grants_sha256
+
+    def edit(rows: list[Any]) -> None:
+        (row,) = [row for row in rows if row["slug"] == "login-client"]
+        row["account"] = "gh-bob"
+
+    rewrite_rows(bundle, signer, "credentials.yaml", edit)
+    assert _run(target, bundle, signer).role_grants_sha256 != before
+
+
+def test_binding_an_existing_account_without_a_credential_needs_the_flag(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, _only_personal)
+    report = _run(target, bundle, signer, merge=True)
+    (entry,) = report.role_grants
+    assert (entry["scope"], entry["login"]) == ("account", "bob")
+    assert entry["used_by"] == PERSONAL_BINDING
+    with pytest.raises(ImportRejected) as error:
+        _run(target, bundle, signer, merge=True, apply=True)
+    assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
+    assert scalar(target.owner, f"SELECT count(*) FROM {BINDINGS}") == 0
+    assert _apply(target, bundle, signer, merge=True).applied is True
+
+
+def test_a_second_area_for_an_existing_project_is_one_grant(
+    pair: Any, tmp_path: Path
+) -> None:
+    # ``beta`` has ``personal`` already.
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, "project_areas", _areas_of("beta", "work")
+    )
+    (entry,) = _run(target, bundle, signer, merge=True).role_grants
+    assert (entry["project_owner"], entry["project_slug"]) == ("alice", "beta")
+    assert entry["target"] == {"areas": ["personal", "work"]}
+
+
+def test_two_new_areas_are_one_grant_and_a_first_one_is_none(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, "project_areas", _areas_of("omega", "work")
+    )
+    assert _run(target, bundle, signer, merge=True).role_grants == []
+
+    def both(rows: list[Any]) -> None:
+        rows.append({**rows[0], "area": "personal"})
+
+    rewrite_rows(bundle, signer, "project_areas.yaml", both)
+    (entry,) = _run(target, bundle, signer, merge=True).role_grants
+    assert entry["target"] == {"areas": ["personal", "work"]}
+
+
+def test_a_bundle_cannot_name_an_account_of_another_owner(
+    pair: Any, tmp_path: Path
+) -> None:
+    def steal(rows: list[Any]) -> None:
+        _only_personal(rows)
+        rows[0].update(owner="bob", project="gamma", integration="gh-http")
+
+    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, steal)
+    with connect(target.owner) as connection:
+        # The tool resolves, so only the account can be the reason.
+        run_sql(
+            connection,
+            "INSERT INTO integrations (id, owner_id, slug, name, kind, transport,"
+            " provider) SELECT %s, u.id, i.slug, i.name, i.kind, i.transport, i.provider"
+            " FROM integrations AS i, users AS u"
+            " WHERE i.slug = 'gh-http' AND u.login = 'bob'",
+            (make_id("integ"),),
+        )
+    with pytest.raises(ImportRejected) as error:
+        _run(target, bundle, signer, merge=True)
+    assert str(error.value) == f"{BINDINGS}[0]: unresolved reference account"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE outside_accounts SET slug = 'other' WHERE slug = 'gh-bob'",
+        "UPDATE data_areas SET slug = 'other' WHERE slug = 'personal'",
+        "UPDATE users SET login = 'robert' WHERE login = 'bob'",
+    ],
+)
+def test_a_rename_after_the_dry_run_is_refused_by_the_apply(
+    change: str, pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, f"DELETE FROM {BINDINGS}")
+        run_sql(
+            connection, "UPDATE outside_accounts SET slug = 'gh' WHERE slug = 'gh-bob'"
+        )
+    signer = Signer(tmp_path)
+    bundle = export_signed(app_engine(source), signer, tmp_path / "b", kinds=[BINDINGS])
+
+    def edit(rows: list[Any]) -> None:
+        _only_personal(rows)
+        rows[0]["account"] = "gh"
+
+    rewrite_rows(bundle, signer, f"{BINDINGS}.yaml", edit)
+    seen = _run(target, bundle, signer, merge=True).role_grants_sha256
+    with connect(target.owner) as connection:
+        if "outside_accounts" in change:
+            # The bundle finds the account by its slug, so another one takes it over.
+            run_sql(
+                connection, "UPDATE outside_accounts SET slug = 'old' WHERE slug = 'gh'"
+            )
+            run_sql(
+                connection,
+                "INSERT INTO outside_accounts (id, owner_id, slug, name, provider, kind,"
+                " area_id) SELECT %s, owner_id, 'gh', 'Other', 'github', 'bot', area_id"
+                " FROM outside_accounts WHERE slug = 'old'",
+                (make_id("acct"),),
+            )
+        else:
+            run_sql(connection, change)
+    with pytest.raises(ImportRejected, match="the grant list changed"):
+        run_import(
+            app_engine(target),
+            bundle,
+            apply=True,
+            merge=True,
+            allow_role_grants=True,
+            role_grants_sha256=seen,
+            actor=ACTOR,
+            trusted_keys=signer.trusted,
+        )
+
+
+def test_the_audit_row_keeps_only_the_id_of_an_account(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    report = _apply(target, bundle, signer)
+    details = scalar(
+        target.owner,
+        "SELECT a.details FROM audit_events a JOIN users u ON u.id = a.owner_id"
+        " WHERE a.event_type = 'db.import' AND u.login = 'alice'",
+    )
+    kept = [entry for entry in details["role_grants"] if entry["scope"] == "account"]
+    assert kept == audit_view(_account_grants(report))
+    binding, mixed = sorted(kept, key=lambda entry: entry["used_by"] is None)
+    account = binding["target"]["account"]
+    assert binding["login"] == "bob"
+    assert account["id"] == _account_id(target, "gh-bob")
+    assert account["represents_sha256"] == _sha256("bob")
+    assert set(account) == {
+        "id",
+        "slug_sha256",
+        "provider_sha256",
+        "kind_sha256",
+        "represents_sha256",
+        "area_sha256",
+    }
+    assert mixed["target"] == {"areas_sha256": _sha256(["personal", "work"])}
+    assert mixed["project_slug"] == "alpha"
+
+
+# --- A project export ---------------------------------------------------------------------
+
+
+def test_a_project_export_holds_its_areas_and_only_their_accounts(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = seed_definitions(owner_engine(source.owner), 1)
+    with connect(source.owner) as connection:
+        # Its area is one of alpha's, but nothing in alpha uses it.
+        run_sql(
+            connection,
+            "INSERT INTO outside_accounts (id, owner_id, slug, name, provider, kind,"
+            " area_id) VALUES (%s, %s, 'unused', 'Unused', 'github', 'bot', %s)",
+            (make_id("acct"), info.users["alice"], info.areas["work"]),
+        )
+        # Bob is a member of alpha; the user an account represents need not be one.
+        run_sql(connection, "DELETE FROM project_members")
+    signer = Signer(tmp_path)
+
+    alpha = export_signed(app_engine(source), signer, tmp_path / "a", project="alpha")
+    assert _slugs(alpha, "data_areas") == ["personal", "work"]
+    assert _slugs(alpha, "outside_accounts") == ["gh-bob", "gh-bot", "sheets-robot"]
+    assert sorted(row["login"] for row in _load(alpha, "users")) == [
+        "alice",
+        "bob",
+        "carol",
+    ]
+    assert {row["platform_role"] for row in _load(alpha, "users")} == {"viewer"}
+    assert {row["project"] for row in _load(alpha, "project_areas")} == {"alpha"}
+    assert _apply(target, alpha, signer).applied is True
+
+    beta = export_signed(app_engine(source), signer, tmp_path / "b", project="beta")
+    assert _slugs(beta, "data_areas") == ["personal"]
+    assert _slugs(beta, "outside_accounts") == []
+
+
+# --- What an apply locks -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("statement", "waits"),
+    [
+        ("UPDATE outside_accounts SET slug = 'renamed' WHERE slug = 'gh-bob'", True),
+        # The lock of a non-key update, which the new foreign key alone lets through.
+        (
+            "SELECT 1 FROM outside_accounts WHERE slug = 'gh-bob' FOR NO KEY UPDATE",
+            True,
+        ),
+        ("UPDATE data_areas SET slug = 'renamed' WHERE slug = 'personal'", True),
+        ("UPDATE integrations SET name = 'renamed' WHERE slug = 'gh-http'", True),
+        ("UPDATE users SET login = 'renamed' WHERE login = 'bob'", True),
+        # What the represented user does meanwhile, and what the import does not use.
+        (
+            (
+                "INSERT INTO audit_events (id, owner_id, event_type, actor_kind,"
+                " actor_user_id, surface, details)"
+                " SELECT 'audit-' || repeat('a', 24), id, 'tests.note', 'human', id, 'api',"
+                " '{}'::jsonb FROM users WHERE login = 'bob'"
+            ),
+            False,
+        ),
+        ("UPDATE outside_accounts SET slug = 'renamed' WHERE slug = 'gh-bot'", False),
+    ],
+)
+def test_what_an_account_grant_shows_is_locked_until_the_commit(
+    statement: str, waits: bool, pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, _only_personal)
+    waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
+    _apply(
+        target,
+        bundle,
+        signer,
+        merge=True,
+        before_commit=pause(waiter, expect_block=waits),
+    )
+    waiter.join()
+    assert waiter.blocked is waits
+    assert waiter.error is None
+
+
+def test_an_area_added_by_another_session_waits_for_the_import(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, "project_areas", _areas_of("omega", "work")
+    )
+    waiter = Waiter(
+        target.owner,
+        lambda other: run_sql(
+            other,
+            "INSERT INTO project_areas (owner_id, project_id, area_id)"
+            " SELECT p.owner_id, p.id, a.id FROM projects AS p, data_areas AS a"
+            " WHERE p.slug = 'omega' AND a.slug = 'personal'",
+        ),
+    )
+    # The import saw one area, which is no grant.
+    report = _run(
+        target, bundle, signer, merge=True, apply=True, before_commit=pause(waiter)
+    )
+    waiter.join()
+    assert report.role_grants == []
+    assert waiter.blocked is True
+    assert waiter.error is None
+
+
+def test_binding_an_override_does_not_deadlock_with_an_import_that_adds_an_area(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, "project_areas", _areas_of("beta", "work")
+    )
+    waiter = Waiter(
+        target.owner,
+        lambda other: run_sql(
+            other,
+            f"INSERT INTO {BINDINGS} (id, owner_id, project_id, name, integration_id)"
+            " SELECT %s, p.owner_id, p.id, 'custom', i.id"
+            " FROM projects AS p, integrations AS i"
+            " WHERE p.slug = 'beta' AND i.slug = 'custom-tool'",
+            (make_id("binding"),),
+        ),
+    )
+    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
+    waiter.join()
+    assert report.applied is True
+    assert waiter.blocked is True
+    assert waiter.error is None

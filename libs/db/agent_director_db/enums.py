@@ -74,6 +74,7 @@ def enum_check(enum: type[Enum], column: str, *, name: str) -> CheckConstraint:
 # The catalogue enums belong to ``contracts.enums``; they are re-exported so the
 # models and the import schemas share one definition.
 __all__ = [
+    "ACCOUNT_KIND",
     "ACTOR_KIND",
     "APPROVAL_ACTION",
     "APPROVER_KIND",
@@ -109,6 +110,7 @@ __all__ = [
     "USER_IDENTITY_SURFACE",
     "VERIFICATION_ORACLE",
     "WORKFLOW_PROFILE",
+    "AccountKind",
     "ActorKind",
     "ApprovalAction",
     "ApproverKind",
@@ -170,6 +172,8 @@ CREDENTIAL_TYPE = TextEnum(
     "CredentialType",
     ["github_app", "api_token", "ssh_key", "oauth_client", "generic"],
 )
+# Who an agent is in an outside service.
+ACCOUNT_KIND = TextEnum("AccountKind", ["person", "bot", "service_account"])
 
 UserIdentitySurface = USER_IDENTITY_SURFACE.enum
 ProjectState = PROJECT_STATE.enum
@@ -178,6 +182,7 @@ ProjectRole = PROJECT_ROLE.enum
 PlatformRole = PLATFORM_ROLE.enum
 CredentialScope = CREDENTIAL_SCOPE.enum
 CredentialType = CREDENTIAL_TYPE.enum
+AccountKind = ACCOUNT_KIND.enum
 
 # The specification ladder enums are local to libs/db.
 TASK_ORIGIN = TextEnum(

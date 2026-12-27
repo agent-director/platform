@@ -65,6 +65,8 @@ EXPECTED_TABLE_PREFIXES = {
     "repo_bindings": "repo",
     "integrations": "integ",
     "credentials": "cred",
+    "data_areas": "area",
+    "outside_accounts": "acct",
     "logical_models": "model",
     "model_deployments": "deploy",
     "instruction_profiles": "profile",

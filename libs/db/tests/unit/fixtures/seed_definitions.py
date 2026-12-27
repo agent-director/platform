@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from agent_director_db import enums
 from agent_director_db.base import Base
+from agent_director_db.models.accounts import DataArea, OutsideAccount
 from agent_director_db.models.bindings import (
     BINDING_ENTITIES,
     default_binding_name,
@@ -49,6 +50,7 @@ from agent_director_db.models.catalogue import (
 )
 from agent_director_db.models.identity import (
     Project,
+    ProjectArea,
     ProjectMember,
     RepoBinding,
     User,
@@ -78,6 +80,8 @@ class SeedInfo:
     credentials: dict[str, str]
     projects: dict[str, str]
     definitions: dict[str, str]
+    areas: dict[str, str]
+    accounts: dict[str, str]
 
 
 def _sha(text: str) -> str:
@@ -104,7 +108,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
     """Insert the dataset into the database ``engine`` is connected to as its owner."""
     order = random.Random(order_seed)
     now = datetime.now(UTC)
-    info = SeedInfo({}, {}, {}, {})
+    info = SeedInfo({}, {}, {}, {}, {}, {})
 
     with Session(engine, expire_on_commit=False) as session:
 
@@ -180,6 +184,43 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             ]
         )
 
+        areas = {
+            "work": DataArea(owner_id=owner, slug="work", name="Work ☕"),
+            "personal": DataArea(owner_id=owner, slug="personal", name="Personal"),
+        }
+        add(list(areas.values()))
+        named(areas, info.areas)
+        accounts = {
+            "gh-bot": OutsideAccount(
+                owner_id=owner,
+                slug="gh-bot",
+                name="GitHub bot",
+                provider="github",
+                kind="bot",
+                area_id=areas["work"].id,
+            ),
+            # It belongs to a member, not to the owner of the row.
+            "gh-bob": OutsideAccount(
+                owner_id=owner,
+                slug="gh-bob",
+                name="Bob on GitHub",
+                provider="github",
+                kind="person",
+                represents_user_id=users["bob"].id,
+                area_id=areas["personal"].id,
+            ),
+            "sheets-robot": OutsideAccount(
+                owner_id=owner,
+                slug="sheets-robot",
+                name="Sheets robot",
+                provider="google",
+                kind="service_account",
+                area_id=areas["work"].id,
+            ),
+        }
+        add(list(accounts.values()))
+        named(accounts, info.accounts)
+
         projects = {
             "alpha": Project(
                 owner_id=owner,
@@ -220,6 +261,17 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
         named(projects, info.projects)
         alpha, beta = projects["alpha"].id, projects["beta"].id
 
+        # ``alpha`` is a mixed project.
+        add(
+            [
+                ProjectArea(owner_id=owner, project_id=project, area_id=areas[area].id)
+                for project, area in (
+                    (alpha, "work"),
+                    (alpha, "personal"),
+                    (beta, "personal"),
+                )
+            ]
+        )
         add(
             [
                 ProjectMember(
@@ -286,6 +338,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 name="GitHub over HTTPS",
                 description="Reads\r\nissues  ",
                 kind="platform_mcp",
+                provider="github",
                 transport={
                     "kind": "http",
                     "url": "https://mcp.example.com/gh",
@@ -302,6 +355,14 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     "command": ["python", "-m", "tool", "on"],
                     "image": "ghcr.io/example/local-tool",
                 },
+            ),
+            "sheets-stdio": Integration(
+                owner_id=owner,
+                slug="sheets-stdio",
+                name="Sheets",
+                kind="platform_mcp",
+                provider="google",
+                transport={"kind": "stdio", "command": ["sheets-server"]},
             ),
             "shared-tool": Integration(
                 owner_id=owner,
@@ -323,6 +384,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 scope="global",
                 credential_type="api_token",
                 integration_id=integrations["gh-http"].id,
+                account_id=accounts["gh-bot"].id,
             ),
             "project": Credential(
                 owner_id=owner,
@@ -330,6 +392,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 slug="gh-token",
                 scope="project",
                 credential_type="github_app",
+                account_id=accounts["sheets-robot"].id,
                 rotated_at=now - timedelta(days=1),
             ),
             "model": Credential(
@@ -864,6 +927,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             setattr(row, entity_column(cls.__tablename__), subjects[entity].id)
             if entity == "integrations":
                 row.name = default_binding_name(integrations["gh-http"].slug)
+                row.account_id = accounts["gh-bot"].id
                 row.credential_id = credentials["global"].id
                 row.config = {
                     "settings": {"zeta": "z", "alpha": ["a", "b"], "on": True}
@@ -880,16 +944,26 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             if entity == "integrations":
                 other.name = default_binding_name(subject.slug)
             binding_rows.append(other)
-        # The second integration binding uses the project credential of the same slug.
-        second = binding_classes["integrations"](
+        # A tool in the sandbox takes no account and no credential.
+        local = binding_classes["integrations"](
             owner_id=owner,
             project_id=alpha,
             auto_created=False,
         )
-        second.name = default_binding_name(integrations["local-stdio"].slug)
-        second.integration_id = integrations["local-stdio"].id
-        second.credential_id = credentials["project"].id
-        binding_rows.append(second)
+        local.name = default_binding_name(integrations["local-stdio"].slug)
+        local.integration_id = integrations["local-stdio"].id
+        binding_rows.append(local)
+        # This binding uses the project credential of the same slug as the global one.
+        sheets = binding_classes["integrations"](
+            owner_id=owner,
+            project_id=alpha,
+            auto_created=False,
+        )
+        sheets.name = default_binding_name(integrations["sheets-stdio"].slug)
+        sheets.integration_id = integrations["sheets-stdio"].id
+        sheets.account_id = accounts["sheets-robot"].id
+        sheets.credential_id = credentials["project"].id
+        binding_rows.append(sheets)
         # One integration bound twice in a project, under two names.
         tracker = binding_classes["integrations"](
             owner_id=owner,
@@ -899,8 +973,19 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
         tracker.name = "a-tracker"
         tracker.access = "change"
         tracker.integration_id = integrations["gh-http"].id
+        tracker.account_id = accounts["gh-bot"].id
         tracker.credential_id = credentials["global"].id
         binding_rows.append(tracker)
+        # A second account of that integration, of another area and not yet connected.
+        personal = binding_classes["integrations"](
+            owner_id=owner,
+            project_id=alpha,
+            auto_created=False,
+        )
+        personal.name = "gh-personal"
+        personal.integration_id = integrations["gh-http"].id
+        personal.account_id = accounts["gh-bob"].id
+        binding_rows.append(personal)
         add(binding_rows)
 
         profile = ProjectRiskProfile(

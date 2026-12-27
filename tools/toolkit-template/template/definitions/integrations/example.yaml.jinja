@@ -24,6 +24,11 @@ description: Echo tool and about resource served by this toolkit.
 # platform_mcp (on the platform).
 kind: sandbox_mcp
 
+# Optional, and only for platform_mcp. The outside service whose account the tool
+# signs in with: 1 to 63 lowercase letters, digits and hyphens. Leave it out for a
+# tool that needs no account. Once the platform has stored it, it cannot change.
+#provider: github
+
 transport:
   # How a client reaches the server. A stdio transport starts `command` and speaks
   # MCP over its stdin and stdout. An http transport connects to `url`.

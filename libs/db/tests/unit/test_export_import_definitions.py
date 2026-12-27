@@ -250,7 +250,7 @@ def test_the_export_does_not_depend_on_physical_row_order(
         export_definitions(app_engine(two), tmp_path / "b")
         a, b = read_tree(tmp_path / "a"), read_tree(tmp_path / "b")
         for name in a:
-            if name in {"manifest.yaml", "credentials.yaml"}:
+            if name in {"manifest.yaml", "credentials.yaml", "outside_accounts.yaml"}:
                 continue
             # created_at / updated_at differ between two seedings; compare the rest
             assert re.sub(rb'_at: "[^"]*"', b"", a[name]) == re.sub(
@@ -398,6 +398,7 @@ def test_no_secret_shaped_text_reaches_a_bundle(pair: Any, tmp_path: Path) -> No
             "scope",
             "credential_type",
             "integration",
+            "account",
             "rotated_at",
             "revoked_at",
             "created_at",
@@ -603,7 +604,7 @@ def test_two_tool_bindings_of_a_project_cannot_share_a_name(
     with pytest.raises(ImportRejected) as error:
         _dry(pair[1], bundle, signer)
     assert _message(error) == (
-        "project_integration_bindings[2]: the natural key repeats an earlier row"
+        "project_integration_bindings[3]: the natural key repeats an earlier row"
     )
 
 

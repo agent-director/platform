@@ -39,6 +39,8 @@ requires:
   logical_models: [platform-default]
 ```
 
+An integration whose tool signs in to an outside service names that service in `provider`. Only a `platform_mcp` integration may do so, because the sandbox never holds a credential. The project's owner chooses the account; a toolkit never names one.
+
 The platform resolves declared references against its catalogue when the toolkit is ingested. A reference that is neither defined in the toolkit nor declared is an error.
 
 An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. No such tool exists yet, and the validator does not report an unknown one. The slug `platform` is reserved, so no integration may use it and no block may require it.

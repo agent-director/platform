@@ -3,18 +3,20 @@
 An import is insert-only, so a grant is any row it would add that gives someone
 access they did not have: a privileged or break-glass user, a project admin, a
 login attached to a person who already exists (or a verified one on a privileged
-new user, or a break-glass one), and every row that adds or uses a credential
+new user, or a break-glass one), every row that adds or uses a credential
 (the credential itself, each model deployment or integration binding that sends it
-somewhere, and each binding of a model with such a deployment to a project). Applying a bundle with any grant needs an explicit flag, and
-the CLI also needs the SHA-256 of the grant list, so a signature alone never
-grants access.
+somewhere, and each binding of a model with such a deployment to a project), every
+binding of an outside account, with or without a credential, and every project that
+gets an area and then has more than one. Applying a bundle with any grant needs an
+explicit flag, and the CLI also needs the SHA-256 of the grant list, so a signature
+alone never grants access.
 
 Every entry has the same 14 keys, ``null`` where a key does not apply, and the
 list is sorted by each entry's own serialization. The hash covers the grant
 definition, the user's role and memberships after the import, and the target of a
 credential (the deployment's endpoint and ``extra_body``, the binding's
-integration, its transport, ``config`` and ``access``), so a change to any of them
-between a dry run and the apply changes the hash.
+integration, its transport, ``config``, ``access`` and account), so a change to any
+of them between a dry run and the apply changes the hash.
 """
 
 import hashlib
@@ -45,7 +47,8 @@ class RoleGrantEntry(TypedDict):
     ``target`` holds a credential grant's endpoint for a deployment (``provider``,
     ``upstream_model``, ``api_base``, ``query_params``, ``extra_body``) or, for an
     integration binding, the ``integration``'s slug and ``transport`` and the
-    binding's ``config`` and ``access``.
+    binding's ``config``, ``access`` and ``account``. A credential's own entry has
+    its ``account``, if any, and the entry of a mixed project its ``areas``.
     """
 
     scope: str
@@ -122,6 +125,7 @@ class _World:
     inserted_users: dict[str, dict[str, Any]] = field(default_factory=dict)
     memberships: dict[str, set[str]] = field(default_factory=dict)
     admin_of: dict[str, bool] = field(default_factory=dict)
+    accounts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def rows(self, kind: str) -> list[PlannedRow]:
         return [
@@ -155,7 +159,33 @@ def _world(
         owner, project, user = row.key
         memberships[str(user)].add(f"{owner}/{project}:{row.values['role']}")
     world.memberships = dict(memberships)
+    world.accounts = _account_views(plan, target)
     return world
+
+
+def _account_views(plan: Plan, target: Snapshot) -> dict[str, dict[str, Any]]:
+    """What a grant shows of each outside account of the target or the bundle, by id."""
+    views: dict[str, dict[str, Any]] = {}
+    for row in target.table("outside_accounts"):
+        user = row["represents_user_id"]
+        views[row["id"]] = {
+            "id": row["id"],
+            "slug": row["slug"],
+            "provider": row["provider"],
+            "kind": row["kind"],
+            "represents": target.row("users", user)["login"] if user else None,
+            "area": target.row("data_areas", row["area_id"])["slug"],
+        }
+    for planned in plan.rows.get("outside_accounts", []):
+        fields = planned.model.model_dump()
+        views[planned.id] = {
+            "id": planned.id,
+            **{
+                name: fields[name]
+                for name in ("slug", "provider", "kind", "represents", "area")
+            },
+        }
+    return views
 
 
 def _credential_names(world: _World) -> dict[str, tuple[str, str]]:
@@ -191,19 +221,20 @@ def _integration_of(world: _World, integration_id: str) -> Mapping[str, Any]:
 
 
 @dataclass(frozen=True)
-class _CredentialUse:
-    """One inserted row that sends a credential somewhere.
+class _Use:
+    """One inserted row that sends a credential somewhere or uses an account.
 
     The grant entry and the rows to lock are both built from these, so a kind
-    that is granted is also locked. The row, the credential and the integration
-    have one owner (composite foreign keys).
+    that is granted is also locked. The row, the credential, the account and the
+    integration have one owner (composite foreign keys).
     """
 
     owner: str
-    credential_id: str
+    credential_id: str | None
     used_by: str
     target: dict[str, Any]
     integration_id: str | None = None
+    account_id: str | None = None
 
 
 def _planned_deployments(row: PlannedRow) -> list[dict[str, Any]]:
@@ -221,12 +252,12 @@ def _deployments_of(world: _World, model_id: str) -> list[dict[str, Any]]:
 
 def _uses_of_deployments(
     owner: object, used_by: str, deployments: Sequence[Mapping[str, Any]]
-) -> Iterator[_CredentialUse]:
+) -> Iterator[_Use]:
     """One use for each deployment that has a credential; ``used_by`` gets its index."""
     for index, deployment in enumerate(deployments):
         if deployment["credential_id"] is None:
             continue
-        yield _CredentialUse(
+        yield _Use(
             str(owner),
             deployment["credential_id"],
             f"{used_by}/{index}",
@@ -240,7 +271,7 @@ def _uses_of_deployments(
         )
 
 
-def _deployment_uses(world: _World) -> Iterator[_CredentialUse]:
+def _deployment_uses(world: _World) -> Iterator[_Use]:
     for row in world.rows("logical_models"):
         owner, slug = row.key
         yield from _uses_of_deployments(
@@ -248,7 +279,7 @@ def _deployment_uses(world: _World) -> Iterator[_CredentialUse]:
         )
 
 
-def _model_binding_uses(world: _World) -> Iterator[_CredentialUse]:
+def _model_binding_uses(world: _World) -> Iterator[_Use]:
     """A model bound to a project lets the project use its deployments' credentials."""
     for row in world.rows("project_logical_model_bindings"):
         owner, project, model = row.key
@@ -259,15 +290,16 @@ def _model_binding_uses(world: _World) -> Iterator[_CredentialUse]:
         )
 
 
-def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
+def _binding_uses(world: _World) -> Iterator[_Use]:
     for row in world.rows("project_integration_bindings"):
         owner, project, name = row.key
-        if row.values["credential_id"] is None:
+        credential, account = row.values["credential_id"], row.values["account_id"]
+        if credential is None and account is None:
             continue
         integration = _integration_of(world, row.values["integration_id"])
-        yield _CredentialUse(
+        yield _Use(
             str(owner),
-            row.values["credential_id"],
+            credential,
             f"project_integration_bindings:{owner}/{project}/{name}",
             {
                 # The binding's name is free text: only this says which tool it is.
@@ -275,8 +307,10 @@ def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
                 "transport": integration["transport"],
                 "config": row.values["config"],
                 "access": row.values["access"],
+                "account": None if account is None else world.accounts[account],
             },
             row.values["integration_id"],
+            account,
         )
 
 
@@ -286,7 +320,25 @@ def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
 _USE_EXTRACTORS: Final = (_deployment_uses, _binding_uses, _model_binding_uses)
 
 
-def _credential_uses(world: _World) -> Iterator[_CredentialUse]:
+def _mixed_projects(world: _World) -> Iterator[tuple[str, str, list[str]]]:
+    """Each project that gets an area and then has several: owner, slug, all areas."""
+    areas: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for row in world.target.table("project_areas"):
+        project = world.target.row("projects", row["project_id"])
+        owner = world.target.row("users", project["owner_id"])["login"]
+        area = world.target.row("data_areas", row["area_id"])["slug"]
+        areas[owner, project["slug"]].add(area)
+    changed: set[tuple[str, str]] = set()
+    for row in world.rows("project_areas"):
+        owner, project, area = (str(part) for part in row.key)
+        areas[owner, project].add(area)
+        changed.add((owner, project))
+    for owner, project in sorted(changed):
+        if len(areas[owner, project]) > 1:
+            yield owner, project, sorted(areas[owner, project])
+
+
+def _uses(world: _World) -> Iterator[_Use]:
     for extract in _USE_EXTRACTORS:
         yield from extract(world)
 
@@ -396,6 +448,7 @@ def _owned_grants(
     names = _credential_names(world)
     for row in world.rows("credentials"):
         owner, project, slug = row.key
+        account = row.values["account_id"]
         entries.append(
             (
                 str(owner),
@@ -403,11 +456,27 @@ def _owned_grants(
                     "credential",
                     credential_ref=_reference(str(owner), project, str(slug)),
                     credential_id=row.id,
+                    target=None
+                    if account is None
+                    else {"account": world.accounts[account]},
                 ),
             )
         )
 
-    for use in _credential_uses(world):
+    for use in _uses(world):
+        if use.credential_id is None:
+            entries.append(
+                (
+                    use.owner,
+                    _entry(
+                        "account",
+                        login=use.target["account"]["represents"],
+                        used_by=use.used_by,
+                        target=use.target,
+                    ),
+                )
+            )
+            continue
         reference, identifier = names[use.credential_id]
         entries.append(
             (
@@ -421,13 +490,30 @@ def _owned_grants(
                 ),
             )
         )
+
+    for owner, project, areas in _mixed_projects(world):
+        entries.append(
+            (
+                owner,
+                _entry(
+                    "account",
+                    project_owner=owner,
+                    project_slug=project,
+                    target={"areas": areas},
+                ),
+            )
+        )
     return entries
 
 
 _CLEAR_TARGET_FIELDS: Final = frozenset(
     {"provider", "upstream_model", "api_base", "integration", "access"}
 )
-_CLEAR_TRANSPORT_FIELDS: Final = frozenset({"kind"})
+# The fields of ``target`` that are objects of their own, with what each keeps in clear.
+_CLEAR_NESTED_FIELDS: Final[Mapping[str, frozenset[str]]] = {
+    "transport": frozenset({"kind"}),
+    "account": frozenset({"id"}),
+}
 
 
 def _digested(view: Mapping[str, Any], clear: frozenset[str]) -> dict[str, Any]:
@@ -453,26 +539,25 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
     ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only its ``kind``
     in clear; its other fields (``url``, ``command``, ``image``, ``query_params``)
-    are stored the same way. The import's own ``role_grants_sha256`` still binds the
-    whole target, so an operator can tell what was approved.
+    are stored the same way. An ``account`` keeps only its ``id``, which never
+    changes, so a renamed account is still found. The ``areas`` of a project are
+    hashed. The import's own ``role_grants_sha256`` still binds the whole target, so
+    an operator can tell what was approved.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:
         item = dict(entry)
         target = item.get("target")
         if isinstance(target, Mapping):
-            transport = target.get("transport")
-            digested = _digested(
-                {
-                    name: value
-                    for name, value in target.items()
-                    if not (name == "transport" and isinstance(value, Mapping))
-                },
-                _CLEAR_TARGET_FIELDS,
-            )
-            if isinstance(transport, Mapping):
-                digested["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
-            item["target"] = digested
+            nested = {
+                name: _digested(target[name], clear)
+                for name, clear in _CLEAR_NESTED_FIELDS.items()
+                if isinstance(target.get(name), Mapping)
+            }
+            plain = {
+                name: value for name, value in target.items() if name not in nested
+            }
+            item["target"] = {**_digested(plain, _CLEAR_TARGET_FIELDS), **nested}
         shown.append(item)
     return shown
 
@@ -482,20 +567,26 @@ class LockTargets:
     """The target rows the grant list depends on, each as a sorted list of ids."""
 
     users: tuple[str, ...]
+    represented_users: tuple[str, ...]
     credentials: tuple[str, ...]
+    accounts: tuple[str, ...]
+    areas: tuple[str, ...]
     integrations: tuple[str, ...]
     models: tuple[str, ...]
+    projects: tuple[str, ...]
 
 
 def lock_targets(
     plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
 ) -> LockTargets:
-    """The target users, credentials, integrations and models the grants depend on.
+    """The target rows the grants depend on.
 
     Users are those that receive an inserted identity (their role and
-    memberships feed the entry). Credentials and integrations are those that an
-    inserted deployment or binding uses. Models are those that an inserted binding
-    gives to a project, also one without a credential: a deployment that got one
+    memberships feed the entry). Credentials, accounts and integrations are those
+    that an inserted deployment, binding or credential uses; represented users and
+    areas are those that such an account names. Projects are those that receive an
+    area, so that no other session can add one before the commit. Models are those
+    that an inserted binding gives to a project, also one without a credential: a deployment that got one
     before the commit would make the binding a grant that nobody approved. A
     bundle's own rows are not locked, because nothing else can reach them.
     """
@@ -512,8 +603,18 @@ def lock_targets(
     bundle_models = {row.id for row in plan.rows.get("logical_models", [])}
     credentials: set[str] = set()
     integrations: set[str] = set()
-    for use in _credential_uses(world):
-        if use.credential_id not in bundle_credentials:
+    accounts = {
+        str(row.values["account_id"])
+        for row in world.rows("credentials")
+        if row.values["account_id"] is not None
+    }
+    for use in _uses(world):
+        if use.account_id is not None:
+            accounts.add(use.account_id)
+        if (
+            use.credential_id is not None
+            and use.credential_id not in bundle_credentials
+        ):
             credentials.add(use.credential_id)
         if (
             use.integration_id is not None
@@ -524,9 +625,38 @@ def lock_targets(
         str(row.values["logical_model_id"])
         for row in world.rows("project_logical_model_bindings")
     } - bundle_models
+    represented = {
+        world.target_users[login]["id"]
+        for login in (world.accounts[account]["represents"] for account in accounts)
+        if login in world.target_users
+    }
+    # The slugs of these areas are part of the entries.
+    stored_accounts = {row["id"]: row for row in target.table("outside_accounts")}
+    planned_accounts = {
+        row.id: row.values for row in plan.rows.get("outside_accounts", [])
+    }
+    areas = {
+        str((planned_accounts.get(account) or stored_accounts[account])["area_id"])
+        for account in accounts
+    }
+    projects: set[str] = set()
+    for row in world.rows("project_areas"):
+        areas.add(str(row.values["area_id"]))
+        projects.add(str(row.values["project_id"]))
+    areas.update(
+        row["area_id"]
+        for row in target.table("project_areas")
+        if row["project_id"] in projects
+    )
+    stored_areas = {row["id"] for row in target.table("data_areas")}
+    stored_projects = {row["id"] for row in target.table("projects")}
     return LockTargets(
-        tuple(users),
-        tuple(sorted(credentials)),
-        tuple(sorted(integrations)),
-        tuple(sorted(models)),
+        users=tuple(users),
+        represented_users=tuple(sorted(represented)),
+        credentials=tuple(sorted(credentials)),
+        accounts=tuple(sorted(accounts & stored_accounts.keys())),
+        areas=tuple(sorted(areas & stored_areas)),
+        integrations=tuple(sorted(integrations)),
+        models=tuple(sorted(models)),
+        projects=tuple(sorted(projects & stored_projects)),
     )

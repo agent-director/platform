@@ -93,7 +93,7 @@ def _assert_safe_lines(lines: list[str]) -> None:
 # Committed fixture trees
 
 
-@pytest.mark.parametrize(("name", "count"), [("good", 9), ("good-external", 2)])
+@pytest.mark.parametrize(("name", "count"), [("good", 10), ("good-external", 2)])
 def test_good_trees_exit_zero_with_a_success_line(
     capsys: pytest.CaptureFixture[str], name: str, count: int
 ) -> None:
@@ -130,6 +130,14 @@ def test_good_trees_exit_zero_with_a_success_line(
         (
             "bad-secret-key",
             "{d}/variants/concise.yaml: forbidden secret-like key at api_key",
+        ),
+        (
+            "bad-provider-id",
+            "{d}/integrations/sheets.yaml: provider: slug must not be an id",
+        ),
+        (
+            "bad-sandbox-provider",
+            "{d}/integrations/sheets.yaml: only a platform_mcp integration sets provider",
         ),
     ],
 )

@@ -222,6 +222,7 @@ PINNED: dict[str, dict[str, str]] = {
         "description": "string maxLength=2048 nullable",
         "kind": "string enum=platform_mcp,sandbox_mcp required",
         "name": "string pattern=name maxLength=256 required",
+        "provider": "string pattern=slug nullable",
         "schema_version": "integer const=1 required",
         "slug": "string pattern=slug not-pattern=^platform$ required",
         "transport": "object required",
@@ -375,6 +376,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
         "name": "GitHub",
         "description": "Code hosting.",
         "kind": "platform_mcp",
+        "provider": "github",
         "transport": {
             "kind": "http",
             "url": "https://api.example.com/mcp",

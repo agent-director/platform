@@ -189,7 +189,7 @@ def test_a_login_the_target_does_not_have_is_an_unresolved_reference(
     ref = export_signed(
         app_engine(source), signer, tmp_path / "r", references_only_users=True
     )
-    _claim(_rejection(target, ref, signer), "projects[0]: unresolved reference owner")
+    _claim(_rejection(target, ref, signer), "data_areas[0]: unresolved reference owner")
     rewrite_rows(
         full, signer, "agents.yaml", lambda rows: rows[0].update(owner="ghost")
     )
@@ -969,6 +969,15 @@ def _canonical_sha256(value: object) -> str:
     return hashlib.sha256(text_form.encode("utf-8")).hexdigest()
 
 
+def _hashed_account(account: dict[str, Any]) -> dict[str, Any]:
+    """What the audit row keeps of an account: its id, and the rest as hashes."""
+    return {"id": account["id"]} | {
+        f"{name}_sha256": _canonical_sha256(value)
+        for name, value in account.items()
+        if name != "id"
+    }
+
+
 def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit(
     exported: Any,
 ) -> None:
@@ -1014,7 +1023,8 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
     seen_deployment = seen_binding = False
     for details in audits:
         for entry in details["role_grants"]:
-            if entry["target"] is None:
+            # An account's grants have tests of their own in test_import_accounts.py.
+            if entry["used_by"] is None:
                 continue
             original = full_targets[(entry["credential_ref"], entry["used_by"])]
             if "provider" in original:
@@ -1039,6 +1049,7 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
                     "config_sha256": _canonical_sha256(original["config"]),
                     "integration": original["integration"],
                     "access": original["access"],
+                    "account": _hashed_account(original["account"]),
                 }
                 assert original["access"] in {"read", "change"}
                 assert set(transport) - {"kind"}
@@ -1291,10 +1302,11 @@ def test_a_stdio_binding_that_uses_an_existing_credential_is_a_grant(
     assert uses == [
         "project_integration_bindings:alice/alpha/a-tracker",
         "project_integration_bindings:alice/alpha/gh-http",
-        "project_integration_bindings:alice/alpha/local-stdio",
+        "project_integration_bindings:alice/alpha/gh-personal",
+        "project_integration_bindings:alice/alpha/sheets-stdio",
     ]
     stdio = next(
-        e for e in report.role_grants if str(e["used_by"]).endswith("local-stdio")
+        e for e in report.role_grants if str(e["used_by"]).endswith("sheets-stdio")
     )
     assert cast("dict[str, Any]", stdio["target"])["transport"]["kind"] == "stdio"
     _refused_then_nothing_written(

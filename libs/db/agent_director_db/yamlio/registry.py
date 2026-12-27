@@ -43,6 +43,7 @@ from pydantic import BaseModel
 import agent_director_db.models  # noqa: F401 - registers every table on the metadata
 from agent_director_db.base import Base, ImportProvenance
 from agent_director_db.models import risk as risk_models
+from agent_director_db.models.accounts import DataArea, OutsideAccount
 from agent_director_db.models.audit import AuditEvent, Decision
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.catalogue import (
@@ -63,6 +64,7 @@ from agent_director_db.models.catalogue import (
 )
 from agent_director_db.models.identity import (
     Project,
+    ProjectArea,
     ProjectMember,
     RepoBinding,
     User,
@@ -480,6 +482,7 @@ def _binding_kind(entity: str) -> ExportKind:
             [
                 Col("name", "name"),
                 Col("access", "access"),
+                Col("account", "account_id", "slug", "outside_accounts"),
                 Col("credential_ref", "credential_id", "credential_ref", "credentials"),
             ]
         )
@@ -533,6 +536,34 @@ def _build_kinds() -> tuple[ExportKind, ...]:
         natural_key=("surface", "tailnet", "external_id"),
         excluded=dict(PROVENANCE),
     )
+    areas = ExportKind(
+        name="data_areas",
+        model=DataArea,
+        schema=schemas.BundleDataArea,
+        cols=(_OWNER, Col("slug", "slug"), Col("name", "name"), *_STAMPS, _VERSION),
+        natural_key=("owner", "slug"),
+        excluded=dict(PROVENANCE),
+    )
+    accounts = ExportKind(
+        name="outside_accounts",
+        model=OutsideAccount,
+        schema=schemas.BundleOutsideAccount,
+        cols=(
+            _OWNER,
+            Col("slug", "slug"),
+            Col("name", "name"),
+            Col("provider", "provider"),
+            Col("kind", "kind"),
+            Col("represents", "represents_user_id", "login", "users"),
+            Col("area", "area_id", "slug", "data_areas"),
+            *_STAMPS,
+            _VERSION,
+        ),
+        natural_key=("owner", "slug"),
+        excluded=dict(PROVENANCE),
+        # A secret is stored for one account, by its id.
+        id_policy="always",
+    )
     projects = ExportKind(
         name="projects",
         model=Project,
@@ -561,6 +592,20 @@ def _build_kinds() -> tuple[ExportKind, ...]:
         ),
         natural_key=("owner", "slug"),
         excluded=dict(PROVENANCE),
+    )
+    project_areas = ExportKind(
+        name="project_areas",
+        model=ProjectArea,
+        schema=schemas.BundleProjectArea,
+        cols=(
+            _OWNER,
+            _PROJECT,
+            Col("area", "area_id", "slug", "data_areas"),
+            *_STAMPS,
+        ),
+        natural_key=("owner", "project", "area"),
+        excluded=dict(PROVENANCE),
+        id_policy="never",
     )
     members = ExportKind(
         name="project_members",
@@ -601,6 +646,7 @@ def _build_kinds() -> tuple[ExportKind, ...]:
         schemas.BundleIntegration,
         Col("kind", "kind"),
         Col("transport", "transport", "json"),
+        Col("provider", "provider"),
     )
     credentials = ExportKind(
         name="credentials",
@@ -613,6 +659,7 @@ def _build_kinds() -> tuple[ExportKind, ...]:
             Col("scope", "scope"),
             Col("credential_type", "credential_type"),
             Col("integration", "integration_id", "slug", "integrations"),
+            Col("account", "account_id", "slug", "outside_accounts"),
             Col("rotated_at", "rotated_at", "time"),
             Col("revoked_at", "revoked_at", "time"),
             *_STAMPS,
@@ -744,7 +791,10 @@ def _build_kinds() -> tuple[ExportKind, ...]:
     return (
         users,
         identities,
+        areas,
+        accounts,
         projects,
+        project_areas,
         members,
         repo_bindings,
         integrations,

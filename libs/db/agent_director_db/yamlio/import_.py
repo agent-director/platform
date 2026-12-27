@@ -26,13 +26,20 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 2. ``users`` rows that receive an inserted identity, ``FOR UPDATE``, in id order;
 3. those users' ``project_members`` rows, ``FOR SHARE``, in ``(project_id, user_id)``
    order;
-4. target ``credentials`` rows that an inserted deployment or binding uses,
+4. ``users`` rows that an account in the grant list represents, ``FOR SHARE``, in id
+   order: a login cannot change, and an audited write by the user does not wait;
+5. target ``credentials`` rows that an inserted deployment or binding uses,
    ``FOR SHARE``, in id order;
-5. target ``integrations`` rows that an inserted binding with a credential uses,
+6. target ``outside_accounts`` rows that an inserted binding or credential uses, then
+   the ``data_areas`` rows whose slugs the grant list shows, ``FOR SHARE``, in id order;
+7. target ``integrations`` rows that an inserted binding with an account uses,
    ``FOR SHARE``, in id order;
-6. target ``logical_models`` rows that an inserted binding gives to a project,
+8. target ``logical_models`` rows that an inserted binding gives to a project,
    ``FOR UPDATE``, in id order, so that no deployment can be added to them;
-7. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order.
+9. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order;
+10. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
+    no other session can add one. They come last, because a session that binds a tool
+    locks the integration first and the project, through its foreign key, at the end.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -660,9 +667,23 @@ def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
 def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> bool:
     """Lock what ``targets`` names and has not been locked yet; report whether anything was."""
     users = [item for item in targets.users if item not in held]
-    credentials = [item for item in targets.credentials if item not in held]
-    integrations = [item for item in targets.integrations if item not in held]
+    # A user can need both locks, so a shared one is remembered under a name of its own.
+    represented = [
+        item
+        for item in targets.represented_users
+        if item not in held and item not in users and f"share:{item}" not in held
+    ]
+    shared = {
+        table: [item for item in wanted if item not in held]
+        for table, wanted in (
+            ("credentials", targets.credentials),
+            ("outside_accounts", targets.accounts),
+            ("data_areas", targets.areas),
+            ("integrations", targets.integrations),
+        )
+    }
     models = [item for item in targets.models if item not in held]
+    projects = [item for item in targets.projects if item not in held]
     if users:
         connection.execute(
             text(
@@ -678,22 +699,15 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
             ),
             {"ids": users},
         )
-    if credentials:
-        connection.execute(
-            text(
-                'SELECT id FROM credentials WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR SHARE"
-            ),
-            {"ids": credentials},
-        )
-    if integrations:
-        connection.execute(
-            text(
-                'SELECT id FROM integrations WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR SHARE"
-            ),
-            {"ids": integrations},
-        )
+    for table, wanted in (("users", represented), *shared.items()):
+        if wanted:
+            connection.execute(
+                text(
+                    f"SELECT id FROM {table} WHERE id = ANY(:ids) "
+                    'ORDER BY id COLLATE "C" FOR SHARE'
+                ),
+                {"ids": wanted},
+            )
     if models:
         connection.execute(
             text(
@@ -709,8 +723,17 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
             ),
             {"ids": models},
         )
-    held.update(users, credentials, integrations, models)
-    return bool(users or credentials or integrations or models)
+    if projects:
+        connection.execute(
+            text(
+                'SELECT id FROM projects WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
+                "FOR UPDATE"
+            ),
+            {"ids": projects},
+        )
+    held.update(users, *shared.values(), models, projects)
+    held.update(f"share:{item}" for item in represented)
+    return any((users, represented, *shared.values(), models, projects))
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:

@@ -135,14 +135,16 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
     assert "ask" in blocks
     assert "beta-only" not in blocks
     # A tool that the project binds twice comes once, with both of its bindings.
-    assert _slugs(bundle, "integrations") == ["gh-http", "local-stdio"]
+    assert _slugs(bundle, "integrations") == ["gh-http", "local-stdio", "sheets-stdio"]
     assert [
         (row["name"], row["integration"], row["access"])
         for row in _load(bundle, "project_integration_bindings.yaml")
     ] == [
         ("a-tracker", "gh-http", "change"),
         ("gh-http", "gh-http", "read"),
+        ("gh-personal", "gh-http", "read"),
         ("local-stdio", "local-stdio", "read"),
+        ("sheets-stdio", "sheets-stdio", "read"),
     ]
     # The shared agent comes with its model, and the model with its credential.
     assert "reviewer" in _slugs(bundle, "agents")
@@ -701,7 +703,10 @@ def test_a_whole_bundle_that_names_a_project_is_refused(
     ("kind", "changes"),
     [
         ("variants", {}),
-        ("credentials", {"id": "cred-" + "z" * 24, "integration": None}),
+        (
+            "credentials",
+            {"id": "cred-" + "z" * 24, "integration": None, "account": None},
+        ),
     ],
 )
 def test_an_unrelated_definition_of_another_owner_is_refused(

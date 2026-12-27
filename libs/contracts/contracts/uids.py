@@ -37,6 +37,8 @@ FIRST_PARTY_PREFIXES: Mapping[str, str] = MappingProxyType(
         "repo_binding": "repo",
         "integration": "integ",
         "credential": "cred",
+        "data_area": "area",
+        "outside_account": "acct",
         "logical_model": "model",
         "model_deployment": "deploy",
         "instruction_profile": "profile",
@@ -132,6 +134,8 @@ ProjectId = Annotated[str, StringConstraints(pattern=_alias("project"))]
 RepoBindingId = Annotated[str, StringConstraints(pattern=_alias("repo_binding"))]
 IntegrationId = Annotated[str, StringConstraints(pattern=_alias("integration"))]
 CredentialId = Annotated[str, StringConstraints(pattern=_alias("credential"))]
+DataAreaId = Annotated[str, StringConstraints(pattern=_alias("data_area"))]
+OutsideAccountId = Annotated[str, StringConstraints(pattern=_alias("outside_account"))]
 LogicalModelId = Annotated[str, StringConstraints(pattern=_alias("logical_model"))]
 ModelDeploymentId = Annotated[
     str, StringConstraints(pattern=_alias("model_deployment"))

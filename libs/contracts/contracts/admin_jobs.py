@@ -451,9 +451,13 @@ class RoleGrant(BaseModel):
 
     # The fields and types are those that the importer hashes, so a change here
     # must keep `role_grants_sha256` reproducible from this model.
-    scope: Literal["platform", "project", "identity", "credential"]
+    scope: Literal["platform", "project", "identity", "credential", "account"]
     login: str | None = Field(
-        description="The user who gains access; null for a credential."
+        description=(
+            "The user who gains access. For a binding of an account, the user whom "
+            "the account represents, if any. Null for a credential and for a project "
+            "with several areas."
+        )
     )
     role: Literal["admin", "operator", "viewer"] | None = Field(
         description=(
@@ -462,7 +466,10 @@ class RoleGrant(BaseModel):
         )
     )
     project_owner: str | None = Field(
-        description="The login of the owner of the project."
+        description=(
+            "The login of the owner of the project; set for a project admin and for a "
+            "project with several areas."
+        )
     )
     project_slug: Slug | None
     identity: str | None = Field(
@@ -489,15 +496,20 @@ class RoleGrant(BaseModel):
     credential_id: CredentialId | None
     used_by: str | None = Field(
         description=(
-            "The row that sends the credential somewhere, as `<table>:<key>`; null "
-            "for the credential itself."
+            "The row that sends the credential somewhere or uses the account, as "
+            "`<table>:<key>`; null for the credential itself and for a project with "
+            "several areas."
         )
     )
     target: dict[str, JsonValue] | None = Field(
         description=(
-            "Where the credential is sent: the endpoint of a model deployment, or "
-            "for a binding of an integration, the integration's slug and transport and "
-            "the binding's configuration and access."
+            "Where the credential is sent or what the account is used for: the "
+            "endpoint of a model deployment, or for a binding of an integration, the "
+            "integration's slug and transport, the binding's configuration and access, "
+            "and the `account` with its id, slug, provider, kind, area and the login it "
+            "represents. For a credential itself, the `account` it belongs to, if any. "
+            "For a project with several areas, the slugs of all its `areas` after the "
+            "import."
         )
     )
 
@@ -543,8 +555,10 @@ class ImportResult(BaseModel):
             "Every row that gives someone privileged access: a user who is a platform "
             "admin or operator or the break-glass user; a project admin; an identity "
             "that is linked to an existing user, or is verified and linked to a new "
-            "user with a privileged role, or is a break-glass identity; and a row that "
-            "adds or uses a credential. New viewers and project members who are not "
+            "user with a privileged role, or is a break-glass identity; a row that "
+            "adds or uses a credential; a tool bound to an outside account; and a "
+            "project that gets an area and then has more than one, so that its data "
+            "may mix. New viewers and project members who are not "
             "admins are no grants and show only in `counts`. The list is in the order "
             "of the importer, and is never shortened or redacted, because "
             "`role_grants_sha256` covers it."

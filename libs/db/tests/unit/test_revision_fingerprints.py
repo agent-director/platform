@@ -285,8 +285,9 @@ def test_a_helper_edit_changes_the_line_of_the_revision_that_calls_it(
     recorded = parse_fixture(FIXTURE.read_text(encoding="utf-8"))
     original = helpers.make_immutable_columns
 
-    def widened(op: Any, table: str, columns: Sequence[str]) -> None:
-        original(op, table, [*columns, "created_at"] if table == "tasks" else columns)
+    def widened(op: Any, table: str, columns: Sequence[str], **options: Any) -> None:
+        extra = ["created_at"] if table == "tasks" else []
+        original(op, table, [*columns, *extra], **options)
 
     monkeypatch.setattr(helpers, "make_immutable_columns", widened)
     computed = compute_fingerprints(fresh_db.owner)

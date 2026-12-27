@@ -114,6 +114,7 @@ CATALOGUE_TABLES = (
     *JOIN_TABLES,
 )
 BINDING_TABLES = tuple(binding.__tablename__ for binding in BINDING_ENTITIES.values())
+PROVIDER = "github"
 GOOD_TRANSPORT: dict[str, object] = {"kind": "http", "url": "https://h/"}
 EMPTY_OBJECT: dict[str, object] = {}
 NO_ITEMS: list[object] = []
@@ -177,6 +178,8 @@ class World:
     node: str
     policy: str
     battery: str
+    area: str
+    account: str
 
 
 class Builder:
@@ -288,6 +291,36 @@ class Builder:
         row.update(c)
         return self._put("credentials", row)
 
+    def area(self, **columns: object) -> str:
+        row: dict[str, object] = {
+            "id": make_id("area"),
+            "owner_id": self.owner,
+            "slug": self._slug("area"),
+            "name": "n",
+        }
+        row.update(columns)
+        return self._put("data_areas", row)
+
+    def account(self, area: str, **columns: object) -> str:
+        row: dict[str, object] = {
+            "id": make_id("acct"),
+            "owner_id": self.owner,
+            "slug": self._slug("acct"),
+            "name": "n",
+            "provider": PROVIDER,
+            "kind": "bot",
+            "area_id": area,
+        }
+        row.update(columns)
+        return self._put("outside_accounts", row)
+
+    def project_area(self, project: str, area: str) -> None:
+        _insert_row(
+            self.connection,
+            "project_areas",
+            {"owner_id": self.owner, "project_id": project, "area_id": area},
+        )
+
     def binding(self, entity: str, project: str, definition: str, **c: object) -> str:
         cls = BINDING_ENTITIES[entity]
         table = cls.__tablename__
@@ -339,7 +372,11 @@ def world(migrated_db: DbEnv) -> World:
         agent = builder.agent(model, slug="agent-1")
         variant = builder.variant(slug="variant-1")
         profile = builder.profile(slug="profile-1")
-        integration = builder.integration(slug="integ-1")
+        integration = builder.integration(slug="integ-1", provider=PROVIDER)
+        area = builder.area(slug="work")
+        account = builder.account(area, slug="bot-1")
+        builder.project_area(project, area)
+        builder.project_area(other_project, area)
         block = builder.block(slug="block-1")
         workflow, node = builder.workflow(block, slug="flow-1")
         policy = builder.definition(
@@ -370,6 +407,8 @@ def world(migrated_db: DbEnv) -> World:
         node,
         policy,
         battery,
+        area,
+        account,
     )
 
 
@@ -480,6 +519,7 @@ def test_owner_scoping_and_composite_foreign_keys() -> None:
     references = [
         ("credentials", "project_id", "projects"),
         ("credentials", "integration_id", "integrations"),
+        ("credentials", "account_id", "outside_accounts"),
         ("model_deployments", "logical_model_id", "logical_models"),
         ("model_deployments", "credential_id", "credentials"),
         ("agents", "logical_model_id", "logical_models"),
@@ -500,6 +540,7 @@ def test_owner_scoping_and_composite_foreign_keys() -> None:
         ("workflow_nodes", "child_workflow_id", "workflows"),
         ("workflow_edges", "workflow_id", "workflows"),
         ("project_integration_bindings", "credential_id", "credentials"),
+        ("project_integration_bindings", "account_id", "outside_accounts"),
     ]
     references += [(name, "overrides_id", name) for name in CATALOGUE_DEFINITIONS]
     for name, binding in zip(BINDING_TABLES, BINDING_ENTITIES.items(), strict=True):
@@ -554,6 +595,7 @@ def test_natural_keys_and_deferred_positions() -> None:
 def test_every_slug_and_node_key_carries_the_registry_built_rule() -> None:
     columns = [(name, "slug") for name in (*CATALOGUE_DEFINITIONS, "credentials")]
     columns.append(("workflow_nodes", "node_key"))
+    columns.append(("integrations", "provider"))
     for name, column in columns:
         table = _meta(name)
         rules = {
@@ -996,6 +1038,35 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
         world.owner,
     )
     assert isinstance(insert_error, psycopg.errors.RaiseException)
+
+
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        ("account_id", "a credential of an outside account cannot be used here"),
+        ("integration_id", "a credential made for an integration cannot be used here"),
+    ],
+)
+def test_a_deployment_takes_only_a_credential_that_is_nobodys_account(
+    column: str, message: str, world: World
+) -> None:
+    value = {"account_id": world.account, "integration_id": world.integration}[column]
+    with _transaction(world.env) as connection:
+        credential = Builder(connection, world.owner).credential(**{column: value})
+    inserted = _commit_error(
+        world.env,
+        lambda b: b.deployment(world.model, 5, credential_id=credential),
+        world.owner,
+    )
+    updated = error_of_sql(
+        world.env,
+        "UPDATE model_deployments SET credential_id = %s WHERE id = %s",
+        (credential, world.deployment),
+    )
+    for error in (inserted, updated):
+        assert error is not None
+        assert error.sqlstate == "P0001"
+        assert message in str(error)
 
 
 def test_deployment_positions_are_unique_per_model_but_reorderable(
@@ -1874,26 +1945,42 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
 ) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        own = builder.credential(slug="own", scope="project", project=world.project)
-        foreign = builder.credential(
-            slug="foreign", scope="project", project=world.other_project
+        account = {"account_id": world.account}
+        own = builder.credential(
+            slug="own", scope="project", project=world.project, **account
         )
-        shared = builder.credential(slug="shared")
+        foreign = builder.credential(
+            slug="foreign", scope="project", project=world.other_project, **account
+        )
+        shared = builder.credential(slug="shared", **account)
     error = _commit_error(
         world.env,
         lambda b: b.binding(
-            "integrations", world.project, world.integration, credential_id=foreign
+            "integrations",
+            world.project,
+            world.integration,
+            credential_id=foreign,
+            **account,
         ),
         world.owner,
     )
     assert isinstance(error, psycopg.errors.RaiseException)
+    assert "only in its own project" in str(error)
     with _transaction(world.env) as connection:
         Builder(connection, world.owner).binding(
-            "integrations", world.project, world.integration, credential_id=own
+            "integrations",
+            world.project,
+            world.integration,
+            credential_id=own,
+            **account,
         )
     with _transaction(world.env) as connection:
         Builder(connection, world.owner).binding(
-            "integrations", world.other_project, world.integration, credential_id=shared
+            "integrations",
+            world.other_project,
+            world.integration,
+            credential_id=shared,
+            **account,
         )
     error = error_of_sql(
         world.env,
@@ -1975,18 +2062,27 @@ def test_a_credential_made_for_an_integration_binds_only_that_integration(
 ) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        shared = builder.integration(slug="shared", name="same", is_global=True)
-        override = builder.integration(slug="mine", name="same", overrides_id=shared)
-        for_shared = builder.credential(integration_id=shared)
-        for_override = builder.credential(integration_id=override)
-        in_project = builder.credential(
-            scope="project", project=world.project, integration_id=shared
+        shared = builder.integration(
+            slug="shared", name="same", is_global=True, provider=PROVIDER
         )
-        free = builder.credential()
+        override = builder.integration(
+            slug="mine", name="same", overrides_id=shared, provider=PROVIDER
+        )
+        account = {"account_id": world.account}
+        for_shared = builder.credential(integration_id=shared, **account)
+        for_override = builder.credential(integration_id=override, **account)
+        in_project = builder.credential(
+            scope="project", project=world.project, integration_id=shared, **account
+        )
+        free = builder.credential(**account)
 
     def bind(integration: str, credential: str) -> Callable[[Builder], object]:
         return lambda b: b.binding(
-            "integrations", world.project, integration, credential_id=credential
+            "integrations",
+            world.project,
+            integration,
+            credential_id=credential,
+            **account,
         )
 
     # An override has a transport of its own, so the credential of the definition it
@@ -2072,6 +2168,7 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
                 "project_id": world.project,
                 "name": "tool",
                 "integration_id": world.integration,
+                "account_id": world.account,
                 "credential_id": credential,
             },
         ),
@@ -2118,9 +2215,9 @@ def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_
               FOR EACH ROW EXECUTE FUNCTION zz_pause();
             GRANT EXECUTE ON FUNCTION zz_pause() TO platform_app;
             INSERT INTO credentials
-              (id, owner_id, slug, scope, project_id, credential_type)
+              (id, owner_id, slug, scope, project_id, credential_type, account_id)
               VALUES ('{credential}', '{world.owner}', 'swapped', 'project',
-                      '{world.project}', 'generic')
+                      '{world.project}', 'generic', '{world.account}')
             """,
         )
 
@@ -2129,9 +2226,10 @@ def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_
             run_sql(
                 binder,
                 "INSERT INTO project_integration_bindings "
-                "(id, owner_id, project_id, name, integration_id, credential_id) "
+                "(id, owner_id, project_id, name, integration_id, account_id,"
+                " credential_id) "
                 f"VALUES ('{binding}', '{world.owner}', '{world.project}', 'tool', "
-                f"'{world.integration}', '{credential}')",
+                f"'{world.integration}', '{world.account}', '{credential}')",
             )
 
     thread = threading.Thread(target=bind)

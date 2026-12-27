@@ -92,6 +92,10 @@ In YAML, put a condition that starts with `!`, or holds ` #` or `: `, in double 
 
 `contracts.conditions` holds the parser (`parse`), `evaluate`, and `applies`, which also covers an edge without a condition. They raise `ConditionError`. The validator and the database write path use `parse`. Nothing calls `evaluate` or `applies` yet: the platform does not run workflows from these definitions so far.
 
+### The provider of an integration
+
+`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it.
+
 ## Secret guard
 
 Every definition model rejects:
@@ -344,11 +348,13 @@ These rows of a bundle are grants:
 - a user who is a platform `admin` or `operator`, or the break-glass user;
 - a project membership with the role `admin`;
 - an identity that is linked to a user who already exists, or that is verified and linked to a new user with a privileged role, or that is a break-glass identity;
-- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project.
+- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project;
+- an integration bound to a project with an outside account, also when it has no credential yet (scope `account`);
+- a project that gets a data area and then has more than one, listed once with all its areas (scope `account`).
 
 New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.
 
-`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
+`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` or `account` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
 
 | Constant | Value | Meaning |
 |----------|-------|---------|

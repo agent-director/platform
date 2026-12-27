@@ -85,6 +85,8 @@ class Shared:
     owner: str
     human: str
     definitions: dict[str, str]
+    area: str
+    account: str
 
 
 def seed_shared(connection: "psycopg.Connection[Any]", tag: str) -> Shared:
@@ -137,6 +139,7 @@ def seed_shared(connection: "psycopg.Connection[Any]", tag: str) -> Shared:
         "integrations": definition(
             "integrations",
             kind="platform_mcp",
+            provider="github",
             transport={"kind": "http", "url": "https://h/"},
         ),
         "logical_models": model,
@@ -152,7 +155,11 @@ def seed_shared(connection: "psycopg.Connection[Any]", tag: str) -> Shared:
         "openappa_policies": definition("openappa_policies", layer="project_override"),
         "openappa_batteries": definition("openappa_batteries"),
     }
-    return Shared(owner, human, definitions)
+    area = definition("data_areas")
+    account = definition(
+        "outside_accounts", provider="github", kind="bot", area_id=area
+    )
+    return Shared(owner, human, definitions, area, account)
 
 
 @dataclass
@@ -203,6 +210,10 @@ def _seed_repo_bindings(seed: Seed) -> None:
     )
 
 
+def _seed_project_areas(seed: Seed) -> None:
+    seed.put("project_areas", {"area_id": seed.shared.area})
+
+
 def _seed_credentials(seed: Seed) -> None:
     seed.credential = seed.put(
         "credentials",
@@ -211,6 +222,7 @@ def _seed_credentials(seed: Seed) -> None:
             "slug": f"cred-{seed.tag}",
             "scope": "project",
             "credential_type": "generic",
+            "account_id": seed.shared.account,
         },
     )
 
@@ -225,6 +237,7 @@ def _binding_seeder(entity: str) -> Seeder:
         }
         if entity == "integrations":
             row["name"] = "tool"
+            row["account_id"] = seed.shared.account
             row["credential_id"] = seed.credential
         seed.put(BINDING_ENTITIES[entity].__tablename__, row)
 
@@ -563,6 +576,7 @@ def _seed_audit_events(seed: Seed) -> None:
 SEEDERS: dict[str, Seeder] = {
     "project_members": _seed_project_members,
     "repo_bindings": _seed_repo_bindings,
+    "project_areas": _seed_project_areas,
     "credentials": _seed_credentials,
     **{
         entity_binding.__tablename__: _binding_seeder(entity)

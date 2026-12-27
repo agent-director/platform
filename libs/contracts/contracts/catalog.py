@@ -145,17 +145,17 @@ def _looks_secret(text: str) -> bool:
     return False
 
 
-def _is_key(name: str) -> bool:
+def is_generated_key(name: str) -> bool:
     """Tell a generated key from a slug or host label that only starts like one."""
     return _looks_secret(name) and _GENERATED.search(name) is not None
 
 
 def _show_slug(slug: str) -> str:
-    return REDACTED_SLUG if _is_key(slug) else slug
+    return REDACTED_SLUG if is_generated_key(slug) else slug
 
 
 def _check_slug(slug: str) -> str:
-    if _is_key(slug):
+    if is_generated_key(slug):
         raise ValueError("the slug looks like a credential")
     if slug == REDACTED_SLUG:
         raise ValueError(_REDACTED_SLUG_RULE)
@@ -206,7 +206,7 @@ def _shown(definition: dict[str, Any]) -> dict[str, Any]:
         url = deployment["api_base"]
         if url is not None:
             host, path = _split_url(url)
-            if any(map(_is_key, host.split("/")[2].split("."))):
+            if any(map(is_generated_key, host.split("/")[2].split("."))):
                 item["api_base"] = _REDACTED_HOST + REDACTED
             else:
                 item["api_base"] = host + REDACTED if _looks_secret(path) else url
