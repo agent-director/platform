@@ -1,14 +1,17 @@
 """Alembic environment: online only, over a synchronous psycopg connection."""
 
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from typing import Any
 
 from alembic import context
+from alembic.runtime.migration import MigrationContext, MigrationInfo
 from sqlalchemy import Connection
 
 import agent_director_db.models  # noqa: F401  (registers every model on Base.metadata)
+from agent_director_db import runtime_grants
 from agent_director_db.base import Base
-from agent_director_db.migrate import create_migration_engine
+from agent_director_db.migrate import create_migration_engine, reassert_baseline_grants
 
 config = context.config
 target_metadata = Base.metadata
@@ -20,6 +23,28 @@ def _include_object(
     # The version table is named in ``public`` explicitly, so autogenerate would
     # otherwise see the reflected default-schema table as unknown and drop it.
     return not (type_ == "table" and name == "alembic_version")
+
+
+def _check_the_last_revision(
+    ctx: MigrationContext,
+    step: MigrationInfo,
+    heads: Collection[Any],
+    run_args: Mapping[str, Any],
+) -> None:
+    """Refuse the revision that reaches the head when a runtime role holds more or
+    less than the baseline gives it.
+
+    Alembic calls this after it wrote the version and inside the transaction of
+    the revision, so a refusal rolls the revision back with its DDL and the
+    stored revision stays where it was. Every revision before it stays applied.
+    """
+    if set(heads) != set(context.script.get_heads()):
+        return
+    connection = ctx.connection
+    if connection is None:
+        return
+    reassert_baseline_grants(connection)
+    runtime_grants.verify_runtime_role_grants(connection)
 
 
 def _run(connection: Connection) -> None:
@@ -38,6 +63,7 @@ def _run(connection: Connection) -> None:
         transaction_per_migration=True,
         version_table_schema="public",
         include_object=_include_object,
+        on_version_apply=_check_the_last_revision,
     )
     with context.begin_transaction():
         context.run_migrations()

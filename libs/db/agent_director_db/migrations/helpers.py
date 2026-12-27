@@ -645,7 +645,8 @@ def runtime_revoke_statements(roles: Sequence[str]) -> list[str]:
     grant to a role by name. ``roles`` is every runtime role and the probe
     role; a role that does not exist is skipped, so the statement is safe to
     run before the operator has created it. Revoking a privilege a role does not
-    hold changes nothing.
+    hold changes nothing, and ``CASCADE`` takes what a role passed on with a grant
+    option: without it PostgreSQL refuses the revoke.
     """
     names = ", ".join(
         quote_literal(role, "runtime or probe role name") for role in roles
@@ -658,9 +659,9 @@ DECLARE
 BEGIN
   FOREACH role_name IN ARRAY ARRAY[{names}]::text[] LOOP
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = role_name) THEN
-      EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM %I',
+      EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM %I CASCADE',
                      current_database(), role_name);
-      EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', role_name);
+      EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I CASCADE', role_name);
     END IF;
   END LOOP;
 END

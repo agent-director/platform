@@ -47,45 +47,67 @@ members and default privileges outside ``public`` are not compared for it.
 The probe role, whose credential every worker holds, is compared in the same
 way: it holds ``SELECT`` on ``alembic_version`` and nothing else. A narrowed
 role, the probe role and a runtime role that no applied revision has introduced
-are also held to what no grant by their name shows, extension members,
-materialized views and foreign tables included (the kinds of the relation,
-column and function privileges cover them). Each of these is a kind of
-difference of its own:
+(the checked roles) are also held to what no grant by their name shows,
+extension members, materialized views and foreign tables included (the kinds of
+the relation, column and function privileges cover them). Each of these is a
+kind of difference of its own:
 
 - ``PUBLIC``, reported once under that name: a privilege on a relation, column,
   sequence or function of ``public`` that is not an extension member, whoever
   owns it (a function whose ACL is unset is executable by ``PUBLIC``), the
-  default privileges of the owner granted to ``PUBLIC``, and ``CREATE`` on the
-  database;
+  default privileges of the owner granted to ``PUBLIC``, any privilege on the
+  database, any on the schema ``public`` but ``USAGE``, and a parameter it may
+  set;
 - membership of the role in any role;
 - ownership by the role of any object of the database, or of the database,
   apart from large objects and default privilege entries, which a login can
   create without a privilege and which reach no platform data;
+- the attributes ``SUPERUSER``, ``BYPASSRLS``, ``CREATEROLE``, ``CREATEDB`` and
+  ``REPLICATION``;
+- a startup setting of ``session_replication_role`` other than ``origin`` that
+  applies to the role in this database, because ``replica`` switches triggers
+  off;
+- the database and the schema ``public``: ``CONNECT`` and ``USAGE`` and nothing
+  else, without a grant option. A role of a later revision may lack the two;
 - a privilege of the role on an object of ``public`` that another role owns, an
   extension member included, and on a database that another role owns;
 - default privileges of the owner that are not limited to a schema, for tables,
   sequences or functions, granted to the role, and default privileges on
   functions in ``public`` granted to the role;
-- ``CREATE`` on the database.
+- every other ACL that names the role, from ``pg_shdepend``: other schemas and
+  what they hold, ``pg_catalog``, types, languages, foreign servers and
+  wrappers, parameters, tablespaces and the owner's default privileges for
+  another schema or other objects. Large objects and the default privileges of
+  a role other than the owner are left out: any login creates them and can name
+  the role in them.
+
+A CHECK function that is an extension member is expected for nobody, because
+the migrator grants ``EXECUTE`` on the others only.
 
 ``repair_statements`` prints the ``REVOKE`` of what the owner can revoke: the
 part of a privilege or grant option on an object the owner owns that the owner
-granted (an owner's ``REVOKE`` removes only its own grants), ``CREATE`` on a
-database it owns, and the owner's default privileges. What another role
-granted is reported as "privileges that another role granted" without a
-statement; most of it goes with the grant option it came from when the printed
-statements have run. Membership, ownership and an object of another role print
-nothing either. No kind mixes printable and unprintable objects: the error
-names the role and the kind, and the rest is removed by a superuser or by the
-role that owns or granted it.
+granted (an owner's ``REVOKE`` removes only its own grants), what a checked role
+holds on the database or the schema ``public`` beyond ``CONNECT`` and ``USAGE``
+(and the ``GRANT`` of those two when it lacks one), and the owner's default
+privileges. A routine is named with every type outside ``pg_catalog``
+qualified, whatever the ``search_path``. What another role granted is reported
+as "privileges that another role granted" without a statement; most of it goes
+with the grant option it came from when the printed statements have run.
+Membership, ownership, attributes, settings, a grant that no other query
+compares and an object of another role print nothing either. No kind mixes
+printable and unprintable objects: the error names the role and the kind, and
+the rest is removed by a superuser or by the role that owns or granted it.
 """
 
+import contextlib
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import Connection, text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import DBAPIError
 
 from agent_director_db.migrations import helpers
 
@@ -98,11 +120,14 @@ DEFAULT_FUNCTIONS = "default privileges on functions"
 RELATIONS = "table, view and sequence privileges"
 COLUMNS = "column privileges"
 FUNCTIONS = "function privileges"
-DATABASE = "database privileges"
+DATABASE = "database and schema privileges"
 OTHER_OWNERS = "privileges on objects that another role owns"
 OTHER_GRANTORS = "privileges that another role granted"
+UNCOMPARED = "privileges outside what is compared one by one"
 MEMBERSHIP = "membership in another role"
 OWNERSHIP = "ownership of objects"
+ATTRIBUTES = "role attributes"
+SETTINGS = "settings that can switch off triggers"
 PUBLIC = "PUBLIC"
 
 # The order of the kinds in the gaps, and so of the statements: the default
@@ -122,6 +147,9 @@ _KIND_ORDER = (
     OTHER_GRANTORS,
     MEMBERSHIP,
     OWNERSHIP,
+    ATTRIBUTES,
+    SETTINGS,
+    UNCOMPARED,
 )
 
 # The revisions whose entries of the ``helpers`` lists apply; ``None`` is all.
@@ -156,9 +184,9 @@ class GrantGap:
 
     ``count`` is the number of objects that differ and ``statements`` are the
     ``GRANT`` and ``REVOKE`` statements the owner can run for it. They are empty
-    when the owner cannot remove the difference: membership, ownership, a
-    privilege on an object that another role owns and a privilege that another
-    role granted.
+    when the owner cannot remove the difference: membership, ownership, role
+    attributes, settings, a grant that no other query compares, a privilege on
+    an object that another role owns and a privilege that another role granted.
     """
 
     role: str
@@ -179,18 +207,20 @@ _OWNER = "(SELECT oid FROM pg_roles WHERE rolname = current_user)"
 _OWNED_BY_THE_OWNER = f"= {_OWNER}"
 
 
-def _by_grantor(item: str) -> str:
+def _by_grantor(item: str, owner: str = _OWNER) -> str:
     """Four arrays of ``item`` out of the ACL entries ``a``: those the owner granted
     and the part of them with a grant option, then the same for any other grantor.
-    An owner's ``REVOKE`` removes only the entries the owner granted."""
+    An owner's ``REVOKE`` removes only the entries the owner granted. ``owner`` is
+    the role the entries of the owner name as grantor: the owner who runs the
+    migrator, or the role that owns the object the ACL belongs to."""
     return ", ".join(
         f"coalesce(array_agg(DISTINCT {item}) FILTER (WHERE a.grantor {grantor}"
         f"{' AND a.is_grantable' if option else ''}), ARRAY[]::text[]) AS {name}"
         for grantor, option, name in (
-            (f"= {_OWNER}", False, "own"),
-            (f"= {_OWNER}", True, "own_option"),
-            (f"<> {_OWNER}", False, "other"),
-            (f"<> {_OWNER}", True, "other_option"),
+            (f"= {owner}", False, "own"),
+            (f"= {owner}", True, "own_option"),
+            (f"<> {owner}", False, "other"),
+            (f"<> {owner}", True, "other_option"),
         )
     )
 
@@ -246,22 +276,119 @@ _NOT_AN_EXTENSION_MEMBER = """
           AND d.deptype = 'e'))
 """
 
-# ``CREATE`` is the one privilege on the database that the baseline does not
-# revoke from ``PUBLIC`` itself. ``owned`` says whether the owner owns the database.
+# The privileges on the database and on the schema public. ``owned`` says whether the
+# owner can revoke them: it owns the database, or it has the privileges of the role
+# that owns the schema (``pg_database_owner`` for ``public``), whose entries then
+# name that role as grantor, as the owner's own grants do.
 _DATABASE_ACL = text(
     f"""
     SELECT quote_ident(d.datname) AS name,
            d.datdba {_OWNED_BY_THE_OWNER} AS owned,
-           {_by_grantor("a.privilege_type")}
+           acl.own, acl.own_option, acl.other, acl.other_option
     FROM pg_database AS d
     CROSS JOIN LATERAL (
-      SELECT a.*
+      SELECT {_by_grantor("a.privilege_type")}
       FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) AS a
-      WHERE a.privilege_type = 'CREATE' AND a.grantee = {_GRANTEE}
-    ) AS a
+      WHERE a.grantee = {_GRANTEE}
+    ) AS acl
     WHERE d.datname = current_database()
       AND d.datdba {_NOT_OWNED_BY_THE_ROLE}
-    GROUP BY d.datname, d.datdba
+    """
+)
+
+_SCHEMA_ACL = text(
+    f"""
+    SELECT quote_ident(n.nspname) AS name,
+           pg_has_role(current_user, n.nspowner, 'USAGE') AS owned,
+           acl.own, acl.own_option, acl.other, acl.other_option
+    FROM pg_namespace AS n
+    CROSS JOIN LATERAL (
+      SELECT {_by_grantor("a.privilege_type", "n.nspowner")}
+      FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) AS a
+      WHERE a.grantee = {_GRANTEE}
+    ) AS acl
+    WHERE n.nspname = 'public'
+      AND n.nspowner {_NOT_OWNED_BY_THE_ROLE}
+    """
+)
+
+_ATTRIBUTES_QUERY = text(
+    """
+    SELECT a.name
+    FROM pg_roles AS r
+    CROSS JOIN LATERAL (VALUES
+      ('SUPERUSER', r.rolsuper), ('BYPASSRLS', r.rolbypassrls),
+      ('CREATEROLE', r.rolcreaterole), ('CREATEDB', r.rolcreatedb),
+      ('REPLICATION', r.rolreplication)
+    ) AS a(name, held)
+    WHERE r.rolname = :role AND a.held
+    """
+)
+
+# A startup setting of ``session_replication_role`` that applies to the role in this
+# database: for the role or for every role (``setrole`` 0), in this database or in
+# every database (``setdatabase`` 0). ``origin`` leaves every trigger on.
+_SETTINGS_QUERY = text(
+    """
+    SELECT s.setdatabase, s.setrole
+    FROM pg_db_role_setting AS s
+    CROSS JOIN LATERAL unnest(s.setconfig) AS c
+    WHERE s.setrole IN (0, (SELECT oid FROM pg_roles WHERE rolname = :role))
+      AND s.setdatabase IN (
+        0, (SELECT oid FROM pg_database WHERE datname = current_database()))
+      AND split_part(c, '=', 1) = 'session_replication_role'
+      AND lower(split_part(c, '=', 2)) <> 'origin'
+    """
+)
+
+# Every ACL that names the role, on every class of object, from ``pg_shdepend``
+# (``deptype`` ``a``; ``PUBLIC`` is not recorded there). Local objects have this
+# database as ``dbid``; the shared ones that count have 0: tablespaces and
+# parameters. What the other queries compare is left out: relations, columns and
+# routines of ``public``, the schema ``public`` and the default privileges of the
+# owner that they read. Large objects, and default privilege entries that any role
+# other than the owner defined, are left out because any login creates them and can
+# name the role in them.
+_UNCOMPARED_ACLS = text(
+    f"""
+    SELECT d.classid::regclass::text AS class, d.objid, d.objsubid
+    FROM pg_shdepend AS d
+    CROSS JOIN (
+      SELECT oid FROM pg_database WHERE datname = current_database()
+    ) AS db
+    WHERE d.refclassid = 'pg_authid'::regclass
+      AND d.refobjid = (SELECT oid FROM pg_roles WHERE rolname = :role)
+      AND d.deptype = 'a'
+      AND (
+        d.dbid = db.oid
+        OR (d.dbid = 0
+            AND d.classid IN ('pg_tablespace'::regclass, 'pg_parameter_acl'::regclass)))
+      AND d.classid <> 'pg_largeobject'::regclass
+      AND NOT (d.classid = 'pg_namespace'::regclass
+               AND d.objid = 'public'::regnamespace)
+      AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (
+        SELECT 1 FROM pg_class AS c
+        WHERE c.oid = d.objid AND c.relnamespace = 'public'::regnamespace
+          AND c.relkind IN ('r', 'p', 'v', 'S', 'm', 'f')))
+      AND NOT (d.classid = 'pg_proc'::regclass AND EXISTS (
+        SELECT 1 FROM pg_proc AS p
+        WHERE p.oid = d.objid AND p.pronamespace = 'public'::regnamespace))
+      AND NOT (d.classid = 'pg_default_acl'::regclass AND EXISTS (
+        SELECT 1 FROM pg_default_acl AS x
+        WHERE x.oid = d.objid
+          AND (x.defaclrole <> {_OWNER}
+               OR (x.defaclobjtype IN ('r', 'S', 'f')
+                   AND x.defaclnamespace IN (0, 'public'::regnamespace)))))
+    """
+)
+
+# What ``PUBLIC`` may set: no shared dependency records it.
+_PUBLIC_PARAMETERS = text(
+    """
+    SELECT p.oid
+    FROM pg_parameter_acl AS p
+    CROSS JOIN LATERAL aclexplode(p.paracl) AS a
+    WHERE a.grantee = 0
     """
 )
 
@@ -324,7 +451,7 @@ _COLUMNS = text(
            x.privilege_type AS privilege, x.is_grantable AS grantable
     FROM pg_class AS c
     JOIN pg_attribute AS a
-      ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      ON a.attrelid = c.oid AND a.attnum <> 0 AND NOT a.attisdropped
          AND a.attacl IS NOT NULL
     CROSS JOIN LATERAL aclexplode(a.attacl) AS x
     WHERE c.relnamespace = 'public'::regnamespace
@@ -342,13 +469,17 @@ _FUNCTIONS = text(
                   THEN pg_get_function_identity_arguments(p.oid)
                   ELSE oidvectortypes(p.proargtypes) END || ')' AS signature,
            p.proowner {_OWNED_BY_THE_OWNER} AS owned,
-           EXISTS (
+           (EXISTS (
              SELECT 1 FROM pg_constraint AS k
              JOIN pg_depend AS d
                ON d.classid = 'pg_constraint'::regclass AND d.objid = k.oid
                   AND d.refclassid = 'pg_proc'::regclass
              WHERE k.contype = 'c' AND d.refobjid = p.oid
-           ) AS is_check,
+           ) AND NOT EXISTS (
+             SELECT 1 FROM pg_depend AS e
+             WHERE e.classid = 'pg_proc'::regclass AND e.objid = p.oid
+               AND e.deptype = 'e'
+           )) AS is_check,
            acl.own, acl.own_option, acl.other, acl.other_option
     FROM pg_proc AS p
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
@@ -691,10 +822,25 @@ def _column_gaps(
             found.add(kind, ("column", table), statements if owned else [])
 
 
+def _function_rows(conn: Connection, role: _Role) -> list[tuple[Any, ...]]:
+    """The routines with an empty ``search_path``, so that every type outside
+    ``pg_catalog`` is printed qualified and the statement does not depend on the
+    ``search_path`` of whoever runs it. The old value is restored."""
+    previous = conn.execute(text("SELECT current_setting('search_path')")).scalar_one()
+    conn.execute(text("SELECT set_config('search_path', '', false)"))
+    try:
+        return [tuple(row) for row in conn.execute(_FUNCTIONS, role.params)]
+    finally:
+        # An aborted transaction rolls the setting back itself.
+        with contextlib.suppress(DBAPIError):
+            conn.execute(
+                text("SELECT set_config('search_path', :path, false)"),
+                {"path": previous},
+            )
+
+
 def _function_gaps(conn: Connection, role: _Role, found: _Findings) -> None:
-    for signature, owned, is_check, *held in conn.execute(
-        _FUNCTIONS, role.params
-    ).all():
+    for signature, owned, is_check, *held in _function_rows(conn, role):
         kind = _kind(role, FUNCTIONS, owned=owned)
         if kind is None:
             continue
@@ -709,27 +855,53 @@ def _function_gaps(conn: Connection, role: _Role, found: _Findings) -> None:
 
 
 def _database_gaps(conn: Connection, role: _Role, found: _Findings) -> None:
-    """``CREATE`` on the database, which the baseline gives to nobody."""
-    for name, owned, *held in conn.execute(
-        _DATABASE_ACL, {"role": role.query_name}
-    ).all():
-        steps, kept = _plan(_held(owned, *held), (), role)
-        if kept and owned:
-            found.add(OTHER_GRANTORS, "database")
-        if steps:
-            statements = _statements(steps, f"DATABASE {name}")
-            found.add(
-                DATABASE if owned else OTHER_OWNERS,
-                "database",
-                statements if owned else [],
+    """The privileges on the database and on the schema ``public``.
+
+    A role holds ``CONNECT`` on the database and ``USAGE`` on the schema and nothing
+    else, ``PUBLIC`` nothing on the database and at most ``USAGE`` on the schema. A
+    role that a later revision introduces may lack the two it is granted first.
+    """
+    for query, target, owed in (
+        (_DATABASE_ACL, "DATABASE", "CONNECT"),
+        (_SCHEMA_ACL, "SCHEMA", "USAGE"),
+    ):
+        for name, owned, *held in conn.execute(query, {"role": role.query_name}).all():
+            privileges = _held(owned, *held)
+            expected = (
+                frozenset[str]() if role.public and target == "DATABASE" else {owed}
             )
+            if role.public or role.pending:
+                expected = frozenset(expected) & (privileges.own | privileges.other)
+            steps, kept = _plan(privileges, expected, role)
+            if kept and owned:
+                found.add(OTHER_GRANTORS, target)
+            if steps:
+                statements = _statements(steps, f"{target} {name}")
+                found.add(
+                    DATABASE if owned else OTHER_OWNERS,
+                    target,
+                    statements if owned else [],
+                )
 
 
-def _membership_and_ownership_gaps(
-    conn: Connection, role: _Role, found: _Findings
-) -> None:
-    """Membership of ``role`` in another role and objects it owns: nothing to print."""
-    for kind, query in ((MEMBERSHIP, _MEMBERSHIPS), (OWNERSHIP, _OWNED_OBJECTS)):
+_LISTED = (
+    (MEMBERSHIP, _MEMBERSHIPS),
+    (OWNERSHIP, _OWNED_OBJECTS),
+    (ATTRIBUTES, _ATTRIBUTES_QUERY),
+    (SETTINGS, _SETTINGS_QUERY),
+    (UNCOMPARED, _UNCOMPARED_ACLS),
+)
+
+
+def _listed_gaps(conn: Connection, role: _Role, found: _Findings) -> None:
+    """What no statement can print: membership, ownership, attributes, settings and
+    a grant that nothing else compares. ``PUBLIC`` has no row in these catalogs, but
+    for the parameters it may set."""
+    if role.public:
+        for (oid,) in conn.execute(_PUBLIC_PARAMETERS).all():
+            found.add(UNCOMPARED, ("pg_parameter_acl", oid))
+        return
+    for kind, query in _LISTED:
         for row in conn.execute(query, {"role": role.name}).all():
             found.add(kind, tuple(row))
 
@@ -813,8 +985,7 @@ def _access_gaps(
     _function_gaps(conn, role, found)
     if not role.wide:
         _database_gaps(conn, role, found)
-        if not role.public:
-            _membership_and_ownership_gaps(conn, role, found)
+        _listed_gaps(conn, role, found)
     return found.gaps()
 
 
@@ -907,8 +1078,9 @@ def verify_runtime_role_grants(conn: Connection, revisions: Revisions = None) ->
         f"what the baseline gives them ({described}); a role was dropped and created "
         "again, a privilege was granted or revoked by hand, or a role gets access "
         "that no grant to it shows (through PUBLIC, membership in another role, "
-        "ownership of an object, an object or a grant of another role, or default "
-        "privileges). The migrator does not repair it: print the statements with "
+        "ownership of an object, a role attribute, a setting that switches triggers "
+        "off, an object or a grant of another role, or a grant that no query "
+        "compares). The migrator does not repair it: print the statements with "
         "agent_director_db.runtime_grants.repair_statements, review them, run them "
         "as the owner and run the upgrade again "
         f"(libs/db/README.md, 'A recreated runtime role').{manual}"
