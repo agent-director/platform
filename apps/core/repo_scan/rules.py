@@ -109,7 +109,7 @@ _FILE_NAMES = {
     ),
     RepoSurface.container_image: _names("dockerfile*", "containerfile*"),
 }
-_ENV_FILE = _names(".env", ".env.*")
+_ENV_FILE = _names(".env", ".env[._-]*")
 _ENV_EXAMPLE = re.compile(r"example|sample|template|dist")
 
 # At the root only: a workflow in a subdirectory never runs, and having CI lowers the
@@ -126,7 +126,7 @@ _LOCK_FILES = frozenset({"pnpm-lock.yaml"})
 
 _INGRESS = re.compile(
     r"""^[^#\n]*?(?<![\w-])(?:
-        kind["']?[ \t]*:[ \t]*["']?(?:ingress|route|gateway)(?![\w-])
+        kind["']?[ \t]*:[ \t]*["']?(?:ingress|gateway|(?:http|grpc|tls|tcp|udp|ingress)?route)(?![\w-])
         | type["']?[ \t]*:[ \t]*["']?loadbalancer(?![\w-])
         | tailscale\.com/funnel["']?[ \t]*:[ \t]*["']?true
         | allowfunnel
@@ -153,7 +153,9 @@ _SECURITY_CHECK = re.compile(
 
 
 def _same(name: str) -> str:
-    """Make one form of a name: PyPI treats ``-``, ``_`` and ``.`` alike."""
+    """Make one form of a name: PyPI treats ``-``, ``_`` and ``.`` alike, and a Go
+    module can end in its major version, as in ``/v5``.
+    """
     return re.sub(r"[-_.]+", "-", re.sub(r"/v[0-9]+$", "", name.lower()))
 
 
@@ -281,12 +283,21 @@ def _from_go_mod(text: str) -> Iterator[str]:
             yield words[0].strip('"`')
 
 
-_MANIFESTS = (
-    (_names("pyproject.toml", "cargo.toml"), _from_document(_parse_toml)),
-    (_names("package.json"), _from_document(json.loads)),
-    (_names("requirements*.txt"), _from_requirements),
-    (_names("go.mod"), _from_go_mod),
-)
+_MANIFESTS = {
+    "pyproject.toml": _from_document(_parse_toml),
+    "cargo.toml": _from_document(_parse_toml),
+    "package.json": _from_document(json.loads),
+    "go.mod": _from_go_mod,
+}
+
+
+def _manifest_reader(path: str) -> Callable[[str], Iterator[str]] | None:
+    *folders, name = path.split("/")
+    # "dev-requirements.txt" and "requirements/base.txt" are common too.
+    if name.endswith(".txt") and "requirements" in "/".join((*folders[-1:], name)):
+        return _from_requirements
+    return _MANIFESTS.get(name)
+
 
 # The longer mark first: the one of UTF-32 starts with the one of UTF-16.
 _ENCODINGS = (
@@ -444,7 +455,7 @@ def _is_read(path: str) -> bool:
         _YAML.match(name)
         or _is_schema(path)
         or _CI_FILE.fullmatch(path)
-        or any(names.match(name) for names, _ in _MANIFESTS)
+        or _manifest_reader(path)
     )
 
 
@@ -456,10 +467,9 @@ def _check_content(path: str, text: str, found: _Findings) -> None:
         found.surfaces.add(RepoSurface.personal_data)
     if _CI_FILE.fullmatch(path) and _SECURITY_CHECK.search(text):
         found.ci = "gated"
-    for names, dependencies in _MANIFESTS:
-        if names.match(name):
-            for dependency in dependencies(text):
-                _check_dependency(_same(dependency), found)
+    if dependencies := _manifest_reader(path):
+        for dependency in dependencies(text):
+            _check_dependency(_same(dependency), found)
 
 
 def _check_dependency(name: str, found: _Findings) -> None:

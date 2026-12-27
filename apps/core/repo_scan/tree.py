@@ -9,7 +9,7 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,8 +17,11 @@ from pathlib import Path
 from typing import IO, Protocol, Self
 
 MAX_LISTING_BYTES = 64 * 1024 * 1024
+"""For all paths of a repository together."""
 MAX_PATH_BYTES = 16 * 1024
 """Longer than any path a file system takes. Git itself has no limit."""
+MAX_DEPTH = 100
+"""How many folders deep a file on disk may lie. The walk keeps each one open."""
 
 SKIPPED_DIRECTORIES = frozenset(
     {
@@ -39,7 +42,10 @@ SKIPPED_DIRECTORIES = frozenset(
 # runs what the repository's configuration says.
 MIN_GIT_VERSION = (2, 45)
 
-_OPEN_S = 10
+_PROBE_S = 10
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# What a listed item costs in memory beside its path, so that many short names count.
+_ITEM_BYTES = 100
 _OBJECT_ID = re.compile(rb"[0-9a-f]{40,64}")
 
 _SETTINGS = (
@@ -49,6 +55,8 @@ _SETTINGS = (
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "fetch.bundleURI=",
+    # A hint in the listing would count as an error there.
+    "advice.sparseIndexExpanded=false",
     # Lets git stream a large file where it can, instead of loading it.
     "core.bigFileThreshold=256k",
 )
@@ -58,6 +66,7 @@ class ScanGap(StrEnum):
     """Why a scan did not see everything it should have."""
 
     TOO_MANY_PATHS = "too_many_paths"
+    TOO_DEEP = "too_deep"
     FILE_TOO_LARGE = "file_too_large"
     TOO_MUCH_CONTENT = "too_much_content"
     TOO_SLOW = "too_slow"
@@ -122,7 +131,7 @@ class BareRepoTree:
         _require_version(self._git_dir)
         wanted = ("rev-parse", "--verify", "--quiet", "--end-of-options")
         with _Git(
-            self._git_dir, *wanted, f"{commit}^{{commit}}", deadline=_soon()
+            self._git_dir, *wanted, f"{commit}^{{commit}}", deadline=_probe_deadline()
         ) as git:
             object_id = git.stdout.read(MAX_PATH_BYTES).strip()
             if not git.succeeded() or not _OBJECT_ID.fullmatch(object_id):
@@ -147,18 +156,20 @@ class BareRepoTree:
 class DirectoryTree:
     """The files in a directory: the tracked ones if it is a git checkout.
 
-    Any other directory is walked, without ``SKIPPED_DIRECTORIES``.
+    Any other directory is walked, past ``SKIPPED_DIRECTORIES``.
     """
 
     def __init__(self, path: Path) -> None:
         self._root = Path(os.path.abspath(path))
-        if not self._root.is_dir():
+        if not os.path.isdir(self._root):
             raise TreeError("there is no such directory")
         self._git_dir = self._root / ".git"
         self._tracked = os.path.lexists(self._git_dir)
         if self._tracked:
             _require_version(self._git_dir)
-            with _Git(self._git_dir, "rev-parse", "--git-dir", deadline=_soon()) as git:
+            with _Git(
+                self._git_dir, "rev-parse", "--git-dir", deadline=_probe_deadline()
+            ) as git:
                 git.stdout.read(MAX_PATH_BYTES)
                 if not git.succeeded():
                     raise TreeError("git cannot read this checkout")
@@ -167,11 +178,14 @@ class DirectoryTree:
         if not self._tracked:
             yield from self._walk(deadline)
             return
-        # With --sparse, git shows a directory that it left folded, instead of dropping
-        # one that it cannot unfold. Its mode then ends the listing.
-        args = ("ls-files", "--stage", "--sparse", "-z")
+        # In a sparse checkout, git may have to read the objects of a folded directory
+        # to list its files. If that fails, it only prints an error, leaves them out
+        # and succeeds. So the errors go into the listing, where they are no record.
+        args = ("ls-files", "--stage", "-z")
         empty = True
-        with _Git(self._git_dir, *args, deadline=deadline) as git:
+        with _Git(
+            self._git_dir, *args, deadline=deadline, stderr=subprocess.STDOUT
+        ) as git:
             for fields, path in _listing(git):
                 empty = False
                 yield Entry(path, _kind(fields[0]))
@@ -181,31 +195,40 @@ class DirectoryTree:
 
     def _walk(self, deadline: float) -> Generator[Entry]:
         size = 0
-        waiting = [""]
+
+        def below(directory: int, prefix: str, depth: int) -> Generator[Entry]:
+            nonlocal size
+            if time.monotonic() > deadline:
+                raise TreeGap(ScanGap.TOO_SLOW)
+            folders: list[str] = []
+            with os.scandir(directory) as found:
+                for item in found:
+                    path = prefix + item.name
+                    size += len(path) + _ITEM_BYTES
+                    if size > MAX_LISTING_BYTES:
+                        raise TreeGap(ScanGap.TOO_MANY_PATHS)
+                    if time.monotonic() > deadline:
+                        raise TreeGap(ScanGap.TOO_SLOW)
+                    if item.is_symlink():
+                        yield Entry(path, EntryKind.LINK)
+                    elif not item.is_dir(follow_symlinks=False):
+                        yield Entry(path, EntryKind.FILE)
+                    elif item.name.lower() not in SKIPPED_DIRECTORIES:
+                        folders.append(item.name)
+            if folders and depth == MAX_DEPTH:
+                raise TreeGap(ScanGap.TOO_DEEP)
+            for name in folders:
+                # Opened from its parent, so that no link that takes the place of a
+                # folder in the meantime leads out of the tree.
+                folder = os.open(name, _FOLDER, dir_fd=directory)
+                try:
+                    yield from below(folder, f"{prefix}{name}/", depth + 1)
+                finally:
+                    os.close(folder)
+
         root = self._open()
         try:
-            while waiting:
-                if time.monotonic() > deadline:
-                    raise TreeGap(ScanGap.TOO_SLOW)
-                directory = waiting.pop()
-                below = _open_directory(root, directory.split("/")[:-1])
-                try:
-                    with os.scandir(below) as found:
-                        for item in found:
-                            path = f"{directory}{item.name}"
-                            size += len(path)
-                            if size > MAX_LISTING_BYTES:
-                                raise TreeGap(ScanGap.TOO_MANY_PATHS)
-                            if time.monotonic() > deadline:
-                                raise TreeGap(ScanGap.TOO_SLOW)
-                            if item.is_symlink():
-                                yield Entry(path, EntryKind.LINK)
-                            elif not item.is_dir(follow_symlinks=False):
-                                yield Entry(path, EntryKind.FILE)
-                            elif item.name.lower() not in SKIPPED_DIRECTORIES:
-                                waiting.append(f"{path}/")
-                finally:
-                    os.close(below)
+            yield from below(root, "", 0)
         except OSError:
             raise TreeGap(ScanGap.UNREADABLE) from None
         finally:
@@ -227,33 +250,24 @@ class DirectoryTree:
             os.close(root)
 
 
-def _open_directory(root: int, parts: Sequence[str]) -> int:
-    """Open a directory below ``root`` without passing through any link.
-
-    The disk can change after it was listed, so every part is opened by itself: a
-    link in the middle of the path would lead out of the tree.
-    """
-    directory = os.dup(root)
-    try:
-        for part in parts:
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            below = os.open(part, flags, dir_fd=directory)
-            os.close(directory)
-            directory = below
-    except OSError:
-        os.close(directory)
-        raise
-    return directory
-
-
 def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
-    """Read a regular file below ``root``, never through a link."""
+    """Read a regular file below ``root`` without passing through any link.
+
+    The disk can differ from what was listed, so every part of the path is opened by
+    itself: a link in the middle of it would lead out of the tree.
+    """
     *parents, name = path.split("/")
     if not {"", ".", ".."}.isdisjoint((*parents, name)):
         raise TreeGap(ScanGap.UNREADABLE)
+    if len(parents) > MAX_DEPTH:
+        raise TreeGap(ScanGap.TOO_DEEP)
     try:
-        directory = _open_directory(root, parents)
+        directory = os.dup(root)
         try:
+            for parent in parents:
+                below = os.open(parent, _FOLDER, dir_fd=directory)
+                os.close(directory)
+                directory = below
             # Without O_NONBLOCK, opening a named pipe waits for a writer.
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             opened = os.open(name, flags, dir_fd=directory)
@@ -277,6 +291,8 @@ class _Git:
         *args: str,
         deadline: float,
         takes_input: bool = False,
+        # It can quote the repository, so nobody gets to see it.
+        stderr: int = subprocess.DEVNULL,
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
@@ -290,8 +306,7 @@ class _Git:
                 cwd="/",
                 stdin=subprocess.PIPE if takes_input else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                # It can quote the repository, so nobody gets to see it.
-                stderr=subprocess.DEVNULL,
+                stderr=stderr,
             )
         except (OSError, ValueError):
             raise TreeError("git cannot be started") from None
@@ -306,6 +321,9 @@ class _Git:
         return self
 
     def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         self._process.kill()
         for stream in (self._process.stdin, self.stdout):
             if stream is not None:
@@ -345,7 +363,7 @@ class _Batch:
 
     def close(self) -> None:
         if self._git is not None:
-            self._git.__exit__()
+            self._git.close()
             self._git = None
 
     def read(self, entry: Entry, limit: int) -> tuple[bytes, bool]:
@@ -360,6 +378,8 @@ class _Batch:
         git = self._git
         git.send(entry.object_id + b"\n")
         header = git.stdout.readline(MAX_PATH_BYTES).split()
+        if header == [entry.object_id, b"missing"]:
+            raise TreeGap(ScanGap.UNREADABLE)
         if len(header) != 3 or header[1] != b"blob":
             gap = git.gap()
             self.close()
@@ -401,7 +421,7 @@ def _listing(git: _Git) -> Iterator[tuple[list[bytes], str]]:
         if size > MAX_LISTING_BYTES:
             raise TreeGap(ScanGap.TOO_MANY_PATHS)
         *records, rest = (rest + chunk).split(b"\0")
-        if len(rest) > MAX_PATH_BYTES:
+        if max(map(len, (*records, rest))) > MAX_PATH_BYTES:
             raise TreeGap(ScanGap.UNREADABLE)
         for record in records:
             meta, _, path = record.partition(b"\t")
@@ -409,7 +429,7 @@ def _listing(git: _Git) -> Iterator[tuple[list[bytes], str]]:
             if len(fields) != 3:
                 raise TreeGap(ScanGap.UNREADABLE)
             yield fields, os.fsdecode(path)
-    if not git.succeeded():
+    if rest or not git.succeeded():
         raise git.gap()
 
 
@@ -423,13 +443,13 @@ def _kind(mode: bytes) -> EntryKind:
     raise TreeGap(ScanGap.UNREADABLE)
 
 
-def _soon() -> float:
-    return time.monotonic() + _OPEN_S
+def _probe_deadline() -> float:
+    return time.monotonic() + _PROBE_S
 
 
 def _require_version(git_dir: Path) -> None:
     """Refuse a git that is too old to know every setting it gets."""
-    with _Git(git_dir, "version", deadline=_soon()) as git:
+    with _Git(git_dir, "version", deadline=_probe_deadline()) as git:
         match = re.match(rb"git version (\d+)\.(\d+)", git.stdout.read(MAX_PATH_BYTES))
         if match is None or (int(match[1]), int(match[2])) < MIN_GIT_VERSION:
             wanted = ".".join(str(part) for part in MIN_GIT_VERSION)

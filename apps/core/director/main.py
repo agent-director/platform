@@ -104,9 +104,13 @@ def open_tree(path: Path, commit: str | None) -> BareRepoTree | DirectoryTree:
     checkout = path / ".git"
     if os.path.lexists(checkout):
         return DirectoryTree(path) if commit is None else BareRepoTree(checkout, commit)
-    bare = (path / "HEAD").is_file() and (path / "objects").is_dir()
-    if bare or commit is not None:
-        return BareRepoTree(path, commit or "HEAD")
+    if commit is not None:
+        return BareRepoTree(path, commit)
+    if os.path.isfile(path / "HEAD") and os.path.isdir(path / "objects"):
+        # Any folder can hold these names, next to files that a commit does not show.
+        raise TreeError(
+            "this looks like a bare repository; to read it as one, add --commit HEAD"
+        )
     return DirectoryTree(path)
 
 
@@ -153,7 +157,7 @@ def main(args: list[str] | None = None) -> None:
     scan_parser.add_argument(
         "--commit",
         metavar="REV",
-        help="Read this commit instead of the files on disk (bare repository: HEAD)",
+        help="Read this commit instead of the files on disk; required for a bare repository",
     )
 
     parsed_args = parser.parse_args(arguments)

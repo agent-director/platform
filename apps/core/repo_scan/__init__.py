@@ -6,10 +6,13 @@
     result = scan(DirectoryTree(path))             # a local checkout
 
 A repository is hostile input. Nothing in it is run or imported, no link and no
-submodule is followed, and git runs read-only, without the programs that a
-repository's configuration can name. Sizes and time are limited. Whatever a limit or
-an unreadable file leaves out makes the scan incomplete, and an incomplete scan has
-the floor ``T3``.
+submodule among its files is followed, and git runs read-only, without the programs
+that a repository's configuration can name. Sizes and time are limited. Whatever a
+limit or an unreadable file leaves out makes the scan incomplete, and an incomplete
+scan has the floor ``T3``.
+
+``.git`` itself may lead to another folder, as it does in a linked worktree. The
+result then rests on the files that the other folder lists.
 
 The limits do not cover the memory that git uses to unpack an object. A pod that
 scans needs a memory limit of its own.

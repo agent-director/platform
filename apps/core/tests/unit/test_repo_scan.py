@@ -1,10 +1,12 @@
+import errno
 import os
 import subprocess
 import time
 import zlib
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -124,6 +126,7 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("src/kms/a.go", "", "crypto_or_secrets"),
         (".env", "", "crypto_or_secrets"),
         ("web/.env.production", "", "crypto_or_secrets"),
+        ("web/.env-production", "", "crypto_or_secrets"),
         ("db/schema.sql", "create table p (ssn text)", "personal_data"),
         ("db/schema.sql", "create table p (user_ssn text)", "personal_data"),
         ("schema.prisma", "model A {\n  dateOfBirth DateTime\n}", "personal_data"),
@@ -133,6 +136,8 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", "apiVersion: v1\nkind: Ingress\n", "public_ingress"),
         ("k8s/a.yml", "- kind: 'Route'\n", "public_ingress"),
         ("k8s/a.yaml", '{"kind": "Gateway"}', "public_ingress"),
+        ("k8s/a.yaml", "kind: HTTPRoute", "public_ingress"),
+        ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
         (
             "k8s/a.yaml",
@@ -255,6 +260,8 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
         ),
         ("requirements.txt", "requests\n  Authlib == 1.3 \n", "auth"),
         ("requirements-dev.txt", "hvac>=2", "crypto_or_secrets"),
+        ("api/dev-requirements.txt", "stripe", "payment"),
+        ("api/requirements/base.txt", "stripe", "payment"),
         ("package.json", '{"dependencies": {"next-auth": "^5"}}', "auth"),
         (
             "web/package.json",
@@ -346,9 +353,12 @@ def test_every_flag_library_counts(name: str) -> None:
 
 
 def test_flags_and_telemetry() -> None:
-    facts = scan(FakeTree({"requirements.txt": "openfeature-sdk\nopentelemetry-api"}))
-    assert facts.facts["flag_maturity"] == "present"
-    assert facts.facts["otel_maturity"] == "present"
+    files = {"requirements.txt": "openfeature-sdk\nopentelemetry-api"}
+    facts = scan(FakeTree(files)).facts
+    assert (facts["flag_maturity"], facts["otel_maturity"]) == ("present", "present")
+
+
+def test_an_empty_tree_has_every_fact() -> None:
     assert scan(FakeTree({})).facts == {
         "detected_surfaces": [],
         "fan_in": None,
@@ -533,7 +543,7 @@ def test_a_directory_of_directories_is_limited(
         list(DirectoryTree(tmp_path).entries(0))
     assert error.value.reason is ScanGap.TOO_SLOW
     assert scan(DirectoryTree(tmp_path)).gaps == ()
-    monkeypatch.setattr(tree, "MAX_LISTING_BYTES", 5)
+    monkeypatch.setattr(tree, "MAX_LISTING_BYTES", 5 * tree._ITEM_BYTES)
     assert_incomplete(scan(DirectoryTree(tmp_path)), ScanGap.TOO_MANY_PATHS)
 
 
@@ -634,6 +644,153 @@ def test_installed_packages_do_not_count_without_git(tmp_path: Path) -> None:
     assert scan(DirectoryTree(root)).facts["detected_surfaces"] == []
 
 
+def test_a_deep_directory_opens_each_folder_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tree, "MAX_DEPTH", 20)
+    folder = tmp_path.joinpath(*("d" * 20))
+    folder.mkdir(parents=True)
+    (folder / "fly.toml").touch()
+    opened: list[object] = []
+    real_open = os.open
+
+    def count(path: str, flags: int, *, dir_fd: int | None = None) -> int:
+        opened.append(path)
+        return real_open(path, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", count)
+    result = scan(DirectoryTree(tmp_path))
+    assert (result.floor_tier, result.gaps) == ("T2", ())
+    assert opened.count("d") == 20
+    (folder / "d").mkdir()
+    assert_incomplete(scan(DirectoryTree(tmp_path)), ScanGap.TOO_DEEP)
+
+
+def test_a_deep_path_in_an_index_is_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tree, "MAX_DEPTH", 3)
+    root = write(tmp_path / "r", {"a/b/c/x.yaml": "", "fly.toml": ""})
+    commit(root)
+    assert scan(DirectoryTree(root)).gaps == ()
+    write(root, {"a/b/c/d/x.yaml": ""})
+    commit(root)
+    assert_incomplete(scan(DirectoryTree(root)), ScanGap.TOO_DEEP)
+    assert scan(BareRepoTree(root / ".git")).gaps == ()
+
+
+@pytest.mark.parametrize("failing", ["open", "scandir"])
+def test_a_folder_that_cannot_be_walked_is_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    write(tmp_path, {"a/fly.toml": "", "b/auth/x": ""})
+    real_open, real_scandir = os.open, os.scandir
+    blocked: set[int] = set()
+
+    def fake_open(path: str, flags: int, *, dir_fd: int | None = None) -> int:
+        if path == "b" and failing == "open":
+            # What O_NOFOLLOW gives when a link took the place of the folder.
+            raise OSError(errno.ELOOP, "link")
+        opened = real_open(path, flags, dir_fd=dir_fd)
+        blocked.discard(opened)
+        if path == "b":
+            blocked.add(opened)
+        return opened
+
+    def fake_scandir(directory: int) -> AbstractContextManager[Iterator[Any]]:
+        if directory in blocked:
+            raise PermissionError
+        return real_scandir(directory)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    result = scan(DirectoryTree(tmp_path))
+    assert_incomplete(result, ScanGap.UNREADABLE)
+    assert "auth" not in result.facts["detected_surfaces"]
+
+
+def list_in_index(root: Path, *paths: bytes, stages: Sequence[int] = (0,)) -> None:
+    """Track paths without a file system that may refuse them."""
+    root.mkdir()
+    git(root, "init", "--quiet", "--initial-branch=main")
+    oid = git(root, "hash-object", "-w", "--stdin", stdin=b"kind: Ingress")
+    records = b"".join(
+        f"100644 {oid} {stage}\t".encode() + path + b"\0"
+        for path in paths
+        for stage in stages
+    )
+    git(root, "update-index", "-z", "--index-info", stdin=records)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        b"\xff\xfe",
+        b"a\tb",
+        b"a\nb",
+        b"-rf",
+        b"\x1b[2J",
+        b'"a"',
+        b"a\\b",
+        b"a b",
+        "\u202ea".encode(),
+        "\u212a".encode(),
+        b"100644 blob 1\t",
+        b"a" * 5000,
+    ],
+    ids=range(12),
+)
+def test_odd_names_are_read_like_any_other(tmp_path: Path, name: bytes) -> None:
+    root = tmp_path / "r"
+    list_in_index(root, b"auth/" + name + b".yaml")
+    git(root, "commit", "--quiet", "--message=x")
+    result = scan(BareRepoTree(root / ".git"))
+    assert result.gaps == ()
+    assert result.facts["detected_surfaces"] == ["auth", "public_ingress"]
+    (listed,) = DirectoryTree(root).entries(time.monotonic() + 10)
+    assert os.fsencode(listed.path) == b"auth/" + name + b".yaml"
+
+
+def test_a_name_that_is_too_long_is_a_gap_wherever_it_stands(tmp_path: Path) -> None:
+    for before in (0, 700):
+        root = tmp_path / f"r{before}"
+        others = [b"%d" % number + b"a" * 90 for number in range(before)]
+        list_in_index(root, *others, b"z/" + b"a" * tree.MAX_PATH_BYTES)
+        assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
+
+
+def test_a_merge_conflict_is_no_gap(tmp_path: Path) -> None:
+    root = tmp_path / "r"
+    list_in_index(root, b"a.yaml", stages=(1, 2, 3))
+    (root / "a.yaml").write_text("<<<<<<< a\nkind: Ingress\n")
+    result = scan(DirectoryTree(root))
+    assert (result.floor_tier, result.gaps) == ("T2", ())
+
+
+def test_a_missing_object_does_not_restart_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = write(tmp_path / "r", {"a.yaml": "1", "b.yaml": "2", "c.yaml": "ssn"})
+    write(root, {"openapi.yaml": "ssn"})
+    commit(root)
+    for name in ("a.yaml", "b.yaml"):
+        oid = git(root, "rev-parse", f"HEAD:{name}")
+        (root / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    source = BareRepoTree(root / ".git")
+    started: list[str] = []
+    real_git = tree._Git
+
+    def count(git_dir: Path, *args: str, **kwargs: Any) -> tree._Git:
+        started.append(args[0])
+        return real_git(git_dir, *args, **kwargs)
+
+    monkeypatch.setattr(tree, "_Git", count)
+    result = scan(source)
+    assert_incomplete(result, ScanGap.UNREADABLE)
+    assert "personal_data" in result.facts["detected_surfaces"]
+    assert started == ["ls-tree", "cat-file"]
+
+
 def test_a_checkout_without_an_index_is_not_empty(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"a": ""})
     commit(root)
@@ -641,7 +798,18 @@ def test_a_checkout_without_an_index_is_not_empty(tmp_path: Path) -> None:
     assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
 
 
-def test_a_folded_directory_is_a_gap(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "unfold",
+    [
+        None,
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "index.sparse",
+        "missing patterns",
+        "other patterns",
+    ],
+)
+def test_a_folded_directory_is_a_gap(tmp_path: Path, unfold: str | None) -> None:
     root = write(tmp_path / "r", {"in/a": "", "out/fly.toml": "", "top": ""})
     commit(root)
     git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
@@ -653,9 +821,26 @@ def test_a_folded_directory_is_a_gap(tmp_path: Path) -> None:
         "extensions.partialClone": "origin",
         "remote.origin.promisor": "true",
         "remote.origin.url": "file:///nonexistent",
+        **({unfold: "false"} if unfold and "." in unfold else {}),
     }.items():
         git(root, "config", key, value)
+    patterns = root / ".git/info/sparse-checkout"
+    if unfold == "missing patterns":
+        patterns.unlink()
+    elif unfold == "other patterns":
+        patterns.write_text("*.py\n")
     assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
+
+
+def test_an_honest_sparse_checkout_is_complete(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"in/a.yaml": "", "out/fly.toml": "", "top": ""})
+    commit(root)
+    git(root, "sparse-checkout", "set", "--cone", "--no-sparse-index", "in")
+    result = scan(DirectoryTree(root))
+    assert (result.floor_tier, result.gaps) == ("T2", ())
+    git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
+    result = scan(DirectoryTree(root))
+    assert (result.floor_tier, result.gaps) == ("T2", ())
 
 
 def test_an_old_git_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -748,9 +933,10 @@ def test_an_index_cannot_name_a_file_outside(tmp_path: Path) -> None:
     git(root, "config", "index.skipHash", "true")
     data = data.replace(b"dd/evil/a.yaml", b"../evil/a.yaml")[:-20] + b"\0" * 20
     index.write_bytes(data)
-    with DirectoryTree(root).reader(0) as read, pytest.raises(TreeGap):
-        read(Entry("../evil/a.yaml", EntryKind.FILE), 100)
+    listed = DirectoryTree(root).entries(time.monotonic() + 10)
+    assert [entry.path for entry in listed] == ["../evil/a.yaml"]
     result = scan(DirectoryTree(root))
+    assert_incomplete(result, ScanGap.UNREADABLE)
     assert result.facts["detected_surfaces"] == []
 
 

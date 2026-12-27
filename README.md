@@ -107,12 +107,12 @@ Set `GIT_EXTRA_BLOCKED_CIDRS` to networks that look public but lead inside, sepa
 
 ```sh
 mise exec -- uv run --locked director repo scan .
-mise exec -- uv run --locked director repo scan --commit v1.2.0 ~/mirrors/platform.git
+mise exec -- uv run --locked director repo scan --commit HEAD ~/mirrors/platform.git
 ```
 
-A git checkout is scanned as it is on disk, tracked files only. A bare repository is read at `--commit`, by default `HEAD`; with `--commit`, a checkout is read from its history as well. Any other directory, also one inside a checkout, is read whole, without folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
+A git checkout is scanned as it is on disk, tracked files only. With `--commit`, the files of that commit are read from the history instead; a bare repository needs it. Any other directory, also one inside a checkout, is walked, past folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
 
-The scan runs nothing from the repository and follows no link or submodule. It reads at most 200,000 paths, the first 256 KiB of a file and 64 MiB in all, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`. A checkout with no tracked file counts as incomplete too.
+The scan runs nothing from the repository and follows no link or submodule among its files. Only `.git` itself may lead to another folder, as in a linked worktree. It reads at most 200,000 paths, the first 256 KiB of a file and 64 MiB in all, reads files on disk at most 100 folders deep, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`. A checkout with no tracked file counts as incomplete too.
 
 The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. The scan of a git repository needs git 2.45 or later. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them.
 

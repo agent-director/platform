@@ -259,13 +259,30 @@ def test_cli_repo_scan_prints_json(
     }
 
 
+def test_cli_repo_scan_says_what_it_left_out(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    (tmp_path / "a.yaml").write_bytes(b" " * (256 * 1024 + 1))
+    code, out, err = run_scan(capsys, str(tmp_path))
+    assert (code, err) == (0, "")
+    result = json.loads(out)
+    assert (result["incomplete"], result["gaps"]) == (True, ["file_too_large"])
+    assert result["floor_tier"] == "T3"
+
+
 def test_cli_repo_scan_chooses_the_files_or_a_commit(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     def git(*args: str) -> None:
         identity = ["-c", "user.name=a", "-c", "user.email=a@example.test"]
-        command = ["git", *identity, "-c", "commit.gpgSign=false", *args]
-        subprocess.run(command, cwd=tmp_path, check=True, capture_output=True)
+        command = ["git", *identity, *args]
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": "/nonexistent",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        subprocess.run(command, cwd=tmp_path, env=env, check=True, capture_output=True)
 
     def floor(*args: str) -> str:
         code, out, _ = run_scan(capsys, *args)
@@ -281,9 +298,9 @@ def test_cli_repo_scan_chooses_the_files_or_a_commit(
     assert floor(str(checkout), "--commit", "HEAD") == "T0"
     git("-C", "r", "commit", "--quiet", "--message=x")
     git("clone", "--quiet", "--mirror", "r", "bare")
-    assert floor(str(tmp_path / "bare")) == "T2"
+    assert floor(str(tmp_path / "bare"), "--commit", "HEAD") == "T2"
     assert floor(str(tmp_path / "bare"), "--commit", "HEAD~1") == "T0"
-    _, out, _ = run_scan(capsys, str(tmp_path / "bare"))
+    _, out, _ = run_scan(capsys, str(tmp_path / "bare"), "--commit", "HEAD")
     assert len(json.loads(out)["commit"]) == 40
 
 
@@ -296,3 +313,15 @@ def test_cli_repo_scan_says_why_it_cannot(
     code, out, err = run_scan(capsys, str(tmp_path), "--commit", "HEAD")
     assert (code, out) == (1, "")
     assert "no such commit" in err
+
+
+def test_cli_repo_scan_does_not_guess_what_a_folder_is(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """An unpacked archive can hold a small bare repository beside its real files."""
+    (tmp_path / "objects").mkdir()
+    (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
+    (tmp_path / "fly.toml").touch()
+    code, out, err = run_scan(capsys, str(tmp_path))
+    assert (code, out) == (1, "")
+    assert "add --commit HEAD" in err
