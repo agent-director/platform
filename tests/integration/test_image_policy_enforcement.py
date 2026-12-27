@@ -93,6 +93,19 @@ class Guard:
         assert self.policy.name not in result.stderr
 
 
+def status_of(cluster: image_policy.Cluster, release: str) -> image_policy.Report:
+    today = image_policy.utc_today()
+    return image_policy.policy_status(cluster, release, kind=True, today=today)
+
+
+def until(condition: Callable[[], bool], missing: Callable[[], str]) -> None:
+    """Wait up to a minute, then fail with what ``missing`` says."""
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < deadline, missing()
+        time.sleep(1)
+
+
 def live_objects(contract: ClusterContract, *arguments: str) -> list[dict[str, Any]]:
     result = contract.kubectl("get", *arguments, "--output", "json")
     return json.loads(result.stdout)["items"]
@@ -127,19 +140,14 @@ def scratch(
 
 
 def test_the_deployed_policy_is_clean(guard: Guard) -> None:
-    def status() -> image_policy.Report:
-        return image_policy.policy_status(
-            cluster_of(guard.contract),
-            RELEASE,
-            kind=True,
-            today=image_policy.utc_today(),
-        )
+    reports: list[image_policy.Report] = []
+
+    def clean() -> bool:
+        reports.append(status_of(cluster_of(guard.contract), RELEASE))
+        return reports[-1].code == image_policy.CLEAN
 
     # A pod of an earlier run on this cluster can still be going away.
-    deadline = time.monotonic() + 60
-    while (report := status()).code != image_policy.CLEAN:
-        assert time.monotonic() < deadline, "\n".join(report.lines)
-        time.sleep(1)
+    until(clean, lambda: "\n".join(reports[-1].lines))
 
 
 def test_an_unlisted_image_is_refused_in_every_covered_namespace(guard: Guard) -> None:
@@ -315,13 +323,13 @@ def emergency(review_in_days: int) -> dict[str, Any]:
 REPORT = {"enforcement": {"mode": "report", "reason": "test of the report mode"}}
 
 
-def lines_of(scratch: ScratchRelease) -> tuple[int, str]:
-    """What ``status`` says. The pods of the platform are outside this policy, so the exit code
-    is never the one of a clean policy."""
-    report = image_policy.policy_status(
-        scratch.cluster, scratch.name, kind=True, today=image_policy.utc_today()
-    )
-    return report.code, "\n".join(report.lines)
+def status_code(scratch: ScratchRelease) -> int:
+    """The pods of the platform are outside this policy, so this is never the code of a clean one."""
+    return status_of(scratch.cluster, scratch.name).code
+
+
+def status_text(scratch: ScratchRelease) -> str:
+    return "\n".join(status_of(scratch.cluster, scratch.name).lines)
 
 
 def guard_of(scratch: ScratchRelease, policy: image_policy.Policy) -> Guard:
@@ -337,19 +345,19 @@ def test_the_emergency_path(scratch: ScratchRelease) -> None:
     listed = guard_of(scratch, scratch.install(emergency(30)))
     assert listed.policy.enforcing
     listed.assert_admitted(listed.create(listed.pod(PREVIOUS)))
-    _, lines = lines_of(scratch)
+    lines = status_text(scratch)
     assert "changed by hand" not in lines
     assert f"\nemergency image {PREVIOUS}, added " in lines
 
     # An overdue image stays approved, and the status asks for the review.
     overdue = guard_of(scratch, scratch.install(emergency(-1)))
     overdue.assert_admitted(overdue.create(overdue.pod(PREVIOUS)))
-    assert f"PROBLEM: OVERDUE emergency image {PREVIOUS}, " in lines_of(scratch)[1]
+    assert f"PROBLEM: OVERDUE emergency image {PREVIOUS}, " in status_text(scratch)
 
     report = scratch.install(REPORT)
     assert not report.enforcing
-    code, lines = lines_of(scratch)
-    assert code == image_policy.NOT_ENFORCING
+    assert status_code(scratch) == image_policy.NOT_ENFORCING
+    lines = status_text(scratch)
     assert 'reason: "test of the report mode"' in lines
     assert "changed by hand" not in lines
 
@@ -364,8 +372,8 @@ def test_actions_that_were_patched_by_hand_are_repaired_through_audit(
     binding = "validatingadmissionpolicybinding"
     scratch.install({})
     scratch.patch(binding, {"spec": {"validationActions": ["Warn", "Audit"]}})
-    code, lines = lines_of(scratch)
-    assert code == image_policy.NOT_ENFORCING
+    assert status_code(scratch) == image_policy.NOT_ENFORCING
+    lines = status_text(scratch)
     assert "changed by hand: the policy says that its mode is enforce" in lines
     failed = scratch.upgrade({}, check=False)
     assert failed.returncode != 0
@@ -387,8 +395,8 @@ def test_a_field_that_was_added_by_hand_is_repaired_by_a_new_install(
     scratch.upgrade({})
     with pytest.raises(image_policy.PolicyMismatch, match="other fields"):
         scratch.wait({})
-    code, lines = lines_of(scratch)
-    assert code == image_policy.NEEDS_ATTENTION
+    assert status_code(scratch) == image_policy.NEEDS_ATTENTION
+    lines = status_text(scratch)
     assert "changed by hand: policy spec has other fields than expected" in lines
     repair_by_a_new_install(scratch)
 
@@ -403,8 +411,8 @@ def test_a_selector_that_was_added_by_hand_stops_the_upgrade(
         "validatingadmissionpolicy",
         {"spec": {"matchConstraints": {"objectSelector": selector}}},
     )
-    code, lines = lines_of(scratch)
-    assert code == image_policy.NEEDS_ATTENTION
+    assert status_code(scratch) == image_policy.NEEDS_ATTENTION
+    lines = status_text(scratch)
     assert "changed by hand: policy spec.matchConstraints.objectSelector" in lines
     failed = scratch.upgrade({}, check=False)
     assert failed.returncode != 0
@@ -413,9 +421,9 @@ def test_a_selector_that_was_added_by_hand_stops_the_upgrade(
 
 
 def repair_by_a_new_install(scratch: ScratchRelease) -> None:
-
+    """The repair of the chart's README: delete the policy and the binding, then upgrade."""
     scratch.remove_policy()
-    assert lines_of(scratch)[0] == image_policy.NOT_ENFORCING
+    assert status_code(scratch) == image_policy.NOT_ENFORCING
     assert scratch.install({}).enforcing
 
 
@@ -452,7 +460,7 @@ def test_a_running_pod_can_be_changed_after_its_image_left_the_list(
     # The name in the pod, compared with the one of the policy: the status finds it.
     assert (
         f"pod running in namespace {scratch.name} runs an unapproved image: {image}"
-        in (lines_of(scratch)[1])
+        in (status_text(scratch))
     )
 
 
@@ -479,12 +487,18 @@ def test_status_names_a_deployment_whose_pods_are_refused_until_it_needs_none(
         rf"ReplicaSet refused-\S+ of Deployment refused in namespace {scratch.name} lacks "
         rf"1 pods, because the policy refused its pods: .*{re.escape(PREVIOUS)}"
     )
-    until(lambda: blocked.search(lines_of(scratch)[1]) is not None, "the refusal")
+    until(
+        lambda: blocked.search(status_text(scratch)) is not None,
+        lambda: status_text(scratch),
+    )
     contract.kubectl(
         *("scale", "deployment/refused", "--replicas=0", "--namespace", scratch.name)
     )
     # The event stays, and does not count any more.
-    until(lambda: image_policy.NO_REFUSED_POD in lines_of(scratch)[1], "the recovery")
+    until(
+        lambda: image_policy.NO_REFUSED_POD in status_text(scratch),
+        lambda: status_text(scratch),
+    )
 
 
 def create_rule(scratch: ScratchRelease, kind: str, spec: dict[str, Any]) -> None:
@@ -523,16 +537,9 @@ def test_the_probe_knows_a_quota_that_is_used_up(scratch: ScratchRelease) -> Non
             return True
         return False
 
-    until(used_up, "the quota")
+    until(used_up, lambda: "the quota still has room for a pod")
     # The policy refuses first, so a full quota does not hide a missing refusal.
     image_policy.check_unapproved(scratch.cluster, policy, scratch.name)
-
-
-def until(condition: Callable[[], bool], what: str, seconds: float = 60) -> None:
-    deadline = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, f"{what} did not show up"
-        time.sleep(1)
 
 
 # Each part of the policy that a test above depends on, taken out of a copy of the chart. The
@@ -616,7 +623,7 @@ def test_the_check_fails_without_its_part_of_the_policy(
             guard.create(guard.pod(UNLISTED)).returncode != 0
             for _ in range(image_policy.ROUNDS)
         ),
-        "the changed policy",
+        lambda: "the changed policy does not refuse an unlisted image",
     )
     guard.assert_refused(guard.create(guard.pod(UNLISTED)), UNLISTED)
     guard.assert_admitted(guard.create(guard.pod(CURRENT)))

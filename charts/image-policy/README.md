@@ -54,11 +54,13 @@ The `images-changed` condition lets a pod update that does not change an image (
 
 ## Status
 
-`image_policy.py status` reads the cluster once and changes nothing. For the default kind cluster, run `make image-policy-status`. For any other cluster, call the script, because `make` turns every exit status into 2:
+`image_policy.py status` reads the cluster once and changes nothing. For a kind cluster, run `make image-policy-status`, with `CLUSTER_NAME=<name>` unless it is the default one. For any other cluster, call the script:
 
 ```sh
-mise exec -- uv run --locked python tools/scripts/image_policy.py status --context <context>
+mise exec -- uv run --locked python tools/scripts/image_policy.py status --context <context> [--kubeconfig <file>]
 ```
+
+`make` turns every exit status into 2. To get the exit status for a kind cluster, call the script with `--kind`, the context `kind-<name>` and the kubeconfig `.cache/clusters/<name>/kubeconfig`.
 
 It prints the mode and its reason, the list revision, the emergency images, the covered namespaces, and each problem on a line that starts with `PROBLEM:`. The mode is what the binding does, not what an annotation says: without `Deny` nothing is refused.
 
@@ -66,7 +68,7 @@ It prints the mode and its reason, the list revision, the emergency images, the 
 | --- | --- |
 | 0 | The policy enforces, and there is no problem. |
 | 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods, or a Job failed, because the policy refused its pods; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy, its list or its namespaces were changed by hand; or something could not be read. |
-| 3 | Report mode, or the policy or its binding does not exist. Nothing is refused. |
+| 3 | Report mode, or the policy or its binding does not exist, or the binding names another policy. This policy refuses nothing. |
 | 4 | `allowTagReferences` or `includeTestImages` is on, and `--kind` was not given. |
 
 When several apply, 3 comes before 4, and 4 before 1. Exit status 2 is a usage error. A line about an unfinished deploy means that images of earlier versions are still approved. It does not change the exit status.
