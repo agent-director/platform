@@ -545,6 +545,35 @@ def test_require_does_not_accept_a_renamed_or_copied_entry(
     assert run("require", "--base", base, option)[0] == 1
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("releases", [1, 2])
+def test_require_does_not_accept_an_entry_brought_back_from_a_release(
+    repo: Path, run: Run, releases: int, queued: bool
+) -> None:
+    add_entry(repo, "2027-01-01-old")
+    commit_all(repo, "feat!: adds an entry")
+    git(repo, "tag", "v0.0.1")
+    shutil.rmtree(repo / "upgrades/2027-01-01-old")
+    base = commit_all(repo, "chore: deletes a released entry")
+    if releases == 2:
+        git(repo, "tag", "v0.0.2")
+    add_entry(repo, "2027-01-01-old")
+    title = "feat!: something else"
+    if queued:
+        commit_all(repo, title)
+        code, _, err = run("require", "--base", base)
+    else:
+        code, _, err = run("require", "--base", base, pull_request(repo, title))
+    assert code == 1
+    # Notes after v0.0.2 would announce it again, so nothing may bring it back then.
+    if releases == 2 and queued:
+        assert "v0.0.1 already contains an entry of this name" in err
+    else:
+        assert "adds no entry" in err
+    checked = 0 if releases == 1 else 1
+    assert run("check", "--base", base)[0] == checked
+
+
 @pytest.mark.parametrize("answer", ["", "[]", "{}", '{"title": "", "body": null}'])
 def test_require_refuses_an_answer_that_is_not_a_pull_request(
     repo: Path, run: Run, answer: str

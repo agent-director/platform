@@ -6700,6 +6700,8 @@ def tag_state_outputs(
     """Run `tag-state --github-output` with local tags; return the exit code, stdout and file."""
     for name in tags:
         tag(repo, name)
+        if name != f"v{version}":
+            api.answer(f"repos/{PLATFORM}/releases/tags/{name}", f"{name}\n")
     output = repo / "github-output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     capsys.readouterr()
@@ -6799,6 +6801,46 @@ def test_tag_state_writes_no_output_when_it_refuses(
 ) -> None:
     code, _, written = tag_state_outputs(repo, monkeypatch, capsys, api, [])
     assert (code, written) == (1, "")
+
+
+@pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("state", ["absent", "resumable"])
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        ({"err": NOT_FOUND, "rc": 1}, "v0.0.9 has a tag but no GitHub Release"),
+        ({"err": "gh: Bad Gateway (HTTP 502)\n", "rc": 1}, "HTTP 502"),
+        ({"out": "v0.0.8\n"}, "is named"),
+    ],
+    ids=["unpublished", "outage", "another"],
+)
+def test_tag_state_refuses_to_pass_over_an_unpublished_tag(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    answer: dict[str, Any],
+    message: str,
+) -> None:
+    # The older tag and the higher one are not asked for: FakeApi has no answer for them.
+    for name in ("v0.0.2", "v0.0.9", "v0.0.11"):
+        tag(repo, name)
+    api = (
+        pointing(version="0.0.10")
+        if state == "resumable"
+        else tag_api(version="0.0.10")
+    )
+    api.answer(f"repos/{PLATFORM}/releases/tags/v0.0.9", **answer)
+    output = repo / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    code = release.main(
+        ["tag-state", "0.0.10", "--commit", RELEASED_COMMIT, "--github-output"],
+        root=repo,
+        runner=api,
+    )
+    captured = capsys.readouterr()
+    assert (code, captured.out, output.exists()) == (1, f"{state}\n", False)
+    assert message in captured.err
 
 
 @pytest.mark.usefixtures("platform_repository")

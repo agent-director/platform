@@ -274,6 +274,14 @@ def release_trees(root: Path, base: str) -> list[tuple[str, release.Source]]:
     return trees
 
 
+def older_releases(root: Path) -> list[tuple[str, release.Source]]:
+    """Every release before the newest one."""
+    return [
+        (tag, release.GitCommit(root, release.commit_of(root, f"refs/tags/{tag}")))
+        for _, tag in release.version_tags(root)[:-1]
+    ]
+
+
 def entry_content(source: release.Source, name: str) -> dict[str, tuple[str, bytes]]:
     """Mode and bytes of an entry by file name; empty when there is no such entry."""
     directory = f"{DIRECTORY}/{name}"
@@ -306,6 +314,7 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
                 "contain it; keep it until a release does. If its change was reverted, "
                 "rewrite its text to say so"
             )
+    older = older_releases(root)
     for entry in present:
         content = entry_content(source, entry.name)
         # An entry that a revert brings back is not new either.
@@ -313,7 +322,7 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
             content == entry_content(tree, entry.name) for _, tree in trees
         ):
             continue
-        for label, tree in trees:
+        for label, tree in [*trees, *older]:
             # The notes and the pending list go by name, so new text under a name that is
             # already released would reach nobody, and old text under a new name would be
             # announced again.
@@ -355,11 +364,21 @@ def breaking_mark(subject: str, body: str) -> str | None:
     return None
 
 
-def adds_entry(base: release.Source, source: release.Source) -> bool:
-    """Whether ``source`` has a new entry; a renamed or copied one is not new."""
-    old = [entry_content(base, name) for name in entry_files(base)]
+def adds_entry(root: Path, base: str, source: release.Source) -> bool:
+    """Whether ``source`` has a new entry.
+
+    One that is renamed, copied or brought back from a release is not new.
+    """
+    base_tree = release.GitCommit(root, base)
+    trees = [tree for _, tree in [*release_trees(root, base), *older_releases(root)]]
+    old = [
+        entry_content(tree, name)
+        for tree in [base_tree, *trees]
+        for name in entry_files(tree)
+    ]
     return any(
-        entry_content(source, entry.name) not in old for entry in pending(base, source)
+        entry_content(source, entry.name) not in old
+        for entry in pending(base_tree, source)
     )
 
 
@@ -373,14 +392,14 @@ def read_pull_request(path: Path) -> tuple[str, str]:
 
 
 def require_for_pull_request(
-    title: str, body: str, base: release.Source, source: release.Source
+    root: Path, title: str, body: str, base: str, source: release.Source
 ) -> None:
     again = "re-run this job, which reads the current title and description"
     try:
         mark = breaking_mark(title, body)
     except release.ReleaseError as error:
         raise release.ReleaseError(f"{error}; correct it and {again}") from error
-    if mark and not adds_entry(base, source):
+    if mark and not adds_entry(root, base, source):
         raise release.ReleaseError(
             f"{mark} marks a breaking change, but the pull request adds no entry under "
             f"{DIRECTORY}/ (see {README}); if the mark is wrong, remove it and {again}"
@@ -402,7 +421,7 @@ def require_for_commits(root: Path, base: str) -> None:
         try:
             check_against_releases(root, parent, tree)
             mark = breaking_mark(commit.subject, commit.body)
-            if mark and not adds_entry(release.GitCommit(root, parent), tree):
+            if mark and not adds_entry(root, parent, tree):
                 raise release.ReleaseError(
                     f"{mark} marks a breaking change, but the commit adds no entry under "
                     f"{DIRECTORY}/ (see {README})"
@@ -447,10 +466,10 @@ def command_require(args: argparse.Namespace, root: Path) -> None:
     if args.pull_request is None:
         require_for_commits(root, args.base)
     else:
+        require_history(root)
         title, body = read_pull_request(args.pull_request)
-        require_for_pull_request(
-            title, body, base_commit(args, root), release.WorkingTree(root)
-        )
+        base = base_commit(args, root).sha
+        require_for_pull_request(root, title, body, base, release.WorkingTree(root))
 
 
 def build_parser() -> argparse.ArgumentParser:

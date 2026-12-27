@@ -3006,6 +3006,28 @@ def command_commit_payload(args: argparse.Namespace, root: Path, runner: Runner)
     return 0
 
 
+def require_published_predecessor(root: Path, version: str, runner: Runner) -> None:
+    """Fail when the newest tag below ``version`` has no GitHub Release.
+
+    The notes of ``version`` start from that tag, and entries under ``upgrades/`` that it
+    contains may already be deleted, so nobody would ever read them.
+    """
+    previous = previous_tag(root, version)
+    if previous is None:
+        return
+    path = f"repos/{github_repository()}/releases/tags/{previous}"
+    found = gh_get(runner, path, "--jq", ".tag_name")
+    if found is None:
+        raise ReleaseError(
+            f"{previous} has a tag but no GitHub Release; promote it before v{version}, "
+            "because the notes start from it"
+        )
+    if found.removesuffix("\n") != previous:
+        raise ReleaseError(
+            f"the release of {previous} is named {one_line(repr(found)[:200])}"
+        )
+
+
 def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     state = tag_state(args.version, args.commit, runner)
     # The state is printed before a refusal, so a caller that captures it always has one.
@@ -3016,6 +3038,7 @@ def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> i
         raise ReleaseError(
             f"v{args.version} points at a commit other than {args.commit}"
         )
+    require_published_predecessor(root, args.version, runner)
     if args.github_output:
         # Resuming an older version must not make it the Latest release.
         latest = is_newest_release(root, args.version)

@@ -229,9 +229,10 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 | The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
 | A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |
 | Release Prepare says that `main` moved | Dispatch it again. |
-| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. |
+| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. An administrator has to remove the tag before that version can be promoted. |
+| Promote says that an earlier version has a tag but no GitHub Release | Promote that version first, because the notes of the next one start from its tag. If it cannot be published any more, an administrator has to remove its tag. Then restore every entry under `upgrades/` that was deleted since. |
 | Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
-| The tag exists but the Release does not | Dispatch promote again, before you prepare another version: the notes of the next version start from this tag. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
+| The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
 | The Release is already published | Promote refuses. Prepare the next version. |
 | Release Prepare ran before for this version | A failed run deletes its own branch, but a cancelled run can leave `release-prep/X.Y.Z` behind. Delete that branch, and close its pull request, before you dispatch again. |
 
@@ -345,7 +346,7 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `retag`: tag every image digest with the version, and never move an existing tag.
 - `notes`: write the GitHub Release notes. Entries under `upgrades/` that are new since the previous release become the section "Breaking changes and upgrade steps".
 - `commit-payload`: print the GraphQL request that commits the version bump of the working tree.
-- `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1.
+- `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1. So do the others while the newest earlier tag has no GitHub Release.
 - `images-equal`: exit 1 unless two image plans are identical.
 - `build-status`: print one line about the push build of a commit. It is a hint, not a gate.
 - `scan-targets`: print the images that the daily scan covers.
