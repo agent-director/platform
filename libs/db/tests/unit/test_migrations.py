@@ -542,7 +542,7 @@ def test_the_delete_guard_helper_registers_and_renders() -> None:
 
 def _narrowed_role(
     monkeypatch: pytest.MonkeyPatch,
-    tables: Mapping[str, tuple[str, ...]],
+    tables: helpers.TableListing,
     *,
     revision: str = helpers.BASELINE_REVISION,
 ) -> None:
@@ -611,7 +611,14 @@ def test_the_worker_role_is_granted_its_listing_and_nothing_else(
     *grants, execute = op.statements
     assert len(grants) == len(helpers.WORKER_TABLES)
     assert all(s.endswith(" TO platform_worker") for s in grants)
-    assert "GRANT SELECT, INSERT ON public.run_events TO platform_worker" in grants
+    # The columns are listed in test_db_privileges.py; here only the shape of the
+    # statements: one per table, the whole-table privilege first.
+    by_table = {s.split(" ON public.")[1].split(" TO ")[0]: s for s in grants}
+    assert by_table["run_events"].startswith("GRANT SELECT, INSERT (id, ")
+    assert by_table["runs"].startswith("GRANT SELECT, INSERT (id, ")
+    assert ", UPDATE (" in by_table["runs"]
+    assert by_table["project_integration_bindings"].startswith("GRANT SELECT (id, ")
+    assert "credential_id" not in by_table["project_integration_bindings"]
     assert "GRANT SELECT ON public.workflow_nodes TO platform_worker" in grants
     assert "ARRAY['platform_worker']::text[]" in execute
     assert not any("platform_app" in s for s in op.statements)
@@ -639,6 +646,85 @@ def test_a_bad_listing_is_refused_before_any_sql(
     message: str,
 ) -> None:
     # A valid entry first: it must not be granted when a later one is refused.
+    _narrowed_role(monkeypatch, {"workflows": ("SELECT",), **listing})
+    op = RecordingOp()
+    with pytest.raises(ValueError, match=message):
+        helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    assert op.statements == []
+
+
+def test_a_listing_names_columns_for_a_privilege(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _narrowed_role(
+        monkeypatch,
+        {
+            "runs": (
+                "SELECT",
+                helpers.ColumnPrivilege("INSERT", ("id", "status")),
+                helpers.ColumnPrivilege("UPDATE", ("status",)),
+            ),
+            "run_events": (helpers.ColumnPrivilege("SELECT", ("id", "payload")),),
+            "workflows": ("SELECT",),
+        },
+    )
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    *grants, _execute = op.statements
+    assert grants == [
+        (
+            "GRANT SELECT, INSERT (id, status), UPDATE (status)"
+            " ON public.runs TO platform_narrow"
+        ),
+        "GRANT SELECT (id, payload) ON public.run_events TO platform_narrow",
+        "GRANT SELECT ON public.workflows TO platform_narrow",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("listing", "message"),
+    [
+        ({"runs": (helpers.ColumnPrivilege("SELECT", ()),)}, "no column"),
+        ({"runs": (helpers.ColumnPrivilege("SELECT", ("id", "id")),)}, "twice"),
+        ({"runs": (helpers.ColumnPrivilege("DELETE", ("id",)),)}, "limited to columns"),
+        ({"runs": (helpers.ColumnPrivilege("TRUNCATE", ("id",)),)}, "not a privilege"),
+        ({"runs": (helpers.ColumnPrivilege("select", ("id",)),)}, "not a privilege"),
+        ({"runs": (helpers.ColumnPrivilege("SELECT", ("a column",)),)}, "unsafe"),
+        ({"runs": (helpers.ColumnPrivilege("SELECT", ("id; DROP",)),)}, "unsafe"),
+        ({"runs": ("SELECT", "SELECT")}, "more than once"),
+        (
+            {"runs": ("SELECT", helpers.ColumnPrivilege("SELECT", ("id",)))},
+            "more than once",
+        ),
+        (
+            {"runs": (helpers.ColumnPrivilege("SELECT", ("id",)), "SELECT")},
+            "more than once",
+        ),
+        (
+            {
+                "runs": (
+                    helpers.ColumnPrivilege("UPDATE", ("status",)),
+                    helpers.ColumnPrivilege("UPDATE", ("ended_at",)),
+                )
+            },
+            "more than once",
+        ),
+        (
+            {"run_events": (helpers.ColumnPrivilege("UPDATE", ("event_type",)),)},
+            "taken away",
+        ),
+        (
+            {"audit_events": (helpers.ColumnPrivilege("UPDATE", ("event_type",)),)},
+            "taken away",
+        ),
+        ({"runs": ()}, "no privilege"),
+    ],
+)
+def test_a_bad_column_listing_is_refused_before_any_sql(
+    monkeypatch: pytest.MonkeyPatch,
+    listing: helpers.TableListing,
+    message: str,
+) -> None:
     _narrowed_role(monkeypatch, {"workflows": ("SELECT",), **listing})
     op = RecordingOp()
     with pytest.raises(ValueError, match=message):
@@ -767,10 +853,29 @@ def test_runtime_roles_default_to_the_app_and_worker_roles(
 
 def test_the_worker_role_lists_what_it_reads_and_what_it_writes() -> None:
     tables = helpers.WORKER_TABLES
-    assert tables["runs"] == ("SELECT", "INSERT", "UPDATE")
-    assert tables["run_events"] == ("SELECT", "INSERT")
+    import_columns = {"origin", "import_batch_id", "imported_at"}
+
+    def columns(table: str) -> dict[str, tuple[str, ...]]:
+        return {
+            entry.privilege: entry.columns
+            for entry in tables[table]
+            if isinstance(entry, helpers.ColumnPrivilege)
+        }
+
+    assert tables["runs"][0] == tables["run_events"][0] == "SELECT"
+    assert list(columns("runs")) == ["INSERT", "UPDATE"]
+    assert list(columns("run_events")) == ["INSERT"]
+    assert set(columns("runs")["INSERT"]).isdisjoint(import_columns)
+    assert set(columns("run_events")["INSERT"]).isdisjoint(import_columns)
+    updated = set(columns("runs")["UPDATE"])
+    assert updated < set(columns("runs")["INSERT"])
+    assert updated.isdisjoint({"id", "owner_id", "project_id", "task_id", "created_at"})
+    assert list(columns("project_integration_bindings")) == ["SELECT"]
+    bindings = columns("project_integration_bindings")["SELECT"]
+    assert "credential_id" not in bindings
+    assert import_columns <= set(bindings)
     reads = {table for table, privileges in tables.items() if privileges == ("SELECT",)}
-    assert reads == set(tables) - {"runs", "run_events"}
+    assert reads == set(tables) - {"runs", "run_events", "project_integration_bindings"}
     assert {
         "workflows",
         "workflow_nodes",

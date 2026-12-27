@@ -8,8 +8,10 @@ decides between a fresh install, an up-to-date schema and a pending upgrade,
 refuses a schema that is ahead of the image, runs the backup hook before
 touching a managed schema, applies Alembic, verifies the stored revision,
 re-asserts the grants again and checks the runtime roles once more.
-Because the lock and the DDL share a session, losing the session rolls the DDL
-back together with the lock.
+Alembic checks the roles inside the transaction of the last revision
+(``migrations/env.py``), so a refusal rolls that revision back. Because the
+lock and the DDL share a session, losing the session rolls the DDL back
+together with the lock.
 """
 
 import contextlib
