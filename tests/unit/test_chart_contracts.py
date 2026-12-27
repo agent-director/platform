@@ -1287,6 +1287,8 @@ def pod_reach(documents: list[Manifest], targets: set[str]) -> Reach:
                 for rule in policy["spec"].get(direction) or []:
                     # Left out or empty, either list would mean "any".
                     assert rule.get(key) and rule.get("ports"), policy["metadata"]
+                    # The checks here compare single ports, so a range would go unseen.
+                    assert not any("endPort" in entry for entry in rule["ports"])
 
     def admits(pod: str, direction: str, peer: str, protocol: str, number: int) -> bool:
         return not policies[pod] or any(
@@ -1425,6 +1427,17 @@ def test_only_the_named_callers_reach_temporal(
     assert set(temporal_jobs(documents)) == jobs
     assert temporal_reach(documents) == expected_temporal_reach(
         frontend_callers, jobs, port
+    )
+    # A path needs both sides, so each side is also checked alone.
+    servers_policy, jobs_policy = (
+        resource(documents, "NetworkPolicy", workload(component))
+        for component in ("temporal-netpol", "temporal-jobs-netpol")
+    )
+    assert allowed_workloads(
+        documents, servers_policy, "ingress", port
+    ) == frontend_callers | set(TEMPORAL_SERVERS.values())
+    assert allowed_workloads(documents, jobs_policy, "egress", port) == (
+        {TEMPORAL_FRONTEND} if NAMESPACE_JOB in jobs else set()
     )
 
 
