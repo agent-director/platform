@@ -379,7 +379,7 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
 
 2. Decrypt on the workstation to a file, never a pipe: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status, then check `sha256(restore.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the receipt line.
 3. Stop writers: scale `unified-api` and the workers to 0.
-4. As the cluster superuser run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The superuser credential is the Zalando `postgres` user's Secret, `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (keys `username` and `password`; confirm the name with `kubectl get secret -n <ns>`). Start a one-off pod with that Secret and `PGDATABASE=postgres`, then run `kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE platform WITH (FORCE)' -c 'CREATE DATABASE platform OWNER platform'` and delete the pod. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
+4. As the cluster superuser run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`, also when the database is empty, because it may already have a mark (see "The mark of a database"). The superuser credential is the Zalando `postgres` user's Secret, `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (keys `username` and `password`; confirm the name with `kubectl get secret -n <ns>`). Start a one-off pod with that Secret and `PGDATABASE=postgres`, then run `kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE platform WITH (FORCE)' -c 'CREATE DATABASE platform OWNER platform'` and delete the pod. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
 5. As the owner (Secret `platform.<release>-db.credentials.postgresql.acid.zalan.do`, `PGDATABASE=platform`, no `--role`), copy the dump into a one-off pod, filter the archive and restore it. Do not pass `--no-privileges`; the dump carries the table and schema grants. Do not pass `--create` either: it would restore the mark of the old database (see "The mark of a database").
 
    ```sh
@@ -395,15 +395,15 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
 
 ## The mark of a database
 
-The migrator keeps a mark in the comment of the `platform` database (`COMMENT ON DATABASE`). A restore into an existing database, as described under "Restore (the only rollback)", does not set that comment, so a database that was filled from a dump has no mark, whatever the age of the dump. **Never restore a platform dump with `pg_restore --create`:** the dump holds the comment, and that option alone brings it back, so the copy would look like the original. A rename keeps the mark, and a copy made with `CREATE DATABASE ... TEMPLATE` has none. Every role can read it, and only the owner or a superuser can change it. **Nobody may comment on this database by hand.**
+The migrator keeps a mark in the comment of the `platform` database (`COMMENT ON DATABASE`). The restore described under "Restore (the only rollback)" creates a new database and does not set that comment, so the restored database has no mark, whatever the age of the dump. **Never let a dump create the platform database itself** (`pg_restore --create`, `pg_dump --create`, `pg_dumpall`): the dump then sets the comment too, and the copy looks like the original. A rename keeps the mark, and a copy made with `CREATE DATABASE ... TEMPLATE` has none. Every role can read it, and only the owner or a superuser can change it. **Nobody may comment on this database by hand.**
 
 | Comment | Meaning |
 |---|---|
-| `agent-director v1 state=open` | In use. ` restored=<time>` follows if the data ever came from a restore |
+| `agent-director v1 state=open` | In use. A space and `restored=<time>` may follow: the time of a restore that has been confirmed. Without it, the data may still come from a restore |
 | `agent-director v1 state=loading` | A restore is filling the database and has not finished |
 | `agent-director v1 state=locked since=<time> cause=<word> backup=<time or unknown>` | The data came from a restore that nobody has confirmed |
 
-Times are UTC with microseconds (`2026-12-27T11:44:03.000000Z`). `database_mark.read` accepts only text that `database_mark.write` produces.
+Times are UTC with microseconds (`2026-12-27T11:44:03.000000Z`). `database_mark.read` accepts only text that `database_mark.write` produces. `director-db upgrade` itself writes only `state=open`, also after a restore.
 
 `director-db upgrade` reads the mark under the migration lock, after it has refused a schema that is ahead of the image and before it changes anything:
 
@@ -411,9 +411,9 @@ Times are UTC with microseconds (`2026-12-27T11:44:03.000000Z`). `database_mark.
 - **No mark, but a schema:** it writes `open` once the schema is at head and the roles are checked, and logs `the database had a schema and no mark; marked it as open`. That happens after a restore from a dump and once for a database from before the mark existed.
 - **`open` or `locked`:** it migrates and leaves the mark as it is.
 - **`loading`:** refused with `DatabaseMarkError` (exit 1), because the data is incomplete. Restore the backup into a new database.
-- **Any other comment:** refused with `DatabaseMarkError` (exit 1). The message gives the statement that shows the comment; it never prints the text. If the comment starts with `agent-director`, a newer release may have written it, so deploy that release. Otherwise save the text elsewhere, remove it as the owner with `COMMENT ON DATABASE platform IS NULL`, and let the migrator run again.
+- **Any other comment:** refused with `DatabaseMarkError` (exit 1). The message gives the statement that shows the comment; it never prints the text. If the comment starts with `agent-director`, a newer release may have written it, so deploy that release. Otherwise save the text elsewhere, remove it as the owner with `COMMENT ON DATABASE platform IS NULL`, and let the migrator run again. The migrator runs at every start of a `unified-api` pod, so such a comment keeps the API down from the next restart on, even when no revision is pending.
 
-Only `director-db upgrade` handles the mark. A direct `alembic upgrade` neither checks nor sets it, and the Vikunja database has none. The mark does not notice a volume snapshot, a disk image, or tables that were dropped and loaded again inside the same database: these keep the comment.
+Only `director-db upgrade` handles the mark. A direct `alembic upgrade` neither checks nor sets it, and the Vikunja database has none. The mark does not notice a copy of the whole server (a volume snapshot, a disk image, a point-in-time recovery), nor a dump that is loaded into a database that already has a mark: one whose tables were dropped, or an empty one that a failed first install left behind.
 
 To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()`.
 

@@ -23,6 +23,7 @@ from _migration_support import (
     RecordingHook,
     connect,
     packaged_head,
+    read_mark,
     run_sql,
     scalar,
     write_test_revision,
@@ -33,7 +34,6 @@ from sqlalchemy import Connection, text
 from agent_director_db import database_mark, migrate
 from agent_director_db.backup_types import BackupHook
 from agent_director_db.database_mark import DatabaseMarkError, Loading, Locked, Open
-from agent_director_db.engine import create_sync
 from agent_director_db.locks import (
     MIGRATION_LOCK_KEY,
     LockTimeout,
@@ -77,15 +77,6 @@ def _revision(env: DbEnv) -> str | None:
 
 def _table_exists(env: DbEnv, name: str) -> bool:
     return scalar(env.owner, f"SELECT to_regclass('public.{name}')") is not None
-
-
-def _mark(env: DbEnv) -> object:
-    engine = create_sync(env.owner)
-    try:
-        with engine.connect() as connection:
-            return database_mark.read(connection)
-    finally:
-        engine.dispose()
 
 
 def _comment(env: DbEnv, comment: str | None) -> None:
@@ -710,9 +701,9 @@ def test_a_fresh_install_is_marked_before_its_first_revision(
 ) -> None:
     seen: list[object] = []
     with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
-        _run(fresh_db, before_migrate=lambda _: seen.append(_mark(fresh_db)))
+        _run(fresh_db, before_migrate=lambda _: seen.append(read_mark(fresh_db.owner)))
     assert seen == [Open()]
-    assert _mark(fresh_db) == Open()
+    assert read_mark(fresh_db.owner) == Open()
     assert "no mark" not in caplog.text
 
 
@@ -725,11 +716,11 @@ def test_an_install_that_died_before_its_first_revision_starts_again(
     with pytest.raises(RuntimeError, match="died"):
         _run(fresh_db, before_migrate=die)
     assert _revision(fresh_db) is None
-    assert _mark(fresh_db) == Open()
+    assert read_mark(fresh_db.owner) == Open()
 
     with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
         assert _run(fresh_db).outcome is UpgradeOutcome.FRESH_INSTALL
-    assert _mark(fresh_db) == Open()
+    assert read_mark(fresh_db.owner) == Open()
     assert "no mark" not in caplog.text
 
 
@@ -745,12 +736,12 @@ def test_an_install_that_died_half_way_is_marked_and_goes_on(
     with pytest.raises(RuntimeError, match="test revision failure"):
         _run(fresh_db, version_locations=[str(broken)])
     assert _revision(fresh_db) == packaged_head()
-    assert _mark(fresh_db) == Open()
+    assert read_mark(fresh_db.owner) == Open()
 
     with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
         result = _run(fresh_db, version_locations=[str(fixed)])
     assert result.outcome is UpgradeOutcome.UPGRADED
-    assert _mark(fresh_db) == Open()
+    assert read_mark(fresh_db.owner) == Open()
     assert "no mark" not in caplog.text
 
 
@@ -763,11 +754,11 @@ def test_a_schema_without_a_mark_is_marked_once(
 ) -> None:
     if pending:
         write_test_revision(tmp_path, "9302_next", packaged_head(), ["SELECT 1"])
-    assert _mark(migrated_db) == database_mark.Missing()
+    assert read_mark(migrated_db.owner) == database_mark.Missing()
 
     with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
         result = _run(migrated_db, version_locations=[str(tmp_path)])
-        assert _mark(migrated_db) == Open()
+        assert read_mark(migrated_db.owner) == Open()
         assert caplog.text.count("had a schema and no mark") == 1
         _run(migrated_db, version_locations=[str(tmp_path)])
     assert result.outcome is (
@@ -784,7 +775,7 @@ def test_a_failed_upgrade_leaves_a_missing_mark_missing(
     )
     with pytest.raises(RuntimeError, match="test revision failure"):
         _run(migrated_db, version_locations=[str(tmp_path)])
-    assert _mark(migrated_db) == database_mark.Missing()
+    assert read_mark(migrated_db.owner) == database_mark.Missing()
 
 
 @pytest.mark.parametrize(
@@ -801,7 +792,7 @@ def test_an_upgrade_keeps_the_mark_it_finds(
     _comment(migrated_db, database_mark.render(mark))
     for expected in (UpgradeOutcome.UPGRADED, UpgradeOutcome.UP_TO_DATE):
         assert _run(migrated_db, version_locations=[str(tmp_path)]).outcome is expected
-        assert _mark(migrated_db) == mark
+        assert read_mark(migrated_db.owner) == mark
 
 
 @pytest.mark.parametrize("schema", ["empty", "at head", "pending"])
@@ -853,4 +844,4 @@ def test_an_unmanaged_schema_is_refused_without_a_mark(fresh_db: DbEnv) -> None:
         run_sql(connection, "CREATE TABLE public.stray (id int)")
     with pytest.raises(UnmanagedSchemaError):
         _run(fresh_db)
-    assert _mark(fresh_db) == database_mark.Missing()
+    assert read_mark(fresh_db.owner) == database_mark.Missing()

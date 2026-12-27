@@ -1,11 +1,11 @@
 """The mark that tells a restored platform database from the original.
 
-The mark is the comment of the database. A restore into an existing database does
-not set that comment, so a database that was filled from a dump has none, whatever
-the age of the dump. ``pg_restore --create`` is the exception: the dump holds the
-comment and that option restores it, so a platform dump is never restored that way.
-Renaming the database keeps the mark. Every role can read it, and only the owner or
-a superuser can change it.
+The mark is the comment of the database. A dump that is loaded into a newly created
+database does not set that comment, so the restored database has none, whatever the
+age of the dump. A dump that creates the database itself (``pg_restore --create``)
+does set it, so a platform dump is never restored that way. Renaming the database
+keeps the mark. Every role can read it, and only the owner or a superuser can
+change it.
 
 ``read`` and ``write`` use the connection's current transaction. This module
 imports neither Alembic nor any operational dependency.
@@ -38,7 +38,11 @@ def _require_aware(value: datetime, what: str) -> None:
 
 @dataclass(frozen=True)
 class Open:
-    """The database is in use. ``restored`` is set if its data came from a restore."""
+    """The database is in use.
+
+    ``restored`` is the time of a restore that has been confirmed. Without it, the
+    data may still come from a restore.
+    """
 
     restored: datetime | None = None
 

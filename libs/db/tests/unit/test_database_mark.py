@@ -6,12 +6,12 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from _migration_support import DbEnv, PgServer, connect
+from _migration_support import DbEnv, PgServer, connect, read_mark
 from psycopg import sql
 from sqlalchemy import Connection
 from sqlalchemy.exc import ProgrammingError
 
-from agent_director_db import database_mark
+from agent_director_db import cli, database_mark
 from agent_director_db.database_mark import (
     DatabaseMarkError,
     Loading,
@@ -58,11 +58,6 @@ def _connection(env: Mapping[str, str]) -> Generator[Connection]:
             yield connection
     finally:
         engine.dispose()
-
-
-def _read(env: Mapping[str, str]) -> object:
-    with _connection(env) as connection:
-        return database_mark.read(connection)
 
 
 def _write(env: Mapping[str, str], mark: Mark) -> None:
@@ -134,13 +129,13 @@ def test_a_time_without_a_zone_is_refused() -> None:
 
 
 def test_a_database_without_a_comment_has_no_mark(fresh_db: DbEnv) -> None:
-    assert _read(fresh_db.owner) == Missing()
+    assert read_mark(fresh_db.owner) == Missing()
 
 
 def test_every_mark_survives_the_database(fresh_db: DbEnv) -> None:
     for mark, _ in MARKS:
         _write(fresh_db.owner, mark)
-        assert _read(fresh_db.owner) == mark
+        assert read_mark(fresh_db.owner) == mark
 
 
 def test_a_rolled_back_transaction_leaves_the_old_mark(fresh_db: DbEnv) -> None:
@@ -149,7 +144,7 @@ def test_a_rolled_back_transaction_leaves_the_old_mark(fresh_db: DbEnv) -> None:
         database_mark.write(connection, Loading())
         assert database_mark.read(connection) == Loading()
         connection.rollback()
-    assert _read(fresh_db.owner) == Open()
+    assert read_mark(fresh_db.owner) == Open()
 
 
 def test_every_role_reads_the_mark_and_only_the_owner_changes_it(
@@ -158,10 +153,10 @@ def test_every_role_reads_the_mark_and_only_the_owner_changes_it(
     locked = Locked(since=SINCE, cause="restore", backup=TAKEN)
     _write(migrated_db.owner, locked)
     for env in (migrated_db.app, migrated_db.worker, migrated_db.probe):
-        assert _read(env) == locked
+        assert read_mark(env) == locked
         with pytest.raises(ProgrammingError, match="must be owner of database"):
             _write(env, Open())
-    assert _read(migrated_db.owner) == locked
+    assert read_mark(migrated_db.owner) == locked
 
 
 def test_a_rename_keeps_the_mark_and_a_copy_has_none(
@@ -179,7 +174,7 @@ def test_a_rename_keeps_the_mark_and_a_copy_has_none(
                     sql.Identifier(copy), original
                 )
             )
-            assert _read({**fresh_db.owner, "PGDATABASE": copy}) == Missing()
+            assert read_mark({**fresh_db.owner, "PGDATABASE": copy}) == Missing()
 
             admin.execute(
                 sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
@@ -187,9 +182,9 @@ def test_a_rename_keeps_the_mark_and_a_copy_has_none(
                 )
             )
             env = {**fresh_db.owner, "PGDATABASE": renamed}
-            assert _read(env) == Loading()
+            assert read_mark(env) == Loading()
             _write(env, Open(restored=SINCE))
-            assert _read(env) == Open(restored=SINCE)
+            assert read_mark(env) == Open(restored=SINCE)
         finally:
             for name in (copy, renamed):
                 admin.execute(
@@ -222,3 +217,15 @@ def test_a_refusal_never_shows_the_comment(fresh_db: DbEnv) -> None:
         database_mark.require_migratable(connection)
     assert "555" not in str(excinfo.value)
     assert "IS NULL" in str(excinfo.value)
+
+
+def test_a_refused_upgrade_exits_one_and_is_not_retried_as_temporary(
+    fresh_db: DbEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(fresh_db.owner, Loading())
+    for key, value in fresh_db.owner.items():
+        monkeypatch.setenv(key, value)
+    assert cli.main(["upgrade"]) == cli.EXIT_ERROR == 1
+    assert "DatabaseMarkError: a restore into this database" in capsys.readouterr().err

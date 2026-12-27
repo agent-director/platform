@@ -2,15 +2,15 @@
 
 ``upgrade`` waits for the database and every runtime and probe role, then opens
 one migration connection and takes the session-level migration lock on it. That
-same connection refuses a database whose mark forbids a migration
-(``database_mark``), re-asserts the baseline grants, refuses a runtime role that
-does not hold the privileges the baseline gives it (``runtime_grants``),
-decides between a fresh install, an up-to-date schema and a pending upgrade,
-refuses a schema that is ahead of the image, runs the backup hook before
-touching a managed schema, applies Alembic, verifies the stored revision,
-re-asserts the grants again and checks the runtime roles once more. An empty
-database is marked before its first revision, and a schema without a mark once it
-is at head.
+same connection refuses a schema that is ahead of the image and a database whose
+mark forbids a migration (``database_mark``), re-asserts the baseline grants,
+refuses a runtime role that does not hold the privileges the baseline gives it
+(``runtime_grants``), decides between a fresh install, an up-to-date schema and
+a pending upgrade, runs the backup hook before touching a managed schema,
+applies Alembic, verifies the stored revision, re-asserts the grants again and
+checks the runtime roles once more. An empty database is marked before its first
+revision, and a schema without a mark once it is at head.
+
 Alembic checks the roles inside the transaction of the last revision
 (``migrations/env.py``), so a refusal rolls that revision back. Because the
 lock and the DDL share a session, losing the session rolls the DDL back

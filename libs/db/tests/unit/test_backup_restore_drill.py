@@ -28,6 +28,7 @@ from _migration_support import (
     PgServer,
     connect,
     packaged_head,
+    read_mark,
     run_sql,
     scalar,
     write_test_revision,
@@ -93,15 +94,6 @@ def _contents(env: Mapping[str, str]) -> dict[str, list[str]]:
             )
             contents[table] = sorted(row[0] for row in connection.execute(query))
     return contents
-
-
-def _mark(env: Mapping[str, str]) -> object:
-    engine = create_sync(env)
-    try:
-        with engine.connect() as connection:
-            return database_mark.read(connection)
-    finally:
-        engine.dispose()
 
 
 def _app_grants(env: Mapping[str, str]) -> dict[str, bool]:
@@ -178,7 +170,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     engine = create_sync(owner)
     seed_records(engine, 0)
     engine.dispose()
-    assert _mark(owner) == database_mark.Open()
+    assert read_mark(owner) == database_mark.Open()
     rows_at_dump = _contents(owner)
     empty = [table for table, rows in rows_at_dump.items() if not rows]
     assert empty == [], "every platform table holds a row to restore"
@@ -278,7 +270,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     ) == (extensions_before)
 
     # Without --create the mark stays behind, which is how a restore is noticed.
-    assert _mark(owner) == database_mark.Missing()
+    assert read_mark(owner) == database_mark.Missing()
     with_create = subprocess.run(
         [str(tools / "pg_restore"), "--create", "-f", "-", str(restore)],
         capture_output=True,
@@ -292,7 +284,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         owner, lock_timeout_s=60, backup=NoopHook(), version_locations=[str(versions)]
     )
     assert outcome.outcome == migrate.UpgradeOutcome.UPGRADED
-    assert _mark(owner) == database_mark.Open()
+    assert read_mark(owner) == database_mark.Open()
     assert scalar(owner, "SELECT version_num FROM alembic_version") == _NEXT_REVISION
     assert "after_dump" in _tables(owner)
 
