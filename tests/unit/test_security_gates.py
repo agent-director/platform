@@ -3,8 +3,10 @@
 import fnmatch
 import functools
 import hashlib
+import io
 import json
 import os
+import pty
 import re
 import shlex
 import shutil
@@ -419,16 +421,19 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
     assert trivy["exit-code"] == 1
     assert trivy["cache-dir"] == ".cache/trivy"
     assert "db" not in trivy
-    skip_dirs = set(trivy["scan"]["skip-dirs"])
-    assert {
-        "hack",
+    assert _makefile_var("TRIVY_REPO_SKIP_DIRS").split(",") == [
+        ".cache",
         ".claude",
+        ".mise",
         ".nx",
+        ".venv",
+        "hack",
+        "node_modules",
         "apps/ui/node_modules",
         "apps/ui/.cache",
         "apps/ui/.next",
-    } <= skip_dirs
-    assert not any(str(entry).startswith("frontend/") for entry in skip_dirs)
+        ".git",
+    ]
 
     checkov = yaml.safe_load((ROOT / ".checkov.yaml").read_text())
     assert "skip-path" not in checkov
@@ -780,6 +785,8 @@ def test_scan_iac_gives_trivy_the_recipient_and_scans_substrate_separately() -> 
         line.endswith(f"--helm-values {POLICY_TEST_IMAGES} charts/image-policy")
         for line in lines
     )
+    (whole_repository,) = [line for line in lines if line.endswith(" .")]
+    assert "--skip-dirs $(TRIVY_REPO_SKIP_DIRS) " in whole_repository
 
 
 def test_every_recipe_gives_the_policy_chart_its_test_list() -> None:
@@ -1205,6 +1212,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.gitignore",
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
+        "{workspaceRoot}/trivy-image-secrets.yaml",
         "{workspaceRoot}/.betterleaks.toml",
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.checkov.yaml",
@@ -2393,7 +2401,14 @@ case "$cmd" in
     exec "$REAL_PYTHON" "$FAKE_REPO_ROOT/tools/scripts/images.py" --format tsv
     ;;
   docker)
+    [[ "$*" != "image inspect "* ]] || exit "${FAKE_INSPECT_EXIT:-0}"
     exit 0
+    ;;
+  crane)
+    manifest='{"config": {}}'
+    # A digest that the manifest lists is one platform of it.
+    [[ "${FAKE_MANIFEST:-}" != *"${2##*@}"* ]] || FAKE_MANIFEST=""
+    printf '%s\n' "${FAKE_MANIFEST:-$manifest}"
     ;;
   trivy)
     subcmd="$1"
@@ -2448,8 +2463,9 @@ case "$cmd" in
         fi
         exit "${FAKE_SBOM_EXIT:-0}"
       fi
+      printf '%b' "${FAKE_TRIVY_LOG:-T\tDEBUG\tstarted\n}" >&2
       cp "$FAKE_TRIVY_REPORT" "$out"
-      exit 0
+      exit "${FAKE_SCAN_EXIT:-0}"
     elif [[ "$subcmd" == convert ]]; then
       exit_code=0
       severities=""
@@ -2549,7 +2565,8 @@ def test_makefile_scan_image_splits_os_and_library_severity_gates(
     tmp_path: Path, results: list[dict[str, Any]], expected_ok: bool
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, tmp_path / name)
     (tmp_path / "tools/scripts").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         ROOT / "tools/scripts/scan-images.sh",
@@ -2609,7 +2626,10 @@ _SCAN_VERSION = json.dumps(
 )
 _SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
-    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret"
+    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files "
+    "outside base image layers, "
+    "AWS sample keys excepted; "
+    "package records without a name or version are not checked"
 )
 _SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
@@ -2646,6 +2666,7 @@ def _run_scan(
     flags: str = "",
     env: dict[str, str | None] | None = None,
     root_file: str | None = None,
+    without: str | None = None,
     terminate: bool = False,
 ) -> _ScanRun:
     """Run scan-images.sh in a sandbox with the fake mise.
@@ -2658,8 +2679,14 @@ def _run_scan(
     """
     repo = tmp_path / "repo"
     (repo / "tools/scripts").mkdir(parents=True)
-    for rel in ("Makefile", "trivy.yaml", "tools/scripts/scan-images.sh"):
-        shutil.copy2(ROOT / rel, repo / rel)
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        if rel != without:
+            shutil.copy2(ROOT / rel, repo / rel)
     if command == "scan-local":
         shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts")
     if root_file is not None:
@@ -2748,7 +2775,7 @@ def _run_scan(
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
         # a jq program spans several lines; only a command starts a new entry
-        if re.match(r"(trivy|jq|uv|docker) ", line) or not commands:
+        if re.match(r"(trivy|jq|uv|docker|crane) ", line) or not commands:
             commands.append(line)
         else:
             commands[-1] += "\n" + line
@@ -2759,7 +2786,7 @@ def _run_scan(
 
 def _scan_commands(run: _ScanRun, evidence: str | None = None) -> list[str]:
     """The logged commands, without the random names of the temporary reports."""
-    lines = [re.sub(r"\.[A-Za-z0-9]{8}\.json", ".TMP.json", line) for line in run.log]
+    lines = [re.sub(r"\.[A-Za-z0-9]{8}(\.json| )", r".TMP\1", line) for line in run.log]
     return [
         line.replace(evidence, "<evidence>") if evidence else line for line in lines
     ]
@@ -2771,7 +2798,8 @@ def _gate_commands(ref: str = _SCAN_REF, flags: str = "") -> list[str]:
     jq = 'if .Results then .Results |= map(select(.Class {} "os-pkgs")) else . end'
     convert = "trivy convert --config trivy.yaml --scanners {} --format table"
     image = (
-        f"trivy image --config trivy.yaml{extra} --scanners vuln,secret "
+        f"trivy image --config trivy.yaml{extra} --debug --cache-backend memory "
+        f"--scanners vuln,secret --secret-config {reports}/secrets.TMP "
         "--pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
         f"--format json --output {reports}/full.TMP.json {ref}"
     )
@@ -2817,7 +2845,10 @@ def test_scan_image_without_evidence_runs_the_gate_commands_only(
 ) -> None:
     run = _run_scan(tmp_path)
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
-    assert _scan_commands(run) == _gate_commands()
+    commands = _scan_commands(run)
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[1].startswith("jq -e ")
+    assert commands[2:] == _gate_commands()
     assert run.reports == []
 
 
@@ -2840,13 +2871,15 @@ def test_scan_image_writes_the_sbom_and_scan_result_through_make(
     assert run.reports == []
 
     commands = _scan_commands(run, evidence)
-    assert commands[:6] == _gate_commands(flags=flags)
-    assert len(commands) == 9
-    assert commands[6] == "trivy version --format json --cache-dir cache"
-    assert commands[7].startswith("jq -n ")
-    assert commands[8] == (
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[1].startswith("jq -e ")
+    assert commands[2:8] == _gate_commands(flags=flags)
+    assert len(commands) == 11
+    assert commands[8] == "trivy version --format json --cache-dir cache"
+    assert commands[9].startswith("jq -n ")
+    assert commands[10] == (
         "trivy image --config trivy.yaml --cache-dir cache --skip-db-update "
-        "--skip-java-db-update --scanners vuln --format spdx-json --exit-code 0 "
+        "--skip-java-db-update --cache-backend memory --scanners vuln --format spdx-json --exit-code 0 "
         f"--output <evidence>/.sbom.partial {_SCAN_REF}"
     )
     assert json.loads((directory / "sbom.spdx.json").read_text())["spdxVersion"]
@@ -3013,15 +3046,6 @@ def test_scan_image_evidence_is_not_left_behind_when_the_script_is_terminated(
         pytest.param("symlink", {}, id="directory-is-a-symlink"),
         pytest.param("symlink/", {}, id="directory-is-a-symlink-with-slash"),
         pytest.param("dotfile", {}, id="directory-holds-a-dotfile"),
-        pytest.param("missing", {"flags": "--ignorefile=x"}, id="flag-ignorefile"),
-        pytest.param("missing", {"flags": "--cache-dir"}, id="flag-without-value"),
-        pytest.param(
-            "missing",
-            {"env": {"TRIVY_IGNOREFILE": "sentinel-ignore-value"}},
-            id="exported-ignorefile",
-        ),
-        pytest.param("missing", {"root_file": ".trivyignore"}, id="ignore-file"),
-        pytest.param("missing", {"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )
 def test_scan_image_refuses_a_request_evidence_cannot_meet(
@@ -3038,7 +3062,342 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
     assert run.proc.returncode != 0
     assert "ERROR" in run.proc.stderr
     assert run.log == []
-    assert "sentinel-ignore-value" not in run.proc.stdout + run.proc.stderr
+
+
+@pytest.mark.parametrize("evidence", [True, False], ids=["evidence", "gate-only"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"flags": "--ignorefile=x"}, id="flag-ignorefile"),
+        pytest.param({"flags": "--skip-dirs app"}, id="flag-skip-dirs"),
+        pytest.param({"flags": "--cache-dir"}, id="flag-without-value"),
+        pytest.param(
+            {"env": {"TRIVY_IGNOREFILE": "sentinel-value"}}, id="exported-ignorefile"
+        ),
+        pytest.param(
+            {"env": {"TRIVY_SKIP_DIRS": "sentinel-value"}}, id="exported-skip-dirs"
+        ),
+        pytest.param({"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param({"root_file": "trivy-secret.yaml"}, id="secret-config"),
+    ],
+)
+def test_every_image_scan_refuses_settings_that_hide_findings(
+    tmp_path: Path, change: dict[str, Any], evidence: bool
+) -> None:
+    directory = _lay_out(tmp_path, "missing") if evidence else None
+    run = _run_scan(tmp_path, evidence=directory, **change)
+    assert run.proc.returncode != 0
+    assert "ERROR" in run.proc.stderr
+    assert run.log == []
+    assert "sentinel-value" not in run.proc.stdout + run.proc.stderr
+
+
+def test_scan_local_refuses_exported_settings_before_it_builds(tmp_path: Path) -> None:
+    run = _run_scan(tmp_path, command="scan-local", env={"TRIVY_SKIP_DIRS": "app"})
+    assert run.proc.returncode != 0
+    assert "exported variable TRIVY_SKIP_DIRS" in run.proc.stderr
+    assert run.log == []
+
+
+_OCI = "application/vnd.oci.image"
+_AMD64 = {
+    "mediaType": f"{_OCI}.manifest.v1+json",
+    "platform": {"os": "linux", "architecture": "amd64"},
+}
+_ARM64 = {**_AMD64, "platform": {"os": "linux", "architecture": "arm64"}}
+_UNKNOWN = {**_AMD64, "platform": {"os": "unknown", "architecture": "unknown"}}
+_ATTESTATION = {
+    **_UNKNOWN,
+    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+}
+
+
+@pytest.mark.parametrize(
+    ("manifest", "accepted"),
+    [
+        pytest.param({"config": {}, "layers": []}, True, id="plain-image"),
+        pytest.param({"manifests": [_AMD64, _ATTESTATION]}, True, id="attested"),
+        pytest.param({"manifests": [_AMD64, _ARM64]}, False, id="two-platforms"),
+        pytest.param({"manifests": [_AMD64, _UNKNOWN]}, False, id="unknown-entry"),
+        pytest.param(
+            {
+                "manifests": [
+                    _AMD64,
+                    {**_ARM64, "annotations": _ATTESTATION["annotations"]},
+                ]
+            },
+            False,
+            id="platform-marked-as-attestation",
+        ),
+        pytest.param(
+            {"manifests": [{**_AMD64, "mediaType": f"{_OCI}.index.v1+json"}]},
+            False,
+            id="nested-index",
+        ),
+        pytest.param({"manifests": [_ATTESTATION]}, False, id="no-image"),
+        pytest.param({}, False, id="neither-image-nor-index"),
+    ],
+)
+@pytest.mark.parametrize(
+    "kind", ["evidence", "gate-only", "gate-only-tag", "gate-only-local"]
+)
+def test_an_image_scan_needs_an_image_with_one_platform(
+    tmp_path: Path, manifest: dict[str, Any], accepted: bool, kind: str
+) -> None:
+    evidence = _lay_out(tmp_path, "missing") if kind == "evidence" else None
+    tagged = kind in ("gate-only-tag", "gate-only-local")
+    run = _run_scan(
+        tmp_path,
+        ref="ghcr.io/agent-director/unified-api:latest" if tagged else _SCAN_REF,
+        evidence=evidence,
+        env={
+            "FAKE_MANIFEST": json.dumps(manifest),
+            "FAKE_INSPECT_EXIT": "0" if kind == "gate-only-local" else "1",
+        },
+    )
+    if kind == "gate-only-local":
+        # The local Docker holds one platform, whatever the registry says.
+        accepted = True
+        assert not [c for c in run.log if c.startswith("crane")]
+    scanned = [c for c in run.log if c.startswith("trivy")]
+    if accepted:
+        assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+        assert scanned
+    else:
+        assert run.proc.returncode != 0
+        assert "exactly one platform" in run.proc.stderr
+        assert not scanned
+        assert evidence is None or os.listdir(evidence) == []
+
+
+@pytest.mark.parametrize(
+    ("line", "accepted"),
+    [
+        ("INFO\tDetected OS\tfamily=debian", True),
+        ("DEBUG\t[dpkg] Unable to parse the available file\terr=x", True),
+        ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
+        ("WARN\t[secret] The size of the scanned file is too large. Use x", True),
+        ("WARN\tUnsupported os\tfamily=none", False),
+        ("WARN\tVersion matching error\terr=x", False),
+        ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
+        ("DEBUG\tWalk error\tfile_path=x", False),
+    ],
+)
+def test_scan_image_refuses_a_scan_that_logs_trouble(
+    tmp_path: Path, line: str, accepted: bool
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    log = f"T\tDEBUG\tstarted\nT\t{line}\n"
+    run = _run_scan(tmp_path, evidence=evidence, env={"FAKE_TRIVY_LOG": log})
+    assert (run.proc.returncode == 0) is accepted, run.proc.stderr
+    assert bool(os.listdir(evidence)) is accepted
+    # Trouble is shown even where Trivy itself logs it only for debugging.
+    assert (line in run.proc.stderr) is not (accepted and line.startswith("DEBUG"))
+    assert run.reports == []
+
+
+def test_scan_image_refuses_a_log_it_cannot_read(tmp_path: Path) -> None:
+    log = "T\\t\\033[33mWARN\\033[0m\\tUnsupported os\\n"
+    run = _run_scan(tmp_path, env={"FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "unknown format" in run.proc.stderr
+
+
+def test_scan_image_fails_when_trivy_fails(tmp_path: Path) -> None:
+    log = "2026-12-26T00:00:00Z\tFATAL\tFatal error\n"
+    run = _run_scan(tmp_path, env={"FAKE_SCAN_EXIT": "1", "FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Fatal error" in run.proc.stderr
+    assert not [c for c in run.log if c.startswith("trivy convert")]
+
+
+def _tar(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _image_archive(path: Path, layers: list[dict[str, bytes]], base: bool) -> None:
+    """Write a `docker save` archive; `base` puts a CMD after the first layer."""
+    tars = {hashlib.sha256(tar).hexdigest(): tar for tar in map(_tar, layers)}
+    history: list[dict[str, Any]] = [{"created_by": "COPY"} for _ in tars]
+    if base:
+        history.insert(1, {"created_by": 'CMD ["sh"]', "empty_layer": True})
+    config: dict[str, Any] = {
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [f"sha256:{name}" for name in tars]},
+        "history": history,
+    }
+    manifest = [{"Config": "config.json", "Layers": [f"{name}.tar" for name in tars]}]
+    files = {f"{name}.tar": tar for name, tar in tars.items()}
+    files["config.json"] = json.dumps(config).encode()
+    files["manifest.json"] = json.dumps(manifest).encode()
+    path.write_bytes(_tar(files))
+
+
+# Runs the real Trivy on $ARCHIVE. The license scanner stands in for the vulnerability
+# scanner: it reads the same package lists and needs no database.
+_ARCHIVE_MISE = r"""#!/bin/bash
+set -euo pipefail
+shift 2
+cmd="$1"
+shift
+[[ "$cmd" != docker ]] || exit 0
+[[ "$cmd" == trivy ]] || exec "$REAL_JQ" "$@"
+if [[ "$1" == image ]]; then
+  args=("${@:1:$#-1}")
+  exec "$REAL_TRIVY" "${args[@]/#vuln,secret/secret,license}" --input "$ARCHIVE"
+fi
+exec "$REAL_TRIVY" "$@"
+"""
+
+
+def _scan_archive(
+    tmp_path: Path,
+    name: str,
+    layers: list[dict[str, bytes]],
+    base: bool = False,
+    stdout: int = subprocess.PIPE,
+) -> subprocess.CompletedProcess[str]:
+    repo = tmp_path / "repo"
+    (repo / "tools/scripts").mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        shutil.copy2(ROOT / rel, repo / rel)
+    mise = tmp_path / "mise"
+    mise.write_text(_ARCHIVE_MISE, encoding="utf-8")
+    mise.chmod(0o755)
+    archive = tmp_path / f"{name}.tar"
+    _image_archive(archive, layers, base)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_"))
+    }
+    env.update(
+        MISE=str(mise),
+        ARCHIVE=str(archive),
+        IMAGE_REF="archive",
+        REAL_JQ=_tool_binary("jq"),
+        REAL_TRIVY=_tool_binary("trivy"),
+        TRIVY_IMAGE_FLAGS=f"--cache-dir {tmp_path / 'cache'}",
+    )
+    return subprocess.run(
+        [str(repo / "tools/scripts/scan-images.sh"), "scan-image"],
+        cwd=repo,
+        env=env,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+_DEBIAN = {"etc/debian_version": b"13.0\n"}
+_DPKG = (
+    b"Package: zlib1g\nStatus: install ok installed\nArchitecture: amd64\n"
+    b"Version: 1:1.3-1\nDescription: x\n\n"
+)
+_DIST_INFO = "app/lib/python3.14/site-packages/x-1.0.dist-info/METADATA"
+
+
+@pytest.mark.parametrize(
+    ("files", "accepted"),
+    [
+        pytest.param({**_DEBIAN, "var/lib/dpkg/status": _DPKG}, True, id="readable"),
+        pytest.param(
+            {**_DEBIAN, "var/lib/dpkg/status": b"no colon\n" * 9}, False, id="garbage"
+        ),
+        pytest.param(
+            {
+                **_DEBIAN,
+                "var/lib/dpkg/status": _DPKG + _DPKG.replace(b"1:1.3-1", b"@@"),
+            },
+            False,
+            id="one-bad-version",
+        ),
+        pytest.param(
+            {
+                **_DEBIAN,
+                "var/lib/dpkg/status": b"Package: "
+                + b"x" * 5_000_000
+                + b"\n\n"
+                + _DPKG,
+            },
+            False,
+            id="line-too-long",
+        ),
+        pytest.param(_DEBIAN, False, id="no-package-list"),
+        pytest.param({_DIST_INFO: b"garbage\n"}, False, id="python-metadata"),
+        pytest.param(
+            {"app/node_modules/x/package.json": b"{broken"}, False, id="node-package"
+        ),
+    ],
+)
+def test_scan_image_refuses_package_lists_that_trivy_cannot_read(
+    tmp_path: Path, files: dict[str, bytes], accepted: bool
+) -> None:
+    proc = _scan_archive(tmp_path, "image", [files])
+    assert (proc.returncode == 0) is accepted, proc.stdout + proc.stderr
+    assert ("could not read everything" in proc.stderr) is not accepted
+
+
+def test_scan_image_reads_the_log_of_trivy_on_a_terminal(tmp_path: Path) -> None:
+    files = {**_DEBIAN, "var/lib/dpkg/status": b"no colon\n" * 9}
+    controller, terminal = pty.openpty()
+    try:
+        proc = _scan_archive(tmp_path, "image", [files], stdout=terminal)
+    finally:
+        os.close(terminal)
+        os.close(controller)
+    assert proc.returncode != 0
+    assert "could not read everything" in proc.stderr
+
+
+@pytest.mark.parametrize("secret", [False, True], ids=["clean", "secret-at-the-end"])
+def test_scan_image_reads_a_large_text_file_to_its_end(
+    tmp_path: Path, secret: bool
+) -> None:
+    text = b"hello world\n" * 920_000
+    if secret:
+        text += b'key = "ghp_' + b"a1B2" * 9 + b'"\n'
+    proc = _scan_archive(tmp_path, "image", [{"app/large.txt": text}])
+    assert "The size of the scanned file is too large" in proc.stderr
+    assert (proc.returncode != 0) is secret, proc.stdout + proc.stderr
+    assert ("app/large.txt" in proc.stdout) is secret
+
+
+def test_scan_image_does_not_reuse_a_layer_that_was_a_base_layer(
+    tmp_path: Path,
+) -> None:
+    """The policy text excludes base layers, but only of the image that is scanned."""
+    layers = [
+        {"app/a.py": b'key = "ghp_' + b"a1B2" * 9 + b'"\n'},
+        {"app/b.py": b"print('hello')\n"},
+    ]
+    as_base = _scan_archive(tmp_path, "with-base", layers, base=True)
+    assert as_base.returncode == 0, as_base.stdout + as_base.stderr
+    alone = _scan_archive(tmp_path, "without-base", layers)
+    assert alone.returncode != 0
+    assert "app/a.py" in alone.stdout
+
+
+def test_scan_image_searches_a_root_file_named_like_the_secret_rules(
+    tmp_path: Path,
+) -> None:
+    secret = b'key = "ghp_' + b"a1B2" * 9 + b'"\n'
+    proc = _scan_archive(tmp_path, "image", [{"trivy-image-secrets.yaml": secret}])
+    assert proc.returncode != 0
+    assert "trivy-image-secrets.yaml" in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -3109,29 +3468,29 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     expected = (
         f"no {fixable}{either(library)} library finding, "
         f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
-        f"no {either(','.join(secrets))} secret"
+        f"no {either(','.join(secrets))} secret finding in UTF-8 text files "
+        "outside base image layers, AWS sample keys excepted; "
+        "package records without a name or version are not checked"
     )
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
     assert policy == expected
 
+    # Each exception to the secret scan is named in the policy text.
+    secret_config = yaml.safe_load(
+        (ROOT / "trivy-image-secrets.yaml").read_text(encoding="utf-8")
+    )
+    assert set(secret_config) == {"disable-allow-rules", "skip-patterns", "allow-rules"}
+    assert secret_config["skip-patterns"] == []
+    assert [set(rule) for rule in secret_config["allow-rules"]] == [
+        {"id", "description", "regex"}
+    ]
+    assert secret_config["allow-rules"][0]["id"] == "aws-sample-keys"
+
     for name in (".trivyignore", "trivy-secret.yaml"):
         assert not (ROOT / name).exists()
     assert config["vulnerability"] == {"ignore-unfixed": True}
-    # Trivy also skips these at the root of an image, so none may name a path that our
-    # images use, such as app/.venv.
-    assert config["scan"]["skip-dirs"] == [
-        ".cache",
-        ".claude",
-        ".mise",
-        ".nx",
-        ".venv",
-        "hack",
-        "node_modules",
-        "apps/ui/node_modules",
-        "apps/ui/.cache",
-        "apps/ui/.next",
-        ".git",
-    ]
+    # The policy text names no skipped path, so an image scan may not skip any.
+    assert not re.search(r"--skip-(dirs|files)\b", script)
     # The script sees only its own environment, not what `mise exec` adds.
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
     assert [k for k in mise["env"] if k.startswith("TRIVY_")] == ["TRIVY_CACHE_DIR"]
@@ -3149,8 +3508,90 @@ def test_scan_image_policy_text_states_the_gates() -> None:
         "ignore-policy",
         "vex",
         "secret",
+        "skip-dirs",
         "skip-files",
     }
+
+
+def test_scan_image_needs_the_secret_rules(tmp_path: Path) -> None:
+    run = _run_scan(tmp_path, without="trivy-image-secrets.yaml")
+    assert run.proc.returncode != 0
+    assert "ERROR: trivy-image-secrets.yaml is missing" in run.proc.stderr
+    assert run.log == []
+
+
+def test_image_secret_rules_leave_no_path_out_and_allow_only_aws_sample_keys(
+    tmp_path: Path,
+) -> None:
+    """Runs Trivy on paths that its default rules leave out of the secret scan."""
+    token = "ghp_" + "a1B2" * 9
+    paths = {
+        "app/x.dist-info/a.txt",
+        "tests/a.py",
+        "app/tests/a.py",
+        "app/examples/a.py",
+        "app/vendor/a.py",
+        "usr/lib/a.conf",
+        "usr/share/a.conf",
+        "app/locale/a.txt",
+        "app/notes.md",
+        "opt/yarn-v1.2/a.js",
+        "usr/local/go/a.go",
+        "usr/local/lib/python3.14/a.py",
+        "usr/lib/gems/a.rb",
+        "usr/src/wordpress/a.php",
+        "var/log/anaconda/a.log",
+        "app/node_modules/x/a.js",
+        "app/package-lock.json",
+        "app/a.svg",
+    }
+    root = tmp_path / "root"
+    contents = dict.fromkeys(paths, token)
+    contents["app/examples/key.py"] = "AKIA" + "Q7ZT2MWX4KLP6RBV"
+    contents["app/examples/sample.py"] = "AKIA" + "IOSFODNN7EXAMPLE"
+    # A sample does not hide the secret around it, nor does the word EXAMPLE.
+    contents["app/token.py"] = "ghp_" + "a1B2" * 7 + "cEXAMPLE"
+    body = "\n".join(["MIIEpAIBAAKCAQEA" + "a1B2" * 12] * 6)
+    label = "RSA PRIVATE" + " KEY-----"
+    contents["app/key.pem"] = (
+        f"\n-----BEGIN {label}\n{body}\nAKIA" + "IOSFODNN7EXAMPLE"
+        f"\n{body}\n-----END {label}\n"
+    )
+    reported = paths | {"app/examples/key.py", "app/token.py", "app/key.pem"}
+    for path, value in contents.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(f'key = "{value}"\n', encoding="utf-8")
+
+    def found(*config: str) -> set[str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TRIVY_")}
+        result = subprocess.run(
+            [
+                _tool_binary("trivy"),
+                "fs",
+                "--skip-version-check",
+                "--disable-telemetry",
+                "--cache-dir",
+                str(tmp_path / "cache"),
+                "--scanners",
+                "secret",
+                "--severity",
+                "HIGH,CRITICAL",
+                "--format",
+                "json",
+                *config,
+                str(root),
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return {item["Target"] for item in json.loads(result.stdout).get("Results", [])}
+
+    assert not found() & paths
+    config = str(ROOT / "trivy-image-secrets.yaml")
+    assert found("--secret-config", config) == reported
 
 
 def test_scan_image_database_uri_is_the_default_of_trivy(tmp_path: Path) -> None:
@@ -3206,7 +3647,9 @@ def test_local_scan_links_to_the_shared_database(tmp_path: Path) -> None:
     shared = tmp_path / "home/.cache/agent-director-platform/trivy"
     # The update names the shared directory, because Trivy replaces a linked one.
     complete = '.DownloadedAt // "0001" | startswith("0001") | not'
-    assert _scan_commands(run) == [
+    commands = _scan_commands(run)
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[2:] == [
         _lock_command("LOCK_EX"),
         f"trivy image --config trivy.yaml --cache-dir {shared} --download-db-only",
         _lock_command("LOCK_SH"),
@@ -3287,7 +3730,7 @@ def test_local_scan_with_its_own_cache_directory_leaves_the_shared_one_alone(
         env={"CI": None, "XDG_CACHE_HOME": None, "HOME": str(home)},
     )
     assert run.proc.returncode == 0, run.proc.stderr
-    assert _scan_commands(run) == _gate_commands(flags=flags)
+    assert _scan_commands(run)[2:] == _gate_commands(flags=flags)
     assert not home.exists()
 
 
@@ -3316,7 +3759,8 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
 
     shutil.copy2(ROOT / "Makefile", repo / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", repo / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, repo / name)
     (repo / "tools/scripts").mkdir(parents=True)
     shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts/images.py")
     shutil.copy2(
@@ -3406,6 +3850,25 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     assert affected.returncode == 0, affected.stdout + affected.stderr
     for expected_image in ("unified-api", "platform-worker", "sandbox", "frontend"):
         assert f"PASS {expected_image}" in affected.stdout
+
+    # A change to the scan settings alone selects every image.
+    subprocess.run(
+        ["git", "checkout", "-f", "main"], cwd=repo, check=True, capture_output=True
+    )
+    for settings in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        original = (repo / settings).read_text(encoding="utf-8")
+        (repo / settings).write_text(original + "# changed\n", encoding="utf-8")
+        selected = subprocess.run(
+            ["make", "-C", str(repo), f"MISE={fake_mise}", "scan-local"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert selected.returncode == 0, selected.stdout + selected.stderr
+        for expected_image in ("unified-api", "platform-worker", "sandbox", "frontend"):
+            assert f"PASS {expected_image}" in selected.stdout, settings
+        (repo / settings).write_text(original, encoding="utf-8")
 
     unknown = subprocess.run(
         [
@@ -3837,7 +4300,8 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
     caller_asks_for_evidence: bool,
 ) -> None:
     shutil.copy2(ROOT / "Makefile", tmp_path / "Makefile")
-    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, tmp_path / name)
     (tmp_path / "tools/scripts").mkdir(parents=True)
     shutil.copy2(
         ROOT / "tools/scripts/scan-images.sh",
@@ -3896,6 +4360,72 @@ def test_makefile_scan_mock_images_scans_every_listed_image_and_fails_like_scan_
             assert scanned == []
         else:
             assert scanned[-1] == (listing or ())[bad_index]
+
+
+@pytest.mark.parametrize("bad", [False, True], ids=["clean", "second-platform-bad"])
+def test_makefile_scan_mock_images_scans_every_platform(
+    tmp_path: Path, bad: bool
+) -> None:
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, tmp_path / rel)
+    fake_mise = tmp_path / "fake-mock-mise"
+    fake_mise.write_text(FAKE_MOCK_SCAN_MISE, encoding="utf-8")
+    fake_mise.chmod(0o755)
+    clean_report = tmp_path / "clean-report.json"
+    clean_report.write_text(json.dumps({"Results": []}), encoding="utf-8")
+    bad_report = tmp_path / "bad-report.json"
+    bad_report.write_text(
+        json.dumps({"Results": HIGH_LIBRARY_FINDING}), encoding="utf-8"
+    )
+    name = "docker.io/headscale/headscale:v1"
+    first, second = (f"{name}@sha256:{digit * 64}" for digit in "12")
+    entries = [
+        {**_AMD64, "digest": "sha256:" + "1" * 64},
+        {**_ARM64, "digest": "sha256:" + "2" * 64},
+        {**_ATTESTATION, "digest": "sha256:" + "3" * 64},
+    ]
+    log = tmp_path / "scan.log"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_", "FAKE_"))
+    }
+    env.update(
+        FAKE_SCAN_LOG=str(log),
+        FAKE_SCAN_MISE=str(_write_fake_scan_mise(tmp_path)),
+        FAKE_TRIVY_REPORT=str(clean_report),
+        FAKE_BAD_REPORT=str(bad_report),
+        FAKE_REPO_ROOT=str(tmp_path),
+        FAKE_MOCK_IMAGES=f"{name}@sha256:{'0' * 64}",
+        FAKE_MANIFEST=json.dumps({"manifests": entries}),
+        REAL_JQ=_tool_binary("jq"),
+        REAL_PYTHON=sys.executable,
+        # Outside CI a scan updates the database that all local worktrees share.
+        CI="true",
+        HOME=str(tmp_path / "home"),
+    )
+    if bad:
+        env["FAKE_BAD_IMAGE"] = second
+    result = subprocess.run(
+        ["make", "-C", str(tmp_path), f"MISE={fake_mise}", "scan-mock-images"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    scanned = [
+        line.split()[-1]
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("trivy image ")
+    ]
+    assert scanned == [first, second], result.stdout + result.stderr
+    assert (result.returncode != 0) is bad
 
 
 def _renovate_pattern(pattern: str) -> re.Pattern[str]:

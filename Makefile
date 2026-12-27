@@ -21,6 +21,8 @@ KUBECONFORM_FLAGS := -strict -summary -skip KataConfig -schema-location '.schema
 # The mock tailnet's manifests. Each lint tool reads them in one run, so that a policy is matched to
 # pods in another file. config.yaml and values.yaml in the directory are not manifests.
 MOCK_TAILNET_MANIFESTS := tests/integration/tailnet/headscale.yaml tests/integration/tailnet/client.yaml tests/integration/tailnet/peer-policy.yaml
+# Local folders that the Trivy scan of the repository skips. Not in trivy.yaml, which image scans also read.
+TRIVY_REPO_SKIP_DIRS := .cache,.claude,.mise,.nx,.venv,hack,node_modules,apps/ui/node_modules,apps/ui/.cache,apps/ui/.next,.git
 CLUSTER_NAME ?= platform-dev
 KUBE_CONTEXT ?= $(if $(CLUSTER_NAME),kind-$(CLUSTER_NAME),)
 KUBECONFIG := $(if $(CLUSTER_NAME),$(CURDIR)/.cache/clusters/$(CLUSTER_NAME)/kubeconfig,$(KUBECONFIG))
@@ -210,7 +212,7 @@ check-schema:
 # image-policy reject the platform's keys, so each is scanned on its own (the first run skips their templates
 # with a warning).
 scan-iac:
-	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/platform/ci/test-recipient-values.yaml .
+	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --skip-dirs $(TRIVY_REPO_SKIP_DIRS) --helm-values charts/platform/ci/test-recipient-values.yaml .
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/agent-substrate
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret charts/postgres-operator-rbac
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/image-policy/ci/test-images-values.yaml charts/image-policy
@@ -231,12 +233,21 @@ scan-local:
 
 # The mock tailnet's third-party images get the same thresholds as the repository's own, and
 # no scan evidence: a directory that is set for the first image is not empty for the second.
+# A scan covers one platform, so each platform of a listed image is scanned by its own digest.
 scan-mock-images:
 	unset SCAN_EVIDENCE_DIR SCAN_EVIDENCE_COMMIT; \
 	images="$$($(RUN) uv run --locked --no-sync python tools/scripts/mock_tailnet.py images)" || exit 1; \
 	[[ -n "$$images" ]] || { printf '%s\n' 'ERROR: no image listed for the mock tailnet' >&2; exit 1; }; \
 	for image in $$images; do \
-	  $(MAKE) --no-print-directory scan-image IMAGE_REF="$$image" || exit 1; \
+	  refs="$$($(RUN) crane manifest "$$image" | $(RUN) jq -r --arg image "$$image" ' \
+	    if has("manifests") then .manifests[] \
+	      | select((.platform.os == "unknown" and .annotations["vnd.docker.reference.type"] == "attestation-manifest") | not) \
+	      | ($$image | sub("@.*"; "")) + "@" + .digest \
+	    else $$image end')" || exit 1; \
+	  [[ -n "$$refs" ]] || { printf 'ERROR: no platform found for %s\n' "$$image" >&2; exit 1; }; \
+	  for ref in $$refs; do \
+	    $(MAKE) --no-print-directory scan-image IMAGE_REF="$$ref" || exit 1; \
+	  done; \
 	done
 
 actions-lock:

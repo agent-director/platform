@@ -1,5 +1,7 @@
 # Unified repository and container security policy.
 # Callers override --scanners (e.g. misconfig,secret for IaC vs vuln,secret for images).
+# No skip-dirs here: image scans read this file, and would skip those folders at the root of an image.
+# The repository scan passes its own list (TRIVY_REPO_SKIP_DIRS in the Makefile).
 exit-code: 1
 severity:
   - HIGH
@@ -15,15 +17,3 @@ scan:
     - vuln
     - misconfig
     - secret
-  skip-dirs:
-    - .cache
-    - .claude
-    - .mise
-    - .nx
-    - .venv
-    - hack
-    - node_modules
-    - apps/ui/node_modules
-    - apps/ui/.cache
-    - apps/ui/.next
-    - .git
