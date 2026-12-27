@@ -607,7 +607,8 @@ def test_a_changed_integration_command_or_image_changes_the_hash(
     def edit(rows: list[Any]) -> None:
         for row in rows:
             if row["transport"]["kind"] == "stdio":
-                row["transport"][field] = value
+                # A copy per row: a list shared by two rows is written as a YAML anchor.
+                row["transport"][field] = copy.deepcopy(value)
 
     before, after = _hash_after(pair[0], pair[1], tmp_path, "integrations.yaml", edit)
     assert before != after
