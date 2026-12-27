@@ -248,6 +248,11 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
             '[tool.poetry.group.dev.dependencies]\npython_jose = "^3"',
             "auth",
         ),
+        (
+            "pyproject.toml",
+            'tool.poetry.dependencies.stripe = [{version = "1"}, {version = "2"}]',
+            "payment",
+        ),
         ("requirements.txt", "requests\n  Authlib == 1.3 \n", "auth"),
         ("requirements-dev.txt", "hvac>=2", "crypto_or_secrets"),
         ("package.json", '{"dependencies": {"next-auth": "^5"}}', "auth"),

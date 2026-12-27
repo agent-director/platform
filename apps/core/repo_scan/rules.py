@@ -230,8 +230,11 @@ def _declared(document: object) -> Iterator[str]:
             yield from _strings(value)
             if isinstance(value, dict):
                 for name, wanted in value.items():
-                    if not isinstance(wanted, list):
-                        # With a list, it is the name of a group.
+                    # Above a list of requirements stands the name of a group. Poetry
+                    # writes a list of tables for one package with several versions.
+                    if not isinstance(wanted, list) or not any(
+                        isinstance(item, str) for item in wanted
+                    ):
                         yield name
                     # Cargo and npm can give a package another name.
                     renamed = (
