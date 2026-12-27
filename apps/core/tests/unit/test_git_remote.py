@@ -1106,8 +1106,9 @@ def test_command_stops_git_when_a_thread_cannot_start(
     monkeypatch.setattr(threading.Thread, "start", limited)
     with pytest.raises(RuntimeError, match="can't start new thread"):
         run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=30)
-    # None would mean that the process was left behind.
-    assert [process.returncode for process in processes] == [-signal.SIGTERM]
+    # Either signal may end it first. None would mean that it was left behind.
+    (process,) = processes
+    assert process.returncode in {-signal.SIGTERM, -signal.SIGKILL}
 
 
 def test_command_stops_git_when_it_prints_too_much(
