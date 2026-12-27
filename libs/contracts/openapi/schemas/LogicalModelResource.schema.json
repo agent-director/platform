@@ -301,7 +301,7 @@
       "type": "string"
     },
     "is_global": {
-      "description": "Whether other models can override this one for a project. False for a model created here; only an import sets it, and an update keeps it.",
+      "description": "Whether other models can override this one for a project. It is chosen when the model is created, and an update keeps it.",
       "title": "Is Global",
       "type": "boolean"
     },

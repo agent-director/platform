@@ -171,6 +171,12 @@
       },
       "title": "Deployment Credentials",
       "type": "array"
+    },
+    "is_global": {
+      "default": false,
+      "description": "Whether other models can override this one for a project. An update cannot change it.",
+      "title": "Is Global",
+      "type": "boolean"
     }
   },
   "required": [
@@ -183,7 +189,8 @@
     "deployment_credentials holds one entry for each deployment, in the same order",
     "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
     "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
-    "the definition holds no text that looks like a credential, apart from a slug or a host name",
-    "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again"
+    "neither the definition nor deployment_credentials holds text that looks like a credential; a slug or host name made of words, such as sk-platform-inference-gateway, is accepted",
+    "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again",
+    "no slug is redacted-slug, which a response shows in place of a slug that looks like a credential"
   ]
 }

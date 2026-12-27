@@ -8,6 +8,7 @@ from pydantic import BaseModel, ValidationError
 from contracts import catalog
 from contracts.catalog import (
     REDACTED,
+    REDACTED_SLUG,
     CredentialSummary,
     CredentialType,
     LogicalModelCreate,
@@ -185,6 +186,19 @@ def test_every_deployment_has_one_credential_entry(credentials: list[Any]) -> No
     assert refused(LogicalModelUpdate, {**payload, "expected_version": 1}) == rule
     stored = {**resource(), "deployment_credentials": credentials}
     assert refused(LogicalModelResource, stored) == rule
+
+
+def test_a_new_model_is_global_only_when_the_request_says_so() -> None:
+    assert LogicalModelCreate.model_validate(create()).is_global is False
+    chosen = LogicalModelCreate.model_validate({**create(), "is_global": True})
+    assert chosen.is_global is True
+    for value in ("true", 1, None):
+        detail = refused(LogicalModelCreate, {**create(), "is_global": value})
+        assert detail.startswith("is_global: ")
+    update = {**create(), "expected_version": 1, "is_global": True}
+    assert refused(LogicalModelUpdate, update) == (
+        "<unknown field>: Extra inputs are not permitted"
+    )
 
 
 def test_the_credentials_have_no_default() -> None:
@@ -390,8 +404,13 @@ def test_a_response_shows_no_stored_text_in_an_error() -> None:
 
 
 SECRET_RULE = (
-    "the definition holds no text that looks like a credential, apart from a slug or a "
-    "host name"
+    "neither the definition nor deployment_credentials holds text that looks like a "
+    "credential; a slug or host name made of words, such as "
+    "sk-platform-inference-gateway, is accepted"
+)
+SLUG_RULE = (
+    "no slug is redacted-slug, which a response shows in place of a slug that looks "
+    "like a credential"
 )
 PLACEHOLDER_RULE = (
     "no value, key or URL path of the definition is [redacted] or a numbered form such "
@@ -497,6 +516,71 @@ def test_a_slug_that_looks_like_a_key_still_names_its_model_and_credential() -> 
     assert named.definition.slug == slug
     content = named.model_dump(include={"definition", "deployment_credentials"})
     LogicalModelUpdate.model_validate({**content, "expected_version": 1})
+
+
+# Made up, in forms that fit the pattern of a slug.
+PASTED_KEYS = {
+    "hex": "sk-" + "0a1b2c3d" * 4,
+    "uuid": "sk-" + "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9",
+    "letters": "sk-" + "abcdefghijklmnopqrst",
+    "slack": "xoxb-" + "123456789012-abcdef",
+}
+
+
+@pytest.mark.parametrize("key", PASTED_KEYS.values(), ids=list(PASTED_KEYS))
+def test_a_key_pasted_as_a_slug_or_host_is_refused_and_never_shown(key: str) -> None:
+    binding = {"project_id": PROJECT, "auto_created": False, "created_at": TIME}
+    host = f"https://{key}.example.com:8443/v1"
+    model = LogicalModelResource.model_validate(
+        {
+            **resource(deployment(api_base=host), slug=key),
+            "deployment_credentials": [key],
+        }
+    )
+    assert model.definition.slug == REDACTED_SLUG
+    assert model.deployment_credentials == [REDACTED_SLUG]
+    (item,) = model.definition.deployments
+    assert item.api_base == "https://redacted.invalid/[redacted]"
+    for shown in (
+        model,
+        CredentialSummary.model_validate({**CREDENTIAL_SUMMARY, "slug": key}),
+        ProjectModelBinding.model_validate({**binding, "slug": key}),
+    ):
+        assert key not in shown.model_dump_json()
+        assert type(shown).model_validate_json(shown.model_dump_json()) == shown
+
+    in_definition = "definition: Value error, " + SECRET_RULE
+    for payload, detail in (
+        (create(slug=key), in_definition),
+        (create(deployment(api_base=host)), in_definition),
+        (
+            {**create(), "deployment_credentials": [key]},
+            "deployment_credentials.0: Value error, the slug looks like a credential",
+        ),
+        (create(slug=REDACTED_SLUG), "definition: Value error, " + SLUG_RULE),
+        (
+            {**create(), "deployment_credentials": [REDACTED_SLUG]},
+            "deployment_credentials.0: Value error, " + SLUG_RULE,
+        ),
+    ):
+        assert refused(LogicalModelCreate, payload) == detail
+        assert refused(LogicalModelUpdate, {**payload, "expected_version": 1}) == detail
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["gateway", "sk-platform-inference-gateway-2", "sk-models-production-2026-12-27"],
+)
+def test_a_name_made_of_words_is_no_key(name: str) -> None:
+    host = f"https://{name}.0a1b2c3d4e5f60718293a4b5c6d7e8f9.example.com"
+    payload = create(deployment(api_base=host), slug=name)
+    payload["deployment_credentials"] = [name]
+    LogicalModelCreate.model_validate(payload)
+    stored = {**resource(), **payload}
+    model = LogicalModelResource.model_validate(stored)
+    assert model.definition.slug == name
+    assert model.deployment_credentials == [name]
+    assert model.definition.deployments[0].api_base == host
 
 
 def test_a_resource_checks_a_definition_that_is_already_an_object() -> None:
@@ -626,7 +710,7 @@ def test_the_operations_state_the_rules_of_a_model() -> None:
         paths["/api/catalog/models"]["post"],
         paths["/api/catalog/models/{slug}"]["put"],
     ):
-        assert operation["x-constraints"][-5:] == [
+        assert operation["x-constraints"][-6:] == [
             (
                 "deployment_credentials holds one entry for each deployment, in the "
                 "same order"
@@ -641,6 +725,7 @@ def test_the_operations_state_the_rules_of_a_model() -> None:
             ),
             SECRET_RULE,
             PLACEHOLDER_RULE,
+            SLUG_RULE,
         ]
 
 
@@ -657,9 +742,12 @@ MODELS = [
 
 
 @pytest.mark.parametrize("model", MODELS, ids=lambda model: model.__name__)
-def test_models_are_frozen_and_have_no_defaults(model: type[BaseModel]) -> None:
+def test_models_are_frozen_and_only_a_new_model_has_a_default(
+    model: type[BaseModel],
+) -> None:
     assert model.model_config.get("frozen") is True
     assert model.model_config.get("extra") == "forbid"
-    assert all(field.is_required() for field in model.model_fields.values())
+    optional = [n for n, field in model.model_fields.items() if not field.is_required()]
+    assert optional == (["is_global"] if model is LogicalModelCreate else [])
     if issubclass(model, LogicalModelWriteBase):
         assert model.model_config.get("hide_input_in_errors") is True

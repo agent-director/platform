@@ -28,6 +28,7 @@ from contracts.admin_jobs import (
 )
 from contracts.catalog import (
     REDACTED,
+    REDACTED_SLUG,
     RESERVED_EXTRA_BODY_KEYS,
     CredentialRef,
     CredentialSummary,
@@ -224,6 +225,7 @@ __all__ = [
     "PROJECT_ROLE_PERMISSIONS",
     "PROJECT_ROLE_RANK",
     "REDACTED",
+    "REDACTED_SLUG",
     "RESERVED_EXTRA_BODY_KEYS",
     "ROUTES",
     "SLUG_CONSTRAINT",

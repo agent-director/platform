@@ -17,6 +17,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidatorFunctionWrapHandler,
     WrapValidator,
     model_validator,
@@ -62,16 +63,27 @@ REDACTED = "[redacted]"
 Further keys of one object show as `[redacted 2]` and so on.
 """
 
+REDACTED_SLUG = "redacted-slug"
+"""Stands in a response for a stored slug that looks like a generated key."""
+
 _PLACEHOLDER = re.compile(r"\[redacted(?: [0-9]+)?\]")
+_REDACTED_HOST = "https://redacted.invalid/"
+# What a generated key has and a name made of words does not.
+_GENERATED = re.compile(r"[A-Za-z0-9]{20}|(?:[0-9][^0-9]*){10}|^xox")
 
 _SECRET_RULE = (
-    "the definition holds no text that looks like a credential, apart from a slug or "
-    "a host name"
+    "neither the definition nor deployment_credentials holds text that looks like a "
+    "credential; a slug or host name made of words, such as "
+    "sk-platform-inference-gateway, is accepted"
 )
 _REDACTED_RULE = (
     f"no value, key or URL path of the definition is {REDACTED} or a numbered form "
     "such as [redacted 2], which a response shows in place of a credential: write the "
     "value again"
+)
+_REDACTED_SLUG_RULE = (
+    f"no slug is {REDACTED_SLUG}, which a response shows in place of a slug that looks "
+    "like a credential"
 )
 
 
@@ -133,6 +145,27 @@ def _looks_secret(text: str) -> bool:
     return False
 
 
+def _is_key(name: str) -> bool:
+    """Tell a generated key from a slug or host label that only starts like one."""
+    return _looks_secret(name) and _GENERATED.search(name) is not None
+
+
+def _show_slug(slug: str) -> str:
+    return REDACTED_SLUG if _is_key(slug) else slug
+
+
+def _check_slug(slug: str) -> str:
+    if _is_key(slug):
+        raise ValueError("the slug looks like a credential")
+    if slug == REDACTED_SLUG:
+        raise ValueError(_REDACTED_SLUG_RULE)
+    return slug
+
+
+_ShownSlug = Annotated[Slug, AfterValidator(_show_slug)]
+_SubmittedSlug = Annotated[Slug, AfterValidator(_check_slug)]
+
+
 def _redact(value: Any) -> Any:
     if isinstance(value, str):
         return REDACTED if _looks_secret(value) else value
@@ -160,17 +193,23 @@ def _split_url(url: str) -> tuple[str, str]:
 def _shown(definition: dict[str, Any]) -> dict[str, Any]:
     """Replace text that looks like a credential.
 
-    The slug and the host of an endpoint stay: both are names, and the model is of
-    no use without them.
+    A slug and the host of an endpoint are names, so they stay unless they look like
+    a generated key.
     """
-    shown = {**_redact(definition), "slug": definition["slug"]}
+    shown: dict[str, Any] = {
+        **_redact(definition),
+        "slug": _show_slug(definition["slug"]),
+    }
     for item, deployment in zip(
         shown["deployments"], definition["deployments"], strict=True
     ):
         url = deployment["api_base"]
         if url is not None:
             host, path = _split_url(url)
-            item["api_base"] = host + REDACTED if _looks_secret(path) else url
+            if any(map(_is_key, host.split("/")[2].split("."))):
+                item["api_base"] = _REDACTED_HOST + REDACTED
+            else:
+                item["api_base"] = host + REDACTED if _looks_secret(path) else url
     return shown
 
 
@@ -201,6 +240,7 @@ def _read_submitted(
     ]
     if _holds_placeholder([definition, paths]):
         raise ValueError(_REDACTED_RULE)
+    _check_slug(definition["slug"])
     return _StoredDefinition.model_validate(definition)
 
 
@@ -240,6 +280,7 @@ class LogicalModelWriteBase(BaseModel):
                 _RESERVED_RULE,
                 _SECRET_RULE,
                 _REDACTED_RULE,
+                _REDACTED_SLUG_RULE,
             ]
         },
     )
@@ -251,7 +292,7 @@ class LogicalModelWriteBase(BaseModel):
             "`cache_enabled`."
         )
     )
-    deployment_credentials: list[CredentialRef | None] = Field(
+    deployment_credentials: list[_SubmittedSlug | None] = Field(
         description=(
             "The slug of the global credential of each deployment, in the order of "
             "`definition.deployments`; null for a deployment without one."
@@ -266,6 +307,14 @@ class LogicalModelWriteBase(BaseModel):
 
 class LogicalModelCreate(LogicalModelWriteBase):
     """A logical model to create."""
+
+    is_global: StrictBool = Field(
+        default=False,
+        description=(
+            "Whether other models can override this one for a project. An update "
+            "cannot change it."
+        ),
+    )
 
 
 class LogicalModelUpdate(LogicalModelWriteBase):
@@ -415,8 +464,8 @@ class LogicalModelResource(BaseModel):
     )
     is_global: bool = Field(
         description=(
-            "Whether other models can override this one for a project. False for a "
-            "model created here; only an import sets it, and an update keeps it."
+            "Whether other models can override this one for a project. It is chosen "
+            "when the model is created, and an update keeps it."
         )
     )
     created_at: AwareDatetime
@@ -429,7 +478,7 @@ class LogicalModelResource(BaseModel):
             f"`{REDACTED}`, or `[redacted 2]` and so on for further keys of one object."
         )
     )
-    deployment_credentials: list[CredentialRef | None] = Field(
+    deployment_credentials: list[_ShownSlug | None] = Field(
         description=(
             "The slug of the global credential of each deployment, in the order of "
             "`definition.deployments`; null for a deployment without one."
@@ -458,7 +507,7 @@ class ProjectModelBinding(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     project_id: ProjectId
-    slug: Slug = Field(description="The slug of the logical model.")
+    slug: _ShownSlug = Field(description="The slug of the logical model.")
     auto_created: bool = Field(
         description="Whether the platform made the binding, and not a person."
     )
@@ -483,7 +532,9 @@ class CredentialSummary(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    slug: Slug
+    slug: _ShownSlug = Field(
+        description=f"`{REDACTED_SLUG}` if the stored slug looks like a credential."
+    )
     credential_type: CredentialType
     scope: Literal["global"] = Field(
         description="Credentials of a single project are not listed."
