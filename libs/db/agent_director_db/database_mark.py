@@ -7,8 +7,7 @@ does set it, so a platform dump is never restored that way. Renaming the databas
 keeps the mark. Every role can read it, and only the owner or a superuser can
 change it.
 
-``read`` and ``write`` use the connection's current transaction. This module
-imports neither Alembic nor any operational dependency.
+``read`` and ``write`` use the connection's current transaction.
 """
 
 import re
@@ -187,8 +186,8 @@ def require_migratable(connection: Connection) -> Mark | Missing:
             "this database has a comment that this release cannot read, and the "
             "platform keeps its own mark there. Show it with: SELECT "
             "shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = "
-            "current_database(). If it starts with 'agent-director', a newer release "
-            "may have written it: deploy that release. Otherwise save the text "
+            "current_database(). If a newer release has run on this database, that "
+            "release may have written it: deploy it again. If none has, save the text "
             "elsewhere, remove it with COMMENT ON DATABASE <name> IS NULL, and run "
             "the upgrade again"
         )

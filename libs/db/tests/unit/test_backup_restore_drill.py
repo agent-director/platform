@@ -269,7 +269,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         owner, "SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql'"
     ) == (extensions_before)
 
-    # Without --create the mark stays behind, which is how a restore is noticed.
+    # Without --create the new database has no mark, which is how a restore is noticed.
     assert read_mark(owner) == database_mark.Missing()
     with_create = subprocess.run(
         [str(tools / "pg_restore"), "--create", "-f", "-", str(restore)],

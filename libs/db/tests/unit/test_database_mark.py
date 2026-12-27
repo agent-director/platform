@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from _migration_support import DbEnv, PgServer, connect, read_mark
+from _migration_support import DbEnv, PgServer, read_mark, set_comment
 from psycopg import sql
 from sqlalchemy import Connection
 from sqlalchemy.exc import ProgrammingError
@@ -111,11 +111,16 @@ def test_any_other_comment_is_unreadable(comment: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "cause", ["", "Restore", "two words", "a=b", "it's", "x\n", "x" * 33]
+    "cause", ["", "Restore", "two words", "a=b", "it's", "x\n", "1x", "_x", "x" * 33]
 )
 def test_a_cause_is_one_plain_word(cause: str) -> None:
     with pytest.raises(ValueError, match="cause must match"):
         Locked(since=SINCE, cause=cause)
+
+
+def test_the_longest_cause_is_read_back() -> None:
+    mark = Locked(since=SINCE, cause="r" + "0" * 30 + "_")
+    assert database_mark.parse(database_mark.render(mark)) == mark
 
 
 def test_a_time_without_a_zone_is_refused() -> None:
@@ -126,10 +131,6 @@ def test_a_time_without_a_zone_is_refused() -> None:
         Locked(since=naive, cause="restore")
     with pytest.raises(ValueError, match="backup needs a time zone"):
         Locked(since=SINCE, cause="restore", backup=naive)
-
-
-def test_a_database_without_a_comment_has_no_mark(fresh_db: DbEnv) -> None:
-    assert read_mark(fresh_db.owner) == Missing()
 
 
 def test_every_mark_survives_the_database(fresh_db: DbEnv) -> None:
@@ -204,18 +205,15 @@ def test_the_migrator_may_change_an_open_or_locked_database(
 
 
 def test_a_refusal_never_shows_the_comment(fresh_db: DbEnv) -> None:
-    with connect(fresh_db.owner) as connection:
-        connection.execute(
-            sql.SQL("COMMENT ON DATABASE {} IS 'call 555-0100'").format(
-                sql.Identifier(fresh_db.database)
-            )
-        )
+    set_comment(fresh_db.owner, "call 555-0100")
     with (
         _connection(fresh_db.owner) as connection,
         pytest.raises(DatabaseMarkError, match="cannot read") as excinfo,
     ):
         database_mark.require_migratable(connection)
     assert "555" not in str(excinfo.value)
+    assert "If a newer release has run on this database" in str(excinfo.value)
+    assert "If none has, save the text elsewhere" in str(excinfo.value)
     assert "IS NULL" in str(excinfo.value)
 
 

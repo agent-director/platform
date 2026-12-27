@@ -8,6 +8,7 @@ from types import ModuleType
 from typing import Any, LiteralString, Protocol, cast
 
 import psycopg
+from psycopg import sql
 from sqlalchemy import Connection
 
 from agent_director_db import database_mark, migrate
@@ -263,6 +264,16 @@ def scalar(env: Mapping[str, str], query: str, *, user: str | None = None) -> An
     with connect(env, user=user) as connection:
         row = run_sql(connection, query).fetchone()
     return None if row is None else row[0]
+
+
+def set_comment(env: Mapping[str, str], comment: str | None) -> None:
+    """Set the comment of the database, or remove it."""
+    with connect(env) as connection:
+        connection.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS {}").format(
+                sql.Identifier(env["PGDATABASE"]), sql.Literal(comment)
+            )
+        )
 
 
 def read_mark(

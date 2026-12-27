@@ -377,11 +377,13 @@ def upgrade(
         engine.dispose()
 
 
-def _mark_if_missing(
-    conn: Connection, mark: database_mark.Mark | database_mark.Missing
-) -> None:
-    """Mark a database that has a schema and had no mark when this run started."""
-    if isinstance(mark, database_mark.Missing):
+def _mark_if_missing(conn: Connection) -> None:
+    """Mark a database that has a schema at head and no mark.
+
+    The mark is read again here, because a comment that somebody made during the
+    backup or the DDL must not be overwritten.
+    """
+    if isinstance(database_mark.read(conn), database_mark.Missing):
         database_mark.write(conn, database_mark.Open())
         _logger.info("the database had a schema and no mark; marked it as open")
 
@@ -416,7 +418,7 @@ def _locked_upgrade(
             conn, applied_revisions(script, current)
         )
     if current is not None and _pending_count(script, current, head) == 0:
-        _mark_if_missing(conn, mark)
+        _mark_if_missing(conn)
         return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
     receipt: BackupReceipt | None = None
@@ -435,10 +437,8 @@ def _locked_upgrade(
         outcome = UpgradeOutcome.FRESH_INSTALL
         if isinstance(mark, database_mark.Missing):
             # Before the first revision: an install that dies half-way must not
-            # look like a schema that was filled from a dump. Nothing is missing
-            # after this, so the end of the run does not mark it again.
-            mark = database_mark.Open()
-            database_mark.write(conn, mark)
+            # look like a schema that was filled from a dump.
+            database_mark.write(conn, database_mark.Open())
 
     # The backup hook above ran while this session sat idle holding the lock.
     _set_isolation(conn, "READ COMMITTED")
@@ -452,5 +452,5 @@ def _locked_upgrade(
         raise RuntimeError(f"expected revision {head} after upgrade, found {stored}")
     reassert_baseline_grants(conn)
     runtime_grants.verify_runtime_role_grants(conn)
-    _mark_if_missing(conn, mark)
+    _mark_if_missing(conn)
     return UpgradeResult(outcome, current, head, receipt)
