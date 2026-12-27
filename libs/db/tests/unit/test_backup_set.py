@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _backup_support import AGE_HEADER, SENTINEL, Identity, decrypt, new_identity
+from _backup_support import (
+    AGE_HEADER,
+    SENTINEL,
+    Identity,
+    decrypt,
+    new_identity,
+    restore_archive,
+)
 from _concurrency_support import background, wait_until
 from _migration_support import (
     DbEnv,
@@ -27,6 +34,7 @@ from _migration_support import (
     scalar,
     write_test_revision,
 )
+from fixtures.seed_records import seed_records
 
 from agent_director_db import (
     backup,
@@ -83,6 +91,18 @@ class _Case:
         }
         environ = options.pop("environ", self.environ)
         return backup_set.dump_set(environ, self.work, **{**arguments, **options})
+
+    def dump_command(self, monkeypatch: pytest.MonkeyPatch, *extra: str) -> int:
+        """``backup dump`` of the platform only, with this case's environment."""
+        for name, value in self.environ.items():
+            monkeypatch.setenv(name, value)
+        return cli.main(
+            [
+                *("backup", "dump", "--work", str(self.work)),
+                *("--installation", "home", "--no-vikunja"),
+                *extra,
+            ]
+        )
 
     def seal(self, **options: Any) -> backup_set.UploadManifest:
         return backup_set.seal_set(self.sealing(), self.work, self.out, **options)
@@ -246,6 +266,43 @@ def test_a_set_describes_both_databases_and_opens_with_either_key(case: _Case) -
     assert b"alembic_version" not in upload
 
 
+def test_a_restored_set_holds_what_it_describes_despite_later_writes(
+    case: _Case,
+    scratch_db: DbEnv,
+    pg_server: PgServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole platform schema with a row in every table, and a write meanwhile."""
+    engine = create_sync(case.environ)
+    seed_records(engine, 0)
+    engine.dispose()
+    with connect(case.environ) as connection:
+        run_sql(connection, "CREATE TABLE public.written (id serial, note text)")
+        run_sql(connection, "INSERT INTO public.written (note) VALUES ('before')")
+    real = backup.dump_database
+
+    def dump(*args: Any, **options: Any) -> None:
+        with connect(case.environ) as connection:
+            run_sql(connection, "INSERT INTO public.written (note) VALUES ('late')")
+        real(*args, **options)
+
+    monkeypatch.setattr(backup, "dump_database", dump)
+    facts = case.dump(vikunja_credentials=None).databases["platform"]
+    empty = [name for name, table in facts.tables.items() if not table.rows]
+    assert empty == []
+    assert scalar(case.environ, "SELECT count(*) FROM public.written") == 2
+
+    restore_archive(case.work / "platform.dump", scratch_db.owner, pg_server.bin_dir)
+    engine = create_sync(scratch_db.owner)
+    with engine.connect() as raw:
+        restored = digests.snapshot_digests(
+            raw.execution_options(isolation_level="AUTOCOMMIT"), lock_timeout_s=30
+        )
+    engine.dispose()
+    assert digests.compare(facts, restored) == []
+    assert restored.tables["written"].rows == 1
+
+
 def test_without_vikunja_the_set_holds_the_platform_only(case: _Case) -> None:
     facts = case.dump(vikunja_credentials=None)
     assert set(facts.databases) == {"platform"}
@@ -272,7 +329,11 @@ def test_the_commands_never_print_a_password(
         *("--vikunja-database", case.vikunja.database),
     ]
     assert cli.main(dump) == 0
-    assert cli.main(["backup", "seal", "--work", work, "--out", out]) == 0
+    seal = ["backup", "seal", "--work", work, "--out", out]
+    assert cli.main([*seal, "--keep-plain"]) == 0
+    assert _names(case.work) == _PLAIN
+    assert cli.main(seal) == 0
+    assert _names(case.work) == set()
     printed = capfd.readouterr()
     assert f"dumped vikunja at {_HEAD}: " in printed.out
     assert "sealed 3 files for home/" in printed.out
@@ -349,15 +410,7 @@ def test_a_backup_waits_for_a_migration_and_gives_up_with_exit_75(
     # The thread is joined after the connection that holds the lock is closed.
     with background(back_up) as thread, connect(case.environ) as migration:
         migration.execute("SELECT pg_advisory_lock(%s)", (locks.MIGRATION_LOCK_KEY,))
-        for name, value in case.environ.items():
-            monkeypatch.setenv(name, value)
-        code = cli.main(
-            [
-                *("backup", "dump", "--work", str(case.work)),
-                *("--installation", "home", "--no-vikunja"),
-                *("--lock-timeout", "0.5"),
-            ]
-        )
+        code = case.dump_command(monkeypatch, "--lock-timeout", "0.5")
         assert code == 75
         assert _names(case.work) == set()
         monkeypatch.setattr(locks, "lock_holders", holders)
@@ -457,14 +510,7 @@ def test_a_failing_pg_dump_exits_75_only_when_the_server_is_gone(
         raise BackupVerificationError("pg_dump exited 1")
 
     monkeypatch.setattr(backup, "dump_database", fail)
-    for name, value in case.environ.items():
-        monkeypatch.setenv(name, value)
-    code = cli.main(
-        [
-            *("backup", "dump", "--work", str(case.work)),
-            *("--installation", "home", "--no-vikunja"),
-        ]
-    )
+    code = case.dump_command(monkeypatch)
     assert code == (75 if server_lost else 1)
     assert _names(case.work) == set()
 
@@ -472,15 +518,7 @@ def test_a_failing_pg_dump_exits_75_only_when_the_server_is_gone(
 def test_a_spent_budget_exits_1_and_leaves_nothing(
     case: _Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for name, value in case.environ.items():
-        monkeypatch.setenv(name, value)
-    code = cli.main(
-        [
-            *("backup", "dump", "--work", str(case.work)),
-            *("--installation", "home", "--no-vikunja"),
-            *("--dump-timeout", "0.001"),
-        ]
-    )
+    code = case.dump_command(monkeypatch, "--dump-timeout", "0.001")
     assert code == 1
     assert "BackupTimeoutError" in capsys.readouterr().err
     assert _names(case.work) == set()
@@ -534,15 +572,8 @@ def test_a_signal_during_a_query_exits_143(
         raise AssertionError("the signal did not end the query")
 
     monkeypatch.setattr(digests, "_table_digest", slow)
-    for name, value in case.environ.items():
-        monkeypatch.setenv(name, value)
     with pytest.raises(SystemExit) as caught:
-        cli.main(
-            [
-                *("backup", "dump", "--work", str(case.work)),
-                *("--installation", "home", "--no-vikunja"),
-            ]
-        )
+        case.dump_command(monkeypatch)
     assert caught.value.code == 143
     assert _names(case.work) == set()
 
@@ -593,15 +624,8 @@ def test_a_stopped_command_deletes_the_plain_files(
         os.kill(os.getpid(), signal.SIGTERM)
 
     monkeypatch.setattr(backup, "dump_database", stopped)
-    for name, value in case.environ.items():
-        monkeypatch.setenv(name, value)
     with pytest.raises(SystemExit) as caught:
-        cli.main(
-            [
-                *("backup", "dump", "--work", str(case.work)),
-                *("--installation", "home", "--no-vikunja"),
-            ]
-        )
+        case.dump_command(monkeypatch)
     assert caught.value.code == 143
     assert _names(case.work) == set()
 
@@ -937,6 +961,7 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
         (("surprise",), 1),
         (("databases", "platform", "surprise"), 1),
         (("databases", "platform", "tables", "secret_table", "surprise"), 1),
+        (("databases", "platform", "sequences", "a_seq", "surprise"), 1),
         (("databases", "other"), described["databases"]["platform"]),
         (("version",), 2),
         (("installation",), "No Good"),
@@ -947,6 +972,7 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
             backup_set.parse_set(_changed(described, *path, value=value))
         assert "No Good" not in str(caught.value)
         assert "secret_table" not in str(caught.value)
+        assert "a_seq" not in str(caught.value)
     del described["databases"]["platform"]
     with pytest.raises(BackupSetError, match="platform database is missing"):
         backup_set.parse_set(json.dumps(described).encode())

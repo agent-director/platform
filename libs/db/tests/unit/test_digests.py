@@ -1,11 +1,11 @@
 """Digests: one snapshot for the dump and the hashes, and what a comparison reports."""
 
-import subprocess
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from _backup_support import restore_archive
 from _concurrency_support import background, wait_until
 from _migration_support import DbEnv, PgServer, connect, run_sql, scalar
 from psycopg import sql
@@ -77,35 +77,6 @@ def _tools(env: Mapping[str, str], server: PgServer) -> dict[str, str]:
     return {**env, "PATH": str(server.bin_dir)}
 
 
-def _restore(dump: Path, target: Mapping[str, str], server: PgServer) -> None:
-    tool = str(server.bin_dir / "pg_restore")
-    listing = subprocess.run(
-        [tool, "-l", str(dump)], capture_output=True, text=True, check=True
-    ).stdout
-    entries = dump.with_suffix(".list")
-    entries.write_text(
-        "\n".join(
-            line for line in listing.splitlines() if " SCHEMA - public" not in line
-        ),
-        encoding="utf-8",
-    )
-    subprocess.run(
-        [
-            tool,
-            "-L",
-            str(entries),
-            "--no-owner",
-            "--exit-on-error",
-            "-d",
-            target["PGDATABASE"],
-            str(dump),
-        ],
-        env=backup.child_environment(_tools(target, server)),
-        capture_output=True,
-        check=True,
-    )
-
-
 def test_a_row_written_after_the_snapshot_is_in_neither_the_dump_nor_the_digest(
     fresh_db: DbEnv, scratch_db: DbEnv, pg_server: PgServer, tmp_path: Path
 ) -> None:
@@ -129,7 +100,7 @@ def test_a_row_written_after_the_snapshot_is_in_neither_the_dump_nor_the_digest(
 
     assert scalar(fresh_db.owner, "SELECT count(*) FROM public.notes") == 3
     assert taken.tables == before.tables
-    _restore(dump, scratch_db.owner, pg_server)
+    restore_archive(dump, scratch_db.owner, pg_server.bin_dir)
     restored = _read(scratch_db.owner)
     assert restored.tables == taken.tables
     # The late row took a number, which the dump holds and the digests do not.
@@ -326,6 +297,15 @@ def test_a_lost_connection_is_reported_as_what_it_is(
     assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
 
 
+@pytest.mark.parametrize(
+    ("seconds", "setting"), [(0.0004, "1"), (0.3, "300"), (1e10, "2147483647")]
+)
+def test_a_timeout_is_never_switched_off_or_out_of_range(
+    seconds: float, setting: str
+) -> None:
+    assert digests._milliseconds(seconds) == setting
+
+
 def test_a_table_lock_that_stays_held_is_a_retryable_error(fresh_db: DbEnv) -> None:
     _notes(fresh_db.owner)
     with (
@@ -380,6 +360,7 @@ def test_the_settings_of_the_role_do_not_change_a_digest(fresh_db: DbEnv) -> Non
             "IntervalStyle": "iso_8601",
             "extra_float_digits": "0",
             "bytea_output": "escape",
+            "quote_all_identifiers": "on",
             "search_path": "public",
         }.items():
             connection.execute(

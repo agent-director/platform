@@ -57,6 +57,7 @@ _TEXT_SETTINGS: Final = {
     "extra_float_digits": "1",
     "bytea_output": "hex",
     "lc_monetary": "C",
+    "quote_all_identifiers": "off",
     "search_path": "pg_catalog",
 }
 
