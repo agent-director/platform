@@ -206,6 +206,7 @@ def _attempt(
             connection, lock_timeout_s, remaining
         )
         if during is not None:
+            _limit_statement(connection, remaining("the dump"))
             during(snapshot)
         for name, value in _TEXT_SETTINGS.items():
             _set_local(connection, name, value)
@@ -215,7 +216,12 @@ def _attempt(
             digests[table] = _table_digest(connection, table)
         return DatabaseDigests(tables=digests, sequences=sequences)
     except DBAPIError as exc:
-        if isinstance(exc.orig, psycopg.errors.QueryCanceled):
+        if (
+            isinstance(exc.orig, psycopg.errors.QueryCanceled)
+            # Otherwise somebody cancelled the statement. The server's clock may
+            # end it a moment before ours.
+            and remaining("reading the tables") < 1
+        ):
             raise BackupTimeoutError(
                 "locking or reading the tables exceeded the time budget"
             ) from None

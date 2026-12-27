@@ -295,6 +295,20 @@ def test_the_server_probes_the_client_while_the_tables_are_locked(
     assert found == {"client_connection_check_interval": "10s", **SERVER_KEEPALIVES}
 
 
+def test_a_statement_that_somebody_cancelled_can_be_retried(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cancelled(connection: Connection, _name: str) -> TableDigest:
+        connection.exec_driver_sql("SELECT pg_cancel_backend(pg_backend_pid())")
+        raise AssertionError("the statement was not cancelled")
+
+    _notes(fresh_db.owner)
+    monkeypatch.setattr(digests, "_table_digest", cancelled)
+    with _autocommit(fresh_db.owner) as connection, pytest.raises(DBAPIError) as caught:
+        snapshot_digests(connection, lock_timeout_s=5, remaining=lambda _: 60)
+    assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
+
+
 def test_a_lost_connection_is_reported_as_what_it_is(
     fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -395,6 +409,19 @@ def test_odd_names_and_empty_tables_are_read(fresh_db: DbEnv) -> None:
     # A column that is called like the alias must not stand for the whole row.
     _execute(fresh_db.owner, f'UPDATE public."{quoted}" SET "{quoted}" = \'y\'')
     assert compare(before, _read(fresh_db.owner)) == [f"table {odd}: content differs"]
+
+
+def test_a_table_of_an_extension_is_left_out_as_in_a_dump(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    _execute(
+        fresh_db.superuser,
+        "CREATE TABLE public.of_extension (id serial)",
+        "ALTER EXTENSION plpgsql ADD TABLE public.of_extension",
+        "ALTER EXTENSION plpgsql ADD SEQUENCE public.of_extension_id_seq",
+    )
+    found = _read(fresh_db.owner)
+    assert found.tables.keys() == {"notes"}
+    assert found.sequences.keys() == {"notes_id_seq"}
 
 
 def test_a_database_without_tables_has_empty_digests(fresh_db: DbEnv) -> None:

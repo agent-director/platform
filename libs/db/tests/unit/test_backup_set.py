@@ -1,5 +1,7 @@
 """Backup sets: what is dumped, sealed, described, refused, and left on disk."""
 
+import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -40,6 +42,7 @@ from agent_director_db.backup_types import (
     BackupConfigError,
     BackupPreflightError,
     BackupSetError,
+    BackupTimeoutError,
     BackupVerificationError,
 )
 from agent_director_db.engine import create_sync
@@ -218,6 +221,8 @@ def test_a_set_describes_both_databases_and_opens_with_either_key(case: _Case) -
         data = (case.out / file.name).read_bytes()
         assert data.startswith(AGE_HEADER)
         assert file.sha256 == hashlib.sha256(data).hexdigest()
+        md5 = hashlib.md5(data, usedforsecurity=False).digest()
+        assert file.md5 == base64.b64encode(md5).decode()
     for identity in case.identities:
         described = backup_set.parse_set(
             decrypt((case.out / "set.json.age").read_bytes(), identity)
@@ -387,16 +392,29 @@ def test_the_migration_lock_ends_with_its_block(
         engine.dispose()
 
 
+def test_the_client_notices_a_server_that_is_gone(case: _Case) -> None:
+    engine = backup_set._create_engine(case.environ)
+    try:
+        with engine.connect() as connection:
+            raw = connection.connection.driver_connection
+            assert raw is not None
+            options = raw.info.get_parameters()
+    finally:
+        engine.dispose()
+    assert options["keepalives_idle"] == "30"
+    assert options["tcp_user_timeout"] == "80000"
+
+
 def test_databases_on_two_servers_are_refused(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real = backup_set._Dumper.dump
 
     def dump(self: Any, source: Any) -> Any:
-        facts, server, taken_at = real(self, source)
-        if source.name == "vikunja":
-            server = backup_set._ServerFacts("1", server.version_num)
-        return facts, server, taken_at
+        dumped = real(self, source)
+        if source.name != "vikunja":
+            return dumped
+        return dataclasses.replace(dumped, server=backup_set._ServerFacts("1", 180000))
 
     monkeypatch.setattr(backup_set._Dumper, "dump", dump)
     with pytest.raises(BackupSetError, match="not on the same server"):
@@ -407,16 +425,21 @@ def test_databases_on_two_servers_are_refused(
 def test_both_databases_share_one_budget(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = backup.Budget
-    budgets: list[backup.Budget] = []
+    now = 0.0
+    real = backup.verify_archive
 
-    def budget(seconds: float) -> backup.Budget:
-        budgets.append(real(seconds))
-        return budgets[-1]
+    def slow(*args: Any) -> None:
+        nonlocal now
+        real(*args)
+        now += 100
 
-    monkeypatch.setattr(backup, "Budget", budget)
-    case.dump()
-    assert [made.seconds for made in budgets] == [120]
+    monkeypatch.setattr(backup, "_monotonic", lambda: now)
+    monkeypatch.setattr(backup, "verify_archive", slow)
+    case.dump(dump_timeout_s=150)
+    assert _names(case.work) == _PLAIN
+    with pytest.raises(BackupTimeoutError, match="limited to 90 seconds"):
+        case.dump(dump_timeout_s=90)
+    assert _names(case.work) == set()
 
 
 @pytest.mark.parametrize("server_lost", [False, True])
@@ -493,6 +516,7 @@ def test_an_archive_without_the_version_table_leaves_nothing(
     assert _names(case.work) == set()
 
 
+@pytest.mark.usefixtures("stray_sigterm")
 def test_a_signal_during_a_query_exits_143(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -523,6 +547,7 @@ def test_a_signal_during_a_query_exits_143(
     assert _names(case.work) == set()
 
 
+@pytest.mark.usefixtures("stray_sigterm")
 def test_a_signal_during_the_cleanup_does_not_stop_it(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -559,6 +584,7 @@ def test_a_table_lock_that_stays_held_ends_the_dump(case: _Case, database: str) 
     assert _names(case.work) == set()
 
 
+@pytest.mark.usefixtures("stray_sigterm")
 def test_a_stopped_command_deletes_the_plain_files(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -569,7 +595,6 @@ def test_a_stopped_command_deletes_the_plain_files(
     monkeypatch.setattr(backup, "dump_database", stopped)
     for name, value in case.environ.items():
         monkeypatch.setenv(name, value)
-    before = signal.getsignal(signal.SIGTERM)
     with pytest.raises(SystemExit) as caught:
         cli.main(
             [
@@ -579,7 +604,6 @@ def test_a_stopped_command_deletes_the_plain_files(
         )
     assert caught.value.code == 143
     assert _names(case.work) == set()
-    assert signal.getsignal(signal.SIGTERM) is before
 
 
 # --- failures of the dump ------------------------------------------------------------
@@ -692,6 +716,26 @@ def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> No
                 vikunja_credentials=None,
                 lock_timeout_s=1,
             )
+
+
+@pytest.mark.usefixtures("stray_sigterm")
+def test_a_signal_between_an_error_and_the_cleanup_does_not_prevent_it(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup_set.hold_sigterm
+    calls: list[int] = []
+
+    def hold() -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real()
+
+    monkeypatch.setattr(backup_set, "hold_sigterm", hold)
+    with pytest.raises(SystemExit) as caught, termination.exit_on_sigterm():
+        backup_set._remove_after_error(dumped.work, _PLAIN)
+    assert caught.value.code == 143
+    assert _names(dumped.work) == set()
 
 
 def test_a_folder_of_another_user_is_refused_with_the_cure(
@@ -842,6 +886,7 @@ def test_the_output_folder_must_not_hold_the_work_folder(
     assert _names(dumped.work) == set()
 
 
+@pytest.mark.usefixtures("stray_sigterm")
 def test_a_signal_during_the_encryption_deletes_everything(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -842,6 +842,29 @@ def test_a_client_without_zstd_falls_back_to_default_compression(
     assert "--schema=public" in final
 
 
+def test_the_fallback_without_zstd_dumps_the_same_snapshot(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        if any(a.startswith("--compress") for a in argv):
+            return _completed(argv, returncode=1, stderr="ZSTD unsupported")
+        Path(argv[-1].removeprefix("--file=")).write_bytes(b"PGDMP")
+        return _completed(argv)
+
+    spy = _spy(monkeypatch, override=no_zstd)
+    backup.dump_database(
+        "/bin/pg_dump",
+        tmp_path / "platform.dump",
+        environ,
+        backup.Budget(60),
+        snapshot="00000003-1",
+    )
+    calls = spy.tool_calls("pg_dump")
+    assert len(calls) == 2
+    assert all("--snapshot=00000003-1" in argv for argv in calls)
+    assert all("--lock-wait-timeout=10000" in argv for argv in calls)
+
+
 def test_an_expired_dump_budget_is_a_timeout_error_before_any_upload(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

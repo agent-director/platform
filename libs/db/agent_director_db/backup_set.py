@@ -28,7 +28,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from sqlalchemy import Connection
+from sqlalchemy import Connection, Engine, create_engine
 
 from agent_director_db import backup, backup_crypto, migrate, vikunja
 from agent_director_db.backup_types import (
@@ -40,7 +40,7 @@ from agent_director_db.backup_types import (
     BackupVerificationError,
 )
 from agent_director_db.digests import DatabaseDigests, StrictModel, snapshot_digests
-from agent_director_db.engine import create_sync
+from agent_director_db.engine import database_url
 from agent_director_db.locks import (
     acquire_migration_shared_lock,
     release_migration_shared_lock,
@@ -62,6 +62,7 @@ DATABASE_NAMES: Final[tuple[DatabaseName, ...]] = get_args(DatabaseName)
 _PRIVATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_CREDENTIAL_BYTES = 1024
 _MAX_FACTS_BYTES = 16 * 1024**2
+_TCP_USER_TIMEOUT_MS = 80_000
 _SPACE_HINT = "give the volume of the backup more space"
 _INSTALLATION = r"^[a-z0-9-]{1,40}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
@@ -216,6 +217,10 @@ def _remove_after_error(directory: Path, names: Iterable[str]) -> None:
         _remove(directory, names)
     except BackupSetError as exc:
         _logger.error("cleaning up after an error failed: %s", exc)
+    except SystemExit:
+        # SIGTERM can arrive before the removal holds it back. It comes only once.
+        _remove_after_error(directory, names)
+        raise
 
 
 def _private_directory(path: Path) -> None:
@@ -259,7 +264,7 @@ def _credential(directory: Path, name: str) -> str:
     return value
 
 
-def _matching(value: str, pattern: str, message: str) -> str:
+def _require_match(value: str, pattern: str, message: str) -> str:
     if re.fullmatch(pattern, value) is None:
         raise BackupConfigError(message)
     return value
@@ -280,6 +285,13 @@ class _ServerFacts:
     version_num: int
 
 
+@dataclass(frozen=True)
+class _Dumped:
+    facts: DatabaseFacts
+    server: _ServerFacts
+    taken_at: datetime
+
+
 def _vikunja_revision(connection: Connection) -> str | None:
     state = vikunja.read_state(connection)
     return state.head if state is not None else None
@@ -295,6 +307,18 @@ def _shared_migration_lock(connection: Connection, timeout_s: float) -> Generato
             release_migration_shared_lock(connection)
         except Exception:  # noqa: BLE001 - the lock ends with the session
             connection.invalidate()
+
+
+def _create_engine(environ: Mapping[str, str]) -> Engine:
+    """An engine whose connections notice within about 80 seconds that the server is gone.
+
+    The server's own timeouts do not reach a client whose network path is dead.
+    """
+    return create_engine(
+        database_url(environ),
+        hide_parameters=True,
+        connect_args={**migrate.KEEPALIVES, "tcp_user_timeout": _TCP_USER_TIMEOUT_MS},
+    )
 
 
 class _Dumper:
@@ -315,8 +339,8 @@ class _Dumper:
         self._used_bytes = 0
         self._budget: backup.Budget | None = None
 
-    def dump(self, source: _Source) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
-        engine = create_sync(source.environ)
+    def dump(self, source: _Source) -> _Dumped:
+        engine = _create_engine(source.environ)
         try:
             with engine.connect() as raw:
                 connection = raw.execution_options(isolation_level="AUTOCOMMIT")
@@ -343,9 +367,7 @@ class _Dumper:
             self._budget,
         )
 
-    def _dump_locked(
-        self, source: _Source, connection: Connection
-    ) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
+    def _dump_locked(self, source: _Source, connection: Connection) -> _Dumped:
         pg_dump = backup.resolve_tool("pg_dump", source.environ.get("PATH"))
         if self._budget is None:
             # Not earlier, so that waiting for a migration does not count.
@@ -401,7 +423,7 @@ class _Dumper:
             revision=revision,
             database_bytes=row[0],
         )
-        return facts, _ServerFacts(row[1], row[2]), taken_at
+        return _Dumped(facts, _ServerFacts(row[1], row[2]), taken_at)
 
 
 def _vikunja_environment(
@@ -438,12 +460,12 @@ def dump_set(
     # First of all: a run that was killed leaves its plain files behind, and they
     # must not stay when this run is refused.
     _remove(work, _PLAIN_FILES)
-    _matching(
+    _require_match(
         installation,
         _INSTALLATION,
         "the installation name must be 1 to 40 lowercase letters, digits or '-'",
     )
-    release = _matching(
+    release = _require_match(
         environ.get(RELEASE_VARIABLE, ""),
         _RELEASE,
         f"{RELEASE_VARIABLE} must hold the platform release of this image",
@@ -475,7 +497,7 @@ def dump_set(
     )
     try:
         results = {source.name: dumper.dump(source) for source in sources}
-        servers = {server for _, server, _ in results.values()}
+        servers = {dumped.server for dumped in results.values()}
         if len(servers) != 1:
             raise BackupSetError("the databases are not on the same server")
         (server,) = servers
@@ -483,10 +505,10 @@ def dump_set(
             version=1,
             installation=installation,
             system_identifier=server.system_identifier,
-            taken_at=results["platform"][2],
+            taken_at=results["platform"].taken_at,
             platform_release=release,
             postgresql_version_num=server.version_num,
-            databases={name: result[0] for name, result in results.items()},
+            databases={name: dumped.facts for name, dumped in results.items()},
         )
         _write_private(work / FACTS_FILE, facts)
     except BaseException:

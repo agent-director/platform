@@ -1,26 +1,12 @@
 """The orderly stop on SIGTERM."""
 
 import signal
-from collections.abc import Generator
 
 import pytest
 
 from agent_director_db.termination import exit_on_sigterm, hold_sigterm
 
-
-@pytest.fixture(autouse=True)
-def _survive_a_stray_signal() -> Generator[None]:
-    """A broken handler fails the test here, and does not end the test process."""
-
-    def stray(_signal: int, _frame: object) -> None:
-        raise AssertionError("the signal reached the handler of the test")
-
-    before = signal.signal(signal.SIGTERM, stray)
-    try:
-        yield
-        assert signal.getsignal(signal.SIGTERM) is stray
-    finally:
-        signal.signal(signal.SIGTERM, before)
+pytestmark = pytest.mark.usefixtures("stray_sigterm")
 
 
 def _stop() -> None:

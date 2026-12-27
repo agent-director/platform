@@ -798,6 +798,22 @@ def pair(
         drop_database(pg_server, database)
 
 
+@pytest.fixture
+def stray_sigterm() -> Iterator[None]:
+    """For a test that sends SIGTERM to its own process: a missing handler fails the
+    test and does not end the xdist worker."""
+
+    def stray(_signal: int, _frame: object) -> None:
+        raise AssertionError("the signal reached the handler of the test")
+
+    before = signal.signal(signal.SIGTERM, stray)
+    try:
+        yield
+        assert signal.getsignal(signal.SIGTERM) is stray
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 @pytest.fixture(scope="session")
 def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
