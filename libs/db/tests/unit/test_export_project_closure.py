@@ -25,11 +25,14 @@ from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.catalogue import Agent, Block
 from agent_director_db.models.identity import Project, User, UserIdentity
 from agent_director_db.yamlio import ImportRejected
+from agent_director_db.yamlio.closure import ProjectRef, RecordSelection
 from agent_director_db.yamlio.errors import ExportRefused
 from agent_director_db.yamlio.export import export_definitions
 from agent_director_db.yamlio.import_ import import_bundle
 from agent_director_db.yamlio.manifest import emit_manifest, parse_manifest
+from agent_director_db.yamlio.records import export_records
 from agent_director_db.yamlio.registry import DEFINITION_KINDS, RECORD_KINDS
+from agent_director_db.yamlio.snapshot import Snapshot
 
 ACTOR = "tests@host"
 FOREIGN = "text-of-another-owner"
@@ -612,6 +615,70 @@ def test_a_whole_bundle_that_names_a_project_is_refused(
     with pytest.raises(ImportRejected) as error:
         _dry(target, bundle, signer)
     _claim(error, "manifest: a row of projects is outside the named project")
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes"),
+    [
+        ("variants", {}),
+        ("credentials", {"id": "cred-" + "z" * 24, "integration": None}),
+    ],
+)
+def test_an_unrelated_definition_of_another_owner_is_refused(
+    kind: str, changes: dict[str, Any], pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+
+    def add(rows: list[Any]) -> None:
+        # A variant names no project, and neither does a global credential; nothing
+        # refers to the new row and it refers to nothing that is absent.
+        row = next(row for row in rows if row.get("project") is None)
+        rows.append({**row, "owner": "bob", "slug": "unrelated", **changes})
+
+    rewrite_rows(bundle, signer, f"{kind}.yaml", add)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, f"manifest: a row of {kind} is outside the named project")
+
+
+def test_a_linked_account_in_a_project_bundle_may_have_another_owner(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    whole = export_signed(app_engine(source), signer, tmp_path / "whole")
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+
+    def add(rows: list[Any]) -> None:
+        rows.extend(
+            {**row, "owner": "bob"}
+            for row in _load(whole, "user_identities.yaml")
+            if row["user"] == "bob"
+        )
+
+    rewrite_rows(bundle, signer, "user_identities.yaml", add)
+    assert _dry(target, bundle, signer).counts["user_identities"] == 1
+
+
+@pytest.mark.parametrize("project_only", [False, True])
+def test_records_need_a_snapshot_of_the_same_scope(project_only: bool) -> None:
+    """A project's records with a whole snapshot would name linked accounts."""
+    unused: Any = None
+    project = ProjectRef("project-x", "user-x", "alice", "alpha")
+    with pytest.raises(ValueError, match="differ in scope"):
+        export_records(
+            unused,
+            Snapshot(project_only=project_only),
+            RecordSelection(None if project_only else project),
+            unused,
+            unused,
+            written_members=0,
+            written_bytes=0,
+        )
 
 
 def test_a_record_of_another_project_is_refused(pair: Any, tmp_path: Path) -> None:

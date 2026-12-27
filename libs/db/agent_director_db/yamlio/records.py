@@ -501,7 +501,13 @@ def export_records(
     the bundle limits the export must stay within, counted together with the
     ``written_members`` and ``written_bytes`` of the definition files already
     written; an export that cannot fit is refused rather than written.
+
+    A project's records need a project's snapshot (``closure.restrict``), and only
+    they do: with any other one the withheld columns would be written as stored, or
+    withheld from a whole export. A mismatch raises ``ValueError``.
     """
+    if snapshot.project_only != (selection.project is not None):
+        raise ValueError("the snapshot and the record selection differ in scope")
     dumper = Dumper()
     totals = _Totals(caps, written_members, written_bytes)
     files: dict[str, str] = {}

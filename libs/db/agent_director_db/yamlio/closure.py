@@ -18,10 +18,14 @@ owns it too: an audit row names a project without a foreign key, so a row of ano
 owner can point at it, and that owner's text must not travel in this bundle. A
 pointer to a row that is left out stays as the id it is.
 
-What belongs to the platform and not to the project stays out: a ``withheld``
-column is not followed and is written as its fixed value. So every user is a viewer,
-no linked account (``user_identities``) is carried, and an audit row does not name
-the one its actor used.
+A ``withheld`` column is not followed and is written as its fixed value. So every
+user is a viewer, no linked account (``user_identities``) is carried, and an audit
+row does not name the one its actor used.
+
+A shared definition comes along whole, with what it refers to, also when only another
+project binds that. One case is a deployment whose global credential was made for an
+integration: the integration and its transport are carried. The reference cannot be
+dropped, because a credential without an integration may be bound to any of them.
 """
 
 from collections import defaultdict
