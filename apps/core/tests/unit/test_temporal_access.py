@@ -1,4 +1,5 @@
 import asyncio
+import os
 import ssl
 import traceback
 from collections.abc import AsyncGenerator
@@ -13,6 +14,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from temporalio.client import Client
+from temporalio.service import ConnectConfig
 
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE, tls_from_environment
 
@@ -116,6 +118,29 @@ def test_all_variables_give_the_file_contents(files: Files) -> None:
     assert config.client_private_key == files.key.read_bytes()
     assert config.domain is None
     assert config.verification_server_name is None
+
+
+def test_the_settings_never_print_the_certificate_or_key(files: Files) -> None:
+    config = tls_from_environment(files.environ)
+    # The SDK keeps the settings in its own object, which prints them too.
+    for text in (repr(config), str(config), repr(ConnectConfig("host:1", tls=config))):
+        assert "hidden" in text
+        assert "BEGIN" not in text
+
+
+@pytest.mark.timeout(10)
+def test_a_pipe_is_refused_without_reading_it(files: Files) -> None:
+    files.key.unlink()
+    os.mkfifo(files.key)
+    with pytest.raises(ValueError, match=KEY_FILE):
+        tls_from_environment(files.environ)
+
+
+def test_a_symbolic_link_is_followed(files: Files) -> None:
+    # Kubernetes mounts the files of a Secret as symbolic links.
+    target = files.key.rename(files.key.with_name("data"))
+    files.key.symlink_to(target)
+    assert tls_from_environment(files.environ) is not None
 
 
 @pytest.mark.parametrize(

@@ -268,6 +268,8 @@ async def connect_with_retry(
 
     The SDK reports a failed connection as RuntimeError. Any other error than that or an
     OSError (which includes a timeout) is a mistake that a new attempt cannot repair.
+    A refused certificate is retried as well: when the server's and the worker's
+    certificates are replaced together, the worker can start before the new server.
 
     At the limit the last error that is not a timeout is raised, if there is one: the
     limit often cuts off the last attempt, and a timeout does not tell what is wrong.
@@ -409,6 +411,17 @@ async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -
 async def main(settings: WorkerSettings | None = None) -> None:
     settings = settings or WorkerSettings.from_environment()
     tls = tls_from_environment(os.environ)
+    if tls is None:
+        logger.warning(
+            "connecting to Temporal at %s without encryption: "
+            "no client certificate is configured",
+            settings.temporal_url,
+        )
+    else:
+        logger.info(
+            "connecting to Temporal at %s with a client certificate",
+            settings.temporal_url,
+        )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for stop_signal in (signal.SIGINT, signal.SIGTERM):

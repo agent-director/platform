@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import re
 import signal
 from collections.abc import Awaitable, Callable
@@ -643,6 +644,9 @@ async def test_wait_for_schema_returns_false_when_stopped() -> None:
     assert not await wait_for_schema(check, stop)
 
 
+CLIENT_TLS = TLSConfig(server_root_ca_cert=b"ca")
+
+
 class FakeTime:
     """Replaces the clock, the pause and the time limit that the retry loop uses."""
 
@@ -801,10 +805,22 @@ async def test_main_does_not_retry_an_unusable_certificate(
 
 
 @pytest.mark.asyncio
-async def test_main_passes_the_tls_settings_to_the_client(
+@pytest.mark.parametrize(
+    ("tls", "argument", "level", "kind"),
+    [
+        (None, False, logging.WARNING, "without encryption"),
+        (CLIENT_TLS, CLIENT_TLS, logging.INFO, "with a client certificate"),
+    ],
+)
+async def test_main_uses_and_logs_the_kind_of_connection(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tls: TLSConfig | None,
+    argument: TLSConfig | bool,
+    level: int,
+    kind: str,
 ) -> None:
-    tls = TLSConfig(server_root_ca_cert=b"ca")
+    caplog.set_level(logging.INFO, logger="orchestrator.temporal_worker")
     monkeypatch.setattr(
         "orchestrator.temporal_worker.tls_from_environment", Mock(return_value=tls)
     )
@@ -818,7 +834,10 @@ async def test_main_passes_the_tls_settings_to_the_client(
     ):
         await main(WorkerSettings(temporal_url="temporal.test:7233"))
     assert connect.await_args is not None
-    assert connect.await_args.kwargs["tls"] is tls
+    assert connect.await_args.kwargs["tls"] is argument
+    (record,) = caplog.records
+    assert record.levelno == level
+    assert f"temporal.test:7233 {kind}" in record.getMessage()
 
 
 @pytest.mark.asyncio

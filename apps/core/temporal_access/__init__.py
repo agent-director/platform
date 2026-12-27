@@ -18,15 +18,26 @@ _PRIVATE_KEY = re.compile(
 )
 
 
+class _TLSConfig(TLSConfig):
+    """TLS settings that can be printed or logged without revealing the private key."""
+
+    def __repr__(self) -> str:
+        return "TLSConfig(<contents hidden>)"
+
+
 def _read_pem(
     environ: Mapping[str, str], variable: str, marker: re.Pattern[bytes]
 ) -> bytes:
     # Errors name the variable only. Its value is left out as well, because someone may
     # have put the key itself there instead of a path.
+    path = Path(environ[variable])
     try:
-        content = Path(environ[variable]).read_bytes()
+        # Reading a pipe or a device could block forever.
+        content = path.read_bytes() if path.is_file() else None
     except (OSError, ValueError):
-        raise ValueError(f"{variable} does not name a readable file") from None
+        content = None
+    if content is None:
+        raise ValueError(f"{variable} does not name a readable file")
     if not marker.search(content):
         raise ValueError(f"{variable} names a file without the expected PEM block")
     return content
@@ -81,4 +92,4 @@ def tls_from_environment(environ: Mapping[str, str]) -> TLSConfig | None:
             f"{CERT_FILE} and {KEY_FILE} are not a usable certificate and its private key"
         )
 
-    return TLSConfig(server_root_ca_cert=ca, client_cert=cert, client_private_key=key)
+    return _TLSConfig(server_root_ca_cert=ca, client_cert=cert, client_private_key=key)
