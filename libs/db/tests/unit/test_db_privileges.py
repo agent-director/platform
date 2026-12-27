@@ -31,6 +31,7 @@ TABLE_PRIVILEGES = (
     "REFERENCES",
     "TRIGGER",
 )
+COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE")
 SEQUENCE_PRIVILEGES = ("USAGE", "SELECT", "UPDATE")
 APPEND_ONLY_TABLE = [
     "CREATE TABLE public.led (id int, note text)",
@@ -184,7 +185,8 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
         )
 
     # The worker role holds the privileges its listing names on the tables the
-    # listing names, and nothing on any other table, view or sequence.
+    # listing names, and nothing on any other table, view or sequence. A
+    # privilege on some columns only is no table privilege.
     for privilege in TABLE_PRIVILEGES:
         listed = {
             table
@@ -207,6 +209,40 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
             problems.append(f"worker has {privilege} on: {name}")
         for name in sorted(listed - held):
             problems.append(f"worker lacks {privilege} on: {name}")
+    # The same for columns, read as the server answers it (a table privilege
+    # counts for every column): the worker may select, insert and update exactly
+    # the columns its listing names, those of a listed table included.
+    columns = rows(
+        "SELECT c.relname, a.attname, "
+        + ", ".join(
+            f"has_column_privilege('{WORKER}', c.oid, a.attnum, '{privilege}')"
+            for privilege in COLUMN_PRIVILEGES
+        )
+        + " FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid"
+        " AND a.attnum > 0 AND NOT a.attisdropped"
+        " WHERE c.relnamespace = 'public'::regnamespace"
+        " AND c.relkind IN ('r', 'p', 'v', 'm', 'f') " + not_extension
+    )
+    for index, privilege in enumerate(COLUMN_PRIVILEGES, start=2):
+        held_columns = {(row[0], row[1]) for row in columns if row[index]}
+        listed_columns: set[tuple[str, str]] = set()
+        for table, entries in helpers.WORKER_TABLES.items():
+            for entry in entries:
+                if isinstance(entry, helpers.ColumnPrivilege):
+                    if entry.privilege == privilege:
+                        listed_columns |= {(table, column) for column in entry.columns}
+                elif entry == privilege:
+                    listed_columns |= {
+                        (row[0], row[1]) for row in columns if row[0] == table
+                    }
+        if privilege == "SELECT":
+            listed_columns |= {
+                (row[0], row[1]) for row in columns if row[0] == "alembic_version"
+            }
+        for table, column in sorted(held_columns - listed_columns):
+            problems.append(f"worker has {privilege} on column: {table}.{column}")
+        for table, column in sorted(listed_columns - held_columns):
+            problems.append(f"worker lacks {privilege} on column: {table}.{column}")
     for privilege in SEQUENCE_PRIVILEGES:
         flag(
             "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace "
@@ -469,7 +505,62 @@ def test_probe_cannot_read_anything_but_alembic_version(migrated_db: DbEnv) -> N
         ),
         (
             ["REVOKE INSERT ON public.run_events FROM platform_worker"],
-            "worker lacks INSERT on: run_events",
+            "worker lacks INSERT on column: run_events.payload",
+        ),
+        (
+            ["REVOKE UPDATE ON public.runs FROM platform_worker"],
+            "worker lacks UPDATE on column: runs.status",
+        ),
+        (
+            ["REVOKE INSERT (payload) ON public.run_events FROM platform_worker"],
+            "worker lacks INSERT on column: run_events.payload",
+        ),
+        (
+            ["REVOKE UPDATE (status) ON public.runs FROM platform_worker"],
+            "worker lacks UPDATE on column: runs.status",
+        ),
+        (
+            [
+                "REVOKE SELECT (config) ON public.project_integration_bindings FROM platform_worker"
+            ],
+            "worker lacks SELECT on column: project_integration_bindings.config",
+        ),
+        (
+            ["GRANT INSERT ON public.run_events TO platform_worker"],
+            "worker has INSERT on: run_events",
+        ),
+        (
+            ["GRANT INSERT (origin) ON public.run_events TO platform_worker"],
+            "worker has INSERT on column: run_events.origin",
+        ),
+        (
+            ["GRANT INSERT (imported_at) ON public.runs TO platform_worker"],
+            "worker has INSERT on column: runs.imported_at",
+        ),
+        (
+            ["GRANT UPDATE (owner_id) ON public.runs TO platform_worker"],
+            "worker has UPDATE on column: runs.owner_id",
+        ),
+        (
+            ["GRANT UPDATE ON public.runs TO platform_worker"],
+            "worker has UPDATE on column: runs.created_at",
+        ),
+        (
+            [
+                (
+                    "GRANT SELECT (credential_id) ON public.project_integration_bindings "
+                    "TO platform_worker"
+                )
+            ],
+            "worker has SELECT on column: project_integration_bindings.credential_id",
+        ),
+        (
+            ["GRANT SELECT ON public.project_integration_bindings TO platform_worker"],
+            "worker has SELECT on: project_integration_bindings",
+        ),
+        (
+            ["GRANT SELECT (login) ON public.users TO platform_worker"],
+            "worker has SELECT on column: users.login",
         ),
         (
             ["REVOKE SELECT ON public.workflows FROM platform_worker"],
@@ -882,21 +973,88 @@ EXPECTED_WORKER_RELATION_PRIVILEGES = {
     ("project_agent_bindings", "SELECT"),
     ("project_block_bindings", "SELECT"),
     ("project_instruction_profile_bindings", "SELECT"),
-    ("project_integration_bindings", "SELECT"),
     ("project_logical_model_bindings", "SELECT"),
     ("project_variant_bindings", "SELECT"),
     ("project_workflow_bindings", "SELECT"),
     ("projects", "SELECT"),
-    ("run_events", "INSERT"),
     ("run_events", "SELECT"),
-    ("runs", "INSERT"),
     ("runs", "SELECT"),
-    ("runs", "UPDATE"),
     ("tasks", "SELECT"),
     ("variants", "SELECT"),
     ("workflow_edges", "SELECT"),
     ("workflow_nodes", "SELECT"),
     ("workflows", "SELECT"),
+}
+
+# Every column privilege the worker role holds at head, written out: it reads
+# every column of a project's integration binding but ``credential_id``, inserts
+# its runs and events without the import fields and updates five columns of a
+# run.
+EXPECTED_WORKER_COLUMN_PRIVILEGES = {
+    *(
+        ("project_integration_bindings", column, "SELECT")
+        for column in (
+            "id",
+            "owner_id",
+            "project_id",
+            "integration_id",
+            "auto_created",
+            "config",
+            "version",
+            "created_at",
+            "updated_at",
+            "origin",
+            "import_batch_id",
+            "imported_at",
+        )
+    ),
+    *(
+        ("runs", column, "INSERT")
+        for column in (
+            "id",
+            "owner_id",
+            "project_id",
+            "task_id",
+            "temporal_workflow_id",
+            "temporal_run_id",
+            "parent_run_id",
+            "workflow_id",
+            "workflow_version",
+            "workflow_profile",
+            "status",
+            "current_node_key",
+            "state_object_key",
+            "started_at",
+            "ended_at",
+            "created_at",
+            "updated_at",
+        )
+    ),
+    *(
+        ("runs", column, "UPDATE")
+        for column in (
+            "status",
+            "current_node_key",
+            "state_object_key",
+            "ended_at",
+            "updated_at",
+        )
+    ),
+    *(
+        ("run_events", column, "INSERT")
+        for column in (
+            "id",
+            "owner_id",
+            "project_id",
+            "run_id",
+            "seq",
+            "event_type",
+            "node_key",
+            "payload",
+            "payload_object_key",
+            "occurred_at",
+        )
+    ),
 }
 
 # What one role holds, read from the catalog's ACLs as ``runtime_grants`` reads
@@ -977,8 +1135,14 @@ def test_the_worker_role_holds_exactly_the_listed_privileges_at_head(
     )
     assert len(snapshot["relations"]) == len(EXPECTED_WORKER_RELATION_PRIVILEGES)
     assert not any(grantable for *_, grantable in snapshot["relations"])
-    # No column privilege, no default privilege, EXECUTE on the CHECK functions only.
-    assert snapshot["columns"] == set()
+    # The listed column privileges, no default privilege, EXECUTE on the CHECK
+    # functions only.
+    assert {
+        (table, column, privilege)
+        for table, column, privilege, _ in snapshot["columns"]
+    } == (EXPECTED_WORKER_COLUMN_PRIVILEGES)
+    assert len(snapshot["columns"]) == len(EXPECTED_WORKER_COLUMN_PRIVILEGES)
+    assert not any(grantable for *_, grantable in snapshot["columns"])
     assert snapshot["defaults"] == set()
     assert {name for name, _ in snapshot["functions"]} == check_functions
     assert check_functions
@@ -1037,9 +1201,40 @@ def test_the_worker_role_reads_definitions_and_writes_runs_and_events(
                 (make_id("event"), world.owner, world.project, run),
             )
         assert inserted.rowcount == 0
+        # Without a conflict target, and returning the whole row.
+        other = make_id("run")
+        returned = [
+            run_sql(
+                connection,
+                "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
+                " temporal_run_id) VALUES (%s, %s, %s, %s, %s)"
+                " ON CONFLICT DO NOTHING RETURNING *",
+                (other, world.owner, world.project, "wf-d", "tr-d"),
+            ).fetchall()
+            for _ in range(2)
+        ]
+        assert [len(rows) for rows in returned] == [1, 0]
+        returned = [
+            run_sql(
+                connection,
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type) VALUES (%s, %s, %s, %s, 4, 'node.started')"
+                " ON CONFLICT DO NOTHING RETURNING *",
+                (make_id("event"), world.owner, world.project, run),
+            ).fetchall()
+            for _ in range(2)
+        ]
+        assert [len(rows) for rows in returned] == [1, 0]
         run_sql(
             connection,
             "UPDATE runs SET status = 'running', current_node_key = 'n1' WHERE id = %s",
+            (run,),
+        )
+        # The five columns the worker may update, the other two among them.
+        run_sql(
+            connection,
+            "UPDATE runs SET state_object_key = 'state/1', updated_at = now()"
+            " WHERE id = %s",
             (run,),
         )
         run_sql(
@@ -1049,7 +1244,7 @@ def test_the_worker_role_reads_definitions_and_writes_runs_and_events(
         )
         assert run_sql(
             connection, "SELECT count(*) FROM run_events WHERE run_id = %s", (run,)
-        ).fetchone() == (3,)
+        ).fetchone() == (4,)
         connection.commit()
     with connect(world.env) as connection:
         assert run_sql(
@@ -1090,6 +1285,95 @@ def test_the_worker_role_is_refused_what_its_listing_leaves_out(
     error = error_of_sql(migrated_db.worker, statement)
     assert isinstance(error, psycopg.errors.InsufficientPrivilege), error
     assert error.sqlstate == "42501"
+
+
+_IMPORT_COLUMNS = ("origin", "import_batch_id", "imported_at")
+_RUN_VALUES = (
+    "'run-aaaaaaaaaaaaaaaaaaaaaaaa', 'user-aaaaaaaaaaaaaaaaaaaaaaaa',"
+    " 'project-aaaaaaaaaaaaaaaaaaaaaaaa', 'wf-x', 'tr-x'"
+)
+_EVENT_VALUES = (
+    "'event-aaaaaaaaaaaaaaaaaaaaaaaa', 'user-aaaaaaaaaaaaaaaaaaaaaaaa',"
+    " 'project-aaaaaaaaaaaaaaaaaaaaaaaa', 'run-aaaaaaaaaaaaaaaaaaaaaaaa', 1,"
+    " 'node.started'"
+)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT credential_id FROM project_integration_bindings",
+        "SELECT * FROM project_integration_bindings",
+        "SELECT id FROM project_integration_bindings WHERE credential_id IS NULL",
+        "UPDATE project_integration_bindings SET config = '{}'",
+        "INSERT INTO project_integration_bindings (id) VALUES ('x')",
+        *(
+            "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
+            f" temporal_run_id, {column}) VALUES ({_RUN_VALUES}, NULL)"
+            for column in _IMPORT_COLUMNS
+        ),
+        *(
+            "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+            f" event_type, {column}) VALUES ({_EVENT_VALUES}, NULL)"
+            for column in _IMPORT_COLUMNS
+        ),
+        *(
+            f"UPDATE runs SET {column} = NULL WHERE id = 'run-x'"
+            for column in (*_IMPORT_COLUMNS, "owner_id", "created_at", "project_id")
+        ),
+    ],
+)
+def test_the_worker_role_is_refused_the_columns_its_listing_leaves_out(
+    migrated_db: DbEnv, statement: str
+) -> None:
+    error = error_of_sql(migrated_db.worker, statement)
+    assert isinstance(error, psycopg.errors.InsufficientPrivilege), (statement, error)
+    assert error.sqlstate == "42501"
+
+
+def test_the_worker_role_reads_the_listed_columns_of_an_integration_binding(
+    migrated_db: DbEnv,
+) -> None:
+    listed = ", ".join(
+        sorted(
+            column
+            for table, column, _ in EXPECTED_WORKER_COLUMN_PRIVILEGES
+            if table == "project_integration_bindings"
+        )
+    )
+    with connect(migrated_db.worker) as connection:
+        assert (
+            run_sql(
+                connection, f"SELECT {listed} FROM project_integration_bindings"
+            ).fetchall()
+            == []
+        )
+        # A count names no column, and the worker holds some.
+        assert run_sql(
+            connection, "SELECT count(*) FROM project_integration_bindings"
+        ).fetchone() == (0,)
+
+
+def test_a_column_added_later_stays_out_of_the_workers_reach(
+    migrated_db: DbEnv,
+) -> None:
+    with connect(migrated_db.owner) as connection:
+        for table in ("runs", "run_events", "project_integration_bindings"):
+            run_sql(connection, f"ALTER TABLE public.{table} ADD COLUMN later int")
+    # A table privilege reaches every column, so the worker reads the new column
+    # of a table it may read whole, but writes or reads no column nobody lists.
+    with connect(migrated_db.worker) as connection:
+        for table in ("runs", "run_events"):
+            assert run_sql(connection, f"SELECT later FROM {table}").fetchall() == []
+    for statement in (
+        "SELECT later FROM project_integration_bindings",
+        "SELECT * FROM project_integration_bindings",
+        "UPDATE runs SET later = 1",
+        "INSERT INTO runs (later) VALUES (1)",
+        "INSERT INTO run_events (later) VALUES (1)",
+    ):
+        error = error_of_sql(migrated_db.worker, statement)
+        assert isinstance(error, psycopg.errors.InsufficientPrivilege), statement
 
 
 def test_the_worker_role_cannot_reach_what_the_owner_creates_later(
