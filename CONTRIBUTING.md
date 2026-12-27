@@ -229,12 +229,18 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 | The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
 | A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |
 | Release Prepare says that `main` moved | Dispatch it again. |
-| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. An administrator has to remove the tag before that version can be promoted. |
-| Promote says that an earlier version has a tag but no GitHub Release | Promote that version first, because the notes of the next one start from its tag. If it cannot be published any more, an administrator has to remove its tag. Then restore every entry under `upgrades/` that was deleted since. |
+| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it. Then have the tag removed, as described after this table, and prepare the next version. |
+| Promote says that an earlier version has a tag but no GitHub Release | Promote that version first, because the notes of the next one start from its tag. If it cannot be published any more, have its tag removed, as described after this table. |
 | Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
 | The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
 | The Release is already published | Promote refuses. Prepare the next version. |
 | Release Prepare ran before for this version | A failed run deletes its own branch, but a cancelled run can leave `release-prep/X.Y.Z` behind. Delete that branch, and close its pull request, before you dispatch again. |
+
+A tag that will never get its Release has to be removed, or no later version can be promoted. The tag ruleset refuses that, also to administrators:
+
+1. An administrator lifts the deletion rule of `release-tags`, deletes the tag, and turns the rule on again.
+2. Restore every entry under `upgrades/` that was deleted because that tag contained it.
+3. If you restored one, prepare a new version, and do not promote a version that was prepared before. The notes come from the release commit, so they would leave the entry out.
 
 ### Verifying images
 
@@ -341,7 +347,7 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `exercised`: list the images that ran in the integration cluster. `--exemptions FILE` lists the images allowed not to run and makes any other image that did not run, or an exempt image that did, exit 1; `--ignore-namespace NS` (repeatable) leaves the pods of a namespace out.
 - `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
 - `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
-- `upgrade-base`: find the published version that an upgrade to a change starts from. `--base` is the commit the change is on and `--head` the commit with the change. When the change touches `charts/` or `libs/db/agent_director_db/` and `--base` contains a release, that is the newest such release. Otherwise it is `--base`, or the nearest earlier first-parent commit whose images are all published, at most 20 commits back. It writes `digests.tsv` (the format of `IMAGE_DIGESTS_FILE`) and `base.json` to the directory `--out`. It needs the full history and the `v*` tags. It reads the registry with the login that `crane` finds, if any, and says so when a package cannot be read without one.
+- `upgrade-base`: find the published version that an upgrade to a change starts from. `--base` is the commit the change is on and `--head` the commit with the change. When the change touches `charts/` or `libs/db/agent_director_db/` and `--base` contains a release, that is the newest such release. Otherwise it is `--base`, or the nearest earlier first-parent commit whose images are all published, at most 20 commits back. It writes `digests.tsv` (the format of `IMAGE_DIGESTS_FILE`) and `base.json` to the directory `--out`. It needs the full history and the `v*` tags. A release that has its tag but not yet its GitHub Release counts too. It reads the registry with the login that `crane` finds, if any, and says so when a package cannot be read without one.
 - `verify-attestations`: require provenance, SBOM, and scan attestations for every image of a plan.
 - `retag`: tag every image digest with the version, and never move an existing tag.
 - `notes`: write the GitHub Release notes. Entries under `upgrades/` that are new since the previous release become the section "Breaking changes and upgrade steps".
