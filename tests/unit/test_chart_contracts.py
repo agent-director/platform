@@ -11,7 +11,9 @@ import subprocess
 import threading
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 from typing import Any, TypedDict, Unpack, override
 from urllib.parse import urlparse
@@ -483,7 +485,7 @@ def test_temporal_jobs_contract(chart_dir: str) -> None:
         f"{RELEASE}-temporal-namespace-1",
     }
     for job in jobs.values():
-        # Checkov CKV2_K8S_6 and the temporal-netpol selector depend on pod labels.
+        # Checkov CKV2_K8S_6 and the temporal-jobs-netpol selector depend on pod labels.
         assert JOB_LABELS.items() <= job["metadata"]["labels"].items()
         assert (
             JOB_LABELS.items() <= job["spec"]["template"]["metadata"]["labels"].items()
@@ -776,7 +778,15 @@ def test_temporal_name_overrides_flow_through_names_labels_and_selectors(
         name.startswith(frontend.removesuffix("-frontend")) for name in temporal_pods
     )
     policy = resource(documents, "NetworkPolicy", workload("temporal-netpol"))
-    assert policy["spec"]["podSelector"]["matchLabels"] == selector
+    assert policy["spec"]["podSelector"]["matchLabels"] == {
+        **selector,
+        "agent-director.io/temporal-role": "server",
+    }
+    jobs_policy = resource(documents, "NetworkPolicy", workload("temporal-jobs-netpol"))
+    assert jobs_policy["spec"]["podSelector"]["matchLabels"] == {
+        **selector,
+        "app.kubernetes.io/component": "database",
+    }
     address = f"{frontend}.{NAMESPACE}.svc.cluster.local:7233"
     worker = resource(documents, "Deployment", workload("workers"))
     (container,) = worker["spec"]["template"]["spec"]["containers"]
@@ -920,7 +930,7 @@ def test_temporal_frontend_port_override_reaches_every_consumer(chart_dir: str) 
         ports = {port for _, port in policy_ports(temporal_policy, direction)}
         assert 7338 in ports
         assert 7233 not in ports
-    for component in ("unified-api-ingress", "workers-netpol"):
+    for component in ("temporal-jobs-netpol", "workers-netpol"):
         policy = resource(documents, "NetworkPolicy", workload(component))
         assert allowed_workloads(documents, policy, "egress", 7338) == {
             TEMPORAL_FRONTEND
@@ -1119,9 +1129,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     }
     assert allowed_workloads(documents, api_policy, "egress", 4000) == {litellm}
     assert allowed_workloads(documents, api_policy, "egress", 3000) == {langfuse}
-    assert allowed_workloads(documents, api_policy, "egress", 7233) == {
-        TEMPORAL_FRONTEND
-    }
+    assert not rules_for_port(api_policy, "egress", 7233)
     assert egress_ports_to(api_policy, DATABASE_SELECTOR) == {5432}
     assert allowed_namespaces(api_policy, "egress", 53) == {"kube-system"}
     assert allowed_namespaces(api_policy, "egress", 5353) == {"openshift-dns"}
@@ -1142,24 +1150,24 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
 
     temporal_policy = policy("temporal-netpol")
     pods = pod_templates(documents)
-    temporal_pods = {
-        name
-        for name, template in pods.items()
-        if selector_matches(TEMPORAL_LABELS, template["metadata"]["labels"])
-    }
-    callers = {workers, api}
-    from_7233 = allowed_workloads(documents, temporal_policy, "ingress", 7233)
-    assert callers | {TEMPORAL_FRONTEND} <= from_7233
-    assert from_7233 - callers <= temporal_pods
-    for port in TEMPORAL_RING_PORTS:
-        peers = allowed_workloads(documents, temporal_policy, "ingress", port)
-        assert peers
-        assert peers <= temporal_pods, port
-        assert (
-            allowed_workloads(documents, temporal_policy, "egress", port)
-            <= temporal_pods
-        )
     servers = {f"{RELEASE}-temporal-{role}" for role in TEMPORAL_ROLES}
+    jobs = set(temporal_jobs(documents))
+    assert len(jobs) == 2
+    assert (
+        selected_workloads(
+            documents, temporal_policy["spec"]["podSelector"]["matchLabels"]
+        )
+        == servers
+    )
+    assert (
+        allowed_workloads(documents, temporal_policy, "ingress", 7233)
+        == {workers} | jobs | servers
+    )
+    assert allowed_workloads(documents, temporal_policy, "egress", 7233) == servers
+    for port in TEMPORAL_RING_PORTS:
+        for direction in ("ingress", "egress"):
+            peers = allowed_workloads(documents, temporal_policy, direction, port)
+            assert peers == servers, (direction, port)
     for name in servers:  # every rpc/membership containerPort must stay reachable
         (container,) = pods[name]["spec"]["containers"]
         for port in container["ports"]:
@@ -1183,6 +1191,21 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         "namespaceSelector",
     }
 
+    jobs_policy = policy("temporal-jobs-netpol")
+    assert (
+        selected_workloads(documents, jobs_policy["spec"]["podSelector"]["matchLabels"])
+        == jobs
+    )
+    assert jobs_policy["spec"]["ingress"] == []
+    assert allowed_workloads(documents, jobs_policy, "egress", 7233) == {
+        TEMPORAL_FRONTEND
+    }
+    assert egress_ports_to(jobs_policy, DATABASE_SELECTOR) == {5432}
+    assert allowed_namespaces(jobs_policy, "egress", 53) == {"kube-system"}
+    assert allowed_namespaces(jobs_policy, "egress", 5353) == {"openshift-dns"}
+    assert policy_ports(jobs_policy, "egress") == dns_and_database | {("TCP", 7233)}
+    assert peer_kinds(jobs_policy, "egress") == {"podSelector", "namespaceSelector"}
+
     custom_dns_docs = render(
         Path(chart_dir),
         {"litellm.enabled": True},
@@ -1197,6 +1220,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         "langfuse-netpol",
         "workers-netpol",
         "temporal-netpol",
+        "temporal-jobs-netpol",
         "rustfs-bucket-init-netpol",
         "vikunja-netpol",
     ):
@@ -1210,18 +1234,314 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
 
 def test_temporal_dev_network_policy_contract(chart_dir: str) -> None:
     documents = render_profile(chart_dir, "kind")
-    dev, api, workers = (
-        workload(c) for c in ("temporal-dev", "unified-api", "workers")
-    )
+    dev, workers = workload("temporal-dev"), workload("workers")
     dev_policy = resource(documents, "NetworkPolicy", workload("temporal-dev-netpol"))
-    assert allowed_workloads(documents, dev_policy, "ingress", 7233) == {workers, api}
+    assert allowed_workloads(documents, dev_policy, "ingress", 7233) == {workers}
     assert dev_policy["spec"]["egress"] == []
-    assert workload("temporal-netpol") not in names_of(documents, "NetworkPolicy")
-    for component in ("unified-api-ingress", "workers-netpol"):
-        policy = resource(documents, "NetworkPolicy", workload(component))
-        assert allowed_workloads(documents, policy, "egress", 7233) == {dev}
+    assert not {
+        workload("temporal-netpol"),
+        workload("temporal-jobs-netpol"),
+    } & names_of(documents, "NetworkPolicy")
+    workers_policy = resource(documents, "NetworkPolicy", workload("workers-netpol"))
+    assert allowed_workloads(documents, workers_policy, "egress", 7233) == {dev}
     api_policy = resource(documents, "NetworkPolicy", workload("unified-api-ingress"))
+    assert not rules_for_port(api_policy, "egress", 7233)
     assert allowed_workloads(documents, api_policy, "ingress", 8000) == {workers}
+    assert pod_reach(documents, {dev}) == {(workers, dev, "TCP/7233")}
+
+
+TEMPORAL_SERVERS = {role: f"{RELEASE}-temporal-{role}" for role in TEMPORAL_ROLES}
+TEMPORAL_PEER_PORTS = {
+    "frontend": (7233, 6933),
+    "history": (7234, 6934),
+    "matching": (7235, 6935),
+    "worker": (6939,),
+}
+Reach = set[tuple[str, str, str]]
+
+
+def pod_reach(documents: list[Manifest], targets: set[str]) -> Reach:
+    """Every (source, destination, protocol/port) the policies leave open around `targets`.
+
+    A connection between two pods of the release needs both sides: the source's egress and the target's
+    ingress. Policies add up, and a pod that no policy selects is open. Peers outside the release (a
+    namespace, a CIDR or the database cluster) are listed from the rules of `targets` alone.
+    """
+    pods = pod_templates(documents)
+    policies = {
+        pod: [
+            document
+            for document in documents
+            if document["kind"] == "NetworkPolicy"
+            and pod
+            in selected_workloads(
+                documents, document["spec"]["podSelector"].get("matchLabels", {})
+            )
+        ]
+        for pod in pods
+    }
+
+    for applied in policies.values():
+        for policy in applied:
+            for direction, key in PEER_KEYS.items():
+                for rule in policy["spec"].get(direction) or []:
+                    # Left out or empty, either list would mean "any".
+                    assert rule.get(key) and rule.get("ports"), policy["metadata"]
+
+    def admits(pod: str, direction: str, peer: str, protocol: str, number: int) -> bool:
+        return not policies[pod] or any(
+            entry["protocol"] == protocol
+            and entry.get("port", number) == number
+            and "podSelector" in selector
+            and "namespaceSelector" not in selector
+            and selector_matches(
+                selector["podSelector"].get("matchLabels", {}),
+                pods[peer]["metadata"]["labels"],
+            )
+            for policy in policies[pod]
+            for rule in policy["spec"].get(direction) or []
+            for entry in rule["ports"]
+            for selector in rule[PEER_KEYS[direction]]
+        )
+
+    reach = {
+        (source, target, f"{protocol}/{number}")
+        for target in targets
+        for container in pods[target]["spec"]["containers"]
+        for port in container.get("ports", [])
+        for protocol, number in [(port.get("protocol", "TCP"), port["containerPort"])]
+        for source in pods
+        if admits(source, "egress", target, protocol, number)
+        and admits(target, "ingress", source, protocol, number)
+    }
+    for pod in targets:
+        assert policies[pod], f"{pod}: no policy selects it, so anything reaches it"
+        for policy, (direction, key) in product(policies[pod], PEER_KEYS.items()):
+            for rule in policy["spec"].get(direction) or []:
+                for peer, entry in product(rule[key], rule["ports"]):
+                    if "namespaceSelector" in peer:
+                        labels = peer["namespaceSelector"]["matchLabels"]
+                        outside = labels["kubernetes.io/metadata.name"]
+                    elif "ipBlock" in peer:
+                        outside = peer["ipBlock"]["cidr"]
+                    elif peer["podSelector"]["matchLabels"] == DATABASE_SELECTOR:
+                        outside = "database"
+                    else:
+                        continue
+                    source, target = (
+                        (pod, outside) if direction == "egress" else (outside, pod)
+                    )
+                    port = f"{entry['protocol']}/{entry.get('port', '*')}"
+                    reach.add((source, target, port))
+    return reach
+
+
+def temporal_reach(documents: list[Manifest]) -> Reach:
+    return pod_reach(documents, {*TEMPORAL_SERVERS.values(), *temporal_jobs(documents)})
+
+
+def expected_temporal_reach(
+    frontend_callers: set[str], jobs: set[str], frontend_port: int = 7233
+) -> Reach:
+    """Servers reach each other's peer ports, callers the frontend port, and nobody the HTTP (7243) or metrics
+    (9090) ports. Servers and Jobs reach the database and DNS."""
+    servers = set(TEMPORAL_SERVERS.values())
+    peers = {
+        (source, TEMPORAL_SERVERS[role], f"TCP/{frontend_port if p == 7233 else p}")
+        for source in servers
+        for role, ports in TEMPORAL_PEER_PORTS.items()
+        for p in ports
+    }
+    callers = {
+        (caller, TEMPORAL_FRONTEND, f"TCP/{frontend_port}")
+        for caller in frontend_callers
+    }
+    outside = {
+        (pod, destination, port)
+        for pod in servers | jobs
+        for destination, port in (
+            ("database", "TCP/5432"),
+            ("kube-system", "UDP/53"),
+            ("kube-system", "TCP/53"),
+            ("openshift-dns", "UDP/5353"),
+            ("openshift-dns", "TCP/5353"),
+        )
+    }
+    return peers | callers | outside
+
+
+SCHEMA_JOB = f"{RELEASE}-temporal-schema-1"
+NAMESPACE_JOB = f"{RELEASE}-temporal-namespace-1"
+
+
+# The two Jobs share their labels, so the schema Job may call the frontend whenever the namespace Job exists.
+@pytest.mark.parametrize(
+    "settings,frontend_callers,jobs,port",
+    [
+        (
+            {},
+            {workload("workers"), SCHEMA_JOB, NAMESPACE_JOB},
+            {SCHEMA_JOB, NAMESPACE_JOB},
+            7233,
+        ),
+        (
+            {"temporal.server.frontend.service.port": 7338},
+            {workload("workers"), SCHEMA_JOB, NAMESPACE_JOB},
+            {SCHEMA_JOB, NAMESPACE_JOB},
+            7338,
+        ),
+        (
+            {"workers.enabled": False},
+            {SCHEMA_JOB, NAMESPACE_JOB},
+            {SCHEMA_JOB, NAMESPACE_JOB},
+            7233,
+        ),
+        (
+            {"temporal.server.config.namespaces.create": False},
+            {workload("workers")},
+            {SCHEMA_JOB},
+            7233,
+        ),
+        (
+            {
+                "temporal.server.config.namespaces.create": False,
+                "workers.enabled": False,
+            },
+            set(),
+            {SCHEMA_JOB},
+            7233,
+        ),
+    ],
+    ids=["default", "frontend-port", "no-workers", "no-namespace-job", "no-callers"],
+)
+def test_only_the_named_callers_reach_temporal(
+    chart_dir: str,
+    settings: dict[str, Setting],
+    frontend_callers: set[str],
+    jobs: set[str],
+    port: int,
+) -> None:
+    documents = render(Path(chart_dir), {"litellm.enabled": True, **settings})
+    assert set(temporal_jobs(documents)) == jobs
+    assert temporal_reach(documents) == expected_temporal_reach(
+        frontend_callers, jobs, port
+    )
+
+
+def narrowed_policies(policy: Manifest) -> Iterator[tuple[str, Manifest]]:
+    """The policy once per peer and once per port, each time with that one entry removed."""
+    for direction, peer_key in PEER_KEYS.items():
+        for index, rule in enumerate(policy["spec"].get(direction) or []):
+            for key in (peer_key, "ports"):
+                for position, entry in enumerate(rule[key]):
+                    narrowed = deepcopy(policy)
+                    rules = narrowed["spec"][direction]
+                    del rules[index][key][position]
+                    if not rules[index][key]:  # an empty list would mean "any"
+                        del rules[index]
+                    yield f"{direction}[{index}].{key} {entry}", narrowed
+
+
+def test_temporal_reach_notices_missing_rules_and_new_paths(chart_dir: str) -> None:
+    """Controls: the exact comparison above fails when any one entry of the policies goes, or when a new path opens.
+
+    A path needs a rule on both sides. A rule widened on one side only is caught by the one-sided
+    assertions in `test_service_network_policy_contracts`.
+    """
+    documents = render(Path(chart_dir))
+    expected = temporal_reach(documents)
+
+    def reach_with(policy: Manifest) -> Reach:
+        name = policy["metadata"]["name"]
+        others = [
+            d
+            for d in documents
+            if (d["kind"], d["metadata"]["name"]) != ("NetworkPolicy", name)
+        ]
+        return temporal_reach([*others, policy])
+
+    servers_policy, jobs_policy, workers_policy, api_policy = (
+        resource(documents, "NetworkPolicy", workload(component))
+        for component in (
+            "temporal-netpol",
+            "temporal-jobs-netpol",
+            "workers-netpol",
+            "unified-api-ingress",
+        )
+    )
+    (workers_rule,) = rules_for_port(workers_policy, "egress", 7233)
+    workers_policy = deepcopy(workers_policy)
+    workers_policy["spec"]["egress"] = [workers_rule]
+    for policy in (servers_policy, jobs_policy, workers_policy):
+        mutants = dict(narrowed_policies(policy))
+        assert mutants
+        for change, mutant in mutants.items():
+            missing = expected - reach_with(mutant)
+            assert missing, (policy["metadata"]["name"], change)
+
+    # Selecting every Temporal pod lets the Jobs into the peer rules.
+    widened = deepcopy(servers_policy)
+    widened["spec"]["podSelector"]["matchLabels"] = TEMPORAL_LABELS
+    for direction, key in PEER_KEYS.items():
+        for rule in widened["spec"][direction]:
+            for peer in rule[key]:
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("agent-director.io/temporal-role"):
+                    peer["podSelector"]["matchLabels"] = TEMPORAL_LABELS
+    added = reach_with(widened) - expected
+    assert {
+        (job, TEMPORAL_SERVERS["history"], "TCP/7234")
+        for job in (
+            SCHEMA_JOB,
+            NAMESPACE_JOB,
+        )
+    } <= added
+
+    # The API needs a rule on both sides, so either one alone changes nothing; both are asserted absent.
+    api_labels = api_policy["spec"]["podSelector"]["matchLabels"]
+    opened = deepcopy(servers_policy)
+    opened["spec"]["ingress"].append(
+        {
+            "from": [{"podSelector": {"matchLabels": api_labels}}],
+            "ports": [{"protocol": "TCP", "port": 7233}],
+        }
+    )
+    api_policy["spec"]["egress"].append(workers_rule)
+    assert reach_with(opened) - expected == {
+        (workload("unified-api"), TEMPORAL_FRONTEND, "TCP/7233")
+    }
+
+    # Policies add up, so a second one can open a port to sources outside the release.
+    namespace = {"kubernetes.io/metadata.name": "elsewhere"}
+    second = deepcopy(servers_policy)
+    second["metadata"]["name"] = workload("second")
+    second["spec"]["egress"] = []
+    second["spec"]["ingress"] = [
+        {
+            "from": [
+                {"namespaceSelector": {"matchLabels": namespace}},
+                {"ipBlock": {"cidr": "10.0.0.0/8"}},
+            ],
+            "ports": [{"protocol": "TCP", "port": 7234}],
+        }
+    ]
+    assert {
+        ("elsewhere", TEMPORAL_SERVERS["history"], "TCP/7234"),
+        ("10.0.0.0/8", TEMPORAL_SERVERS["history"], "TCP/7234"),
+    } <= reach_with(second) - expected
+
+
+@pytest.mark.parametrize(
+    "port", [7234, 7235, 7243, 6933, 6934, 6935, 6939, 7936, 9090], ids=str
+)
+def test_temporal_frontend_port_may_not_be_an_internal_port(
+    chart_dir: str, port: int
+) -> None:
+    """On such a port the callers' rule would open history, matching or another internal listener."""
+    stderr = render_error(
+        Path(chart_dir), {"temporal.server.frontend.service.port": port}
+    )
+    assert f"temporal.server.frontend.service.port must not be {port}" in stderr
 
 
 def test_network_policies_omit_disabled_components(chart_dir: str) -> None:

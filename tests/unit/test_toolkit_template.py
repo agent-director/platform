@@ -422,8 +422,8 @@ def test_kind_manifest_names_match_the_platform_kind_profile(chart_dir: str) -> 
     assert pod_labels == service["spec"]["selector"]
     assert pod_labels == {"app": "temporal-dev", "app.kubernetes.io/instance": release}
 
-    # The platform's own policy admits only its workers and API to these pods and lets
-    # them send nothing, so the worker manifest must select the same pods.
+    # The platform's own policy admits only its workers to these pods and lets them
+    # send nothing, so the worker manifest must select the same pods.
     platform_policies = [
         d
         for d in documents
