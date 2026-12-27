@@ -483,6 +483,10 @@ def test_vikunja_provision_unreachable_database_exits_75(
             *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
             *("--lock-timeout", "0"),
         ],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--dump-timeout", "0"),
+        ],
         ["seal", "--work", "/w"],
     ],
 )

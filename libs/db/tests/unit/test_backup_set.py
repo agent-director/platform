@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from _backup_support import AGE_HEADER, SENTINEL, Identity, decrypt, new_identity
-from _concurrency_support import background
+from _concurrency_support import background, wait_until
 from _migration_support import (
     DbEnv,
     NoopHook,
@@ -63,6 +63,11 @@ class _Case:
     work: Path
     out: Path
     identities: tuple[Identity, Identity]
+
+    @property
+    def superuser(self) -> dict[str, str]:
+        """The superuser's settings for the platform database."""
+        return {**self.vikunja.superuser, "PGDATABASE": self.environ["PGDATABASE"]}
 
     def dump(self, **options: Any) -> backup_set.SetFacts:
         arguments: dict[str, Any] = {
@@ -414,13 +419,94 @@ def test_both_databases_share_one_budget(
     assert [made.seconds for made in budgets] == [120]
 
 
+@pytest.mark.parametrize("server_lost", [False, True])
+def test_a_failing_pg_dump_exits_75_only_when_the_server_is_gone(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, server_lost: bool
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        if server_lost:
+            query = (
+                "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND backend_type = 'client backend'"
+            )
+            assert scalar(case.superuser, query) == 1
+        raise BackupVerificationError("pg_dump exited 1")
+
+    monkeypatch.setattr(backup, "dump_database", fail)
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    code = cli.main(
+        [
+            *("backup", "dump", "--work", str(case.work)),
+            *("--installation", "home", "--no-vikunja"),
+        ]
+    )
+    assert code == (75 if server_lost else 1)
+    assert _names(case.work) == set()
+
+
+def test_a_spent_budget_exits_1_and_leaves_nothing(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    code = cli.main(
+        [
+            *("backup", "dump", "--work", str(case.work)),
+            *("--installation", "home", "--no-vikunja"),
+            *("--dump-timeout", "0.001"),
+        ]
+    )
+    assert code == 1
+    assert "BackupTimeoutError" in capsys.readouterr().err
+    assert _names(case.work) == set()
+
+
+def test_the_archive_is_checked_after_the_migration_lock_is_free(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup.verify_archive
+    holders: list[object] = []
+
+    def verify(*args: Any) -> None:
+        engine = create_sync(case.environ)
+        with engine.connect() as connection:
+            holders.extend(locks.lock_holders(connection))
+        engine.dispose()
+        real(*args)
+
+    monkeypatch.setattr(backup, "verify_archive", verify)
+    case.dump(vikunja_credentials=None)
+    assert holders == []
+
+
+def test_an_archive_without_the_version_table_leaves_nothing(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_: object) -> None:
+        raise BackupVerificationError("no entry")
+
+    monkeypatch.setattr(backup, "verify_archive", refuse)
+    with pytest.raises(BackupVerificationError):
+        case.dump()
+    assert _names(case.work) == set()
+
+
 def test_a_signal_during_a_query_exits_143(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def slow(connection: Any, _name: str) -> digests.TableDigest:
-        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
-        connection.exec_driver_sql("SELECT pg_sleep(30)")
+        pid = connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+
+        def stop_when_it_sleeps() -> None:
+            query = f"SELECT wait_event FROM pg_stat_activity WHERE pid = {pid}"
+            if wait_until(lambda: scalar(case.environ, query) == "PgSleep"):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        with background(stop_when_it_sleeps) as stopper:
+            stopper.start()
+            connection.exec_driver_sql("SELECT pg_sleep(30)")
         raise AssertionError("the signal did not end the query")
 
     monkeypatch.setattr(digests, "_table_digest", slow)
@@ -621,6 +707,15 @@ def test_a_folder_of_another_user_is_refused_with_the_cure(
 
 
 def test_keep_plain_leaves_the_dumps_and_the_facts_only(dumped: _Case) -> None:
+    dumped.seal(keep_plain=True)
+    assert _names(dumped.work) == _PLAIN
+    assert _names(dumped.out) == _SEALED
+
+
+def test_a_killed_seal_that_kept_the_dumps_can_be_repeated(dumped: _Case) -> None:
+    (dumped.work / "set.json").write_text("left over", encoding="utf-8")
+    dumped.out.mkdir()
+    (dumped.out / "platform.dump.age").write_text("left over", encoding="utf-8")
     dumped.seal(keep_plain=True)
     assert _names(dumped.work) == _PLAIN
     assert _names(dumped.out) == _SEALED

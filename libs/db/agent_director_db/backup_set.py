@@ -33,9 +33,11 @@ from sqlalchemy import Connection
 from agent_director_db import backup, backup_crypto, migrate, vikunja
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
+    DEFAULT_VIKUNJA_DATABASE,
     BackupConfigError,
     BackupPreflightError,
     BackupSetError,
+    BackupVerificationError,
 )
 from agent_director_db.digests import DatabaseDigests, StrictModel, snapshot_digests
 from agent_director_db.engine import create_sync
@@ -46,7 +48,6 @@ from agent_director_db.locks import (
 from agent_director_db.termination import hold_sigterm
 
 RELEASE_VARIABLE = "PLATFORM_RELEASE"
-VIKUNJA_DATABASE = "vikunja"
 MIN_RECIPIENTS = 2
 
 FACTS_FILE = "facts.json"
@@ -64,14 +65,12 @@ _MAX_FACTS_BYTES = 16 * 1024**2
 _SPACE_HINT = "give the volume of the backup more space"
 _INSTALLATION = r"^[a-z0-9-]{1,40}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
-_SHA256 = r"^[0-9a-f]{64}$"
-_STAMP = "%Y%m%dT%H%M%SZ"
 
 _logger = logging.getLogger("agent_director_db.backup_set")
 
 
-ModelT = TypeVar("ModelT", bound=BaseModel)
-Sha256 = Annotated[str, Field(pattern=_SHA256)]
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+_Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class DatabaseFacts(DatabaseDigests):
@@ -87,9 +86,9 @@ class DatabaseFacts(DatabaseDigests):
 
 class SealedDatabase(DatabaseFacts):
     plain_bytes: int = Field(ge=0)
-    plain_sha256: Sha256
+    plain_sha256: _Sha256
     cipher_bytes: int = Field(ge=0)
-    cipher_sha256: Sha256
+    cipher_sha256: _Sha256
 
 
 class _Header(StrictModel):
@@ -130,7 +129,7 @@ class BackupSet(_Header):
 
 class UploadFile(StrictModel):
     name: SealedName
-    sha256: Sha256
+    sha256: _Sha256
     md5: str = Field(pattern=r"^[A-Za-z0-9+/]{22}==$")
 
 
@@ -164,7 +163,7 @@ def _location(parts: tuple[int | str, ...]) -> str:
     return ".".join(shown) or "the file"
 
 
-def _read_model(model: type[ModelT], raw: bytes, name: str) -> ModelT:
+def _read_model(model: type[_ModelT], raw: bytes, name: str) -> _ModelT:
     try:
         return model.model_validate_json(raw)
     except ValidationError as exc:
@@ -327,18 +326,31 @@ class _Dumper:
                     else contextlib.nullcontext()
                 )
                 with lock:
-                    return self._dump_locked(source, connection)
+                    result = self._dump_locked(source, connection)
         finally:
             engine.dispose()
+        self._verify(source)
+        return result
+
+    def _verify(self, source: _Source) -> None:
+        """Check the archive once a waiting migration can go on."""
+        assert self._budget is not None
+        backup.verify_archive(
+            backup.resolve_tool("pg_restore", source.environ.get("PATH")),
+            self._work / _dump_name(source.name),
+            source.version_table,
+            source.environ,
+            self._budget,
+        )
 
     def _dump_locked(
         self, source: _Source, connection: Connection
     ) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
-        search_path = source.environ.get("PATH")
-        pg_dump = backup.resolve_tool("pg_dump", search_path)
-        pg_restore = backup.resolve_tool("pg_restore", search_path)
-        # Starts here, so that waiting for a migration does not count.
-        budget = self._budget = self._budget or backup.Budget(self._dump_timeout_s)
+        pg_dump = backup.resolve_tool("pg_dump", source.environ.get("PATH"))
+        if self._budget is None:
+            # Not earlier, so that waiting for a migration does not count.
+            self._budget = backup.Budget(self._dump_timeout_s)
+        budget = self._budget
         client = backup.client_major(pg_dump, source.environ, budget)
         target = self._work / _dump_name(source.name)
         taken_at: datetime | None = None
@@ -361,18 +373,20 @@ class _Dumper:
                 used_bytes=self._used_bytes,
                 space_hint=_SPACE_HINT,
             )
-            backup.dump_database(
-                pg_dump, target, source.environ, budget, snapshot=snapshot
-            )
+            try:
+                backup.dump_database(
+                    pg_dump, target, source.environ, budget, snapshot=snapshot
+                )
+            except BackupVerificationError:
+                # When the server is gone, this raises the error that a retry clears.
+                connection.exec_driver_sql("SELECT 1")
+                raise
 
         digests = snapshot_digests(
             connection,
             lock_timeout_s=self._lock_timeout_s,
             during=dump,
             remaining=budget.remaining,
-        )
-        backup.verify_archive(
-            pg_restore, target, source.version_table, source.environ, budget
         )
         self._used_bytes += target.stat().st_size
         row = connection.exec_driver_sql(
@@ -408,7 +422,7 @@ def dump_set(
     *,
     installation: str,
     vikunja_credentials: Path | None,
-    vikunja_database: str = VIKUNJA_DATABASE,
+    vikunja_database: str = DEFAULT_VIKUNJA_DATABASE,
     lock_timeout_s: float,
     dump_timeout_s: float = DEFAULT_DUMP_TIMEOUT_S,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -568,7 +582,7 @@ def _seal(
     description = work / SET_FILE
     _write_private(description, BackupSet(**header, databases=databases))
     encrypt(description)
-    stamp = facts.taken_at.astimezone(UTC).strftime(_STAMP)
+    stamp = facts.taken_at.astimezone(UTC).strftime(backup.STAMP_FORMAT)
     manifest = UploadManifest(
         version=1,
         prefix=(
@@ -595,7 +609,9 @@ def seal_set(
         _private_directory(out)
         if work.resolve().is_relative_to(out.resolve()):
             raise BackupSetError("the output folder must not hold the work folder")
+        # What a run that was killed left behind.
         _remove(out, _SEALED_FILES)
+        _remove(work, (SET_FILE,))
         try:
             manifest = _seal(environ, work, out, keep_plain=keep_plain)
             _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)

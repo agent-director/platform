@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 DEFAULT_DUMP_TIMEOUT_S = 600.0
+DEFAULT_VIKUNJA_DATABASE = "vikunja"
 
 
 @dataclass(frozen=True)

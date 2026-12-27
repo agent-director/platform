@@ -43,6 +43,11 @@ _RELATIONS: Final = sql.SQL(
     """
 )
 
+_CLIENT_CHECKS: Final = {
+    "client_connection_check_interval": "10s",
+    **SERVER_KEEPALIVES,
+}
+
 # Everything that changes the text of a row, so that the client, the server's
 # configuration and the role's settings have no influence on a digest.
 _TEXT_SETTINGS: Final = {
@@ -163,8 +168,9 @@ def _open_snapshot(
     _run(connection, sql.SQL("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
     _limit_statement(connection, remaining("locking the tables"))
     _set_local(connection, "lock_timeout", _milliseconds(lock_timeout_s))
-    # Without them the locks could outlive a client whose node is gone by hours.
-    for name, value in SERVER_KEEPALIVES.items():
+    # The locks must not outlive a client that was killed, or whose node is gone.
+    # The first setting makes the server look for that while a statement runs.
+    for name, value in _CLIENT_CHECKS.items():
         _set_local(connection, name, value)
     # The session is idle while pg_dump runs.
     _set_local(connection, "idle_in_transaction_session_timeout", "0")

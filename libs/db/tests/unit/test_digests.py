@@ -288,11 +288,11 @@ def test_the_server_probes_the_client_while_the_tables_are_locked(
     with _autocommit(fresh_db.owner) as connection:
 
         def during(_snapshot: str) -> None:
-            for name in SERVER_KEEPALIVES:
+            for name in ("client_connection_check_interval", *SERVER_KEEPALIVES):
                 found[name] = connection.exec_driver_sql(f"SHOW {name}").scalar_one()
 
         snapshot_digests(connection, lock_timeout_s=5, during=during)
-    assert found == SERVER_KEEPALIVES
+    assert found == {"client_connection_check_interval": "10s", **SERVER_KEEPALIVES}
 
 
 def test_a_lost_connection_is_reported_as_what_it_is(

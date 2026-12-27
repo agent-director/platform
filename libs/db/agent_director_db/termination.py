@@ -6,6 +6,7 @@ Importable without the ops extra.
 import signal
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 TERMINATION_LOG = Path("/dev/termination-log")
@@ -26,33 +27,38 @@ def write_termination_message(line: str, path: Path = TERMINATION_LOG) -> None:
         return
 
 
+@dataclass
 class _Sigterm:
-    received = False
-    held = False
+    received: bool = False
+    held: bool = False
+
+
+# One for the process, as the handler is.
+_sigterm = _Sigterm()
 
 
 @contextmanager
 def exit_on_sigterm() -> Generator[None]:
     """Turn the first ``SIGTERM`` in the block into ``SystemExit(143)``.
 
-    So every ``finally`` runs, and a stopped pod deletes its plain files. Later
-    signals are ignored, because they would interrupt that. Main thread only.
+    So every ``finally`` runs. Later signals are ignored, because they would
+    interrupt that. For the main thread only, and not to be nested.
     """
-    _Sigterm.received = False
+    _sigterm.received = False
 
     def stop(_signal: int, _frame: object) -> None:
-        if _Sigterm.received:
+        if _sigterm.received:
             return
-        _Sigterm.received = True
-        if not _Sigterm.held:
+        _sigterm.received = True
+        if not _sigterm.held:
             raise SystemExit(EXIT_SIGTERM)
 
     previous = signal.signal(signal.SIGTERM, stop)
     try:
         yield
     except Exception:
-        # The encryption library turns the exit into an error of its own.
-        if _Sigterm.received:
+        # A library may have turned the exit into an error of its own.
+        if _sigterm.received:
             raise SystemExit(EXIT_SIGTERM) from None
         raise
     finally:
@@ -63,14 +69,16 @@ def exit_on_sigterm() -> Generator[None]:
 def hold_sigterm() -> Generator[None]:
     """Inside ``exit_on_sigterm``, let the block finish before a signal ends it.
 
+    Not to be nested either.
+
     A signal mask would not do: it covers one thread, and the handler runs in the
     main thread whichever thread the signal reached.
     """
-    received_before = _Sigterm.received
-    _Sigterm.held = True
+    received_before = _sigterm.received
+    _sigterm.held = True
     try:
         yield
     finally:
-        _Sigterm.held = False
-    if _Sigterm.received and not received_before:
+        _sigterm.held = False
+    if _sigterm.received and not received_before:
         raise SystemExit(EXIT_SIGTERM)

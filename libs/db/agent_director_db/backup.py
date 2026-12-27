@@ -63,6 +63,7 @@ MAX_SINGLE_PUT_BYTES = 5 * 1024**3
 DUMP_ARGS = ("--format=custom", "--schema=public")
 ZSTD_ARGS = ("--compress=zstd:3",)
 SNAPSHOT_LOCK_WAIT_MS = 10_000
+STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 MIGRATOR_SPACE_HINT = "raise dbMigrator.scratchSizeLimit"
 
 _BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
@@ -788,7 +789,7 @@ class PgDumpBackup:
         budget.remaining("the upload")
         digests = backup_crypto.digest_file(cipher)
 
-        stamp = self._clock().strftime("%Y%m%dT%H%M%SZ")
+        stamp = self._clock().strftime(STAMP_FORMAT)
         database = self._environ["PGDATABASE"]
         key = (
             f"{database}/{from_rev}_to_{to_rev}/"

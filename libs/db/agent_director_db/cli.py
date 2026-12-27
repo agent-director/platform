@@ -27,6 +27,7 @@ from sqlalchemy.exc import DBAPIError
 from agent_director_db import migrate, vikunja
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
+    DEFAULT_VIKUNJA_DATABASE,
     BackupHook,
     LazyBackupHook,
 )
@@ -484,9 +485,10 @@ def _add_backup_parser(
     )
     dump.add_argument(
         "--vikunja-database",
-        default="vikunja",
+        default=DEFAULT_VIKUNJA_DATABASE,
         metavar="NAME",
-        help="name of Vikunja's database, on the platform's server (default vikunja)",
+        help="name of Vikunja's database, on the platform's server "
+        f"(default {DEFAULT_VIKUNJA_DATABASE})",
     )
     dump.add_argument(
         "--lock-timeout",
