@@ -188,7 +188,10 @@ PINNED: dict[str, dict[str, str]] = {
         "description": "string maxLength=2048 nullable",
         "inline_script": "string maxLength=65536 nullable",
         "integrations": "array uniqueItems default=[]",
-        "integrations[]": "string pattern=slug",
+        "integrations[]": "object|string pattern=slug not-pattern=^platform$",
+        "integrations[].access": 'string enum=change,read default="read"',
+        "integrations[].integration": "string pattern=slug required",
+        "integrations[].name": ("string pattern=slug not-pattern=^platform$ required"),
         "name": "string pattern=name maxLength=256 required",
         "override_instructions": "string maxLength=65536 nullable",
         "override_logical_model": "string pattern=slug nullable",
@@ -344,7 +347,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
         "inline_script": "echo done",
         "override_logical_model": "default-model",
         "override_instructions": "Be brief.",
-        "integrations": ["github"],
+        "integrations": [{"name": "code", "integration": "github", "access": "change"}],
     },
     "instruction-profile": {
         "schema_version": 1,
@@ -418,10 +421,11 @@ MAXIMAL: dict[str, dict[str, Any]] = {
 # A transport sets either a command or a url, so an integration needs a second
 # document to set the other.
 ALTERNATE: dict[str, dict[str, Any]] = {
+    "block": {**MAXIMAL["block"], "integrations": ["github"]},
     "integration": {
         **MAXIMAL["integration"],
         "transport": {"kind": "stdio", "command": ["server", "--stdio"], "url": None},
-    }
+    },
 }
 
 

@@ -24,13 +24,33 @@ requires:
   logical_models: [platform-default]
 ```
 
-Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each tool name in an agent's tool list, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, and `variants` and a block's `integrations` may not repeat a slug. A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each tool name in an agent's tool list, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
-Version 1 is stable from the change that introduces it. Within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
+The promise for version 1 starts at the platform's first `v*` release. Until then, version 1 may change in place, and a commit that does so is marked as breaking. From that release on, within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
 
 Apart from the checks that apply to every string, version 1 limits only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
+
+### Integrations a block requires
+
+An entry of a block's `integrations` is a slug or an object:
+
+```yaml
+integrations:
+  - slack                  # name: slack, integration: slack, access: read
+  - name: work-tracker
+    integration: jira
+    access: change
+  - name: home-tracker
+    integration: jira
+```
+
+- `name` is the block's own name for the requirement. A project meets it with the integration it binds under that name. Names are unique within the block, and `platform` is reserved for tools the platform provides. One integration may be required several times under different names.
+- `integration` is the slug of the integration, defined in the toolkit or declared in `requires.yaml`.
+- `access` is `read` (the default) or `change`. `read` covers the tools that only read, or that change nothing but the workspace. `change` also covers the tools that change something outside it.
+
+The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
 
 ## Secret guard
 

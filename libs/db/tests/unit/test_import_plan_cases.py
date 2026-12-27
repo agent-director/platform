@@ -1008,7 +1008,10 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
                         if name != "kind"
                     },
                     "config_sha256": _canonical_sha256(original["config"]),
+                    "integration": original["integration"],
+                    "access": original["access"],
                 }
+                assert original["access"] in {"read", "change"}
                 assert set(transport) - {"kind"}
     assert seen_deployment and seen_binding
 
@@ -1255,6 +1258,7 @@ def test_a_stdio_binding_that_uses_an_existing_credential_is_a_grant(
     report = _dry(target, bundle, signer, merge=True)
     uses = sorted(str(entry["used_by"]) for entry in report.role_grants)
     assert uses == [
+        "project_integration_bindings:alice/alpha/a-tracker",
         "project_integration_bindings:alice/alpha/gh-http",
         "project_integration_bindings:alice/alpha/local-stdio",
     ]

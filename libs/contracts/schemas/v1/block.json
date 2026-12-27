@@ -47,6 +47,44 @@
       "title": "BlockKind",
       "type": "string"
     },
+    "IntegrationAccess": {
+      "description": "What a use of an integration may do.\n\n`read` allows the tools that only read, or that change nothing but the\nworkspace. `change` also allows the tools that change something outside it.",
+      "enum": [
+        "read",
+        "change"
+      ],
+      "title": "IntegrationAccess",
+      "type": "string"
+    },
+    "IntegrationRequirement": {
+      "additionalProperties": false,
+      "description": "An integration a block requires, under a name of the block's own.\n\nA project meets the requirement with the integration it binds under the same\n`name`, so one block can require one integration twice under two names.\n`access` is what the block needs: `read`, or `change` for a tool that changes\nsomething outside the workspace.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/IntegrationAccess",
+          "default": "read"
+        },
+        "integration": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Integration",
+          "type": "string"
+        },
+        "name": {
+          "not": {
+            "pattern": "^platform$"
+          },
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "integration"
+      ],
+      "title": "IntegrationRequirement",
+      "type": "object"
+    },
     "JsonValue": {}
   },
   "$id": "https://agent-director.github.io/platform/schemas/v1/block.json",
@@ -184,8 +222,18 @@
     "integrations": {
       "default": [],
       "items": {
-        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
-        "type": "string"
+        "anyOf": [
+          {
+            "not": {
+              "pattern": "^platform$"
+            },
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/IntegrationRequirement"
+          }
+        ]
       },
       "title": "Integrations",
       "type": "array",

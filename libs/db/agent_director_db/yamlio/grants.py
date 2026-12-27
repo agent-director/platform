@@ -12,9 +12,9 @@ grants access.
 Every entry has the same 14 keys, ``null`` where a key does not apply, and the
 list is sorted by each entry's own serialization. The hash covers the grant
 definition, the user's role and memberships after the import, and the target of a
-credential (the deployment's endpoint and ``extra_body``, the binding's transport
-and ``config``), so a change to any of them between a dry run and the apply
-changes the hash.
+credential (the deployment's endpoint and ``extra_body``, the binding's
+integration, its transport, ``config`` and ``access``), so a change to any of them
+between a dry run and the apply changes the hash.
 """
 
 import hashlib
@@ -43,8 +43,9 @@ class RoleGrantEntry(TypedDict):
     """One grant: the same 14 keys in every entry, ``None`` where a key does not apply.
 
     ``target`` holds a credential grant's endpoint for a deployment (``provider``,
-    ``upstream_model``, ``api_base``, ``query_params``, ``extra_body``) or its
-    transport and ``config`` for an integration binding.
+    ``upstream_model``, ``api_base``, ``query_params``, ``extra_body``) or, for an
+    integration binding, the ``integration``'s slug and ``transport`` and the
+    binding's ``config`` and ``access``.
     """
 
     scope: str
@@ -182,11 +183,11 @@ def _reference(owner: str, project: object, slug: str) -> str:
     return f"{owner}/{project}/{slug}" if project else f"{owner}/{slug}"
 
 
-def _transport_of(world: _World, integration_id: str) -> Any:
+def _integration_of(world: _World, integration_id: str) -> Mapping[str, Any]:
     for row in world.plan.rows.get("integrations", []):
         if row.id == integration_id:
-            return row.values["transport"]
-    return world.target.row("integrations", integration_id)["transport"]
+            return row.values
+    return world.target.row("integrations", integration_id)
 
 
 @dataclass(frozen=True)
@@ -260,16 +261,20 @@ def _model_binding_uses(world: _World) -> Iterator[_CredentialUse]:
 
 def _binding_uses(world: _World) -> Iterator[_CredentialUse]:
     for row in world.rows("project_integration_bindings"):
-        owner, project, integration = row.key
+        owner, project, name = row.key
         if row.values["credential_id"] is None:
             continue
+        integration = _integration_of(world, row.values["integration_id"])
         yield _CredentialUse(
             str(owner),
             row.values["credential_id"],
-            f"project_integration_bindings:{owner}/{project}/{integration}",
+            f"project_integration_bindings:{owner}/{project}/{name}",
             {
-                "transport": _transport_of(world, row.values["integration_id"]),
+                # The binding's name is free text: only this says which tool it is.
+                "integration": integration["slug"],
+                "transport": integration["transport"],
                 "config": row.values["config"],
+                "access": row.values["access"],
             },
             row.values["integration_id"],
         )
@@ -419,7 +424,9 @@ def _owned_grants(
     return entries
 
 
-_CLEAR_TARGET_FIELDS: Final = frozenset({"provider", "upstream_model", "api_base"})
+_CLEAR_TARGET_FIELDS: Final = frozenset(
+    {"provider", "upstream_model", "api_base", "integration", "access"}
+)
 _CLEAR_TRANSPORT_FIELDS: Final = frozenset({"kind"})
 
 
@@ -440,14 +447,14 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
     The audit trail is append-only, so a value that can be edited or purged in its
     own row must not be copied into it. In a credential grant's ``target`` the
-    endpoint (``provider``, ``upstream_model``, ``api_base``) stays in clear and
-    every other field (the deployment's ``query_params`` and ``extra_body``, the
-    binding's ``config``) becomes ``<field>_sha256``, the SHA-256 of the canonical
-    JSON that ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only
-    its ``kind`` in clear; its other fields (``url``, ``command``,
-    ``query_params``) are stored the same way. The import's own
-    ``role_grants_sha256`` still binds the whole target, so an operator can tell
-    what was approved.
+    endpoint (``provider``, ``upstream_model``, ``api_base``) and a binding's
+    ``integration`` and ``access`` stay in clear and every other field (the
+    deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
+    becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
+    ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only its ``kind``
+    in clear; its other fields (``url``, ``command``, ``query_params``) are stored
+    the same way. The import's own ``role_grants_sha256`` still binds the whole
+    target, so an operator can tell what was approved.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:

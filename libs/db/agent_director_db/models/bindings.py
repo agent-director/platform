@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKeyConstraint,
+    Text,
     UniqueConstraint,
     text,
 )
@@ -31,10 +32,12 @@ from agent_director_db.base import (
     Versioned,
     mixin_table_args,
 )
+from agent_director_db.enums import IntegrationAccess, enum_check
 from agent_director_db.models import (  # noqa: F401 - registers the tables
     catalogue,
     policy,
 )
+from agent_director_db.models.catalogue import register_tool_name, tool_name_checks
 from agent_director_db.models.config_schemas import (
     EmptyBindingConfig,
     IntegrationBindingConfig,
@@ -52,6 +55,15 @@ def entity_column(table: str) -> str:
     return f"{match.group(1)}_id"
 
 
+def default_binding_name(slug: str, overridden_slug: str | None = None) -> str:
+    """The name of a tool binding for which nobody chose one.
+
+    It is the integration's ``slug``. An override takes the slug of the global it
+    overrides (``overridden_slug``), so a block that requires the global finds it.
+    """
+    return slug if overridden_slug is None else overridden_slug
+
+
 class BindingMixin(
     PrefixedIdPrimaryKey, OwnerScoped, Timestamps, Versioned, ImportProvenance
 ):
@@ -63,11 +75,13 @@ class BindingMixin(
             __tablename__ = "project_agent_bindings"
             __binding_entity__ = "agents"
 
-    The ``<entity>_id`` column is added here, from the table name.
+    The ``<entity>_id`` column is added here, from the table name. A project binds
+    a definition once, unless the class sets ``__unique_entity__`` to false.
     """
 
     __tablename__: str
     __binding_entity__: ClassVar[str]
+    __unique_entity__: ClassVar[bool] = True
 
     project_id: Mapped[str] = mapped_column(IdText, nullable=False)
     auto_created: Mapped[bool] = mapped_column(
@@ -93,7 +107,11 @@ class BindingMixin(
         return (
             UniqueConstraint("owner_id", "id"),
             UniqueConstraint("project_id", "id"),
-            UniqueConstraint("project_id", column),
+            *(
+                (UniqueConstraint("project_id", column),)
+                if cls.__unique_entity__
+                else ()
+            ),
             ForeignKeyConstraint(
                 ["owner_id", "project_id"],
                 ["projects.owner_id", "projects.id"],
@@ -116,10 +134,20 @@ class BindingMixin(
 
 
 class ProjectIntegrationBinding(BindingMixin, Base):
-    """An integration bound to a project, with its own settings and credential."""
+    """An integration bound to a project, with its own settings and credential.
+
+    A project may bind one integration several times, each time under another
+    ``name``. ``access`` is stored and not enforced here.
+    """
 
     __tablename__ = "project_integration_bindings"
     __binding_entity__ = "integrations"
+    __unique_entity__ = False
+
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    access: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'read'")
+    )
 
     credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     # The default is the canonical form of an empty ``IntegrationBindingConfig``,
@@ -137,6 +165,9 @@ class ProjectIntegrationBinding(BindingMixin, Base):
     ) -> tuple[SchemaItem, ...]:
         return (
             *mixin_table_args(cls),
+            UniqueConstraint("project_id", "name"),
+            *tool_name_checks(),
+            enum_check(IntegrationAccess, "access", name="access_values"),
             ForeignKeyConstraint(
                 ["owner_id", "credential_id"],
                 ["credentials.owner_id", "credentials.id"],
@@ -210,3 +241,4 @@ for _entity, _binding in BINDING_ENTITIES.items():
         "config",
         IntegrationBindingConfig if _entity == "integrations" else EmptyBindingConfig,
     )
+register_tool_name(ProjectIntegrationBinding)

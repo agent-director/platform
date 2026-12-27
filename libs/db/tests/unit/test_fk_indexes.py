@@ -40,8 +40,8 @@ ALLOWED_UNCOVERED: dict[tuple[str, tuple[str, ...]], str] = {
         " owner, and a credential is deleted once per purge"
     ),
     ("project_integration_bindings", ("owner_id", "credential_id")): (
-        "an integration binding names a project credential; one binding per"
-        " integration per project, and a credential is deleted once per purge"
+        "an integration binding names a project credential; a handful of bindings"
+        " per project, and a credential is deleted once per purge"
     ),
     ("path_zone_overrides", ("project_id", "repo_binding_id")): (
         "zone overrides are risk-profile configuration, a handful per repository,"

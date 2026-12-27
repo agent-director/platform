@@ -687,6 +687,11 @@ REFERENCE_CASES: dict[str, tuple[str, str, str]] = {
         _block(integrations=["missing"]),
         "integrations",
     ),
+    "block.integrations[].integration": (
+        "blocks/b.yaml",
+        _block(integrations=[{"name": "work", "integration": "missing"}]),
+        "integrations",
+    ),
     "node.block": (
         "workflows/w.yaml",
         _workflow({"kind": "block", "block": "missing"}),

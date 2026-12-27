@@ -496,7 +496,8 @@ class RoleGrant(BaseModel):
     target: dict[str, JsonValue] | None = Field(
         description=(
             "Where the credential is sent: the endpoint of a model deployment, or "
-            "the transport and configuration of an integration."
+            "for a binding of an integration, the integration's slug and transport and "
+            "the binding's configuration and access."
         )
     )
 

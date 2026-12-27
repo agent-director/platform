@@ -86,6 +86,9 @@ from agent_director_db.yamlio import schemas
 from contracts.definitions import (
     AgentInstructionProfile as AgentInstructionProfileItem,
 )
+from contracts.definitions import (
+    IntegrationRequirement as IntegrationRequirementItem,
+)
 from contracts.definitions import WorkflowEdge as WorkflowEdgeItem
 from contracts.definitions import WorkflowNode as WorkflowNodeItem
 
@@ -360,12 +363,15 @@ _AGENT_VARIANTS = ChildKind(
 _BLOCK_INTEGRATIONS = ChildKind(
     field="integrations",
     model=BlockIntegrationRequirement,
-    schema=None,
+    schema=IntegrationRequirementItem,
     parent_column="block_id",
-    cols=(Col("integrations", "integration_id", "slug", "integrations"),),
+    cols=(
+        Col("name", "name"),
+        Col("integration", "integration_id", "slug", "integrations"),
+        Col("access", "access"),
+    ),
     excluded={"owner_id": _SAME_AS_PARENT, "block_id": _SAME_AS_PARENT},
-    order=("@value",),
-    scalar=True,
+    order=("name",),
 )
 
 _NODES = ChildKind(
@@ -466,9 +472,16 @@ def _binding_kind(entity: str) -> ExportKind:
     column = entity_column(table)
     reference = column.removesuffix("_id")
     cols: list[Col] = [_OWNER, _PROJECT, Col(reference, column, "slug", entity)]
+    key = reference
     if entity == "integrations":
-        cols.append(
-            Col("credential_ref", "credential_id", "credential_ref", "credentials")
+        # A project may bind one integration under several names.
+        key = "name"
+        cols.extend(
+            [
+                Col("name", "name"),
+                Col("access", "access"),
+                Col("credential_ref", "credential_id", "credential_ref", "credentials"),
+            ]
         )
     cols.extend([Col("auto_created", "auto_created"), Col("config", "config", "json")])
     cols.extend([*_STAMPS, _VERSION])
@@ -477,7 +490,7 @@ def _binding_kind(entity: str) -> ExportKind:
         model=cast("type[Base]", binding),
         schema=schemas.binding_model(entity),
         cols=tuple(cols),
-        natural_key=("owner", "project", reference),
+        natural_key=("owner", "project", key),
         excluded=dict(PROVENANCE),
     )
 

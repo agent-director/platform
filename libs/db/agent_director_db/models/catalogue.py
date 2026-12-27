@@ -48,6 +48,7 @@ from agent_director_db.enums import (
     CREDENTIAL_TYPE,
     BlockKind,
     InstructionCategory,
+    IntegrationAccess,
     IntegrationKind,
     WorkflowNodeKind,
     enum_check,
@@ -60,8 +61,10 @@ from agent_director_db.models.config_schemas import (
     register_slug,
     register_text_guard,
     register_text_list_guard,
+    register_text_rule,
 )
 from contracts.definitions import (
+    BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
     ENDPOINT_URL_PATTERN,
     BlockContract,
@@ -108,6 +111,31 @@ def _non_blank(column: str) -> CheckConstraint:
 
 def _max_length(column: str, limit: int) -> CheckConstraint:
     return CheckConstraint(f"length({column}) <= {limit}", name=f"{column}_max_length")
+
+
+def is_not_reserved(value: str) -> bool:
+    return value != BUILTIN_TOOL_SOURCE
+
+
+def register_tool_name(model_cls: type) -> None:
+    """Apply the rules of ``tool_name_checks`` to ``name`` on write."""
+    register_slug(model_cls, "name")
+    register_text_rule(model_cls, "name", "not reserved", is_not_reserved)
+
+
+def tool_name_checks() -> tuple[CheckConstraint, ...]:
+    """The rules a tool binding and a block's requirement share for ``name``.
+
+    A requirement is met by the binding of the same name, so both accept exactly
+    the same names.
+    """
+    return (
+        *_slug_checks("name"),
+        CheckConstraint(
+            f"name <> '{_checked_pattern(BUILTIN_TOOL_SOURCE)}'",
+            name="name_not_reserved",
+        ),
+    )
 
 
 def _slug_checks(column: str = "slug") -> tuple[CheckConstraint, CheckConstraint]:
@@ -475,12 +503,16 @@ class Block(CatalogueDefinition, Base):
 
 
 class BlockIntegrationRequirement(OwnerScoped, Base):
-    """An integration a block requires. A join table, so no id."""
+    """An integration a block requires, under a name. A join table, so no id."""
 
     __tablename__ = "block_integration_requirements"
 
     block_id: Mapped[str] = mapped_column(IdText, primary_key=True)
-    integration_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    integration_id: Mapped[str] = mapped_column(IdText, nullable=False)
+    access: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'read'")
+    )
 
     @declared_attr.directive
     @classmethod
@@ -490,6 +522,8 @@ class BlockIntegrationRequirement(OwnerScoped, Base):
         return (
             _owner_fk("block_id", "blocks"),
             _owner_fk("integration_id", "integrations"),
+            *tool_name_checks(),
+            enum_check(IntegrationAccess, "access", name="access_values"),
             Index("ix_block_integration_requirements_owner_id", "owner_id"),
         )
 
@@ -614,6 +648,7 @@ for _model in (
 ):
     register_slug(_model, "slug")
 register_slug(WorkflowNode, "node_key")
+register_tool_name(BlockIntegrationRequirement)
 
 # The text rule: a column that is wholly a URL with userinfo is refused on write,
 # so the exported bundle never fails to import later. A URL inside longer text,
