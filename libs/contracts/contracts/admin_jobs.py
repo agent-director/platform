@@ -6,7 +6,7 @@ roles also to the list of grants that a dry run showed.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from enum import StrEnum
 from types import MappingProxyType
@@ -21,13 +21,15 @@ from pydantic import (
     JsonValue,
     StrictBool,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     WithJsonSchema,
     model_validator,
 )
 
-from contracts.conventions import PageQuery
+from contracts.conventions import DETAIL_MAX_LENGTH, PageQuery
 from contracts.definitions import Slug
-from contracts.identity import UserSummary
+from contracts.identity import LOGIN_LENGTH, UserSummary, require_length
 from contracts.uids import BundleId, CredentialId, JobId, id_pattern
 
 # Limits and lifetimes
@@ -177,12 +179,37 @@ _ProjectOwner = Annotated[
         strip_whitespace=True,
         to_lower=True,
         min_length=1,
-        max_length=320,
+        max_length=LOGIN_LENGTH,
         pattern=r"^\s*[^\x00-\x1f\x7f-\x9f/]+\s*$",
     ),
+    AfterValidator(lambda value: require_length(value, LOGIN_LENGTH)),
 ]
+_PROJECT_OWNER: TypeAdapter[str] = TypeAdapter(_ProjectOwner)
 
 _OWNER_RULE = "project_owner needs project_slug"
+_SHARED_SLUG = "projects of several owners have this slug; set project_owner to "
+
+
+def _can_be_sent(owner: str) -> bool:
+    try:
+        return _PROJECT_OWNER.validate_python(owner) == owner
+    except ValidationError:
+        return False
+
+
+def shared_slug_detail(owners: Iterable[str]) -> str:
+    """Return the `detail` of the 409 for a slug that several owners share.
+
+    It names, in order, the owners that `project_owner` accepts, as many as fit
+    whole into `DETAIL_MAX_LENGTH` characters.
+    """
+    detail = _SHARED_SLUG + "one of: "
+    named = False
+    for owner in sorted(filter(_can_be_sent, owners)):
+        longer = detail + (", " if named else "") + owner
+        if len(longer) <= DETAIL_MAX_LENGTH:
+            detail, named = longer, True
+    return detail if named else _SHARED_SLUG + "the login of one of them"
 
 
 class ExportRequestCreate(BaseModel):
@@ -292,7 +319,9 @@ class ImportRequestCreate(BaseModel):
         description=(
             "Whether the bundle may add to tables that already hold rows. False: the "
             "importer refuses the bundle when a table that it writes to holds any "
-            "row. `conflicts` of a dry run lists such tables, within its limit of 200."
+            "row. `conflicts` of a dry run lists such tables, within its limit of "
+            "200. A bundle with records, such as runs, is refused with either value: "
+            "this API imports definitions only."
         )
     )
     allow_role_grants: StrictBool = Field(

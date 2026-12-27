@@ -17,6 +17,7 @@ from contracts.admin_jobs import (
     AdminJobKind,
     ExportRequestCreate,
     ImportBundleUploaded,
+    shared_slug_detail,
 )
 from contracts.conventions import (
     ERROR_STATUS,
@@ -323,6 +324,7 @@ def test_a_shared_slug_names_owners_that_a_request_can_send() -> None:
     assert error["code"] == "conflict"
     owners = error["detail"].rpartition(": ")[2].split(", ")
     assert len(owners) == 2
+    assert error["detail"] == shared_slug_detail(owners)
     recipient = "age1grhnukav5mpa5u3r8jzlka2d727fuzuq44xjy9q725yzchx9pspqvw7mn0"
     for owner in owners:
         request = ExportRequestCreate(

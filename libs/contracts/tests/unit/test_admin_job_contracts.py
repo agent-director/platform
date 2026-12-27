@@ -34,8 +34,13 @@ from contracts.admin_jobs import (
     ImportResult,
     RoleGrant,
     bech32_checksum_is_valid,
+    shared_slug_detail,
 )
-from contracts.conventions import format_validation_detail
+from contracts.conventions import (
+    ErrorCode,
+    ErrorResponse,
+    format_validation_detail,
+)
 
 JOB = "job-aexample0000000000000001"
 BUNDLE = "bundle-aexample0000000000000001"
@@ -689,3 +694,49 @@ def test_models_are_frozen_and_only_requests_have_defaults(
 
 def test_the_checksum_helper_is_not_part_of_the_package_interface() -> None:
     assert "bech32_checksum_is_valid" not in contracts.__all__
+
+
+# The refusal of a shared slug
+
+
+@pytest.mark.parametrize(
+    ("owners", "expected"),
+    [
+        (["bob", "a b"], "one of: a b, bob"),
+        (["x" * 320, "y" * 320], "one of: " + "x" * 320),
+        (["x" * 320, "y" * 320, "zoe"], "one of: " + "x" * 320 + ", zoe"),
+        (["a\tb", "x" * 321, "bob"], "one of: bob"),
+        (["a\tb", "x" * 321], "the login of one of them"),
+    ],
+    ids=["sorted", "too-long", "skips-one", "not-sendable", "none"],
+)
+def test_the_shared_slug_detail_names_owners_that_fit(
+    owners: list[str], expected: str
+) -> None:
+    detail = shared_slug_detail(owners)
+    assert detail == (
+        "projects of several owners have this slug; set project_owner to " + expected
+    )
+    ErrorResponse(detail=detail, code=ErrorCode.conflict)
+
+
+def test_an_owner_is_measured_again_once_lowercased() -> None:
+    grows = "\u0130"
+    assert len(grows.lower()) == 2
+    fits = {"recipient": RECIPIENT, "project_slug": "a"}
+    accepted = ExportRequestCreate(**fits, project_owner="x" * 318 + grows)
+    assert accepted.project_owner is not None
+    assert len(accepted.project_owner) == 320
+    ExportRequestCreate.model_validate(accepted.model_dump())
+    detail = refused(ExportRequestCreate, {**fits, "project_owner": "x" * 319 + grows})
+    assert detail == (
+        "project_owner: Value error, must be at most 320 characters once lowercased"
+    )
+
+
+def test_merge_says_that_records_are_never_imported() -> None:
+    text = ImportRequestCreate.model_fields["merge"].description
+    assert text is not None
+    assert text.endswith(
+        "refused with either value: this API imports definitions only."
+    )

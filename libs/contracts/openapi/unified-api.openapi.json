@@ -826,7 +826,7 @@
             "type": "string"
           },
           "merge": {
-            "description": "Whether the bundle may add to tables that already hold rows. False: the importer refuses the bundle when a table that it writes to holds any row. `conflicts` of a dry run lists such tables, within its limit of 200.",
+            "description": "Whether the bundle may add to tables that already hold rows. False: the importer refuses the bundle when a table that it writes to holds any row. `conflicts` of a dry run lists such tables, within its limit of 200. A bundle with records, such as runs, is refused with either value: this API imports definitions only.",
             "title": "Merge",
             "type": "boolean"
           }
@@ -2297,7 +2297,7 @@
         "x-constraints": [
           "a slug must not have the form of a platform id",
           "project_slug, together with project_owner when it is given, must name an existing project (422)",
-          "a project_slug that projects of several owners share needs project_owner; without it the request is refused, and the detail names owners to choose from (409)",
+          "a project_slug that projects of several owners share needs project_owner; without it the request is refused, and the detail names owners to choose from, as many as fit (409)",
           "a user has at most one pending or running job",
           "project_owner needs project_slug"
         ],

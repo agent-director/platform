@@ -582,7 +582,7 @@ ROUTES: tuple[Route, ...] = (
             (
                 "a project_slug that projects of several owners share needs "
                 "project_owner; without it the request is refused, and the detail "
-                "names owners to choose from (409)"
+                "names owners to choose from, as many as fit (409)"
             ),
             _ONE_ACTIVE_JOB_CONSTRAINT,
         ),

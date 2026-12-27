@@ -290,14 +290,14 @@ def _require_visible(value: str) -> str:
     return value
 
 
-def _require_length(value: str, limit: int) -> str:
+def require_length(value: str, limit: int) -> str:
     """Check the length again, because lowercasing can make a text longer."""
     if len(value) > limit:
         raise ValueError(f"must be at most {limit} characters once lowercased")
     return value
 
 
-_LOGIN_LENGTH = 320
+LOGIN_LENGTH = 320
 _EXTERNAL_ID_LENGTH = 256
 
 # Both patterns refuse U+212A KELVIN SIGN, which lowercases to an ASCII `k`. A
@@ -308,11 +308,11 @@ Login = Annotated[
         strip_whitespace=True,
         to_lower=True,
         min_length=1,
-        max_length=_LOGIN_LENGTH,
+        max_length=LOGIN_LENGTH,
         pattern=r"^\s*[^\s\x00-\x1f\x7f-\x9f/\u212a]+\s*$",
     ),
     AfterValidator(_require_visible),
-    AfterValidator(lambda value: _require_length(value, _LOGIN_LENGTH)),
+    AfterValidator(lambda value: require_length(value, LOGIN_LENGTH)),
 ]
 """A login, trimmed and lowercased.
 
@@ -485,7 +485,7 @@ class SurfaceIdentityLink(BaseModel):
     def _lowercase_cli(cls, value: str, info: ValidationInfo) -> str:
         if info.data.get("surface") != "cli":
             return value
-        return _require_length(value.lower(), _EXTERNAL_ID_LENGTH)
+        return require_length(value.lower(), _EXTERNAL_ID_LENGTH)
 
 
 class UserAdminView(BaseModel):

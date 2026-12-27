@@ -822,7 +822,7 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
             (
                 "a project_slug that projects of several owners share needs "
                 "project_owner; without it the request is refused, and the detail "
-                "names owners to choose from (409)"
+                "names owners to choose from, as many as fit (409)"
             ),
             ONE_JOB,
         ),

@@ -1011,3 +1011,8 @@ def test_an_unknown_field_is_refused() -> None:
     assert error_types(lambda: ProjectMemberUpsert.model_validate(payload)) == [
         "extra_forbidden"
     ]
+
+
+@pytest.mark.parametrize("padded", ["\x85alice", " " + "x" * 320, "x" * 320 + " "])
+def test_the_api_accepts_padding_that_a_schema_check_can_refuse(padded: str) -> None:
+    assert TypeAdapter(Login).validate_python(padded) == padded.strip()
