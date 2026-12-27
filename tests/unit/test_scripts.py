@@ -1388,6 +1388,39 @@ DEFAULT_SIGINT = (
 )
 
 
+def interrupt_deploy(
+    harness: ScriptHarness,
+    pid_file: Path,
+    signum: signal.Signals,
+    *,
+    child_signum: signal.Signals,
+) -> str:
+    """Signal a deploy and the child that wrote ``pid_file``, and return the standard error."""
+    errors = harness.root / "stderr"
+    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
+    with errors.open("w") as stderr:
+        process = subprocess.Popen(
+            [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
+            cwd=harness.root,
+            env=harness.env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
+    try:
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        process.send_signal(signum)
+        os.kill(int(pid_file.read_text()), child_signum)
+        assert process.wait(timeout=60) == 128 + signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    return errors.read_text()
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_status(
     harness: ScriptHarness, signum: signal.Signals
@@ -1397,30 +1430,11 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_status(
     pid_file = harness.root / "platform-helm.pid"
     harness.env["FAKE_PLATFORM_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
-    process = subprocess.Popen(
-        [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=(harness.root / "stderr").open("w"),
-    )
-    try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
-        # INT trap only if that call ended by SIGINT too.
-        process.send_signal(signum)
-        os.kill(int(pid_file.read_text()), signum)
-        assert process.wait(timeout=60) == 128 + signum
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+    # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
+    # INT trap only if that call ended by SIGINT too.
+    errors = interrupt_deploy(harness, pid_file, signum, child_signum=signum)
     assert status_reads(harness) == []
-    assert KEEPS_EARLIER in (harness.root / "stderr").read_text()
+    assert KEEPS_EARLIER in errors
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -3258,25 +3272,8 @@ def test_an_interrupted_first_wait_installs_nothing_else_and_removes_the_files(
     pid_file = harness.root / "wait.pid"
     harness.env["FAKE_IMAGE_POLICY_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    process = subprocess.Popen(
-        ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 30
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        process.send_signal(signal.SIGTERM)
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
-        assert process.wait(timeout=10) == 128 + signal.SIGTERM
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+    interrupt_deploy(harness, pid_file, signal.SIGTERM, child_signum=signal.SIGKILL)
+    assert status_reads(harness) == []
     assert started_workloads(harness) == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []

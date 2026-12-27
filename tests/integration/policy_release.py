@@ -142,6 +142,12 @@ def scratch_release(
     contract.kubectl("create", "--filename", "-", stdin=json.dumps(namespace))
     try:
         contract.kubectl("create", "--filename", "-", stdin=json.dumps(quota))
+        # The API server refuses every pod until the cluster has filled these in.
+        for ready in (
+            ("--for=create", "serviceaccount/default"),
+            ("--for=jsonpath={.status.hard}", "resourcequota/small"),
+        ):
+            contract.kubectl("wait", *ready, "--namespace", name, "--timeout=60s")
         yield ScratchRelease(contract, name, directory)
     finally:
         try:

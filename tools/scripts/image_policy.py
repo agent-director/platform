@@ -1675,13 +1675,18 @@ def report_switches(
     report: Report, policy: Manifest, approved: Iterable[str], *, kind: bool
 ) -> None:
     """The switches that only a kind cluster may have."""
+    tags = annotation_of(policy, "image-policy-allows-tags")
+    test_images = annotation_of(policy, "image-policy-includes-test-images")
     switches: list[str] = []
-    if annotation_of(policy, "image-policy-allows-tags") == "true" or any(
-        is_tag_reference(image) for image in approved
-    ):
+    if tags == "true" or any(is_tag_reference(image) for image in approved):
         switches.append("allowTagReferences")
-    if annotation_of(policy, "image-policy-includes-test-images") == "true":
+    if test_images == "true":
         switches.append("includeTestImages")
+    if not {tags, test_images} <= {"true", "false"}:
+        report.problem(
+            "the policy does not say whether its kind-only switches are on: it was changed by "
+            "hand or comes from an older chart; deploy it again"
+        )
     report.kind_only = bool(switches) and not kind
     if switches:
         hint = "" if kind else ", which only a kind cluster may have"

@@ -3174,6 +3174,14 @@ def test_status_marks_an_overdue_emergency_image(
 UNREADABLE_RECORDS = {
     "emergency-images": [None, "x", "1", "{}", "[1]", '[{"image": "a"}]'],
     "previous-images": [None, "", "x"],
+    "allows-tags": [None, "", "True"],
+    "includes-test-images": [None, "", "True"],
+}
+RECORD_PROBLEMS = {
+    "emergency-images": "emergency images",
+    "previous-images": "images of earlier versions",
+    "allows-tags": "kind-only switches",
+    "includes-test-images": "kind-only switches",
 }
 
 
@@ -3195,8 +3203,7 @@ def test_a_record_that_is_missing_or_unreadable_is_a_problem(
     result = status(capsys, live)
     assert result.code == 1
     (problem,) = [line for line in result.out.splitlines() if "PROBLEM" in line]
-    assert ("emergency images" in problem) == (key == "emergency-images")
-    assert ("images of earlier versions" in problem) == (key == "previous-images")
+    assert RECORD_PROBLEMS[key] in problem
 
 
 def test_an_emergency_image_that_the_list_lacks_is_a_problem(
