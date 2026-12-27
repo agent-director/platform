@@ -1381,10 +1381,13 @@ class Report:
     problems: int = 0
 
     def say(self, line: str) -> None:
-        self.lines.append(line)
+        """Add a line. Text from the cluster cannot start a new one or control the terminal."""
+        self.lines.append(
+            "".join(char if char.isprintable() else repr(char)[1:-1] for char in line)
+        )
 
     def problem(self, line: str) -> None:
-        self.lines.append(f"PROBLEM: {line}")
+        self.say(f"PROBLEM: {line}")
         self.problems += 1
 
     @property
@@ -1413,7 +1416,7 @@ def report_emergency_images(
     try:
         entries = [
             {key: str(entry[key]) for key in ("image", "added", "review_by", "reason")}
-            for entry in json.loads(recorded)
+            for entry in sequence(json.loads(recorded), "the record")
         ]
     except (ValueError, TypeError, KeyError):
         report.problem(f"the record of the emergency images cannot be read; {REPAIR}")
@@ -1509,6 +1512,17 @@ def missing_pods(owner: Manifest) -> int:
     return wanted - status.get("active", 0)
 
 
+def failed_without_a_pod(owner: Manifest) -> bool:
+    """Whether this is a Job that has failed and never had a pod that ended."""
+    status = owner.get("status") or {}
+    return (
+        finished(owner)
+        and not status.get("completionTime")
+        and not status.get("failed")
+        and not status.get("succeeded")
+    )
+
+
 def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
     """Owners that lack pods because this policy refused them.
 
@@ -1536,8 +1550,13 @@ def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
         ):
             metadata = owner.get("metadata") or {}
             reason = refusals.get(str(metadata.get("uid")))
-            if reason is None or (missing := missing_pods(owner)) <= 0:
+            if reason is None:
                 continue
+            missing = missing_pods(owner)
+            failed = failed_without_a_pod(owner)
+            if missing <= 0 and not failed:
+                continue
+            state = "has failed" if failed else f"lacks {missing} pods"
             blocked += 1
             parents = "".join(
                 f" of {parent.get('kind')} {parent.get('name')}"
@@ -1545,8 +1564,8 @@ def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
             )
             report.problem(
                 f"{owner.get('kind')} {metadata.get('name')}{parents} in namespace "
-                f"{metadata.get('namespace')} lacks {missing} pods, because the policy refused "
-                f"them: {reason}"
+                f"{metadata.get('namespace')} {state}, because the policy refused its pods: "
+                f"{reason}"
             )
     if not blocked:
         report.say(
@@ -1579,7 +1598,14 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     actions = sorted_texts((binding.get("spec") or {}).get("validationActions")) or []
     bound = (binding.get("spec") or {}).get("policyName") == name
     report.enforcing = bound and "Deny" in actions
-    if report.enforcing:
+    changed: PolicyMismatch | None = None
+    try:
+        parse_policy(policy, binding, release)
+    except PolicyMismatch as error:
+        changed = error
+    if report.enforcing and changed:
+        mode = "the binding denies, but the policy or the binding was changed by hand"
+    elif report.enforcing:
         mode = "enforcing"
     elif bound:
         mode = "NOT ENFORCING, report mode"
@@ -1589,10 +1615,8 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     if reason := annotation("image-policy-reason"):
         report.say(f"reason: {json.dumps(reason)}")
 
-    try:
-        parse_policy(policy, binding, release)
-    except PolicyMismatch as error:
-        report.problem(f"changed by hand: {error}; {REPAIR}")
+    if changed:
+        report.problem(f"changed by hand: {changed}; {REPAIR}")
     recorded_mode = annotation("image-policy-mode")
     if recorded_mode != ("enforce" if report.enforcing else "report"):
         report.problem(
@@ -1613,7 +1637,12 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
     except PolicyMismatch as error:
         report.problem(f"the approved images cannot be read: {error}")
     earlier = annotation("image-policy-previous-images")
-    if earlier not in (None, "0"):
+    if earlier is None or not earlier.isdecimal():
+        report.problem(
+            "the policy does not say how many images of earlier versions it approves: it was "
+            "changed by hand or comes from an older chart; deploy it again"
+        )
+    elif earlier != "0":
         report.say(
             f"unfinished deploy: {earlier} images of earlier versions are still approved; run "
             "the deploy again to finish it"

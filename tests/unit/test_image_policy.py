@@ -3103,6 +3103,8 @@ def test_status_reports_a_weakened_policy_and_still_checks_the_pods(
     result = status(capsys, live)
     assert result.code == 1
     assert "changed by hand: policy spec.failurePolicy" in result.out
+    assert "enforcing" not in result.out
+    assert "the binding denies, but the policy or the binding was changed" in result.out
     assert (
         f"pod db-0 in namespace platform runs an unapproved image: {OLD}" in result.out
     )
@@ -3169,7 +3171,7 @@ def test_status_marks_an_overdue_emergency_image(
     assert ("PROBLEM: OVERDUE" in result.out) == (code == 1)
 
 
-@pytest.mark.parametrize("record", [None, "x", "1", "[1]", '[{"image": "a"}]'])
+@pytest.mark.parametrize("record", [None, "x", "1", "{}", "[1]", '[{"image": "a"}]'])
 def test_an_unknown_record_of_emergency_images_is_a_problem(
     capsys: pytest.CaptureFixture[str], record: str | None
 ) -> None:
@@ -3190,6 +3192,19 @@ def test_an_emergency_image_that_the_list_lacks_is_a_problem(
     result = status(capsys, live)
     assert result.code == 1
     assert f"the list lacks the emergency image {OLD}" in result.out
+
+
+@pytest.mark.parametrize("record", [None, "", "x"])
+def test_an_unknown_number_of_earlier_images_is_a_problem(
+    capsys: pytest.CaptureFixture[str], record: str | None
+) -> None:
+    live = Live()
+    del live.annotations[f"{RECORD}image-policy-previous-images"]
+    if record is not None:
+        live.note(previous_images=record)
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "how many images of earlier versions" in result.out
 
 
 def test_an_unfinished_deploy_is_named_and_is_no_problem(
@@ -3255,7 +3270,12 @@ RECOVERED = {
     "finished-job": owner(
         "Job",
         {"parallelism": 1, "completions": 1},
-        {"conditions": [{"type": "Failed", "status": "True"}]},
+        {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]},
+    ),
+    "complete-job": owner(
+        "Job",
+        {"parallelism": 1, "completions": 1},
+        {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]},
     ),
     "suspended-job": owner("Job", {"suspend": True, "completions": 1}, {}),
     "last-pods-of-a-job": owner(
@@ -3275,8 +3295,46 @@ def test_status_names_an_owner_whose_pod_was_refused(
     kind = SHORT[case]["kind"]
     assert (
         f"PROBLEM: {kind} x in namespace platform lacks 1 pods, because the policy refused "
-        f"them: image not approved (list {REVISION}): {OLD}"
+        f"its pods: image not approved (list {REVISION}): {OLD}"
     ) in result.out
+
+
+def test_status_names_a_job_that_failed_because_its_pods_were_refused(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    deadline = {
+        "type": "Failed",
+        "status": "True",
+        "reason": "DeadlineExceeded",
+    }
+    job = owner("Job", {"completions": 1}, {"conditions": [deadline]})
+    result = status(capsys, Live(events=[refusal()], owners=[job]))
+    assert result.code == 1
+    assert (
+        "Job x in namespace platform has failed, because the policy refused its pods"
+        in (result.out)
+    )
+    assert "waits for a refused pod" not in result.out
+
+
+def test_text_from_the_cluster_cannot_forge_a_line_or_control_the_terminal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    forged = f"\x1b[2J\n{NAME}: enforcing\x07"
+    event = refusal()
+    event["message"] += forged
+    live = Live(
+        pods=[runs_in("elsewhere", f"{API}{forged}")],
+        events=[event],
+        owners=[SHORT["ReplicaSet"]],
+    )
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "\\x1b[2J" in result.out
+    assert result.out.replace("\n", "").isprintable()
+    assert [line for line in result.out.splitlines() if line.startswith(NAME)] == [
+        f"{NAME}: enforcing [Audit, Deny]"
+    ]
 
 
 def test_status_names_the_deployment_of_a_refused_replica_set(

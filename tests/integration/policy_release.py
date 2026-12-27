@@ -117,7 +117,7 @@ def scratch_release(
     """A namespace that the platform's own policy does not cover, and a release for it.
 
     The name is random, because the policy belongs to the cluster and an interrupted run can leave
-    one behind. Delete its namespace by hand then: ``status`` names a platform image that runs there.
+    one behind. Uninstall the release by hand then, before you delete its namespace.
     """
     name = f"image-policy-test-{secrets.token_hex(3)}"
     labels = {"app.kubernetes.io/managed-by": "integration-tests"}
@@ -149,6 +149,13 @@ def scratch_release(
                 *("helm", "uninstall", name, "--namespace", name),
                 *("--kube-context", contract.context),
                 *("--kubeconfig", contract.kubeconfig),
+                check=False,
+            )
+            # The namespace does not hold these, and an uninstall can fail.
+            contract.kubectl(
+                "delete",
+                "validatingadmissionpolicybinding,validatingadmissionpolicy",
+                *(image_policy.policy_name(name), "--ignore-not-found"),
                 check=False,
             )
         finally:

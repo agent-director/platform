@@ -224,7 +224,12 @@ def running_pod(guard: Guard) -> str:
         *("pods", "--namespace", guard.namespace),
         *("--field-selector", "status.phase=Running"),
     )
-    return pods[0]["metadata"]["name"]
+    names = [
+        pod["metadata"]["name"]
+        for pod in pods
+        if "deletionTimestamp" not in pod["metadata"]
+    ]
+    return names[0]
 
 
 def test_an_ephemeral_container_is_refused(guard: Guard, running_pod: str) -> None:
@@ -449,7 +454,7 @@ def test_status_names_a_deployment_whose_pods_are_refused_until_it_needs_none(
     contract.kubectl("create", "--filename", "-", stdin=json.dumps(deployment))
     blocked = re.compile(
         rf"ReplicaSet refused-\S+ of Deployment refused in namespace {scratch.name} lacks "
-        rf"1 pods, because the policy refused them: .*{re.escape(PREVIOUS)}"
+        rf"1 pods, because the policy refused its pods: .*{re.escape(PREVIOUS)}"
     )
     until(lambda: blocked.search(lines_of(scratch)[1]) is not None, "the refusal")
     contract.kubectl(

@@ -65,7 +65,7 @@ It prints the mode and its reason, the list revision, the emergency images, the 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | The policy enforces, and there is no problem. |
-| 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods because the policy refused them; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy, its list or its namespaces were changed by hand; or something could not be read. |
+| 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods, or a Job failed, because the policy refused its pods; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy, its list or its namespaces were changed by hand; or something could not be read. |
 | 3 | Report mode, or the policy or its binding does not exist. Nothing is refused. |
 | 4 | `allowTagReferences` or `includeTestImages` is on, and `--kind` was not given. |
 
@@ -101,5 +101,6 @@ Uninstalling the release, or rolling back to a revision in report mode, ends enf
 - With `allowTagReferences` the list approves a name, not content. Kind only.
 - `review_by` of an emergency image is a reminder; an expired entry is still admitted.
 - The test pods ask for 10m CPU and 16Mi of memory, or for the minimum of the namespace's `LimitRange`. A quota without room for that is tried again for a minute and then stops the deploy. A `LimitRange` maximum below that, or a quota that needs other fields, stops it at once.
+- `status` reads objects and sends no test pod, so it cannot notice an API server that does not evaluate policies; `wait-active` does. It takes the emergency images and the number of earlier images from annotations, and whoever can change the policy can change those too.
 - `status` finds a refused pod through the event of its owner, which Kubernetes keeps for about an hour. The owner tries again and records a new one. A pod that a program creates itself leaves no such event.
 - The RBAC guard in `tests/unit/test_image_policy_chart.py` checks this repository's charts, not rights that already exist in the cluster. The vendor operator chart is outside it; its `rbac.create` is held false by a chart contract test.

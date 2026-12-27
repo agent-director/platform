@@ -87,9 +87,9 @@ cleanup_private_values() {
 # The events also show a pod that a quota or another rule refused.
 print_image_policy_status() {
     [[ "$IMAGE_POLICY_PROVEN" == true ]] || return 0
-    printf '%s\n' 'The status of the image policy follows; a pod that the policy refused shows up only here.' >&2
+    printf '%s\n' 'The status of the image policy follows; a pod that the policy refused never appears in a list of pods.' >&2
     image_policy_on_cluster status --kind >&2 || true
-    printf '%s\n' 'FailedCreate events of all namespaces follow; they name every pod that was refused, for any reason.' >&2
+    printf '%s\n' 'Recent FailedCreate events of all namespaces follow; they also show refusals by a quota or another rule.' >&2
     kube get events --all-namespaces --field-selector reason=FailedCreate >&2
 }
 trap cleanup_private_values EXIT
