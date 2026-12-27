@@ -4,8 +4,9 @@
 needs, ``check-upgrade`` refuses an upgrade that would weaken the live policy or refuse a rendered
 workload, ``keep-live-list`` adds the live list to those values, for as long as an upgrade is in
 progress, ``wait-active`` proves on a real API server that the live policy is the rendered one and
-refuses an image that is not on its list, and ``wait-unused`` waits until nothing uses the images
-that the last step of a deploy takes off the list. It needs PyYAML, so it runs with ``uv run --locked``.
+refuses an image that is not on its list, ``wait-unused`` waits until nothing uses the images
+that the last step of a deploy takes off the list, and ``status`` reports whether the live policy
+enforces and what needs attention. It needs PyYAML, so it runs with ``uv run --locked``.
 
 The control fails closed. An exit status alone never counts as a refusal, text that is not
 expected never counts as success, and every error of kubectl is retried until the deadline or
@@ -24,7 +25,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -64,6 +66,8 @@ IMAGE_USERS = {
     "Job": "jobs.batch",
     "CronJob": "cronjobs.batch",
 }
+# What creates pods itself, and records an event when a pod is refused.
+POD_OWNERS = "replicasets.apps,statefulsets.apps,daemonsets.apps,jobs.batch,replicationcontrollers"
 
 COMMAND_TIMEOUT = 30.0
 REQUEST_TIMEOUT = "10s"
@@ -82,10 +86,19 @@ DETAIL_LIMIT = 300
 PROBE_IMAGE = "image-policy.invalid/probe@sha256:" + "0" * 64
 # A quota refuses a pod that names no requests or limits.
 PROBE_RESOURCES = {"cpu": "10m", "memory": "16Mi"}
+# A LimitRange names the least that it accepts, and the probe then asks for that. One refusal can
+# hide another, so the probe tries more than once.
+PROBE_MINIMUM = re.compile(
+    r"minimum (\S+) usage per \S+ is ([0-9]+(?:\.[0-9]+)?[A-Za-z]*)"
+)
+PROBE_RETRIES = 4
 # Refusals by the namespace's own rules, which waiting does not change.
 PROBE_REJECTED = re.compile(
-    r"(?:exceeded|failed) quota|violates PodSecurity|(?:minimum|maximum) \S+ usage per "
+    r"failed quota|violates PodSecurity|(?:minimum|maximum) \S+ usage per "
 )
+# A rollout that runs old and new pods together can use up a quota for a moment.
+QUOTA_USED_UP = "exceeded quota"
+QUOTA_PATIENCE = 60.0
 
 API_VERSION = "admissionregistration.k8s.io/v1"
 POLICY_KIND = "ValidatingAdmissionPolicy"
@@ -93,6 +106,14 @@ BINDING_KIND = "ValidatingAdmissionPolicyBinding"
 NAMESPACE_KEY = "kubernetes.io/metadata.name"
 ENFORCING = ("Audit", "Deny")
 REPORTING = ("Audit", "Warn")
+ANNOTATION = "agent-director.io/"
+REPAIR = "see Repairing a manual change in charts/image-policy/README.md"
+
+# The exit codes of status. Argparse uses 2 for a usage error.
+CLEAN = 0
+NEEDS_ATTENTION = 1
+NOT_ENFORCING = 3
+KIND_ONLY = 4
 
 
 def squeeze(text: str) -> str:
@@ -157,16 +178,22 @@ class DeadlinePassed(NotReady):
     """The deadline came during a round."""
 
 
+class QuotaUsedUp(NotReady):
+    """A quota has no room for the probe pod at the moment."""
+
+
 def message_expression(revision: str) -> str:
     return f"{MESSAGE_PREFIX}{revision}{MESSAGE_SUFFIX}"
 
 
+def denied_by(name: str) -> str:
+    """How every refusal by the policy in ``name`` starts."""
+    return f"ValidatingAdmissionPolicy '{name}' with binding '{name}' denied request: "
+
+
 def refusal_text(name: str, revision: str, image: str) -> str:
     """What kubectl prints when the policy in ``name`` denies a request."""
-    return (
-        f"ValidatingAdmissionPolicy '{name}' with binding '{name}' denied request: "
-        f"image not approved (list {revision}): {image}"
-    )
+    return f"{denied_by(name)}image not approved (list {revision}): {image}"
 
 
 def warning_text(name: str, revision: str, image: str) -> str:
@@ -286,6 +313,20 @@ def json_object(text: str, source: str) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise NotReady(f"{source} did not return a JSON object")
     return cast(dict[str, Any], loaded)
+
+
+def read_items(cluster: Cluster, what: str, *arguments: str) -> list[dict[str, Any]]:
+    """The objects of one ``kubectl get``. Only a complete answer counts."""
+    source = f"kubectl get {what}"
+    result = cluster.run("get", *arguments, "-o", "json")
+    if result.returncode != 0:
+        raise NotReady(f"{source} failed: {detail(result)}")
+    items = json_object(result.stdout, source).get("items")
+    if not isinstance(items, list):
+        raise NotReady(f"{source} gave no list")
+    if not all(isinstance(item, dict) for item in cast(list[Any], items)):
+        raise NotReady(f"{source} gave an unexpected object")
+    return cast(list[dict[str, Any]], items)
 
 
 def namespace_exists(cluster: Cluster, name: str) -> bool:
@@ -570,31 +611,43 @@ def differences(live: Policy, expected: Policy) -> list[str]:
     return found
 
 
+def approved_images(live: Mapping[str, Any]) -> list[str]:
+    """The approved list of a live policy. Nothing else of the policy is read."""
+    where = "live policy spec"
+    spec = mapping(live.get("spec"), where)
+    variables = [
+        mapping(item, f"{where}.variables")
+        for item in sequence(spec.get("variables"), f"{where}.variables")
+    ]
+    lists = [item for item in variables if item.get("name") == "approved"]
+    if len(lists) != 1:
+        raise mismatch(f"{where}.variables", "does not hold one approved list")
+    return sorted(approved_list(lists[0].get("expression")))
+
+
+def covered_namespaces(live: Mapping[str, Any]) -> tuple[str, ...]:
+    """The namespaces of a live binding. Nothing else of the binding is read."""
+    where = "live binding spec"
+    resources = mapping(
+        mapping(live.get("spec"), where).get("matchResources"),
+        f"{where}.matchResources",
+    )
+    return selector_namespaces(
+        resources.get("namespaceSelector"), f"{where}.matchResources.namespaceSelector"
+    )
+
+
 def live_list(cluster: Cluster, release: str) -> list[str]:
     """The approved list of the live policy, empty when there is no policy.
 
-    Nothing else of the policy is read, so that another change by hand does not stop a repair.
+    Another change by hand does not stop a repair, because only the list is read.
     """
-    where = "live policy spec"
     try:
         live = cluster.find_object("validatingadmissionpolicy", policy_name(release))
-        if live is None:
-            return []
-        spec = mapping(live.get("spec"), where)
-        variables = [
-            mapping(item, f"{where}.variables")
-            for item in sequence(spec.get("variables"), f"{where}.variables")
-        ]
-        lists = [item for item in variables if item.get("name") == "approved"]
-        if len(lists) != 1:
-            raise mismatch(f"{where}.variables", "does not hold one approved list")
-        return sorted(approved_list(lists[0].get("expression")))
+        return [] if live is None else approved_images(live)
     except ImagePolicyError as error:
         # The type tells a caller whether another read can help.
-        raise type(error)(
-            f"the live list cannot be read: {error}; see Repairing a manual change in "
-            "charts/image-policy/README.md"
-        ) from None
+        raise type(error)(f"the live list cannot be read: {error}; {REPAIR}") from None
 
 
 def read_policy(cluster: Cluster, release: str) -> Policy:
@@ -854,7 +907,7 @@ def local_list(
 # Proof
 
 
-def probe_pod(namespace: str, image: str) -> str:
+def probe_pod(namespace: str, image: str, resources: Mapping[str, str]) -> str:
     """A pod that Pod Security accepts, so that only this policy can refuse it.
 
     It names no user: the security context constraints of OpenShift assign one and refuse others.
@@ -875,8 +928,8 @@ def probe_pod(namespace: str, image: str) -> str:
                         "name": "probe",
                         "image": image,
                         "resources": {
-                            "requests": PROBE_RESOURCES,
-                            "limits": PROBE_RESOURCES,
+                            "requests": dict(resources),
+                            "limits": dict(resources),
                         },
                         "securityContext": {
                             "allowPrivilegeEscalation": False,
@@ -889,12 +942,12 @@ def probe_pod(namespace: str, image: str) -> str:
     )
 
 
-def probe(
-    cluster: Cluster, namespace: str, image: str
+def dry_run(
+    cluster: Cluster, namespace: str, image: str, resources: Mapping[str, str]
 ) -> subprocess.CompletedProcess[str]:
     """A server-side dry run of a pod. Each call is a new kubectl process and connection."""
     try:
-        result = cluster.run(
+        return cluster.run(
             "create",
             "--dry-run=server",
             "--namespace",
@@ -903,12 +956,31 @@ def probe(
             "-",
             "-o",
             "name",
-            stdin=probe_pod(namespace, image),
+            stdin=probe_pod(namespace, image, resources),
             timeout=PROBE_TIMEOUT,
         )
     except NotReady as error:
         raise NotReady(f"namespace {namespace}, probe of {image}: {error}") from None
-    if result.returncode != 0 and PROBE_REJECTED.search(squeeze(result.stderr)):
+
+
+def probe(
+    cluster: Cluster, namespace: str, image: str
+) -> subprocess.CompletedProcess[str]:
+    """What the API server answers to a pod that only the image policy can refuse."""
+    resources = dict(PROBE_RESOURCES)
+    result = dry_run(cluster, namespace, image, resources)
+    for _ in range(PROBE_RETRIES):
+        least = dict(PROBE_MINIMUM.findall(squeeze(result.stderr)))
+        if result.returncode == 0 or not least:
+            break
+        resources |= least
+        result = dry_run(cluster, namespace, image, resources)
+    answer = squeeze(result.stderr) if result.returncode != 0 else ""
+    if QUOTA_USED_UP in answer:
+        raise QuotaUsedUp(
+            f"namespace {namespace} has no room in its quota for the probe pod: {detail(result)}"
+        )
+    if PROBE_REJECTED.search(answer):
         raise ImagePolicyError(
             f"a rule of namespace {namespace} other than the image policy rejects the probe pod, "
             f"so nothing can be proven there: {detail(result)}"
@@ -1067,13 +1139,15 @@ def wait_active(
     A round succeeds when both probes give the expected answers in every covered namespace that
     exists. The proof needs ``ROUNDS`` successful rounds in a row, with the same policy and the
     same namespaces, and ``MIN_SECONDS`` since the first of them started: an older list refuses
-    the probe too, and a cluster can have several API servers.
+    the probe too, and a cluster can have several API servers. A quota without room for the probe
+    pod ends the wait after ``QUOTA_PATIENCE`` seconds.
     """
     expected = read_render(expect, release) if expect is not None else None
     deadline = clock() + timeout
     streak = 0
     streak_start = 0.0
     previous: Round | None = None
+    quota_since: float | None = None
     last = "no round finished"
     while True:
         started = clock()
@@ -1093,7 +1167,16 @@ def wait_active(
             ) from None
         except NotReady as error:
             streak, previous, last = 0, None, str(error)
+            if not isinstance(error, QuotaUsedUp):
+                quota_since = None
+            elif quota_since is None:
+                quota_since = started
+            elif clock() - quota_since >= QUOTA_PATIENCE:
+                raise ImagePolicyError(
+                    f"{last}; it had none for {QUOTA_PATIENCE:.0f} s, so nothing can be proven there"
+                ) from None
         else:
+            quota_since = None
             if seen != previous:
                 streak, streak_start, previous = 0, started, seen
             streak += 1
@@ -1114,33 +1197,31 @@ def wait_active(
 # wait-unused
 
 
+def finished(user: Mapping[str, Any]) -> bool:
+    """Whether this pod or Job has ended, so that it starts no container any more."""
+    status = user.get("status") or {}
+    if user.get("kind") == "Pod":
+        return status.get("phase") in ("Succeeded", "Failed")
+    return user.get("kind") == "Job" and any(
+        condition.get("type") in ("Complete", "Failed")
+        and condition.get("status") == "True"
+        for condition in status.get("conditions") or []
+    )
+
+
 def image_users(cluster: Cluster, namespace: str, images: Collection[str]) -> list[str]:
     """What runs one of the images in the namespace, or can start a pod with it.
 
     Only a complete answer counts: a read that fails must not look like an unused image.
     """
-    source = f"kubectl get the workloads of namespace {namespace}"
+    what = f"the workloads of namespace {namespace}"
     kinds = ",".join(IMAGE_USERS.values())
-    result = cluster.run("get", kinds, "--namespace", namespace, "-o", "json")
-    if result.returncode != 0:
-        raise NotReady(f"{source} failed: {detail(result)}")
-    items = json_object(result.stdout, source).get("items")
-    if not isinstance(items, list):
-        raise NotReady(f"{source} gave no list")
     found: list[str] = []
-    for item in cast(list[Any], items):
-        user = cast(dict[str, Any], item) if isinstance(item, dict) else {}
+    for user in read_items(cluster, what, kinds, "--namespace", namespace):
         kind, name = user.get("kind"), (user.get("metadata") or {}).get("name")
         if kind not in IMAGE_USERS or not name:
-            raise NotReady(f"{source} gave an unexpected object")
-        status = user.get("status") or {}
-        if kind == "Pod" and status.get("phase") in ("Succeeded", "Failed"):
-            continue
-        if kind == "Job" and any(
-            condition.get("type") in ("Complete", "Failed")
-            and condition.get("status") == "True"
-            for condition in status.get("conditions") or []
-        ):
+            raise NotReady(f"kubectl get {what} gave an unexpected object")
+        if finished(user):
             continue
         used = {policy_reference(image, user) for image in pod_images(user)}
         found += [
@@ -1269,14 +1350,7 @@ def check_upgrade(
     if live is None:
         return [*lines, "live binding: none, this is a first install"]
     try:
-        spec = mapping(live.get("spec"), "live binding spec")
-        resources = mapping(
-            spec.get("matchResources"), "live binding spec.matchResources"
-        )
-        covered = selector_namespaces(
-            resources.get("namespaceSelector"),
-            "live binding spec.matchResources.namespaceSelector",
-        )
+        covered = covered_namespaces(live)
     except PolicyMismatch as error:
         raise PolicyMismatch(
             f"the namespaces of the live binding cannot be read: {error}"
@@ -1292,6 +1366,269 @@ def check_upgrade(
         *lines,
         f"live binding: {len(covered)} namespaces, none of them dropped while it exists",
     ]
+
+
+# status
+
+
+@dataclass
+class Report:
+    """What ``status`` prints, and what decides its exit code."""
+
+    lines: list[str] = field(default_factory=list)
+    enforcing: bool = False
+    kind_only: bool = False
+    problems: int = 0
+
+    def say(self, line: str) -> None:
+        self.lines.append(line)
+
+    def problem(self, line: str) -> None:
+        self.lines.append(f"PROBLEM: {line}")
+        self.problems += 1
+
+    @property
+    def code(self) -> int:
+        if not self.enforcing:
+            return NOT_ENFORCING
+        if self.kind_only:
+            return KIND_ONLY
+        return NEEDS_ATTENTION if self.problems else CLEAN
+
+
+def utc_today() -> date:
+    return datetime.now(UTC).date()
+
+
+def report_emergency_images(
+    report: Report, recorded: str | None, approved: Collection[str] | None, today: date
+) -> None:
+    """The emergency images that the chart recorded in an annotation of the policy."""
+    if recorded is None:
+        report.problem(
+            "the policy does not say which images are emergency images: it was changed by hand "
+            "or comes from an older chart; deploy it again"
+        )
+        return
+    try:
+        entries = [
+            {key: str(entry[key]) for key in ("image", "added", "review_by", "reason")}
+            for entry in json.loads(recorded)
+        ]
+    except (ValueError, TypeError, KeyError):
+        report.problem(f"the record of the emergency images cannot be read; {REPAIR}")
+        return
+    if not entries:
+        report.say("emergency images: none")
+    for entry in entries:
+        line = (
+            f"emergency image {entry['image']}, added {entry['added']}, review by "
+            f"{entry['review_by']}, reason {json.dumps(entry['reason'])}"
+        )
+        try:
+            overdue = date.fromisoformat(entry["review_by"]) < today
+        except ValueError:
+            overdue = True
+        if overdue:
+            report.problem(f"OVERDUE {line}")
+        else:
+            report.say(line)
+        if approved is not None and entry["image"] not in approved:
+            report.problem(
+                f"the list lacks the emergency image {entry['image']}: changed by hand; {REPAIR}"
+            )
+
+
+def unapproved_images(pod: Manifest, approved: Collection[str]) -> list[str]:
+    """What the pod names as an image and the policy would refuse."""
+    found: set[str] = set()
+    for image in pod_images(pod.get("spec")):
+        try:
+            reference = policy_reference(image, pod)
+        except ImagePolicyError:
+            reference = str(image)
+        if reference not in approved:
+            found.add(reference)
+    return sorted(found)
+
+
+def report_pods(
+    report: Report,
+    cluster: Cluster,
+    covered: Collection[str],
+    approved: Collection[str] | None,
+) -> None:
+    """Pods that the policy would refuse now, and pods of the platform that it does not cover."""
+    checked = 0
+    for pod in read_items(cluster, "the pods", "pods", "--all-namespaces"):
+        if finished(pod):
+            continue
+        metadata = pod.get("metadata") or {}
+        where = f"pod {metadata.get('name')} in namespace {metadata.get('namespace')}"
+        if metadata.get("namespace") in covered:
+            checked += 1
+            if approved is not None and (images := unapproved_images(pod, approved)):
+                report.problem(f"{where} runs an unapproved image: {', '.join(images)}")
+        elif own := sorted(
+            {
+                image
+                for image in pod_images(pod.get("spec"))
+                if isinstance(image, str) and image.startswith(FIRST_PARTY)
+            }
+        ):
+            report.problem(
+                f"{where}, which the policy does not cover, runs {', '.join(own)}"
+            )
+    report.say(f"pods in the covered namespaces: {checked}")
+
+
+def missing_pods(owner: Manifest) -> int:
+    """How many pods the owner still has to create. A refused pod never exists."""
+    spec, status = owner.get("spec") or {}, owner.get("status") or {}
+    if owner.get("kind") == "DaemonSet":
+        return status.get("desiredNumberScheduled", 0) - status.get(
+            "currentNumberScheduled", 0
+        )
+    if owner.get("kind") != "Job":
+        return spec.get("replicas", 1) - status.get("replicas", 0)
+    if finished(owner) or spec.get("suspend"):
+        return 0
+    wanted = spec.get("parallelism", 1)
+    if (completions := spec.get("completions")) is not None:
+        wanted = min(wanted, completions - status.get("succeeded", 0))
+    return wanted - status.get("active", 0)
+
+
+def report_blocked_owners(report: Report, cluster: Cluster, name: str) -> None:
+    """Owners that lack pods because this policy refused them.
+
+    An event outlives its cause, so it counts only while its owner still lacks a pod.
+    """
+    refusals: dict[str, str] = {}
+    for event in read_items(
+        cluster,
+        "the events",
+        *("events", "--all-namespaces", "--field-selector", "reason=FailedCreate"),
+    ):
+        _, refused, reason = squeeze(str(event.get("message"))).partition(
+            denied_by(name)
+        )
+        if refused:
+            uid = (event.get("involvedObject") or {}).get("uid")
+            refusals[str(uid)] = reason[:DETAIL_LIMIT]
+    blocked = 0
+    if refusals:
+        for owner in read_items(
+            cluster, "the owners of pods", POD_OWNERS, "--all-namespaces"
+        ):
+            metadata = owner.get("metadata") or {}
+            reason = refusals.get(str(metadata.get("uid")))
+            if reason is None or (missing := missing_pods(owner)) <= 0:
+                continue
+            blocked += 1
+            parents = "".join(
+                f" of {parent.get('kind')} {parent.get('name')}"
+                for parent in metadata.get("ownerReferences") or []
+            )
+            report.problem(
+                f"{owner.get('kind')} {metadata.get('name')}{parents} in namespace "
+                f"{metadata.get('namespace')} lacks {missing} pods, because the policy refused "
+                f"them: {reason}"
+            )
+    if not blocked:
+        report.say(
+            "no Deployment, StatefulSet, DaemonSet or Job waits for a refused pod"
+        )
+
+
+def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) -> Report:
+    """Whether the live policy enforces, and everything about it that needs attention.
+
+    The mode is what the binding does and not what an annotation says. A policy that was changed
+    by hand is reported, and what can still be read of it is used. A part that cannot be read
+    counts as a problem.
+    """
+    report = Report()
+    name = policy_name(release)
+    policy = cluster.find_object("validatingadmissionpolicy", name)
+    binding = cluster.find_object("validatingadmissionpolicybinding", name)
+    if policy is None or binding is None:
+        missing = "policy" if policy is None else "binding"
+        report.say(f"NOT ENFORCING: the {missing} {name} does not exist")
+        return report
+
+    annotations = (policy.get("metadata") or {}).get("annotations") or {}
+
+    def annotation(key: str) -> str | None:
+        value = annotations.get(f"{ANNOTATION}{key}")
+        return value if isinstance(value, str) else None
+
+    actions = sorted_texts((binding.get("spec") or {}).get("validationActions")) or []
+    bound = (binding.get("spec") or {}).get("policyName") == name
+    report.enforcing = bound and "Deny" in actions
+    mode = "enforcing" if report.enforcing else "NOT ENFORCING, report mode"
+    report.say(f"{name}: {mode} [{', '.join(actions)}]")
+    if reason := annotation("image-policy-reason"):
+        report.say(f"reason: {json.dumps(reason)}")
+
+    try:
+        parse_policy(policy, binding, release)
+    except PolicyMismatch as error:
+        report.problem(f"changed by hand: {error}; {REPAIR}")
+    recorded_mode = annotation("image-policy-mode")
+    if recorded_mode != ("enforce" if report.enforcing else "report"):
+        report.problem(
+            f"changed by hand: the policy says that its mode is {recorded_mode}, and the binding "
+            f"does something else; {REPAIR}"
+        )
+
+    approved: list[str] | None = None
+    try:
+        approved = approved_images(policy)
+        report.say(
+            f"list revision {list_revision(approved)}, {len(approved)} approved images"
+        )
+    except PolicyMismatch as error:
+        report.problem(f"the approved images cannot be read: {error}")
+    earlier = annotation("image-policy-previous-images")
+    if earlier not in (None, "0"):
+        report.say(
+            f"unfinished deploy: {earlier} images of earlier versions are still approved; run "
+            "the deploy again to finish it"
+        )
+
+    switches = [
+        switch
+        for switch, on in (
+            (
+                "allowTagReferences",
+                annotation("image-policy-allows-tags") == "true"
+                or any(is_tag_reference(image) for image in approved or ()),
+            ),
+            (
+                "includeTestImages",
+                annotation("image-policy-includes-test-images") == "true",
+            ),
+        )
+        if on
+    ]
+    report.kind_only = bool(switches) and not kind
+    if switches:
+        hint = "" if kind else ", which only a kind cluster may have"
+        report.say(f"kind-only switches that are on: {', '.join(switches)}{hint}")
+
+    report_emergency_images(
+        report, annotation("image-policy-emergency-images"), approved, today
+    )
+    try:
+        report_pods(report, cluster, covered_namespaces(binding), approved)
+    except ImagePolicyError as error:
+        report.problem(f"the pods were not checked: {error}")
+    try:
+        report_blocked_owners(report, cluster, name)
+    except ImagePolicyError as error:
+        report.problem(f"refused pods were not looked up: {error}")
+    return report
 
 
 # Commands
@@ -1318,11 +1655,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="one more namespace to cover; repeatable",
     )
 
-    def add_cluster(command: argparse.ArgumentParser) -> None:
+    def add_cluster(
+        command: argparse.ArgumentParser, release: str | None = None
+    ) -> None:
         command.add_argument("--context", required=True, help="kubectl context")
         command.add_argument("--kubeconfig", help="kubeconfig file")
         command.add_argument(
-            "--release", required=True, help="Helm release of the policy"
+            "--release",
+            required=release is None,
+            default=release,
+            help="Helm release of the policy",
         )
 
     command = commands.add_parser(
@@ -1389,6 +1731,20 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds"
     )
+
+    command = commands.add_parser(
+        "status",
+        help="Report whether the live policy enforces, and what needs attention.",
+        description="Exit status: 0 enforcing and clean; 3 report mode, or no policy; 4 a "
+        "kind-only switch is on without --kind; 1 a problem: a pod with an unapproved image, "
+        "an owner whose pods are refused, a pod of the platform outside the covered "
+        "namespaces, an overdue emergency image, a change by hand, or something that cannot be "
+        "read. When several apply, 3 comes before 4 and 4 before 1.",
+    )
+    add_cluster(command, release="image-policy")
+    command.add_argument(
+        "--kind", action="store_true", help="accept the switches for kind clusters"
+    )
     return parser
 
 
@@ -1424,7 +1780,8 @@ def run_command(
     runner: Runner,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
-) -> None:
+    today: Callable[[], date],
+) -> int:
     check_arguments(args)
     if args.command == "local-list":
         values = local_list(
@@ -1439,13 +1796,17 @@ def run_command(
         )
         # JSON is YAML with every string quoted, so no reader turns 1e3 or null into a value.
         print(json.dumps(values, indent=2))
-        return
+        return 0
     cluster = Cluster(args.context, args.kubeconfig, runner)
     if args.command == "keep-live-list":
         values = json_object(args.values.read_text(), str(args.values))
         values["previousImages"] = live_list(cluster, args.release)
         print(json.dumps(values, indent=2))
-        return
+        return 0
+    if args.command == "status":
+        report = policy_status(cluster, args.release, kind=args.kind, today=today())
+        print("\n".join(report.lines))
+        return report.code
     if args.command == "check-upgrade":
         lines = check_upgrade(cluster, load_documents(sys.stdin.read()), args.release)
     elif args.command == "wait-unused":
@@ -1471,6 +1832,7 @@ def run_command(
         )
         lines = proof.lines()
     print("\n".join(lines))
+    return 0
 
 
 def main(
@@ -1479,14 +1841,14 @@ def main(
     runner: Runner = run_tool,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    today: Callable[[], date] = utc_today,
 ) -> int:
     args = build_parser().parse_args(argv)
     try:
-        run_command(args, runner, clock, sleep)
+        return run_command(args, runner, clock, sleep, today)
     except (ImagePolicyError, OSError) as error:
         print(f"image-policy: {squeeze(str(error))}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

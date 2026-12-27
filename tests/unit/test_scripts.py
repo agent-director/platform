@@ -86,10 +86,6 @@ case "$command" in
           unknown) exit 47 ;;
         esac
         ;;
-      *' get events '*)
-        printf '%s\n' 'platform-unit FailedCreate replicaset/unit image not approved'
-        exit "${FAKE_EVENTS_STATUS:-0}"
-        ;;
       *' get configmap '*)
         if [[ "${FAIL_STAGE:-}" == ca ]]; then printf '%s' '{"data":{}}';
         elif [[ -n "${FAKE_SERVICE_CA:-}" && "$args" != *' kube-root-ca.crt '* ]]; then printf '%s' '{"data":{"service-ca.crt":"public-ca"}}';
@@ -274,6 +270,21 @@ sys.path.insert(0, str(Path(os.environ["FAKE_ROOT"]) / "tools/scripts"))
 import image_policy  # noqa: E402
 
 LIVE = Path(os.environ["FAKE_ROOT"]) / "live-policy.yaml"
+# One ReplicaSet whose pod the policy refused.
+DENIAL = image_policy.refusal_text("image-policy-approved-images", "0123456789ab", "refused.unit/x:1")
+REFUSED = {
+    "events": {"items": [{"message": DENIAL, "involvedObject": {"uid": "1"}}]},
+    image_policy.POD_OWNERS: {
+        "items": [
+            {
+                "kind": "ReplicaSet",
+                "metadata": {"name": "refused-unit", "namespace": "platform-unit", "uid": "1"},
+                "spec": {"replicas": 1},
+                "status": {},
+            }
+        ]
+    },
+}
 
 
 def stage_fails(stage: str) -> bool:
@@ -282,7 +293,11 @@ def stage_fails(stage: str) -> bool:
 
 def live_objects(argv, *, stdin, timeout):
     kind = argv[argv.index("get") + 1]
-    if kind.startswith("pods,"):
+    if kind == "events" and os.environ.get("FAKE_EVENTS_STATUS", "0") != "0":
+        return subprocess.CompletedProcess(argv, 1, "", "the fake events cannot be read")
+    if kind in REFUSED:
+        return subprocess.CompletedProcess(argv, 0, json.dumps(REFUSED[kind]), "")
+    if kind.startswith("pods"):
         return subprocess.CompletedProcess(argv, 0, '{"items": []}', "")
     documents = yaml.safe_load_all(LIVE.read_text()) if LIVE.exists() else ()
     found = [item for item in documents if item["kind"].lower() == kind]
@@ -984,8 +999,12 @@ def deploy_leftovers(harness: ScriptHarness) -> list[str]:
     )
 
 
-def event_reads(harness: ScriptHarness) -> list[str]:
-    return [command for command in harness.commands if " get events " in command]
+def status_reads(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if " tools/scripts/image_policy.py status " in command
+    ]
 
 
 def substrate_upgrades(harness: ScriptHarness) -> list[str]:
@@ -1366,7 +1385,7 @@ DEFAULT_SIGINT = (
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
+def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_status(
     harness: ScriptHarness, signum: signal.Signals
 ) -> None:
     seed_live_policy(harness, "1.0.0")
@@ -1396,7 +1415,7 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5)
-    assert event_reads(harness) == []
+    assert status_reads(harness) == []
     assert KEEPS_EARLIER in (harness.root / "stderr").read_text()
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
@@ -3090,7 +3109,7 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     ("stage", "status"),
     [("controller", 1), ("platform", 48), ("substrate", 52), ("image-policy-all", 1)],
 )
-def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
+def test_a_deploy_that_fails_after_the_first_wait_prints_the_status_of_the_policy(
     harness: ScriptHarness, stage: str, status: int, events_status: str
 ) -> None:
     harness.env.update(
@@ -3102,17 +3121,19 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == status
-    (read,) = event_reads(harness)
+    (read,) = status_reads(harness)
     assert read == (
-        "kubectl --context kind-owned-unit --request-timeout=15s get events"
-        " --all-namespaces --field-selector reason=FailedCreate"
+        "uv run --locked python tools/scripts/image_policy.py status --context kind-owned-unit"
+        f" --kubeconfig {harness.root}/.cache/clusters/owned-unit/kubeconfig"
+        " --release image-policy --kind"
     )
-    explanation, event = (
-        line for line in result.stderr.splitlines() if "FailedCreate" in line
-    )
-    assert "FailedCreate events of all namespaces" in explanation
-    assert event.endswith("image not approved")
-    assert "FailedCreate" not in result.stdout
+    explanation = result.stderr.index("The status of the image policy follows")
+    assert explanation < result.stderr.index("approved-images: enforcing [Audit, Deny]")
+    refused = "ReplicaSet refused-unit in namespace platform-unit lacks 1 pods"
+    unread = "refused pods were not looked up"
+    assert (refused in result.stderr) == (events_status == "0")
+    assert (unread in result.stderr) == (events_status == "1")
+    assert "enforcing [" not in result.stdout
     if stage == "platform":
         # The catch-up comes after it.
         (catch_up,) = substrate_upgrades(harness)
@@ -3120,8 +3141,8 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     assert deploy_leftovers(harness) == []
 
 
-def test_a_successful_deploy_reads_no_events(deployed: Deployed) -> None:
-    assert event_reads(deployed.harness) == []
+def test_a_successful_deploy_reads_no_status(deployed: Deployed) -> None:
+    assert status_reads(deployed.harness) == []
 
 
 def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
@@ -3134,7 +3155,7 @@ def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
     assert result.returncode == 56
     assert started_workloads(harness) == []
     assert not policy_lines(harness, POLICY_WAIT)
-    assert event_reads(harness) == []
+    assert status_reads(harness) == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 

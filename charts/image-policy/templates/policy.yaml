@@ -4,6 +4,7 @@
 {{- range $approved -}}
 {{- $quoted = append $quoted (squote .) -}}
 {{- end -}}
+{{- $current := include "image-policy.currentImages" . | fromJsonArray -}}
 {{- $name := include "image-policy.policyName" . -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -15,6 +16,8 @@ metadata:
     agent-director.io/image-policy-reason: {{ .Values.enforcement.reason | quote }}
     agent-director.io/image-policy-allows-tags: {{ .Values.allowTagReferences | quote }}
     agent-director.io/image-policy-includes-test-images: {{ .Values.includeTestImages | quote }}
+    agent-director.io/image-policy-emergency-images: {{ .Values.emergencyImages | toJson | quote }}
+    agent-director.io/image-policy-previous-images: {{ sub (len $approved) (len $current) | quote }}
 spec:
   failurePolicy: Fail
   matchConstraints:

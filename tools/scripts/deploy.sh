@@ -73,21 +73,21 @@ cleanup_private_values() {
     trap 'remove_private_files; exit 130' INT
     trap 'remove_private_files; exit 143' TERM
     # A failed platform release may already have moved RustFS to TLS, which breaks substrate snapshots until the
-    # substrate release follows. Catch up before the files are removed; never on an interrupt. The events come first,
-    # so that they show what made the deploy fail.
+    # substrate release follows. Catch up before the files are removed; never on an interrupt. The status comes
+    # first, so that it shows what made the deploy fail.
     if [[ "$status" -ne 130 && "$status" -ne 143 ]]; then
-        if [[ "$status" -ne 0 ]]; then print_refused_pods || true; fi
+        if [[ "$status" -ne 0 ]]; then print_image_policy_status || true; fi
         catch_up_substrate || true
     fi
     if [[ "$status" -ne 0 && -n "$IMAGE_POLICY_NOTE" ]]; then printf '%s\n' "$IMAGE_POLICY_NOTE" >&2; fi
     remove_private_files
     exit "$status"
 }
-# A pod that the policy refuses never exists, so only an event of its controller shows the refusal.
-print_refused_pods() {
+# A pod that the policy refuses never exists, so no list of pods shows the refusal. The status names what waits for one.
+print_image_policy_status() {
     [[ "$IMAGE_POLICY_PROVEN" == true ]] || return 0
-    printf '%s\n' 'FailedCreate events of all namespaces follow; a pod that the image policy refused shows up only here.' >&2
-    kube get events --all-namespaces --field-selector reason=FailedCreate >&2
+    printf '%s\n' 'The status of the image policy follows; a pod that the policy refused shows up only here.' >&2
+    image_policy_on_cluster status --kind >&2
 }
 trap cleanup_private_values EXIT
 trap 'exit 130' INT

@@ -200,11 +200,12 @@ print_deploy_command() {
 }
 
 # A running platform has a policy that may not list the worker image. Ask the API server,
-# with a dry run, so that the answer is the policy's own. The pod has the security settings of
-# the worker, so that Pod Security has nothing to refuse.
+# with a dry run, so that the answer is the policy's own. The pod has the security settings and
+# the resources of the worker, so that another rule of the namespace refuses it only when it
+# would refuse the worker too.
 check_worker_admitted() {
     local answer pod
-    pod=$(printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s-admission"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"worker","image":"%s","resources":{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"10m","memory":"16Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
+    pod=$(printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s-admission"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"worker","image":"%s","resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"512Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
         "$WORKER" "$NEXUS_IMAGE")
     if answer=$("${KC[@]}" --request-timeout=20s -n "$NAMESPACE" create --dry-run=server -f - -o name \
         <<< "$pod" 2>&1); then
