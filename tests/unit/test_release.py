@@ -4026,7 +4026,8 @@ SIGNER = "agent-director/platform/.github/workflows/_build-scan-push.yml"
 SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
     "no fixable CRITICAL OS finding, "
-    "no HIGH or CRITICAL secret finding in text files, AWS sample keys excepted"
+    "no HIGH or CRITICAL secret finding in UTF-8 text files "
+    "outside base image layers, AWS sample keys excepted"
 )
 SCAN_STARTED = "2026-12-20T01:00:00Z"
 SCAN_FINISHED = "2026-12-20T01:02:00Z"

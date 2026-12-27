@@ -15,7 +15,7 @@ MISE="${MISE:-mise}"
 run() { "$MISE" exec -- "$@"; }
 
 # The gates in scan_image, as the scan evidence states them.
-SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in text files, AWS sample keys excepted"
+SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files outside base image layers, AWS sample keys excepted"
 SECRET_CONFIG="trivy-image-secrets.yaml"
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
@@ -53,37 +53,26 @@ link_shared_database() {
     exec 9>&-
 }
 
-evidence_error() {
+scan_error() {
     printf 'ERROR: %s\n' "$1" >&2
     exit 1
 }
 
-# Refuses, before anything is scanned, a request for evidence that cannot be met.
-# Arguments: the image reference, then the extra Trivy flags.
-# Sets evidence_dir, and cache_flags (the only flags `trivy version` takes).
-check_evidence_request() {
-    local LC_ALL=C image_ref="$1" name entries
-    local digest_ref='^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
-    local commit='^[0-9a-f]{40}$'
-    shift
-    evidence_dir="$SCAN_EVIDENCE_DIR"
-    while [[ "$evidence_dir" == */ ]]; do
-        evidence_dir="${evidence_dir%/}"
-    done
-    [[ -n "$evidence_dir" ]] || evidence_error "SCAN_EVIDENCE_DIR must name a directory"
-    [[ "$image_ref" =~ $digest_ref ]] || evidence_error "scan evidence needs IMAGE_REF=<registry>/<name>@sha256:<digest>"
-    [[ "${SCAN_EVIDENCE_COMMIT:-}" =~ $commit ]] || evidence_error "SCAN_EVIDENCE_COMMIT must be a full commit id"
-
-    # Other settings could change the findings without the evidence saying so.
+# Refuses settings that could change the findings without the result saying so.
+# Arguments: the extra Trivy flags. Sets cache_flags (the only flags `trivy version` takes).
+check_scan_settings() {
+    local LC_ALL=C name
+    # Trivy ignores a missing file and goes back to its defaults, which leave out many paths.
+    [[ -f "$SECRET_CONFIG" ]] || scan_error "$SECRET_CONFIG is missing"
     for name in $(compgen -e TRIVY_ || true); do
         case "$name" in
             TRIVY_IMAGE_FLAGS | TRIVY_CACHE_DIR) ;;
-            *) evidence_error "scan evidence does not support the exported variable $name" ;;
+            *) scan_error "an image scan does not support the exported variable $name" ;;
         esac
     done
     # Trivy loads these from the working directory without a flag.
     for name in .trivyignore trivy-secret.yaml; do
-        [[ ! -e "$name" && ! -L "$name" ]] || evidence_error "scan evidence does not support the file $name"
+        [[ ! -e "$name" && ! -L "$name" ]] || scan_error "an image scan does not support the file $name"
     done
     cache_flags=()
     while [[ $# -gt 0 ]]; do
@@ -91,21 +80,62 @@ check_evidence_request() {
             --skip-db-update | --skip-java-db-update) ;;
             --cache-dir=?*) cache_flags=("$1") ;;
             --cache-dir)
-                [[ $# -gt 1 ]] || evidence_error "--cache-dir needs a value"
+                [[ $# -gt 1 ]] || scan_error "--cache-dir needs a value"
                 cache_flags=("$1" "$2")
                 shift
                 ;;
-            *) evidence_error "scan evidence does not support the Trivy flag ${1%%=*}" ;;
+            *) scan_error "an image scan does not support the Trivy flag ${1%%=*}" ;;
         esac
         shift
     done
+}
+
+# Refuses, before anything is scanned, a request for evidence that cannot be met.
+# Argument: the image reference. Sets evidence_dir.
+check_evidence_request() {
+    local LC_ALL=C image_ref="$1" entries
+    local digest_ref='^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
+    local commit='^[0-9a-f]{40}$'
+    evidence_dir="$SCAN_EVIDENCE_DIR"
+    while [[ "$evidence_dir" == */ ]]; do
+        evidence_dir="${evidence_dir%/}"
+    done
+    [[ -n "$evidence_dir" ]] || scan_error "SCAN_EVIDENCE_DIR must name a directory"
+    [[ "$image_ref" =~ $digest_ref ]] || scan_error "scan evidence needs IMAGE_REF=<registry>/<name>@sha256:<digest>"
+    [[ "${SCAN_EVIDENCE_COMMIT:-}" =~ $commit ]] || scan_error "SCAN_EVIDENCE_COMMIT must be a full commit id"
 
     if [[ -L "$evidence_dir" || ( -e "$evidence_dir" && ! -d "$evidence_dir" ) ]]; then
-        evidence_error "SCAN_EVIDENCE_DIR is not a directory: $evidence_dir"
+        scan_error "SCAN_EVIDENCE_DIR is not a directory: $evidence_dir"
     fi
     mkdir -p -- "$evidence_dir"
     entries="$(ls -A -- "$evidence_dir")"
-    [[ -z "$entries" ]] || evidence_error "SCAN_EVIDENCE_DIR is not empty: $evidence_dir"
+    [[ -z "$entries" ]] || scan_error "SCAN_EVIDENCE_DIR is not empty: $evidence_dir"
+}
+
+# Trivy scans one platform of a multi-platform digest, and the evidence speaks for the digest.
+# BuildKit adds an attestation entry of an unknown platform, which nothing can run.
+check_single_platform() {
+    local manifest
+    manifest="$(run crane manifest "$1")"
+    run jq -e '
+        if has("manifests") then
+          [.manifests[] | select(
+            (.platform.os == "unknown" and .platform.architecture == "unknown"
+             and .annotations["vnd.docker.reference.type"] == "attestation-manifest") | not)]
+          | length == 1 and (.[0].mediaType | test("image\\.manifest|distribution\\.manifest\\.v2"))
+        else has("config") end' > /dev/null <<< "$manifest" ||
+        scan_error "scan evidence needs a digest with exactly one platform"
+}
+
+# Trivy only logs a package list that it cannot read, and reports no finding for it.
+check_scan_log() {
+    local tab=$'\t' trouble
+    trouble="$(grep -E "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
+        grep -vF "${tab}Using severities from other vendors" || true)"
+    [[ -z "$trouble" ]] || {
+        printf '%s\n' "$trouble" >&2
+        scan_error "Trivy could not read everything in the image, see the lines above"
+    }
 }
 
 # The evidence directory while write_evidence is at work, otherwise empty.
@@ -162,7 +192,7 @@ write_evidence() {
           } end' > "$evidence_dir/.scan.partial"
 
     # --scanners replaces the list in trivy.yaml, which includes misconfiguration checks.
-    run trivy image --config trivy.yaml "$@" --scanners vuln \
+    run trivy image --config trivy.yaml "$@" --cache-backend memory --scanners vuln \
         --format spdx-json --exit-code 0 --output "$evidence_dir/.sbom.partial" "$image_ref"
 
     mv -f -- "$evidence_dir/.sbom.partial" "$evidence_dir/sbom.spdx.json"
@@ -179,21 +209,18 @@ scan_image() {
         exit 1
     }
 
-    # Trivy ignores a missing file and goes back to its defaults, which leave out many paths.
-    [[ -f "$SECRET_CONFIG" ]] || {
-        printf 'ERROR: %s is missing\n' "$SECRET_CONFIG" >&2
-        exit 1
-    }
-
     local extra_flags=()
     if [[ -n "${TRIVY_IMAGE_FLAGS:-}" ]]; then
         read -r -a extra_flags <<< "$TRIVY_IMAGE_FLAGS"
     fi
 
+    check_scan_settings ${extra_flags[@]+"${extra_flags[@]}"}
+
     local evidence=0 started="" finished=""
     if [[ -n "${SCAN_EVIDENCE_DIR+set}" ]]; then
         evidence=1
-        check_evidence_request "$image_ref" ${extra_flags[@]+"${extra_flags[@]}"}
+        check_evidence_request "$image_ref"
+        check_single_platform "$image_ref"
         started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
 
@@ -201,11 +228,15 @@ scan_image() {
     [[ " ${TRIVY_IMAGE_FLAGS:-}" == *" --cache-dir"* ]] || link_shared_database
 
     mkdir -p .cache/trivy/reports
-    local full_report lib_report os_report
+    local full_report lib_report os_report secret_rules scan_log scan_status=0
     full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
     lib_report="$(mktemp .cache/trivy/reports/lib.XXXXXXXX.json)"
     os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX.json)"
-    trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report'" EXIT
+    secret_rules="$(mktemp .cache/trivy/reports/secrets.XXXXXXXX)"
+    scan_log="$(mktemp .cache/trivy/reports/log.XXXXXXXX)"
+    trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report' '$secret_rules' '$scan_log'" EXIT
+    # Trivy skips a root file of the image that has the name of the rules file, so the name is random.
+    cp -- "$SECRET_CONFIG" "$secret_rules"
 
     if [[ -n "$database_lock" ]]; then
         lock_database LOCK_SH
@@ -216,9 +247,15 @@ scan_image() {
             exit 1
         }
     fi
-    run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --scanners vuln,secret \
-        --secret-config "$SECRET_CONFIG" --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
-        --format json --output "$full_report" "$image_ref"
+    # The layer cache on disk would reuse a layer that was a base layer, and so not searched for
+    # secrets, in another image.
+    run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --debug --cache-backend memory \
+        --scanners vuln,secret --secret-config "$secret_rules" --pkg-types os,library \
+        --severity HIGH,CRITICAL --exit-code 0 --format json --output "$full_report" "$image_ref" \
+        2> "$scan_log" || scan_status=$?
+    grep -v $'\tDEBUG\t' "$scan_log" >&2 || true
+    [[ "$scan_status" -eq 0 ]] || exit "$scan_status"
+    check_scan_log "$scan_log"
 
     run jq 'if .Results then .Results |= map(select(.Class != "os-pkgs")) else . end' "$full_report" > "$lib_report"
     run jq 'if .Results then .Results |= map(select(.Class == "os-pkgs")) else . end' "$full_report" > "$os_report"
@@ -270,6 +307,7 @@ scan_local() {
         printf 'ERROR: scan-local writes no scan evidence; unset SCAN_EVIDENCE_DIR\n' >&2
         exit 2
     fi
+    check_scan_settings
     local selection="${IMAGE:-${1:-affected}}"
     local diff_files=""
     if [[ "$selection" == "affected" ]]; then

@@ -3,6 +3,7 @@
 import fnmatch
 import functools
 import hashlib
+import io
 import json
 import os
 import re
@@ -2401,6 +2402,9 @@ case "$cmd" in
   docker)
     exit 0
     ;;
+  crane)
+    printf '%s\n' "$FAKE_MANIFEST"
+    ;;
   trivy)
     subcmd="$1"
     shift
@@ -2454,8 +2458,9 @@ case "$cmd" in
         fi
         exit "${FAKE_SBOM_EXIT:-0}"
       fi
+      printf '%b' "${FAKE_TRIVY_LOG:-}" >&2
       cp "$FAKE_TRIVY_REPORT" "$out"
-      exit 0
+      exit "${FAKE_SCAN_EXIT:-0}"
     elif [[ "$subcmd" == convert ]]; then
       exit_code=0
       severities=""
@@ -2616,7 +2621,8 @@ _SCAN_VERSION = json.dumps(
 )
 _SCAN_POLICY = (
     "no fixable HIGH or CRITICAL library finding, "
-    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in text files, "
+    "no fixable CRITICAL OS finding, no HIGH or CRITICAL secret finding in UTF-8 text files "
+    "outside base image layers, "
     "AWS sample keys excepted"
 )
 _SCAN_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -2698,6 +2704,7 @@ def _run_scan(
         FAKE_TRIVY_VERSION=_SCAN_VERSION,
         FAKE_DB_METADATA='{"DownloadedAt": "2026-12-22T07:00:00Z"}',
         FAKE_LOCK_PROBE=FAKE_LOCK_PROBE,
+        FAKE_MANIFEST='{"config": {}}',
         FAKE_REPO_ROOT=str(repo),
         REAL_JQ=_tool_binary("jq"),
         REAL_PYTHON=sys.executable,
@@ -2763,7 +2770,7 @@ def _run_scan(
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
         # a jq program spans several lines; only a command starts a new entry
-        if re.match(r"(trivy|jq|uv|docker) ", line) or not commands:
+        if re.match(r"(trivy|jq|uv|docker|crane) ", line) or not commands:
             commands.append(line)
         else:
             commands[-1] += "\n" + line
@@ -2774,7 +2781,7 @@ def _run_scan(
 
 def _scan_commands(run: _ScanRun, evidence: str | None = None) -> list[str]:
     """The logged commands, without the random names of the temporary reports."""
-    lines = [re.sub(r"\.[A-Za-z0-9]{8}\.json", ".TMP.json", line) for line in run.log]
+    lines = [re.sub(r"\.[A-Za-z0-9]{8}(\.json| )", r".TMP\1", line) for line in run.log]
     return [
         line.replace(evidence, "<evidence>") if evidence else line for line in lines
     ]
@@ -2786,8 +2793,9 @@ def _gate_commands(ref: str = _SCAN_REF, flags: str = "") -> list[str]:
     jq = 'if .Results then .Results |= map(select(.Class {} "os-pkgs")) else . end'
     convert = "trivy convert --config trivy.yaml --scanners {} --format table"
     image = (
-        f"trivy image --config trivy.yaml{extra} --scanners vuln,secret "
-        "--secret-config trivy-image-secrets.yaml --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
+        f"trivy image --config trivy.yaml{extra} --debug --cache-backend memory "
+        f"--scanners vuln,secret --secret-config {reports}/secrets.TMP "
+        "--pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
         f"--format json --output {reports}/full.TMP.json {ref}"
     )
     lib_gate = (
@@ -2855,13 +2863,15 @@ def test_scan_image_writes_the_sbom_and_scan_result_through_make(
     assert run.reports == []
 
     commands = _scan_commands(run, evidence)
-    assert commands[:6] == _gate_commands(flags=flags)
-    assert len(commands) == 9
-    assert commands[6] == "trivy version --format json --cache-dir cache"
-    assert commands[7].startswith("jq -n ")
-    assert commands[8] == (
+    assert commands[0] == f"crane manifest {_SCAN_REF}"
+    assert commands[1].startswith("jq -e ")
+    assert commands[2:8] == _gate_commands(flags=flags)
+    assert len(commands) == 11
+    assert commands[8] == "trivy version --format json --cache-dir cache"
+    assert commands[9].startswith("jq -n ")
+    assert commands[10] == (
         "trivy image --config trivy.yaml --cache-dir cache --skip-db-update "
-        "--skip-java-db-update --scanners vuln --format spdx-json --exit-code 0 "
+        "--skip-java-db-update --cache-backend memory --scanners vuln --format spdx-json --exit-code 0 "
         f"--output <evidence>/.sbom.partial {_SCAN_REF}"
     )
     assert json.loads((directory / "sbom.spdx.json").read_text())["spdxVersion"]
@@ -3028,15 +3038,6 @@ def test_scan_image_evidence_is_not_left_behind_when_the_script_is_terminated(
         pytest.param("symlink", {}, id="directory-is-a-symlink"),
         pytest.param("symlink/", {}, id="directory-is-a-symlink-with-slash"),
         pytest.param("dotfile", {}, id="directory-holds-a-dotfile"),
-        pytest.param("missing", {"flags": "--ignorefile=x"}, id="flag-ignorefile"),
-        pytest.param("missing", {"flags": "--cache-dir"}, id="flag-without-value"),
-        pytest.param(
-            "missing",
-            {"env": {"TRIVY_IGNOREFILE": "sentinel-ignore-value"}},
-            id="exported-ignorefile",
-        ),
-        pytest.param("missing", {"root_file": ".trivyignore"}, id="ignore-file"),
-        pytest.param("missing", {"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )
 def test_scan_image_refuses_a_request_evidence_cannot_meet(
@@ -3053,7 +3054,289 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
     assert run.proc.returncode != 0
     assert "ERROR" in run.proc.stderr
     assert run.log == []
-    assert "sentinel-ignore-value" not in run.proc.stdout + run.proc.stderr
+
+
+@pytest.mark.parametrize("evidence", [True, False], ids=["evidence", "gate-only"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"flags": "--ignorefile=x"}, id="flag-ignorefile"),
+        pytest.param({"flags": "--skip-dirs app"}, id="flag-skip-dirs"),
+        pytest.param({"flags": "--cache-dir"}, id="flag-without-value"),
+        pytest.param(
+            {"env": {"TRIVY_IGNOREFILE": "sentinel-value"}}, id="exported-ignorefile"
+        ),
+        pytest.param(
+            {"env": {"TRIVY_SKIP_DIRS": "sentinel-value"}}, id="exported-skip-dirs"
+        ),
+        pytest.param({"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param({"root_file": "trivy-secret.yaml"}, id="secret-config"),
+    ],
+)
+def test_every_image_scan_refuses_settings_that_hide_findings(
+    tmp_path: Path, change: dict[str, Any], evidence: bool
+) -> None:
+    directory = _lay_out(tmp_path, "missing") if evidence else None
+    run = _run_scan(tmp_path, evidence=directory, **change)
+    assert run.proc.returncode != 0
+    assert "ERROR" in run.proc.stderr
+    assert run.log == []
+    assert "sentinel-value" not in run.proc.stdout + run.proc.stderr
+
+
+def test_scan_local_refuses_exported_settings_before_it_builds(tmp_path: Path) -> None:
+    run = _run_scan(tmp_path, command="scan-local", env={"TRIVY_SKIP_DIRS": "app"})
+    assert run.proc.returncode != 0
+    assert "exported variable TRIVY_SKIP_DIRS" in run.proc.stderr
+    assert run.log == []
+
+
+_OCI = "application/vnd.oci.image"
+_AMD64 = {
+    "mediaType": f"{_OCI}.manifest.v1+json",
+    "platform": {"os": "linux", "architecture": "amd64"},
+}
+_ARM64 = {**_AMD64, "platform": {"os": "linux", "architecture": "arm64"}}
+_UNKNOWN = {**_AMD64, "platform": {"os": "unknown", "architecture": "unknown"}}
+_ATTESTATION = {
+    **_UNKNOWN,
+    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+}
+
+
+@pytest.mark.parametrize(
+    ("manifest", "accepted"),
+    [
+        pytest.param({"config": {}, "layers": []}, True, id="plain-image"),
+        pytest.param({"manifests": [_AMD64, _ATTESTATION]}, True, id="attested"),
+        pytest.param({"manifests": [_AMD64, _ARM64]}, False, id="two-platforms"),
+        pytest.param({"manifests": [_AMD64, _UNKNOWN]}, False, id="unknown-entry"),
+        pytest.param(
+            {
+                "manifests": [
+                    _AMD64,
+                    {**_ARM64, "annotations": _ATTESTATION["annotations"]},
+                ]
+            },
+            False,
+            id="platform-marked-as-attestation",
+        ),
+        pytest.param(
+            {"manifests": [{**_AMD64, "mediaType": f"{_OCI}.index.v1+json"}]},
+            False,
+            id="nested-index",
+        ),
+        pytest.param({"manifests": [_ATTESTATION]}, False, id="no-image"),
+        pytest.param({}, False, id="neither-image-nor-index"),
+    ],
+)
+def test_scan_evidence_needs_a_digest_with_one_platform(
+    tmp_path: Path, manifest: dict[str, Any], accepted: bool
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    run = _run_scan(
+        tmp_path, evidence=evidence, env={"FAKE_MANIFEST": json.dumps(manifest)}
+    )
+    scanned = [c for c in run.log if c.startswith("trivy")]
+    if accepted:
+        assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+        assert scanned
+    else:
+        assert run.proc.returncode != 0
+        assert "exactly one platform" in run.proc.stderr
+        assert not scanned
+        assert os.listdir(evidence) == []
+
+
+@pytest.mark.parametrize(
+    ("line", "accepted"),
+    [
+        ("INFO\tDetected OS\tfamily=debian", True),
+        ("DEBUG\t[dpkg] Unable to parse the available file\terr=x", True),
+        ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
+        ("WARN\tUnsupported os\tfamily=none", False),
+        ("WARN\tVersion matching error\terr=x", False),
+        ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
+        ("DEBUG\tWalk error\tfile_path=x", False),
+    ],
+)
+def test_scan_image_refuses_a_scan_that_logs_trouble(
+    tmp_path: Path, line: str, accepted: bool
+) -> None:
+    evidence = _lay_out(tmp_path, "missing")
+    log = f"2026-12-26T00:00:00Z\t{line}\n"
+    run = _run_scan(tmp_path, evidence=evidence, env={"FAKE_TRIVY_LOG": log})
+    assert (run.proc.returncode == 0) is accepted, run.proc.stderr
+    assert bool(os.listdir(evidence)) is accepted
+    # Trouble is shown even where Trivy itself logs it only for debugging.
+    assert (line in run.proc.stderr) is not (accepted and line.startswith("DEBUG"))
+    assert run.reports == []
+
+
+def test_scan_image_fails_when_trivy_fails(tmp_path: Path) -> None:
+    log = "2026-12-26T00:00:00Z\tFATAL\tFatal error\n"
+    run = _run_scan(tmp_path, env={"FAKE_SCAN_EXIT": "1", "FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Fatal error" in run.proc.stderr
+    assert not [c for c in run.log if c.startswith("trivy convert")]
+
+
+def _tar(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _image_archive(path: Path, layers: list[dict[str, bytes]], base: bool) -> None:
+    """Write a `docker save` archive; `base` puts a CMD after the first layer."""
+    tars = {hashlib.sha256(tar).hexdigest(): tar for tar in map(_tar, layers)}
+    history: list[dict[str, Any]] = [{"created_by": "COPY"} for _ in tars]
+    if base:
+        history.insert(1, {"created_by": 'CMD ["sh"]', "empty_layer": True})
+    config: dict[str, Any] = {
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [f"sha256:{name}" for name in tars]},
+        "history": history,
+    }
+    manifest = [{"Config": "config.json", "Layers": [f"{name}.tar" for name in tars]}]
+    files = {f"{name}.tar": tar for name, tar in tars.items()}
+    files["config.json"] = json.dumps(config).encode()
+    files["manifest.json"] = json.dumps(manifest).encode()
+    path.write_bytes(_tar(files))
+
+
+# Runs the real Trivy on $ARCHIVE. The license scanner stands in for the vulnerability
+# scanner: it reads the same package lists and needs no database.
+_ARCHIVE_MISE = r"""#!/bin/bash
+set -euo pipefail
+shift 2
+cmd="$1"
+shift
+[[ "$cmd" == trivy ]] || exec "$REAL_JQ" "$@"
+if [[ "$1" == image ]]; then
+  args=("${@:1:$#-1}")
+  exec "$REAL_TRIVY" "${args[@]/#vuln,secret/secret,license}" --input "$ARCHIVE"
+fi
+exec "$REAL_TRIVY" "$@"
+"""
+
+
+def _scan_archive(
+    tmp_path: Path, name: str, layers: list[dict[str, bytes]], base: bool = False
+) -> subprocess.CompletedProcess[str]:
+    repo = tmp_path / "repo"
+    (repo / "tools/scripts").mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/scan-images.sh",
+    ):
+        shutil.copy2(ROOT / rel, repo / rel)
+    mise = tmp_path / "mise"
+    mise.write_text(_ARCHIVE_MISE, encoding="utf-8")
+    mise.chmod(0o755)
+    archive = tmp_path / f"{name}.tar"
+    _image_archive(archive, layers, base)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_"))
+    }
+    env.update(
+        MISE=str(mise),
+        ARCHIVE=str(archive),
+        IMAGE_REF="archive",
+        REAL_JQ=_tool_binary("jq"),
+        REAL_TRIVY=_tool_binary("trivy"),
+        TRIVY_IMAGE_FLAGS=f"--cache-dir {tmp_path / 'cache'}",
+    )
+    return subprocess.run(
+        [str(repo / "tools/scripts/scan-images.sh"), "scan-image"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+_DEBIAN = {"etc/debian_version": b"13.0\n"}
+_DPKG = (
+    b"Package: zlib1g\nStatus: install ok installed\nArchitecture: amd64\n"
+    b"Version: 1:1.3-1\nDescription: x\n\n"
+)
+_DIST_INFO = "app/lib/python3.14/site-packages/x-1.0.dist-info/METADATA"
+
+
+@pytest.mark.parametrize(
+    ("files", "accepted"),
+    [
+        pytest.param({**_DEBIAN, "var/lib/dpkg/status": _DPKG}, True, id="readable"),
+        pytest.param(
+            {**_DEBIAN, "var/lib/dpkg/status": b"no colon\n" * 9}, False, id="garbage"
+        ),
+        pytest.param(
+            {
+                **_DEBIAN,
+                "var/lib/dpkg/status": _DPKG + _DPKG.replace(b"1:1.3-1", b"@@"),
+            },
+            False,
+            id="one-bad-version",
+        ),
+        pytest.param(
+            {
+                **_DEBIAN,
+                "var/lib/dpkg/status": b"Package: "
+                + b"x" * 5_000_000
+                + b"\n\n"
+                + _DPKG,
+            },
+            False,
+            id="line-too-long",
+        ),
+        pytest.param(_DEBIAN, False, id="no-package-list"),
+        pytest.param({_DIST_INFO: b"garbage\n"}, False, id="python-metadata"),
+        pytest.param(
+            {"app/node_modules/x/package.json": b"{broken"}, False, id="node-package"
+        ),
+    ],
+)
+def test_scan_image_refuses_package_lists_that_trivy_cannot_read(
+    tmp_path: Path, files: dict[str, bytes], accepted: bool
+) -> None:
+    proc = _scan_archive(tmp_path, "image", [files])
+    assert (proc.returncode == 0) is accepted, proc.stdout + proc.stderr
+    assert ("could not read everything" in proc.stderr) is not accepted
+
+
+def test_scan_image_does_not_reuse_a_layer_that_was_a_base_layer(
+    tmp_path: Path,
+) -> None:
+    """The policy text excludes base layers, but only of the image that is scanned."""
+    layers = [
+        {"app/a.py": b'key = "ghp_' + b"a1B2" * 9 + b'"\n'},
+        {"app/b.py": b"print('hello')\n"},
+    ]
+    as_base = _scan_archive(tmp_path, "with-base", layers, base=True)
+    assert as_base.returncode == 0, as_base.stdout + as_base.stderr
+    alone = _scan_archive(tmp_path, "without-base", layers)
+    assert alone.returncode != 0
+    assert "app/a.py" in alone.stdout
+
+
+def test_scan_image_searches_a_root_file_named_like_the_secret_rules(
+    tmp_path: Path,
+) -> None:
+    secret = b'key = "ghp_' + b"a1B2" * 9 + b'"\n'
+    proc = _scan_archive(tmp_path, "image", [{"trivy-image-secrets.yaml": secret}])
+    assert proc.returncode != 0
+    assert "trivy-image-secrets.yaml" in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -3124,8 +3407,8 @@ def test_scan_image_policy_text_states_the_gates() -> None:
     expected = (
         f"no {fixable}{either(library)} library finding, "
         f"no {fixable}{either(option(blocking['os'], 'severity'))} OS finding, "
-        f"no {either(','.join(secrets))} secret finding in text files, "
-        "AWS sample keys excepted"
+        f"no {either(','.join(secrets))} secret finding in UTF-8 text files "
+        "outside base image layers, AWS sample keys excepted"
     )
     (policy,) = re.findall(r'^SCAN_POLICY="([^"]+)"$', script, re.MULTILINE)
     assert policy == expected
