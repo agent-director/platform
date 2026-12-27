@@ -323,9 +323,9 @@ def test_credential_shaped_text_is_refused_only_where_the_write_path_scans(
     )
     assert (
         with_(
-            "integrations", 1, lambda r: r["transport"].update(command=["run", token])
+            "integrations", 2, lambda r: r["transport"].update(command=["run", token])
         )
-        == f"integrations[1]: {refused}"
+        == f"integrations[2]: {refused}"
     )
     assert (
         with_("agents", 0, lambda r: r.update(default_tool_scope={"tools": [token]}))
@@ -1234,7 +1234,7 @@ def test_a_credentials_row_is_a_credential_grant(exported: Any, tmp_path: Path) 
 
     bundle, signer, target = _renamed(exported, tmp_path, "credentials", rename)
     report = _dry(target, bundle, signer, merge=True)
-    assert _grant_scopes(report) == ["credential"] * 3
+    assert _grant_scopes(report) == ["credential"] * 5
     assert {entry["used_by"] for entry in report.role_grants} == {None}
     _refused_then_nothing_written(target, bundle, signer, "credentials", merge=True)
 
@@ -1484,8 +1484,8 @@ def test_a_credentials_only_bundle_merges_into_a_populated_target(
         trusted_keys=signer.trusted,
     )
     assert report.applied is True
-    assert {kind: n for kind, n in report.counts.items() if n} == {"credentials": 3}
-    assert _count(target.owner, "SELECT count(*) FROM credentials") == before + 3
+    assert {kind: n for kind, n in report.counts.items() if n} == {"credentials": 5}
+    assert _count(target.owner, "SELECT count(*) FROM credentials") == before + 5
 
 
 def test_a_merge_bundle_for_an_existing_user_needs_the_flag_only_when_it_grants(

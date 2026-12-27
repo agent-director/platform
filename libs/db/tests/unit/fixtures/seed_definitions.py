@@ -9,6 +9,10 @@ byte-identical export proves the exporter does not depend on it.
 The text values are written to be hard on a YAML emitter: multi-line bodies,
 unicode, strings that YAML 1.1 reads as booleans or numbers, trailing spaces,
 carriage returns and U+2028.
+
+Each column has a value in at least one row, and each allowed value is used
+(``test_seed_coverage.py``). The archived project ``omega`` holds the values that the
+other projects have no use for.
 """
 
 import hashlib
@@ -73,6 +77,16 @@ class SeedInfo:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _seeded(key: str) -> dict[str, str]:
+    """The columns of a definition that the platform ships."""
+    return {
+        "description": f"Shipped as {key}.\n",
+        "seed_key": f"seed/{key}",
+        "seed_version": "1",
+        "seed_content_hash": _sha(key),
+    }
 
 
 def _shuffled(order: random.Random, items: list[Any]) -> list[Any]:
@@ -151,6 +165,12 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     surface="break_glass",
                     external_id="glass-1",
                 ),
+                UserIdentity(
+                    owner_id=owner,
+                    user_id=users["glass"].id,
+                    surface="acp",
+                    external_id="glass-editor",
+                ),
             ]
         )
 
@@ -165,8 +185,26 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     {"command": "make lint"},
                 ],
             ),
-            "beta": Project(owner_id=owner, slug="beta", name="Beta"),
-            "gamma": Project(owner_id=users["bob"].id, slug="gamma", name="Gamma"),
+            "beta": Project(
+                owner_id=owner,
+                slug="beta",
+                name="Beta",
+                default_workflow_profile="outline",
+            ),
+            "gamma": Project(
+                owner_id=users["bob"].id,
+                slug="gamma",
+                name="Gamma",
+                default_workflow_profile="oneshot",
+            ),
+            "omega": Project(
+                owner_id=owner,
+                slug="omega",
+                name="Omega",
+                default_workflow_profile="freeform",
+                state="archived",
+                archived_at=now - timedelta(days=2),
+            ),
         }
         add(list(projects.values()))
         named(projects, info.projects)
@@ -220,6 +258,14 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 default_branch="main",
                 position=0,
             ),
+            "attic": RepoBinding(
+                owner_id=owner,
+                project_id=projects["omega"].id,
+                slug="attic",
+                clone_url="https://github.com/example/attic.git",
+                default_branch="main",
+                position=0,
+            ),
         }
         add(list(repos.values()))
 
@@ -242,6 +288,15 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 name="Local tool",
                 kind="sandbox_mcp",
                 transport={"kind": "stdio", "command": ["python", "-m", "tool", "on"]},
+            ),
+            "shared-tool": Integration(
+                owner_id=owner,
+                slug="shared-tool",
+                name="Shared tool",
+                kind="platform_mcp",
+                is_global=True,
+                transport={"kind": "http", "url": "https://mcp.example.com/shared"},
+                **_seeded("shared-tool"),
             ),
         }
         add(list(integrations.values()))
@@ -269,6 +324,19 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 scope="global",
                 credential_type="generic",
             ),
+            "deploy-key": Credential(
+                owner_id=owner,
+                slug="deploy-key",
+                scope="global",
+                credential_type="ssh_key",
+                revoked_at=now - timedelta(days=1),
+            ),
+            "login-client": Credential(
+                owner_id=owner,
+                slug="login-client",
+                scope="global",
+                credential_type="oauth_client",
+            ),
         }
         add(list(credentials.values()))
         named(credentials, info.credentials)
@@ -283,7 +351,11 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 cache_enabled=False,
             ),
             "base-model": LogicalModel(
-                owner_id=owner, slug="base-model", name="Base", is_global=True
+                owner_id=owner,
+                slug="base-model",
+                name="Base",
+                is_global=True,
+                **_seeded("base-model"),
             ),
         }
         add(list(models.values()))
@@ -344,6 +416,22 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 category="domain",
                 body="Answer in: " + ", ".join(AMBIGUOUS) + "\n",
             ),
+            "habits": InstructionProfile(
+                owner_id=owner,
+                slug="habits",
+                name="Habits",
+                category="behaviors",
+                is_global=True,
+                body="Read first.\n",
+                **_seeded("habits"),
+            ),
+            "imperatives": InstructionProfile(
+                owner_id=owner,
+                slug="imperatives",
+                name="Imperatives",
+                category="imperatives",
+                body="Never guess.\n",
+            ),
         }
         variants = {
             "terse": Variant(
@@ -351,6 +439,14 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             ),
             "verbose": Variant(
                 owner_id=owner, slug="verbose", name="Verbose", prompt_prefix="Explain."
+            ),
+            "plain": Variant(
+                owner_id=owner,
+                slug="plain",
+                name="Plain",
+                is_global=True,
+                prompt_prefix="Use plain words.",
+                **_seeded("plain"),
             ),
         }
         add([*profiles.values(), *variants.values()])
@@ -365,6 +461,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 is_global=True,
                 logical_model_id=models["code-writer"].id,
                 default_tool_scope={"tools": ["read", "write"]},
+                **_seeded("base-agent"),
             ),
             "reviewer": Agent(
                 owner_id=owner,
@@ -456,6 +553,16 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 block_kind="decision",
                 contract={"inputs": {}, "outputs": {}},
             ),
+            "format": Block(
+                owner_id=owner,
+                slug="format",
+                name="Format",
+                block_kind="deterministic",
+                is_global=True,
+                contract={"inputs": {}, "outputs": {}},
+                command=["make", "format"],
+                **_seeded("format"),
+            ),
         }
         add(list(blocks.values()))
         named(blocks, info.definitions)
@@ -476,7 +583,14 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
 
         parent = Workflow(owner_id=owner, slug="a-parent", name="Parent")
         child = Workflow(owner_id=owner, slug="z-child", name="Child")
-        add([parent, child])
+        shared = Workflow(
+            owner_id=owner,
+            slug="shared-flow",
+            name="Shared flow",
+            is_global=True,
+            **_seeded("shared-flow"),
+        )
+        add([parent, child, shared])
         info.definitions["a-parent"] = parent.id
         info.definitions["z-child"] = child.id
         nodes = {
@@ -512,6 +626,13 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 node_key="only",
                 node_kind="block",
                 block_id=blocks["lint"].id,
+            ),
+            "shared": WorkflowNode(
+                owner_id=owner,
+                workflow_id=shared.id,
+                node_key="only",
+                node_kind="block",
+                block_id=blocks["format"].id,
             ),
         }
         add(list(nodes.values()))
@@ -549,6 +670,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 name="Reader",
                 is_global=True,
                 integration_id=integrations["gh-http"].id,
+                **_seeded("reader"),
             )
         }
         policies = {
@@ -558,6 +680,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 name="Base policy",
                 layer="global_base",
                 is_global=True,
+                **_seeded("base-policy"),
             ),
             "agent-policy": OpenappaPolicy(
                 owner_id=owner,
@@ -604,6 +727,90 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     published_by_user_id=users["carol"].id,
                     published_at=now - timedelta(seconds=10),
                 )
+            ]
+        )
+
+        # An override of one global definition per kind. The agents have theirs above.
+        custom_model = LogicalModel(
+            owner_id=owner,
+            slug="custom-model",
+            name=models["base-model"].name,
+            overrides_id=models["base-model"].id,
+        )
+        custom_flow = Workflow(
+            owner_id=owner,
+            slug="custom-flow",
+            name=shared.name,
+            overrides_id=shared.id,
+        )
+        add(
+            [
+                custom_model,
+                custom_flow,
+                Integration(
+                    owner_id=owner,
+                    slug="custom-tool",
+                    name=integrations["shared-tool"].name,
+                    overrides_id=integrations["shared-tool"].id,
+                    kind="sandbox_mcp",
+                    transport={"kind": "stdio", "command": ["tool"]},
+                ),
+                InstructionProfile(
+                    owner_id=owner,
+                    slug="custom-habits",
+                    name=profiles["habits"].name,
+                    overrides_id=profiles["habits"].id,
+                    category="tools",
+                    body="Prefer the project's own tools.\n",
+                ),
+                Variant(
+                    owner_id=owner,
+                    slug="custom-plain",
+                    name=variants["plain"].name,
+                    overrides_id=variants["plain"].id,
+                    prompt_prefix="Use short words.",
+                ),
+                Block(
+                    owner_id=owner,
+                    slug="custom-format",
+                    name=blocks["format"].name,
+                    overrides_id=blocks["format"].id,
+                    block_kind="deterministic",
+                    contract={"inputs": {}, "outputs": {}},
+                    command=["make", "format-all"],
+                ),
+                OpenappaBattery(
+                    owner_id=owner,
+                    slug="custom-reader",
+                    name=batteries["reader"].name,
+                    overrides_id=batteries["reader"].id,
+                    integration_id=integrations["gh-http"].id,
+                ),
+                OpenappaPolicy(
+                    owner_id=owner,
+                    slug="custom-policy",
+                    name=policies["base-policy"].name,
+                    overrides_id=policies["base-policy"].id,
+                    layer="project_override",
+                ),
+            ]
+        )
+        add(
+            [
+                ModelDeployment(
+                    owner_id=owner,
+                    logical_model_id=custom_model.id,
+                    position=0,
+                    provider="provider-b",
+                    upstream_model="base",
+                ),
+                WorkflowNode(
+                    owner_id=owner,
+                    workflow_id=custom_flow.id,
+                    node_key="only",
+                    node_kind="block",
+                    block_id=blocks["lint"].id,
+                ),
             ]
         )
 
@@ -692,5 +899,55 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 ),
             ]
         )
+
+        # Three more profiles. A version follows the one before it in a later statement.
+        answers = (
+            # floor, override and one position in each answer's list of values
+            ("T0", None, (0, 1, 1, 1, 1, 1)),
+            ("T2", "T1", (2, 2, 1, 2, 1, 2)),
+            ("T3", "T2", (3, 3, 2, 3, 2, 3)),
+        )
+        for version, (floor, override, picks) in enumerate(answers, start=1):
+            audience, compliance, fips199, nets, oracle, posture = picks
+            attested: dict[str, Any] = {}
+            if override is not None:
+                attested = {
+                    "override_tier": override,
+                    "override_justification": "Not in use.\n",
+                    "overridden_by_user_id": users["alice"].id,
+                    "override_attested_at": now - timedelta(minutes=1),
+                    "override_expires_at": now + timedelta(days=30),
+                }
+            versioned = ProjectRiskProfile(
+                owner_id=owner,
+                project_id=projects["omega"].id,
+                profile_version=version,
+                prescan_facts={},
+                inferred_floor_tier=floor,
+                audience=enums.AUDIENCE.values[audience],
+                financial_compliance=enums.FINANCIAL_COMPLIANCE.values[compliance],
+                fips199=enums.FIPS199.values[fips199],
+                safety_nets=enums.SAFETY_NETS.values[nets],
+                verification_oracle=enums.VERIFICATION_ORACLE.values[oracle],
+                landing_posture=enums.LANDING_POSTURE.values[posture],
+                answered_by_user_id=users["alice"].id,
+                **attested,
+            )
+            add([versioned])
+            if version == 1:
+                add(
+                    [
+                        PathZoneOverride(
+                            owner_id=owner,
+                            project_id=projects["omega"].id,
+                            risk_profile_id=versioned.id,
+                            repo_binding_id=repos["attic"].id,
+                            path_glob=f"{tier}/**",
+                            tier=tier,
+                            position=position,
+                        )
+                        for position, tier in enumerate(("T1", "T2"))
+                    ]
+                )
         session.commit()
     return info

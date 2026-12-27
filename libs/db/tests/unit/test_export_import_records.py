@@ -425,7 +425,10 @@ def test_phases_keep_their_positions(pair: Any, tmp_path: Path) -> None:
     _apply(target, bundle, signer)
     query = "SELECT artifact_id, position FROM spec_artifact_phases ORDER BY 1, 2"
     assert _rows(target.owner, query) == _rows(source.owner, query)
-    assert {row[1] for row in _rows(target.owner, query)} == {0, 3}
+    positions: dict[str, list[int]] = {}
+    for artifact, position in _rows(target.owner, query):
+        positions.setdefault(artifact, []).append(position)
+    assert [0, 3] in positions.values(), "no artifact has a gap between its phases"
 
 
 def test_a_records_apply_without_permission_for_its_grants_leaves_the_target_empty(

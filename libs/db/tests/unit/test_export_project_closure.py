@@ -257,7 +257,7 @@ def test_a_project_bundle_holds_no_platform_role_and_no_linked_account(
         "operator",
         "viewer",
     }
-    assert len(_load(whole, "user_identities.yaml")) == 5
+    assert len(_load(whole, "user_identities.yaml")) == 6
     assert _load(bundle, "user_identities.yaml") == []
     stored = {row["login"]: row for row in _load(whole, "users.yaml")}
     for row in _load(bundle, "users.yaml"):

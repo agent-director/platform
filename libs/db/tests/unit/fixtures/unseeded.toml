@@ -1,0 +1,15 @@
+# Columns and allowed values that no valid row can hold, so the seed leaves them out.
+# `test_seed_coverage.py` fails for every other gap, and for an entry that is no longer one.
+# Leave `value` out when the column has to stay NULL in every row.
+
+[[gap]]
+table = "project_risk_profiles"
+column = "override_tier"
+value = "T3"
+reason = "an override must be below the inferred floor, and T3 is the highest tier"
+
+[[gap]]
+table = "spec_artifacts"
+column = "artifact_class"
+value = "evidence"
+reason = "the CHECK artifact_class_is_result allows only results in this table"

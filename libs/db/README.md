@@ -402,6 +402,10 @@ Where the server runs depends on the platform:
 
 A server in the container sees every client under the address of Docker's gateway, not `127.0.0.1`, so a test that checks an address compares it with `pg_server.client_addr`.
 
+### Test data
+
+`seed_definitions` and `seed_records` in `tests/unit/fixtures/` fill every table. The round-trip, restore and purge tests compare those rows, so they prove nothing about a column that is always NULL or an allowed value that no row has. `test_seed_coverage.py` fails for both. Give a new column or value a row; the archived project `omega` holds the ones that the other projects have no use for. `fixtures/unseeded.toml` lists the values that no valid row can hold, each with its reason, and an entry that is no longer needed fails the test. The import provenance columns are not checked, because only an import fills them.
+
 ## Specification ladder schema
 
 The baseline's spec section creates the tables that carry a task up the specification ladder. Every row is owned by a project: `(owner_id, project_id)` references `projects (owner_id, id)`, and each child references its parent through `(project_id, <parent>_id)`, so a child can never point at a parent in another project.
