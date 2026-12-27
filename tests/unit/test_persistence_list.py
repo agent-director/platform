@@ -16,12 +16,14 @@ from tests.integration.conftest import REPO_ROOT
 from tests.integration.persistence import (
     CHART_KINDS,
     DATABASE_CREDENTIALS,
+    NUMBERED,
     PROOF_DIRECTORY,
     STORES_FILE,
     Entry,
     Store,
     StoreListError,
     read_stores,
+    runtime_stores_without_entry,
     undecided,
 )
 from tests.unit.test_chart_contracts import Manifest
@@ -54,18 +56,18 @@ def secret_references(node: Any) -> Iterator[str]:
 
 
 def database_stores(document: Manifest) -> Iterator[Store]:
-    """The databases of a ``postgresql`` object, and the claim that its operator makes."""
+    """What the operator makes from a ``postgresql`` object, and the Secret it needs."""
     name, spec = document["metadata"]["name"], document["spec"]
-    yield from (Store("database", database) for database in spec["databases"])
+    for field in ("databases", "preparedDatabases"):
+        yield from (Store("database", database) for database in spec.get(field) or {})
     if "volume" in spec:
-        yield Store("volume", f"pgdata-{name}")
+        yield Store("volume", f"pgdata-{name}{NUMBERED}")
+    if certificate := (spec.get("tls") or {}).get("secretName"):
+        yield Store("secret", certificate)
 
 
 def chart_stores(documents: list[Manifest]) -> set[Store]:
-    """Everything in the rendered ``documents`` that holds data.
-
-    The claims of a StatefulSet are named without the number of their pod.
-    """
+    """Everything that holds data in the rendered ``documents``, or that they need."""
     stores: set[Store] = set()
     for document in documents:
         kind, name = document["kind"], document["metadata"]["name"]
@@ -75,9 +77,14 @@ def chart_stores(documents: list[Manifest]) -> set[Store]:
             stores.add(Store("volume", name))
         elif kind == "Secret":
             stores.add(Store("secret", name))
+        elif kind == "ServiceAccount":
+            stores |= {
+                Store("secret", item["name"])
+                for item in document.get("imagePullSecrets") or []
+            }
         elif kind == "StatefulSet":
             stores |= {
-                Store("volume", f"{claim['metadata']['name']}-{name}")
+                Store("volume", f"{claim['metadata']['name']}-{name}{NUMBERED}")
                 for claim in document["spec"].get("volumeClaimTemplates") or []
             }
         for template in all_pod_templates([document]):
@@ -86,6 +93,11 @@ def chart_stores(documents: list[Manifest]) -> set[Store]:
                 Store("volume", volume["hostPath"]["path"])
                 for volume in pod.get("volumes") or []
                 if "hostPath" in volume
+            }
+            stores |= {
+                Store("volume", volume["persistentVolumeClaim"]["claimName"])
+                for volume in pod.get("volumes") or []
+                if "persistentVolumeClaim" in volume
             }
             stores |= {
                 Store(
@@ -186,7 +198,7 @@ def pod_with(**spec: Any) -> Manifest:
                     "template": {"spec": {"containers": []}},
                 },
             },
-            "volume/data-queue",
+            "volume/data-queue-*",
         ),
         (
             pod_with(volumes=[{"name": "host", "hostPath": {"path": "/var/new"}}]),
@@ -222,6 +234,57 @@ def pod_with(**spec: Any) -> Manifest:
             "secret/from-key",
         ),
         (pod_with(imagePullSecrets=[{"name": "pull-key"}]), "secret/pull-key"),
+        (
+            pod_with(
+                volumes=[
+                    {
+                        "name": "csi",
+                        "csi": {"nodePublishSecretRef": {"name": "driver-key"}},
+                    }
+                ]
+            ),
+            "secret/driver-key",
+        ),
+        (
+            pod_with(
+                volumes=[
+                    {"name": "own", "persistentVolumeClaim": {"claimName": "by-hand"}}
+                ]
+            ),
+            "volume/by-hand",
+        ),
+        (
+            {
+                "kind": "CronJob",
+                "metadata": {"name": "nightly"},
+                "spec": {
+                    "jobTemplate": {
+                        "spec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [
+                                        {
+                                            "envFrom": [
+                                                {"secretRef": {"name": "cron-key"}}
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "secret/cron-key",
+        ),
+        (
+            {
+                "kind": "ServiceAccount",
+                "metadata": {"name": "puller"},
+                "imagePullSecrets": [{"name": "account-key"}],
+            },
+            "secret/account-key",
+        ),
     ],
     ids=lambda value: value if isinstance(value, str) else "",
 )
@@ -238,6 +301,8 @@ def test_a_new_database_and_bucket_are_reported(production: list[Manifest]) -> N
     documents = copy.deepcopy(production)
     (cluster,) = (item for item in documents if item["kind"] == "postgresql")
     cluster["spec"]["databases"]["ledger"] = "platform"
+    cluster["spec"]["preparedDatabases"] = {"prepared": {}}
+    cluster["spec"]["tls"] = {"secretName": "own-certificate"}
     (job,) = (
         item
         for item in documents
@@ -248,6 +313,8 @@ def test_a_new_database_and_bucket_are_reported(production: list[Manifest]) -> N
     )
     (problem,) = problems(documents, read_stores(), set())
     assert 'kind = "database"\nname = "ledger"' in problem
+    assert 'kind = "database"\nname = "prepared"' in problem
+    assert 'kind = "secret"\nname = "own-certificate"' in problem
     assert 'kind = "bucket"\nname = "results"' in problem
 
 
@@ -371,7 +438,16 @@ def test_an_entry_covers_only_the_live_stores_of_its_kind_and_name(
     assert not pattern.covers(Store("volume", "cred-1"))
     (claim,) = read_stores(write_entry(tmp_path, kind="volume", name="data"))
     assert claim.covers(Store("volume", "data"))
-    assert claim.covers(Store("volume", "data-0"))
-    assert not claim.covers(Store("volume", "data-new"))
+    assert not claim.covers(Store("volume", "data-0"))
+    (numbered,) = read_stores(write_entry(tmp_path, kind="volume", name="data-*"))
+    assert numbered.covers(Store("volume", "data-0"))
+    assert not numbered.covers(Store("volume", "data-new"))
     (bucket,) = read_stores(write_entry(tmp_path, kind="bucket", name="data"))
     assert not bucket.covers(Store("bucket", "data-0"))
+
+
+def test_a_live_store_without_an_entry_is_reported_as_a_runtime_store() -> None:
+    listed, unknown = Store("secret", "platform-secrets"), Store("bucket", "unknown")
+    missing = runtime_stores_without_entry([listed, unknown], read_stores())
+    assert missing == {Store("runtime-bucket", "unknown")}
+    assert 'kind = "runtime-bucket"\nname = "unknown"' in undecided(missing)

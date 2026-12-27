@@ -30,6 +30,9 @@ FATES = ("restored", "lost", "outside")
 # The operator makes one Secret per database role. They count as one store.
 DATABASE_CREDENTIALS = "*.credentials.postgresql.acid.zalan.do"
 
+# The end of a claim's name that a StatefulSet makes: the number of the pod.
+NUMBERED = "-*"
+
 REQUIRED_FIELDS = ("kind", "name", "fate", "reason", "owner")
 PROOF_FIELDS = ("proof", "proof_pending")
 
@@ -61,11 +64,10 @@ class Entry:
         """Whether this entry decides about ``store``, found in a cluster."""
         if store.kind != self.store.kind.removeprefix(RUNTIME):
             return False
-        # Kubernetes ends the name of a claim that a StatefulSet makes with a number.
-        numbered = store.kind == "volume" and re.fullmatch(
-            rf"{re.escape(self.store.name)}-\d+", store.name
-        )
-        return bool(numbered) or fnmatchcase(store.name, self.store.name)
+        if self.store.kind == "volume" and self.store.name.endswith(NUMBERED):
+            stem = re.escape(self.store.name.removesuffix("*"))
+            return re.fullmatch(rf"{stem}\d+", store.name) is not None
+        return fnmatchcase(store.name, self.store.name)
 
 
 def _entry(where: str, item: dict[str, Any]) -> Entry:
@@ -82,14 +84,15 @@ def _entry(where: str, item: dict[str, Any]) -> Entry:
         raise StoreListError(f"{where}: kind must be one of {', '.join(KINDS)}")
     if re.search(r"[*?\[]", store.name) and not (
         store == Store("secret", DATABASE_CREDENTIALS)
+        or (store.kind == "volume" and re.fullmatch(r"[a-z0-9.-]+-\*", store.name))
         or (
             store.kind.startswith(RUNTIME)
             and re.fullmatch(r"[a-z0-9][a-z0-9._-]*\*", store.name)
         )
     ):
         raise StoreListError(
-            f"{where}: only the name of a {RUNTIME} store may be a pattern, and only "
-            "with a * at its end"
+            f"{where}: only the name of a {RUNTIME} store or of a numbered claim may be "
+            "a pattern, and only with a * at its end"
         )
     if item["fate"] not in FATES:
         raise StoreListError(f"{where}: fate must be one of {', '.join(FATES)}")
@@ -118,6 +121,20 @@ def read_stores(path: Path = REPO_ROOT / STORES_FILE) -> list[Entry]:
     if len({entry.store for entry in entries}) != len(entries):
         raise StoreListError(f"{path.name}: a store is listed twice")
     return entries
+
+
+def runtime_stores_without_entry(
+    stores: Iterable[Store], entries: list[Entry]
+) -> set[Store]:
+    """The live ``stores`` that no entry covers, under the kind that their entry needs.
+
+    The unit guard finds what the charts declare, so these were created at run time.
+    """
+    return {
+        Store(f"{RUNTIME}{store.kind}", store.name)
+        for store in stores
+        if not any(entry.covers(store) for entry in entries)
+    }
 
 
 def undecided(stores: Iterable[Store]) -> str:

@@ -5,7 +5,8 @@
 # charts that has no entry here, and for an entry that no chart declares any more.
 # `tests/integration/test_persistence_live.py` fails for one in a running cluster that has no
 # entry. `runtime-` before a kind marks a store that no chart declares, because the platform
-# or its operator creates it. Only such a name may end with `*`.
+# or its operator creates it. Such a name may end with `*`. So may a claim of a StatefulSet,
+# where the `*` stands for the number of the pod.
 #
 # What never enters the cluster cannot be listed: the private half of the backup key is one
 # such thing, and an operator who loses it has no backup.
@@ -30,7 +31,7 @@ proof_pending = "recovery job"
 
 [[store]]
 kind = "volume"
-name = "pgdata-platform-db"
+name = "pgdata-platform-db-*"
 fate = "restored"
 reason = "holds every database; the restored ones come back from their dumps, not as a volume"
 owner = "1.7"

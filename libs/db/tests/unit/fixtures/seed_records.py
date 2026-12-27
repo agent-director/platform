@@ -650,18 +650,17 @@ def _seed_every_value(
         )
     rows("spec_artifacts", artifacts)
     outline = next(item["id"] for item in artifacts if item["kind"] == "outline")
+    changes, doors = enums.CHANGE_CLASS.values, enums.DOOR_CLASS.values
     rows(
         "spec_artifact_phases",
         [
             {
                 "artifact_id": outline,
                 "position": position,
-                "change_class": change,
-                "door_class": door,
+                "change_class": changes[position % len(changes)],
+                "door_class": doors[position % len(doors)],
             }
-            for position, (change, door) in enumerate(
-                zip(enums.CHANGE_CLASS.values, enums.DOOR_CLASS.values, strict=True)
-            )
+            for position in range(max(len(changes), len(doors)))
         ],
     )
     rows(
@@ -699,8 +698,15 @@ def _seed_every_value(
     # Every phase to the next one, and from the last back to the first. A flag never
     # publishes, so the moves without a basis are the last two.
     phases = enums.LADDER_PHASE.values
-    bases = ["project_flag", "task_override", "graduation_6_7b", "project_flag"]
-    moves = zip(phases, [*phases[1:], phases[0]], [*bases, None, None], strict=True)
+    bases = enums.AUTO_ADVANCE_BASIS.values
+    moves = [
+        (
+            source,
+            phases[(position + 1) % len(phases)],
+            bases[position % len(bases)] if position < len(phases) - 2 else None,
+        )
+        for position, source in enumerate(phases)
+    ]
     rows(
         "phase_transitions",
         [
@@ -722,7 +728,9 @@ def _seed_every_value(
     stratum, graduation = make_id("stratum"), make_id("decision")
     graduated = now - timedelta(seconds=30)
     plain = [
-        kind for kind in enums.DECISION_KIND.values if kind != "stratum_graduation"
+        kind
+        for kind in enums.DECISION_KIND.values
+        if kind not in ("module_review_approval", "stratum_graduation")
     ]
     surfaces = enums.CLIENT_SURFACE.values
     rows(
@@ -742,7 +750,8 @@ def _seed_every_value(
                     "research_object_key": f"decisions/{kind}/research",
                     **actor(position),
                 }
-                for position, kind in enumerate(plain)
+                for position in range(max(len(plain), len(surfaces)))
+                for kind in (plain[position % len(plain)],)
             ),
             {
                 "id": graduation,

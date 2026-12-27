@@ -8,8 +8,15 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.integration.conftest import DatabaseEndpoint, IntegrationEnvironment
-from tests.integration.persistence import RUNTIME, Store, read_stores, undecided
+from tests.integration.persistence import (
+    Store,
+    read_stores,
+    runtime_stores_without_entry,
+    undecided,
+)
 from tests.integration.test_smoke import (
     S3_CLIENT_PRELUDE,
     _run_python_in_migrator_image,
@@ -29,14 +36,19 @@ HELM_RELEASE = "helm.sh/release.v1"
 MAINTENANCE_DATABASE = "postgres"
 
 
+@pytest.fixture(autouse=True)
+def default_releases(integration_env: IntegrationEnvironment) -> None:
+    """The list has the names that the default releases give, which CI always uses."""
+    contract = integration_env.contract
+    if (contract.release, contract.substrate_release) != (
+        "platform",
+        "agent-substrate",
+    ):
+        pytest.skip("persistence.toml names the stores of the default releases")
+
+
 def assert_decided(stores: set[Store]) -> None:
-    entries = read_stores()
-    # The unit test finds what the charts declare, so these were created at run time.
-    missing = {
-        Store(f"{RUNTIME}{store.kind}", store.name)
-        for store in stores
-        if not any(entry.covers(store) for entry in entries)
-    }
+    missing = runtime_stores_without_entry(stores, read_stores())
     assert not missing, undecided(missing)
 
 
@@ -64,8 +76,11 @@ def test_every_live_secret_has_a_decided_fate(
         for _, name, kind in list_objects(integration_env, "secrets")
         if kind != HELM_RELEASE
     }
-    # The chart always has this one, so an empty listing cannot pass.
-    assert Store("secret", f"{integration_env.contract.release}-secrets") in secrets
+    # One of each chart, so that a listing without a namespace cannot pass.
+    assert {
+        Store("secret", "platform-secrets"),
+        Store("secret", "agent-substrate-tls"),
+    } <= secrets
     assert_decided(secrets)
 
 

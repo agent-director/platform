@@ -1,6 +1,6 @@
 """The seed holds every column and every allowed value at least once.
 
-The round-trip, restore and purge tests judge the schema by the rows of
+The round-trip and restore tests judge the schema by the rows of
 ``seed_records``. A column that is NULL in all of them, or an allowed value that none of
 them has, is not tested by any of these. A gap that no valid row can close is listed in
 ``fixtures/unseeded.toml`` with the reason.
@@ -29,8 +29,14 @@ ADVICE = (
     f"table, column, value (for an allowed value) and reason to {EXCEPTIONS_FILE.name} there."
 )
 EXCEPTION_FIELDS = {"table", "column", "value", "reason"}
-# A CHECK that is only a list of values, however it is quoted or parenthesized.
-VALUE_LIST = re.compile(r'\(*\s*"?(\w+)"?\s+IN\s*\([^()]*\)[\s)]*', re.IGNORECASE)
+# A CHECK that is only a list of values: IN or = ANY, with or without parentheses, quotes,
+# a table name, a cast, a collation, or a NULL that is allowed in words.
+VALUE_LIST = re.compile(
+    r"""[\s(]*(?:(?:\w+\.)?"?\w+"?\s+IS\s+NULL\s+OR[\s(]+)?
+    (?:\w+\.)?"?(\w+)"?(?:::\w+|\s+COLLATE\s+"\w+")?
+    (?:\s+IN\s*\(|\s*=\s*ANY\s*\()[^()]*[\s)]*""",
+    re.IGNORECASE | re.VERBOSE,
+)
 
 # The values that each column of each table holds, as PostgreSQL's text, without NULL.
 Stored = dict[str, dict[str, set[str]]]
@@ -225,12 +231,34 @@ def test_an_exception_covers_its_gap_and_an_empty_columns_values(
 
 @pytest.mark.parametrize(
     "sql",
-    ["title IN ('a', 'b')", "(title in ('a'))", "\"title\" IN ('a')"],
+    [
+        "title IN ('a', 'b')",
+        "(title in ('a'))",
+        "\"title\" IN ('a')",
+        "title IS NULL OR title IN ('a')",
+        "(title IS NULL OR (title IN ('a')))",
+        "tasks.title IN ('a')",
+        "title::text IN ('a')",
+        "title COLLATE \"C\" IN ('a')",
+        "title = ANY (ARRAY['a', 'b'])",
+        # What ``column.in_(...)`` turns into.
+        "tasks.title IN (__[POSTCOMPILE_title_1])",
+    ],
 )
 def test_a_value_list_in_plain_sql_is_reported(metadata: MetaData, sql: str) -> None:
     metadata.tables["tasks"].append_constraint(CheckConstraint(sql, name="plain"))
     (found,) = unreadable_value_lists(metadata)
     assert found.startswith("tasks.title: ")
+
+
+@pytest.mark.parametrize(
+    "sql", ["title NOT IN ('a')", "title IN ('a') OR task_origin = 'agent'"]
+)
+def test_a_check_that_is_no_value_list_is_not_reported(
+    metadata: MetaData, sql: str
+) -> None:
+    metadata.tables["tasks"].append_constraint(CheckConstraint(sql, name="plain"))
+    assert unreadable_value_lists(metadata) == []
 
 
 @pytest.mark.parametrize(
