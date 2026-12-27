@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer to a request to compare the gateway with the catalog.",
+  "properties": {
+    "desired_models": {
+      "description": "The number of logical models in the catalog.",
+      "minimum": 0,
+      "title": "Desired Models",
+      "type": "integer"
+    },
+    "queued": {
+      "description": "Whether a run will start. False while the platform does not manage the gateway.",
+      "title": "Queued",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "queued",
+    "desired_models"
+  ],
+  "title": "ReconcileRunResponse",
+  "type": "object"
+}

@@ -82,6 +82,8 @@ Every unsafe method requires the header `X-Platform-CSRF: 1`, which the document
 ### Rules for models
 "Writing models" in [`libs/contracts/README.md`](../../libs/contracts/README.md#writing-models) holds the rules for contract models, including the two cases in which `build_openapi` raises `ContractError`. The manifest's policy rules are checked by `test_manifest.py`, not by the assembler.
 
+The catalog models embed `LogicalModelDefinition` in requests and in responses, and its fields have defaults. Pydantic gives a field with a default the same schema in validation and serialization mode unless `json_schema_serialization_defaults_required` is set. The catalog sets neither that option nor `json_schema_mode_override`, so one component serves both directions, and `test_catalog_routes_build` fails if that changes. The cost is that these fields are optional in a response.
+
 ### Cursor marker
 The assembler marks every component property named `next_cursor` with `x-cursor: true`. Every paged list uses that name, and a marker written by hand in each model could be forgotten without any error. The script that merges recorded contracts (see "Merging recordings") uses the marker to give cursors a type match.
 

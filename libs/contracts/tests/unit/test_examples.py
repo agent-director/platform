@@ -19,6 +19,7 @@ from contracts.admin_jobs import (
     ImportBundleUploaded,
     shared_slug_detail,
 )
+from contracts.catalog import LogicalModelUpdate
 from contracts.conventions import (
     ERROR_STATUS,
     ErrorCode,
@@ -40,6 +41,7 @@ from contracts.usage import UsageQuery, UsageResponse
 
 FILES = example_files()
 INDEX = resolve_examples(ROUTES, FILES)
+ROUTES_BY_ID = {route.operation_id: route for route in ROUTES}
 SCENARIOS = [
     pytest.param(route, scenario, name, id=f"{route.operation_id}-{scenario}")
     for route in ROUTES
@@ -322,7 +324,7 @@ def test_the_invitation_examples_belong_together() -> None:
 def test_a_shared_slug_names_owners_that_a_request_can_send() -> None:
     error = load(INDEX["createExport"]["409.shared_slug"])
     assert error["code"] == "conflict"
-    owners = error["detail"].rpartition(": ")[2].split(", ")
+    owners = json.loads(f"[{error['detail'].rpartition(': ')[2]}]")
     assert len(owners) == 2
     assert error["detail"] == shared_slug_detail(owners)
     recipient = "age1grhnukav5mpa5u3r8jzlka2d727fuzuq44xjy9q725yzchx9pspqvw7mn0"
@@ -413,6 +415,69 @@ def test_the_quota_example_shows_a_provider_that_reports_nothing() -> None:
         for item in unknown
     ] == [(None, None, None)]
     assert len(items) == 2
+
+
+MODEL_EXAMPLES = [
+    pytest.param(model, id=f"{operation}-{scenario}-{model['definition']['slug']}")
+    for operation, scenarios in INDEX.items()
+    for scenario, name in scenarios.items()
+    if ROUTES_BY_ID[operation].domain == "catalog" and scenario.startswith("2")
+    for model in load(name).get("items", [load(name)])
+    if "definition" in model
+]
+
+
+@pytest.mark.parametrize("model", MODEL_EXAMPLES)
+def test_a_client_can_send_back_the_model_of_an_example(model: dict[str, Any]) -> None:
+    content = {key: model[key] for key in ("definition", "deployment_credentials")}
+    LogicalModelUpdate.model_validate({**content, "expected_version": model["version"]})
+    assert model["reconcile"]["desired_version"] == model["version"]
+    known = {item["slug"] for item in load(INDEX["listCredentials"]["200"])["items"]}
+    assert set(model["deployment_credentials"]) - {None} <= known
+
+
+def test_the_catalog_examples_show_the_required_models() -> None:
+    chain = load(INDEX["getModel"]["200"])["definition"]["deployments"]
+    assert len(chain) == 2
+    in_cluster = load(INDEX["getModel"]["200.in_cluster"])["definition"]
+    (deployment,) = in_cluster["deployments"]
+    assert in_cluster["cache_enabled"] is False
+    assert deployment["api_base"] == "https://llama-server.models.svc:8443"
+    assert deployment["extra_body"] == {
+        "cache_prompt": False,
+        "lora": [{"id": 0, "scale": 0.5}],
+    }
+    assert load(INDEX["createModel"]["201"])["is_global"] is False
+    listed = load(INDEX["listModels"]["200"])["items"]
+    slugs = [item["definition"]["slug"] for item in listed]
+    assert slugs == sorted(slugs)
+    assert load(INDEX["reconcileModels"]["202"])["desired_models"] == len(listed)
+
+
+def test_the_status_examples_show_what_their_names_say() -> None:
+    states = {
+        scenario: load(name)["state"]
+        for scenario, name in INDEX["getModelStatus"].items()
+        if scenario.startswith("200")
+    }
+    assert states == {
+        "200": "applied",
+        "200.drifted": "drifted",
+        "200.failed": "failed",
+    }
+
+
+def test_the_catalog_errors_have_fixed_text() -> None:
+    assert load(INDEX["updateModel"]["409"])["detail"] == (
+        "the model has changed since the version in expected_version"
+    )
+    assert load(INDEX["updateModel"]["422.slug_mismatch"]) == {
+        "detail": "definition.slug must equal the slug in the path",
+        "code": ErrorCode.validation_failed,
+    }
+    assert load(INDEX["bindProjectModel"]["409"])["detail"] == (
+        "a model cannot be bound to an archived project"
+    )
 
 
 def test_the_shared_validation_error_is_what_the_formatter_writes() -> None:

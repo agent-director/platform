@@ -1,0 +1,11 @@
+{
+  "state": "failed",
+  "gateway": "bifrost",
+  "desired_version": 4,
+  "applied_version": 3,
+  "last_attempt_at": "2026-01-21T08:15:04Z",
+  "last_error": {
+    "code": "credential_unavailable",
+    "deployment": 0
+  }
+}

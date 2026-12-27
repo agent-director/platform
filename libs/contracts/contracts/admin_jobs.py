@@ -5,6 +5,7 @@ the request to the exact content of an uploaded bundle, and an import that grant
 roles also to the list of grants that a dry run showed.
 """
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from datetime import timedelta
@@ -201,12 +202,14 @@ def shared_slug_detail(owners: Iterable[str]) -> str:
     """Return the `detail` of the 409 for a slug that several owners share.
 
     It names, in order, the owners that `project_owner` accepts, as many as fit
-    whole into `DETAIL_MAX_LENGTH` characters.
+    whole into `DETAIL_MAX_LENGTH` characters. Each is a JSON string, because a
+    login can hold a comma or a quotation mark.
     """
     detail = _SHARED_SLUG + "one of: "
     named = False
     for owner in sorted(filter(_can_be_sent, owners)):
-        longer = detail + (", " if named else "") + owner
+        quoted = json.dumps(owner, ensure_ascii=False)
+        longer = detail + (", " if named else "") + quoted
         if len(longer) <= DETAIL_MAX_LENGTH:
             detail, named = longer, True
     return detail if named else _SHARED_SLUG + "the login of one of them"

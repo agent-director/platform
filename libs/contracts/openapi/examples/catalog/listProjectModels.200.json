@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "id": "model-aexample0000000000000001",
+      "version": 3,
+      "is_global": true,
+      "created_at": "2026-01-05T09:00:00Z",
+      "updated_at": "2026-01-18T14:30:00Z",
+      "definition": {
+        "slug": "platform-default",
+        "name": "Platform default",
+        "description": "The model that agents use unless they name another one.",
+        "cache_enabled": true,
+        "deployments": [
+          {
+            "provider": "openai",
+            "upstream_model": "example-large",
+            "api_base": "https://llm.example.com/api",
+            "query_params": {},
+            "cache_enabled": null,
+            "extra_body": {
+              "temperature": 0.2
+            }
+          },
+          {
+            "provider": "anthropic",
+            "upstream_model": "example-fallback",
+            "api_base": null,
+            "query_params": {},
+            "cache_enabled": true,
+            "extra_body": {
+              "temperature": 0.2
+            }
+          }
+        ]
+      },
+      "deployment_credentials": [
+        "gateway",
+        "anthropic"
+      ],
+      "reconcile": {
+        "state": "applied",
+        "gateway": "bifrost",
+        "desired_version": 3,
+        "applied_version": 3,
+        "last_attempt_at": "2026-01-18T14:30:04Z",
+        "last_error": null
+      }
+    }
+  ],
+  "next_cursor": null
+}

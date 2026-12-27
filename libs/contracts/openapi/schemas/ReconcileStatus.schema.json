@@ -1,0 +1,121 @@
+{
+  "$defs": {
+    "ReconcileError": {
+      "additionalProperties": false,
+      "description": "Why a logical model could not be applied.\n\nIt has no text, because the answer of a gateway or a provider can repeat a key.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ReconcileErrorCode"
+        },
+        "deployment": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The place in `definition.deployments`, from 0, of the deployment that caused it; null if it was not a single one.",
+          "title": "Deployment"
+        }
+      },
+      "required": [
+        "code",
+        "deployment"
+      ],
+      "title": "ReconcileError",
+      "type": "object"
+    },
+    "ReconcileErrorCode": {
+      "description": "The reason a logical model could not be applied to the gateway.\n\n`credential_unavailable`: the gateway does not have the secret of a credential.\n`endpoint_not_allowed`: the configuration of the platform does not allow the\nhost of a deployment for its provider or its credential, or the deployment has no\n`api_base` and its provider no default host. `settings_not_allowed`:\nan imported model breaks a rule for `extra_body`, `cache_enabled` or\n`query_params` that a request would have met. `gateway_unreachable`: the gateway\ndid not answer. `gateway_refused`: the gateway refused the change.\n`gateway_restart_required`: the gateway takes the change over only after a\nrestart. `internal`: any other reason; the log of the platform has it.",
+      "enum": [
+        "credential_unavailable",
+        "endpoint_not_allowed",
+        "settings_not_allowed",
+        "gateway_unreachable",
+        "gateway_refused",
+        "gateway_restart_required",
+        "internal"
+      ],
+      "title": "ReconcileErrorCode",
+      "type": "string"
+    },
+    "ReconcileState": {
+      "description": "Whether the gateway serves a logical model as the catalog describes it.\n\n`pending` has a change that the gateway does not have yet. `failed` could not\nbe applied; `last_error` says why. `drifted` was changed at the gateway itself,\nwhich the platform undoes.",
+      "enum": [
+        "pending",
+        "applied",
+        "failed",
+        "drifted"
+      ],
+      "title": "ReconcileState",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "How far the gateway has taken over a logical model.",
+  "properties": {
+    "applied_version": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The version that the gateway last took over; null if there is none. It equals `desired_version` when the state is `applied`.",
+      "title": "Applied Version"
+    },
+    "desired_version": {
+      "description": "The version of the model in the catalog.",
+      "title": "Desired Version",
+      "type": "integer"
+    },
+    "gateway": {
+      "const": "bifrost",
+      "title": "Gateway",
+      "type": "string"
+    },
+    "last_attempt_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When the platform last tried to apply the model; null if never.",
+      "title": "Last Attempt At"
+    },
+    "last_error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReconcileError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set exactly when the state is `failed`."
+    },
+    "state": {
+      "$ref": "#/$defs/ReconcileState"
+    }
+  },
+  "required": [
+    "state",
+    "gateway",
+    "desired_version",
+    "applied_version",
+    "last_attempt_at",
+    "last_error"
+  ],
+  "title": "ReconcileStatus",
+  "type": "object"
+}

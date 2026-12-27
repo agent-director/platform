@@ -16,6 +16,15 @@
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
+  "bindProjectModel": {
+    "200": "examples/catalog/bindProjectModel.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/catalog/bindProjectModel.409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "cancelAdminJob": {
     "200": "examples/admin_jobs/cancelAdminJob.200.json",
     "401": "examples/_errors/401.json",
@@ -48,6 +57,15 @@
     "429": "examples/_errors/429.json",
     "503": "examples/_errors/503.json"
   },
+  "createModel": {
+    "201": "examples/catalog/createModel.201.json",
+    "400": "examples/_errors/400.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "createProject": {
     "201": "examples/projects/createProject.201.json",
     "400": "examples/_errors/400.json",
@@ -76,6 +94,14 @@
     "429": "examples/_errors/429.json"
   },
   "deleteMember": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/_errors/409.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "deleteModel": {
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
@@ -127,6 +153,15 @@
     "403.identity_not_registered": "examples/identity/getMe.403.identity_not_registered.json",
     "429": "examples/_errors/429.json"
   },
+  "getModel": {
+    "200": "examples/catalog/getModel.200.json",
+    "200.in_cluster": "examples/catalog/getModel.200.in_cluster.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "getModelBudget": {
     "200": "examples/usage/getModelBudget.200.json",
     "200.diverting": "examples/usage/getModelBudget.200.diverting.json",
@@ -141,6 +176,16 @@
   },
   "getModelQuota": {
     "200": "examples/usage/getModelQuota.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "getModelStatus": {
+    "200": "examples/catalog/getModelStatus.200.json",
+    "200.drifted": "examples/catalog/getModelStatus.200.drifted.json",
+    "200.failed": "examples/catalog/getModelStatus.200.failed.json",
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
@@ -204,6 +249,13 @@
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
+  "listCredentials": {
+    "200": "examples/catalog/listCredentials.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "listMembers": {
     "200": "examples/projects/listMembers.200.json",
     "401": "examples/_errors/401.json",
@@ -212,10 +264,25 @@
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
+  "listModels": {
+    "200": "examples/catalog/listModels.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
   "listMyInvitations": {
     "200": "examples/projects/listMyInvitations.200.json",
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "listProjectModels": {
+    "200": "examples/catalog/listProjectModels.200.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.json",
+    "404": "examples/_errors/404.json",
     "422": "examples/_errors/422.json",
     "429": "examples/_errors/429.json"
   },
@@ -251,6 +318,30 @@
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
     "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "reconcileModels": {
+    "202": "examples/catalog/reconcileModels.202.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "429": "examples/_errors/429.json"
+  },
+  "unbindProjectModel": {
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "422": "examples/_errors/422.json",
+    "429": "examples/_errors/429.json"
+  },
+  "updateModel": {
+    "200": "examples/catalog/updateModel.200.json",
+    "400": "examples/_errors/400.json",
+    "401": "examples/_errors/401.json",
+    "403": "examples/_errors/403.csrf_failed.json",
+    "404": "examples/_errors/404.json",
+    "409": "examples/catalog/updateModel.409.json",
+    "422": "examples/_errors/422.json",
+    "422.slug_mismatch": "examples/catalog/updateModel.422.slug_mismatch.json",
     "429": "examples/_errors/429.json"
   },
   "updateProject": {

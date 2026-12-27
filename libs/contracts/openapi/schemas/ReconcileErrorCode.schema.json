@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The reason a logical model could not be applied to the gateway.\n\n`credential_unavailable`: the gateway does not have the secret of a credential.\n`endpoint_not_allowed`: the configuration of the platform does not allow the\nhost of a deployment for its provider or its credential, or the deployment has no\n`api_base` and its provider no default host. `settings_not_allowed`:\nan imported model breaks a rule for `extra_body`, `cache_enabled` or\n`query_params` that a request would have met. `gateway_unreachable`: the gateway\ndid not answer. `gateway_refused`: the gateway refused the change.\n`gateway_restart_required`: the gateway takes the change over only after a\nrestart. `internal`: any other reason; the log of the platform has it.",
+  "enum": [
+    "credential_unavailable",
+    "endpoint_not_allowed",
+    "settings_not_allowed",
+    "gateway_unreachable",
+    "gateway_refused",
+    "gateway_restart_required",
+    "internal"
+  ],
+  "title": "ReconcileErrorCode",
+  "type": "string"
+}

@@ -496,6 +496,106 @@
         "title": "CostSeries",
         "type": "object"
       },
+      "CredentialSummary": {
+        "additionalProperties": false,
+        "description": "What the platform knows about a credential. The secret is never part of it.",
+        "properties": {
+          "credential_type": {
+            "$ref": "#/components/schemas/CredentialType"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the credential was revoked; null while it is valid.",
+            "title": "Revoked At"
+          },
+          "rotated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the secret was last replaced; null if never.",
+            "title": "Rotated At"
+          },
+          "scope": {
+            "const": "global",
+            "description": "Credentials of a single project are not listed.",
+            "title": "Scope",
+            "type": "string"
+          },
+          "slug": {
+            "description": "`redacted-slug` if the stored slug looks like a credential.",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "credential_type",
+          "scope",
+          "rotated_at",
+          "revoked_at"
+        ],
+        "title": "CredentialSummary",
+        "type": "object"
+      },
+      "CredentialSummaryList": {
+        "additionalProperties": false,
+        "description": "One page of credentials.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "CredentialSummaryList",
+        "type": "object"
+      },
+      "CredentialType": {
+        "description": "What kind of secret a credential stands for.",
+        "enum": [
+          "github_app",
+          "api_token",
+          "ssh_key",
+          "oauth_client",
+          "generic"
+        ],
+        "title": "CredentialType",
+        "type": "string"
+      },
       "ErrorCode": {
         "description": "The reason an error response was returned.\n\nA client branches on the code to tell causes apart that share a status, such\nas a missing permission, an unregistered identity and a failed CSRF check.\nEach code always comes with the same HTTP status.",
         "enum": [
@@ -918,6 +1018,246 @@
         "type": "object"
       },
       "JsonValue": {},
+      "LogicalModelCreate": {
+        "additionalProperties": false,
+        "description": "A logical model to create.",
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/LogicalModelDefinition",
+            "description": "The model and its deployments. The gateway tries the deployments in this order. They share one `extra_body` and one effective `cache_enabled`."
+          },
+          "deployment_credentials": {
+            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.",
+            "items": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Deployment Credentials",
+            "type": "array"
+          },
+          "is_global": {
+            "default": false,
+            "description": "Whether other models can override this one for a project. An update cannot change it.",
+            "title": "Is Global",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "definition",
+          "deployment_credentials"
+        ],
+        "title": "LogicalModelCreate",
+        "type": "object",
+        "x-constraints": [
+          "deployment_credentials holds one entry for each deployment, in the same order",
+          "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "neither the definition nor deployment_credentials holds text that looks like a credential; a slug or host name made of words, such as sk-platform-inference-gateway, is accepted",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again",
+          "no slug is redacted-slug, which a response shows in place of a slug that looks like a credential"
+        ]
+      },
+      "LogicalModelDefinition": {
+        "additionalProperties": false,
+        "description": "A named model that agents use, backed by ordered upstream deployments.",
+        "properties": {
+          "cache_enabled": {
+            "default": true,
+            "title": "Cache Enabled",
+            "type": "boolean"
+          },
+          "deployments": {
+            "items": {
+              "$ref": "#/components/schemas/ModelDeployment"
+            },
+            "minItems": 1,
+            "title": "Deployments",
+            "type": "array"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Description"
+          },
+          "name": {
+            "maxLength": 256,
+            "pattern": "[^ \\t\\r\\n]",
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "deployments"
+        ],
+        "title": "LogicalModelDefinition",
+        "type": "object"
+      },
+      "LogicalModelList": {
+        "additionalProperties": false,
+        "description": "One page of logical models.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LogicalModelResource"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass it as `cursor`, with the same filters, to read the next page. Null on the last page.",
+            "title": "Next Cursor",
+            "x-cursor": true
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "LogicalModelList",
+        "type": "object"
+      },
+      "LogicalModelResource": {
+        "additionalProperties": false,
+        "description": "A logical model of the catalog.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/LogicalModelDefinition",
+            "description": "The model and its deployments. An imported model can have deployments with different settings, which a request cannot; the gateway does not take such a model over. Stored text that looks like a credential shows as `[redacted]`, or `[redacted 2]` and so on for further keys of one object."
+          },
+          "deployment_credentials": {
+            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.",
+            "items": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Deployment Credentials",
+            "type": "array"
+          },
+          "id": {
+            "pattern": "^model-[a-z][a-z0-9]{23}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_global": {
+            "description": "Whether other models can override this one for a project. It is chosen when the model is created, and an update keeps it.",
+            "title": "Is Global",
+            "type": "boolean"
+          },
+          "reconcile": {
+            "$ref": "#/components/schemas/ReconcileStatus"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Send it as `expected_version` to change the model.",
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "is_global",
+          "created_at",
+          "updated_at",
+          "definition",
+          "deployment_credentials",
+          "reconcile"
+        ],
+        "title": "LogicalModelResource",
+        "type": "object"
+      },
+      "LogicalModelUpdate": {
+        "additionalProperties": false,
+        "description": "The new content of a logical model.\n\nIt replaces the whole definition and every credential, so send the parts that\nstay the same too.",
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/LogicalModelDefinition",
+            "description": "The model and its deployments. The gateway tries the deployments in this order. They share one `extra_body` and one effective `cache_enabled`."
+          },
+          "deployment_credentials": {
+            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.",
+            "items": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Deployment Credentials",
+            "type": "array"
+          },
+          "expected_version": {
+            "description": "The `version` that the change is based on. If the model has changed since, the request is refused with 409.",
+            "title": "Expected Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "definition",
+          "deployment_credentials",
+          "expected_version"
+        ],
+        "title": "LogicalModelUpdate",
+        "type": "object",
+        "x-constraints": [
+          "deployment_credentials holds one entry for each deployment, in the same order",
+          "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "neither the definition nor deployment_credentials holds text that looks like a credential; a slug or host name made of words, such as sk-platform-inference-gateway, is accepted",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again",
+          "no slug is redacted-slug, which a response shows in place of a slug that looks like a credential"
+        ]
+      },
       "MeResponse": {
         "additionalProperties": false,
         "description": "The caller: who they are, how they signed in and what they may do.\n\n`permissions` and `project_permissions` take the capability ceiling, the\nverification and the kind of session into account. The roles in `user` and\n`memberships` are the stored ones and do not.",
@@ -969,6 +1309,102 @@
           "project_permissions"
         ],
         "title": "MeResponse",
+        "type": "object"
+      },
+      "ModelDeployment": {
+        "additionalProperties": false,
+        "description": "One upstream deployment that serves a logical model.\n\n`query_params` may be set only together with `api_base`. They are unencoded:\na client percent-encodes them and appends them to the request URL.",
+        "if": {
+          "properties": {
+            "query_params": {
+              "minProperties": 1
+            }
+          },
+          "required": [
+            "query_params"
+          ]
+        },
+        "properties": {
+          "api_base": {
+            "anyOf": [
+              {
+                "not": {
+                  "pattern": "^https://(?:[^/:]*\\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
+                },
+                "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[!\"$->@-\\[\\]-~]*)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Base"
+          },
+          "cache_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Enabled"
+          },
+          "extra_body": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "default": {},
+            "title": "Extra Body",
+            "type": "object"
+          },
+          "provider": {
+            "maxLength": 256,
+            "pattern": "[^ \\t\\r\\n]",
+            "title": "Provider",
+            "type": "string"
+          },
+          "query_params": {
+            "additionalProperties": {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            "default": {},
+            "maxProperties": 64,
+            "propertyNames": {
+              "maxLength": 256,
+              "pattern": "[^ \\t\\r\\n]"
+            },
+            "title": "Query Params",
+            "type": "object"
+          },
+          "upstream_model": {
+            "maxLength": 256,
+            "pattern": "[^ \\t\\r\\n]",
+            "title": "Upstream Model",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "upstream_model"
+        ],
+        "then": {
+          "properties": {
+            "api_base": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "api_base"
+          ]
+        },
+        "title": "ModelDeployment",
         "type": "object"
       },
       "Permission": {
@@ -1333,6 +1769,41 @@
         "title": "ProjectMembership",
         "type": "object"
       },
+      "ProjectModelBinding": {
+        "additionalProperties": false,
+        "description": "Allows a project to use a logical model.",
+        "properties": {
+          "auto_created": {
+            "description": "Whether the platform made the binding, and not a person.",
+            "title": "Auto Created",
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "project_id": {
+            "pattern": "^project-[a-z][a-z0-9]{23}$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "slug": {
+            "description": "The slug of the logical model.",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "slug",
+          "auto_created",
+          "created_at"
+        ],
+        "title": "ProjectModelBinding",
+        "type": "object"
+      },
       "ProjectRole": {
         "description": "A user's role in one project.",
         "enum": [
@@ -1534,6 +2005,147 @@
           "items"
         ],
         "title": "QuotaHeadroomList",
+        "type": "object"
+      },
+      "ReconcileError": {
+        "additionalProperties": false,
+        "description": "Why a logical model could not be applied.\n\nIt has no text, because the answer of a gateway or a provider can repeat a key.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ReconcileErrorCode"
+          },
+          "deployment": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The place in `definition.deployments`, from 0, of the deployment that caused it; null if it was not a single one.",
+            "title": "Deployment"
+          }
+        },
+        "required": [
+          "code",
+          "deployment"
+        ],
+        "title": "ReconcileError",
+        "type": "object"
+      },
+      "ReconcileErrorCode": {
+        "description": "The reason a logical model could not be applied to the gateway.\n\n`credential_unavailable`: the gateway does not have the secret of a credential.\n`endpoint_not_allowed`: the configuration of the platform does not allow the\nhost of a deployment for its provider or its credential, or the deployment has no\n`api_base` and its provider no default host. `settings_not_allowed`:\nan imported model breaks a rule for `extra_body`, `cache_enabled` or\n`query_params` that a request would have met. `gateway_unreachable`: the gateway\ndid not answer. `gateway_refused`: the gateway refused the change.\n`gateway_restart_required`: the gateway takes the change over only after a\nrestart. `internal`: any other reason; the log of the platform has it.",
+        "enum": [
+          "credential_unavailable",
+          "endpoint_not_allowed",
+          "settings_not_allowed",
+          "gateway_unreachable",
+          "gateway_refused",
+          "gateway_restart_required",
+          "internal"
+        ],
+        "title": "ReconcileErrorCode",
+        "type": "string"
+      },
+      "ReconcileRunResponse": {
+        "additionalProperties": false,
+        "description": "The answer to a request to compare the gateway with the catalog.",
+        "properties": {
+          "desired_models": {
+            "description": "The number of logical models in the catalog.",
+            "minimum": 0,
+            "title": "Desired Models",
+            "type": "integer"
+          },
+          "queued": {
+            "description": "Whether a run will start. False while the platform does not manage the gateway.",
+            "title": "Queued",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queued",
+          "desired_models"
+        ],
+        "title": "ReconcileRunResponse",
+        "type": "object"
+      },
+      "ReconcileState": {
+        "description": "Whether the gateway serves a logical model as the catalog describes it.\n\n`pending` has a change that the gateway does not have yet. `failed` could not\nbe applied; `last_error` says why. `drifted` was changed at the gateway itself,\nwhich the platform undoes.",
+        "enum": [
+          "pending",
+          "applied",
+          "failed",
+          "drifted"
+        ],
+        "title": "ReconcileState",
+        "type": "string"
+      },
+      "ReconcileStatus": {
+        "additionalProperties": false,
+        "description": "How far the gateway has taken over a logical model.",
+        "properties": {
+          "applied_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The version that the gateway last took over; null if there is none. It equals `desired_version` when the state is `applied`.",
+            "title": "Applied Version"
+          },
+          "desired_version": {
+            "description": "The version of the model in the catalog.",
+            "title": "Desired Version",
+            "type": "integer"
+          },
+          "gateway": {
+            "const": "bifrost",
+            "title": "Gateway",
+            "type": "string"
+          },
+          "last_attempt_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the platform last tried to apply the model; null if never.",
+            "title": "Last Attempt At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReconcileError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set exactly when the state is `failed`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReconcileState"
+          }
+        },
+        "required": [
+          "state",
+          "gateway",
+          "desired_version",
+          "applied_version",
+          "last_attempt_at",
+          "last_error"
+        ],
+        "title": "ReconcileStatus",
         "type": "object"
       },
       "RoleGrant": {
@@ -3104,6 +3716,564 @@
         "x-status": "planned"
       }
     },
+    "/api/catalog/models": {
+      "get": {
+        "operationId": "listModels",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogicalModelList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the logical models",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
+        "x-permissions": [
+          "platform.catalog.view"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      },
+      "post": {
+        "operationId": "createModel",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogicalModelCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogicalModelResource"
+                }
+              }
+            },
+            "description": "The resource was created."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Create a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+          "the slug must not be in use by another logical model (409)",
+          "each deployment credential must name an existing global credential (422)",
+          "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
+          "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
+          "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
+          "extra_body nests at most 48 levels (422)",
+          "a deployment of the provider gemini or bedrock cannot have query_params (422)",
+          "deployment_credentials holds one entry for each deployment, in the same order",
+          "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "neither the definition nor deployment_credentials holds text that looks like a credential; a slug or host name made of words, such as sk-platform-inference-gateway, is accepted",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again",
+          "no slug is redacted-slug, which a response shows in place of a slug that looks like a credential"
+        ],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}": {
+      "delete": {
+        "operationId": "deleteModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Delete a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+          "a model cannot be deleted while an agent or a block uses it, another model overrides it or a project is bound to it (409)"
+        ],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      },
+      "get": {
+        "operationId": "getModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogicalModelResource"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
+        "x-permissions": [
+          "platform.catalog.view"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      },
+      "put": {
+        "operationId": "updateModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogicalModelUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogicalModelResource"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request is malformed, or its body cannot be decoded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Replace the definition and the credentials of a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+          "a slug never changes: definition.slug must equal the one in the path (422)",
+          "expected_version must be the current version of the model (409)",
+          "the name of a model that overrides another model, or that another model overrides, cannot be changed (409)",
+          "each deployment credential must name an existing global credential (422)",
+          "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
+          "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
+          "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
+          "extra_body nests at most 48 levels (422)",
+          "a deployment of the provider gemini or bedrock cannot have query_params (422)",
+          "deployment_credentials holds one entry for each deployment, in the same order",
+          "every deployment has the same extra_body and the same cache_enabled, where a deployment without cache_enabled takes that of the model",
+          "extra_body must not set fallbacks, messages, model, store, stream, stream_options, user, in any mix of case",
+          "neither the definition nor deployment_credentials holds text that looks like a credential; a slug or host name made of words, such as sk-platform-inference-gateway, is accepted",
+          "no value, key or URL path of the definition is [redacted] or a numbered form such as [redacted 2], which a response shows in place of a credential: write the value again",
+          "no slug is redacted-slug, which a response shows in place of a slug that looks like a credential"
+        ],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      }
+    },
     "/api/catalog/models/{slug}/budget": {
       "get": {
         "operationId": "getModelBudget",
@@ -3283,6 +4453,261 @@
           "platform.usage.view"
         ],
         "x-roadmap-entry": "1.4",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/models/{slug}/status": {
+      "get": {
+        "operationId": "getModelStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileStatus"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Get how far the gateway has taken over a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
+        "x-permissions": [
+          "platform.catalog.view"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      }
+    },
+    "/api/catalog/reconcile": {
+      "post": {
+        "operationId": "reconcileModels",
+        "parameters": [
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileRunResponse"
+                }
+              }
+            },
+            "description": "The request was accepted for processing."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Compare the gateway with the catalog now and repair differences",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      }
+    },
+    "/api/credentials": {
+      "get": {
+        "operationId": "listCredentials",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialSummaryList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the global credentials, without their secrets",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+        ],
+        "x-permissions": [
+          "platform.catalog.view"
+        ],
+        "x-roadmap-entry": "1.3",
         "x-status": "planned"
       }
     },
@@ -4804,6 +6229,349 @@
           "platform.memberships.manage"
         ],
         "x-roadmap-entry": "1.2",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/models": {
+      "get": {
+        "operationId": "listProjectModels",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page. Omit it for the first page. It is valid only with the same path and filters, and refused with 422 otherwise.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The largest number of items to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogicalModelList"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "List the logical models that a project is bound to",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "the models belong to the owner of the project, which an import can make another than the owner of the installation",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "project.view",
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      }
+    },
+    "/api/projects/{project_id}/models/{slug}": {
+      "delete": {
+        "operationId": "unbindProjectModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The request succeeded and there is no response body."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Stop a project from using a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "a model that the project is not bound to is a 404",
+          "a model can be unbound from an archived project too, because a binding keeps the model from being deleted",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
+        "x-status": "planned"
+      },
+      "put": {
+        "operationId": "bindProjectModel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^project-[a-z][a-z0-9]{23}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Must be `1`.",
+            "in": "header",
+            "name": "X-Platform-CSRF",
+            "required": true,
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectModelBinding"
+                }
+              }
+            },
+            "description": "The request succeeded."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller is not authenticated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks a required permission, is not a registered user, or failed the CSRF check."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The resource does not exist or is not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request conflicts with the current state of the resource."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The request failed validation."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many requests."
+          }
+        },
+        "summary": "Allow a project to use a logical model",
+        "tags": [
+          "catalog"
+        ],
+        "x-auth": "human",
+        "x-constraints": [
+          "a slug must not have the form of a platform id",
+          "a binding that exists already is returned unchanged (200)",
+          "a model cannot be bound to an archived project (409)",
+          "the project must belong to the owner of the installation, as every model of the catalog does (409)",
+          "a project cannot be bound to two models that override the same global model (409)",
+          "a caller who is not a member and holds none of the platform permissions of this route gets 404, as for an unknown project"
+        ],
+        "x-permissions": [
+          "platform.catalog.manage"
+        ],
+        "x-roadmap-entry": "1.3",
         "x-status": "planned"
       }
     },

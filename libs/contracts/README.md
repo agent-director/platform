@@ -208,7 +208,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 
 ### Identity and permissions
 
-`contracts.identity` holds the models for users, their identities, the session, projects and memberships, and the permission matrix. The matrix is meant to be the one source for the API, to enforce it, and for the web interface, to hide controls by it. Nothing uses it yet: every route in this section and the next two is `planned`.
+`contracts.identity` holds the models for users, their identities, the session, projects and memberships, and the permission matrix. The matrix is meant to be the one source for the API, to enforce it, and for the web interface, to hide controls by it. Nothing uses it yet: every route in this section and the next three is `planned`.
 
 | Platform role | Permissions |
 |---------------|-------------|
@@ -248,7 +248,7 @@ Every route needs `platform.admin_jobs.manage`, reading a job included. `platfor
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
-An export covers every project, or the one that `project_slug` names. A slug is unique only per owner, so when projects of several owners share it, `project_owner` names the login of the owner, as `<owner login>/<slug>` does for `director-db export`. Without it the request is a 409 whose `detail` names owners to choose from, as many as fit; `contracts.admin_jobs.shared_slug_detail` writes it. `project_owner` accepts a login that `Login` refuses, such as `a b`, because an import can store one. A stored login with a control character or more than 320 characters cannot be named here; use `director-db export` for its projects.
+An export covers every project, or the one that `project_slug` names. A slug is unique only per owner, so when projects of several owners share it, `project_owner` names the login of the owner, as `<owner login>/<slug>` does for `director-db export`. Without it the request is a 409 whose `detail` names owners to choose from, each in double quotes as a JSON string, as many as fit; `contracts.admin_jobs.shared_slug_detail` writes it. `project_owner` accepts a login that `Login` refuses, such as `a b`, because an import can store one. A stored login with a control character or more than 320 characters cannot be named here; use `director-db export` for its projects.
 
 **An import is reviewed before it is applied:**
 
@@ -273,6 +273,28 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 | `BUNDLE_TTL` | 1 hour | An upload is deleted after this time |
 | `EXPORT_TTL` | 24 hours | An export is deleted this long after its request. Its job becomes `expired`, loses its `result` and keeps `finished_at` |
 | `PENDING_TIMEOUT` | 15 minutes | A job that has not started by then fails with `timeout` |
+
+### Model catalog
+
+`contracts.catalog` holds the logical models that agents use, their state at the model gateway, the global credentials and which project may use which model. Every route is `planned`. A `viewer` can read the catalog; changing it, and binding a model to a project, needs `platform.catalog.manage`.
+
+**A catalog model wraps a definition and never repeats it.** `LogicalModelResource`, `LogicalModelCreate` and `LogicalModelUpdate` hold a `LogicalModelDefinition` in `definition`, so the secret guard, the limits and the endpoint URL rules above apply to a request as they do to a file. A new field of the definition appears in the API by itself, and `test_definition_fields_pinned` then fails, so that the change is noticed. The definition keeps its defaults in a response too, so its optional fields are optional in a generated client, which treats a missing one as its default.
+
+- **Credentials are named, never sent.** `deployment_credentials` holds the slug of a global credential, or null, for each deployment in the same order. `GET /api/credentials` lists the slugs. There is no route to create a credential or to read its secret.
+- **An update replaces everything.** `PUT /api/catalog/models/{slug}` takes the whole definition, every credential, and in `expected_version` the `version` that the change is based on. If someone else has changed the model since, the request is a 409.
+- **A slug never changes.** `definition.slug` must equal the slug in the path. To rename a model, create a new one and delete the old one.
+- **The deployments of a model are a fallback chain with one set of settings.** The gateway tries them in order and sends the same body to each, so they need the same `extra_body` and the same effective `cache_enabled`: that of the deployment or, when it is null, that of the model. The comparison is of the serialized text, so `1` and `1.0` count as different.
+- **`extra_body` cannot set the fields in `RESERVED_EXTRA_BODY_KEYS`**, such as `model` and `stream`, in any mix of case, because the platform or the gateway controls them.
+
+These last two rules apply to requests. An import writes to the database without them, so a response accepts a model that breaks them. One such model would otherwise make the whole list unreadable.
+
+**A definition crosses the API without text that matches the credential patterns of the value scan.** An import scans only the values of `query_params`, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised.
+
+`ReconcileStatus` says whether the gateway serves the current version of a model. After a change it is `pending` until the gateway has taken the change over, or `failed` with the reason in `last_error`. That is a code (`ReconcileErrorCode`) and the place of the deployment, never text, because the answer of a gateway or a provider can repeat a key. `drifted` means that the gateway was changed from outside the platform, which the platform undoes.
+
+The catalog and the credential list hold what belongs to the owner of the installation, so a slug names one model. What an import brings for another owner is not part of them, and a project of another owner cannot be bound to a model of the catalog. `is_global` says whether other models can override this one for a project. It is chosen when the model is created, is false unless the request says otherwise, and cannot be changed by an update. Being global does not bind a model to a project.
+
+A project can use a model only once it is bound to it. Binding twice returns the first binding. A model cannot be deleted while a project is bound to it, so it can be unbound from an archived project too, although nothing new can be bound there.
 
 ### Usage, budgets and quotas
 

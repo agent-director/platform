@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Allows a project to use a logical model.",
+  "properties": {
+    "auto_created": {
+      "description": "Whether the platform made the binding, and not a person.",
+      "title": "Auto Created",
+      "type": "boolean"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "project_id": {
+      "pattern": "^project-[a-z][a-z0-9]{23}$",
+      "title": "Project Id",
+      "type": "string"
+    },
+    "slug": {
+      "description": "The slug of the logical model.",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "title": "Slug",
+      "type": "string"
+    }
+  },
+  "required": [
+    "project_id",
+    "slug",
+    "auto_created",
+    "created_at"
+  ],
+  "title": "ProjectModelBinding",
+  "type": "object"
+}
