@@ -262,6 +262,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     assert not any(arg.startswith("--role") for arg in argv)
     assert "--clean" not in argv
     assert "--no-privileges" not in argv
+    assert "--create" not in argv
     done = subprocess.run(
         argv, env=restore_env, capture_output=True, text=True, check=False
     )
@@ -276,8 +277,15 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         owner, "SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql'"
     ) == (extensions_before)
 
-    # The dump does not carry the mark, which is how a restored copy is noticed.
+    # Without --create the mark stays behind, which is how a restore is noticed.
     assert _mark(owner) == database_mark.Missing()
+    with_create = subprocess.run(
+        [str(tools / "pg_restore"), "--create", "-f", "-", str(restore)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"IS '{database_mark.render(database_mark.Open())}';" in with_create
 
     # 6. The migrator re-asserts the baseline and applies the newer revision.
     outcome = migrate.upgrade(

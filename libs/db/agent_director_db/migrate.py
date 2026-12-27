@@ -435,7 +435,8 @@ def _locked_upgrade(
         outcome = UpgradeOutcome.FRESH_INSTALL
         if isinstance(mark, database_mark.Missing):
             # Before the first revision: an install that dies half-way must not
-            # look like a schema that was filled from a dump.
+            # look like a schema that was filled from a dump. Nothing is missing
+            # after this, so the end of the run does not mark it again.
             mark = database_mark.Open()
             database_mark.write(conn, mark)
 

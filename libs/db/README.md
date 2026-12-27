@@ -380,7 +380,7 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
 2. Decrypt on the workstation to a file, never a pipe: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status, then check `sha256(restore.dump.age)` equals `sha256(cipher)` and `sha256(restore.dump)` equals `sha256(plain)` from the receipt line.
 3. Stop writers: scale `unified-api` and the workers to 0.
 4. As the cluster superuser run `DROP DATABASE platform WITH (FORCE); CREATE DATABASE platform OWNER platform;`. The superuser credential is the Zalando `postgres` user's Secret, `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (keys `username` and `password`; confirm the name with `kubectl get secret -n <ns>`). Start a one-off pod with that Secret and `PGDATABASE=postgres`, then run `kubectl exec -n <ns> db-super -- psql -v ON_ERROR_STOP=1 -c 'DROP DATABASE platform WITH (FORCE)' -c 'CREATE DATABASE platform OWNER platform'` and delete the pod. The new database comes from `template1`, so it carries Spilo's extensions. This is the only step that uses the superuser.
-5. As the owner (Secret `platform.<release>-db.credentials.postgresql.acid.zalan.do`, `PGDATABASE=platform`, no `--role`), copy the dump into a one-off pod, filter the archive and restore it. Do not pass `--no-privileges`; the dump carries the table and schema grants.
+5. As the owner (Secret `platform.<release>-db.credentials.postgresql.acid.zalan.do`, `PGDATABASE=platform`, no `--role`), copy the dump into a one-off pod, filter the archive and restore it. Do not pass `--no-privileges`; the dump carries the table and schema grants. Do not pass `--create` either: it would restore the mark of the old database (see "The mark of a database").
 
    ```sh
    kubectl exec -i -n <ns> db-owner -- sh -c 'cat > /work/restore.dump' < restore.dump
@@ -389,13 +389,13 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
    kubectl delete pod -n <ns> db-owner
    ```
 
-6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default `EXECUTE` revoke. The table and default privileges of the runtime roles come from the dump, and the runner checks them before it applies any revision newer than the dump.
+6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default `EXECUTE` revoke. The table and default privileges of the runtime roles come from the dump, and the runner checks them before it applies any revision newer than the dump. The recreated database has no mark, so the migrator logs that and marks it (see "The mark of a database").
 
 `libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump, and checks that a function the newer revision creates is executable by neither `PUBLIC` nor the probe role.
 
 ## The mark of a database
 
-The migrator keeps a mark in the comment of the `platform` database (`COMMENT ON DATABASE`). `pg_dump` leaves that comment out, so a database that was filled from a dump has no mark, whatever the age of the dump. A rename keeps the mark, and a copy made with `CREATE DATABASE ... TEMPLATE` has none. Every role can read it, and only the owner can change it. **Nobody may comment on this database by hand.**
+The migrator keeps a mark in the comment of the `platform` database (`COMMENT ON DATABASE`). A restore into an existing database, as described under "Restore (the only rollback)", does not set that comment, so a database that was filled from a dump has no mark, whatever the age of the dump. **Never restore a platform dump with `pg_restore --create`:** the dump holds the comment, and that option alone brings it back, so the copy would look like the original. A rename keeps the mark, and a copy made with `CREATE DATABASE ... TEMPLATE` has none. Every role can read it, and only the owner or a superuser can change it. **Nobody may comment on this database by hand.**
 
 | Comment | Meaning |
 |---|---|

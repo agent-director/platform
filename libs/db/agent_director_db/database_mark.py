@@ -1,8 +1,11 @@
 """The mark that tells a restored platform database from the original.
 
-The mark is the comment of the database. ``pg_dump`` leaves that comment out, so
-a database that was filled from a dump has none, whatever its age. Renaming the
-database keeps it. Every role can read it, and only the owner can change it.
+The mark is the comment of the database. A restore into an existing database does
+not set that comment, so a database that was filled from a dump has none, whatever
+the age of the dump. ``pg_restore --create`` is the exception: the dump holds the
+comment and that option restores it, so a platform dump is never restored that way.
+Renaming the database keeps the mark. Every role can read it, and only the owner or
+a superuser can change it.
 
 ``read`` and ``write`` use the connection's current transaction. This module
 imports neither Alembic nor any operational dependency.
@@ -150,7 +153,7 @@ def read(connection: Connection) -> Mark | Missing | Unreadable:
 
 
 def write(connection: Connection, mark: Mark) -> None:
-    """Replace the mark of the current database. Only its owner may."""
+    """Replace the mark of the current database, as its owner."""
     # COMMENT takes no parameters, so the server quotes both parts.
     statement = connection.execute(
         text(

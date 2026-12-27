@@ -716,6 +716,23 @@ def test_a_fresh_install_is_marked_before_its_first_revision(
     assert "no mark" not in caplog.text
 
 
+def test_an_install_that_died_before_its_first_revision_starts_again(
+    fresh_db: DbEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    def die(_: Connection) -> None:
+        raise RuntimeError("died")
+
+    with pytest.raises(RuntimeError, match="died"):
+        _run(fresh_db, before_migrate=die)
+    assert _revision(fresh_db) is None
+    assert _mark(fresh_db) == Open()
+
+    with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
+        assert _run(fresh_db).outcome is UpgradeOutcome.FRESH_INSTALL
+    assert _mark(fresh_db) == Open()
+    assert "no mark" not in caplog.text
+
+
 def test_an_install_that_died_half_way_is_marked_and_goes_on(
     fresh_db: DbEnv, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
