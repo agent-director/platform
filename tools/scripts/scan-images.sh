@@ -19,6 +19,39 @@ SCAN_POLICY="no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS
 # The database source from Trivy's defaults (trivy.yaml sets none), not the one observed to serve it.
 TRIVY_DB_URI="mirror.gcr.io/aquasec/trivy-db:2"
 
+# The lock file of the shared database, or empty when this run does not use that database. The
+# workers of scan_local inherit it.
+database_lock=""
+
+# Waits for the shared database: LOCK_EX to update it, LOCK_SH to scan with it. Descriptor 9
+# holds the lock until it is closed or this shell and its commands have ended. macOS has no flock(1).
+lock_database() {
+    exec 9>> "$database_lock"
+    run uv run --no-project python -c 'import fcntl, sys; fcntl.flock(9, getattr(fcntl, sys.argv[1]))' "$1"
+}
+
+# Links .cache/trivy/db to one vulnerability database for all local worktrees. CI keeps its own
+# copy, which the workflows save and restore. Only the database is shared: Trivy locks the scan
+# cache beside it, so scans in two worktrees would block each other.
+link_shared_database() {
+    if [[ "${CI:-false}" == "true" ]]; then
+        # A local run with CI=true must not use the shared database without its lock.
+        [[ ! -L .cache/trivy/db ]] || rm -f .cache/trivy/db
+        return 0
+    fi
+    local shared="${XDG_CACHE_HOME:-$HOME/.cache}/agent-director-platform/trivy"
+    mkdir -p "$shared" .cache/trivy
+    database_lock="$shared/lock"
+    lock_database LOCK_EX
+    # An update replaces the db directory. Through the link, that would leave a private copy here.
+    run trivy image --config trivy.yaml --cache-dir "$shared" --download-db-only
+    [[ .cache/trivy/db -ef "$shared/db" ]] || {
+        rm -rf .cache/trivy/db
+        ln -s "$shared/db" .cache/trivy/db
+    }
+    exec 9>&-
+}
+
 evidence_error() {
     printf 'ERROR: %s\n' "$1" >&2
     exit 1
@@ -157,6 +190,9 @@ scan_image() {
         started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
 
+    # A caller that names its own cache directory brings its own database.
+    [[ " ${TRIVY_IMAGE_FLAGS:-}" == *" --cache-dir"* ]] || link_shared_database
+
     mkdir -p .cache/trivy/reports
     local full_report lib_report os_report
     full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
@@ -164,6 +200,15 @@ scan_image() {
     os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX.json)"
     trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report'" EXIT
 
+    if [[ -n "$database_lock" ]]; then
+        lock_database LOCK_SH
+        # Trivy sets this time last, but with --skip-db-update it accepts a database without it,
+        # such as one that a stopped update left half unpacked.
+        run jq -e '.DownloadedAt // "0001" | startswith("0001") | not' .cache/trivy/db/metadata.json > /dev/null || {
+            printf 'ERROR: the shared vulnerability database is incomplete; run the scan again\n' >&2
+            exit 1
+        }
+    fi
     run trivy image --config trivy.yaml ${extra_flags[@]+"${extra_flags[@]}"} --scanners vuln,secret \
         --pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 \
         --format json --output "$full_report" "$image_ref"
@@ -256,6 +301,7 @@ scan_local() {
         printf 'No image or runtime dependency files modified; skipping local container scans.\n'
         exit 0
     fi
+    link_shared_database
     if [[ ! -f .cache/trivy/db/trivy.db ]]; then
         run trivy image --config trivy.yaml --download-db-only
     fi
