@@ -36,7 +36,7 @@ from fixtures.seed_records import seed_records
 from psycopg import sql
 from test_db_privileges import privilege_violations
 
-from agent_director_db import backup, migrate
+from agent_director_db import backup, database_mark, migrate
 from agent_director_db.engine import create_sync
 
 _EXTENSIONS = ("pg_stat_statements", "citext", "hstore")
@@ -93,6 +93,15 @@ def _contents(env: Mapping[str, str]) -> dict[str, list[str]]:
             )
             contents[table] = sorted(row[0] for row in connection.execute(query))
     return contents
+
+
+def _mark(env: Mapping[str, str]) -> object:
+    engine = create_sync(env)
+    try:
+        with engine.connect() as connection:
+            return database_mark.read(connection)
+    finally:
+        engine.dispose()
 
 
 def _app_grants(env: Mapping[str, str]) -> dict[str, bool]:
@@ -169,6 +178,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     engine = create_sync(owner)
     seed_records(engine, 0)
     engine.dispose()
+    assert _mark(owner) == database_mark.Open()
     rows_at_dump = _contents(owner)
     empty = [table for table, rows in rows_at_dump.items() if not rows]
     assert empty == [], "every platform table holds a row to restore"
@@ -266,11 +276,15 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         owner, "SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql'"
     ) == (extensions_before)
 
+    # The dump does not carry the mark, which is how a restored copy is noticed.
+    assert _mark(owner) == database_mark.Missing()
+
     # 6. The migrator re-asserts the baseline and applies the newer revision.
     outcome = migrate.upgrade(
         owner, lock_timeout_s=60, backup=NoopHook(), version_locations=[str(versions)]
     )
     assert outcome.outcome == migrate.UpgradeOutcome.UPGRADED
+    assert _mark(owner) == database_mark.Open()
     assert scalar(owner, "SELECT version_num FROM alembic_version") == _NEXT_REVISION
     assert "after_dump" in _tables(owner)
 

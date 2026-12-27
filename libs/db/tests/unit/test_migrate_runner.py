@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +27,13 @@ from _migration_support import (
     scalar,
     write_test_revision,
 )
+from psycopg import sql
 from sqlalchemy import Connection, text
 
-from agent_director_db import migrate
+from agent_director_db import database_mark, migrate
 from agent_director_db.backup_types import BackupHook
+from agent_director_db.database_mark import DatabaseMarkError, Loading, Locked, Open
+from agent_director_db.engine import create_sync
 from agent_director_db.locks import (
     MIGRATION_LOCK_KEY,
     LockTimeout,
@@ -73,6 +77,25 @@ def _revision(env: DbEnv) -> str | None:
 
 def _table_exists(env: DbEnv, name: str) -> bool:
     return scalar(env.owner, f"SELECT to_regclass('public.{name}')") is not None
+
+
+def _mark(env: DbEnv) -> object:
+    engine = create_sync(env.owner)
+    try:
+        with engine.connect() as connection:
+            return database_mark.read(connection)
+    finally:
+        engine.dispose()
+
+
+def _comment(env: DbEnv, comment: str | None) -> None:
+    """Set the comment of the database, or remove it."""
+    with connect(env.owner) as connection:
+        connection.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS {}").format(
+                sql.Identifier(env.database), sql.Literal(comment)
+            )
+        )
 
 
 def test_a_empty_database_is_a_fresh_install(fresh_db: DbEnv) -> None:
@@ -680,3 +703,137 @@ def test_environment_mapping_is_never_mutated(fresh_db: DbEnv) -> None:
     before = dict(env)
     _run(fresh_db)
     assert dict(env) == before
+
+
+def test_a_fresh_install_is_marked_before_its_first_revision(
+    fresh_db: DbEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[object] = []
+    with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
+        _run(fresh_db, before_migrate=lambda _: seen.append(_mark(fresh_db)))
+    assert seen == [Open()]
+    assert _mark(fresh_db) == Open()
+    assert "no mark" not in caplog.text
+
+
+def test_an_install_that_died_half_way_is_marked_and_goes_on(
+    fresh_db: DbEnv, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken, fixed = tmp_path / "broken", tmp_path / "fixed"
+    for directory, fails in ((broken, True), (fixed, False)):
+        directory.mkdir()
+        write_test_revision(
+            directory, "9301_second", packaged_head(), ["SELECT 1"], raise_after=fails
+        )
+    with pytest.raises(RuntimeError, match="test revision failure"):
+        _run(fresh_db, version_locations=[str(broken)])
+    assert _revision(fresh_db) == packaged_head()
+    assert _mark(fresh_db) == Open()
+
+    with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
+        result = _run(fresh_db, version_locations=[str(fixed)])
+    assert result.outcome is UpgradeOutcome.UPGRADED
+    assert _mark(fresh_db) == Open()
+    assert "no mark" not in caplog.text
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_schema_without_a_mark_is_marked_once(
+    migrated_db: DbEnv,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    pending: bool,
+) -> None:
+    if pending:
+        write_test_revision(tmp_path, "9302_next", packaged_head(), ["SELECT 1"])
+    assert _mark(migrated_db) == database_mark.Missing()
+
+    with caplog.at_level(logging.INFO, logger="agent_director_db.migrate"):
+        result = _run(migrated_db, version_locations=[str(tmp_path)])
+        assert _mark(migrated_db) == Open()
+        assert caplog.text.count("had a schema and no mark") == 1
+        _run(migrated_db, version_locations=[str(tmp_path)])
+    assert result.outcome is (
+        UpgradeOutcome.UPGRADED if pending else UpgradeOutcome.UP_TO_DATE
+    )
+    assert caplog.text.count("had a schema and no mark") == 1
+
+
+def test_a_failed_upgrade_leaves_a_missing_mark_missing(
+    migrated_db: DbEnv, tmp_path: Path
+) -> None:
+    write_test_revision(
+        tmp_path, "9303_fails", packaged_head(), ["SELECT 1"], raise_after=True
+    )
+    with pytest.raises(RuntimeError, match="test revision failure"):
+        _run(migrated_db, version_locations=[str(tmp_path)])
+    assert _mark(migrated_db) == database_mark.Missing()
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
+        Open(restored=datetime(2026, 12, 27, 11, 44, tzinfo=UTC)),
+        Locked(since=datetime(2026, 12, 27, 11, 44, tzinfo=UTC), cause="restore"),
+    ],
+)
+def test_an_upgrade_keeps_the_mark_it_finds(
+    migrated_db: DbEnv, tmp_path: Path, mark: database_mark.Mark
+) -> None:
+    write_test_revision(tmp_path, "9304_next", packaged_head(), ["SELECT 1"])
+    _comment(migrated_db, database_mark.render(mark))
+    for expected in (UpgradeOutcome.UPGRADED, UpgradeOutcome.UP_TO_DATE):
+        assert _run(migrated_db, version_locations=[str(tmp_path)]).outcome is expected
+        assert _mark(migrated_db) == mark
+
+
+@pytest.mark.parametrize("schema", ["empty", "at head", "pending"])
+@pytest.mark.parametrize(
+    ("comment", "message"),
+    [
+        (database_mark.render(Loading()), "a restore into this database has not"),
+        ("somebody's note", "a comment that this release cannot read"),
+    ],
+)
+def test_a_loading_or_unreadable_mark_is_refused_before_anything_changes(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    schema: str,
+    comment: str,
+    message: str,
+) -> None:
+    env: DbEnv = request.getfixturevalue(
+        "fresh_db" if schema == "empty" else "migrated_db"
+    )
+    if schema == "pending":
+        write_test_revision(tmp_path, "9305_next", packaged_head(), ["SELECT 1"])
+    _comment(env, comment)
+    with connect(env.owner) as connection:
+        run_sql(connection, "GRANT CREATE ON SCHEMA public TO platform_app")
+    before = _revision(env)
+    hook = RecordingHook()
+
+    with pytest.raises(DatabaseMarkError, match=message):
+        _run(env, backup=hook, version_locations=[str(tmp_path)])
+
+    assert hook.calls == []
+    assert _revision(env) == before
+    assert scalar(
+        env.owner, "SELECT has_schema_privilege('platform_app', 'public', 'CREATE')"
+    ), "the runner changed privileges before it refused"
+    assert (
+        scalar(
+            env.owner,
+            "SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+            "WHERE datname = current_database()",
+        )
+        == comment
+    )
+
+
+def test_an_unmanaged_schema_is_refused_without_a_mark(fresh_db: DbEnv) -> None:
+    with connect(fresh_db.owner) as connection:
+        run_sql(connection, "CREATE TABLE public.stray (id int)")
+    with pytest.raises(UnmanagedSchemaError):
+        _run(fresh_db)
+    assert _mark(fresh_db) == database_mark.Missing()

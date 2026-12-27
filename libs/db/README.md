@@ -29,6 +29,7 @@
 | `agent_director_db/models/config_schemas.py` | `register_config_schema`, `register_row_schema`, `register_slug`, `register_login`, `register_text_rule`, `register_text_guard`, `register_text_list_guard`, `register_value_rule`, `validate_row`, `RowValidationError`, `ValidationPipeline`, `IntegrationBindingConfig`, `EmptyBindingConfig`, `DeploymentRow`, `RunEventPayload`, `AuditDetails` |
 | `agent_director_db/alembic.ini`, `migrations/` | Packaged Alembic config, `env.py`, revision template, privilege-safe `helpers.py` (with `RUNTIME_ROLES`), and `versions/`, which holds the single baseline revision `0001_baseline` |
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
+| `agent_director_db/database_mark.py` | Reads and writes the mark that tells a restored database from the original (see "The mark of a database") |
 | `agent_director_db/runtime_grants.py` | The check of what each runtime role holds and of the triggers of every append-only and delete-guarded table, `RuntimeGrantsError`, `ProtectionTriggerError` and `repair_statements` |
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), importable without the `ops` extra |
@@ -65,7 +66,7 @@ The `db-migrator` image has no console scripts. It ships `/usr/local/bin/directo
 
 `upgrade` opens one connection for the whole run. It takes a session-level `pg_try_advisory_lock` on it and polls every 2 seconds, and the same session then runs the DDL, so losing the session rolls back the DDL together with the lock. While it waits it logs the holder's pid, user name, application name and client address (`client_addr=hidden` when the holder is a session of another role, whose address PostgreSQL does not show to this one). The wait is the first thing that happens, before any dump: a purge, an export or an import in progress holds the same key, so the migrator waits for it (see "Interactions with deploys"). The holder's own run time must fit inside the waiting migrator's `--lock-timeout` and the deploy wait budget. If the holder is a stuck session, an operator with the right to do so ends it with `SELECT pg_terminate_backend(<pid>)` (the pid is in the log line), after confirming it is not a migration in progress. The session sets `lock_timeout=10s` (a DDL statement that waits on a table lock fails fast), `statement_timeout=0` (DDL is never time-boxed) and `client_connection_check_interval=10s` (a statement ends soon after its client closed the connection). A node that is lost closes nothing, so every session that takes the lock, an import's and an export's included, also sets `tcp_keepalives_idle=30`, `tcp_keepalives_interval=10` and `tcp_keepalives_count=5`: the server then ends the session, and frees the lock, about 80 seconds after the node is gone.
 
-Under the lock it re-asserts the baseline grants and, on a database that already has a schema, checks that every append-only and delete-guarded table still has its triggers (see "A missing append-only trigger") and that every runtime role and the probe role hold the privileges the baseline gives them (see "A recreated runtime role"), judged by the revisions the database holds (see "Rules and revisions"), then decides between three cases:
+Under the lock it refuses a database whose mark forbids a migration (see "The mark of a database"), re-asserts the baseline grants and, on a database that already has a schema, checks that every append-only and delete-guarded table still has its triggers (see "A missing append-only trigger") and that every runtime role and the probe role hold the privileges the baseline gives them (see "A recreated runtime role"), judged by the revisions the database holds (see "Rules and revisions"), then decides between three cases:
 
 - **Fresh install** (no `alembic_version`, and `public` holds only extension members): no backup, apply the whole chain.
 - **Up to date**: nothing to apply.
@@ -391,6 +392,30 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
 6. Scale back up. The migrator re-asserts the baseline grants before it applies anything, so the recreated database gets back its `PUBLIC` revokes, the `CONNECT` grants of the owner, the runtime roles and the probe role, and the default `EXECUTE` revoke. The table and default privileges of the runtime roles come from the dump, and the runner checks them before it applies any revision newer than the dump.
 
 `libs/db/tests/unit/test_backup_restore_drill.py` runs this procedure against the test server, restoring over a database that had been migrated one revision past the dump, and checks that a function the newer revision creates is executable by neither `PUBLIC` nor the probe role.
+
+## The mark of a database
+
+The migrator keeps a mark in the comment of the `platform` database (`COMMENT ON DATABASE`). `pg_dump` leaves that comment out, so a database that was filled from a dump has no mark, whatever the age of the dump. A rename keeps the mark, and a copy made with `CREATE DATABASE ... TEMPLATE` has none. Every role can read it, and only the owner can change it. **Nobody may comment on this database by hand.**
+
+| Comment | Meaning |
+|---|---|
+| `agent-director v1 state=open` | In use. ` restored=<time>` follows if the data ever came from a restore |
+| `agent-director v1 state=loading` | A restore is filling the database and has not finished |
+| `agent-director v1 state=locked since=<time> cause=<word> backup=<time or unknown>` | The data came from a restore that nobody has confirmed |
+
+Times are UTC with microseconds (`2026-12-27T11:44:03.000000Z`). `database_mark.read` accepts only text that `database_mark.write` produces.
+
+`director-db upgrade` reads the mark under the migration lock, after it has refused a schema that is ahead of the image and before it changes anything:
+
+- **No mark, empty database:** it writes `open` before the first revision, so an install that dies half-way is not taken for a restored database.
+- **No mark, but a schema:** it writes `open` once the schema is at head and the roles are checked, and logs `the database had a schema and no mark; marked it as open`. That happens after a restore from a dump and once for a database from before the mark existed.
+- **`open` or `locked`:** it migrates and leaves the mark as it is.
+- **`loading`:** refused with `DatabaseMarkError` (exit 1), because the data is incomplete. Restore the backup into a new database.
+- **Any other comment:** refused with `DatabaseMarkError` (exit 1). The message gives the statement that shows the comment; it never prints the text. If the comment starts with `agent-director`, a newer release may have written it, so deploy that release. Otherwise save the text elsewhere, remove it as the owner with `COMMENT ON DATABASE platform IS NULL`, and let the migrator run again.
+
+Only `director-db upgrade` handles the mark. A direct `alembic upgrade` neither checks nor sets it, and the Vikunja database has none. The mark does not notice a volume snapshot, a disk image, or tables that were dropped and loaded again inside the same database: these keep the comment.
+
+To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()`.
 
 ## Identity schema
 
