@@ -45,8 +45,22 @@ def scratch_namespace(integration_env: IntegrationEnvironment) -> Iterator[str]:
         "kind": "Namespace",
         "metadata": {"name": name, "labels": labels},
     }
+    # The probes must pass a quota that asks every pod for requests and limits.
+    quota = {
+        "apiVersion": "v1",
+        "kind": "ResourceQuota",
+        "metadata": {"name": "small", "namespace": name},
+        "spec": {
+            "hard": {
+                f"{kind}.{resource}": amount
+                for kind in ("requests", "limits")
+                for resource, amount in (("cpu", "1"), ("memory", "1Gi"))
+            }
+        },
+    }
     contract.kubectl("create", "--filename", "-", stdin=json.dumps(namespace))
     try:
+        contract.kubectl("create", "--filename", "-", stdin=json.dumps(quota))
         yield name
     finally:
         try:

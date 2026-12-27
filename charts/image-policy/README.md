@@ -11,7 +11,7 @@ The list is the platform's own images (written by the deploy command), the third
 The deploy installs the chart twice:
 
 1. Before the Postgres operator, `charts/platform` and `charts/agent-substrate`, with the images of this version, and in `previousImages` every image of the live list. A pod of the running version that restarts during the upgrade is therefore not refused.
-2. After the last rollout, with `previousImages: []`. An image is revoked only by this last policy step. It waits first until no pod, Deployment, StatefulSet or DaemonSet in a covered namespace uses an image that the new list lacks (`image_policy.py wait-unused`), because the Postgres operator can still be replacing a database pod. It does not read Jobs and CronJobs: those of the charts are finished by then, but one that you made yourself with an old image is refused at its next pod.
+2. After the last rollout, with `previousImages: []`. An image is revoked only by this last policy step. It waits first until no pod, Deployment, StatefulSet, DaemonSet or unfinished Job in a covered namespace uses an image that the new list lacks (`image_policy.py wait-unused`), because the Postgres operator can still be replacing a database pod. A CronJob that uses such an image stops the deploy at once, by name, because nothing would replace it: change its image, delete it, or list the image in `IMAGE_POLICY_VALUES`.
 
 After each, the deploy waits until the live policy equals the rendered one, with no image or namespace more or less, and refuses a test pod (`tools/scripts/image_policy.py wait-active`). A new policy needs a few seconds to become active, and Helm does not wait for that.
 
@@ -33,7 +33,7 @@ Every rule of the schema is also checked in the templates, because `helm templat
 | `previousImages` | `[]` | Written like `additionalImages`. The deploy command sets it to the live list while an upgrade or a rollback is in progress; a caller's file cannot. |
 | `emergencyImages` | `[]` | Objects with `image` (digest form only), `reason`, `added` and `review_by` (`YYYY-MM-DD`). |
 | `allowTagReferences` | `false` | Kind only (`values-kind.yaml`): the list approves a name, not content. |
-| `includeTestImages` | `false` | Kind only: adds the inventory's `test` entries, such as the mock tailnet's Headscale. |
+| `includeTestImages` | `false` | Kind only (`values-mock-tailnet.yaml`, with `MOCK_TAILNET=true`): adds the inventory's `test` entries, such as the mock tailnet's Headscale. |
 | `enforcement.mode` | `enforce` | `enforce` renders `[Deny, Audit]`. `report` renders `[Warn, Audit]`. |
 | `enforcement.reason` | `""` | Required in report mode. Printed by `NOTES.txt` and kept in an annotation. |
 
@@ -81,4 +81,5 @@ Uninstalling the release, or rolling back to a revision in report mode, ends enf
 - Whoever can change the policy, its binding or the Helm release can switch it off. Uninstalling the release, or rolling back to a report-mode revision, ends enforcement.
 - With `allowTagReferences` the list approves a name, not content. Kind only.
 - `review_by` of an emergency image is a reminder; an expired entry is still admitted.
+- The test pods ask for 10m CPU and 16Mi of memory. A namespace whose `LimitRange` or quota refuses that stops the deploy, although larger pods could start there.
 - The RBAC guard in `tests/unit/test_image_policy_chart.py` checks this repository's charts, not rights that already exist in the cluster. The vendor operator chart is outside it; its `rbac.create` is held false by a chart contract test.

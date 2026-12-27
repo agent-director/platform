@@ -405,7 +405,7 @@ A refused pod of a Deployment, StatefulSet or Job never appears in `get pods`: i
 
 On kind, `deploy.sh` builds the list from the two chart renders:
 - Every image that `tools/scripts/images.py` finds is listed as `ghcr.io/agent-director/<name>:<IMAGE_TAG>`. `IMAGE_TAG` is `local` unless you set it.
-- Every image of [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml) is listed by digest, with the test images.
+- Every image of [`charts/image-policy/files/third-party-images.yaml`](charts/image-policy/files/third-party-images.yaml) is listed by digest. Test images, such as Headscale, are listed only when `MOCK_TAILNET=true`.
 - The covered namespaces are those that the renders use, the three release namespaces, and `mock-tailnet` when `MOCK_TAILNET=true`.
 - `values-kind.yaml` allows tags, so a tag approves a name and not content. A production list holds digests only.
 
@@ -418,7 +418,7 @@ printf 'additionalImages:\n  - ghcr.io/me/worker:dev\n' > "$PWD/.cache/worker-po
 make deploy IMAGE_POLICY_VALUES="$PWD/.cache/worker-policy.yaml"
 ```
 
-Your file comes before `values-kind.yaml` and the generated one, so it cannot replace `firstPartyImages` or `namespaces`, or switch off the tags and test images that kind needs. Run `make deploy` again for each new image: a deploy replaces the list, and an image that no values file names is refused again. The toolkit's `make test-e2e` does this for its worker image.
+Your file comes before `values-kind.yaml` and the generated one, so it cannot replace `firstPartyImages` or `namespaces`, or switch off the tags that kind needs. It can switch off the test images with `includeTestImages: false`; a deploy with `MOCK_TAILNET=true` then stops before it changes anything. Run `make deploy` again for each new image: a deploy replaces the list, and an image that no values file names is refused again. The toolkit's `make test-e2e` does this for its worker image.
 
 A deploy with another `IMAGE_TAG` also approves every image of the live list, until its last policy step installs the list of the new version alone. Only then is an old image refused. Before that step the deploy waits up to 600 seconds until no pod, Deployment, StatefulSet or DaemonSet in a covered namespace uses an image that the new list lacks. If one still does, the deploy fails, names it and leaves the list as it is. This also happens when a worker with an image that you built still runs, and this deploy got no `IMAGE_POLICY_VALUES` file that lists the image: pass the file again, or delete the worker.
 

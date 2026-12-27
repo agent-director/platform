@@ -1182,16 +1182,17 @@ def test_a_new_chart_that_the_policy_does_not_know_is_reported(
     assert ("third-party-images.yaml" in report(found)) is (len(problems) == 2)
 
 
-def test_a_test_image_is_not_in_the_default_list_and_is_in_the_kind_list(
+def test_a_test_image_is_listed_only_with_the_values_of_the_mock(
     run_commands: tuple[str, ...],
 ) -> None:
     headscale = "docker.io/headscale/headscale"
     default = rendered_policy(REPO_ROOT, [TEST_IMAGES])
-    kind = rendered_policy(
-        REPO_ROOT, [TEST_IMAGES, Path("charts/image-policy/values-kind.yaml")]
+    mock = rendered_policy(
+        REPO_ROOT,
+        [TEST_IMAGES, Path("charts/image-policy/values-mock-tailnet.yaml")],
     )
     assert not [image for image in default.approved if image.startswith(headscale)]
-    assert [image for image in kind.approved if image.startswith(headscale)]
+    assert [image for image in mock.approved if image.startswith(headscale)]
     missing = image_problems(REPO_ROOT, run_commands, default.approved)
     assert any(headscale in item for item in missing)
 

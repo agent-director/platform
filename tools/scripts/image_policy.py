@@ -61,6 +61,8 @@ IMAGE_USERS = {
     "Deployment": "deployments.apps",
     "StatefulSet": "statefulsets.apps",
     "DaemonSet": "daemonsets.apps",
+    "Job": "jobs.batch",
+    "CronJob": "cronjobs.batch",
 }
 
 COMMAND_TIMEOUT = 30.0
@@ -78,6 +80,12 @@ MIN_SECONDS = 5.0
 PAUSE = 1.0
 DETAIL_LIMIT = 300
 PROBE_IMAGE = "image-policy.invalid/probe@sha256:" + "0" * 64
+# A quota refuses a pod that names no requests or limits.
+PROBE_RESOURCES = {"cpu": "10m", "memory": "16Mi"}
+# Refusals by the namespace's own rules, which waiting does not change.
+PROBE_REJECTED = re.compile(
+    r"(?:exceeded|failed) quota|violates PodSecurity|(?:minimum|maximum) \S+ usage per "
+)
 
 API_VERSION = "admissionregistration.k8s.io/v1"
 POLICY_KIND = "ValidatingAdmissionPolicy"
@@ -866,6 +874,10 @@ def probe_pod(namespace: str, image: str) -> str:
                     {
                         "name": "probe",
                         "image": image,
+                        "resources": {
+                            "requests": PROBE_RESOURCES,
+                            "limits": PROBE_RESOURCES,
+                        },
                         "securityContext": {
                             "allowPrivilegeEscalation": False,
                             "capabilities": {"drop": ["ALL"]},
@@ -882,7 +894,7 @@ def probe(
 ) -> subprocess.CompletedProcess[str]:
     """A server-side dry run of a pod. Each call is a new kubectl process and connection."""
     try:
-        return cluster.run(
+        result = cluster.run(
             "create",
             "--dry-run=server",
             "--namespace",
@@ -896,6 +908,12 @@ def probe(
         )
     except NotReady as error:
         raise NotReady(f"namespace {namespace}, probe of {image}: {error}") from None
+    if result.returncode != 0 and PROBE_REJECTED.search(squeeze(result.stderr)):
+        raise ImagePolicyError(
+            f"a rule of namespace {namespace} other than the image policy rejects the probe pod, "
+            f"so nothing can be proven there: {detail(result)}"
+        )
+    return result
 
 
 def approved_probe_image(policy: Policy) -> str:
@@ -1115,8 +1133,14 @@ def image_users(cluster: Cluster, namespace: str, images: Collection[str]) -> li
         kind, name = user.get("kind"), (user.get("metadata") or {}).get("name")
         if kind not in IMAGE_USERS or not name:
             raise NotReady(f"{source} gave an unexpected object")
-        phase = (user.get("status") or {}).get("phase")
-        if kind == "Pod" and phase in ("Succeeded", "Failed"):
+        status = user.get("status") or {}
+        if kind == "Pod" and status.get("phase") in ("Succeeded", "Failed"):
+            continue
+        if kind == "Job" and any(
+            condition.get("type") in ("Complete", "Failed")
+            and condition.get("status") == "True"
+            for condition in status.get("conditions") or []
+        ):
             continue
         used = {policy_reference(image, user) for image in pod_images(user)}
         found += [
@@ -1139,7 +1163,7 @@ def wait_unused(
     ``final`` no longer approves.
 
     An operator can still be replacing its pods when every rollout of the deploy is finished.
-    Jobs and CronJobs are not read: those of the charts are finished by then.
+    Nothing replaces the image of a CronJob, so one that uses a dropped image fails at once.
     """
     expected = read_render(final, release)
     deadline = clock() + timeout
@@ -1162,6 +1186,10 @@ def wait_unused(
                 "replaced, delete the objects, or list the images in the file that "
                 "IMAGE_POLICY_VALUES names, and deploy again"
             )
+            if any(user.startswith("CronJob ") for user in users):
+                raise ImagePolicyError(
+                    f"the next run of a CronJob would be refused: {last}"
+                )
         except NotReady as error:
             last = str(error)
         if clock() >= deadline:
@@ -1229,7 +1257,8 @@ def check_upgrade(
             "the policy would refuse the rendered workloads, because these images are not on "
             f"the list: {', '.join(missing)}; add an image that you built to additionalImages in "
             "the file that IMAGE_POLICY_VALUES names, and a third-party image to "
-            "charts/image-policy/files/third-party-images.yaml"
+            "charts/image-policy/files/third-party-images.yaml. The mock tailnet needs "
+            "includeTestImages, which that file must not switch off"
         )
     summary = (
         f"{rendered.name}: enforcing, list revision {rendered.revision}, "

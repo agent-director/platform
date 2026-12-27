@@ -2799,18 +2799,39 @@ def test_a_caller_file_cannot_replace_the_generated_list_or_namespaces(
         assert not [image for image in installed_list(harness, step) if "evil" in image]
 
 
-def test_a_caller_file_cannot_switch_off_what_a_kind_deploy_needs(
+@pytest.mark.parametrize(
+    "setting", ["includeTestImages: false\n", "includeTestImages: true\n", ""]
+)
+def test_without_the_mock_only_a_caller_can_approve_the_test_images(
+    harness: ScriptHarness, setting: str
+) -> None:
+    caller = harness.root / "caller-policy.yaml"
+    caller.write_text(f"{setting}allowTagReferences: false\n")
+    harness.env["IMAGE_POLICY_VALUES"] = str(caller)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    listed = installed_list(harness, "final")
+    headscale = [image for image in listed if "headscale/headscale@" in image]
+    assert bool(headscale) is ("true" in setting)
+    # The tags that kind needs stay, whatever the caller says.
+    assert "ghcr.io/agent-director/unit:local" in listed
+
+
+def test_the_mock_lists_its_image_and_a_caller_who_switches_it_off_stops_the_deploy(
     mock_harness: ScriptHarness,
 ) -> None:
+    assert mock_harness.run("deploy.sh", "deploy").returncode == 0
+    listed = installed_list(mock_harness, "final")
+    assert [image for image in listed if "headscale/headscale@" in image]
+    (mock_harness.root / "commands.log").unlink()
     caller = mock_harness.root / "caller-policy.yaml"
-    caller.write_text("includeTestImages: false\nallowTagReferences: false\n")
+    caller.write_text("includeTestImages: false\n")
     mock_harness.env["IMAGE_POLICY_VALUES"] = str(caller)
     result = mock_harness.run("deploy.sh", "deploy")
-    assert result.returncode == 0, result.stderr
-    for step in ("upgrade", "final"):
-        listed = installed_list(mock_harness, step)
-        assert [image for image in listed if "headscale/headscale@" in image]
-        assert "ghcr.io/agent-director/unit:local" in listed
+    assert result.returncode != 0
+    assert "docker.io/headscale/headscale@sha256:" in result.stderr
+    assert "includeTestImages" in result.stderr
+    assert cluster_changes(mock_harness) == []
 
 
 @pytest.mark.parametrize(

@@ -204,7 +204,7 @@ print_deploy_command() {
 # the worker, so that Pod Security has nothing to refuse.
 check_worker_admitted() {
     local answer pod
-    pod=$(printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s-admission"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"worker","image":"%s","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
+    pod=$(printf '{"apiVersion":"v1","kind":"Pod","metadata":{"name":"%s-admission"},"spec":{"automountServiceAccountToken":false,"securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"worker","image":"%s","resources":{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"10m","memory":"16Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
         "$WORKER" "$NEXUS_IMAGE")
     if answer=$("${KC[@]}" --request-timeout=20s -n "$NAMESPACE" create --dry-run=server -f - -o name \
         <<< "$pod" 2>&1); then

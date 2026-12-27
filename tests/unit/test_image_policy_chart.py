@@ -299,9 +299,13 @@ def test_tag_references_render_only_with_allowTagReferences(chart: Path) -> None
     assert {FIRST_TAG, THIRD_TAG} <= set(approved(policy))
 
 
-def test_the_kind_values_file_is_only_the_two_switches() -> None:
-    kind = yaml.safe_load((ROOT / "charts/image-policy/values-kind.yaml").read_text())
-    assert kind == {"allowTagReferences": True, "includeTestImages": True}
+def test_each_kind_values_file_is_only_its_switch() -> None:
+    chart = ROOT / "charts/image-policy"
+    for name, switch in (
+        ("values-kind.yaml", "allowTagReferences"),
+        ("values-mock-tailnet.yaml", "includeTestImages"),
+    ):
+        assert yaml.safe_load((chart / name).read_text()) == {switch: True}
 
 
 def test_no_checked_in_file_names_a_first_party_digest_or_a_list() -> None:

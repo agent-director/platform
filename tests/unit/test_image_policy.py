@@ -41,7 +41,9 @@ IMAGES = sorted([API, RELAY, POSTGRES])
 NAMESPACES = ["platform", "agent-substrate", "agent-workloads", "ate-system"]
 PROBE = "image-policy.invalid/probe@sha256:" + "0" * 64
 MARKER = "SECRET-MARKER-4711"
-USER_KINDS = "pods,deployments.apps,statefulsets.apps,daemonsets.apps"
+USER_KINDS = (
+    "pods,deployments.apps,statefulsets.apps,daemonsets.apps,jobs.batch,cronjobs.batch"
+)
 
 Answer = subprocess.CompletedProcess[str]
 Pair = dict[str, Any]
@@ -1354,6 +1356,9 @@ def test_the_probe_is_a_restricted_dry_run_pod_in_the_namespace_of_each_call() -
         "seccompProfile": {"type": "RuntimeDefault"},
     }
     (container,) = spec["containers"]
+    # A quota refuses a pod without them.
+    small = {"cpu": "10m", "memory": "16Mi"}
+    assert container["resources"] == {"requests": small, "limits": small}
     assert container["securityContext"] == {
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},
@@ -1480,6 +1485,31 @@ def answers_the_approved_probe(answer: Answer) -> Hook:
     return hook
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "exceeded quota: small, requested: pods=1, used: pods=9, limited: pods=9",
+        "failed quota: small: must specify requests.storage for: probe",
+        'violates PodSecurity "restricted:latest": runAsNonRoot != true',
+        "[minimum cpu usage per Container is 100m, but request is 10m]",
+        "maximum memory usage per Pod is 8Mi, but limit is 16777216",
+    ],
+    ids=["quota-used-up", "quota-needs-more", "pod-security", "minimum", "maximum"],
+)
+def test_a_probe_that_a_rule_of_the_namespace_rejects_fails_at_once(
+    capsys: pytest.CaptureFixture[str], reason: str
+) -> None:
+    text = f'Error from server (Forbidden): pods "p" is forbidden: {reason}'
+    for hook in (refuses(text), answers_the_approved_probe(done(1, "", text))):
+        kubectl = world(existing={"platform"})
+        kubectl.on(hook)
+        result = go(capsys, kubectl, *waiting())
+        assert result.code == 1
+        assert "a rule of namespace platform other than the image policy" in result.err
+        assert reason in result.err
+        assert kubectl.clock.elapsed == 0
+
+
 def hangs(call: Call) -> Answer | None:
     if call.arguments[0] == "create" and PROBE in (call.stdin or ""):
         raise subprocess.TimeoutExpired(call.argv, call.timeout)
@@ -1514,13 +1544,6 @@ NOT_A_PROOF: list[tuple[str, Hook, str]] = [
         "another-image",
         refuses(denial("ghcr.io/agent-director/other:1")),
         "ghcr.io/agent-director/other:1",
-    ),
-    (
-        "pod-security",
-        refuses(
-            'Error from server (Forbidden): pods "x" is forbidden: violates PodSecurity "restricted:latest"'
-        ),
-        "violates PodSecurity",
     ),
     (
         "missing-service-account",
@@ -2643,6 +2666,17 @@ USES_OLD: dict[str, tuple[dict[str, Any], str]] = {
     "deployment": (workload(runs(OLD)), "Deployment x"),
     "stateful-set": (workload(runs(OLD), "StatefulSet"), "StatefulSet x"),
     "daemon-set": (workload(runs(OLD), "DaemonSet"), "DaemonSet x"),
+    "job": (workload(runs(OLD), "Job"), "Job x"),
+    "retrying-job": (
+        {
+            **workload(runs(OLD), "Job"),
+            "status": {
+                "failed": 1,
+                "conditions": [{"type": "Failed", "status": "False"}],
+            },
+        },
+        "Job x",
+    ),
 }
 
 
@@ -2658,6 +2692,34 @@ def test_wait_unused_names_what_still_uses_a_dropped_image(
     assert f"{name} in namespace ate-system uses {OLD}" in result.err
     assert "IMAGE_POLICY_VALUES" in result.err
     assert 600 <= kubectl.clock.elapsed < 610
+
+
+def test_wait_unused_stops_at_once_at_a_cron_job(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    nightly = {
+        "kind": "CronJob",
+        "metadata": {"name": "nightly"},
+        "spec": {"jobTemplate": {"spec": {"template": {"spec": runs(OLD)}}}},
+    }
+    kubectl = wide_world(platform=[nightly])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 1
+    assert "the next run of a CronJob would be refused" in result.err
+    assert f"CronJob nightly in namespace platform uses {OLD}" in result.err
+    assert kubectl.clock.elapsed == 0
+
+
+@pytest.mark.parametrize("state", ["Complete", "Failed"])
+def test_wait_unused_ignores_a_finished_job(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, state: str
+) -> None:
+    conditions = [{"type": state, "status": "True"}]
+    job = {**workload(runs(OLD), "Job"), "status": {"conditions": conditions}}
+    kubectl = wide_world(platform=[job])
+    result = unused(capsys, tmp_path, kubectl)
+    assert result.code == 0, result.err
+    assert kubectl.clock.elapsed == 0
 
 
 def test_wait_unused_waits_until_the_last_pod_is_gone(

@@ -289,9 +289,11 @@ image_policy_on_cluster() {
 
 # The policy has two lists. `final` holds the images of this deploy, and `upgrade` also those of the live list, so that
 # the version that runs now is not refused while a deploy is in progress. A Helm list replaces an earlier one, so the
-# caller's file comes first: it can replace neither what a kind deploy needs nor the generated values.
+# caller's file comes before the tags that a kind deploy needs and the generated values. It comes after the test
+# images of the mock, so that a caller who switches them off gets a list without them.
 set_image_policy_args() {
     IMAGE_POLICY_ARGS=()
+    if [[ "$MOCK_TAILNET" == true ]]; then IMAGE_POLICY_ARGS+=(-f charts/image-policy/values-mock-tailnet.yaml); fi
     if [[ -n "$IMAGE_POLICY_VALUES" ]]; then IMAGE_POLICY_ARGS+=(-f "$IMAGE_POLICY_DIRECTORY/caller.yaml"); fi
     IMAGE_POLICY_ARGS+=(-f charts/image-policy/values-kind.yaml -f "$IMAGE_POLICY_DIRECTORY/$1-values.json")
 }
@@ -316,7 +318,11 @@ prepare_image_policy() {
         --substrate-namespace "$SUBSTRATE_NAMESPACE" --operator-namespace "$PROVIDER_NAMESPACE" \
         ${mock[@]+"${mock[@]}"} > "$IMAGE_POLICY_DIRECTORY/final-values.json"
     render_image_policy final
-    { cat "$IMAGE_POLICY_DIRECTORY/final.yaml"; render_workloads; } | image_policy_on_cluster check-upgrade
+    {
+        cat "$IMAGE_POLICY_DIRECTORY/final.yaml"
+        render_workloads
+        if [[ "$MOCK_TAILNET" == true ]]; then printf '\n---\n'; cat tests/integration/tailnet/headscale.yaml; fi
+    } | image_policy_on_cluster check-upgrade
     image_policy_on_cluster keep-live-list --values "$IMAGE_POLICY_DIRECTORY/final-values.json" \
         > "$IMAGE_POLICY_DIRECTORY/upgrade-values.json"
     render_image_policy upgrade

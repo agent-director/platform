@@ -817,6 +817,9 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
             "seccompProfile": {"type": "RuntimeDefault"},
         },
     }
+    # A quota refuses a pod without them.
+    small = {"cpu": "10m", "memory": "16Mi"}
+    assert container["resources"] == {"requests": small, "limits": small}
     assert container["securityContext"] == {
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},
