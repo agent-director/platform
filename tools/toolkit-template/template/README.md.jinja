@@ -109,6 +109,10 @@ Push a tag named `vMAJOR.MINOR.PATCH` on a commit that is on the default branch.
 
 A tag can point to a different image later: running the publish job again for the same tag pushes again and replaces the image behind it. Whoever uses the {{ 'images' if both else 'image' }} should pin the digest (`<image>@sha256:<digest>`, shown in the publish job's log and on the package page) and not the tag. Fix a failed or faulty release with a new patch version, not by moving the tag or running the job again.
 
+## Running the {{ 'images' if both else 'image' }}
+
+Whatever runs the {{ 'images' if both else 'image' }} must mount a writable `/tmp` with a size limit, such as an `emptyDir` or a tmpfs: `HOME` and `TMPDIR` point there, so that the root filesystem and `/workspace` can be read-only.
+
 ## Updating from the template
 
 Files such as `Makefile`, `pyproject.toml`, `images/` and `scripts/` come from the template. To update them:
