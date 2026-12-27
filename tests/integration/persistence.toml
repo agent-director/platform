@@ -1,0 +1,195 @@
+# What becomes of everything the platform stores when its machine is lost.
+# tests/README.md, "Persistence list", explains the fields and what to do when a guard fails.
+#
+# `tests/unit/test_persistence_list.py` fails for a database, volume, bucket or Secret of the
+# charts that has no entry here, and for an entry that no chart declares any more.
+# `tests/integration/test_persistence_live.py` fails for one in a running cluster that has no
+# entry. `runtime-` before a kind marks a store that no chart declares, because the platform
+# or its operator creates it. Only such a name may end with `*`.
+#
+# What never enters the cluster cannot be listed: the private half of the backup key is one
+# such thing, and an operator who loses it has no backup.
+
+# --- Restored ---------------------------------------------------------------------------
+
+[[store]]
+kind = "database"
+name = "platform"
+fate = "restored"
+reason = "the canonical record of users, projects, definitions, runs and decisions"
+owner = "1.7"
+proof_pending = "recovery job"
+
+[[store]]
+kind = "database"
+name = "vikunja"
+fate = "restored"
+reason = "the tasks that people and agents work on"
+owner = "0.12"
+proof_pending = "recovery job"
+
+[[store]]
+kind = "volume"
+name = "pgdata-platform-db"
+fate = "restored"
+reason = "holds every database; the restored ones come back from their dumps, not as a volume"
+owner = "1.7"
+proof_pending = "recovery job"
+
+# --- Lost on purpose --------------------------------------------------------------------
+
+[[store]]
+kind = "database"
+name = "temporal"
+fate = "lost"
+reason = "workflows in progress; a restored one could repeat what it already did outside"
+owner = "1.7"
+
+[[store]]
+kind = "database"
+name = "temporal_visibility"
+fate = "lost"
+reason = "the search index of the workflows in the database temporal"
+owner = "1.7"
+
+[[store]]
+kind = "database"
+name = "langfuse"
+fate = "lost"
+reason = "traces help to debug recent runs and are no record of the platform"
+owner = "1.5b"
+
+[[store]]
+kind = "database"
+name = "agent_substrate"
+fate = "lost"
+reason = "describes sandboxes that are gone with the machine"
+owner = "2.1"
+
+[[store]]
+kind = "bucket"
+name = "substrate-snapshots"
+fate = "lost"
+reason = "snapshots of sandboxes that are gone with the machine"
+owner = "2.1"
+
+[[store]]
+kind = "bucket"
+name = "platform-db-backups"
+fate = "lost"
+reason = "a dump helps only while its machine exists; a recovery uses a copy outside the cluster"
+owner = "1.7"
+
+[[store]]
+kind = "volume"
+name = "platform-rustfs-data"
+fate = "lost"
+reason = "holds only the buckets, and all of them are lost"
+owner = "1.7"
+
+[[store]]
+kind = "volume"
+name = "platform-tailscale-data"
+fate = "lost"
+reason = "the ingress joins the tailnet as a new node with its auth key"
+owner = "1.2"
+
+[[store]]
+kind = "secret"
+name = "*.credentials.postgresql.acid.zalan.do"
+fate = "lost"
+reason = "the operator generates a password for each database role"
+owner = "1.7"
+
+[[store]]
+kind = "secret"
+name = "platform-db-tls"
+fate = "lost"
+reason = "the chart generates the certificate"
+owner = "1.7"
+
+[[store]]
+kind = "secret"
+name = "platform-db-backup-writer"
+fate = "lost"
+reason = "the chart generates the key that may only write backups"
+owner = "1.7"
+
+[[store]]
+kind = "secret"
+name = "platform-rustfs-auth"
+fate = "lost"
+reason = "the chart generates the root key of the object store"
+owner = "1.7"
+
+[[store]]
+kind = "secret"
+name = "platform-rustfs-tls"
+fate = "lost"
+reason = "the chart generates the certificate"
+owner = "1.7"
+
+[[store]]
+kind = "secret"
+name = "platform-vikunja-token-orchestrator"
+fate = "lost"
+reason = "the chart generates the token, and each start writes its hash to the database"
+owner = "0.12"
+
+[[store]]
+kind = "secret"
+name = "platform-vikunja-token-dashboard"
+fate = "lost"
+reason = "the chart generates the token, and each start writes its hash to the database"
+owner = "0.12"
+
+[[store]]
+kind = "secret"
+name = "platform-langfuse-secret"
+fate = "lost"
+reason = "protects sessions and keys of the Langfuse database, which is lost too"
+owner = "1.5b"
+
+[[store]]
+kind = "secret"
+name = "platform-secrets"
+fate = "lost"
+reason = "the master key of the model proxy, which every deploy writes from the chart values"
+owner = "1.3"
+
+[[store]]
+kind = "secret"
+name = "agent-substrate-tls"
+fate = "lost"
+reason = "the chart generates the certificates"
+owner = "2.1"
+
+[[store]]
+kind = "runtime-secret"
+name = "mock-tailnet-ingress-*"
+fate = "lost"
+reason = "key and certificate of the mock tailnet, which only test clusters have"
+owner = "0.7"
+
+# --- Kept outside the cluster by the operator -------------------------------------------
+
+[[store]]
+kind = "secret"
+name = "tailscale-auth"
+fate = "outside"
+reason = "the operator creates the auth key in the Tailscale console"
+owner = "1.2"
+
+[[store]]
+kind = "runtime-secret"
+name = "ghcr-secret"
+fate = "outside"
+reason = "deploy.sh writes the operator's registry token from its environment"
+owner = "0.17"
+
+[[store]]
+kind = "runtime-secret"
+name = "cred-*"
+fate = "outside"
+reason = "the value of a credential; its row is restored and still names this Secret"
+owner = "1.3"
