@@ -1,16 +1,25 @@
 """PostgreSQL 18 test server and per-worker databases.
 
 The controlling pytest process (the xdist controller, or the only process under
-``-n 0``) starts one server on a loopback ephemeral port from the mise-managed
-PostgreSQL binaries and stops it on exit. xdist workers read the address from
-``workerinput`` and never own the server.
+``-n 0``) starts one server on a loopback ephemeral port and stops it on exit.
+xdist workers read the address from ``workerinput`` and never own the server.
+
+On macOS the server runs in a Docker container with its data on a tmpfs. A run
+creates and deletes several hundred thousand files, and on the host every one of
+them goes through endpoint security and file-sync software. Everywhere else, and
+on macOS when Docker cannot run the container, the server is the mise-managed
+PostgreSQL with its data under ``.cache/pytest/pg18``. The client tools
+(``bin_dir``) always come from mise.
 """
 
+import asyncio
+import contextlib
 import os
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -28,7 +37,42 @@ _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
-_BIND_FAILURE_MARKERS = ("Address already in use", "could not bind")
+_PROBE_TIMEOUT_SECONDS = 10.0
+_BIND_FAILURE_MARKERS = (
+    "Address already in use",
+    "address already in use",
+    "could not bind",
+    "port is already allocated",
+)
+_SERVER_OPTIONS = ("-c", "fsync=off", "-c", "max_connections=200")
+
+# Outside tests/, because Renovate ignores that directory.
+_CONTAINER_IMAGE = (
+    (Path(__file__).resolve().parents[2] / "postgres-test-image.txt")
+    .read_text(encoding="utf-8")
+    .strip()
+)
+_CONTAINER_PREFIX = "agent-director-test-pg-"
+_CONTAINER_LABEL = "agent-director.test-pg"
+_FALLBACK = "on this host, because the container was not usable: "
+_DOCKER_TIMEOUT_SECONDS = 20
+_PULL_TIMEOUT_SECONDS = 300
+# Tests write times from this process's clock that the server compares with its
+# own, with margins of 1 second or more. Docker's VM keeps a separate clock.
+_MAX_CLOCK_SKEW_SECONDS = 0.5
+# The container lives as long as its standard input, which only the controlling
+# pytest process holds open. The kernel closes it however that process ends, so a
+# killed run leaves no container behind. The signal is repeated because PID 1
+# ignores it until PostgreSQL has installed its handlers. Connections through the
+# published port arrive from the bridge's gateway, so other containers are refused.
+_CONTAINER_SCRIPT = """\
+initdb --auth=trust --username=postgres --encoding=UTF8 --locale=C --no-sync -D "$PGDATA"
+gateway=$(ip route | awk '$1 == "default" { print $3 }')
+echo "host all all $gateway/32 trust" >> "$PGDATA/pg_hba.conf"
+exec 3<&0
+(cat <&3 >/dev/null; while kill -QUIT 1; do sleep 1; done) &
+exec postgres "$@" 3<&-
+"""
 
 _SERVER_STASH = pytest.StashKey[dict[str, str]]()
 
@@ -38,7 +82,9 @@ class _Run:
     bin_dir: Path
     run_dir: Path
     data_dir: Path
+    name: str = ""
     process: "subprocess.Popen[bytes] | None" = None
+    container: str | None = None
 
 
 _RUN_STASH = pytest.StashKey[_Run]()
@@ -49,6 +95,13 @@ class PgServer:
     host: str
     port: int
     bin_dir: Path
+    name: str
+    client_addr: str
+    """The address the server sees for this process's connections."""
+
+    def admin_connection(self) -> "psycopg.Connection[Any]":
+        """A superuser connection to this server, not to another one on its port."""
+        return _admin_connection(self.port, self.name)
 
 
 @dataclass(frozen=True)
@@ -132,7 +185,12 @@ def _remove_stale_runs(base: Path) -> None:
                 continue
             if not _pid_alive(pid):
                 shutil.rmtree(run_dir, ignore_errors=True)
-        elif now - run_dir.stat().st_mtime > _STALE_AGE_SECONDS:
+            continue
+        try:
+            age = now - run_dir.stat().st_mtime
+        except OSError:
+            continue
+        if age > _STALE_AGE_SECONDS:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 
@@ -142,15 +200,137 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _admin_connection(port: int, dbname: str = "postgres") -> "psycopg.Connection[Any]":
-    return psycopg.connect(
-        host="127.0.0.1",
-        port=port,
-        user="postgres",
-        dbname=dbname,
-        sslmode="disable",
-        autocommit=True,
-        connect_timeout=10,
+def _admin_conninfo(port: int) -> str:
+    return (
+        f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
+        " sslmode=disable connect_timeout=10"
+    )
+
+
+def _admin_connection(port: int, name: str) -> "psycopg.Connection[Any]":
+    """Connect as superuser to the server called ``name``.
+
+    When a server ends, another run's server can take its port. The check is on the
+    returned connection, so no statement reaches a server that is not this run's.
+    """
+    connection = psycopg.connect(_admin_conninfo(port), autocommit=True)
+    found = connection.execute("SHOW cluster_name").fetchone()
+    if found != (name,):
+        connection.close()
+        raise RuntimeError(f"port {port} belongs to another PostgreSQL server: {found}")
+    return connection
+
+
+def _host_command(run: _Run, name: str, port: int) -> list[str]:
+    return [
+        str(run.bin_dir / "postgres"),
+        "-D",
+        str(run.data_dir),
+        "-c",
+        "listen_addresses=127.0.0.1",
+        "-c",
+        f"port={port}",
+        "-c",
+        "unix_socket_directories=",
+        "-c",
+        f"cluster_name={name}",
+        *_SERVER_OPTIONS,
+    ]
+
+
+def _container_command(name: str, port: int) -> list[str]:
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--interactive",
+        "--pull=never",
+        "--log-driver=none",
+        f"--name={name}",
+        f"--label={_CONTAINER_LABEL}",
+        f"--publish=127.0.0.1:{port}:5432",
+        "--user=postgres",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--memory=1536m",
+        "--memory-swap=1536m",
+        "--shm-size=256m",
+        # uid 70 is postgres in the Alpine image.
+        "--tmpfs=/var/lib/postgresql:rw,size=1g,mode=0700,uid=70,gid=70",
+        "--entrypoint=sh",
+        _CONTAINER_IMAGE,
+        "-ec",
+        _CONTAINER_SCRIPT,
+        "sh",
+        "-c",
+        "listen_addresses=*",
+        "-c",
+        "unix_socket_directories=",
+        "-c",
+        f"cluster_name={name}",
+        # Keeps the write-ahead log well inside the tmpfs.
+        "-c",
+        "max_wal_size=256MB",
+        *_SERVER_OPTIONS,
+    ]
+
+
+def _is_ready(name: str, port: int) -> bool:
+    """Whether the server called ``name``, not another one on the port, takes connections."""
+
+    async def probe() -> bool:
+        async with await psycopg.AsyncConnection.connect(
+            _admin_conninfo(port), autocommit=True
+        ) as connection:
+            found = await connection.execute("SHOW cluster_name")
+            return await found.fetchone() == (name,)
+
+    async def bounded() -> bool:
+        async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
+            return await probe()
+
+    try:
+        return asyncio.run(bounded())
+    except (psycopg.OperationalError, TimeoutError):
+        return False
+
+
+def _launch(run: _Run) -> int:
+    """Start the server process on a free port and wait until it takes connections."""
+    log_path = run.run_dir / "postgres.log"
+    for _ in range(_START_ATTEMPTS):
+        port = _free_port()
+        name = run.name = f"{_CONTAINER_PREFIX}{uuid.uuid4().hex}"
+        if run.container is None:
+            command = _host_command(run, name, port)
+        else:
+            run.container = name
+            command = _container_command(name, port)
+        with log_path.open("wb") as log:
+            run.process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL if run.container is None else subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                # A signal to the whole group must not stop the Docker client between
+                # creating and starting the container. It ends with its standard input.
+                start_new_session=run.container is not None,
+            )
+        deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if run.process.poll() is not None:
+                break
+            if _is_ready(name, port):
+                return port
+            time.sleep(0.1)
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        if run.process.poll() is None:
+            raise RuntimeError(f"PostgreSQL did not become ready:\n{log_text}")
+        _stop_process(run)
+        if not any(marker in log_text for marker in _BIND_FAILURE_MARKERS):
+            raise RuntimeError(f"PostgreSQL exited during startup:\n{log_text}")
+    raise RuntimeError(
+        f"PostgreSQL could not bind a port after {_START_ATTEMPTS} attempts"
     )
 
 
@@ -169,54 +349,108 @@ def _start_server(run: _Run) -> int:
         check=True,
         capture_output=True,
     )
-    log_path = run.run_dir / "postgres.log"
-    for _ in range(_START_ATTEMPTS):
-        port = _free_port()
-        with log_path.open("wb") as log:
-            run.process = subprocess.Popen(
-                [
-                    str(run.bin_dir / "postgres"),
-                    "-D",
-                    str(run.data_dir),
-                    "-c",
-                    "listen_addresses=127.0.0.1",
-                    "-c",
-                    f"port={port}",
-                    "-c",
-                    "unix_socket_directories=",
-                    "-c",
-                    "fsync=off",
-                    "-c",
-                    "max_connections=200",
-                ],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-        deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if run.process.poll() is not None:
-                break
-            ready = subprocess.run(
-                [str(run.bin_dir / "pg_isready"), "-h", "127.0.0.1", "-p", str(port)],
-                capture_output=True,
-                check=False,
-            )
-            if ready.returncode == 0:
-                return port
-            time.sleep(0.1)
-        else:
-            raise RuntimeError(f"PostgreSQL did not become ready; see {log_path}")
-        log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        if not any(marker in log_text for marker in _BIND_FAILURE_MARKERS):
-            raise RuntimeError(f"PostgreSQL exited during startup:\n{log_text}")
-    raise RuntimeError(
-        f"PostgreSQL could not bind a port after {_START_ATTEMPTS} attempts"
+    return _launch(run)
+
+
+def _ensure_image() -> None:
+    """Raise unless Docker is running and has the image, pulling it once if needed."""
+    present = subprocess.run(
+        ["docker", "image", "inspect", "--format={{.Id}}", _CONTAINER_IMAGE],
+        capture_output=True,
+        check=False,
+        timeout=_DOCKER_TIMEOUT_SECONDS,
+    )
+    if present.returncode != 0:
+        pulled = subprocess.run(
+            ["docker", "pull", "--quiet", _CONTAINER_IMAGE],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PULL_TIMEOUT_SECONDS,
+        )
+        if pulled.returncode != 0:
+            raise RuntimeError(pulled.stderr.strip() or "docker pull failed")
+
+
+def _remove_unstarted_containers() -> None:
+    """Remove containers whose Docker client was killed before it started them."""
+    subprocess.run(
+        [
+            "docker",
+            "container",
+            "prune",
+            "--force",
+            f"--filter=label={_CONTAINER_LABEL}",
+            f"--filter=until={_STALE_AGE_SECONDS}s",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=_DOCKER_TIMEOUT_SECONDS,
     )
 
 
-def _stop_server(run: _Run) -> None:
+def _start_container(run: _Run) -> int:
+    _ensure_image()
+    _remove_unstarted_containers()
+    run.container = _CONTAINER_PREFIX
+    port = _launch(run)
+    with _admin_connection(port, run.name) as connection:
+        row = connection.execute(
+            "SELECT extract(epoch FROM clock_timestamp())::float8"
+        ).fetchone()
+    assert row is not None
+    skew = row[0] - time.time()
+    if abs(skew) > _MAX_CLOCK_SKEW_SECONDS:
+        raise RuntimeError(f"its clock is {skew:+.2f} s off")
+    return port
+
+
+def _start(run: _Run) -> tuple[int, str]:
+    """Start the server; return its port and a line that says where it runs."""
+    where = "on this host"
+    if sys.platform == "darwin":
+        try:
+            return _start_container(run), "in a container, data on tmpfs"
+        except (
+            OSError,
+            RuntimeError,
+            psycopg.Error,
+            subprocess.SubprocessError,
+        ) as exc:
+            _stop_process(run)
+            run.container = None
+            lines = [line for line in str(exc).splitlines() if line.strip()]
+            reason = " | ".join([*lines[:1], *lines[1:][-3:]]) or type(exc).__name__
+            where = f"{_FALLBACK}{reason}"
+    try:
+        return _start_server(run), where
+    except Exception as exc:
+        raise RuntimeError(f"{exc}\nPostgreSQL test server: {where}") from exc
+
+
+def _remove_container(name: str) -> None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["docker", "rm", "--force", name],
+            capture_output=True,
+            check=False,
+            timeout=_DOCKER_TIMEOUT_SECONDS,
+        )
+
+
+def _stop_process(run: _Run) -> None:
     process = run.process
-    if process is not None and process.poll() is None:
+    if process is None:
+        return
+    if process.stdin is not None:
+        process.stdin.close()
+    if process.poll() is not None:
+        # A Docker client that fails between creating and starting the container
+        # leaves it behind, and nothing else would stop or remove it.
+        if run.container is not None:
+            _remove_container(run.container)
+        return
+    if run.container is None:
         subprocess.run(
             [
                 str(run.bin_dir / "pg_ctl"),
@@ -229,11 +463,20 @@ def _stop_server(run: _Run) -> None:
             capture_output=True,
             check=False,
         )
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.send_signal(signal.SIGKILL)
-            process.wait()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+        if run.container is not None:
+            _remove_container(run.container)
+            raise RuntimeError(
+                f"{run.container} did not stop when its standard input closed"
+            ) from None
+
+
+def _stop_server(run: _Run) -> None:
+    _stop_process(run)
     shutil.rmtree(run.run_dir, ignore_errors=True)
 
 
@@ -263,8 +506,8 @@ def pytest_configure(config: pytest.Config) -> None:
         run = _Run(bin_dir=bin_dir, run_dir=run_dir, data_dir=run_dir / "data")
         run_dir.mkdir()
         config.stash[_RUN_STASH] = run
-        port = _start_server(run)
-        with _admin_connection(port) as connection:
+        port, server["where"] = _start(run)
+        with _admin_connection(port, run.name) as connection:
             for role in _ROLES:
                 connection.execute(
                     sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role))
@@ -277,10 +520,37 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     server["host"] = "127.0.0.1"
     server["port"] = str(port)
+    server["name"] = run.name
     server["bin_dir"] = str(bin_dir)
 
 
+def pytest_report_header(config: pytest.Config) -> str | None:
+    server: dict[str, str] = config.stash.get(_SERVER_STASH, {})
+    where = server.get("where")
+    return f"PostgreSQL test server: {where}" if where else None
+
+
+def _server_problem(config: pytest.Config) -> str | None:
+    """What to report about a server that fell back to the host or did not start."""
+    server: dict[str, str] = config.stash.get(_SERVER_STASH, {})
+    if "error" in server:
+        return f"PostgreSQL test server failed to start: {server['error']}"
+    where = server.get("where", "")
+    return f"PostgreSQL test server: {where}" if where.startswith(_FALLBACK) else None
+
+
+def pytest_terminal_summary(
+    terminalreporter: pytest.TerminalReporter, config: pytest.Config
+) -> None:
+    """Report a problem at the end too, because ``-q`` hides the header."""
+    if problem := _server_problem(config):
+        terminalreporter.write_line(problem, yellow=True)
+
+
 def pytest_unconfigure(config: pytest.Config) -> None:
+    problem = _server_problem(config)
+    if problem and not config.pluginmanager.hasplugin("terminalreporter"):
+        sys.stderr.write(f"{problem}\n")
     run = config.stash.get(_RUN_STASH, None)
     if run is not None and not hasattr(config, "workerinput"):
         _stop_server(run)
@@ -306,14 +576,21 @@ def pg_server(request: pytest.FixtureRequest) -> PgServer:
             "PostgreSQL test server was not started; run pytest with libs/db/tests "
             f"in its arguments after `{_INSTALL_HINT}`"
         )
-    server = PgServer(
-        host=info["host"], port=int(info["port"]), bin_dir=Path(info["bin_dir"])
-    )
-    with _admin_connection(server.port) as connection:
-        row = connection.execute("SHOW server_version_num").fetchone()
+    port, name = int(info["port"]), info["name"]
+    with _admin_connection(port, name) as connection:
+        row = connection.execute(
+            "SELECT current_setting('server_version_num')::int, host(inet_client_addr())"
+        ).fetchone()
         assert row is not None
-        assert int(row[0]) >= 180000, f"PostgreSQL 18 required, got {row[0]}"
-    return server
+        version, client_addr = row
+        assert version >= 180000, f"PostgreSQL 18 required, got {version}"
+    return PgServer(
+        host=info["host"],
+        port=port,
+        bin_dir=Path(info["bin_dir"]),
+        name=name,
+        client_addr=client_addr,
+    )
 
 
 def pg_env(server: PgServer, database: str, user: str) -> dict[str, str]:
@@ -327,7 +604,7 @@ def pg_env(server: PgServer, database: str, user: str) -> dict[str, str]:
 
 
 def create_database(server: PgServer, name: str, owner: str = "platform") -> None:
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} OWNER {}").format(
                 sql.Identifier(name), sql.Identifier(owner)
@@ -336,7 +613,7 @@ def create_database(server: PgServer, name: str, owner: str = "platform") -> Non
 
 
 def drop_database(server: PgServer, name: str) -> None:
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
                 sql.Identifier(name)
@@ -478,7 +755,7 @@ def _clone_migrated(server: PgServer, template: str, database: str) -> None:
     """
     from agent_director_db.migrations import helpers
 
-    with _admin_connection(server.port) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER {}").format(
                 sql.Identifier(database),
@@ -532,8 +809,7 @@ def pair(
 @pytest.fixture(scope="session")
 def db_env(pg_server: PgServer) -> Iterator[DbEnv]:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    database = f"test_{worker}"
-    drop_database(pg_server, database)
+    database = f"test_{worker}_{uuid.uuid4().hex[:16]}"
     create_database(pg_server, database)
     yield DbEnv(
         database=database,

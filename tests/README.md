@@ -28,7 +28,7 @@ It checks the exact headers that reach the upstream: a person's login and tailne
 
 ### PostgreSQL test tier
 
-`libs/db` tests need the mise-managed PostgreSQL 18 binaries (`github:theseus-rs/postgresql-binaries`); `make setup` (`mise install --locked`) installs them, or run `mise install` directly. A run that includes `libs/db/tests` (bare root `pytest`, `make pytest-unit`, or `nx run db:test`) starts one server on `127.0.0.1` at an ephemeral port, with its data under `.cache/pytest/pg18/<run-id>/`, and stops and deletes it when the run ends. A host PostgreSQL on port 5432 is never touched. If the binaries are missing, DB tests error with the install command instead of skipping. Runs that do not include `libs/db/tests` start no server. Run directories left by killed runs are removed at the next start.
+`libs/db` tests need the mise-managed PostgreSQL 18 binaries (`github:theseus-rs/postgresql-binaries`); `make setup` (`mise install --locked`) installs them, or run `mise install` directly. A run that includes `libs/db/tests` (bare root `pytest`, `make pytest-unit`, or `nx run db:test`) starts one server on `127.0.0.1` at an ephemeral port, and stops and deletes it when the run ends. On Linux its data is under `.cache/pytest/pg18/<run-id>/`. On macOS it runs in a Docker container with its data in memory, or on the host when Docker is not running (see [`libs/db/README.md`](../libs/db/README.md#running-the-database-tests)). A host PostgreSQL on port 5432 is never touched. If the binaries are missing, DB tests error with the install command instead of skipping. Runs that do not include `libs/db/tests` start no server. Run directories left by killed runs are removed at the next start.
 
 ### Regenerating Replayer history fixtures
 
@@ -42,7 +42,7 @@ The generator (`apps/core/tests/regenerate_replay_fixtures.py`) runs each workfl
 
 Frontend MSW contract handlers are also exercised directly via Node's native test runner in `apps/ui/src/mocks/handlers.test.ts` (`make test` or `mise exec -- pnpm --filter platform-ui run test`).
 
-The unit suite does not create a live Kubernetes cluster or build/pull Docker images. You can also run per-project targets with isolated `--basetemp` directories via Nx (`make nx-affected` or `mise exec -- pnpm exec nx run-many -t test --parallel=3`).
+The unit suite does not create a live Kubernetes cluster or build Docker images. The only image it pulls is the PostgreSQL test server's, on macOS. You can also run per-project targets with isolated `--basetemp` directories via Nx (`make nx-affected` or `mise exec -- pnpm exec nx run-many -t test --parallel=3`).
 
 ## Kind integration
 

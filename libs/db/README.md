@@ -392,7 +392,15 @@ mise install --locked
 mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit -n 0 -q
 ```
 
-The fixture starts a server on `127.0.0.1` at an ephemeral port with data under `.cache/pytest/pg18/<run-id>/`, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, `platform_worker` and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, worker and probe roles, plus `superuser` (the `initdb` superuser), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+The fixture starts a server on `127.0.0.1` at an ephemeral port, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, `platform_worker` and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>_<random>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, worker and probe roles, plus `superuser` (the `initdb` superuser), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+
+Where the server runs depends on the platform:
+
+- **Linux, CI included:** on the host, with its data under `.cache/pytest/pg18/<run-id>/`.
+- **macOS:** in a Docker container (the image in `libs/db/postgres-test-image.txt`) with its data on a tmpfs. A full run creates and deletes several hundred thousand database files, and on the host endpoint security and file-sync software process each one. The container is capped at 1.5 GB of memory, has no access to host files, and takes connections only through its port on `127.0.0.1`. It stops and removes itself when the pytest process that started it ends, also after `kill -9`. The first run pulls the image.
+- **macOS without a usable Docker:** on the host, as on Linux. The `PostgreSQL test server` line at the end of the pytest output says why the container was not usable. Without `-q`, the pytest header says where the server runs on every platform.
+
+A server in the container sees every client under the address of Docker's gateway, not `127.0.0.1`, so a test that checks an address compares it with `pg_server.client_addr`.
 
 ## Specification ladder schema
 

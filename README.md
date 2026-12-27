@@ -23,7 +23,7 @@ See [architecture.md](architecture.md) for workspace boundaries, import enforcem
 
 ## Toolchain and dependencies
 
-`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 binaries that `libs/db` tests run against via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
+`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 server and client binaries that the `libs/db` tests use via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
 
 From the checkout root:
 
@@ -89,7 +89,7 @@ See [tests/README.md](tests/README.md) and [charts/platform/README.md](charts/pl
 
 PostgreSQL is the canonical store for projects, users, the model and agent catalogue, specification artifacts, runs, decisions, the audit trail and the pull-request risk records. [libs/db/README.md](libs/db/README.md) describes every table, the privilege model and the export format; this section covers what an operator needs.
 
-**Local prerequisite.** The database tests start their own PostgreSQL 18 server from the binaries that `mise.toml` pins (`github:theseus-rs/postgresql-binaries`). `make setup` runs `mise install --locked`, which installs them. No Docker and no host PostgreSQL are needed, and a host server on port 5432 is never touched.
+**Local prerequisite.** The database tests start their own PostgreSQL 18 server from the binaries that `mise.toml` pins (`github:theseus-rs/postgresql-binaries`). `make setup` runs `mise install --locked`, which installs them. Docker and a host PostgreSQL are not needed, and a host server on port 5432 is never touched. On macOS, when Docker is running, the server runs in a container instead (see [`libs/db/README.md`](libs/db/README.md#running-the-database-tests)).
 
 **The CLI.** `director-db` is the console script of `libs/db`, and `director db <args>` replaces the `director` process with `director-db <args>`. If `director-db` is not installed, `director db` prints `director-db not found; install agent-director-db (uv sync --all-packages)` and exits 127. `apps/core` does not depend on `libs/db`, so the API and worker images carry no database tooling.
 

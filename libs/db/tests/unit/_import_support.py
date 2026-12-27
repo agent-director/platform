@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-import psycopg
 import yaml
 from _migration_support import DbEnv, PgServer
 from psycopg import sql
@@ -23,18 +22,6 @@ MANIFEST = "manifest.yaml"
 SIGNATURE = "manifest.yaml.sig"
 
 
-def _admin(server: PgServer) -> "psycopg.Connection[Any]":
-    return psycopg.connect(
-        host=server.host,
-        port=server.port,
-        user="postgres",
-        dbname="postgres",
-        sslmode="disable",
-        autocommit=True,
-        connect_timeout=10,
-    )
-
-
 def _env(server: PgServer, database: str, user: str) -> dict[str, str]:
     return {
         "PGHOST": server.host,
@@ -48,7 +35,7 @@ def _env(server: PgServer, database: str, user: str) -> dict[str, str]:
 def clone_database(server: PgServer, template: str) -> DbEnv:
     """A new head-migrated database cloned from the session template."""
     name = f"clone_{uuid.uuid4().hex[:16]}"
-    with _admin(server) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER platform").format(
                 sql.Identifier(name), sql.Identifier(template)
@@ -65,7 +52,7 @@ def clone_database(server: PgServer, template: str) -> DbEnv:
 
 
 def drop_database(server: PgServer, name: str) -> None:
-    with _admin(server) as connection:
+    with server.admin_connection() as connection:
         connection.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
                 sql.Identifier(name)

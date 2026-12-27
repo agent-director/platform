@@ -21,6 +21,7 @@ from _concurrency_support import is_blocked_by, race, wait_until
 from _error_support import error_of_sql
 from _migration_support import (
     DbEnv,
+    PgServer,
     RecordingHook,
     connect,
     last_revision_with,
@@ -471,7 +472,7 @@ def _seed_dormant_symbol_registry(seed: Seed) -> None:
         }
         if cleared:
             row["cleared_by_checkpoint_id"] = seed.checkpoint
-            row["cleared_at"] = datetime.now(UTC)
+            row["cleared_at"] = datetime.now(UTC) - timedelta(seconds=10)
         seed.put("dormant_symbol_registry", row)
 
 
@@ -720,6 +721,7 @@ def test_the_seed_puts_a_row_in_every_project_table(purge_world: PurgeWorld) -> 
 
 
 def test_the_purge_removes_every_project_row_and_nothing_else(
+    pg_server: PgServer,
     purge_world: PurgeWorld,
 ) -> None:
     world = purge_world
@@ -822,7 +824,7 @@ def test_the_purge_removes_every_project_row_and_nothing_else(
     assert details["deleted"] == deleted
     assert details["reason"] == "project deleted"
     assert details["session_user"] == "platform"
-    assert details["client_addr"] == "127.0.0.1"
+    assert details["client_addr"] == pg_server.client_addr
     assert validate_row(AuditEvent, {"details": details})["details"] == details
     # An object keyed by table name could not: ``credentials`` is a guarded key.
     assert "credentials" not in details

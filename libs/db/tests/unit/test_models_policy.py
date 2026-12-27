@@ -1051,6 +1051,8 @@ def test_a_native_publish_time_cannot_be_backdated_or_post_dated(
     assert _revision_numbers(world.env, kind, parent) == [1]
     # A publish at the moment of the write is accepted, also at insert.
     with connect(world.env) as connection:
+        moment = run_sql(connection, "SELECT clock_timestamp()").fetchone()
+        assert moment is not None
         _revise(
             connection,
             kind,
@@ -1058,7 +1060,7 @@ def test_a_native_publish_time_cannot_be_backdated_or_post_dated(
             parent,
             2,
             published_by_user_id=world.publisher,
-            published_at=now,
+            published_at=moment[0],
         )
 
 

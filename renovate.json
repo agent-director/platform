@@ -407,12 +407,14 @@
     },
     {
       "description": [
-        "Keep the PostgreSQL test binaries on major 18, matching the PostgreSQL 18 database the chart deploys."
+        "Keep the PostgreSQL test binaries and the test server image on major 18, matching the PostgreSQL 18 database the chart deploys, and move them in one pull request."
       ],
       "matchPackageNames": [
-        "theseus-rs/postgresql-binaries"
+        "theseus-rs/postgresql-binaries",
+        "docker.io/library/postgres"
       ],
-      "allowedVersions": "<19"
+      "allowedVersions": "<19",
+      "groupName": "postgresql-test-server"
     },
     {
       "description": [
@@ -494,6 +496,20 @@
       ],
       "datasourceTemplate": "docker",
       "autoReplaceStringTemplate": "REGISTRY_IMAGE=\"{{{depName}}}:{{{newValue}}}@{{{newDigest}}}\""
+    },
+    {
+      "description": [
+        "The PostgreSQL image that the database tests start on macOS, pinned by digest. Its file is outside tests/, which the shared configuration ignores."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^libs/db/postgres-test-image\\.txt$/"
+      ],
+      "matchStrings": [
+        "(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "autoReplaceStringTemplate": "{{{depName}}}:{{{newValue}}}@{{{newDigest}}}"
     },
     {
       "description": [
