@@ -178,9 +178,9 @@ def test_a_server_that_never_answers_is_not_ready() -> None:
     # The kernel completes the connection; nothing ever reads from it.
     with socket.create_server(("127.0.0.1", 0)) as listener:
         started = time.monotonic()
-        assert not fixtures._is_ready("this-run", listener.getsockname()[1], 1)
+        assert not fixtures._is_ready("this-run", listener.getsockname()[1], 0.4)
         elapsed = time.monotonic() - started
-    # Far below psycopg's default of 130 seconds, with room for a busy machine.
+    # psycopg takes a limit of 0 for its default of 130 seconds.
     assert elapsed < 30
 
 

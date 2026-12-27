@@ -392,7 +392,7 @@ mise install --locked
 mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit -n 0 -q
 ```
 
-The fixture starts a server on `127.0.0.1` at an ephemeral port, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, `platform_worker` and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>_<random>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, worker and probe roles, plus `superuser` (the `postgres` role), which only the restore drill uses to drop and create databases. Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
+The fixture starts a server on `127.0.0.1` at an ephemeral port, resolves the binaries by absolute path with `mise where`, creates the `platform`, `platform_app`, `platform_worker` and `platform_probe` roles, and removes everything when the run ends. Each xdist worker gets its own database, `test_<worker>_<random>`, and the `db_env` fixture yields `PG*` mappings for the owner, app, worker and probe roles, plus `superuser` (the `postgres` role). Runner, migration and CLI tests use the function-scoped `fresh_db` (an empty `platform`-owned database), `migrated_db` (a clone of a head-migrated template) and `scratch_db` (a second empty database) fixtures, which yield the same mappings.
 
 Where the server runs depends on the platform:
 

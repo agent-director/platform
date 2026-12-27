@@ -53,7 +53,7 @@ def _database_env(db: DbEnv, role: str, database: str) -> dict[str, str]:
 
 
 def _drop(superuser: Mapping[str, str], name: str) -> None:
-    with connect({**superuser, "PGDATABASE": "postgres"}) as connection:
+    with connect(superuser) as connection:
         connection.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
                 sql.Identifier(name)
@@ -62,7 +62,7 @@ def _drop(superuser: Mapping[str, str], name: str) -> None:
 
 
 def _create(superuser: Mapping[str, str], name: str, template: str) -> None:
-    with connect({**superuser, "PGDATABASE": "postgres"}) as connection:
+    with connect(superuser) as connection:
         connection.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE {} OWNER platform").format(
                 sql.Identifier(name), sql.Identifier(template)
@@ -116,9 +116,8 @@ def drill_databases(
     suffix = uuid.uuid4().hex[:12]
     template, source = f"drill_tpl_{suffix}", f"drill_src_{suffix}"
     superuser = migrated_db.superuser
-    admin = {**superuser, "PGDATABASE": "postgres"}
     try:
-        with connect(admin) as connection:
+        with connect(superuser) as connection:
             connection.execute(
                 sql.SQL("CREATE DATABASE {}").format(sql.Identifier(template))
             )
