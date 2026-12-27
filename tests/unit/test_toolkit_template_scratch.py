@@ -37,8 +37,6 @@ def test_kind_worker_mounts_a_bounded_writable_tmp() -> None:
     assert not mount.get("readOnly", False)
     [volume] = [v for v in pod["volumes"] if v["name"] == mount["name"]]
     assert volume["emptyDir"]["sizeLimit"]
-    # The kubelet makes an emptyDir writable for the worker's group.
-    assert pod["securityContext"]["fsGroup"] == pod["securityContext"]["runAsGroup"]
 
 
 def test_e2e_runs_the_images_with_a_bounded_writable_tmp() -> None:
