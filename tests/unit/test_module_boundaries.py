@@ -20,7 +20,7 @@ from unified_api.main import create_app
 from unified_api.settings import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONTROL_PLANE_MODULES = {"unified_api", "orchestrator", "director"}
+CONTROL_PLANE_MODULES = {"unified_api", "orchestrator", "director", "git_remote"}
 SANDBOX_MODULES = {"sandbox_exec"}
 DB_MODULES = {"agent_director_db"}
 
@@ -157,13 +157,16 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "unified_api"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "orchestrator"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
+        ("libs/contracts/contracts/schemas.py", "git_remote"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
         ("libs/db/agent_director_db/engine.py", "unified_api"),
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
+        ("libs/db/agent_director_db/engine.py", "git_remote"),
     ):
         result = subprocess.run(
             [
@@ -210,6 +213,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
             "apps/core",
             (
                 "apps/core/director",
+                "apps/core/git_remote",
                 "apps/core/unified_api",
                 "apps/core/orchestrator",
             ),
