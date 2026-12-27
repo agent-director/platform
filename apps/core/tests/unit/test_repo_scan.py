@@ -832,6 +832,32 @@ def test_a_folded_directory_is_a_gap(tmp_path: Path, unfold: str | None) -> None
     assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
 
 
+def test_a_warning_of_git_is_no_gap(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"auth/a": "", "fly.toml": ""})
+    commit(root)
+    git(root, "config", "core.fsyncObjectFiles", "true")
+    warned = subprocess.run(
+        ["git", "ls-files"], cwd=root, env=GIT_ENV, capture_output=True, check=True
+    )
+    assert warned.stderr.startswith(b"warning: ")
+    result = scan(DirectoryTree(root))
+    assert result.gaps == ()
+    assert result.facts["detected_surfaces"] == ["auth", "public_ingress"]
+
+
+def test_a_warning_cannot_pass_for_a_listed_file(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"fly.toml": "", "z": ""})
+    commit(root)
+    git(root, "config", "core.fsync", "x\n100644 a 0\ty")
+    warned = subprocess.run(
+        ["git", "ls-files"], cwd=root, env=GIT_ENV, capture_output=True, check=True
+    )
+    assert b"\n100644 a 0\ty" in warned.stderr
+    result = scan(DirectoryTree(root))
+    assert_incomplete(result, ScanGap.UNREADABLE)
+    assert result.facts["detected_surfaces"] == ["public_ingress"]
+
+
 def test_an_honest_sparse_checkout_is_complete(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"in/a.yaml": "", "out/fly.toml": "", "top": ""})
     commit(root)
@@ -921,6 +947,23 @@ def test_a_link_that_replaced_a_tracked_file_is_not_followed(
     result = scan(DirectoryTree(root))
     assert_incomplete(result, ScanGap.UNREADABLE)
     assert result.facts["detected_surfaces"] == []
+
+
+def test_no_descriptor_stays_open(tmp_path: Path) -> None:
+    names = ("folder.yaml", "pipe.yaml", "link.yaml", "gone.yaml", "good.yaml")
+    root = write(tmp_path / "r", dict.fromkeys(names, ""))
+    commit(root)
+    for name in names[:-1]:
+        (root / name).unlink()
+    (root / "folder.yaml").mkdir()
+    os.mkfifo(root / "pipe.yaml")
+    (root / "link.yaml").symlink_to("good.yaml")
+    plain = write(tmp_path / "plain", {"a/b/c.yaml": ""})
+    os.mkfifo(plain / "a/pipe.yaml")
+    for source in (DirectoryTree(root), DirectoryTree(plain)):
+        before = len(os.listdir("/dev/fd"))
+        assert_incomplete(scan(source), ScanGap.UNREADABLE)
+        assert len(os.listdir("/dev/fd")) == before
 
 
 def test_an_index_cannot_name_a_file_outside(tmp_path: Path) -> None:

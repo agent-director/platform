@@ -7,6 +7,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -55,7 +56,7 @@ _SETTINGS = (
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "fetch.bundleURI=",
-    # A hint in the listing would count as an error there.
+    # A hint would count as an error.
     "advice.sparseIndexExpanded=false",
     # Lets git stream a large file where it can, instead of loading it.
     "core.bigFileThreshold=256k",
@@ -180,17 +181,21 @@ class DirectoryTree:
             return
         # In a sparse checkout, git may have to read the objects of a folded directory
         # to list its files. If that fails, it only prints an error, leaves them out
-        # and succeeds. So the errors go into the listing, where they are no record.
+        # and succeeds. A warning can quote the configuration, line breaks included,
+        # so this text stays apart from the listing and can only cause a gap.
         args = ("ls-files", "--stage", "-z")
         empty = True
-        with _Git(
-            self._git_dir, *args, deadline=deadline, stderr=subprocess.STDOUT
-        ) as git:
+        with (
+            tempfile.TemporaryFile() as errors,
+            _Git(self._git_dir, *args, deadline=deadline, stderr=errors) as git,
+        ):
             for fields, path in _listing(git):
                 empty = False
                 yield Entry(path, _kind(fields[0]))
-        if empty:
-            # Also what git says when the index is gone.
+            errors.seek(0)
+            failed = not all(line.startswith(b"warning: ") for line in errors)
+        if empty or failed:
+            # An empty listing is also what git gives when the index is gone.
             raise TreeGap(ScanGap.UNREADABLE)
 
     def _walk(self, deadline: float) -> Generator[Entry]:
@@ -273,10 +278,14 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
             opened = os.open(name, flags, dir_fd=directory)
         finally:
             os.close(directory)
-        with open(opened, "rb") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(opened).st_mode):
                 raise TreeGap(ScanGap.UNREADABLE)
-            data = file.read(limit + 1)
+            # open() refuses a folder without closing it, hence the order and closefd.
+            with open(opened, "rb", closefd=False) as file:
+                data = file.read(limit + 1)
+        finally:
+            os.close(opened)
     except OSError:
         raise TreeGap(ScanGap.UNREADABLE) from None
     return data[:limit], len(data) <= limit
@@ -292,7 +301,7 @@ class _Git:
         deadline: float,
         takes_input: bool = False,
         # It can quote the repository, so nobody gets to see it.
-        stderr: int = subprocess.DEVNULL,
+        stderr: int | IO[bytes] = subprocess.DEVNULL,
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
@@ -429,7 +438,7 @@ def _listing(git: _Git) -> Iterator[tuple[list[bytes], str]]:
             if len(fields) != 3:
                 raise TreeGap(ScanGap.UNREADABLE)
             yield fields, os.fsdecode(path)
-    if rest or not git.succeeded():
+    if not git.succeeded():
         raise git.gap()
 
 
