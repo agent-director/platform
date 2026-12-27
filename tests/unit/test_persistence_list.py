@@ -6,7 +6,9 @@ backup without anyone noticing. These tests render the charts and never deploy.
 
 import ast
 import copy
+import re
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +17,12 @@ import pytest
 from tests.integration.conftest import REPO_ROOT
 from tests.integration.persistence import (
     CHART_KINDS,
-    DATABASE_CREDENTIALS,
-    NUMBERED,
     PROOF_DIRECTORY,
     STORES_FILE,
     Entry,
     Store,
     StoreListError,
+    in_a_namespace,
     read_stores,
     runtime_stores_without_entry,
     undecided,
@@ -30,15 +31,32 @@ from tests.unit.test_chart_contracts import Manifest
 from tests.unit.test_integration_coverage import (
     ci_profile,
     integration_commands,
+    recorded_upgrade,
     render_charts,
 )
 from tests.unit.test_release_contracts import all_pod_templates
 
 BUCKET_JOB = "rustfs-bucket-init"
+# The operator makes one Secret per database role. They count as one store.
+DATABASE_ROLE = re.compile(
+    r"^[a-z0-9-]+(\..+\.credentials\.postgresql\.acid\.zalan\.do)$"
+)
+# Kinds of object that chart_stores reads.
+STORING_KINDS = {
+    *("CronJob", "DaemonSet", "Deployment", "Job", "Pod", "StatefulSet"),
+    *("PersistentVolumeClaim", "Secret", "ServiceAccount", "postgresql"),
+}
+# Kinds that neither hold data nor create something that does.
+STORELESS_KINDS = {
+    *("ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding"),
+    *("ConfigMap", "Namespace", "NetworkPolicy", "Service"),
+    *("KataConfig", "OperatorGroup", "Subscription"),
+    *("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"),
+}
 
 
-def secret_references(node: Any) -> Iterator[str]:
-    """The Secrets that a pod cannot start without, in every way that a pod names one."""
+def secret_references(node: Any) -> Iterator[tuple[str, set[str], bool]]:
+    """Each Secret that a pod names, the keys it reads, and whether the pod needs it."""
     if isinstance(node, list):
         for item in node:
             yield from secret_references(item)
@@ -46,72 +64,97 @@ def secret_references(node: Any) -> Iterator[str]:
         return
     for key, value in node.items():
         if key == "imagePullSecrets":
-            yield from (item["name"] for item in value or [])
+            yield from ((item["name"], set(), True) for item in value or [])
         elif key in ("secretKeyRef", "secretRef", "nodePublishSecretRef", "secret"):
-            # A volume says secretName, everything else says name.
-            if value and not value.get("optional"):
-                yield value.get("secretName") or value["name"]
+            if value:
+                items = [value, *(value.get("items") or [])]
+                # A volume says secretName, everything else says name.
+                yield (
+                    value.get("secretName") or value["name"],
+                    {item["key"] for item in items if "key" in item},
+                    not value.get("optional"),
+                )
         else:
             yield from secret_references(value)
 
 
+def secret_stores(
+    pod: Manifest, namespace: str, rendered: dict[Store, set[str]]
+) -> Iterator[Store]:
+    """The Secrets that a pod needs, and the keys that it reads and no chart writes.
+
+    A missing optional Secret is not reported. A missing key of a Secret that a chart
+    renders is, also an optional one: only a person can have added it.
+    """
+    for name, keys, needed in secret_references(pod):
+        store = Store("secret", DATABASE_ROLE.sub(r"<role>\1", name), namespace)
+        if store in rendered:
+            yield from (
+                replace(store, name=f"{name}/{key}") for key in keys - rendered[store]
+            )
+        elif needed:
+            yield store
+
+
 def database_stores(document: Manifest) -> Iterator[Store]:
     """What the operator makes from a ``postgresql`` object, and the Secret it needs."""
-    name, spec = document["metadata"]["name"], document["spec"]
+    metadata, spec = document["metadata"], document["spec"]
     for field in ("databases", "preparedDatabases"):
         yield from (Store("database", database) for database in spec.get(field) or {})
     if "volume" in spec:
-        yield Store("volume", f"pgdata-{name}{NUMBERED}")
+        yield Store("volume", f"pgdata-{metadata['name']}-<n>", metadata["namespace"])
     if certificate := (spec.get("tls") or {}).get("secretName"):
-        yield Store("secret", certificate)
+        yield Store("secret", certificate, metadata["namespace"])
+
+
+def pod_stores(
+    pod: Manifest, namespace: str, rendered: dict[Store, set[str]]
+) -> Iterator[Store]:
+    yield from secret_stores(pod, namespace, rendered)
+    for volume in pod.get("volumes") or []:
+        if "hostPath" in volume:
+            yield Store("volume", volume["hostPath"]["path"])
+        if "persistentVolumeClaim" in volume:
+            claim = volume["persistentVolumeClaim"]["claimName"]
+            yield Store("volume", claim, namespace)
 
 
 def chart_stores(documents: list[Manifest]) -> set[Store]:
     """Everything that holds data in the rendered ``documents``, or that they need."""
-    stores: set[Store] = set()
+    rendered = {
+        Store(
+            "secret", document["metadata"]["name"], document["metadata"]["namespace"]
+        ): {*document.get("data", {}), *document.get("stringData", {})}
+        for document in documents
+        if document["kind"] == "Secret"
+    }
+    stores = set(rendered)
     for document in documents:
-        kind, name = document["kind"], document["metadata"]["name"]
+        kind = document["kind"]
+        name, namespace = (
+            document["metadata"]["name"],
+            document["metadata"]["namespace"],
+        )
         if kind == "postgresql":
             stores.update(database_stores(document))
         elif kind == "PersistentVolumeClaim":
-            stores.add(Store("volume", name))
-        elif kind == "Secret":
-            stores.add(Store("secret", name))
+            stores.add(Store("volume", name, namespace))
         elif kind == "ServiceAccount":
             stores |= {
-                Store("secret", item["name"])
+                Store("secret", item["name"], namespace)
                 for item in document.get("imagePullSecrets") or []
             }
         elif kind == "StatefulSet":
             stores |= {
-                Store("volume", f"{claim['metadata']['name']}-{name}{NUMBERED}")
+                Store("volume", f"{claim['metadata']['name']}-{name}-<n>", namespace)
                 for claim in document["spec"].get("volumeClaimTemplates") or []
             }
         for template in all_pod_templates([document]):
-            pod = template["spec"]
-            stores |= {
-                Store("volume", volume["hostPath"]["path"])
-                for volume in pod.get("volumes") or []
-                if "hostPath" in volume
-            }
-            stores |= {
-                Store("volume", volume["persistentVolumeClaim"]["claimName"])
-                for volume in pod.get("volumes") or []
-                if "persistentVolumeClaim" in volume
-            }
-            stores |= {
-                Store(
-                    "secret",
-                    DATABASE_CREDENTIALS
-                    if secret.endswith(DATABASE_CREDENTIALS[1:])
-                    else secret,
-                )
-                for secret in secret_references(pod)
-            }
+            stores.update(pod_stores(template["spec"], namespace, rendered))
             if kind == "Job" and name.endswith(BUCKET_JOB):
                 stores |= {
                     Store("bucket", variable["value"])
-                    for container in pod["containers"]
+                    for container in template["spec"]["containers"]
                     for variable in container.get("env") or []
                     if variable["name"] == "BUCKET"
                     or variable["name"].endswith("_BUCKET")
@@ -138,6 +181,13 @@ def problems(
         entry.store: entry for entry in entries if entry.store.kind in CHART_KINDS
     }
     found: list[str] = []
+    unknown = {item["kind"] for item in documents} - STORING_KINDS - STORELESS_KINDS
+    found += [
+        f"{kind}: this guard does not know whether such an object stores something or "
+        "creates something that does. Teach chart_stores to read it, or add it to "
+        "STORELESS_KINDS, both in tests/unit/test_persistence_list.py."
+        for kind in sorted(unknown)
+    ]
     if missing := stores - listed.keys():
         found.append(undecided(missing))
     found += [
@@ -160,7 +210,15 @@ def production(tmp_path_factory: pytest.TempPathFactory) -> list[Manifest]:
     commands = integration_commands(tmp_path_factory.mktemp("recorded"), ci_profile())
     charts, never_installed = render_charts(REPO_ROOT, commands)
     assert not never_installed, never_installed
-    return [document for chart in charts for document in chart.production]
+    documents: list[Manifest] = []
+    for chart in charts:
+        upgrade = recorded_upgrade(commands, chart.name)
+        assert upgrade is not None
+        for document in chart.production:
+            # Helm puts an object that names no namespace into that of its release.
+            document["metadata"].setdefault("namespace", upgrade.namespace)
+            documents.append(document)
+    return documents
 
 
 def test_every_store_of_the_charts_has_a_decided_fate(
@@ -176,7 +234,7 @@ def test_every_store_of_the_charts_has_a_decided_fate(
 def pod_with(**spec: Any) -> Manifest:
     return {
         "kind": "Deployment",
-        "metadata": {"name": "new"},
+        "metadata": {"name": "new", "namespace": "platform"},
         "spec": {"template": {"spec": {"containers": [], **spec}}},
     }
 
@@ -185,20 +243,34 @@ def pod_with(**spec: Any) -> Manifest:
     ("document", "store"),
     [
         (
-            {"kind": "PersistentVolumeClaim", "metadata": {"name": "new"}, "spec": {}},
+            {
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "new", "namespace": "platform"},
+                "spec": {},
+            },
             "volume/new",
         ),
-        ({"kind": "Secret", "metadata": {"name": "new"}}, "secret/new"),
+        (
+            {"kind": "Secret", "metadata": {"name": "new", "namespace": "platform"}},
+            "secret/new",
+        ),
+        (
+            {
+                "kind": "Secret",
+                "metadata": {"name": "platform-secrets", "namespace": "elsewhere"},
+            },
+            "secret/platform-secrets",
+        ),
         (
             {
                 "kind": "StatefulSet",
-                "metadata": {"name": "queue"},
+                "metadata": {"name": "queue", "namespace": "platform"},
                 "spec": {
                     "volumeClaimTemplates": [{"metadata": {"name": "data"}}],
                     "template": {"spec": {"containers": []}},
                 },
             },
-            "volume/data-queue-*",
+            "volume/data-queue-<n>",
         ),
         (
             pod_with(volumes=[{"name": "host", "hostPath": {"path": "/var/new"}}]),
@@ -256,7 +328,7 @@ def pod_with(**spec: Any) -> Manifest:
         (
             {
                 "kind": "CronJob",
-                "metadata": {"name": "nightly"},
+                "metadata": {"name": "nightly", "namespace": "platform"},
                 "spec": {
                     "jobTemplate": {
                         "spec": {
@@ -280,7 +352,7 @@ def pod_with(**spec: Any) -> Manifest:
         (
             {
                 "kind": "ServiceAccount",
-                "metadata": {"name": "puller"},
+                "metadata": {"name": "puller", "namespace": "platform"},
                 "imagePullSecrets": [{"name": "account-key"}],
             },
             "secret/account-key",
@@ -293,7 +365,9 @@ def test_a_new_object_that_stores_something_is_reported(
 ) -> None:
     (problem,) = problems([*production, document], read_stores(), set())
     kind, _, name = store.partition("/")
-    assert f'[[store]]\nkind = "{kind}"\nname = "{name}"\nfate = ""' in problem
+    assert f'[[store]]\nkind = "{kind}"\nname = "{name}"\n' in problem
+    namespace = document["metadata"]["namespace"]
+    assert (f'namespace = "{namespace}"' in problem) is not name.startswith("/")
     assert STORES_FILE in problem
 
 
@@ -324,20 +398,41 @@ def test_an_optional_secret_needs_no_entry(production: list[Manifest]) -> None:
     assert problems([*production, document], read_stores(), set()) == []
 
 
+def test_a_key_that_no_chart_writes_is_reported(production: list[Manifest]) -> None:
+    reference = {"name": "platform-secrets", "key": "MANUAL", "optional": True}
+    document = pod_with(
+        containers=[{"env": [{"valueFrom": {"secretKeyRef": reference}}]}]
+    )
+    (problem,) = problems([*production, document], read_stores(), set())
+    assert 'name = "platform-secrets/MANUAL"' in problem
+
+
+def test_a_kind_that_the_guard_does_not_know_is_reported(
+    production: list[Manifest],
+) -> None:
+    metadata = {"name": "new", "namespace": "platform"}
+    for kind in ("PersistentVolume", "ObjectBucketClaim", "ExternalSecret"):
+        document = {"kind": kind, "metadata": metadata}
+        (problem,) = problems([*production, document], read_stores(), set())
+        assert problem.startswith(f"{kind}: this guard does not know")
+
+
 def test_the_database_credentials_count_as_one_store() -> None:
+    suffix = ".db.credentials.postgresql.acid.zalan.do"
     references = [
-        {"secretKeyRef": {"name": f"{role}.db{DATABASE_CREDENTIALS[1:]}"}}
-        for role in ("reader", "writer")
+        {"secretKeyRef": {"name": f"{role}{suffix}"}} for role in ("reader", "writer")
     ]
     document = pod_with(
         containers=[{"env": [{"valueFrom": item} for item in references]}]
     )
-    assert chart_stores([document]) == {Store("secret", DATABASE_CREDENTIALS)}
+    assert chart_stores([document]) == {Store("secret", f"<role>{suffix}", "platform")}
 
 
 def write_entry(directory: Path, **changes: str | None) -> Path:
     """A list with one valid entry, changed by ``changes``. None removes a field."""
+    kind, name = changes.get("kind", "bucket"), changes.get("name", "results")
     fields = {
+        "namespace": "platform" if in_a_namespace(str(kind), str(name)) else None,
         "kind": "bucket",
         "name": "results",
         "fate": "lost",
@@ -364,7 +459,7 @@ def test_a_stale_entry_is_reported(
 ) -> None:
     stale = read_stores(write_entry(tmp_path, kind=kind, name="gone"))
     (problem,) = problems(production, [*read_stores(), *stale], set())
-    assert problem.startswith(f"{kind}/gone: listed in {STORES_FILE}, but no chart")
+    assert problem.startswith(f"{stale[0].store}: listed in {STORES_FILE}, but no")
 
 
 def test_a_proof_must_be_a_test_of_the_recovery_directory(
@@ -407,15 +502,20 @@ def test_a_proof_must_be_a_test_of_the_recovery_directory(
             {"fate": "restored", "proof_pending": "later"},
             "proof_pending must be 'recovery job'",
         ),
-        ({"name": "result*"}, "may be a pattern"),
-        ({"kind": "runtime-secret", "name": "*"}, "may be a pattern"),
-        ({"kind": "runtime-secret", "name": "a*b"}, "may be a pattern"),
+        ({"name": "result*"}, "may vary only in <n>"),
+        ({"kind": "runtime-secret", "name": "cred-<any>"}, "may vary only in <n>"),
+        ({"kind": "secret", "namespace": None}, "needs a namespace"),
+        ({"namespace": "platform"}, "no other store has one"),
+        (
+            {"kind": "volume", "fate": "restored", "proof": "test_x"},
+            "no backup holds a volume",
+        ),
     ],
 )
 def test_a_malformed_entry_is_refused(
     tmp_path: Path, changes: dict[str, str | None], message: str
 ) -> None:
-    with pytest.raises(StoreListError, match=message.replace("*", r"\*")) as raised:
+    with pytest.raises(StoreListError, match=message) as raised:
         read_stores(write_entry(tmp_path, **changes))
     assert "persistence.toml: [[store]] #1" in str(raised.value)
 
@@ -431,23 +531,25 @@ def test_an_entry_covers_only_the_live_stores_of_its_kind_and_name(
     tmp_path: Path,
 ) -> None:
     (pattern,) = read_stores(
-        write_entry(tmp_path, kind="runtime-secret", name="cred-*")
+        write_entry(tmp_path, kind="runtime-secret", name="cred-<id>")
     )
-    assert pattern.covers(Store("secret", "cred-1"))
-    assert not pattern.covers(Store("secret", "credential"))
-    assert not pattern.covers(Store("volume", "cred-1"))
-    (claim,) = read_stores(write_entry(tmp_path, kind="volume", name="data"))
-    assert claim.covers(Store("volume", "data"))
-    assert not claim.covers(Store("volume", "data-0"))
-    (numbered,) = read_stores(write_entry(tmp_path, kind="volume", name="data-*"))
-    assert numbered.covers(Store("volume", "data-0"))
-    assert not numbered.covers(Store("volume", "data-new"))
-    (bucket,) = read_stores(write_entry(tmp_path, kind="bucket", name="data"))
-    assert not bucket.covers(Store("bucket", "data-0"))
+    credential = Store("secret", "cred-" + "a" * 24, "platform")
+    assert pattern.covers(credential)
+    assert not pattern.covers(replace(credential, namespace="elsewhere"))
+    assert not pattern.covers(replace(credential, kind="volume"))
+    assert not pattern.covers(replace(credential, name="cred-unrelated-service"))
+    (claim,) = read_stores(write_entry(tmp_path, kind="volume", name="data-<n>"))
+    assert claim.covers(Store("volume", "data-0", "platform"))
+    assert not claim.covers(Store("volume", "data", "platform"))
+    assert not claim.covers(Store("volume", "data-new", "platform"))
 
 
 def test_a_live_store_without_an_entry_is_reported_as_a_runtime_store() -> None:
-    listed, unknown = Store("secret", "platform-secrets"), Store("bucket", "unknown")
-    missing = runtime_stores_without_entry([listed, unknown], read_stores())
-    assert missing == {Store("runtime-bucket", "unknown")}
+    listed = Store("secret", "platform-secrets", "platform")
+    elsewhere, unknown = replace(listed, namespace="new"), Store("bucket", "unknown")
+    missing = runtime_stores_without_entry([listed, elsewhere, unknown], read_stores())
+    assert missing == {
+        Store("runtime-secret", "platform-secrets", "new"),
+        Store("runtime-bucket", "unknown"),
+    }
     assert 'kind = "runtime-bucket"\nname = "unknown"' in undecided(missing)

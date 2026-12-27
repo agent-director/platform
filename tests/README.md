@@ -166,15 +166,16 @@ An entry in `tests/integration/coverage-exemptions.toml` is a known gap. `[[imag
 `tests/integration/persistence.toml` states what becomes of every database, volume, bucket and Secret when the machine is lost. Something new that nobody decided about would otherwise be missing from every backup without a warning. Two guards read the list:
 
 - `tests/unit/test_persistence_list.py` needs no cluster. It renders the charts with their defaults and compares what they declare with the list.
-- `tests/integration/test_persistence_live.py` compares a running cluster with the list. It finds what a render cannot show, such as a bucket that a program creates. To compare Secrets, it lists only their names and types. It is skipped when the releases do not have their default names, because the list names the stores of those.
+- `tests/integration/test_persistence_live.py` compares a running cluster with the list. It finds what a render cannot show, such as a bucket that a program creates. To compare Secrets, it lists only their names and types. It also reports a volume that is kept without a claim and a path of the node that a pod mounts. It is skipped when a release or namespace does not have its default name, because the list names the stores of a default installation. It leaves out the namespaces of Kubernetes, of kind and of the mock tailnet, which is a test tool.
 
 Each `[[store]]` entry has these fields:
 
 | Field | Content |
 |---|---|
 | `kind` | `database`, `volume`, `bucket` or `secret`. With `runtime-` in front, such as `runtime-secret`, for a store that no chart declares because something creates it while the platform runs. |
-| `name` | The name in the cluster, without the namespace. A claim that a StatefulSet or the PostgreSQL operator makes ends with `-*` instead of the number of its pod. A `hostPath` volume is listed by its path. The name of a `runtime-` store may end with `*`. |
-| `fate` | `restored` (comes back from a backup), `lost` (generated again, or given up on purpose), or `outside` (only the operator has it and puts it back). |
+| `name` | The name in the cluster. `<n>` stands for the number of a pod, at the end of a claim that a StatefulSet or the PostgreSQL operator makes, `<role>` for a database role, and `<id>` for the body of a platform id. A `hostPath` volume is listed by its path. A key that pods read from a Secret of a chart, but that no chart writes, is listed as `<secret>/<key>`, because only a person can have added it. |
+| `namespace` | Only for a Secret or a claim. A copy in a second namespace is a store of its own. |
+| `fate` | `restored` (comes back from a backup), `lost` (generated again, or given up on purpose), or `outside` (only the operator has it and puts it back). A volume is never `restored`: a backup holds databases and objects, and they come back into a new volume. |
 | `reason` | Why this fate is right. |
 | `owner` | The number of the item in the maintainers' roadmap that is responsible for the store. |
 | `proof` | Only for `restored`: the test function in `tests/integration/recovery/` that restores it. Until such a test exists, write `proof_pending = "recovery job"` instead. |
@@ -183,9 +184,10 @@ Each `[[store]]` entry has these fields:
 |---|---|
 | A store has no entry | Copy the lines from the message into the list and fill them in. Ask a maintainer when the fate is not obvious: `lost` means that its data is gone for good. |
 | An entry has no store | Remove the entry, or correct the name. |
+| The guard does not know a kind of object | Teach `chart_stores` in the test to read it, or add it to `STORELESS_KINDS` there if it stores nothing. |
 | A proof is not a test | Name the test function that restores the store. |
 
-The unit guard sees only what the charts declare by default. It skips a Secret that every pod marks as optional. The live guard finds such a store only when the integration run creates it. No guard reports a `runtime-` entry whose store is gone, because not every run creates each of them. Remove such an entry by hand.
+The unit guard sees only what the charts declare by default. It skips a Secret that no chart renders and every pod marks as optional, and it finds a bucket only by a `BUCKET` variable of the bucket Job. The live guard finds such a store only when the integration run creates it. No guard reports a `runtime-` entry whose store is gone, because not every run creates each of them. Remove such an entry by hand.
 
 ## Enforcement and positive controls
 

@@ -404,7 +404,7 @@ A server in the container sees every client under the address of Docker's gatewa
 
 ### Test data
 
-`seed_definitions` and `seed_records` in `tests/unit/fixtures/` fill every table. The round-trip and restore tests compare those rows, so they prove nothing about a column that is always NULL or an allowed value that no row has. `test_seed_coverage.py` fails for both. Give a new column or value a row; the archived project `omega` holds the ones that the other projects have no use for. `fixtures/unseeded.toml` lists the values that no valid row can hold, each with its reason, and an entry that is no longer needed fails the test. The import provenance columns are not checked, because only an import fills them.
+`seed_definitions` and `seed_records` in `tests/unit/fixtures/` fill every table. The round-trip and restore tests compare those rows, so they prove nothing about a column that is NULL or has its default in every row, or about an allowed value that no row has. Both values of a boolean are allowed values. `test_seed_coverage.py` fails for both. Give a new column or value a row; the archived project `omega` holds the ones that the other projects have no use for. `fixtures/unseeded.toml` lists the values that no valid row can hold, each with its reason, and an entry fails the test when the seed has the value or the database would accept it. The import provenance columns are not checked, because only an import fills them.
 
 ## Specification ladder schema
 

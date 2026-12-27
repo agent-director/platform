@@ -21,10 +21,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, update
 from sqlalchemy.orm import Session
 
 from agent_director_db import enums
+from agent_director_db.base import Base
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.models.catalogue import (
     Agent,
@@ -123,6 +124,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 display_name="Break glass",
                 platform_role="viewer",
                 is_break_glass=True,
+                is_active=False,
             ),
         }
         add(list(users.values()))
@@ -202,6 +204,10 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 slug="omega",
                 name="Omega",
                 default_workflow_profile="freeform",
+                auto_advance_questions_to_research=False,
+                auto_advance_research_to_design=False,
+                auto_advance_design_to_outline=True,
+                auto_advance_outline_to_implement=True,
                 state="archived",
                 archived_at=now - timedelta(days=2),
             ),
@@ -387,6 +393,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     position=5,
                     provider="provider-c",
                     upstream_model="model-3",
+                    cache_enabled=False,
                 ),
                 ModelDeployment(
                     owner_id=owner,
@@ -841,6 +848,15 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     "settings": {"zeta": "z", "alpha": ["a", "b"], "on": True}
                 }
             binding_rows.append(row)
+            other = cls(
+                owner_id=owner,
+                project_id=projects["omega"].id,
+                auto_created=entity != "agents",
+            )
+            # A model without a credential, so that ``omega`` is granted none.
+            subject = {**subjects, "logical_models": models["base-model"]}[entity]
+            setattr(other, entity_column(cls.__tablename__), subject.id)
+            binding_rows.append(other)
         # The second integration binding uses the project credential of the same slug.
         second = binding_classes["integrations"](
             owner_id=owner,
@@ -949,5 +965,10 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                         for position, tier in enumerate(("T1", "T2"))
                     ]
                 )
+        # The ORM always inserts version 1, which is the default.
+        session.flush()
+        for table in Base.metadata.sorted_tables:
+            if "version" in table.c:
+                session.execute(update(table).values(version=2))
         session.commit()
     return info

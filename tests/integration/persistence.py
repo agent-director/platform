@@ -8,10 +8,10 @@ import re
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
+from contracts.uids import CUID2_BODY_PATTERN
 from scripts.release import OWNER, one_line
 from tests.integration.conftest import REPO_ROOT
 
@@ -27,11 +27,12 @@ RUNTIME = "runtime-"
 KINDS = (*CHART_KINDS, *(f"{RUNTIME}{kind}" for kind in CHART_KINDS))
 FATES = ("restored", "lost", "outside")
 
-# The operator makes one Secret per database role. They count as one store.
-DATABASE_CREDENTIALS = "*.credentials.postgresql.acid.zalan.do"
-
-# The end of a claim's name that a StatefulSet makes: the number of the pod.
-NUMBERED = "-*"
+# The parts of a name that differ between stores of the same entry.
+PLACEHOLDERS = {
+    "<n>": r"[0-9]+",  # the number of the pod, at the end of a StatefulSet's claim
+    "<role>": r"[a-z0-9-]+",  # a database role; the operator makes a Secret for each
+    "<id>": CUID2_BODY_PATTERN,  # the body of a first-party id
+}
 
 REQUIRED_FIELDS = ("kind", "name", "fate", "reason", "owner")
 PROOF_FIELDS = ("proof", "proof_pending")
@@ -43,13 +44,15 @@ class StoreListError(ValueError):
 
 @dataclass(frozen=True, order=True)
 class Store:
-    """Something that holds data. Its name is the same in every namespace."""
+    """Something that holds data. A store outside the namespaces has none."""
 
     kind: str
     name: str
+    namespace: str = ""
 
     def __str__(self) -> str:
-        return f"{self.kind}/{self.name}"
+        where = f" in namespace {self.namespace}" if self.namespace else ""
+        return f"{self.kind}/{self.name}{where}"
 
 
 @dataclass(frozen=True)
@@ -62,12 +65,20 @@ class Entry:
 
     def covers(self, store: Store) -> bool:
         """Whether this entry decides about ``store``, found in a cluster."""
-        if store.kind != self.store.kind.removeprefix(RUNTIME):
-            return False
-        if self.store.kind == "volume" and self.store.name.endswith(NUMBERED):
-            stem = re.escape(self.store.name.removesuffix("*"))
-            return re.fullmatch(rf"{stem}\d+", store.name) is not None
-        return fnmatchcase(store.name, self.store.name)
+        pattern = re.escape(self.store.name)
+        for placeholder, values in PLACEHOLDERS.items():
+            pattern = pattern.replace(placeholder, values)
+        return (
+            store.kind == self.store.kind.removeprefix(RUNTIME)
+            and store.namespace == self.store.namespace
+            and re.fullmatch(pattern, store.name) is not None
+        )
+
+
+def in_a_namespace(kind: str, name: str) -> bool:
+    """Whether such a store belongs to one namespace: a Secret or a claim, not a path."""
+    kind = kind.removeprefix(RUNTIME)
+    return kind == "secret" or (kind == "volume" and not name.startswith("/"))
 
 
 def _entry(where: str, item: dict[str, Any]) -> Entry:
@@ -75,27 +86,30 @@ def _entry(where: str, item: dict[str, Any]) -> Entry:
         if name not in item:
             raise StoreListError(f"{where}: missing {name}")
     for name, value in item.items():
-        if name not in (*REQUIRED_FIELDS, *PROOF_FIELDS):
+        if name not in (*REQUIRED_FIELDS, "namespace", *PROOF_FIELDS):
             raise StoreListError(f"{where}: unknown field {one_line(name)}")
         if not isinstance(value, str) or not value.strip() or one_line(value) != value:
             raise StoreListError(f"{where}: {name} must be one line of text")
-    store = Store(item["kind"], item["name"])
+    store = Store(item["kind"], item["name"], item.get("namespace", ""))
     if store.kind not in KINDS:
         raise StoreListError(f"{where}: kind must be one of {', '.join(KINDS)}")
-    if re.search(r"[*?\[]", store.name) and not (
-        store == Store("secret", DATABASE_CREDENTIALS)
-        or (store.kind == "volume" and re.fullmatch(r"[a-z0-9.-]+-\*", store.name))
-        or (
-            store.kind.startswith(RUNTIME)
-            and re.fullmatch(r"[a-z0-9][a-z0-9._-]*\*", store.name)
-        )
-    ):
+    if bool(store.namespace) != in_a_namespace(store.kind, store.name):
         raise StoreListError(
-            f"{where}: only the name of a {RUNTIME} store or of a numbered claim may be "
-            "a pattern, and only with a * at its end"
+            f"{where}: a Secret or a claim needs a namespace, and no other store has one"
+        )
+    if re.search(r"[*?\[\]]", store.name) or not set(
+        re.findall(r"<.*?>", store.name)
+    ) <= set(PLACEHOLDERS):
+        raise StoreListError(
+            f"{where}: a name may vary only in {', '.join(PLACEHOLDERS)}"
         )
     if item["fate"] not in FATES:
         raise StoreListError(f"{where}: fate must be one of {', '.join(FATES)}")
+    if store.kind.endswith("volume") and item["fate"] == "restored":
+        raise StoreListError(
+            f"{where}: no backup holds a volume. What comes back is a database or a "
+            "bucket, so say restored there, and lost here"
+        )
     if OWNER.fullmatch(item["owner"]) is None:
         raise StoreListError(f"{where}: owner is not a roadmap item id")
     proofs = [name for name in PROOF_FIELDS if name in item]
@@ -131,7 +145,7 @@ def runtime_stores_without_entry(
     The unit guard finds what the charts declare, so these were created at run time.
     """
     return {
-        Store(f"{RUNTIME}{store.kind}", store.name)
+        Store(f"{RUNTIME}{store.kind}", store.name, store.namespace)
         for store in stores
         if not any(entry.covers(store) for entry in entries)
     }
@@ -141,7 +155,8 @@ def undecided(stores: Iterable[Store]) -> str:
     """What to do about stores without an entry, with the lines to add."""
     lines = [
         f'[[store]]\nkind = "{store.kind}"\nname = "{store.name}"\n'
-        'fate = ""\nreason = ""\nowner = ""\n'
+        + (f'namespace = "{store.namespace}"\n' if store.namespace else "")
+        + 'fate = ""\nreason = ""\nowner = ""\n'
         for store in sorted(stores)
     ]
     return (

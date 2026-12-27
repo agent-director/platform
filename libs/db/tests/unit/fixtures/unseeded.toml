@@ -1,6 +1,6 @@
-# Columns and allowed values that no valid row can hold, so the seed leaves them out.
-# `test_seed_coverage.py` fails for every other gap, and for an entry that is no longer one.
-# Leave `value` out when the column has to stay NULL in every row.
+# Allowed values that no valid row can hold, so the seed leaves them out.
+# `test_seed_coverage.py` fails for every other gap, for an entry that is no longer one, and
+# for a value that the database would accept.
 
 [[gap]]
 table = "project_risk_profiles"

@@ -1086,7 +1086,7 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
             if str(grant["used_by"]).startswith("project_integration_bindings:"):
                 assert targets.integrations
             if str(grant["used_by"]).startswith("project_logical_model_bindings:"):
-                assert len(targets.models) == 1
+                assert len(targets.models) == 2
     assert uses == {
         "model_deployments",
         "project_integration_bindings",
@@ -1301,6 +1301,7 @@ def _model_binding(
     )
 
     def bind(rows: list[Any]) -> None:
+        del rows[1:]
         rows[0].update(project="beta", logical_model=model)
 
     rewrite_rows(bundle, signer, "project_logical_model_bindings.yaml", bind)

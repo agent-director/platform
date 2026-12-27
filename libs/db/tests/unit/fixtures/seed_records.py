@@ -619,11 +619,16 @@ def _seed_every_value(
             for profile in enums.WORKFLOW_PROFILE.values
         ),
         *(task(change_class=change) for change in enums.CHANGE_CLASS.values),
-        task(
-            auto_advance_research_to_design_override=True,
-            auto_advance_design_to_outline_override=False,
-            auto_advance_outline_to_implement_override=True,
-            auto_advance_overridden_by_user_id=alice,
+        *(
+            task(
+                version=2,
+                auto_advance_questions_to_research_override=skip,
+                auto_advance_research_to_design_override=skip,
+                auto_advance_design_to_outline_override=skip,
+                auto_advance_outline_to_implement_override=skip,
+                auto_advance_overridden_by_user_id=alice,
+            )
+            for skip in (True, False)
         ),
     ]
     rows("tasks", tasks)
@@ -854,6 +859,7 @@ def _seed_every_value(
                 "zone": "core",
                 "change_stratum": "behavioral",
                 "author_family": "agent-a",
+                "version": 2,
                 "mode": "AUTO_APPROVE_HUMAN_MERGE",
                 "alpha": "0.1000",
                 "n_min": 30,

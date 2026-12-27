@@ -67,9 +67,9 @@ A deploy of a new version keeps every database, claim and bucket. The charts rea
 
 Losing the machine is different: production is one node, so everything in the cluster is gone. `tests/integration/persistence.toml` lists every store with its fate, and tests fail for a store that is not on the list.
 
-- **Restored from a backup:** the databases `platform` and `vikunja`.
+- **Restored from a backup:** the databases `platform` and `vikunja`. Their dumps go into a new database volume; the old volume with the other databases is lost.
 - **Lost on purpose:** workflows in progress, sandbox snapshots and the Agent Substrate database, Langfuse traces, the tailnet identity of the ingress, and all generated passwords, tokens and certificates. The bucket `platform-db-backups` is lost too, so a recovery needs a copy of the dumps outside the cluster. The platform does not make that copy yet.
-- **Kept by the operator outside the cluster:** the Tailscale auth key, the registry token, the Secrets that stored credentials point to, and the private half of the backup key. Without that key no dump can be read.
+- **Kept by the operator outside the cluster:** the Tailscale auth key, the registry token, the GitHub token for configuration updates, the Secrets that stored credentials point to, and the private half of the backup key. Without that key no dump can be read.
 
 ## Data layer
 

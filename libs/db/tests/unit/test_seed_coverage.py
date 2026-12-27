@@ -1,13 +1,14 @@
 """The seed holds every column and every allowed value at least once.
 
-The round-trip and restore tests judge the schema by the rows of
-``seed_records``. A column that is NULL in all of them, or an allowed value that none of
-them has, is not tested by any of these. A gap that no valid row can close is listed in
+The round-trip and restore tests judge the schema by the rows of ``seed_records``. They
+prove nothing about a column that is NULL or has its default in every row, or about an
+allowed value that no row has. A value that no valid row can hold is listed in
 ``fixtures/unseeded.toml`` with the reason.
 """
 
 import re
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,27 +17,49 @@ import pytest
 from _import_support import owner_engine
 from _migration_support import DbEnv
 from fixtures.seed_records import seed_records
-from sqlalchemy import CheckConstraint, Column, MetaData, Text, cast, select
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DefaultClause,
+    Enum,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    cast,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 
 from agent_director_db.base import Base
 from agent_director_db.enums import TextEnum
+from agent_director_db.models.bindings import BINDING_ENTITIES
 from agent_director_db.yamlio.registry import PROVENANCE
 
 EXCEPTIONS_FILE = Path(__file__).parent / "fixtures" / "unseeded.toml"
 ADVICE = (
     "Add a row or a value to seed_definitions.py or seed_records.py in "
-    "libs/db/tests/unit/fixtures. If no valid row can hold it, add a [[gap]] entry with "
-    f"table, column, value (for an allowed value) and reason to {EXCEPTIONS_FILE.name} there."
+    "libs/db/tests/unit/fixtures. If no valid row can hold an allowed value, add a [[gap]] "
+    f"entry with table, column, value and reason to {EXCEPTIONS_FILE.name} there."
 )
 EXCEPTION_FIELDS = {"table", "column", "value", "reason"}
-# A CHECK that is only a list of values: IN or = ANY, with or without parentheses, quotes,
-# a table name, a cast, a collation, or a NULL that is allowed in words.
-VALUE_LIST = re.compile(
-    r"""[\s(]*(?:(?:\w+\.)?"?\w+"?\s+IS\s+NULL\s+OR[\s(]+)?
-    (?:\w+\.)?"?(\w+)"?(?:::\w+|\s+COLLATE\s+"\w+")?
-    (?:\s+IN\s*\(|\s*=\s*ANY\s*\()[^()]*[\s)]*""",
-    re.IGNORECASE | re.VERBOSE,
-)
+# What stands before a list of values in SQL. For a plain column that is its name.
+VALUE_LIST = re.compile(r'(\w+|\S)"?\s*(?:\bIN\s*\(|=\s*ANY\s*\()', re.IGNORECASE)
+# The same list, spelled as comparisons of one column.
+VALUE_CHAIN = re.compile(r"(\w+)\s*=\s*'[^']*'[\s)]+OR[\s(]+\1\s*=\s*'", re.IGNORECASE)
+# A default that is one literal, with or without a cast.
+LITERAL_DEFAULT = re.compile(r"'(?P<text>[^']*)'(?:::\w+)?|(?P<bare>[\w.]+)")
+# The binding tables whose config accepts only the default ``{}``.
+EMPTY_CONFIGS = {
+    binding.__tablename__
+    for entity, binding in BINDING_ENTITIES.items()
+    if entity != "integrations"
+}
 
 # The values that each column of each table holds, as PostgreSQL's text, without NULL.
 Stored = dict[str, dict[str, set[str]]]
@@ -44,7 +67,7 @@ Stored = dict[str, dict[str, set[str]]]
 
 @dataclass(frozen=True, order=True)
 class Gap:
-    """A column without a value, or with ``value`` an allowed value that no row has."""
+    """A column that is never set, or with ``value`` an allowed value that no row has."""
 
     table: str
     column: str
@@ -52,7 +75,7 @@ class Gap:
 
     def __str__(self) -> str:
         if self.value is None:
-            return f"{self.table}.{self.column}: NULL in every row"
+            return f"{self.table}.{self.column}: NULL or the default in every row"
         return f"{self.table}.{self.column}: no row has {self.value!r}"
 
 
@@ -62,14 +85,13 @@ def read_exceptions(path: Path) -> set[Gap]:
     entries: list[dict[str, Any]] = data.get("gap", [])
     exceptions: list[Gap] = []
     for entry in entries:
-        fields = set(entry)
-        assert EXCEPTION_FIELDS - {"value"} <= fields <= EXCEPTION_FIELDS, (
-            f"{path.name}: {entry} needs table, column and reason, and may have value"
+        assert set(entry) == EXCEPTION_FIELDS, (
+            f"{path.name}: {entry} needs exactly {sorted(EXCEPTION_FIELDS)}"
         )
         assert all(isinstance(text, str) and text.strip() for text in entry.values()), (
             f"{path.name}: every field of {entry} must be text"
         )
-        exceptions.append(Gap(entry["table"], entry["column"], entry.get("value")))
+        exceptions.append(Gap(entry["table"], entry["column"], entry["value"]))
     assert len(set(exceptions)) == len(exceptions), f"{path.name}: an entry is repeated"
     return set(exceptions)
 
@@ -89,38 +111,61 @@ def stored_values(env: DbEnv) -> Stored:
     return stored
 
 
-def find_gaps(metadata: MetaData, stored: Stored) -> set[Gap]:
-    """What the rows of ``stored`` leave untested, apart from the provenance columns.
+def provenance(table: Table) -> set[str]:
+    """The provenance columns of ``table``. Only an import fills them, so no seed can."""
+    return set(PROVENANCE) if set(PROVENANCE) <= set(table.c.keys()) else set()
 
-    Only an import fills those, so a seed cannot.
-    """
+
+def allowed_values(table: Table) -> Iterator[tuple[str, str]]:
+    """Each column of ``table`` that has a list of values, with each value."""
+    for column in table.c:
+        if isinstance(column.type, Boolean):
+            yield from ((column.name, value) for value in ("true", "false"))
+        elif isinstance(column.type, Enum):
+            yield from ((column.name, value) for value in column.type.enums)
+    for constraint in table.constraints:
+        for value in constraint.info.get("values", ()):
+            yield constraint.info["column"], value
+
+
+def meaningless(column: Column[Any]) -> set[str]:
+    """Values that a column also has when nobody sets it: its default, and JSON null."""
+    values = {"null"} if isinstance(column.type, JSON) else set[str]()
+    if column.name == "config" and column.table.name in EMPTY_CONFIGS:
+        return values
+    if isinstance(column.server_default, DefaultClause):
+        default = LITERAL_DEFAULT.fullmatch(str(column.server_default.arg))
+        if default:
+            values.add(default["bare"] or default["text"] or "")
+    return values
+
+
+def find_gaps(metadata: MetaData, stored: Stored) -> set[Gap]:
+    """What the rows of ``stored`` leave untested, apart from the provenance columns."""
     gaps: set[Gap] = set()
     for table in metadata.tables.values():
         held = stored.get(table.name, {})
-        for column in table.c:
-            if column.name not in PROVENANCE and not held.get(column.name):
-                gaps.add(Gap(table.name, column.name))
-        for constraint in table.constraints:
-            column_name = constraint.info.get("column")
-            if column_name is not None and column_name not in PROVENANCE:
-                gaps |= {
-                    Gap(table.name, column_name, value)
-                    for value in constraint.info["values"]
-                    if value not in held.get(column_name, set())
-                }
+        skipped = provenance(table)
+        gaps |= {
+            Gap(table.name, column.name)
+            for column in table.c
+            if column.name not in skipped
+            and not held.get(column.name, set()) - meaningless(column)
+        }
+        gaps |= {
+            Gap(table.name, column, value)
+            for column, value in allowed_values(table)
+            if column not in skipped and value not in held.get(column, set())
+        }
     return gaps
 
 
 def report(gaps: set[Gap], exceptions: set[Gap]) -> list[str]:
     """A line for every gap without an exception and every exception without a gap."""
-    # An excepted column is empty, so none of its values can be there either.
-    empty = {(gap.table, gap.column) for gap in exceptions if gap.value is None}
-    missing = {gap for gap in gaps - exceptions if (gap.table, gap.column) not in empty}
     return [
-        *sorted(map(str, missing)),
+        *sorted(map(str, gaps - exceptions)),
         *(
-            f"{gap.table}.{gap.column}"
-            f"{'' if gap.value is None else f' value {gap.value!r}'}: listed in "
+            f"{gap.table}.{gap.column} value {gap.value!r}: listed in "
             f"{EXCEPTIONS_FILE.name}, but the seed has it or the schema does not. "
             "Remove the entry"
             for gap in sorted(exceptions - gaps, key=str)
@@ -129,15 +174,21 @@ def report(gaps: set[Gap], exceptions: set[Gap]) -> list[str]:
 
 
 def unreadable_value_lists(metadata: MetaData) -> list[str]:
-    """CHECKs that list the values of a column in plain SQL, where nothing can read them."""
-    return sorted(
-        f"{table.name}.{match.group(1)}: {constraint.name}"
-        for table in metadata.tables.values()
-        for constraint in table.constraints
-        if isinstance(constraint, CheckConstraint) and "values" not in constraint.info
-        if (match := VALUE_LIST.fullmatch(str(constraint.sqltext)))
-        and match.group(1) not in PROVENANCE
-    )
+    """CHECKs that list values in plain SQL for a column whose values nothing can read.
+
+    A rule across columns may name some values of a column that has a readable list.
+    """
+    found: list[str] = []
+    for table in metadata.tables.values():
+        known = {"not", *provenance(table)}
+        known |= {column for column, _ in allowed_values(table)}
+        for constraint in table.constraints:
+            if isinstance(constraint, CheckConstraint) and not constraint.info:
+                sql = str(constraint.sqltext)
+                named = [*VALUE_LIST.findall(sql), *VALUE_CHAIN.findall(sql)]
+                if any(name.lower() not in known for name in named):
+                    found.append(f"{table.name}: {constraint.name}")
+    return sorted(found)
 
 
 @pytest.fixture
@@ -160,6 +211,28 @@ def test_the_seed_uses_every_column_and_allowed_value(stored: Stored) -> None:
         find_gaps(Base.metadata, stored), read_exceptions(EXCEPTIONS_FILE)
     )
     assert not problems, "\n".join(["", *problems, "", ADVICE])
+
+
+def test_the_database_refuses_every_exception(migrated_db: DbEnv) -> None:
+    """An entry holds only while the schema makes the value impossible.
+
+    No row of the seed can be changed to the value. Triggers are off, because an append-only
+    table refuses every change.
+    """
+    seed_records(owner_engine(migrated_db.owner), 0)
+    with owner_engine(migrated_db.superuser).connect() as connection:
+        connection.execute(text("SET session_replication_role = replica"))
+        for gap in read_exceptions(EXCEPTIONS_FILE):
+            target = Base.metadata.tables[gap.table]
+            rows = connection.execute(select(target.c.id)).scalars().all()
+            assert rows, gap.table
+            for identifier in rows:
+                change = update(target).where(target.c.id == identifier)
+                with (
+                    pytest.raises(IntegrityError, match="violates check constraint"),
+                    connection.begin_nested(),
+                ):
+                    connection.execute(change.values({gap.column: gap.value}))
 
 
 def test_every_value_list_is_readable() -> None:
@@ -189,7 +262,57 @@ def test_a_new_nullable_column_is_reported(metadata: MetaData) -> None:
     stored = seeded(metadata)
     metadata.tables["tasks"].append_column(Column("estimate", Text, nullable=True))
     (problem,) = report(find_gaps(metadata, stored), set())
-    assert problem == "tasks.estimate: NULL in every row"
+    assert problem == "tasks.estimate: NULL or the default in every row"
+
+
+@pytest.mark.parametrize(
+    ("column", "held"),
+    [
+        (Column("rank", Text, server_default="normal"), {"normal"}),
+        (Column("rank", Text, server_default=text("'normal'::text")), {"normal"}),
+        (Column("rank", Integer, server_default=text("1")), {"1"}),
+        (Column("rank", JSONB), {"null"}),
+        (Column("rank", JSONB, server_default=text("'{}'::jsonb")), {"{}", "null"}),
+    ],
+    ids=["text", "cast", "number", "json-null", "json"],
+)
+def test_a_column_that_only_has_its_default_is_reported(
+    metadata: MetaData, column: Column[Any], held: set[str]
+) -> None:
+    stored = seeded(metadata)
+    metadata.tables["tasks"].append_column(column)
+    stored["tasks"]["rank"] = held
+    (problem,) = report(find_gaps(metadata, stored), set())
+    assert problem == "tasks.rank: NULL or the default in every row"
+    stored["tasks"]["rank"] = {*held, "other"}
+    assert report(find_gaps(metadata, stored), set()) == []
+
+
+def test_a_provenance_name_is_skipped_only_beside_the_other_provenance_columns(
+    metadata: MetaData,
+) -> None:
+    stored = seeded(metadata)
+    metadata.tables["workflow_nodes"].append_column(Column("origin", Text))
+    (problem,) = report(find_gaps(metadata, stored), set())
+    assert problem.startswith("workflow_nodes.origin: ")
+
+
+@pytest.mark.parametrize(
+    ("column", "missing"),
+    [
+        (Column("flag", Boolean), "false"),
+        (Column("flag", Enum("true", "gone", name="flag_kind")), "gone"),
+    ],
+    ids=["boolean", "native-enum"],
+)
+def test_a_missing_value_of_a_type_is_reported(
+    metadata: MetaData, column: Column[Any], missing: str
+) -> None:
+    stored = seeded(metadata)
+    metadata.tables["tasks"].append_column(column)
+    stored["tasks"]["flag"] = {"true"}
+    (problem,) = report(find_gaps(metadata, stored), set())
+    assert problem == f"tasks.flag: no row has {missing!r}"
 
 
 def test_a_new_allowed_value_is_reported(metadata: MetaData) -> None:
@@ -204,10 +327,9 @@ def test_a_new_allowed_value_is_reported(metadata: MetaData) -> None:
 @pytest.mark.parametrize(
     ("stale", "named"),
     [
-        (Gap("tasks", "title"), "tasks.title: "),
         (Gap("tasks", "task_origin", "agent"), "tasks.task_origin value 'agent': "),
-        (Gap("tasks", "gone"), "tasks.gone: "),
-        (Gap("gone", "id"), "gone.id: "),
+        (Gap("tasks", "gone", "x"), "tasks.gone value 'x': "),
+        (Gap("gone", "id", "x"), "gone.id value 'x': "),
     ],
 )
 def test_a_stale_exception_is_reported(
@@ -217,16 +339,12 @@ def test_a_stale_exception_is_reported(
     assert problem.startswith(f"{named}listed in unseeded.toml")
 
 
-def test_an_exception_covers_its_gap_and_an_empty_columns_values(
-    metadata: MetaData,
-) -> None:
+def test_an_exception_covers_its_gap_only(metadata: MetaData) -> None:
     stored = seeded(metadata)
-    stored["tasks"]["change_class"] = set()
-    stored["tasks"]["task_origin"].discard("agent")
-    gaps = find_gaps(metadata, stored)
-    exceptions = {Gap("tasks", "change_class"), Gap("tasks", "task_origin", "agent")}
-    assert report(gaps, exceptions) == []
-    assert len(report(gaps, set())) == len(gaps) > len(exceptions)
+    stored["tasks"]["task_origin"] -= {"agent", "supervisor"}
+    exceptions = {Gap("tasks", "task_origin", "agent")}
+    (problem,) = report(find_gaps(metadata, stored), exceptions)
+    assert problem == "tasks.task_origin: no row has 'supervisor'"
 
 
 @pytest.mark.parametrize(
@@ -243,16 +361,28 @@ def test_an_exception_covers_its_gap_and_an_empty_columns_values(
         "title = ANY (ARRAY['a', 'b'])",
         # What ``column.in_(...)`` turns into.
         "tasks.title IN (__[POSTCOMPILE_title_1])",
+        "CAST(title AS text) IN ('a')",
+        "title IN ('a') AND title <> ''",
+        "title IN ('a') OR task_origin = 'agent'",
+        "(auto_note ->> 'kind') IN ('a')",
+        "title = 'a' OR title = 'b'",
+        "(title = 'a') OR (title = 'b')",
     ],
 )
 def test_a_value_list_in_plain_sql_is_reported(metadata: MetaData, sql: str) -> None:
     metadata.tables["tasks"].append_constraint(CheckConstraint(sql, name="plain"))
     (found,) = unreadable_value_lists(metadata)
-    assert found.startswith("tasks.title: ")
+    assert found == "tasks: ck_tasks_plain"
 
 
 @pytest.mark.parametrize(
-    "sql", ["title NOT IN ('a')", "title IN ('a') OR task_origin = 'agent'"]
+    "sql",
+    [
+        "title NOT IN ('a')",
+        "title = 'a' OR task_origin = 'agent'",
+        "task_origin IN ('agent', 'operator') OR title <> ''",
+        "task_origin = 'agent' OR task_origin = 'operator'",
+    ],
 )
 def test_a_check_that_is_no_value_list_is_not_reported(
     metadata: MetaData, sql: str
@@ -264,11 +394,11 @@ def test_a_check_that_is_no_value_list_is_not_reported(
 @pytest.mark.parametrize(
     "text",
     [
-        '[[gap]]\ntable = "tasks"\ncolumn = "title"\n',
-        '[[gap]]\ntable = "tasks"\ncolumn = "title"\nreason = " "\n',
-        '[[gap]]\ntable = "tasks"\ncolumn = "title"\nreason = "r"\nowner = "1.1"\n',
+        '[[gap]]\ntable = "tasks"\ncolumn = "title"\nvalue = "v"\n',
+        '[[gap]]\ntable = "tasks"\ncolumn = "title"\nvalue = "v"\nreason = " "\n',
+        '[[gap]]\ntable = "tasks"\ncolumn = "title"\nvalue = "v"\nreason = "r"\nowner = "1.1"\n',
         '[[other]]\ntable = "tasks"\n',
-        2 * '[[gap]]\ntable = "tasks"\ncolumn = "title"\nreason = "r"\n',
+        2 * '[[gap]]\ntable = "tasks"\ncolumn = "title"\nvalue = "v"\nreason = "r"\n',
     ],
     ids=["no-reason", "blank-reason", "unknown-field", "unknown-table", "repeated"],
 )

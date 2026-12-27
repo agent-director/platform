@@ -5,8 +5,7 @@
 # charts that has no entry here, and for an entry that no chart declares any more.
 # `tests/integration/test_persistence_live.py` fails for one in a running cluster that has no
 # entry. `runtime-` before a kind marks a store that no chart declares, because the platform
-# or its operator creates it. Such a name may end with `*`. So may a claim of a StatefulSet,
-# where the `*` stands for the number of the pod.
+# or its operator creates it.
 #
 # What never enters the cluster cannot be listed: the private half of the backup key is one
 # such thing, and an operator who loses it has no backup.
@@ -27,14 +26,6 @@ name = "vikunja"
 fate = "restored"
 reason = "the tasks that people and agents work on"
 owner = "0.12"
-proof_pending = "recovery job"
-
-[[store]]
-kind = "volume"
-name = "pgdata-platform-db-*"
-fate = "restored"
-reason = "holds every database; the restored ones come back from their dumps, not as a volume"
-owner = "1.7"
 proof_pending = "recovery job"
 
 # --- Lost on purpose --------------------------------------------------------------------
@@ -83,28 +74,48 @@ owner = "1.7"
 
 [[store]]
 kind = "volume"
-name = "platform-rustfs-data"
+name = "pgdata-platform-db-<n>"
+namespace = "platform"
 fate = "lost"
-reason = "holds only the buckets, and all of them are lost"
+reason = "holds the databases; the restored ones come back from their dumps into a new volume"
+owner = "1.7"
+
+[[store]]
+kind = "volume"
+name = "platform-rustfs-data"
+namespace = "platform"
+fate = "lost"
+reason = "holds the buckets; none of them comes back"
 owner = "1.7"
 
 [[store]]
 kind = "volume"
 name = "platform-tailscale-data"
+namespace = "platform"
 fate = "lost"
 reason = "the ingress joins the tailnet as a new node with its auth key"
 owner = "1.2"
 
 [[store]]
 kind = "secret"
-name = "*.credentials.postgresql.acid.zalan.do"
+name = "<role>.platform-db.credentials.postgresql.acid.zalan.do"
+namespace = "platform"
 fate = "lost"
 reason = "the operator generates a password for each database role"
 owner = "1.7"
 
 [[store]]
 kind = "secret"
+name = "<role>.platform-db.credentials.postgresql.acid.zalan.do"
+namespace = "agent-substrate"
+fate = "lost"
+reason = "deploy.sh copies the password of the substrate's role from the namespace platform"
+owner = "2.1"
+
+[[store]]
+kind = "secret"
 name = "platform-db-tls"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the certificate"
 owner = "1.7"
@@ -112,6 +123,7 @@ owner = "1.7"
 [[store]]
 kind = "secret"
 name = "platform-db-backup-writer"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the key that may only write backups"
 owner = "1.7"
@@ -119,13 +131,23 @@ owner = "1.7"
 [[store]]
 kind = "secret"
 name = "platform-rustfs-auth"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the root key of the object store"
 owner = "1.7"
 
 [[store]]
 kind = "secret"
+name = "platform-rustfs-auth"
+namespace = "agent-substrate"
+fate = "lost"
+reason = "deploy.sh copies it from the namespace platform"
+owner = "2.1"
+
+[[store]]
+kind = "secret"
 name = "platform-rustfs-tls"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the certificate"
 owner = "1.7"
@@ -133,6 +155,7 @@ owner = "1.7"
 [[store]]
 kind = "secret"
 name = "platform-vikunja-token-orchestrator"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the token, and each start writes its hash to the database"
 owner = "0.12"
@@ -140,6 +163,7 @@ owner = "0.12"
 [[store]]
 kind = "secret"
 name = "platform-vikunja-token-dashboard"
+namespace = "platform"
 fate = "lost"
 reason = "the chart generates the token, and each start writes its hash to the database"
 owner = "0.12"
@@ -147,6 +171,7 @@ owner = "0.12"
 [[store]]
 kind = "secret"
 name = "platform-langfuse-secret"
+namespace = "platform"
 fate = "lost"
 reason = "protects sessions and keys of the Langfuse database, which is lost too"
 owner = "1.5b"
@@ -154,6 +179,7 @@ owner = "1.5b"
 [[store]]
 kind = "secret"
 name = "platform-secrets"
+namespace = "platform"
 fate = "lost"
 reason = "the master key of the model proxy, which every deploy writes from the chart values"
 owner = "1.3"
@@ -161,15 +187,25 @@ owner = "1.3"
 [[store]]
 kind = "secret"
 name = "agent-substrate-tls"
+namespace = "agent-substrate"
 fate = "lost"
 reason = "the chart generates the certificates"
 owner = "2.1"
 
 [[store]]
 kind = "runtime-secret"
-name = "mock-tailnet-ingress-*"
+name = "mock-tailnet-ingress-auth"
+namespace = "platform"
 fate = "lost"
-reason = "key and certificate of the mock tailnet, which only test clusters have"
+reason = "the auth key of the mock tailnet, which only test clusters have"
+owner = "0.7"
+
+[[store]]
+kind = "runtime-secret"
+name = "mock-tailnet-ingress-tls"
+namespace = "platform"
+fate = "lost"
+reason = "the certificate of the mock tailnet, which only test clusters have"
 owner = "0.7"
 
 # --- Kept outside the cluster by the operator -------------------------------------------
@@ -177,20 +213,31 @@ owner = "0.7"
 [[store]]
 kind = "secret"
 name = "tailscale-auth"
+namespace = "platform"
 fate = "outside"
 reason = "the operator creates the auth key in the Tailscale console"
 owner = "1.2"
 
 [[store]]
+kind = "secret"
+name = "platform-secrets/GITHUB_TOKEN"
+namespace = "platform"
+fate = "outside"
+reason = "the operator adds this key by hand; without it, configuration updates fail"
+owner = "1.3"
+
+[[store]]
 kind = "runtime-secret"
 name = "ghcr-secret"
+namespace = "platform"
 fate = "outside"
 reason = "deploy.sh writes the operator's registry token from its environment"
 owner = "0.17"
 
 [[store]]
 kind = "runtime-secret"
-name = "cred-*"
+name = "cred-<id>"
+namespace = "platform"
 fate = "outside"
 reason = "the value of a credential; its row is restored and still names this Secret"
 owner = "1.3"

@@ -22,13 +22,14 @@ from tests.integration.test_smoke import (
     _run_python_in_migrator_image,
 )
 
-# Namespaces of the kind cluster and of the test tools. Every other one is the platform's.
-FOREIGN_NAMESPACES = {
+# The mock tailnet is a test tool that no chart installs and no production cluster has.
+TEST_TOOLS = {"mock-tailnet"}
+# Namespaces whose Secrets and host paths belong to Kubernetes and to kind.
+CLUSTER_NAMESPACES = {
     "kube-node-lease",
     "kube-public",
     "kube-system",
     "local-path-storage",
-    "mock-tailnet",
 }
 # Helm's record of a release.
 HELM_RELEASE = "helm.sh/release.v1"
@@ -37,14 +38,14 @@ MAINTENANCE_DATABASE = "postgres"
 
 
 @pytest.fixture(autouse=True)
-def default_releases(integration_env: IntegrationEnvironment) -> None:
-    """The list has the names that the default releases give, which CI always uses."""
+def default_names(integration_env: IntegrationEnvironment) -> None:
+    """The list has the names of a default installation, which CI always uses."""
     contract = integration_env.contract
-    if (contract.release, contract.substrate_release) != (
-        "platform",
-        "agent-substrate",
-    ):
-        pytest.skip("persistence.toml names the stores of the default releases")
+    if (contract.release, contract.namespace) != ("platform", "platform") or (
+        contract.substrate_release,
+        contract.substrate_namespace,
+    ) != ("agent-substrate", "agent-substrate"):
+        pytest.skip("persistence.toml names the stores of a default installation")
 
 
 def assert_decided(stores: set[Store]) -> None:
@@ -52,34 +53,35 @@ def assert_decided(stores: set[Store]) -> None:
     assert not missing, undecided(missing)
 
 
-def list_objects(
-    integration_env: IntegrationEnvironment, resource: str
+def listing(
+    integration_env: IntegrationEnvironment, resource: str, *columns: str
 ) -> list[list[str]]:
-    """Namespace, name and type of every object. Never reads what a Secret holds."""
-    listing = integration_env.contract.kubectl(
+    """The ``columns`` of every object, as kubectl prints them. Secrets keep their content."""
+    output = integration_env.contract.kubectl(
         "get",
         resource,
         "--all-namespaces",
         "--no-headers",
         "--output",
-        "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type",
+        "custom-columns=" + ",".join(f"C{i}:{c}" for i, c in enumerate(columns)),
     ).stdout
-    rows = [line.split() for line in listing.splitlines() if line.strip()]
-    return [row for row in rows if row[0] not in FOREIGN_NAMESPACES]
+    return [line.split() for line in output.splitlines() if line.strip()]
 
 
 def test_every_live_secret_has_a_decided_fate(
     integration_env: IntegrationEnvironment,
 ) -> None:
     secrets = {
-        Store("secret", name)
-        for _, name, kind in list_objects(integration_env, "secrets")
-        if kind != HELM_RELEASE
+        Store("secret", name, namespace)
+        for namespace, name, kind in listing(
+            integration_env, "secrets", ".metadata.namespace", ".metadata.name", ".type"
+        )
+        if kind != HELM_RELEASE and namespace not in TEST_TOOLS | CLUSTER_NAMESPACES
     }
     # One of each chart, so that a listing without a namespace cannot pass.
     assert {
-        Store("secret", "platform-secrets"),
-        Store("secret", "agent-substrate-tls"),
+        Store("secret", "platform-secrets", "platform"),
+        Store("secret", "agent-substrate-tls", "agent-substrate"),
     } <= secrets
     assert_decided(secrets)
 
@@ -88,11 +90,50 @@ def test_every_live_claim_has_a_decided_fate(
     integration_env: IntegrationEnvironment,
 ) -> None:
     claims = {
-        Store("volume", name)
-        for _, name, _ in list_objects(integration_env, "persistentvolumeclaims")
+        Store("volume", name, namespace)
+        for namespace, name in listing(
+            integration_env,
+            "persistentvolumeclaims",
+            ".metadata.namespace",
+            ".metadata.name",
+        )
+        if namespace not in TEST_TOOLS
     }
-    assert any(store.name.startswith("pgdata-") for store in claims), claims
+    assert Store("volume", "pgdata-platform-db-0", "platform") in claims
     assert_decided(claims)
+
+
+def test_no_live_volume_hides_outside_a_claim(
+    integration_env: IntegrationEnvironment,
+) -> None:
+    """A volume that is kept without a claim, or a path of the node that a pod mounts."""
+    volumes = listing(
+        integration_env,
+        "persistentvolumes",
+        ".metadata.name",
+        ".spec.persistentVolumeReclaimPolicy",
+        ".status.phase",
+    )
+    assert volumes
+    # A volume with the policy Delete goes away soon after its claim.
+    kept = {
+        name
+        for name, policy, phase in volumes
+        if policy != "Delete" and phase != "Bound"
+    }
+    assert not kept, f"volumes that no claim uses and nothing deletes: {sorted(kept)}"
+    pods = listing(
+        integration_env, "pods", ".metadata.namespace", ".spec.volumes[*].hostPath.path"
+    )
+    assert "platform" in {namespace for namespace, _ in pods}
+    assert_decided(
+        {
+            Store("volume", path)
+            for namespace, paths in pods
+            if namespace not in TEST_TOOLS | CLUSTER_NAMESPACES and paths != "<none>"
+            for path in paths.split(",")
+        }
+    )
 
 
 def test_every_live_database_has_a_decided_fate(
