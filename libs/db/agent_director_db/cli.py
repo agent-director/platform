@@ -2,7 +2,7 @@
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
-(``EX_TEMPFAIL``).
+(``EX_TEMPFAIL``). The ``backup`` commands exit 143 when ``SIGTERM`` stops them.
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
@@ -32,6 +32,7 @@ from agent_director_db.backup_types import (
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout, transient_error
+from agent_director_db.termination import exit_on_sigterm
 from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
@@ -415,20 +416,21 @@ def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_dump(args: argparse.Namespace) -> int:
-    # Imported here so the other commands never load the ops extra.
-    from agent_director_db import backup_set
+    with exit_on_sigterm():
+        # Imported here so the other commands never load the ops extra.
+        from agent_director_db import backup_set
 
-    facts = backup_set.dump_set(
-        os.environ,
-        Path(args.work),
-        installation=args.installation,
-        vikunja_credentials=(
-            None if args.no_vikunja else Path(args.vikunja_credentials)
-        ),
-        vikunja_database=args.vikunja_database,
-        lock_timeout_s=args.lock_timeout,
-        dump_timeout_s=args.dump_timeout,
-    )
+        facts = backup_set.dump_set(
+            os.environ,
+            Path(args.work),
+            installation=args.installation,
+            vikunja_credentials=(
+                None if args.no_vikunja else Path(args.vikunja_credentials)
+            ),
+            vikunja_database=args.vikunja_database,
+            lock_timeout_s=args.lock_timeout,
+            dump_timeout_s=args.dump_timeout,
+        )
     for name, database in facts.databases.items():
         sys.stdout.write(
             f"dumped {name} at {database.revision}: {len(database.tables)} tables\n"
@@ -437,11 +439,12 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_seal(args: argparse.Namespace) -> int:
-    from agent_director_db import backup_set
+    with exit_on_sigterm():
+        from agent_director_db import backup_set
 
-    manifest = backup_set.seal_set(
-        os.environ, Path(args.work), Path(args.out), keep_plain=args.keep_plain
-    )
+        manifest = backup_set.seal_set(
+            os.environ, Path(args.work), Path(args.out), keep_plain=args.keep_plain
+        )
     sys.stdout.write(f"sealed {len(manifest.files)} files for {manifest.prefix}\n")
     return EXIT_OK
 
@@ -498,8 +501,8 @@ def _add_backup_parser(
         type=_parse_positive_seconds,
         default=DEFAULT_DUMP_TIMEOUT_S,
         metavar="SECONDS",
-        help="time budget for each database: pg_dump, the digests and pg_restore "
-        f"--list (default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
+        help="one time budget for both databases: pg_dump, the digests and "
+        f"pg_restore --list (default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
     )
     dump.set_defaults(handler=_cmd_backup_dump, action="backup dump")
 

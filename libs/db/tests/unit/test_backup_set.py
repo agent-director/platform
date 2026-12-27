@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import signal
 import stat
 import threading
 from collections.abc import Mapping
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 from _backup_support import AGE_HEADER, SENTINEL, Identity, decrypt, new_identity
-from _concurrency_support import wait_until
+from _concurrency_support import background
 from _migration_support import (
     DbEnv,
     NoopHook,
@@ -33,6 +34,7 @@ from agent_director_db import (
     digests,
     locks,
     migrate,
+    termination,
 )
 from agent_director_db.backup_types import (
     BackupConfigError,
@@ -245,7 +247,7 @@ def test_without_vikunja_the_set_holds_the_platform_only(case: _Case) -> None:
     assert _names(case.out) == _SEALED - {"vikunja.dump.age"}
 
 
-def test_the_commands_print_counts_and_never_a_password(
+def test_the_commands_never_print_a_password(
     case: _Case, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     for name in list(os.environ):
@@ -294,7 +296,6 @@ def test_a_migrator_waits_for_the_digests_and_then_migrates(
             )
         )
 
-    migrator = threading.Thread(target=upgrade)
     waiting = threading.Event()
     real_holders = locks.lock_holders
 
@@ -305,16 +306,17 @@ def test_a_migrator_waits_for_the_digests_and_then_migrates(
     monkeypatch.setattr(locks, "lock_holders", holders)
     real_digest = digests._table_digest
 
-    def digest(connection: Any, name: str) -> digests.TableDigest:
-        if not migrator.is_alive() and not outcome:
-            migrator.start()
-            assert waiting.wait(20), "the migrator did not meet the lock"
-        assert outcome == [], "the migration ran while the digests were read"
-        return real_digest(connection, name)
+    with background(upgrade) as migrator:
 
-    monkeypatch.setattr(digests, "_table_digest", digest)
-    facts = case.dump(vikunja_credentials=None)
-    migrator.join(60)
+        def digest(connection: Any, name: str) -> digests.TableDigest:
+            if migrator.ident is None:
+                migrator.start()
+                assert waiting.wait(20), "the migrator did not meet the lock"
+            assert outcome == [], "the migration ran while the digests were read"
+            return real_digest(connection, name)
+
+        monkeypatch.setattr(digests, "_table_digest", digest)
+        facts = case.dump(vikunja_credentials=None)
 
     assert facts.databases["platform"].revision == packaged_head()
     assert [result.outcome for result in outcome] == [migrate.UpgradeOutcome.UPGRADED]
@@ -323,65 +325,175 @@ def test_a_migrator_waits_for_the_digests_and_then_migrates(
 def test_a_backup_waits_for_a_migration_and_gives_up_with_exit_75(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    results: list[backup_set.SetFacts] = []
+    waiting = threading.Event()
+    real_holders = locks.lock_holders
+
+    def holders(connection: Any, key: int = locks.MIGRATION_LOCK_KEY) -> Any:
+        waiting.set()
+        return real_holders(connection, key)
+
+    def back_up() -> None:
+        results.append(case.dump(vikunja_credentials=None))
+
+    # The thread is joined after the connection that holds the lock is closed.
+    with background(back_up) as thread, connect(case.environ) as migration:
+        migration.execute("SELECT pg_advisory_lock(%s)", (locks.MIGRATION_LOCK_KEY,))
+        for name, value in case.environ.items():
+            monkeypatch.setenv(name, value)
+        code = cli.main(
+            [
+                *("backup", "dump", "--work", str(case.work)),
+                *("--installation", "home", "--no-vikunja"),
+                *("--lock-timeout", "0.5"),
+            ]
+        )
+        assert code == 75
+        assert _names(case.work) == set()
+        monkeypatch.setattr(locks, "lock_holders", holders)
+        thread.start()
+        assert waiting.wait(20)
+    assert len(results) == 1
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_the_migration_lock_ends_with_its_block(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, release_fails: bool
+) -> None:
+    def broken(_connection: object) -> None:
+        raise RuntimeError("the connection is gone")
+
+    if release_fails:
+        monkeypatch.setattr(backup_set, "release_migration_shared_lock", broken)
     engine = create_sync(case.environ)
     try:
         with engine.connect() as raw:
-            holder = raw.execution_options(isolation_level="AUTOCOMMIT")
-            locks.acquire_migration_lock(holder, timeout_s=5)
-            for name, value in case.environ.items():
-                monkeypatch.setenv(name, value)
-            code = cli.main(
-                [
-                    *("backup", "dump", "--work", str(case.work)),
-                    *("--installation", "home", "--no-vikunja"),
-                    *("--lock-timeout", "0.5"),
-                ]
-            )
-            assert code == 75
-            assert _names(case.work) == set()
-
-            results: list[backup_set.SetFacts] = []
-            backing_up = threading.Thread(
-                target=lambda: results.append(case.dump(vikunja_credentials=None))
-            )
-            waiting = threading.Event()
-            real_holders = locks.lock_holders
-
-            def holders(connection: Any, key: int = locks.MIGRATION_LOCK_KEY) -> Any:
-                waiting.set()
-                return real_holders(connection, key)
-
-            monkeypatch.setattr(locks, "lock_holders", holders)
-            backing_up.start()
-            assert waiting.wait(20)
-            assert results == []
-        engine.dispose()
-        backing_up.join(60)
-        assert len(results) == 1
+            connection = raw.execution_options(isolation_level="AUTOCOMMIT")
+            with (
+                pytest.raises(BackupVerificationError),
+                backup_set._shared_migration_lock(connection, 5),
+            ):
+                assert locks.lock_holders(connection)
+                raise BackupVerificationError("no")
+            assert connection.invalidated is release_fails
+            if not release_fails:
+                assert locks.lock_holders(connection) == []
     finally:
         engine.dispose()
 
 
-def test_the_migration_lock_is_free_after_a_failed_dump(
+def test_databases_on_two_servers_are_refused(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(*_: object, **__: object) -> None:
-        raise BackupVerificationError("no")
+    real = backup_set._Dumper.dump
 
-    monkeypatch.setattr(backup, "dump_database", fail)
-    with pytest.raises(BackupVerificationError):
+    def dump(self: Any, source: Any) -> Any:
+        facts, server, taken_at = real(self, source)
+        if source.name == "vikunja":
+            server = backup_set._ServerFacts("1", server.version_num)
+        return facts, server, taken_at
+
+    monkeypatch.setattr(backup_set._Dumper, "dump", dump)
+    with pytest.raises(BackupSetError, match="not on the same server"):
         case.dump()
-    assert wait_until(
-        lambda: (
-            scalar(
-                case.environ,
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND "
-                "database = (SELECT oid FROM pg_database "
-                "WHERE datname = current_database())",
-            )
-            == 0
+    assert _names(case.work) == set()
+
+
+def test_both_databases_share_one_budget(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup.Budget
+    budgets: list[backup.Budget] = []
+
+    def budget(seconds: float) -> backup.Budget:
+        budgets.append(real(seconds))
+        return budgets[-1]
+
+    monkeypatch.setattr(backup, "Budget", budget)
+    case.dump()
+    assert [made.seconds for made in budgets] == [120]
+
+
+def test_a_signal_during_a_query_exits_143(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(connection: Any, _name: str) -> digests.TableDigest:
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        connection.exec_driver_sql("SELECT pg_sleep(30)")
+        raise AssertionError("the signal did not end the query")
+
+    monkeypatch.setattr(digests, "_table_digest", slow)
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(
+            [
+                *("backup", "dump", "--work", str(case.work)),
+                *("--installation", "home", "--no-vikunja"),
+            ]
         )
-    )
+    assert caught.value.code == 143
+    assert _names(case.work) == set()
+
+
+def test_a_signal_during_the_cleanup_does_not_stop_it(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.unlink
+    seen: list[str] = []
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if not seen:
+            os.kill(os.getpid(), signal.SIGTERM)
+        seen.append(path.name)
+        real(path, missing_ok=missing_ok)
+
+    ended = threading.Event()
+    # The signal may reach a thread other than the one that cleans up.
+    with background(lambda: ended.wait(30)) as thread:
+        thread.start()
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(SystemExit) as caught, termination.exit_on_sigterm():
+            backup_set._remove(dumped.work, _PLAIN)
+        ended.set()
+    assert caught.value.code == 143
+    assert len(seen) == len(_PLAIN)
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("database", ["platform", "vikunja"])
+def test_a_table_lock_that_stays_held_ends_the_dump(case: _Case, database: str) -> None:
+    env = case.environ if database == "platform" else case.vikunja.owner
+    table = "users" if database == "platform" else "migration"
+    with connect(env, autocommit=False) as holder:
+        run_sql(holder, f"LOCK TABLE public.{table} IN ACCESS EXCLUSIVE MODE")
+        with pytest.raises(locks.LockConflict):
+            case.dump(lock_timeout_s=0.5)
+    assert _names(case.work) == set()
+
+
+def test_a_stopped_command_deletes_the_plain_files(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stopped(_tool: str, target: Path, *_: object, **__: object) -> None:
+        target.write_bytes(b"PGDMP partial")
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(backup, "dump_database", stopped)
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(
+            [
+                *("backup", "dump", "--work", str(case.work)),
+                *("--installation", "home", "--no-vikunja"),
+            ]
+        )
+    assert caught.value.code == 143
+    assert _names(case.work) == set()
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 # --- failures of the dump ------------------------------------------------------------
@@ -440,7 +552,7 @@ def test_an_unsafe_installation_name_is_refused(tmp_path: Path, name: str) -> No
             vikunja_credentials=None,
             lock_timeout_s=1,
         )
-    assert not (tmp_path / "work").exists()
+    assert _names(tmp_path / "work") == set()
 
 
 @pytest.mark.parametrize("release", [None, "", "1.2 3", "v1\n"])
@@ -448,6 +560,9 @@ def test_a_missing_or_malformed_release_is_refused(
     tmp_path: Path, release: str | None
 ) -> None:
     environ = {} if release is None else {"PLATFORM_RELEASE": release}
+    # The dump of a run that was killed must go, although this run is refused.
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "platform.dump").write_bytes(b"PGDMP")
     with pytest.raises(BackupConfigError, match="PLATFORM_RELEASE"):
         backup_set.dump_set(
             environ,
@@ -456,6 +571,7 @@ def test_a_missing_or_malformed_release_is_refused(
             vikunja_credentials=None,
             lock_timeout_s=1,
         )
+    assert _names(tmp_path / "work") == set()
 
 
 @pytest.mark.parametrize("content", [None, b"", b"two\nlines", b"\xff", b"x" * 1025])
@@ -572,6 +688,7 @@ def test_plain_files_that_cannot_be_deleted_are_an_error(
     monkeypatch.setattr(Path, "unlink", unlink)
     with pytest.raises(BackupSetError, match="cannot remove"):
         dumped.seal()
+    assert _names(dumped.out) == set()
 
 
 @pytest.mark.parametrize("failing", ["set.json", "upload.json"])
@@ -620,10 +737,35 @@ def test_the_encrypted_files_must_fit(dumped: _Case) -> None:
     assert _names(dumped.work) == set()
 
 
-def test_the_output_folder_must_not_be_the_work_folder(dumped: _Case) -> None:
-    with pytest.raises(BackupSetError, match="must differ"):
-        backup_set.seal_set(dumped.sealing(), dumped.work, dumped.work)
+@pytest.mark.parametrize("parent", [False, True])
+def test_the_output_folder_must_not_hold_the_work_folder(
+    dumped: _Case, parent: bool
+) -> None:
+    out = dumped.work.parent if parent else dumped.work
+    with pytest.raises(BackupSetError, match="must not hold the work folder"):
+        backup_set.seal_set(dumped.sealing(), dumped.work, out)
     assert _names(dumped.work) == set()
+
+
+def test_a_signal_during_the_encryption_deletes_everything(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup_crypto._HashingReader.read
+
+    def read(self: Any, size: int = -1, /) -> bytes:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return real(self, size)
+
+    monkeypatch.setattr(backup_crypto._HashingReader, "read", read)
+    for name, value in dumped.sealing().items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(
+            ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+        )
+    assert caught.value.code == 143
+    assert _names(dumped.work) == set()
+    assert _names(dumped.out) == set()
 
 
 # --- the file formats ----------------------------------------------------------------

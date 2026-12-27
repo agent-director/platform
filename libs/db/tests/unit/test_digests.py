@@ -1,16 +1,16 @@
 """Digests: one snapshot for the dump and the hashes, and what a comparison reports."""
 
 import subprocess
-import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from _concurrency_support import wait_until
+from _concurrency_support import background, wait_until
 from _migration_support import DbEnv, PgServer, connect, run_sql, scalar
 from psycopg import sql
 from sqlalchemy import Connection
+from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import backup, digests
 from agent_director_db.backup_types import BackupTimeoutError, DumpBlockedError
@@ -22,7 +22,13 @@ from agent_director_db.digests import (
     snapshot_digests,
 )
 from agent_director_db.engine import create_sync
-from agent_director_db.locks import LockConflict, LockTimeout
+from agent_director_db.locks import (
+    SERVER_KEEPALIVES,
+    DatabaseUnavailable,
+    LockConflict,
+    LockTimeout,
+    transient_error,
+)
 
 
 @contextmanager
@@ -54,6 +60,17 @@ def _notes(env: Mapping[str, str]) -> None:
         "CREATE TABLE public.notes (id serial PRIMARY KEY, a text, b text)",
         "INSERT INTO public.notes (a, b) VALUES ('one', 'two'), ('three', 'four')",
     )
+
+
+def _alter_waits(env: Mapping[str, str]) -> bool:
+    waiting = scalar(
+        env,
+        "SELECT count(*) FROM pg_locks "
+        "WHERE NOT granted AND mode = 'AccessExclusiveLock' "
+        "AND relation = 'public.notes'::regclass AND database = "
+        "(SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    return waiting == 1
 
 
 def _tools(env: Mapping[str, str], server: PgServer) -> dict[str, str]:
@@ -125,32 +142,18 @@ def test_a_row_written_after_the_snapshot_is_in_neither_the_dump_nor_the_digest(
 def test_an_alter_table_waits_until_the_digests_are_done(fresh_db: DbEnv) -> None:
     _notes(fresh_db.owner)
     expected = _read(fresh_db.owner)
-    done = threading.Event()
 
     def alter() -> None:
         _execute(fresh_db.owner, "ALTER TABLE public.notes ADD COLUMN c int DEFAULT 1")
-        done.set()
 
-    thread = threading.Thread(target=alter)
+    with background(alter) as thread:
 
-    def during(_snapshot: str) -> None:
-        thread.start()
-        assert wait_until(
-            lambda: (
-                scalar(
-                    fresh_db.owner,
-                    "SELECT count(*) FROM pg_locks "
-                    "WHERE NOT granted AND mode = 'AccessExclusiveLock' "
-                    "AND relation = 'public.notes'::regclass",
-                )
-                == 1
-            )
-        )
+        def during(_snapshot: str) -> None:
+            thread.start()
+            assert wait_until(lambda: _alter_waits(fresh_db.owner))
 
-    taken = _read(fresh_db.owner, during)
-    thread.join(30)
+        taken = _read(fresh_db.owner, during)
 
-    assert done.is_set()
     assert taken == expected
     assert _read(fresh_db.owner).tables["notes"] != expected.tables["notes"]
 
@@ -165,42 +168,41 @@ def test_a_dump_blocked_behind_a_waiting_alter_starts_again(
     monkeypatch.setattr(backup, "SNAPSHOT_LOCK_WAIT_MS", 500)
     _notes(fresh_db.owner)
     dump = tmp_path / "notes.dump"
-    thread = threading.Thread(
-        target=_execute,
-        args=(fresh_db.owner, "ALTER TABLE public.notes ADD COLUMN c int DEFAULT 1"),
-    )
     attempts: list[str] = []
 
-    def during(snapshot: str) -> None:
-        attempts.append(snapshot)
-        if len(attempts) == 1:
-            thread.start()
-            assert wait_until(
-                lambda: (
-                    scalar(
-                        fresh_db.owner,
-                        "SELECT count(*) FROM pg_locks WHERE NOT granted",
-                    )
-                    == 1
-                )
-            )
-        backup.dump_database(
-            str(pg_server.bin_dir / "pg_dump"),
-            dump,
-            _tools(fresh_db.owner, pg_server),
-            backup.Budget(60),
-            snapshot=snapshot,
-        )
+    def alter() -> None:
+        _execute(fresh_db.owner, "ALTER TABLE public.notes ADD COLUMN c int DEFAULT 1")
 
-    taken = _read(fresh_db.owner, during)
-    thread.join(30)
+    with background(alter) as thread:
+
+        def during(snapshot: str) -> None:
+            attempts.append(snapshot)
+            if len(attempts) == 1:
+                thread.start()
+                assert wait_until(lambda: _alter_waits(fresh_db.owner))
+            backup.dump_database(
+                str(pg_server.bin_dir / "pg_dump"),
+                dump,
+                _tools(fresh_db.owner, pg_server),
+                backup.Budget(60),
+                snapshot=snapshot,
+            )
+
+        taken = _read(fresh_db.owner, during)
 
     assert len(attempts) == 2
     assert taken == _read(fresh_db.owner)
 
 
-def test_a_table_that_appears_before_the_locks_are_held_is_included(
-    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("change", "tables"),
+    [
+        ("CREATE TABLE public.late (id int)", ["late", "notes"]),
+        ("ALTER TABLE public.notes RENAME TO late", ["late"]),
+    ],
+)
+def test_tables_that_change_before_the_locks_are_held_are_listed_again(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch, change: str, tables: list[str]
 ) -> None:
     _notes(fresh_db.owner)
     real = digests._lock_tables
@@ -208,17 +210,13 @@ def test_a_table_that_appears_before_the_locks_are_held_is_included(
 
     def lock(connection: Connection, names: list[str]) -> None:
         if not calls:
-            _execute(
-                fresh_db.owner,
-                "CREATE TABLE public.late (id int)",
-                "DROP TABLE public.notes",
-            )
+            _execute(fresh_db.owner, change)
         calls.append(names)
         real(connection, names)
 
     monkeypatch.setattr(digests, "_lock_tables", lock)
-    assert set(_read(fresh_db.owner).tables) == {"late"}
-    assert calls == [["notes"], ["late"]]
+    assert list(_read(fresh_db.owner).tables) == tables
+    assert calls == [["notes"], tables]
 
 
 def test_a_structure_that_never_settles_ends_in_a_retryable_error(
@@ -263,6 +261,55 @@ def test_a_spent_budget_stops_a_slow_statement(fresh_db: DbEnv) -> None:
         run_sql(holder, "LOCK TABLE public.notes IN ACCESS EXCLUSIVE MODE")
         with pytest.raises(BackupTimeoutError):
             snapshot_digests(connection, lock_timeout_s=30, remaining=lambda _: 0.2)
+
+
+def test_a_budget_spent_by_the_dump_stops_the_digests(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    steps: list[str] = []
+
+    def remaining(step: str) -> float:
+        steps.append(step)
+        if step == "the table digests":
+            raise BackupTimeoutError("spent")
+        return 30
+
+    with (
+        _autocommit(fresh_db.owner) as connection,
+        pytest.raises(BackupTimeoutError, match="spent"),
+    ):
+        snapshot_digests(connection, lock_timeout_s=5, remaining=remaining)
+    assert steps == ["locking the tables", "the table digests"]
+
+
+def test_the_server_probes_the_client_while_the_tables_are_locked(
+    fresh_db: DbEnv,
+) -> None:
+    found: dict[str, str] = {}
+    with _autocommit(fresh_db.owner) as connection:
+
+        def during(_snapshot: str) -> None:
+            for name in SERVER_KEEPALIVES:
+                found[name] = connection.exec_driver_sql(f"SHOW {name}").scalar_one()
+
+        snapshot_digests(connection, lock_timeout_s=5, during=during)
+    assert found == SERVER_KEEPALIVES
+
+
+def test_a_lost_connection_is_reported_as_what_it_is(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _notes(fresh_db.owner)
+    real = digests._table_digest
+
+    def digest(connection: Connection, name: str) -> TableDigest:
+        pid = connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        _execute(fresh_db.superuser, f"SELECT pg_terminate_backend({pid}, 5000)")
+        return real(connection, name)
+
+    monkeypatch.setattr(digests, "_table_digest", digest)
+    with pytest.raises(DBAPIError) as caught:
+        _read(fresh_db.owner)
+    assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
 
 
 def test_a_table_lock_that_stays_held_is_a_retryable_error(fresh_db: DbEnv) -> None:

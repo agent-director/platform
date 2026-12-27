@@ -20,10 +20,10 @@ import psycopg
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Connection, CursorResult
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from agent_director_db.backup_types import BackupTimeoutError, DumpBlockedError
-from agent_director_db.locks import LockConflict, LockTimeout
+from agent_director_db.locks import SERVER_KEEPALIVES, LockConflict, LockTimeout
 
 SNAPSHOT_ATTEMPTS = 5
 
@@ -56,23 +56,25 @@ _TEXT_SETTINGS: Final = {
 }
 
 
-class _Digest(BaseModel):
+class StrictModel(BaseModel):
+    """Refuses unknown fields and converted types, and never repeats a bad value."""
+
     model_config = ConfigDict(
         extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
     )
 
 
-class TableDigest(_Digest):
+class TableDigest(StrictModel):
     rows: int = Field(ge=0)
     digest: str = Field(pattern=r"^-?[0-9]+$")
 
 
-class SequenceState(_Digest):
+class SequenceState(StrictModel):
     last_value: int
     is_called: bool
 
 
-class DatabaseDigests(_Digest):
+class DatabaseDigests(StrictModel):
     tables: dict[str, TableDigest]
     sequences: dict[str, SequenceState]
 
@@ -161,6 +163,9 @@ def _open_snapshot(
     _run(connection, sql.SQL("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
     _limit_statement(connection, remaining("locking the tables"))
     _set_local(connection, "lock_timeout", _milliseconds(lock_timeout_s))
+    # Without them the locks could outlive a client whose node is gone by hours.
+    for name, value in SERVER_KEEPALIVES.items():
+        _set_local(connection, name, value)
     # The session is idle while pg_dump runs.
     _set_local(connection, "idle_in_transaction_session_timeout", "0")
     _set_local(connection, "transaction_timeout", "0")
@@ -217,10 +222,11 @@ def _attempt(
             ) from None
         raise
     finally:
-        # Ends the transaction and with it the locks. A connection that is gone
-        # must not hide the first error.
-        with contextlib.suppress(DBAPIError):
-            _run(connection, sql.SQL("ROLLBACK"))
+        # Ends the transaction and with it the locks. SQLAlchemy drops a connection
+        # that broke or was interrupted, and that must not hide the first error.
+        if not connection.invalidated:
+            with contextlib.suppress(SQLAlchemyError):
+                _run(connection, sql.SQL("ROLLBACK"))
 
 
 def snapshot_digests(
@@ -240,8 +246,9 @@ def snapshot_digests(
     The tables stay locked against changes of their structure for the whole call,
     not against writes. When the set of tables changed before all were locked, or
     ``during`` raises ``DumpBlockedError``, everything is released and starts again
-    with a new snapshot. ``LockTimeout`` ends it after ``lock_timeout_s`` seconds of
-    waiting for one lock, or after ``SNAPSHOT_ATTEMPTS`` attempts.
+    with a new snapshot. It ends with ``LockTimeout`` after ``SNAPSHOT_ATTEMPTS`` attempts,
+    and with its subclass ``LockConflict`` when a lock is held for longer than
+    ``lock_timeout_s`` seconds.
 
     Sequences do not follow a snapshot. They are read before ``during`` runs, so a
     dump taken by it holds the same or a higher value.

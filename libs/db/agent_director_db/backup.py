@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
+from sqlalchemy import Connection
+
 from agent_director_db import backup_crypto, migrate
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
@@ -450,10 +452,18 @@ def scratch_limit(environ: Mapping[str, str], directory: Path) -> int:
     return limit
 
 
-def preflight(
-    pg_dump: str,
+def client_major(pg_dump: str, environ: Mapping[str, str], budget: Budget) -> int:
+    """The major version of ``pg_dump``."""
+    version = _run_tool([pg_dump, "--version"], "pg_dump --version", environ, budget)
+    if version.returncode != 0:
+        raise BackupPreflightError("pg_dump --version failed")
+    return _major(version.stdout, "pg_dump")
+
+
+def check_server(
+    connection: Connection,
+    client: int,
     environ: Mapping[str, str],
-    budget: Budget,
     directory: Path,
     *,
     used_bytes: int = 0,
@@ -462,32 +472,22 @@ def preflight(
     """Refuse a ``pg_dump`` older than the server and a database too big to dump.
 
     ``used_bytes`` is what earlier dumps of the same run already take of the limit.
+    The size query locks each table for a moment, so it waits for a session that
+    changes one. A caller that must not wait for long sets a lock timeout on
+    ``connection``; the pre-migration backup sets none.
     """
-    version = _run_tool([pg_dump, "--version"], "pg_dump --version", environ, budget)
-    if version.returncode != 0:
-        raise BackupPreflightError("pg_dump --version failed")
-    client_major = _major(version.stdout, "pg_dump")
-    engine = create_sync(environ)
-    try:
-        with engine.connect() as connection:
-            server_num = connection.exec_driver_sql(
-                "SHOW server_version_num"
-            ).scalar_one()
-            relation_bytes = int(
-                connection.exec_driver_sql(_RELATION_BYTES).scalar_one()
-            )
-    finally:
-        engine.dispose()
+    server_num = connection.exec_driver_sql("SHOW server_version_num").scalar_one()
+    relation_bytes = int(connection.exec_driver_sql(_RELATION_BYTES).scalar_one())
     server_major = int(server_num) // 10000
-    if client_major < server_major:
+    if client < server_major:
         raise BackupPreflightError(
-            f"pg_dump {client_major} is older than server {server_major}; "
+            f"pg_dump {client} is older than server {server_major}; "
             "it would produce an unusable dump"
         )
     limit = scratch_limit(environ, directory)
     if environ.get(SCRATCH_LIMIT_VARIABLE):
         # The free space already excludes the earlier dumps; the limit does not.
-        limit -= used_bytes
+        limit = max(0, limit - used_bytes)
     if relation_bytes > limit:
         raise BackupPreflightError(
             f"the public relations total {relation_bytes} bytes, above the "
@@ -619,6 +619,17 @@ class PgDumpBackup:
                 f"{MIGRATOR_SPACE_HINT}"
             )
 
+    def _preflight(self, pg_dump: str, budget: Budget) -> None:
+        client = client_major(pg_dump, self._environ, budget)
+        engine = create_sync(self._environ)
+        try:
+            with engine.connect() as connection:
+                check_server(
+                    connection, client, self._environ, self._config.scratch_dir
+                )
+        finally:
+            engine.dispose()
+
     def _clear_stale_runs(self) -> None:
         for entry in self._config.scratch_dir.iterdir():
             if not _RUN_DIR_PATTERN.fullmatch(entry.name):
@@ -641,7 +652,7 @@ class PgDumpBackup:
             return earlier
         pg_dump = resolve_tool("pg_dump", self._environ.get("PATH"))
         pg_restore = resolve_tool("pg_restore", self._environ.get("PATH"))
-        preflight(pg_dump, self._environ, budget, self._config.scratch_dir)
+        self._preflight(pg_dump, budget)
 
         run_dir = self._config.scratch_dir / f"backup-{uuid.uuid4().hex}"
         run_dir.mkdir(mode=0o700)

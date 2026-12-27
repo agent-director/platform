@@ -1,10 +1,10 @@
 # ADR 013: Backup and Restore
 
 ## Status
-Accepted. `director-db backup dump` and `backup seal` implement the backup set described here. The schedule, the off-site upload, the restore check, the restore command and the outside-write lock are decided, not yet implemented.
+Accepted. `director-db backup dump` and `backup seal` implement the backup set described here. Everything else here is decided, not yet implemented: the schedule, the off-site upload, the restore check, the restore command, the comment that marks a database, and what happens to runs, outside writes and outside accounts after a restore.
 
 ## Context
-All durable state of the platform is in one PostgreSQL server on one machine. Before a migration, the migrator dumps the database into RustFS on the same machine. That covers a bad upgrade, not the loss of the machine.
+The platform's records are in one PostgreSQL server on one machine. Before a migration, the migrator dumps the database into RustFS on the same machine. That covers a bad upgrade, not the loss of the machine.
 
 A backup counts only if it can be restored without the machine that made it, and a restored platform is not the platform it was. Work that was running did not finish, and an outside system may have moved on since the backup.
 
@@ -16,7 +16,7 @@ A backup counts only if it can be restored without the machine that made it, and
 
 ### Where copies are
 - Off-cluster copies go to **Backblaze B2**. A **Synology NAS fetches** the daily and monthly copies from there. The cluster holds no login for the NAS. Cloudflare R2 has no write-only access, and an archive tier that takes a day to read breaks the one-hour target.
-- Every backup is kept 2 days, one a day for 30 days, and one a month for 12 months. There are **three buckets**, one for each time, because the provider sets the default lock for each bucket and a write key can be limited to one. The provider deletes old copies, and nobody can delete one earlier.
+- Every backup is kept 2 days, one a day for 30 days, and one a month for 12 months. There are **three buckets**, one for each time, because the provider sets the default lock for each bucket and a write key can be limited to one. The provider deletes old copies, and nobody can delete one earlier: the lock is in compliance mode. Only closing the whole account removes everything, and the copy on the NAS is for that case.
 - What B2 does with a write key, a lock and an expired file is taken from its documentation. It is **measured before the upload is built**, above all that a stolen write key cannot remove or replace a locked version.
 - Pre-migration dumps stay in RustFS. They serve the rollback of one upgrade in a living cluster.
 
@@ -33,10 +33,10 @@ A backup counts only if it can be restored without the machine that made it, and
 
 ### Restore
 - A backup is loaded into a **new database beside the live one**, compared, and only then renamed into place. The old database stays, closed for connections, until the operator removes it. Dropping the live database first would reveal a wrong key when nothing is left.
-- A **comment on the database** marks it as known. A dump does not carry the comment, so a database without it was filled from a dump. A table would need a migration and new rights, and a runtime login could change it.
+- A **comment on the database** marks it as known. Loading a dump into a newly created database does not set the comment, so a database without it was filled from a dump. A dump must never create the platform database itself (`pg_restore --create`, `pg_dumpall`), because that sets the comment too. A table would need new rights, and a runtime login could change it. It would also need a turn on the baseline migration, which has one editor at a time, so backup and restore change no schema.
 - Before the workers start after a restore, interrupted runs are closed and writes to outside systems are locked. Outside accounts are unusable until their owner confirms them, and saved browser sign-ins are deleted.
-- A deleted project cannot be restored into the running platform.
-- The restore script reads the names of stores from a ConfigMap that the chart renders. No store name is written out a second time.
+- A deleted project cannot be restored into the running platform. The importer takes records only into an empty database. An export of the project stays readable, and can be imported into a fresh installation.
+- No store name is written out a second time, so that a store can move to another chart. Names, logins, certificates and network rules of Postgres and RustFS come from the shared chart helpers. The restore script cannot call a helper, so it reads the names from a ConfigMap that the chart renders.
 
 ### What survives
 
@@ -46,7 +46,8 @@ A backup counts only if it can be restored without the machine that made it, and
 | Task results | Restored from a backup of their own. The feature that stores them is not finished without it |
 | Key of the run-state bucket | Kept outside the cluster by the operator. The bucket itself needs no backup |
 | Temporal's workflows | Lost on purpose: a restored workflow could repeat an outside action |
-| Sandbox snapshots and the Agent Substrate database, Langfuse, the Tailscale volume, generated passwords and certificates | Lost on purpose, and created again |
+| Sandbox snapshots, the Agent Substrate database, Langfuse traces | Lost on purpose. The services start empty |
+| The Tailscale volume, generated passwords and certificates | Lost on purpose, and created again |
 
 ### Rules for every other kind of backup
 A later kind of backup, such as one for task results or shadow repositories, may use another tool. It must be:
@@ -57,7 +58,7 @@ A later kind of backup, such as one for task results or shadow repositories, may
 4. part of a restore test;
 5. named in the recovery runbook, with its place in the restore order.
 
-A backup of files that the database refers to is copied before the database, so that no restored row names a file that is missing.
+A backup of files that the database refers to is copied before the database, so that no restored row names a file that is missing. Such files are encrypted one by one, uploaded once, and checked after a restore.
 
 ## Consequences
 - **Positive:** Losing the cluster or using a wrong decryption key leaves a good copy untouched. The code that checks a dump every day is the code that a real restore uses.

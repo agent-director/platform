@@ -16,7 +16,7 @@ import re
 import secrets
 import stat
 from collections.abc import Callable, Generator, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Final, Literal, Self, TypeVar, get_args
@@ -24,7 +24,6 @@ from typing import Annotated, Final, Literal, Self, TypeVar, get_args
 from pydantic import (
     AwareDatetime,
     BaseModel,
-    ConfigDict,
     Field,
     ValidationError,
     model_validator,
@@ -38,12 +37,13 @@ from agent_director_db.backup_types import (
     BackupPreflightError,
     BackupSetError,
 )
-from agent_director_db.digests import DatabaseDigests, snapshot_digests
+from agent_director_db.digests import DatabaseDigests, StrictModel, snapshot_digests
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import (
     acquire_migration_shared_lock,
     release_migration_shared_lock,
 )
+from agent_director_db.termination import hold_sigterm
 
 RELEASE_VARIABLE = "PLATFORM_RELEASE"
 VIKUNJA_DATABASE = "vikunja"
@@ -70,12 +70,6 @@ _STAMP = "%Y%m%dT%H%M%SZ"
 _logger = logging.getLogger("agent_director_db.backup_set")
 
 
-class _Strict(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
-    )
-
-
 ModelT = TypeVar("ModelT", bound=BaseModel)
 Sha256 = Annotated[str, Field(pattern=_SHA256)]
 
@@ -98,7 +92,7 @@ class SealedDatabase(DatabaseFacts):
     cipher_sha256: Sha256
 
 
-class _Header(_Strict):
+class _Header(StrictModel):
     version: Literal[1]
     installation: str = Field(pattern=_INSTALLATION)
     system_identifier: str = Field(pattern=r"^[0-9]{1,20}$")
@@ -134,13 +128,13 @@ class BackupSet(_Header):
         return self
 
 
-class UploadFile(_Strict):
+class UploadFile(StrictModel):
     name: SealedName
     sha256: Sha256
     md5: str = Field(pattern=r"^[A-Za-z0-9+/]{22}==$")
 
 
-class UploadManifest(_Strict):
+class UploadManifest(StrictModel):
     """``upload.json``: what the uploader sends, in this order, and under which prefix.
 
     It is not encrypted, so it holds no table name, count or size.
@@ -203,13 +197,14 @@ _SEALED_FILES: Final = (*get_args(SealedName), UPLOAD_FILE)
 def _remove(directory: Path, names: Iterable[str]) -> None:
     """Remove what is there, and try every name before the first error is raised."""
     failure: OSError | None = None
-    for name in names:
-        try:
-            (directory / name).unlink(missing_ok=True)
-        except NotADirectoryError:
-            continue
-        except OSError as exc:
-            failure = failure or exc
+    with hold_sigterm():
+        for name in names:
+            try:
+                (directory / name).unlink(missing_ok=True)
+            except NotADirectoryError:
+                continue
+            except OSError as exc:
+                failure = failure or exc
     if failure is not None:
         raise BackupSetError(
             f"cannot remove a file from {directory}: {failure.strerror}"
@@ -274,7 +269,7 @@ def _matching(value: str, pattern: str, message: str) -> str:
 @dataclass(frozen=True)
 class _Source:
     name: DatabaseName
-    environ: Mapping[str, str]
+    environ: Mapping[str, str] = field(repr=False)  # holds the password
     version_table: str
     revision: Callable[[Connection], str | None]
     takes_migration_lock: bool
@@ -304,7 +299,7 @@ def _shared_migration_lock(connection: Connection, timeout_s: float) -> Generato
 
 
 class _Dumper:
-    """Dumps one source after the other into ``work``."""
+    """Dumps one source after the other into ``work``, all within one budget."""
 
     def __init__(
         self,
@@ -319,6 +314,7 @@ class _Dumper:
         self._dump_timeout_s = dump_timeout_s
         self._clock = clock
         self._used_bytes = 0
+        self._budget: backup.Budget | None = None
 
     def dump(self, source: _Source) -> tuple[DatabaseFacts, _ServerFacts, datetime]:
         engine = create_sync(source.environ)
@@ -341,17 +337,11 @@ class _Dumper:
         search_path = source.environ.get("PATH")
         pg_dump = backup.resolve_tool("pg_dump", search_path)
         pg_restore = backup.resolve_tool("pg_restore", search_path)
-        budget = backup.Budget(self._dump_timeout_s)
-        backup.preflight(
-            pg_dump,
-            source.environ,
-            budget,
-            self._work,
-            used_bytes=self._used_bytes,
-            space_hint=_SPACE_HINT,
-        )
+        # Starts here, so that waiting for a migration does not count.
+        budget = self._budget = self._budget or backup.Budget(self._dump_timeout_s)
+        client = backup.client_major(pg_dump, source.environ, budget)
         target = self._work / _dump_name(source.name)
-        taken_at = self._clock()
+        taken_at: datetime | None = None
         revision: str | None = None
 
         def dump(snapshot: str) -> None:
@@ -362,6 +352,15 @@ class _Dumper:
                 raise BackupPreflightError(
                     f"the {source.name} database holds no finished schema to back up"
                 )
+            # In this transaction, so that its lock and statement timeouts apply.
+            backup.check_server(
+                connection,
+                client,
+                source.environ,
+                self._work,
+                used_bytes=self._used_bytes,
+                space_hint=_SPACE_HINT,
+            )
             backup.dump_database(
                 pg_dump, target, source.environ, budget, snapshot=snapshot
             )
@@ -381,7 +380,7 @@ class _Dumper:
             "(SELECT system_identifier::text FROM pg_control_system()), "
             "current_setting('server_version_num')::int"
         ).one()
-        assert revision is not None
+        assert revision is not None and taken_at is not None
         facts = DatabaseFacts(
             tables=digests.tables,
             sequences=digests.sequences,
@@ -418,9 +417,13 @@ def dump_set(
 
     ``environ`` holds the platform's ``PG*`` variables and ``PLATFORM_RELEASE``.
     The platform database is read under the shared migration lock, so no migration
-    runs meanwhile. ``dump_timeout_s`` is the budget of each database, counted from
+    runs meanwhile. ``dump_timeout_s`` is one budget for all databases, counted from
     the moment that lock is held. After an error no plain file is left in ``work``.
     """
+    _private_directory(work)
+    # First of all: a run that was killed leaves its plain files behind, and they
+    # must not stay when this run is refused.
+    _remove(work, _PLAIN_FILES)
     _matching(
         installation,
         _INSTALLATION,
@@ -450,9 +453,6 @@ def dump_set(
                 takes_migration_lock=False,
             )
         )
-    _private_directory(work)
-    # A run that was killed leaves its plain files behind.
-    _remove(work, _PLAIN_FILES)
     dumper = _Dumper(
         work,
         lock_timeout_s=lock_timeout_s,
@@ -593,16 +593,16 @@ def seal_set(
     """
     try:
         _private_directory(out)
-        if work.exists() and out.samefile(work):
-            raise BackupSetError("the work folder and the output folder must differ")
+        if work.resolve().is_relative_to(out.resolve()):
+            raise BackupSetError("the output folder must not hold the work folder")
         _remove(out, _SEALED_FILES)
         try:
             manifest = _seal(environ, work, out, keep_plain=keep_plain)
+            _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
         except BaseException:
             _remove_after_error(out, _SEALED_FILES)
             raise
     except BaseException:
         _remove_after_error(work, _PLAIN_FILES)
         raise
-    _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
     return manifest

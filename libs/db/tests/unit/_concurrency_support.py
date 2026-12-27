@@ -2,7 +2,8 @@
 
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 import psycopg
@@ -10,6 +11,18 @@ from _migration_support import DbEnv, connect, run_sql, scalar
 from sqlalchemy import Connection, text
 
 from agent_director_db.yamlio.import_ import ImportReport
+
+
+@contextmanager
+def background(target: Callable[[], object]) -> Generator[threading.Thread]:
+    """A thread that the body starts, and that has ended before a fixture cleans up."""
+    thread = threading.Thread(target=target, daemon=True)
+    try:
+        yield thread
+    finally:
+        if thread.ident is not None:
+            thread.join(60)
+            assert not thread.is_alive()
 
 
 def wait_until(condition: Callable[[], bool], timeout: float = 20) -> bool:
