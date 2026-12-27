@@ -14,7 +14,7 @@ PostgreSQL with its data under ``.cache/pytest/pg18``. The client tools
 
 import contextlib
 import os
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -29,7 +29,7 @@ from typing import Any, LiteralString, cast
 
 import psycopg
 import pytest
-from psycopg import sql
+from psycopg import pq, sql
 
 _TOOL = "github:theseus-rs/postgresql-binaries"
 _INSTALL_HINT = f"mise install '{_TOOL}'"
@@ -37,7 +37,7 @@ _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
-_IDENTITY_TIMEOUT_SECONDS = 10.0
+_PROBE_TIMEOUT_SECONDS = 10.0
 _BIND_FAILURE_MARKERS = (
     "Address already in use",
     "address already in use",
@@ -198,32 +198,7 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-class _AnotherServerError(RuntimeError):
-    """The port belongs to a server that this run did not start."""
-
-
-def _cluster_name(connection: "psycopg.Connection[Any]", timeout: float) -> str:
-    """The server's name; raises if it does not answer within ``timeout`` seconds."""
-    pgconn = connection.pgconn
-    deadline = time.monotonic() + timeout
-    found = ""
-    pgconn.send_query(b"SHOW cluster_name")
-    pgconn.flush()
-    while True:
-        while pgconn.is_busy():
-            remaining = max(deadline - time.monotonic(), 0)
-            if not select.select([connection], [], [], remaining)[0]:
-                raise psycopg.OperationalError("the server does not answer")
-            pgconn.consume_input()
-        result = pgconn.get_result()
-        if result is None:
-            return found
-        found = (result.get_value(0, 0) or b"").decode()
-
-
-def _admin_connection(
-    port: int, name: str, timeout: float = _IDENTITY_TIMEOUT_SECONDS
-) -> "psycopg.Connection[Any]":
+def _admin_connection(port: int, name: str) -> "psycopg.Connection[Any]":
     """Connect as superuser to the server called ``name``.
 
     When a server ends, another run's server can take its port. The check is on the
@@ -236,13 +211,13 @@ def _admin_connection(
         dbname="postgres",
         sslmode="disable",
         autocommit=True,
-        connect_timeout=max(1, round(timeout)),
+        connect_timeout=10,
     )
     try:
-        found = _cluster_name(connection, timeout)
-        if found != name:
-            raise _AnotherServerError(
-                f"port {port} belongs to another PostgreSQL server: {found!r}"
+        found = connection.execute("SHOW cluster_name").fetchone()
+        if found != (name,):
+            raise RuntimeError(
+                f"port {port} belongs to another PostgreSQL server: {found}"
             )
     except BaseException:
         connection.close()
@@ -304,13 +279,46 @@ def _container_command(name: str, port: int) -> list[str]:
     ]
 
 
+def _wait_for_socket(pgconn: pq.PGconn, event: int, deadline: float) -> None:
+    with selectors.DefaultSelector() as selector:
+        selector.register(pgconn.socket, event)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not selector.select(remaining):
+            raise psycopg.OperationalError("the server did not answer in time")
+
+
 def _is_ready(name: str, port: int, timeout: float) -> bool:
-    """Whether the server called ``name``, not another one on the port, takes connections."""
+    """Whether the server called ``name`` answers on the port within ``timeout`` seconds.
+
+    ``psycopg.connect`` waits at least 2 seconds and does not limit a query, so this
+    drives libpq itself, with one deadline for the connection and the answer.
+    """
+    deadline = time.monotonic() + timeout
+    pgconn = pq.PGconn.connect_start(
+        f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
+        " sslmode=disable gssencmode=disable".encode()
+    )
     try:
-        _admin_connection(port, name, timeout).close()
-    except (psycopg.OperationalError, _AnotherServerError):
+        while (status := pgconn.connect_poll()) != pq.PollingStatus.OK:
+            if status == pq.PollingStatus.FAILED:
+                return False
+            reading = status == pq.PollingStatus.READING
+            event = selectors.EVENT_READ if reading else selectors.EVENT_WRITE
+            _wait_for_socket(pgconn, event, deadline)
+        pgconn.send_query(b"SHOW cluster_name")
+        while pgconn.is_busy():
+            _wait_for_socket(pgconn, selectors.EVENT_READ, deadline)
+            pgconn.consume_input()
+        result = pgconn.get_result()
+        return (
+            result is not None
+            and result.status == pq.ExecStatus.TUPLES_OK
+            and result.get_value(0, 0) == name.encode()
+        )
+    except psycopg.OperationalError:
         return False
-    return True
+    finally:
+        pgconn.finish()
 
 
 def _launch(run: _Run) -> int:
@@ -338,7 +346,7 @@ def _launch(run: _Run) -> int:
         while (remaining := deadline - time.monotonic()) > 0:
             if run.process.poll() is not None:
                 break
-            if _is_ready(name, port, min(remaining, _IDENTITY_TIMEOUT_SECONDS)):
+            if _is_ready(name, port, min(remaining, _PROBE_TIMEOUT_SECONDS)):
                 return port
             time.sleep(0.1)
         log_text = log_path.read_text(encoding="utf-8", errors="replace")

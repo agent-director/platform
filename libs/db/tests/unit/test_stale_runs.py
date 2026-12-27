@@ -100,13 +100,19 @@ def test_a_run_that_vanishes_during_the_check_is_left_alone(
 ) -> None:
     """Another run's teardown removes its directory after this run has listed it."""
     run_dir = _run_dir(tmp_path, "racy", pid_text, age=OLD)
-    is_stale = fixtures._is_stale
+    is_stale, rmtree = fixtures._is_stale, shutil.rmtree
+    removed: list[Path] = []
 
     def vanish(path: Path) -> bool:
-        shutil.rmtree(run_dir)
+        rmtree(run_dir)
         return is_stale(path)
 
+    def record(path: Path, **_kwargs: object) -> None:
+        removed.append(path)
+
     monkeypatch.setattr(fixtures, "_is_stale", vanish)
+    monkeypatch.setattr(fixtures.shutil, "rmtree", record)
     fixtures._remove_stale_runs(tmp_path)
 
     assert not run_dir.exists()
+    assert removed == []
