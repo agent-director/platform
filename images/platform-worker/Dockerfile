@@ -19,6 +19,7 @@ WORKDIR /app
 COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
 COPY apps/core/orchestrator /app/orchestrator
+COPY apps/core/temporal_access /app/temporal_access
 COPY libs/contracts/contracts /app/contracts
 COPY libs/db/agent_director_db/SCHEMA_HEAD /app/db_schema_head
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
 from unified_api.main import app, get_admin_allowlist, get_cached_yaml
 
 
@@ -13,6 +14,13 @@ def _reset_global_caches() -> Iterator[None]:
     get_cached_yaml.cache_clear()
     yield
     get_cached_yaml.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_temporal_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's own Temporal certificate out of the tests."""
+    for name in (CA_FILE, CERT_FILE, KEY_FILE):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

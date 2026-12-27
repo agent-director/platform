@@ -53,6 +53,7 @@ extend-select = ["TID251"]
 "orchestrator".msg = "Control-plane orchestrator cannot be imported outside apps/core."
 "director".msg = "Control-plane director CLI cannot be imported outside apps/core."
 "git_remote".msg = "Control-plane git_remote cannot be imported outside apps/core."
+"temporal_access".msg = "Control-plane temporal_access cannot be imported outside apps/core."
 "sandbox_exec".msg = "Do not import in-sandbox daemon code outside apps/sandbox-exec."
 "agent_director_db".msg = "Database package agent_director_db cannot be imported by contracts or the sandbox daemon."
 
@@ -60,7 +61,7 @@ extend-select = ["TID251"]
 "tests/**" = ["TID251"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["agent_director_db", "contracts", "director", "git_remote", "orchestrator", "sandbox_exec", "scripts", "unified_api"]
+known-first-party = ["agent_director_db", "contracts", "director", "git_remote", "orchestrator", "sandbox_exec", "scripts", "temporal_access", "unified_api"]
 
 [tool.uv]
 cache-dir = ".cache/uv"

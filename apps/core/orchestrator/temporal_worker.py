@@ -24,11 +24,16 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.worker import Worker
 
     from orchestrator.schema_gate import schema_at_head
+    from temporal_access import tls_from_environment
 
 logger = logging.getLogger(__name__)
 
 HEALTH_TIMEOUT_SECONDS = 3.0
 HEALTH_HEADER_LIMIT_BYTES = 4096
+# The startup probe allows 120 seconds, and the health server starts after the connection.
+CONNECT_LIMIT_SECONDS = 90.0
+CONNECT_ATTEMPT_SECONDS = 10.0
+CONNECT_TCP_TIMEOUT = timedelta(seconds=5)
 
 
 @dataclass
@@ -252,6 +257,60 @@ async def wait_for_schema(
     return False
 
 
+async def connect_with_retry(
+    connect: Callable[[], Awaitable[Client]],
+    address: str,
+    *,
+    limit: float = CONNECT_LIMIT_SECONDS,
+    attempt_limit: float = CONNECT_ATTEMPT_SECONDS,
+) -> Client:
+    """Call ``connect`` until it succeeds, for at most ``limit`` seconds in total.
+
+    The SDK reports a failed connection as RuntimeError. Any other error than that or an
+    OSError (which includes a timeout) is a mistake that a new attempt cannot repair.
+    A refused certificate is retried as well: when the server's and the worker's
+    certificates are replaced together, the worker can start before the new server.
+
+    At the limit the last error that is not a timeout is raised, if there is one: the
+    limit often cuts off the last attempt, and a timeout does not tell what is wrong.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit
+    longest_pause = 2.0
+    reason: Exception | None = None
+    while True:
+        try:
+            return await asyncio.wait_for(
+                connect(), timeout=min(attempt_limit, deadline - loop.time())
+            )
+        except (OSError, RuntimeError) as exc:
+            if reason is None or not isinstance(exc, TimeoutError):
+                reason = exc
+            logger.warning(
+                "connection to Temporal at %s failed: %s", address, type(exc).__name__
+            )
+            pause = random.uniform(longest_pause / 2, longest_pause)
+            if loop.time() + pause >= deadline:
+                raise reason
+        await asyncio.sleep(pause)
+        longest_pause = min(10.0, longest_pause * 2)
+
+
+async def unless_stopped(
+    work: Coroutine[Any, Any, Client], stop: asyncio.Event
+) -> Client | None:
+    """Return the result of ``work``, or cancel it and return None once ``stop`` is set."""
+    work_task = asyncio.create_task(work)
+    stop_task = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((work_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+        return None if stop.is_set() else await work_task
+    finally:
+        work_task.cancel()
+        stop_task.cancel()
+        await asyncio.gather(work_task, stop_task, return_exceptions=True)
+
+
 async def run_worker(
     worker: RunnableWorker,
     stop: asyncio.Event,
@@ -303,20 +362,14 @@ async def run_worker(
                 await worker_task
 
 
-async def main(settings: WorkerSettings | None = None) -> None:
-    settings = settings or WorkerSettings.from_environment()
-    client = await Client.connect(settings.temporal_url, namespace=settings.namespace)
+async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -> None:
+    """Run the worker and its health server on ``client`` until ``stop`` is set."""
     worker = Worker(
         client,
         task_queue=settings.task_queue,
         workflows=[AgentWorkflow, CIPipelineWorkflow, PMStandupWorkflow],
         activities=[execute_block],
     )
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for stop_signal in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(stop_signal, stop.set)
-
     head_file = settings.schema_head_file
     schema_open = head_file is None
 
@@ -342,18 +395,52 @@ async def main(settings: WorkerSettings | None = None) -> None:
             check_schema=check_schema,
         )
 
-    try:
-        await run_worker(
-            worker,
-            stop,
-            asyncio.start_server(
-                handle_health,
-                host="0.0.0.0",
-                port=settings.health_port,
-                limit=HEALTH_HEADER_LIMIT_BYTES,
-            ),
-            None if head_file is None else gate,
+    await run_worker(
+        worker,
+        stop,
+        asyncio.start_server(
+            handle_health,
+            host="0.0.0.0",
+            port=settings.health_port,
+            limit=HEALTH_HEADER_LIMIT_BYTES,
+        ),
+        None if head_file is None else gate,
+    )
+
+
+async def main(settings: WorkerSettings | None = None) -> None:
+    settings = settings or WorkerSettings.from_environment()
+    tls = tls_from_environment(os.environ)
+    if tls is None:
+        logger.warning(
+            "connecting to Temporal at %s without encryption: "
+            "no client certificate is configured",
+            settings.temporal_url,
         )
+    else:
+        logger.info(
+            "connecting to Temporal at %s with a client certificate",
+            settings.temporal_url,
+        )
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for stop_signal in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(stop_signal, stop.set)
+    try:
+        client = await unless_stopped(
+            connect_with_retry(
+                lambda: Client.connect(
+                    settings.temporal_url,
+                    namespace=settings.namespace,
+                    tls=tls or False,
+                    connect_timeout=CONNECT_TCP_TIMEOUT,
+                ),
+                settings.temporal_url,
+            ),
+            stop,
+        )
+        if client is not None:
+            await serve(client, settings, stop)
     finally:
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(stop_signal)
