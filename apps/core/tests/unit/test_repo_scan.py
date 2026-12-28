@@ -1,6 +1,7 @@
 import codecs
 import errno
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,6 +9,7 @@ import time
 import zlib
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -250,6 +252,7 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("k8s/a.yaml", "# kind: Ingress"),
         ("k8s/a.yaml", "a: 1\n  ## kind: Ingress"),
         ("k8s/a.yaml", "a: 1 # kind: Ingress"),
+        ("k8s/a.yaml", "a: 1\u2028# kind: Ingress"),
         ("k8s/a.yaml", "a: 1\t# kind: Ingress"),
         ("k8s/a.yaml", "kind: IngressClass"),
         ("k8s/a.yaml", "someKind: Ingress\ntype: ClusterIP"),
@@ -1161,6 +1164,38 @@ def test_an_old_git_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         BareRepoTree(root / ".git")
 
 
+def test_a_git_that_does_not_run_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = write(tmp_path / "bin", {"git": "#!/bin/sh\nexit 1\n"})
+    (broken / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(broken))
+    with pytest.raises(TreeError, match="git does not run"):
+        BareRepoTree(tmp_path)
+
+
+def test_a_launcher_may_write_down_where_git_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = write(tmp_path / "r", {"fly.toml": ""})
+    commit(root)
+    real, known = shutil.which("git"), tmp_path / "known"
+    launcher = (
+        f"#!/bin/sh\n[ -s '{known}' ] || echo '{real}' > '{known}' || exit 1\n"
+        f"exec '{real}' \"$@\"\n"
+    )
+    launchers = write(tmp_path / "bin", {"git": launcher})
+    (launchers / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(launchers))
+    for open_tree in (
+        lambda: DirectoryTree(root),
+        lambda: BareRepoTree(root / ".git"),
+    ):
+        known.unlink(missing_ok=True)
+        result = scan(open_tree())
+        assert (result.floor_tier, result.gaps) == ("T2", ())
+
+
 def test_a_linked_worktree_works(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"a": ""})
     commit(root)
@@ -1244,7 +1279,7 @@ def test_links_and_submodules_are_never_followed(tmp_path: Path) -> None:
     oid = "1" * 40
     git(root, "update-index", "--add", "--cacheinfo", f"160000,{oid},billing")
     git(root, "commit", "--quiet", "--message=x")
-    assert walked.facts["detected_surfaces"] == []
+    assert (walked.facts["detected_surfaces"], walked.gaps) == ([], ())
     for source in (DirectoryTree(root), BareRepoTree(root / ".git")):
         result = scan(source)
         assert result.facts["detected_surfaces"] == ["payment"]
@@ -1372,7 +1407,8 @@ def trap(tmp_path: Path) -> Generator[Callable[[], str]]:
         nonlocal count
         count += 1
         program = tmp_path / f"trap{count}"
-        program.write_text(f"#!/bin/sh\necho x >> '{mark}'\nexit 1\n")
+        # A folder, because a scan lets git and what it starts write to no file.
+        program.write_text(f"#!/bin/sh\nmkdir '{mark}'\nexit 1\n")
         program.chmod(0o755)
         return str(program)
 
@@ -1428,7 +1464,7 @@ def test_a_missing_object_is_not_fetched(
     url: str,
     no_lazy_fetch: bool,
 ) -> None:
-    """Each of the two walls has to hold alone."""
+    """Each of the two walls has to hold alone, without the limit on writing."""
     environment = tree._environment
 
     def one_wall(search_path: str) -> dict[str, str]:
@@ -1437,6 +1473,7 @@ def test_a_missing_object_is_not_fetched(
         return env
 
     monkeypatch.setattr(tree, "_environment", one_wall)
+    monkeypatch.setattr(tree, "_Git", partial(tree._Git, may_write=True))
     root = write(tmp_path / "r", {"a.yaml": "kind: Ingress", "b.yaml": ""})
     commit(root)
     oid = git(root, "rev-parse", "HEAD:a.yaml")

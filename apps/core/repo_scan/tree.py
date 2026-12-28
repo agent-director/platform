@@ -357,13 +357,15 @@ class _Git:
         stderr: int = subprocess.DEVNULL,
         # Instead of the objects of the repository.
         object_store: str | None = None,
+        may_write: bool = False,
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
-        # No command here has to write, but a repository can make git do it, even
-        # through a link that leads elsewhere. The system ends a process that writes to
-        # a file beyond this limit. A pipe has no such limit.
-        argv = ["/bin/sh", "-c", 'ulimit -f 0 && exec "$@"', "sh"]
+        # No command that reads the repository has to write, but the repository can make
+        # git do it, even through a link that leads elsewhere. The system ends a process
+        # that writes to a file beyond this limit. A pipe has no such limit.
+        limit = "" if may_write else "ulimit -f 0 && "
+        argv = ["/bin/sh", "-c", f'{limit}exec "$@"', "sh"]
         argv += [git, "--no-pager", f"--git-dir={git_dir}"]
         for setting in _SETTINGS:
             argv += ["-c", setting]
@@ -536,11 +538,15 @@ def _probe_deadline() -> float:
 
 def _require_version(git_dir: Path) -> None:
     """Refuse a git that could fetch a missing object although told not to."""
-    with _Git(git_dir, "version", deadline=_probe_deadline()) as git:
+    # This reads nothing from the repository. On macOS, "git" can be a launcher that
+    # first writes down where the real one is, and then only looks it up.
+    with _Git(git_dir, "version", deadline=_probe_deadline(), may_write=True) as git:
         match = re.match(
             rb"git version (\d+)\.(\d+)", git.stdout.read(_MAX_ANSWER_BYTES)
         )
-        if match is None or (int(match[1]), int(match[2])) < MIN_GIT_VERSION:
+        if match is None:
+            raise TreeError("git does not run")
+        if (int(match[1]), int(match[2])) < MIN_GIT_VERSION:
             wanted = ".".join(str(part) for part in MIN_GIT_VERSION)
             raise TreeError(f"git {wanted} or later is required")
 
