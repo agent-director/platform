@@ -120,6 +120,15 @@ fate = "lost"
 reason = "the chart generates the certificate"
 owner = "1.7"
 
+# The name ends in a hash of temporal.tls.revision and the name in the certificate.
+[[store]]
+kind = "secret"
+name = "platform-temporal-internode-tls-ede9b86fa9"
+namespace = "platform"
+fate = "lost"
+reason = "the chart generates the certificate"
+owner = "1.7"
+
 [[store]]
 kind = "secret"
 name = "platform-db-backup-writer"

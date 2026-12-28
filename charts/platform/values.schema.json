@@ -628,6 +628,7 @@
         "enabled",
         "fullnameOverride",
         "nameOverride",
+        "tls",
         "server",
         "admintools",
         "schema"
@@ -636,6 +637,14 @@
         "enabled": { "type": "boolean" },
         "fullnameOverride": { "type": "string" },
         "nameOverride": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["revision"],
+          "properties": {
+            "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          }
+        },
         "server": {
           "type": "object",
           "additionalProperties": false,
