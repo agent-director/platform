@@ -7,8 +7,8 @@
 
 A repository is hostile input. Nothing in it is run or imported, no link and no
 submodule among its files is followed, and git runs without the programs that a
-repository's configuration can name. git writes nothing into the repository; it only
-renews the date of the shared file of a split index, also through a link in ``.git``.
+repository's configuration can name. The system lets git write to no file; it can only
+renew the date of the shared file of a split index, also through a link in ``.git``.
 Sizes and time are limited. Whatever a limit or an unreadable file leaves out makes the
 scan incomplete, and an incomplete scan has the floor ``T3``.
 

@@ -153,6 +153,13 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", "{note: b\u3000#c, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRouteTCP", "public_ingress"),
+        ("k8s/a.yaml", "kind: IngressRouteUDP", "public_ingress"),
+        ("k8s/a.yaml", "kind: GRPCRoute", "public_ingress"),
+        ("k8s/a.yaml", "kind: TLSRoute", "public_ingress"),
+        ("k8s/a.yaml", "kind: TCPRoute", "public_ingress"),
+        ("k8s/a.yaml", "kind: UDPRoute", "public_ingress"),
+        ("k8s/a.yaml", 'args: ["tailscale", "funnel", "80"]', "public_ingress"),
+        ("db/a.sql", "create table a (ssn4 text)", "personal_data"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
         (
             "k8s/a.yaml",
@@ -207,6 +214,8 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("Pulumi.prod.yaml", "", "iac"),
         ("ansible/hosts", "", "iac"),
         (".github/workflows/ci.yml", "", "ci_workflow"),
+        (".github/workflows/ci.yaml", "", "ci_workflow"),
+        (".tekton/a.yml", "", "ci_workflow"),
         (".gitlab-ci.yml", "", "ci_workflow"),
         ("Jenkinsfile", "", "ci_workflow"),
         (".tekton/a\nb.yaml", "", "ci_workflow"),
@@ -281,6 +290,7 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
     ("path", "content", "surface"),
     [
         ("pyproject.toml", '[project]\ndependencies = ["PyJWT[crypto]>=2"]', "auth"),
+        ("pyproject.toml", '[build-system]\nrequires = ["PyJWT"]', "auth"),
         # A name with too many parts to parse quickly, so every word counts. The
         # line separator inside it does not end the line.
         (
@@ -332,6 +342,12 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
             "auth",
         ),
         ("go.mod", "require github.com/golang-jwt/jwt/v5 v5.0.0", "auth"),
+        ("go.mod", "require golang.org/x/crypto v0.1.0", "crypto_or_secrets"),
+        (
+            "go.mod",
+            "require github.com/hashicorp/vault/api v1.0.0",
+            "crypto_or_secrets",
+        ),
         ("go.mod", "require github.com/stripe/stripe-go/v80 v80.0.0", "payment"),
         ("go.mod", 'require "golang.org/x/oauth2" v0.1.0', "auth"),
         ("Cargo.toml", '[dependencies]\nring = "1"', "crypto_or_secrets"),
@@ -497,7 +513,7 @@ def test_a_comment_in_a_jenkinsfile_is_no_security_check(
 
 
 def test_flags_and_telemetry() -> None:
-    files = {"requirements.txt": "openfeature-sdk\nopentelemetry-api"}
+    files = {"requirements.txt": "openfeature-sdk\nopentelemetry-sdk"}
     facts = scan(FakeTree(files)).facts
     assert (facts["flag_maturity"], facts["otel_maturity"]) == ("present", "present")
 
@@ -1198,6 +1214,10 @@ def test_what_cannot_be_scanned_is_an_error(
         DirectoryTree(tmp_path / "missing")
     with pytest.raises(TreeError, match="no such commit"):
         BareRepoTree(tmp_path)
+    (tmp_path / ".git").symlink_to("nonexistent")
+    with pytest.raises(TreeError, match="cannot read this checkout"):
+        DirectoryTree(tmp_path)
+    (tmp_path / ".git").unlink()
     (tmp_path / ".git").write_text("gitdir: /nonexistent")
     with pytest.raises(TreeError, match="cannot read this checkout"):
         DirectoryTree(tmp_path)
@@ -1499,6 +1519,25 @@ def test_the_environment_and_the_callers_repository_do_not_matter(
     for elsewhere in (other, tmp_path / "missing"):
         git(root, "config", "core.worktree", str(elsewhere))
         assert scan(DirectoryTree(root)).floor_tier == "T2"
+
+
+def test_git_cannot_write_to_a_file(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"a": ""})
+    commit(root)
+    git(write(root, {"d/new": ""}), "add", "d/new")
+    before = {path.name for path in (root / ".git/objects").rglob("*")}
+    # It would store two directories.
+    with tree._Git(
+        root / ".git", "write-tree", deadline=time.monotonic() + 10
+    ) as writing:
+        assert writing.stdout.read() == b""
+        assert not writing.succeeded()
+    added = [
+        path
+        for path in (root / ".git/objects").rglob("*")
+        if path.name not in before and path.is_file()
+    ]
+    assert all(path.stat().st_size == 0 for path in added)
 
 
 @pytest.mark.parametrize("index", ["full", "sparse", "split"])

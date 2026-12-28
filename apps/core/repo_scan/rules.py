@@ -146,7 +146,7 @@ _INGRESS = re.compile(
         | type["']?[ \t]*:[ \t]*["']?loadbalancer(?![\w-])
         | tailscale\.com/funnel["']?[ \t]*:[ \t]*["']?true
         | allowfunnel
-        | tailscale[ \t]+funnel
+        | tailscale["', \t]+funnel
     )""",
     re.IGNORECASE | re.VERBOSE,
 )
@@ -156,7 +156,7 @@ _SCHEMA = _names("*.sql", "*.prisma", "openapi.*", "swagger.*", "*.graphql")
 # edge on both sides: "user_ssn", "userSsn" and "ssnLast4", but not "classname".
 _PERSONAL_DATA = re.compile(
     r"(?i:date_?of_?birth|birth_?date|passport|phone_?number|home_?address)"
-    r"|(?<![A-Za-z0-9])(?i:ssn|iban)(?![a-z0-9])"
+    r"|(?<![A-Za-z0-9])(?i:ssn|iban)(?![a-z])"
     r"|(?<=[a-z0-9])(?:Ssn|SSN|Iban|IBAN)(?![a-z])"
 )
 

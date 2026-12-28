@@ -343,7 +343,8 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
 class _Git:
     """One git command, killed at the deadline.
 
-    That takes a living scan: if something kills the scanning process, git can go on.
+    The deadline needs a living scan: if something kills the scanning process, git can
+    go on.
     """
 
     def __init__(
@@ -359,7 +360,11 @@ class _Git:
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
-        argv = [git, "--no-pager", f"--git-dir={git_dir}"]
+        # No command here has to write, but a repository can make git do it, even
+        # through a link that leads elsewhere. The system ends a process that writes to
+        # a file beyond this limit. A pipe has no such limit.
+        argv = ["/bin/sh", "-c", 'ulimit -f 0 && exec "$@"', "sh"]
+        argv += [git, "--no-pager", f"--git-dir={git_dir}"]
         for setting in _SETTINGS:
             argv += ["-c", setting]
         env = _environment(search_path)

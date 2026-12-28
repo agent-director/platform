@@ -323,7 +323,10 @@ def test_cli_repo_scan_does_not_guess_what_a_folder_is(
     (tmp_path / "fly.toml").touch()
     (tmp_path / "objects").mkdir()
     assert run_scan(capsys, str(tmp_path))[0] == 0
+    (tmp_path / "objects").rmdir()
     (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
+    assert run_scan(capsys, str(tmp_path))[0] == 0
+    (tmp_path / "objects").mkdir()
     code, out, err = run_scan(capsys, str(tmp_path))
     assert (code, out) == (1, "")
     assert "add --commit HEAD" in err
