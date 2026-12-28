@@ -265,7 +265,8 @@ class Credential(
     and import, so ``secret_name`` still names the existing Secret after a restore.
 
     ``account_id`` is the outside account the credential signs in as. It is empty for
-    a secret that is nobody's account, such as the key of a model provider.
+    a secret that is nobody's account, such as the key of a model provider. A
+    credential made for an integration always has one.
     """
 
     __tablename__ = "credentials"
@@ -304,6 +305,10 @@ class Credential(
             CheckConstraint(
                 "((scope = 'project') = (project_id IS NOT NULL))",
                 name="scope_matches_project",
+            ),
+            CheckConstraint(
+                "(integration_id IS NULL OR account_id IS NOT NULL)",
+                name="integration_needs_account",
             ),
             owner_fk("project_id", "projects"),
             owner_fk("integration_id", "integrations"),

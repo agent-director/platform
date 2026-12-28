@@ -1050,19 +1050,15 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
     assert isinstance(insert_error, psycopg.errors.RaiseException)
 
 
-@pytest.mark.parametrize(
-    ("column", "message"),
-    [
-        ("account_id", "a credential of an outside account cannot be used here"),
-        ("integration_id", "a credential made for an integration cannot be used here"),
-    ],
-)
+@pytest.mark.parametrize("made_for_a_tool", [False, True])
 def test_a_deployment_takes_only_a_credential_that_is_nobodys_account(
-    column: str, message: str, world: World
+    made_for_a_tool: bool, world: World
 ) -> None:
-    value = {"account_id": world.account, "integration_id": world.integration}[column]
     with _transaction(world.env) as connection:
-        credential = Builder(connection, world.owner).credential(**{column: value})
+        credential = Builder(connection, world.owner).credential(
+            account_id=world.account,
+            integration_id=world.integration if made_for_a_tool else None,
+        )
     inserted = _commit_error(
         world.env,
         lambda b: b.deployment(world.model, 5, credential_id=credential),
@@ -1076,7 +1072,7 @@ def test_a_deployment_takes_only_a_credential_that_is_nobodys_account(
     for error in (inserted, updated):
         assert error is not None
         assert error.sqlstate == "P0001"
-        assert message in str(error)
+        assert "a credential of an outside account cannot be used here" in str(error)
 
 
 def test_deployment_positions_are_unique_per_model_but_reorderable(

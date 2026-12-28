@@ -1209,20 +1209,20 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     """Restrict which credential a row's ``credential_id`` may name.
 
     ``rule`` is ``"integration_binding"`` (a project-scoped credential must belong
-    to the row's own ``project_id``, a global one is allowed in every project,
-    and a credential made for an integration may be used only with that
+    to the row's own ``project_id``, a global one is allowed in every project, and a
+    credential made for an integration may be used only with that
     ``integration_id``) or ``"global_only"`` (for a row that is shared across
-    projects: only a global credential that was not made for an integration and does
-    not belong to an outside account, because one person's account would serve every
-    project). A credential made for a definition is not accepted for an override of
-    it, nor the other way round: an override has a transport of its own, so the
-    secret would go to another address. A missing credential raises ``23503`` here
-    rather than passing: the foreign key is checked at the end of the statement, so a
-    data-modifying CTE that wrote the row before the credential would otherwise skip
-    the rule. The compared columns and the id of a credential never change
-    (``make_immutable_columns``), and the read takes ``FOR KEY SHARE``, the lock of
-    the foreign key check, so another session cannot delete the credential and store
-    a different one under its id before that check.
+    projects: only a global credential that does not belong to an outside account,
+    because one person's account would serve every project; one that was made for an
+    integration always belongs to an account). A credential made for a definition is
+    not accepted for an override of it, nor the other way round: an override has a
+    transport of its own, so the secret would go to another address. A missing
+    credential raises ``23503`` here rather than passing: the foreign key is checked
+    at the end of the statement, so a data-modifying CTE that wrote the row before
+    the credential would otherwise skip the rule. The compared columns and the id of
+    a credential never change (``make_immutable_columns``), and the read takes ``FOR
+    KEY SHARE``, the lock of the foreign key check, so another session cannot delete
+    the credential and store a different one under its id before that check.
     """
     conditions = {
         "integration_binding": (
@@ -1250,10 +1250,6 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
         extra_checks_sql = """
   IF c_account IS NOT NULL THEN
     RAISE EXCEPTION 'a credential of an outside account cannot be used here'
-      USING ERRCODE = 'P0001';
-  END IF;
-  IF c_integration IS NOT NULL THEN
-    RAISE EXCEPTION 'a credential made for an integration cannot be used here'
       USING ERRCODE = 'P0001';
   END IF;"""
     function = _create_trigger_function(
@@ -1363,8 +1359,8 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
 def create_credential_account_trigger(op: Any) -> None:
     """Restrict which account a credential may name.
 
-    A credential made for an integration needs an account of its provider, or no
-    binding could ever use it. The project of a project credential needs the area of
+    A credential made for an integration has an account (a CHECK), which must be one
+    of its provider, or no binding could ever use the credential. The project of a project credential needs the area of
     the account, or a project export would carry an account of an area that the
     project does not have. The trigger fires on ``INSERT`` only, because the compared
     columns of a credential never change, and it reads the rows in the order of the

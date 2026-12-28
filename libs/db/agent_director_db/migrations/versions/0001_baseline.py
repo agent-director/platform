@@ -1304,6 +1304,10 @@ END
             name=op.f("ck_credentials_scope_matches_project"),
         ),
         sa.CheckConstraint(
+            "(integration_id IS NULL OR account_id IS NOT NULL)",
+            name=op.f("ck_credentials_integration_needs_account"),
+        ),
+        sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
             name=op.f("ck_credentials_origin_batch_consistent"),
         ),

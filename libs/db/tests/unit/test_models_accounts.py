@@ -496,6 +496,12 @@ def test_a_credential_made_for_a_tool_needs_an_account_of_its_provider(
         "the integration named by credentials must exist first",
         "23503",
     )
+    _refused(
+        world,
+        lambda b: b.credential(integration_id=tool),
+        "ck_credentials_integration_needs_account",
+        "23514",
+    )
     slack = _stored(world, lambda b: b.account(b.area(), provider="slack"))
     _stored(world, lambda b: b.credential(integration_id=tool, account_id=slack))
 
