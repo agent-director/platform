@@ -815,7 +815,8 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
         f"kubectl --kubeconfig {kubeconfig} --context kind-{CLUSTER} --request-timeout=20s"
         " -n platform create --dry-run=server -f - -o name"
     )
-    # The security settings of the worker, so that Pod Security does not answer for the policy.
+    # The settings and resources of the worker, so that the dry run is refused only when the
+    # worker would be.
     sent = json.loads((driver.root / "admission-pod.json").read_text())
     assert sent["kind"] == "Pod"
     assert sent["metadata"] == {"name": "worker-nexus-admission"}
@@ -828,9 +829,11 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
             "seccompProfile": {"type": "RuntimeDefault"},
         },
     }
-    # A quota refuses a pod without them.
-    small = {"cpu": "10m", "memory": "16Mi"}
-    assert container["resources"] == {"requests": small, "limits": small}
+    (deployment, *_) = yaml.safe_load_all(
+        re.sub(r"\{\{.*?\}\}", "x", KIND_MANIFEST.read_text())
+    )
+    (worker,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert container["resources"] == worker["resources"]
     assert container["securityContext"] == {
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},

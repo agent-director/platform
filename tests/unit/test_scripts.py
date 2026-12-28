@@ -87,7 +87,7 @@ case "$command" in
         esac
         ;;
       *' get events '*)
-        printf '%s\n' 'platform-unit FailedCreate replicaset/unit image not approved'
+        printf '%s\n' 'platform-unit FailedCreate replicaset/unit exceeded quota'
         exit "${FAKE_EVENTS_STATUS:-0}"
         ;;
       *' get configmap '*)
@@ -274,6 +274,21 @@ sys.path.insert(0, str(Path(os.environ["FAKE_ROOT"]) / "tools/scripts"))
 import image_policy  # noqa: E402
 
 LIVE = Path(os.environ["FAKE_ROOT"]) / "live-policy.yaml"
+# One ReplicaSet whose pod the policy refused.
+DENIAL = image_policy.refusal_text("image-policy-approved-images", "0123456789ab", "refused.unit/x:1")
+REFUSED = {
+    "events": {"items": [{"message": DENIAL, "involvedObject": {"uid": "1"}}]},
+    image_policy.POD_OWNERS: {
+        "items": [
+            {
+                "kind": "ReplicaSet",
+                "metadata": {"name": "refused-unit", "namespace": "platform-unit", "uid": "1"},
+                "spec": {"replicas": 1},
+                "status": {},
+            }
+        ]
+    },
+}
 
 
 def stage_fails(stage: str) -> bool:
@@ -282,7 +297,11 @@ def stage_fails(stage: str) -> bool:
 
 def live_objects(argv, *, stdin, timeout):
     kind = argv[argv.index("get") + 1]
-    if kind.startswith("pods,"):
+    if kind == "events" and os.environ.get("FAKE_EVENTS_STATUS", "0") != "0":
+        return subprocess.CompletedProcess(argv, 1, "", "the fake events cannot be read")
+    if kind in REFUSED:
+        return subprocess.CompletedProcess(argv, 0, json.dumps(REFUSED[kind]), "")
+    if kind.startswith("pods"):
         return subprocess.CompletedProcess(argv, 0, '{"items": []}', "")
     documents = yaml.safe_load_all(LIVE.read_text()) if LIVE.exists() else ()
     found = [item for item in documents if item["kind"].lower() == kind]
@@ -984,8 +1003,12 @@ def deploy_leftovers(harness: ScriptHarness) -> list[str]:
     )
 
 
-def event_reads(harness: ScriptHarness) -> list[str]:
-    return [command for command in harness.commands if " get events " in command]
+def status_reads(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if " tools/scripts/image_policy.py status " in command
+    ]
 
 
 def substrate_upgrades(harness: ScriptHarness) -> list[str]:
@@ -1365,8 +1388,41 @@ DEFAULT_SIGINT = (
 )
 
 
+def interrupt_deploy(
+    harness: ScriptHarness,
+    pid_file: Path,
+    signum: signal.Signals,
+    *,
+    child_signum: signal.Signals,
+) -> str:
+    """Signal a deploy and the child that wrote ``pid_file``, and return the standard error."""
+    errors = harness.root / "stderr"
+    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
+    with errors.open("w") as stderr:
+        process = subprocess.Popen(
+            [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
+            cwd=harness.root,
+            env=harness.env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
+    try:
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        process.send_signal(signum)
+        os.kill(int(pid_file.read_text()), child_signum)
+        assert process.wait(timeout=60) == 128 + signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    return errors.read_text()
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
+def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_status(
     harness: ScriptHarness, signum: signal.Signals
 ) -> None:
     seed_live_policy(harness, "1.0.0")
@@ -1374,30 +1430,11 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
     pid_file = harness.root / "platform-helm.pid"
     harness.env["FAKE_PLATFORM_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
-    process = subprocess.Popen(
-        [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=(harness.root / "stderr").open("w"),
-    )
-    try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
-        # INT trap only if that call ended by SIGINT too.
-        process.send_signal(signum)
-        os.kill(int(pid_file.read_text()), signum)
-        assert process.wait(timeout=60) == 128 + signum
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-    assert event_reads(harness) == []
-    assert KEEPS_EARLIER in (harness.root / "stderr").read_text()
+    # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
+    # INT trap only if that call ended by SIGINT too.
+    errors = interrupt_deploy(harness, pid_file, signum, child_signum=signum)
+    assert status_reads(harness) == []
+    assert KEEPS_EARLIER in errors
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -2276,9 +2313,21 @@ def test_make_pytest_integration_uses_the_base_directory_of_the_script() -> None
     ) in makefile
 
 
-def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> None:
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("mock-tailnet-down", f"{MOCK_COMMAND} down --context"),
+        (
+            "image-policy-status",
+            "uv run --locked python tools/scripts/image_policy.py status --kind --context",
+        ),
+    ],
+)
+def test_a_make_target_checks_the_cluster_and_uses_its_kubeconfig(
+    target: str, command: str
+) -> None:
     result = subprocess.run(
-        ["make", "--dry-run", "mock-tailnet-down", "CLUSTER_NAME=owned-unit"],
+        ["make", "--dry-run", target, "CLUSTER_NAME=owned-unit"],
         cwd=REPO_ROOT,
         env={
             key: value
@@ -2291,11 +2340,34 @@ def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> 
     )
     assert result.stdout.splitlines() == [
         "./tools/scripts/deploy.sh check-cluster",
-        f'mise exec -- {MOCK_COMMAND} down --context "kind-owned-unit"',
+        f'mise exec -- {command} "kind-owned-unit"',
     ]
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert re.search(r"(?m)^export .*\bMOCK_TAILNET\b", makefile)
     assert re.search(r"(?m)^export .*\bKUBECONFIG\b", makefile)
+
+
+def test_make_image_policy_status_accepts_kind_switches_only_on_a_kind_cluster() -> (
+    None
+):
+    result = subprocess.run(
+        ["make", "--dry-run", "image-policy-status", "CLUSTER_NAME="],
+        cwd=REPO_ROOT,
+        env={
+            **{
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL"}
+            },
+            "KUBE_CONTEXT": "other",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "image_policy.py status" in result.stdout
+    assert '--context "other"' in result.stdout
+    assert "--kind" not in result.stdout
 
 
 @pytest.mark.parametrize("port", [None, 51159])
@@ -3078,7 +3150,10 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     assert "the fake policy is not active" in result.stderr
     assert "image policy is not active" in result.stderr
     assert started_workloads(harness) == []
-    assert harness.commands[-1].startswith(POLICY_WAIT)
+    # Only the reads that explain the failure come after the wait.
+    after = harness.commands[harness.commands.index(" ".join(waits(harness)[0])) + 1 :]
+    assert after[0] == status_reads(harness)[0]
+    assert [line for line in after[1:] if " get events " not in line] == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
     assert "Deployed" not in result.stdout
@@ -3090,7 +3165,7 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     ("stage", "status"),
     [("controller", 1), ("platform", 48), ("substrate", 52), ("image-policy-all", 1)],
 )
-def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
+def test_a_deploy_that_fails_after_the_first_wait_prints_the_status_of_the_policy(
     harness: ScriptHarness, stage: str, status: int, events_status: str
 ) -> None:
     harness.env.update(
@@ -3102,17 +3177,22 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == status
-    (read,) = event_reads(harness)
+    (read,) = status_reads(harness)
     assert read == (
-        "kubectl --context kind-owned-unit --request-timeout=15s get events"
-        " --all-namespaces --field-selector reason=FailedCreate"
+        "uv run --locked python tools/scripts/image_policy.py status --context kind-owned-unit"
+        f" --kubeconfig {harness.root}/.cache/clusters/owned-unit/kubeconfig"
+        " --release image-policy --kind"
     )
-    explanation, event = (
-        line for line in result.stderr.splitlines() if "FailedCreate" in line
-    )
-    assert "FailedCreate events of all namespaces" in explanation
-    assert event.endswith("image not approved")
-    assert "FailedCreate" not in result.stdout
+    explanation = result.stderr.index("The status of the image policy follows")
+    assert explanation < result.stderr.index("approved-images: enforcing [Audit, Deny]")
+    refused = "ReplicaSet refused-unit in namespace platform-unit lacks 1 pods"
+    unread = "refused pods were not looked up"
+    assert (refused in result.stderr) == (events_status == "0")
+    assert (unread in result.stderr) == (events_status == "1")
+    assert "enforcing [" not in result.stdout
+    # The status is about the policy alone, so the events of other refusals come after it.
+    events = result.stderr.index("replicaset/unit exceeded quota")
+    assert result.stderr.index("covered namespaces: ") < events
     if stage == "platform":
         # The catch-up comes after it.
         (catch_up,) = substrate_upgrades(harness)
@@ -3120,8 +3200,8 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     assert deploy_leftovers(harness) == []
 
 
-def test_a_successful_deploy_reads_no_events(deployed: Deployed) -> None:
-    assert event_reads(deployed.harness) == []
+def test_a_successful_deploy_reads_no_status(deployed: Deployed) -> None:
+    assert status_reads(deployed.harness) == []
 
 
 def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
@@ -3134,7 +3214,8 @@ def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
     assert result.returncode == 56
     assert started_workloads(harness) == []
     assert not policy_lines(harness, POLICY_WAIT)
-    assert event_reads(harness) == []
+    # The status names a manual change, which is what makes such an upgrade fail.
+    assert len(status_reads(harness)) == 1
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -3214,25 +3295,8 @@ def test_an_interrupted_first_wait_installs_nothing_else_and_removes_the_files(
     pid_file = harness.root / "wait.pid"
     harness.env["FAKE_IMAGE_POLICY_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    process = subprocess.Popen(
-        ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 30
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        process.send_signal(signal.SIGTERM)
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
-        assert process.wait(timeout=10) == 128 + signal.SIGTERM
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+    interrupt_deploy(harness, pid_file, signal.SIGTERM, child_signum=signal.SIGKILL)
+    assert status_reads(harness) == []
     assert started_workloads(harness) == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []

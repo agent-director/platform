@@ -41,7 +41,7 @@ No other keys are accepted (`additionalProperties: false`). A string such as `nu
 
 ## What is rendered
 
-- `ValidatingAdmissionPolicy/<release>-approved-images` with `failurePolicy: Fail`. It matches CREATE and UPDATE of `pods` and `pods/ephemeralcontainers`. Annotations carry the list revision, the mode and reason, and both kind-only switches.
+- `ValidatingAdmissionPolicy/<release>-approved-images` with `failurePolicy: Fail`. It matches CREATE and UPDATE of `pods` and `pods/ephemeralcontainers`. Annotations carry the list revision, the mode and reason, both kind-only switches, the emergency images and the namespaces as JSON, and the number of images that only `previousImages` approves.
 - `ValidatingAdmissionPolicyBinding/<release>-approved-images` with the namespace selector and the validation actions.
 
 The policy has no `paramKind`, no `objectSelector`, no `namespaceSelector` and no `excludeResourceRules`. The revision is the first 12 characters of the SHA-256 of the sorted list joined by newlines; a refusal names it.
@@ -51,6 +51,27 @@ The `images-changed` condition lets a pod update that does not change an image (
 ## Namespaces
 
 `namespaces` in `values.yaml` lists only namespaces that a chart creates or uses. When a chart starts to use another one, add it there; when no chart uses one any more, remove it. The last step of a deploy fails when a covered namespace does not exist. `tools/scripts/image_policy.py check-upgrade` runs before a deploy changes anything. It refuses a list that lacks an image of a pod in the rendered platform or substrate chart, and names the image. The images that a controller chooses, such as the Postgres operator's, are not in a rendered pod; a unit test checks them. A deploy that renames a namespace changes the generated values file, and `check-upgrade` refuses an upgrade that would uncover a namespace that still exists.
+
+## Status
+
+`image_policy.py status` reads the cluster once and changes nothing. For a kind cluster, run `make image-policy-status`, with `CLUSTER_NAME=<name>` unless it is the default one. For any other cluster, call the script:
+
+```sh
+mise exec -- uv run --locked python tools/scripts/image_policy.py status --context <context> [--kubeconfig <file>]
+```
+
+`make` turns every exit status into 2. To get the exit status for a kind cluster, call the script with `--kind`, the context `kind-<name>` and the kubeconfig `.cache/clusters/<name>/kubeconfig`.
+
+It prints the mode and its reason, the list revision, the emergency images, the covered namespaces, and each problem on a line that starts with `PROBLEM:`. The mode is what the binding does, not what an annotation says: without `Deny` nothing is refused.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The policy enforces, and there is no problem. |
+| 1 | A problem: a pod in a covered namespace runs an image that is not approved; a Deployment, StatefulSet, DaemonSet or Job lacks pods, or a Job failed, because the policy refused its pods; a pod with one of the platform's own images runs outside the covered namespaces; the `review_by` date of an emergency image has passed; the policy, its list or its namespaces were changed by hand; or something could not be read. |
+| 3 | Report mode, or the policy or its binding does not exist, or the binding names another policy. This policy refuses nothing. |
+| 4 | `allowTagReferences` or `includeTestImages` is on, and `--kind` was not given. |
+
+When several apply, 3 comes before 4, and 4 before 1. Exit status 2 is a usage error. A line about an unfinished deploy means that images of earlier versions are still approved. It does not change the exit status.
 
 ## Repairing a manual change
 
@@ -63,7 +84,7 @@ A `kubectl patch` or `kubectl edit` of a field that the chart sets takes the fie
     --type=merge -p '{"spec":{"validationActions":["Audit"]}}'
   ```
 
-- For any other change, delete the policy and the binding and upgrade. This includes an added field, which an upgrade would keep, and a changed `approved` variable, which stops the deploy because it cannot read the live list. That deploy has no earlier list, so a pod of the running version that restarts before the deploy has finished is refused.
+- For any other change, delete the policy and the binding and upgrade. This includes an added field, which an upgrade keeps or stops at, and a changed `approved` variable, which stops the deploy because it cannot read the live list. That deploy has no earlier list, so a pod of the running version that restarts before the deploy has finished is refused.
 
 Nothing is enforced between the two commands of either repair, so run them together.
 
@@ -81,5 +102,7 @@ Uninstalling the release, or rolling back to a revision in report mode, ends enf
 - Whoever can change the policy, its binding or the Helm release can switch it off. Uninstalling the release, or rolling back to a report-mode revision, ends enforcement.
 - With `allowTagReferences` the list approves a name, not content. Kind only.
 - `review_by` of an emergency image is a reminder; an expired entry is still admitted.
-- The test pods ask for 10m CPU and 16Mi of memory. A namespace whose `LimitRange` or quota refuses that stops the deploy, although larger pods could start there.
+- The test pods ask for 10m CPU and 16Mi of memory, or for the minimum of the namespace's `LimitRange`. A quota without room for that is tried again for a minute and then stops the deploy. A `LimitRange` maximum below that, or a quota that needs other fields, stops it at once.
+- `status` reads objects and sends no test pod, so it cannot notice an API server that does not evaluate policies; `wait-active` does. It takes the emergency images and the number of earlier images from annotations, and whoever can change the policy can change those too.
+- `status` finds a refused pod through the event of its owner, which Kubernetes keeps for about an hour. The owner tries again and records a new one. A Job that has failed does not try again, so `status` names it only until its event expires. A pod that a program creates itself leaves no such event.
 - The RBAC guard in `tests/unit/test_image_policy_chart.py` checks this repository's charts, not rights that already exist in the cluster. The vendor operator chart is outside it; its `rbac.create` is held false by a chart contract test.

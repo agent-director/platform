@@ -14,6 +14,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -1488,13 +1489,12 @@ def answers_the_approved_probe(answer: Answer) -> Hook:
 @pytest.mark.parametrize(
     "reason",
     [
-        "exceeded quota: small, requested: pods=1, used: pods=9, limited: pods=9",
         "failed quota: small: must specify requests.storage for: probe",
         'violates PodSecurity "restricted:latest": runAsNonRoot != true',
         "[minimum cpu usage per Container is 100m, but request is 10m]",
         "maximum memory usage per Pod is 8Mi, but limit is 16777216",
     ],
-    ids=["quota-used-up", "quota-needs-more", "pod-security", "minimum", "maximum"],
+    ids=["quota-needs-more", "pod-security", "minimum", "maximum"],
 )
 def test_a_probe_that_a_rule_of_the_namespace_rejects_fails_at_once(
     capsys: pytest.CaptureFixture[str], reason: str
@@ -1508,6 +1508,91 @@ def test_a_probe_that_a_rule_of_the_namespace_rejects_fails_at_once(
         assert "a rule of namespace platform other than the image policy" in result.err
         assert reason in result.err
         assert kubectl.clock.elapsed == 0
+
+
+def probe_resources(call: Call) -> dict[str, str]:
+    (container,) = json.loads(call.stdin or "")["spec"]["containers"]
+    assert container["resources"]["requests"] == container["resources"]["limits"]
+    return container["resources"]["requests"]
+
+
+def test_the_probe_asks_for_the_least_that_a_limit_range_accepts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+
+    def limit_range(call: Call) -> Answer | None:
+        if call.arguments[0] != "create":
+            return None
+        asked = probe_resources(call)
+        # The API server names the minimum of a container and of a pod, in any order.
+        low = [
+            f"minimum {what} usage per {scope} is {least}, but request is {asked.get(what)}"
+            for what, scope, least, enough in (
+                ("cpu", "Pod", "0.1", {"0.1"}),
+                ("cpu", "Container", "50m", {"50m", "0.1"}),
+                ("memory", "Container", "64Mi", {"64Mi"}),
+            )
+            if asked[what] not in enough
+        ]
+        text = f'pods "p" is forbidden: [{", ".join(low)}]'
+        return done(1, "", text) if low else None
+
+    kubectl.on(limit_range)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    asked = [
+        probe_resources(call) for call in kubectl.calls if call.arguments[0] == "create"
+    ]
+    assert asked[0] == {"cpu": "10m", "memory": "16Mi"}
+    assert asked[-1] == {"cpu": "0.1", "memory": "64Mi"}
+
+
+USED_UP = (
+    'Error from server (Forbidden): pods "p" is forbidden: exceeded quota: small, '
+    "requested: pods=1, used: pods=9, limited: pods=9"
+)
+
+
+def test_a_quota_without_room_is_retried_for_a_minute(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    full = answers_the_approved_probe(done(1, "", USED_UP))
+    kubectl.on(lambda call: full(call) if kubectl.clock.elapsed < 50 else None)
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert 50 <= kubectl.clock.elapsed < 60
+
+
+def test_a_quota_that_stays_full_ends_the_wait_after_a_minute(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    kubectl.on(answers_the_approved_probe(done(1, "", USED_UP)))
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 1
+    assert "exceeded quota: small" in result.err
+    assert "it had none for 60 s" in result.err
+    assert 60 <= kubectl.clock.elapsed < 65
+
+
+def test_only_an_unbroken_time_without_room_in_a_quota_ends_the_wait(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kubectl = world(existing={"platform"})
+    full = answers_the_approved_probe(done(1, "", USED_UP))
+    # Room for a moment after 40 seconds, then none until 90.
+    kubectl.on(
+        lambda call: (
+            full(call)
+            if kubectl.clock.elapsed < 90 and int(kubectl.clock.elapsed) != 40
+            else None
+        )
+    )
+    result = go(capsys, kubectl, *waiting())
+    assert result.code == 0, result.err
+    assert kubectl.clock.elapsed >= 90
 
 
 def hangs(call: Call) -> Answer | None:
@@ -2813,6 +2898,548 @@ def test_wait_unused_refuses_a_bad_render_or_timeout_before_any_kubectl_call(
     for extra in (("--timeout", "nan"), ("--final", str(bad))):
         assert unused(capsys, tmp_path, kubectl, *extra).code == 1
     assert kubectl.calls == []
+
+
+# status
+
+TODAY = date(2026, 12, 27)
+EMERGENCY = {
+    "image": OLD,
+    "reason": "The signing service is down",
+    "added": "2026-12-20",
+    "review_by": "2026-12-27",
+}
+RECORD = "agent-director.io/"
+CLEAN = {
+    f"{RECORD}image-list-revision": REVISION,
+    f"{RECORD}image-policy-mode": "enforce",
+    f"{RECORD}image-policy-reason": "",
+    f"{RECORD}image-policy-allows-tags": "false",
+    f"{RECORD}image-policy-includes-test-images": "false",
+    f"{RECORD}image-policy-emergency-images": "[]",
+    f"{RECORD}image-policy-namespaces": (
+        '["agent-substrate","agent-workloads","ate-system","platform"]'
+    ),
+    f"{RECORD}image-policy-previous-images": "0",
+}
+
+
+@dataclass
+class Live:
+    """What the cluster holds for ``status``: a policy as the chart installs it, unless changed."""
+
+    pair: Pair = field(default_factory=lambda: make_pair(defaults=True))
+    annotations: dict[str, str] = field(default_factory=lambda: dict(CLEAN))
+    pods: list[dict[str, Any]] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    owners: list[dict[str, Any]] = field(default_factory=list)
+    broken: str = ""
+
+    def note(self, **changes: str) -> None:
+        for key, value in changes.items():
+            self.annotations[f"{RECORD}image-policy-{key.replace('_', '-')}"] = value
+
+    def report(self, *actions: str) -> None:
+        self.pair["binding"]["spec"]["validationActions"] = list(actions)
+
+    def __call__(self, call: Call) -> Answer | None:
+        kind = call.arguments[1]
+        if kind == self.broken:
+            return done(1, "", "Error from server (Forbidden): no")
+        listed = {
+            "pods": self.pods,
+            "events": self.events,
+            image_policy.POD_OWNERS: self.owners,
+        }
+        if kind not in listed:
+            return None
+        assert "--all-namespaces" in call.arguments
+        return done(stdout=json.dumps({"kind": "List", "items": listed[kind]}))
+
+
+def status(capsys: pytest.CaptureFixture[str], live: Live, *extra: str) -> Result:
+    if live.pair["policy"]:
+        live.pair["policy"]["metadata"]["annotations"] = live.annotations
+    kubectl = world(pair=live.pair)
+    kubectl.on(live)
+    code = image_policy.main(
+        ["status", "--context", CONTEXT, *extra],
+        runner=kubectl,
+        clock=kubectl.clock,
+        sleep=kubectl.clock.sleep,
+        today=lambda: TODAY,
+    )
+    captured = capsys.readouterr()
+    return Result(code, captured.out, captured.err)
+
+
+def runs_in(
+    namespace: str, image: str, phase: str = "Running", **spec: Any
+) -> dict[str, Any]:
+    return {
+        **pod(image, phase, **spec),
+        "metadata": {"name": "db-0", "namespace": namespace},
+    }
+
+
+def owner(
+    kind: str, spec: dict[str, Any], state: dict[str, Any], **metadata: Any
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "metadata": {"name": "x", "namespace": "platform", "uid": "u1", **metadata},
+        "spec": spec,
+        "status": state,
+    }
+
+
+def refusal(policy: str = NAME, uid: str = "u1") -> dict[str, Any]:
+    text = denial(OLD, policy=policy, binding=policy)
+    return {"message": f"Error creating: {text}", "involvedObject": {"uid": uid}}
+
+
+def test_status_of_a_clean_policy_exits_0(capsys: pytest.CaptureFixture[str]) -> None:
+    live = Live(
+        pods=[
+            runs_in("platform", API.replace("@", ":1.0.0@")),
+            runs_in("ate-system", OLD, "Succeeded"),
+            runs_in("kube-system", "registry.k8s.io/etcd:3"),
+            runs_in("elsewhere", API, "Failed"),
+        ]
+    )
+    result = status(capsys, live)
+    assert result.code == 0, result.out
+    assert result.err == ""
+    assert result.out.splitlines() == [
+        f"{NAME}: enforcing [Audit, Deny]",
+        f"list revision {REVISION}, 3 approved images",
+        "emergency images: none",
+        "covered namespaces: agent-substrate, agent-workloads, ate-system, platform",
+        "pods in the covered namespaces: 1",
+        "no Deployment, StatefulSet, DaemonSet or Job waits for a refused pod",
+    ]
+
+
+@pytest.mark.parametrize("missing", ["policy", "binding"])
+def test_status_without_a_policy_or_a_binding_exits_3(
+    capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    live = Live()
+    live.pair[missing] = None
+    result = status(capsys, live)
+    assert result.code == 3
+    assert f"NOT ENFORCING: the {missing} {NAME} does not exist" in result.out
+
+
+def test_status_of_report_mode_exits_3_and_names_the_reason(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live()
+    live.report("Warn", "Audit")
+    live.note(mode="report", reason="Signing\nis down")
+    result = status(capsys, live)
+    assert result.code == 3
+    assert f"{NAME}: NOT ENFORCING, report mode [Audit, Warn]" in result.out
+    assert 'reason: "Signing\\nis down"' in result.out
+    assert "PROBLEM" not in result.out
+
+
+@pytest.mark.parametrize(
+    ("actions", "annotation", "code"),
+    [
+        (("Audit",), "enforce", 3),
+        (("Audit",), "report", 3),
+        (("Warn", "Audit"), "enforce", 3),
+        ((), "enforce", 3),
+        (("Deny",), "enforce", 1),
+        (("Deny", "Audit"), "report", 1),
+    ],
+)
+def test_status_takes_the_mode_from_the_binding_and_names_a_manual_change(
+    capsys: pytest.CaptureFixture[str],
+    actions: tuple[str, ...],
+    annotation: str,
+    code: int,
+) -> None:
+    live = Live()
+    live.report(*actions)
+    live.note(mode=annotation)
+    result = status(capsys, live)
+    assert result.code == code
+    assert "PROBLEM: changed by hand" in result.out
+    assert ("NOT ENFORCING" in result.out) == (code == 3)
+
+
+def test_a_namespace_or_an_image_that_was_changed_by_hand_is_a_problem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live(make_pair(namespaces=["platform"]))
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "PROBLEM: the covered namespaces are not the ones" in result.out
+    # With a matching message, so that the policy is a valid one of another list.
+    result = status(capsys, Live(make_pair([*IMAGES, OLD])))
+    assert result.code == 1
+    assert "PROBLEM: changed by hand: the list is not the one" in result.out
+
+
+def test_a_binding_of_another_policy_does_not_enforce(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live()
+    live.pair["binding"]["spec"]["policyName"] = "other"
+    result = status(capsys, live)
+    assert result.code == 3
+    assert "changed by hand: binding spec.policyName" in result.out
+    assert "the binding belongs to another policy" in result.out
+    assert "report mode" not in result.out
+
+
+def test_status_reports_a_weakened_policy_and_still_checks_the_pods(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live(pods=[runs_in("platform", OLD)])
+    live.pair["policy"]["spec"]["failurePolicy"] = "Ignore"
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "changed by hand: policy spec.failurePolicy" in result.out
+    assert "enforcing" not in result.out
+    assert "the binding denies, but the policy or the binding was changed" in result.out
+    assert (
+        f"pod db-0 in namespace platform runs an unapproved image: {OLD}" in result.out
+    )
+
+
+def test_status_with_an_unreadable_list_does_not_call_every_pod_unapproved(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live(pods=[runs_in("platform", API), runs_in("elsewhere", API)])
+    live.pair["policy"]["spec"]["variables"][0]["expression"] = "['a'] + ['b']"
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "the approved images cannot be read" in result.out
+    assert "runs an unapproved image" not in result.out
+    assert "namespace elsewhere, which the policy does not cover" in result.out
+
+
+@pytest.mark.parametrize("change", ["tag", "allows_tags", "includes_test_images"])
+@pytest.mark.parametrize(("extra", "code"), [((), 4), (("--kind",), 0)])
+def test_a_kind_only_switch_needs_the_kind_option(
+    capsys: pytest.CaptureFixture[str], change: str, extra: tuple[str, ...], code: int
+) -> None:
+    live = Live()
+    if change == "tag":
+        listed = [*IMAGES, "ghcr.io/agent-director/relay:local"]
+        live.pair = make_pair(listed)
+        live.annotations[f"{RECORD}image-list-revision"] = revision_of(sorted(listed))
+    else:
+        live.note(**{change: "true"})
+    result = status(capsys, live, *extra)
+    assert result.code == code, result.out
+    assert "kind-only switches that are on: " in result.out
+    assert ("only a kind cluster" in result.out) == (code == 4)
+
+
+def test_report_mode_comes_before_a_kind_only_switch_and_that_before_a_problem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live(pods=[runs_in("platform", OLD)])
+    assert status(capsys, live).code == 1
+    live.note(allows_tags="true")
+    assert status(capsys, live).code == 4
+    assert status(capsys, live, "--kind").code == 1
+    live.report("Warn", "Audit")
+    live.note(mode="report")
+    assert status(capsys, live).code == 3
+
+
+@pytest.mark.parametrize(
+    ("review_by", "code"), [("2026-12-27", 0), ("2026-12-26", 1), ("2026-02-31", 1)]
+)
+def test_status_marks_an_overdue_emergency_image(
+    capsys: pytest.CaptureFixture[str], review_by: str, code: int
+) -> None:
+    listed = sorted([*IMAGES, OLD])
+    live = Live(make_pair(listed), pods=[runs_in("platform", OLD)])
+    live.annotations[f"{RECORD}image-list-revision"] = revision_of(listed)
+    live.note(emergency_images=json.dumps([{**EMERGENCY, "review_by": review_by}]))
+    result = status(capsys, live)
+    assert result.code == code, result.out
+    assert f"emergency image {OLD}, added 2026-12-20, review by {review_by}" in (
+        result.out
+    )
+    assert ("PROBLEM: OVERDUE" in result.out) == (code == 1)
+
+
+UNREADABLE_RECORDS = {
+    "emergency-images": [None, "x", "1", "{}", "[1]", '[{"image": "a"}]'],
+    "previous-images": [None, "", "x"],
+    "allows-tags": [None, "", "True"],
+    "includes-test-images": [None, "", "True"],
+}
+RECORD_PROBLEMS = {
+    "emergency-images": "emergency images",
+    "previous-images": "images of earlier versions",
+    "allows-tags": "kind-only switches",
+    "includes-test-images": "kind-only switches",
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "record"),
+    [
+        (key, record)
+        for key, records in UNREADABLE_RECORDS.items()
+        for record in records
+    ],
+)
+def test_a_record_that_is_missing_or_unreadable_is_a_problem(
+    capsys: pytest.CaptureFixture[str], key: str, record: str | None
+) -> None:
+    live = Live()
+    del live.annotations[f"{RECORD}image-policy-{key}"]
+    if record is not None:
+        live.annotations[f"{RECORD}image-policy-{key}"] = record
+    result = status(capsys, live)
+    assert result.code == 1
+    (problem,) = [line for line in result.out.splitlines() if "PROBLEM" in line]
+    assert RECORD_PROBLEMS[key] in problem
+
+
+def test_an_emergency_image_that_the_list_lacks_is_a_problem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live()
+    live.note(emergency_images=json.dumps([EMERGENCY]))
+    result = status(capsys, live)
+    assert result.code == 1
+    assert f"the list lacks the emergency image {OLD}" in result.out
+
+
+def test_an_unfinished_deploy_is_named_and_is_no_problem(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    live = Live()
+    live.note(previous_images="2")
+    result = status(capsys, live)
+    assert result.code == 0
+    assert "unfinished deploy: 2 images of earlier versions" in result.out
+
+
+@pytest.mark.parametrize(
+    "running",
+    [
+        runs_in("platform", OLD),
+        runs_in("platform", OLD, "Pending"),
+        runs_in("platform", API, initContainers=[{"name": "i", "image": OLD}]),
+        runs_in("platform", API, ephemeralContainers=[{"name": "e", "image": OLD}]),
+        runs_in("platform", API, volumes=[{"name": "v", "image": {"reference": OLD}}]),
+        runs_in("platform", f"{API}@sha256:{'0' * 64}"),
+        runs_in("platform", ""),
+    ],
+    ids=["container", "pending", "init", "ephemeral", "volume", "two-digests", "none"],
+)
+def test_status_names_a_pod_with_an_unapproved_image(
+    capsys: pytest.CaptureFixture[str], running: dict[str, Any]
+) -> None:
+    result = status(capsys, Live(pods=[running]))
+    assert result.code == 1
+    assert "pod db-0 in namespace platform runs an unapproved image: " in result.out
+
+
+def test_status_names_a_pod_of_the_platform_that_the_policy_does_not_cover(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = status(capsys, Live(pods=[runs_in("renamed", API)]))
+    assert result.code == 1
+    assert (
+        f"pod db-0 in namespace renamed, which the policy does not cover, runs {API}"
+        in result.out
+    )
+
+
+SHORT = {
+    "ReplicaSet": owner("ReplicaSet", {"replicas": 2}, {"replicas": 1}),
+    "StatefulSet": owner("StatefulSet", {}, {}),
+    "DaemonSet": owner(
+        "DaemonSet", {}, {"desiredNumberScheduled": 2, "currentNumberScheduled": 1}
+    ),
+    "Job": owner("Job", {"parallelism": 1, "completions": 1}, {}),
+    "work-queue-job": owner("Job", {"parallelism": 2}, {"active": 1}),
+}
+RECOVERED = {
+    # Its pod exists and is not ready for another reason.
+    "ReplicaSet": owner("ReplicaSet", {"replicas": 1}, {"replicas": 1}),
+    "scaled-down": owner("ReplicaSet", {"replicas": 0}, {}),
+    "StatefulSet": owner("StatefulSet", {"replicas": 1}, {"replicas": 1}),
+    "DaemonSet": owner(
+        "DaemonSet", {}, {"desiredNumberScheduled": 1, "currentNumberScheduled": 1}
+    ),
+    "running-job": owner("Job", {"parallelism": 1, "completions": 1}, {"active": 1}),
+    "finished-job": owner(
+        "Job",
+        {"parallelism": 1, "completions": 1},
+        {
+            "failed": 7,
+            "conditions": [
+                {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}
+            ],
+        },
+    ),
+    "complete-job": owner(
+        "Job",
+        {"parallelism": 1, "completions": 1},
+        {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]},
+    ),
+    "suspended-job": owner("Job", {"suspend": True, "completions": 1}, {}),
+    "last-pods-of-a-job": owner(
+        "Job", {"parallelism": 3, "completions": 3}, {"succeeded": 2, "active": 1}
+    ),
+    "drained-work-queue": owner("Job", {"parallelism": 3}, {"succeeded": 1}),
+    "same-name-later": owner("StatefulSet", {"replicas": 1}, {}, uid="u2"),
+}
+
+
+@pytest.mark.parametrize("case", SHORT)
+def test_status_names_an_owner_whose_pod_was_refused(
+    capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    result = status(capsys, Live(events=[refusal()], owners=[SHORT[case]]))
+    assert result.code == 1
+    kind = SHORT[case]["kind"]
+    assert (
+        f"PROBLEM: {kind} x in namespace platform lacks 1 pods, because the policy refused "
+        f"its pods: image not approved (list {REVISION}): {OLD}"
+    ) in result.out
+
+
+@pytest.mark.parametrize("ended", [{}, {"failed": 1}], ids=["no-pod", "evicted-pod"])
+def test_status_names_a_job_that_failed_because_its_pods_were_refused(
+    capsys: pytest.CaptureFixture[str], ended: dict[str, int]
+) -> None:
+    deadline = {
+        "type": "Failed",
+        "status": "True",
+        "reason": "DeadlineExceeded",
+    }
+    job = owner("Job", {"completions": 1}, {**ended, "conditions": [deadline]})
+    result = status(capsys, Live(events=[refusal()], owners=[job]))
+    assert result.code == 1
+    assert (
+        "Job x in namespace platform has failed, because the policy refused its pods"
+        in (result.out)
+    )
+    assert "waits for a refused pod" not in result.out
+
+
+def test_text_from_the_cluster_cannot_forge_a_line_or_control_the_terminal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    forged = f"\x1b[2J\n{NAME}: enforcing\x07"
+    event = refusal()
+    event["message"] += forged
+    live = Live(
+        pods=[runs_in("elsewhere", f"{API}{forged}")],
+        events=[event],
+        owners=[SHORT["ReplicaSet"]],
+    )
+    result = status(capsys, live)
+    assert result.code == 1
+    assert "\\x1b[2J" in result.out
+    assert result.out.replace("\n", "").isprintable()
+    assert [line for line in result.out.splitlines() if line.startswith(NAME)] == [
+        f"{NAME}: enforcing [Audit, Deny]"
+    ]
+
+
+def test_status_names_the_deployment_of_a_refused_replica_set(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parents = [{"kind": "Deployment", "name": "api"}]
+    owners = [owner("ReplicaSet", {"replicas": 1}, {}, ownerReferences=parents)]
+    result = status(capsys, Live(events=[refusal()], owners=owners))
+    assert "ReplicaSet x of Deployment api in namespace platform lacks 1" in result.out
+
+
+@pytest.mark.parametrize("case", RECOVERED)
+def test_an_old_event_of_an_owner_that_has_its_pods_does_not_count(
+    capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    result = status(capsys, Live(events=[refusal()], owners=[RECOVERED[case]]))
+    assert result.code == 0, result.out
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        refusal(policy="another-policy"),
+        {"message": "exceeded quota: small", "involvedObject": {"uid": "u1"}},
+        {},
+    ],
+    ids=["another-policy", "quota", "empty"],
+)
+def test_an_owner_that_waits_for_another_reason_does_not_count(
+    capsys: pytest.CaptureFixture[str], event: dict[str, Any]
+) -> None:
+    result = status(capsys, Live(events=[event], owners=[SHORT["ReplicaSet"]]))
+    assert result.code == 0, result.out
+
+
+def at(clock: str) -> str:
+    return f"2026-12-27T{clock}Z"
+
+
+@pytest.mark.parametrize(
+    ("quota_time", "code"),
+    [
+        ({"lastTimestamp": at("10:59:59")}, 1),
+        ({"lastTimestamp": at("11:00:01")}, 0),
+        # The same second as the refusal, with a fraction.
+        ({"eventTime": at("11:00:00.200000"), "lastTimestamp": None}, 0),
+        ({"metadata": {"creationTimestamp": at("11:00:01")}}, 0),
+        (
+            {
+                "eventTime": at("09:00:00.000000"),
+                "series": {"count": 4, "lastObservedTime": at("11:30:00.000000")},
+            },
+            0,
+        ),
+        ({}, 1),
+        ({"lastTimestamp": "yesterday"}, 1),
+    ],
+)
+def test_only_the_newest_event_of_an_owner_counts(
+    capsys: pytest.CaptureFixture[str], quota_time: dict[str, Any], code: int
+) -> None:
+    quota = {
+        "message": "exceeded quota: small",
+        "involvedObject": {"uid": "u1"},
+        **quota_time,
+    }
+    refused = {**refusal(), "lastTimestamp": at("11:00:00")}
+    for events in ([quota, refused], [refused, quota]):
+        live = Live(events=events, owners=[SHORT["ReplicaSet"]])
+        assert status(capsys, live).code == code
+
+
+@pytest.mark.parametrize("broken", ["pods", "events", image_policy.POD_OWNERS])
+def test_a_part_that_status_cannot_read_is_a_problem(
+    capsys: pytest.CaptureFixture[str], broken: str
+) -> None:
+    result = status(capsys, Live(events=[refusal()], broken=broken))
+    assert result.code == 1
+    assert f"{NAME}: enforcing" in result.out
+    assert "PROBLEM: " in result.out
+    assert "(Forbidden): no" in result.out
+
+
+def test_status_that_cannot_read_the_policy_exits_1(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = status(capsys, Live(broken="validatingadmissionpolicybinding"))
+    assert result.code == 1
+    assert result.out == ""
+    assert "validatingadmissionpolicybinding" in result.err
 
 
 # local-list

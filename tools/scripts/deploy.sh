@@ -56,8 +56,8 @@ CONTRACT=
 SUBSTRATE_HELM_ARGS=()
 # Armed immediately before the platform helm upgrade and cleared when the normal flow reaches the substrate step.
 SUBSTRATE_CATCHUP_ARMED=false
-# True once the first wait has passed: from then on the policy can refuse a pod of this deploy.
-IMAGE_POLICY_PROVEN=false
+# True once this deploy starts to install the policy: from then on its status can explain a failure.
+IMAGE_POLICY_STARTED=false
 # What a deploy that stops now leaves in the live list, when that needs saying.
 IMAGE_POLICY_NOTE=
 remove_private_files() {
@@ -73,20 +73,23 @@ cleanup_private_values() {
     trap 'remove_private_files; exit 130' INT
     trap 'remove_private_files; exit 143' TERM
     # A failed platform release may already have moved RustFS to TLS, which breaks substrate snapshots until the
-    # substrate release follows. Catch up before the files are removed; never on an interrupt. The events come first,
-    # so that they show what made the deploy fail.
+    # substrate release follows. Catch up before the files are removed; never on an interrupt. The status comes
+    # first, so that it shows what made the deploy fail.
     if [[ "$status" -ne 130 && "$status" -ne 143 ]]; then
-        if [[ "$status" -ne 0 ]]; then print_refused_pods || true; fi
+        if [[ "$status" -ne 0 ]]; then print_image_policy_status || true; fi
         catch_up_substrate || true
     fi
     if [[ "$status" -ne 0 && -n "$IMAGE_POLICY_NOTE" ]]; then printf '%s\n' "$IMAGE_POLICY_NOTE" >&2; fi
     remove_private_files
     exit "$status"
 }
-# A pod that the policy refuses never exists, so only an event of its controller shows the refusal.
-print_refused_pods() {
-    [[ "$IMAGE_POLICY_PROVEN" == true ]] || return 0
-    printf '%s\n' 'FailedCreate events of all namespaces follow; a pod that the image policy refused shows up only here.' >&2
+# A pod that the policy refuses never exists, so no list of pods shows the refusal. The status names what waits for one.
+# The events also show a pod that a quota or another rule refused.
+print_image_policy_status() {
+    [[ "$IMAGE_POLICY_STARTED" == true ]] || return 0
+    printf '%s\n' 'The status of the image policy follows; a pod that the policy refused never appears in a list of pods.' >&2
+    image_policy_on_cluster status --kind >&2 || true
+    printf '%s\n' 'Recent FailedCreate events of all namespaces follow; they also show refusals by a quota or another rule.' >&2
     kube get events --all-namespaces --field-selector reason=FailedCreate >&2
 }
 trap cleanup_private_values EXIT
@@ -769,8 +772,8 @@ deploy() {
     prepare_image_policy
     kube create namespace "$NAMESPACE" --dry-run=client -o json | kube apply -f -
     kube create namespace "$SUBSTRATE_NAMESPACE" --dry-run=client -o json | kube apply -f -
+    IMAGE_POLICY_STARTED=true
     install_image_policy upgrade --require "$NAMESPACE" --require "$SUBSTRATE_NAMESPACE"
-    IMAGE_POLICY_PROVEN=true
 
     helm_context upgrade --install "${PROVIDER_RELEASE_NAME}-rbac" charts/postgres-operator-rbac \
         --namespace "$PROVIDER_NAMESPACE" --create-namespace \
