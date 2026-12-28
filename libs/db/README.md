@@ -489,9 +489,23 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 
 The installation must run the platform release that `set.json` names, or a newer one. Deploy a new installation with the same `database.appUser`, `database.workerUser` and `database.probeUser` as the old one, because the dump grants rights to these roles by name and `pg_restore` stops at a role that is missing. Create again what [architecture.md](../../architecture.md#what-survives) lists as kept by the operator.
 
-Then restore `platform.dump` as in "Restore (the only rollback)" from step 3 on, and `vikunja.dump` as in [the chart README](../../charts/platform/README.md#restoring-the-task-tracker-database) from step 3 on. Both guides call the local file `restore.dump`. In the first command of their step 5, read `platform.dump` or `vikunja.dump` instead: `... 'cat > /work/restore.dump' < platform.dump`. Everything written after `taken_at` is lost.
+Then restore `platform.dump` as in "Restore (the only rollback)" from step 3 on, and `vikunja.dump` as in [the chart README](../../charts/platform/README.md#restoring-the-task-tracker-database) from step 3 on. Both guides call the local file `restore.dump`. In the first command of their step 5, read `platform.dump` or `vikunja.dump` instead: `... 'cat > /work/restore.dump' < platform.dump`. Everything written after `taken_at` is lost. If the old database can still be read, take a set of it before step 4 drops it.
 
-Access that was taken away after `taken_at` comes back: deactivated people, lowered roles, removed project members and identities, and revoked credentials. If the old database still exists, note these before step 4 drops it. Take the access away again with `psql` in the owner's pod, before you delete that pod in step 5 and scale up. In the task tracker this concerns only accounts that you added yourself: `vikunja-provision` resets the platform's accounts and their tokens before the server starts.
+Access that was taken away after `taken_at` comes back: deactivated people, lowered roles, removed project members and identities, revoked credentials, and limits that were tightened (tool bindings and their `access`, policies, risk profiles, ended graduations). If the old database still exists, note these before step 4 drops it. Take the access away again with `psql` in the owner's pod, before you delete that pod in step 5 and scale up. In the task tracker this concerns only accounts that you added yourself: `vikunja-provision` resets the platform's accounts and their tokens before the server starts.
+
+Projects and runs that were purged after `taken_at` come back as well, and with them what they were purged for. If the old database still exists, read its purge rows before step 4; otherwise use a record of your own:
+
+```sql
+SELECT event_type, project_id, details->>'before', details->>'reason' FROM audit_events
+WHERE event_type IN ('db.purge_project', 'db.purge_runs') ORDER BY occurred_at;
+```
+
+Repeat the purges in the owner's pod, also before you delete it in step 5. A project must be archived first; then purge it as under "Purge" in "Running commands in the cluster". The purge of runs keeps a run that had not ended at `taken_at`, without counting it: give such a run a final `status` and an `ended_at` before the cutoff first.
+
+```sql
+UPDATE projects SET state = 'archived', archived_at = now() WHERE id = '<project id>' AND state <> 'archived';
+SELECT agent_director_purge_runs_before('<project id>', '<before>', '<reason>', '<audit id>');
+```
 
 ## Identity schema
 

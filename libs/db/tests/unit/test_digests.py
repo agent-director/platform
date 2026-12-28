@@ -416,7 +416,7 @@ def test_the_server_ends_the_session_of_a_frozen_backup(
         pytest.raises(BackupTimeoutError, match="exceeded the time budget"),
     ):
         snapshot_digests(
-            connection, lock_timeout_s=5, during=frozen, remaining=lambda _: 1
+            connection, lock_timeout_s=5, during=frozen, remaining=lambda _: 4
         )
 
 

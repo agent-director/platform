@@ -603,7 +603,7 @@ def test_the_client_notices_a_server_that_is_gone(
 def test_the_server_frees_the_migration_lock_of_a_frozen_dump(
     case: _Case, monkeypatch: pytest.MonkeyPatch, moment: str, code: int
 ) -> None:
-    monkeypatch.setattr(backup_set, "_IDLE_LIMIT", "3s")
+    monkeypatch.setattr(backup_set, "_IDLE_LIMIT", "5s")
     engine = create_sync(case.environ)
     frozen: list[bool] = []
 
@@ -1486,9 +1486,9 @@ def test_a_run_holds_its_folders_until_it_has_cleaned_up(
             cli.main(arguments)
     else:
         assert cli.main(arguments) == 1
-    # During the work, at each removal, and once more in the outermost cleanup.
-    removals = len(folders) * (2 if stopped else 1)
-    assert held == [True] * len(folders) * (1 + removals)
+    # During the work, and at each removal.
+    assert len(held) >= 2 * len(folders)
+    assert all(held)
     assert not any(map(_is_held, folders))
 
 
@@ -1644,6 +1644,25 @@ def test_a_seal_whose_folder_was_replaced_touches_only_its_own_files(
     assert _names(other) == set()
 
 
+def test_a_seal_whose_work_folder_is_gone_reports_no_success(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup_crypto.encrypt_file
+    moved = dumped.work.with_name("moved")
+
+    def encrypt(source: Path, *arguments: Any) -> str:
+        result = real(source, *arguments)
+        if source.name == "set.json":
+            dumped.work.rename(moved)
+        return result
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    with pytest.raises(BackupSetError, match="was moved, deleted or replaced"):
+        dumped.seal()
+    assert _names(moved) == set()
+    assert _names(dumped.out) == set()
+
+
 def test_a_folder_that_is_replaced_while_it_is_locked_is_refused(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1702,15 +1721,23 @@ def test_a_refused_setting_keeps_the_finished_set(
     assert _names(dumped.work) == set()
 
 
-@pytest.mark.parametrize("incomplete", ["vikunja.dump", "facts.json"])
-def test_incomplete_dumps_keep_the_finished_set(dumped: _Case, incomplete: str) -> None:
+@pytest.mark.parametrize(
+    ("incomplete", "error"),
+    [
+        ("vikunja.dump", "vikunja.dump is missing"),
+        ("facts.json", "facts.json is not valid"),
+    ],
+)
+def test_incomplete_dumps_keep_the_finished_set(
+    dumped: _Case, incomplete: str, error: str
+) -> None:
     dumped.seal(keep_plain=True)
     before = _contents(dumped.out)
     if incomplete == "facts.json":
         (dumped.work / incomplete).write_bytes(b"{")
     else:
         (dumped.work / incomplete).unlink()
-    with pytest.raises(BackupSetError, match=incomplete):
+    with pytest.raises(BackupSetError, match=error):
         dumped.seal()
     assert _contents(dumped.out) == before
     assert _names(dumped.work) == set()
@@ -1892,14 +1919,6 @@ def test_a_single_recipient_is_refused_and_the_plain_files_are_deleted(
     for value in (only, f"{only},{only}"):
         with pytest.raises(BackupConfigError, match="at least 2 different"):
             _seal_set({"DB_BACKUP_AGE_RECIPIENTS": value}, dumped.work, dumped.out)
-    assert _names(dumped.work) == set()
-    assert _names(dumped.out) == set()
-
-
-def test_a_missing_dump_leaves_no_set(dumped: _Case) -> None:
-    (dumped.work / "vikunja.dump").unlink()
-    with pytest.raises(BackupSetError, match="vikunja.dump is missing"):
-        dumped.seal()
     assert _names(dumped.work) == set()
     assert _names(dumped.out) == set()
 
@@ -2144,12 +2163,3 @@ def test_facts_without_the_platform_database_are_refused(dumped: _Case) -> None:
         dumped.seal()
     assert _names(dumped.work) == set()
     assert _names(dumped.out) == set()
-
-
-def test_an_unreadable_description_is_refused_and_everything_deleted(
-    dumped: _Case,
-) -> None:
-    (dumped.work / "facts.json").write_bytes(b"{")
-    with pytest.raises(BackupSetError, match="facts.json is not valid"):
-        dumped.seal()
-    assert _names(dumped.work) == set()

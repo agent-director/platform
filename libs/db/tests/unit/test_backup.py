@@ -1478,6 +1478,23 @@ class _TimedWriter:
         raise BackupUploadError("refused")
 
 
+def test_the_removal_of_old_runs_counts_against_the_budget(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+
+    def slow(_self: object) -> None:
+        clock.advance(100)
+
+    monkeypatch.setattr(backup.PgDumpBackup, "_clear_stale_runs", slow)
+    spy = _spy(monkeypatch)
+    _budget_hook(environ, MemoryWriter(), 150).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert _timeouts(spy)[0] == 50
+
+
 def test_upload_attempts_share_the_remaining_budget_and_stop_when_it_is_spent(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

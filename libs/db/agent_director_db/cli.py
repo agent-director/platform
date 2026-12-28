@@ -508,7 +508,7 @@ def _add_backup_parser(
         default=DEFAULT_VIKUNJA_DATABASE,
         metavar="NAME",
         help="name of Vikunja's database, on the platform's server "
-        f"(default {DEFAULT_VIKUNJA_DATABASE})",
+        f"(default {DEFAULT_VIKUNJA_DATABASE}); without effect with --no-vikunja",
     )
     dump.add_argument(
         "--lock-timeout",
