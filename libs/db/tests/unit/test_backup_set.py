@@ -2115,6 +2115,55 @@ def test_a_plain_dump_goes_as_soon_as_it_is_encrypted(
     assert ("vikunja.dump" in before["set.json"]) is keep_plain
 
 
+def test_what_a_file_replaces_goes_only_when_the_file_is_on_the_disk(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done: list[str] = []
+    real_sync, real_unlink = os.fsync, os.unlink
+
+    def sync(descriptor: int) -> None:
+        inode = os.fstat(descriptor).st_ino
+        paths = [dumped.out, *dumped.out.iterdir()]
+        done.extend(path.name for path in paths if path.stat().st_ino == inode)
+        real_sync(descriptor)
+
+    def unlink(name: str, *, dir_fd: int) -> None:
+        real_unlink(name, dir_fd=dir_fd)
+        done.append(f"no {name}")
+
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(os, "unlink", unlink)
+    dumped.seal()
+    monkeypatch.undo()
+    assert done == [
+        *("platform.dump.age", "out", "no platform.dump"),
+        *("vikunja.dump.age", "out", "no vikunja.dump"),
+        *("set.json.age", "out", "upload.json", "out"),
+        *("no facts.json", "no set.json"),
+    ]
+
+
+@pytest.mark.parametrize("failing", [1, 2, 7, 8])
+def test_a_file_that_does_not_reach_the_disk_is_an_error(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, failing: int
+) -> None:
+    calls: list[int] = []
+
+    def sync(descriptor: int) -> None:
+        calls.append(descriptor)
+        if len(calls) == failing:
+            raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "fsync", sync)
+    name = "platform.dump.age" if failing < 3 else "upload.json"
+    message = f"cannot write {name} to .*: Input/output error"
+    with pytest.raises(BackupSetError, match=message):
+        dumped.seal()
+    assert len(calls) == failing
+    assert _names(dumped.work) == set()
+    assert _names(dumped.out) == set()
+
+
 def test_the_time_in_the_prefix_is_utc(dumped: _Case) -> None:
     facts = {**_facts(), "taken_at": "2026-12-27T05:04:05+02:00"}
     (dumped.work / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
@@ -2200,6 +2249,10 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
         (("version",), 2),
         (("installation",), "No Good"),
         (("postgresql_version_num",), "180007"),
+        (("databases", "platform", "plain_sha256"), "A" * 64),
+        (("databases", "platform", "cipher_sha256"), "a" * 63),
+        (("databases", "platform", "plain_bytes"), -1),
+        (("databases", "platform", "cipher_bytes"), -1),
         (("taken_at",), "2026-12-27T03:04:05"),
     ):
         with pytest.raises(BackupSetError, match="set.json is not valid") as caught:
@@ -2213,6 +2266,21 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
     del described["databases"]["platform"]
     with pytest.raises(BackupSetError, match="platform database is missing"):
         backup_set.parse_set(json.dumps(described).encode())
+
+
+def test_changed_facts_are_refused() -> None:
+    facts = _facts()
+    backup_set.parse_facts(json.dumps(facts).encode())
+    for path, value in (
+        (("surprise",), 1),
+        (("version",), 2),
+        (("taken_at",), "2026-12-27T03:04:05"),
+        (("databases", "platform", "surprise"), 1),
+        (("databases", "platform", "database_bytes"), -1),
+        (("databases", "platform", "revision"), ""),
+    ):
+        with pytest.raises(BackupSetError, match="facts.json is not valid"):
+            backup_set.parse_facts(_changed(facts, *path, value=value))
 
 
 def test_a_changed_upload_file_is_refused(dumped: _Case) -> None:

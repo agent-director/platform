@@ -322,10 +322,12 @@ Add `--include-records --i-understand-records-contain-sensitive-data` to the exp
 `/work` itself belongs to root and is refused, so name folders below it (see "Backup sets"):
 
 ```sh
-kubectl exec -it -n <ns> db-oneoff -- director-db backup dump --work /work/plain --installation NAME --vikunja-credentials /etc/vikunja
-kubectl exec -it -n <ns> db-oneoff -- director-db backup seal --work /work/plain --out /work/sealed
+kubectl exec -it -n <ns> db-oneoff -- director-db backup dump --work /work/plain --installation NAME --vikunja-credentials /etc/vikunja &&
+kubectl exec -it -n <ns> db-oneoff -- director-db backup seal --work /work/plain --out /work/sealed &&
 kubectl exec -n <ns> db-oneoff -- sha256sum /work/sealed/upload.json
 ```
+
+Go on only when the last command has printed its value: after an error, `/work/sealed` can still hold an earlier set.
 
 With `-it`, Ctrl-C reaches the command in the pod. If the connection breaks, the command may go on there: delete the pod, and with it the plain files, before you try again.
 
@@ -481,7 +483,7 @@ A row written meanwhile is in neither the dump nor the digest, so a database res
 
 **Locks.** Writes go on during a backup; changes of the structure wait, and reads and writes of a table queue behind a change that waits for it. The platform database is read under the shared migration lock, like an export: a migrator waits for its own `--lock-timeout`, and `dump` waits for a running migration and exits `75` on expiry. Vikunja has no such lock, so a migration of its own that meets a backup waits for the table locks. `pg_dump` would then queue behind that migration, which waits for the backup, so it gives up after 10 seconds; the backup lets the waiting statement pass and takes a new snapshot. After five attempts it exits `75`. Vikunja migrates in several steps that nothing holds together, so a set that is taken while it upgrades can hold a half-finished migration. Do not run `dump` during an upgrade of the task tracker, or take another set afterwards. That limit does not cover a change to a sequence alone (`DROP SEQUENCE`, a rename): it and the backup wait for each other until `--dump-timeout` ends the backup. If a backup and a migration each hold a table that the other needs, PostgreSQL cancels one of them, which has to run again.
 
-**`seal`** needs no database. It encrypts both dumps and `set.json` for every recipient into the output folder, which it also creates with, or sets to, `0700`, and deletes the plain files, also after an error. They stay when the command never started its work (exit `2`, or a missing package), when another run uses one of the folders (exit `75`), and when the work folder is refused: fix the cause and run `seal` again. They also stay when the process is killed (see "Interruptions" below), or when a file cannot be removed, which is logged: then delete the folder, and run `dump` again if there is no finished set. `--keep-plain` leaves the dumps and `facts.json` after a success, for a check that restores them; whoever runs it deletes them.
+**`seal`** needs no database. It encrypts both dumps and `set.json` for every recipient into the output folder, which it also creates with, or sets to, `0700`, and deletes the plain files, also after an error. After a success, each dump goes only when its encrypted file is on the disk. The plain files stay when the command never started its work (exit `2`, or a missing package), when another run uses one of the folders (exit `75`), and when the work folder is refused: fix the cause and run `seal` again. They also stay when the process is killed (see "Interruptions" below), or when a file cannot be removed, which is logged: then delete the folder, and run `dump` again if there is no finished set. `--keep-plain` leaves the dumps and `facts.json` after a success, for a check that restores them; whoever runs it deletes them.
 
 A finished set in the output folder is replaced only when `seal` has found usable recipients, complete dumps and enough space for a new one. An error before that leaves the earlier set as it is, so upload a set only after `seal` has exited `0`. After a later error the folder holds none of the files, and the earlier set is gone as well. In an output folder that the command refuses, such as one of another user, it deletes nothing.
 

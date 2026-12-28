@@ -299,6 +299,21 @@ class Folder:
         assert self._descriptor is not None
         self._claimed = names
 
+    def sync(self, name: str) -> None:
+        """Return when ``name`` is on the disk, so that what it replaces can go."""
+        assert self._descriptor is not None
+        try:
+            file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._descriptor)
+            try:
+                os.fsync(file)
+            finally:
+                os.close(file)
+            os.fsync(self._descriptor)
+        except OSError as exc:
+            raise BackupSetError(
+                f"cannot write {name} to {self.path}: {exc.strerror}"
+            ) from None
+
     def remove(self, names: Iterable[str]) -> None:
         """Remove what is there, and try every name before the first error is raised."""
         assert self._descriptor is not None
@@ -738,6 +753,7 @@ def _seal(
         out_folder.require()
         cipher = out / f"{source.name}.age"
         plain_sha256 = backup_crypto.encrypt_file(source, cipher, recipients)
+        out_folder.sync(cipher.name)
         digests = backup_crypto.digest_file(cipher)
         file = {
             "name": cipher.name,
@@ -779,6 +795,7 @@ def _seal(
     work_folder.require()
     out_folder.require()
     _write_private(out / UPLOAD_FILE, manifest)
+    out_folder.sync(UPLOAD_FILE)
     return manifest
 
 
