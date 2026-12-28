@@ -1015,7 +1015,7 @@ def test_an_older_schema_that_this_image_knows_is_backed_up(
 def test_a_schema_that_this_image_does_not_know_is_refused(case: _Case) -> None:
     with connect(case.environ) as connection:
         run_sql(connection, "UPDATE public.alembic_version SET version_num = 'newer'")
-    message = "at newer, which this image does not know; run the backup from the image"
+    message = "at newer, which this image does not know; .* release that migrated it"
     with pytest.raises(BackupPreflightError, match=message):
         case.dump()
     assert _names(case.work) == set()

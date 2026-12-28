@@ -274,10 +274,11 @@ def snapshot_digests(
 ) -> DatabaseDigests:
     """Count and hash every table in one snapshot, and call ``during`` with its name.
 
-    ``connection`` must be in autocommit mode and stays usable afterwards. While
-    ``during`` runs, the transaction is open, so ``pg_dump --snapshot`` can use the
-    name, and queries on ``connection`` see the same rows. ``remaining`` returns the
-    seconds left for the step it is given and raises when there are none.
+    ``connection`` must be in autocommit mode. It stays usable afterwards, unless it was
+    lost or a stop signal ended the call. While ``during`` runs, the transaction is open,
+    so ``pg_dump --snapshot`` can use the name, and queries on ``connection`` see the same
+    rows. ``remaining`` returns the seconds left for the step it is given and raises when
+    there are none.
 
     The tables stay locked against changes of their structure for the whole call,
     not against writes. When the set of tables changed before all were locked, or

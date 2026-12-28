@@ -406,7 +406,7 @@ def _platform_revision(connection: Connection) -> str | None:
         except migrate.SchemaAheadError:
             raise BackupPreflightError(
                 f"the platform database is at {revision}, which this image does not "
-                "know; run the backup from the image of the deployed release"
+                "know; run the backup from the image of the release that migrated it"
             ) from None
     return revision
 

@@ -3,9 +3,10 @@
 The runner holds a session-level ``pg_try_advisory_lock`` on the connection that
 runs its DDL, so the lock spans every transaction it opens and ends with the
 session. The importer holds a transaction-level ``pg_try_advisory_xact_lock``
-inside its apply transaction. Both use one key. Every session that takes the
-lock asks the server to probe its client, so the lock of a node that is gone ends
-with the probes (``SERVER_KEEPALIVES``).
+inside its apply transaction. Both use one key. Every session that takes the lock
+through this module asks the server to probe its client, so the lock of a node that is
+gone ends with the probes (``SERVER_KEEPALIVES``). The purge functions take the lock in
+SQL and set no probes.
 
 The module also holds the retryable errors and ``transient_error``, which says
 whether a database error is one of them. It imports neither Alembic nor any
