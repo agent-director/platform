@@ -538,7 +538,8 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     of one is easily guessed. For the same reason only the number of a project's
     ``areas`` is kept. The entry's ``login`` stays in clear in every scope. The
     import's own ``role_grants_sha256`` still binds the whole target, so an operator
-    can tell what was approved.
+    can tell what was approved. It covers the fields that are left out too, so it can
+    confirm a guess of them when the import has few grants.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:

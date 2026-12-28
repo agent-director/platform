@@ -21,6 +21,7 @@ from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_definitions import seed_definitions
 from pydantic import TypeAdapter
 from sqlalchemy import Connection, text
+from test_import_plan_cases import _grants_and_locks
 
 from agent_director_db.ids import make_id
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
@@ -479,6 +480,117 @@ def test_a_project_export_holds_its_areas_and_only_their_accounts(
 # --- What an apply locks -------------------------------------------------------------------
 
 
+def _binding(name: str) -> Edit:
+    def edit(rows: list[Any]) -> None:
+        rows[:] = [row for row in rows if row["name"] == name]
+
+    return edit
+
+
+def _new_credential_of_bob(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "login-client"]
+    rows[0].update(
+        id="cred-" + "n" * 24, slug="bobs-client", account="gh-bob", integration=None
+    )
+
+
+def _new_account_of_bob(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "gh-bob"]
+    rows[0].update(id="acct-" + "n" * 24, slug="bobs-second")
+
+
+def _bound_to_the_new_account(rows: list[Any]) -> None:
+    _only_personal(rows)
+    rows[0]["account"] = "bobs-second"
+
+
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        # An account without a credential, one with a credential, and none.
+        (
+            {BINDINGS: _only_personal},
+            {
+                "accounts": ["gh-bob"],
+                "areas": ["personal"],
+                "represented_users": ["bob"],
+                "integrations": ["gh-http"],
+            },
+        ),
+        (
+            {BINDINGS: _binding("a-tracker")},
+            {
+                "accounts": ["gh-bot"],
+                "areas": ["work"],
+                "integrations": ["gh-http"],
+                "credentials": 1,
+            },
+        ),
+        ({BINDINGS: _binding("local-stdio")}, {}),
+        (
+            {"credentials": _new_credential_of_bob},
+            {
+                "accounts": ["gh-bob"],
+                "areas": ["personal"],
+                "represented_users": ["bob"],
+            },
+        ),
+        # The account comes with the bundle, its area and its user are the target's.
+        (
+            {
+                "outside_accounts": _new_account_of_bob,
+                BINDINGS: _bound_to_the_new_account,
+            },
+            {
+                "areas": ["personal"],
+                "represented_users": ["bob"],
+                "integrations": ["gh-http"],
+            },
+        ),
+        # The area that the project gets, and the one that it has.
+        (
+            {"project_areas": _areas_of("beta", "work")},
+            {"areas": ["personal", "work"], "projects": ["beta"]},
+        ),
+    ],
+)
+def test_an_import_locks_what_its_accounts_and_areas_depend_on(
+    edits: Mapping[str, Edit],
+    expected: Mapping[str, object],
+    pair: Any,
+    tmp_path: Path,
+) -> None:
+    bundle, signer, target = _merge_bundle(pair, tmp_path, edits)
+    _grants, targets = _grants_and_locks(target, bundle, signer)
+
+    def names(table: str, ids: tuple[str, ...], column: str = "slug") -> list[str]:
+        with connect(target.owner) as connection:
+            rows = run_sql(
+                connection,
+                f"SELECT {column} FROM {table} WHERE id = ANY(%s) ORDER BY {column}",
+                (list(ids),),
+            ).fetchall()
+        assert len(rows) == len(ids)
+        return [row[0] for row in rows]
+
+    assert {
+        "accounts": names("outside_accounts", targets.accounts),
+        "areas": names("data_areas", targets.areas),
+        "represented_users": names("users", targets.represented_users, "login"),
+        "integrations": names("integrations", targets.integrations),
+        "projects": names("projects", targets.projects),
+        "credentials": len(targets.credentials),
+    } == {
+        "accounts": [],
+        "areas": [],
+        "represented_users": [],
+        "integrations": [],
+        "projects": [],
+        "credentials": 0,
+        **expected,
+    }
+
+
 @pytest.mark.parametrize(
     ("statement", "waits"),
     [
@@ -521,13 +633,6 @@ def test_what_an_account_grant_shows_is_locked_until_the_commit(
     assert waiter.error is None
 
 
-def _new_credential_of_bob(rows: list[Any]) -> None:
-    rows[:] = [row for row in rows if row["slug"] == "login-client"]
-    rows[0].update(
-        id="cred-" + "n" * 24, slug="bobs-client", account="gh-bob", integration=None
-    )
-
-
 @pytest.mark.parametrize(
     "statement",
     [
@@ -550,16 +655,6 @@ def test_the_account_of_an_imported_credential_is_locked_until_the_commit(
     assert entry["target"]["account"]["slug"] == "gh-bob"
     assert waiter.blocked is True
     assert waiter.error is None
-
-
-def _new_account_of_bob(rows: list[Any]) -> None:
-    rows[:] = [row for row in rows if row["slug"] == "gh-bob"]
-    rows[0].update(id="acct-" + "n" * 24, slug="bobs-second")
-
-
-def _bound_to_the_new_account(rows: list[Any]) -> None:
-    _only_personal(rows)
-    rows[0]["account"] = "bobs-second"
 
 
 # The lock of a non-key update, which the foreign keys of the new account let through.

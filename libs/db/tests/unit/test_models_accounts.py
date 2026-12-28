@@ -571,9 +571,14 @@ def test_an_area_in_use_stays(
         assert error.sqlstate == "P0001"
         assert IN_USE in str(error)
     with connect(world.env) as connection:
-        # The area of another project, and a column outside the key, are free.
+        # The area of another project, a column outside the key, and a key that is
+        # written again with its own value are free.
         run_sql(connection, *_remove_area(world, world.other_project))
         run_sql(connection, "UPDATE project_areas SET updated_at = now()")
+        run_sql(
+            connection,
+            "UPDATE project_areas SET project_id = project_id, area_id = area_id",
+        )
         run_sql(connection, f"DELETE FROM {table} WHERE id = %s", (row,))
         run_sql(connection, *_remove_area(world))
     assert scalar(world.env, "SELECT count(*) FROM project_areas") == 0

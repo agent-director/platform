@@ -942,48 +942,39 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             if entity == "integrations":
                 other.name = default_binding_name(subject.slug)
             binding_rows.append(other)
+
+        def bind_tool(
+            integration: str, name: str | None = None, **columns: Any
+        ) -> None:
+            binding_rows.append(
+                binding_classes["integrations"](
+                    owner_id=owner,
+                    project_id=alpha,
+                    auto_created=False,
+                    name=name or default_binding_name(integrations[integration].slug),
+                    integration_id=integrations[integration].id,
+                    **columns,
+                )
+            )
+
         # A tool in the sandbox takes no account and no credential.
-        local = binding_classes["integrations"](
-            owner_id=owner,
-            project_id=alpha,
-            auto_created=False,
-        )
-        local.name = default_binding_name(integrations["local-stdio"].slug)
-        local.integration_id = integrations["local-stdio"].id
-        binding_rows.append(local)
+        bind_tool("local-stdio")
         # This binding uses the project credential of the same slug as the global one.
-        sheets = binding_classes["integrations"](
-            owner_id=owner,
-            project_id=alpha,
-            auto_created=False,
+        bind_tool(
+            "sheets-stdio",
+            account_id=accounts["sheets-robot"].id,
+            credential_id=credentials["project"].id,
         )
-        sheets.name = default_binding_name(integrations["sheets-stdio"].slug)
-        sheets.integration_id = integrations["sheets-stdio"].id
-        sheets.account_id = accounts["sheets-robot"].id
-        sheets.credential_id = credentials["project"].id
-        binding_rows.append(sheets)
         # One integration bound twice in a project, under two names.
-        tracker = binding_classes["integrations"](
-            owner_id=owner,
-            project_id=alpha,
-            auto_created=False,
+        bind_tool(
+            "gh-http",
+            "a-tracker",
+            access="change",
+            account_id=accounts["gh-bot"].id,
+            credential_id=credentials["global"].id,
         )
-        tracker.name = "a-tracker"
-        tracker.access = "change"
-        tracker.integration_id = integrations["gh-http"].id
-        tracker.account_id = accounts["gh-bot"].id
-        tracker.credential_id = credentials["global"].id
-        binding_rows.append(tracker)
         # A second account of that integration, of another area and not yet connected.
-        personal = binding_classes["integrations"](
-            owner_id=owner,
-            project_id=alpha,
-            auto_created=False,
-        )
-        personal.name = "gh-personal"
-        personal.integration_id = integrations["gh-http"].id
-        personal.account_id = accounts["gh-bob"].id
-        binding_rows.append(personal)
+        bind_tool("gh-http", "gh-personal", account_id=accounts["gh-bob"].id)
         add(binding_rows)
 
         profile = ProjectRiskProfile(
