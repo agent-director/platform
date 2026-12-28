@@ -31,7 +31,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `nx`: Nx build graph (`nx.json`, `project.json`), task orchestration
 - `dx`: Developer experience, Ripwire code intelligence, editor/MCP tooling
 - `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`, `git_remote`, `temporal_access`)
-- `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks
+- `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks, generated contract types (`tools/contracts-codegen`)
 - `sandbox-exec`: In-sandbox Robyn execution daemon (`apps/sandbox-exec`)
 - `contracts`: Shared Pydantic schemas (`libs/contracts`)
 - `db`: Database package (`libs/db`): models, migrations, backup, export and import, and the `db-migrator` image
@@ -73,11 +73,12 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 
 The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/core/`: Control-plane Python package (`agent-director-core`) containing `unified_api/`, `orchestrator/`, `director/`, `git_remote/`, `temporal_access/`, and co-located unit tests (`apps/core/tests/unit/`).
-- `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`).
+- `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`), and types generated from the API contracts (`apps/ui/src/contracts/`).
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `libs/db/`: Canonical PostgreSQL data model (`agent-director-db`): models, forward-only Alembic revisions, the migration runner, the pre-migration backup, the YAML export and import, and the `director-db` CLI. Unit tests (`libs/db/tests/unit/`) run against a PostgreSQL 18 server that `mise` installs, or on macOS against one in a Docker container. See [Database Migrations](#database-migrations) and [`libs/db/README.md`](libs/db/README.md).
 - `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
+- `tools/contracts-codegen/`: The TypeScript type generator with its own TypeScript 5, run by `make contracts-export`.
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
 
@@ -96,7 +97,7 @@ Use `mise exec --` (or `make` targets) so commands have the same selected tools,
 
 `prek.toml` configures 8 `pre-commit-hooks` (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`) and 15 `local` hooks (`actions-lock`, `ruff`, `ruff-format`, `biome`, `betterleaks`, `actionlint`, `hadolint`, `checkov`, `kube-linter`, `typecheck`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`) — 23 configured hooks total (21 on the default `pre-commit` stage and 2, `trivy-fs` and `trivy-ci-parity`, on the `pre-push`/`manual` stage) across parallel priority tiers (`0`: `trailing-whitespace`, `end-of-file-fixer`, `actions-lock`, `ruff`; `1`: `ruff-format`, `biome`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`, `actionlint`, `hadolint`, `typecheck`, `betterleaks`, `checkov`, `kube-linter`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`).
 
-Use `pnpm` from the repository root (`package.json`, `pnpm-workspace.yaml`, and `pnpm-lock.yaml`) for Nx orchestration and frontend dependencies.
+Use `pnpm` from the repository root (`package.json`, `pnpm-workspace.yaml`, and `pnpm-lock.yaml`) for Nx orchestration and the dependencies of the frontend and the type generator.
 
 ### Running Tests
 
@@ -452,7 +453,7 @@ Temporal workers are control-plane workloads, not the sandbox itself. Agent Subs
 The browser-facing API is described by the route manifest in `libs/contracts`, and the manifest comes before the handler. See [`libs/contracts/README.md`](libs/contracts/README.md#api-contracts) for the rules and [`docs/adr/007-contracts-first-api.md`](docs/adr/007-contracts-first-api.md) for the reasons.
 1. Define the request, query and response models in `libs/contracts/contracts/` and add a `Route` to `ROUTES` in `contracts/manifest.py` with `status="planned"`. The README lists the error statuses each kind of route must document.
 2. Add an example payload under `libs/contracts/openapi/examples/<domain>/` for each 2xx status that has a JSON body, and for an error whose text differs from the shared example in `examples/_errors/`. That file keeps the code of the shared example. An error with another code is a variant, `<operationId>.<status>.<variant>.json`. The export in the next step names any example that is missing.
-3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/`.
+3. Run `make contracts-export` and commit the changes under `libs/contracts/openapi/` and the generated files in `apps/ui/src/`, which [`apps/ui/README.md`](apps/ui/README.md#api-contracts) lists.
 4. Add an MSW handler in `apps/ui/src/mocks/`. Write its path as a double-quoted string literal, because `tests/unit/test_module_boundaries.py` finds handlers by reading the source.
 5. Implement the route in `apps/core` with the models from the manifest, then change the route's `status` to `"implemented"` and rerun `make contracts-export`.
 

@@ -455,6 +455,25 @@
         "https://deb.debian.org/debian-security?suite=trixie-security&components=main&binaryArch=amd64"
       ],
       "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": [
+        "openapi-typescript needs the compiler API of TypeScript 5. An update of either package changes the generated files, so the pull request also needs `make contracts-export`."
+      ],
+      "matchFileNames": [
+        "tools/contracts-codegen/package.json"
+      ],
+      "groupName": "contracts-codegen",
+      "automerge": false
+    },
+    {
+      "matchFileNames": [
+        "tools/contracts-codegen/package.json"
+      ],
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<6"
     }
   ],
   "customManagers": [

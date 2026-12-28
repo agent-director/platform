@@ -447,7 +447,7 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
 
 def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
     pnpm_ws = yaml.safe_load((ROOT / "pnpm-workspace.yaml").read_text())
-    assert pnpm_ws["packages"] == ["apps/ui"]
+    assert pnpm_ws["packages"] == ["apps/ui", "tools/contracts-codegen"]
     assert pnpm_ws["strictDepBuilds"] is True
     assert pnpm_ws["minimumReleaseAge"] == 2880
     assert pnpm_ws["allowBuilds"] == {"nx": False, "msw": False}
@@ -1097,9 +1097,9 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["ruff"]["entry"] == "mise exec -- ruff check --fix"
     assert hooks["ruff-format"]["priority"] == 1
     assert hooks["ruff-format"]["entry"] == "mise exec -- ruff format"
-    assert (
-        hooks["biome"]["entry"]
-        == "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src"
+    assert hooks["biome"]["entry"] == (
+        "mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src"
+        " apps/ui/scripts tools/contracts-codegen/generate.mjs"
     )
     assert hooks["biome"]["priority"] == 1
     assert hooks["actionlint"]["entry"] == "mise exec -- actionlint"
@@ -1157,8 +1157,15 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert biome_cfg["linter"]["rules"]["recommended"] is True
     assert biome_cfg["linter"]["rules"]["security"]["recommended"] is True
     ui_pkg = json.loads((ROOT / "apps/ui/package.json").read_text())
-    assert ui_pkg["scripts"]["lint"] == "biome check --config-path biome.json src"
-    assert ui_pkg["scripts"]["test"] == "node --test src/mocks/handlers.test.ts"
+    assert ui_pkg["scripts"]["lint"] == (
+        "biome check --config-path biome.json src scripts"
+        " ../../tools/contracts-codegen/generate.mjs"
+    )
+    assert ui_pkg["scripts"]["test"] == 'node --test "src/**/*.test.ts"'
+    # The first tsc run skips declaration files, so only this one checks api.d.ts.
+    assert ui_pkg["scripts"]["typecheck"].endswith(
+        " && tsc --ignoreConfig --noEmit --strict src/contracts/api.d.ts"
+    )
 
     project_paths = {
         "contracts": "libs/contracts/project.json",
@@ -1200,6 +1207,17 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.schemas/**/*",
     } <= set(charts_proj["targets"]["lint"]["inputs"])
 
+    # Without these inputs, a change of the type generator reuses cached results.
+    nx_inputs = json.loads((ROOT / "nx.json").read_text())["namedInputs"]
+    codegen = "{workspaceRoot}/tools/contracts-codegen"
+    assert f"{codegen}/**/*" in nx_inputs["nodeWorkspace"]
+    assert "nodeWorkspace" in ui_proj["targets"]["test"]["inputs"]
+    assert f"{codegen}/generate.mjs" in ui_proj["targets"]["lint"]["inputs"]
+    assert ui_pkg["scripts"]["contracts:types"] == "node scripts/generate-contracts.mjs"
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = makefile.partition("\ncontracts-export:\n")[2].partition("\n\n")[0]
+    assert "pnpm --filter platform-ui run contracts:types" in recipe
+
     repo_tests_proj = json.loads((ROOT / "tests/project.json").read_text())
     assert {
         "{workspaceRoot}/Makefile",
@@ -1219,6 +1237,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
+        "{workspaceRoot}/tools/contracts-codegen/**/*",
     } <= set(repo_tests_proj["targets"]["test"]["inputs"])
     assert (
         "{workspaceRoot}/.trivyignore.yaml"

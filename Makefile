@@ -129,9 +129,11 @@ replay-fixtures:
 	$(RUN) uv run --locked --no-sync python apps/core/tests/regenerate_replay_fixtures.py $(REPLAY_ARGS)
 
 .PHONY: contracts-export
-# Rewrites libs/contracts/openapi after a change to the route manifest or its models.
+# Rewrites libs/contracts/openapi and the UI's generated types after a change to the
+# route manifest, its models or the examples.
 contracts-export:
 	$(NX) run contracts:export-api
+	$(RUN) pnpm --filter platform-ui run contracts:types
 
 cluster-up:
 	./tools/scripts/deploy.sh cluster-up

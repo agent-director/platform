@@ -9,11 +9,12 @@ The API currently proxies model requests and manages its existing configuration 
 | Path | Responsibility |
 |---|---|
 | `apps/core/` | Control-plane Python package (`agent-director-core`): FastAPI `unified_api` (`unified_api.main:app`), Temporal `orchestrator` workflows/activities/worker, `director` CLI, `git_remote` (git connections kept away from private addresses), `temporal_access` (TLS settings for Temporal clients), and unit tests (`apps/core/tests/unit/`). |
-| `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, and MSW contract mocks & tests (`apps/ui/src/mocks/`). |
+| `apps/ui/` | Next.js 16 application (`platform-ui` in the root `pnpm` workspace), Biome (`lint/security`) configuration, MSW contract mocks & tests (`apps/ui/src/mocks/`), and types generated from the API contracts. See [apps/ui/README.md](apps/ui/README.md). |
 | `apps/sandbox-exec/` | Isolated Robyn (`robyn==0.88.0`) in-sandbox execution daemon (`agent-director-sandbox-exec`) with constant-time Bearer token authentication (`SANDBOX_AUTH_TOKEN`) and unit tests (`apps/sandbox-exec/tests/unit/`). |
 | `libs/contracts/` | Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`). |
 | `libs/db/` | Canonical PostgreSQL data model package (`agent-director-db`): the SQLAlchemy models, the forward-only Alembic chain and its advisory-lock runner, the pre-migration backup, the definitions and records export and import, and the `director-db` CLI; unit tests in `libs/db/tests/unit/` run against a PostgreSQL 18 server. See [libs/db/README.md](libs/db/README.md). |
 | `tools/scripts/` | Repository operational scripts, CRD/schema maintenance (`update-crds.py`), image discovery (`images.py`), the release CLI (`release.py`), container vulnerability scanning (`scan-images.sh`), the lists and the activity proof of the image policy (`image_policy.py`), and guarded local kind lifecycle (`deploy.sh`, `teardown.sh`, `test-integration.sh`) with a disposable tailnet for the ingress (`mock_tailnet.py`). |
+| `tools/contracts-codegen/` | The TypeScript type generator (`openapi-typescript`) with its own TypeScript 5, run by `make contracts-export`. |
 | `tools/toolkit-template/` | Copier template for toolkit repositories (see [Toolkit template](#toolkit-template)), its Nx `e2e` target and its negative definition samples. Not a workspace member. |
 | `charts/` | `charts/platform/` (application and backing-service chart with full and kind Temporal profiles), `charts/agent-substrate/` (Agent Substrate `v1.0.1` deployment with `objectstore-plugin` sidecar and connection contracts) and `charts/image-policy/` (the native admission policy that admits only approved images, see its [README](charts/image-policy/README.md)). |
 | `images/` | Multi-stage runtime Dockerfiles isolated per `uv`/`pnpm` workspace member or upstream project, and the Go suite for the ingress plugin (`images/caddy-tailscale/identitytest/`). |
@@ -23,7 +24,7 @@ See [architecture.md](architecture.md) for workspace boundaries, import enforcem
 
 ## Toolchain and dependencies
 
-`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 server and client binaries that the `libs/db` tests use via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`) and `apps/ui/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
+`mise.toml` and `mise.lock` select the toolchain (including `biome`, `go`, and `ripwire` via `github:redhat-et/ripwire`, and the PostgreSQL 18 server and client binaries that the `libs/db` tests use via `github:theseus-rs/postgresql-binaries`) and `.cache` environment paths (`NX_NO_CLOUD=true`, `NX_DAEMON=false`, `RIPWIRE_CACHE_DIR` writing to `.cache/ripwire/`). `uv` owns Python workspace resolution (`apps/core`, `apps/sandbox-exec`, `libs/contracts`, `libs/db`) in `pyproject.toml` and `uv.lock`; `pnpm` owns the root workspace (`package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`), `apps/ui/` and `tools/contracts-codegen/`; Nx (`nx.json` and 10 `project.json` descriptors) orchestrates polyglot task caching; and Ripwire provides AST code-intelligence mapping, quality-gate scoring, and test-impact analysis.
 
 From the checkout root:
 
@@ -56,7 +57,7 @@ mise exec -- uv run --locked director --help
 mise exec -- pnpm run typecheck
 mise exec -- pnpm run test
 mise exec -- pnpm run build
-mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src
+mise exec -- biome check --config-path apps/ui/biome.json apps/ui/src apps/ui/scripts tools/contracts-codegen/generate.mjs
 ```
 
 ## Local kind validation

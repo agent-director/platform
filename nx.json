@@ -19,6 +19,8 @@
       "{workspaceRoot}/libs/db/**/*"
     ],
     "nodeWorkspace": [
+      "{workspaceRoot}/apps/ui/scripts/**/*",
+      "{workspaceRoot}/tools/contracts-codegen/**/*",
       "{workspaceRoot}/package.json",
       "{workspaceRoot}/pnpm-workspace.yaml",
       "{workspaceRoot}/pnpm-lock.yaml",

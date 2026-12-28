@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { after, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { server } from "./server.ts";
 
 before(() => {
@@ -189,18 +187,4 @@ test("POST /v1/chat/completions supports SSE stream and JSON completion", async 
 		choices: Array<{ message: { content: string } }>;
 	};
 	assert.equal(jsonData.choices[0]?.message.content, "Mock response");
-});
-
-// The test script runs only this file. The page tests replace DOM globals and
-// fetch, so they get their own process.
-test("the page tests pass", () => {
-	const { NODE_TEST_CONTEXT: _, ...env } = process.env;
-	const page = fileURLToPath(new URL("../app/page.test.ts", import.meta.url));
-	const run = spawnSync(process.execPath, ["--test", page], {
-		encoding: "utf8",
-		env: env as NodeJS.ProcessEnv,
-		timeout: 60_000,
-	});
-	assert.equal(run.status, 0, `${run.error ?? ""}\n${run.stdout}${run.stderr}`);
-	assert.match(run.stdout, /pass [1-9]/);
 });

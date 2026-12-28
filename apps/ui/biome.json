@@ -2,7 +2,13 @@
   "$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
   "root": false,
   "files": {
-    "includes": ["**"]
+    "includes": [
+      "**",
+      "!**/src/contracts/api.d.ts",
+      "!**/src/contracts/index.ts",
+      "!**/src/contracts/routes.gen.ts",
+      "!**/src/mocks/examples.gen.ts"
+    ]
   },
   "formatter": {
     "enabled": true
