@@ -4,7 +4,7 @@
 images:
   - repository: cgr.dev/chainguard/minio-client
     version: "latest"
-    digest: sha256:42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86
+    digest: sha256:58b0008d2ad5b459cd384453030c8348b4002f592c3f85bb32e71f5e20b6538d
     scope: platform
     trust:
       exception:
