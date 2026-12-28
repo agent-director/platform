@@ -12,7 +12,7 @@ import threading
 import types
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,7 @@ from agent_director_db.backup_types import (
     BackupSetError,
     BackupTimeoutError,
     BackupVerificationError,
+    DumpBlockedError,
 )
 from agent_director_db.engine import create_sync
 
@@ -561,6 +562,44 @@ def test_both_databases_share_one_budget(
     assert _names(case.work) == set()
 
 
+def test_the_budget_covers_the_digests(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    real = backup.dump_database
+
+    def slow(*args: Any, **options: Any) -> None:
+        nonlocal now
+        real(*args, **options)
+        now += 100
+
+    monkeypatch.setattr(backup, "_monotonic", lambda: now)
+    monkeypatch.setattr(backup, "dump_database", slow)
+    with pytest.raises(BackupTimeoutError, match="before the table digests"):
+        case.dump(vikunja_credentials=None, dump_timeout_s=90)
+    assert _names(case.work) == set()
+
+
+def test_the_set_has_the_time_of_the_platform_snapshot(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    times = [_NOW + timedelta(seconds=second) for second in range(3)]
+    calls = iter(times)
+    real = backup.dump_database
+    blocked = [True]
+
+    def dump(*args: Any, **options: Any) -> None:
+        if blocked:
+            blocked.clear()
+            raise DumpBlockedError("another session waits")
+        real(*args, **options)
+
+    monkeypatch.setattr(backup, "dump_database", dump)
+    # The first is of an attempt that was given up, the last is Vikunja's.
+    assert case.dump(clock=lambda: next(calls)).taken_at == times[1]
+    assert next(calls, None) is None
+
+
 @pytest.mark.parametrize("server_lost", [False, True])
 def test_a_failing_pg_dump_exits_75_only_when_the_server_is_gone(
     case: _Case, monkeypatch: pytest.MonkeyPatch, server_lost: bool
@@ -734,6 +773,71 @@ def test_a_database_without_a_finished_schema_is_refused(
     assert _names(case.work) == set()
 
 
+@pytest.mark.parametrize("wrong", ["user", "database"])
+def test_a_refused_vikunja_login_exits_75_and_leaves_nothing(
+    case: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    wrong: str,
+) -> None:
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    database = case.vikunja.database
+    if wrong == "user":
+        (case.credentials / "username").write_text("nobody_here", encoding="utf-8")
+    else:
+        database = "no_such_database"
+    code = cli.main(
+        [
+            *("backup", "dump", "--work", str(case.work), "--installation", "home"),
+            *("--vikunja-credentials", str(case.credentials)),
+            *("--vikunja-database", database),
+        ]
+    )
+    printed = capfd.readouterr()
+    assert code == 75
+    assert "nobody_here" in printed.err or "no_such_database" in printed.err
+    assert SENTINEL not in printed.out + printed.err
+    assert _names(case.work) == set()
+
+
+def test_a_vikunja_login_without_rights_exits_1_and_leaves_nothing(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The Secret of another role is mounted: it can log in and may not read."""
+    login = case.vikunja.app["PGUSER"]
+    (case.credentials / "username").write_text(login, encoding="utf-8")
+    for name, value in case.environ.items():
+        monkeypatch.setenv(name, value)
+    code = cli.main(
+        [
+            *("backup", "dump", "--work", str(case.work), "--installation", "home"),
+            *("--vikunja-credentials", str(case.credentials)),
+            *("--vikunja-database", case.vikunja.database),
+        ]
+    )
+    printed = capfd.readouterr()
+    assert code == 1
+    assert "permission denied" in printed.err
+    assert SENTINEL not in printed.out + printed.err
+    assert _names(case.work) == set()
+
+
+@pytest.mark.parametrize("tool", ["pg_dump", "pg_restore"])
+def test_a_missing_tool_leaves_nothing(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    real = backup.resolve_tool
+
+    def resolve(name: str, path: str | None) -> str:
+        return real(name, "/nowhere" if name == tool else path)
+
+    monkeypatch.setattr(backup, "resolve_tool", resolve)
+    with pytest.raises(BackupPreflightError, match=f"{tool} was not found on PATH"):
+        case.dump()
+    assert _names(case.work) == set()
+
+
 def test_plain_files_of_a_killed_run_are_replaced(case: _Case) -> None:
     case.work.mkdir(mode=0o755)
     for name in _PLAIN:
@@ -778,7 +882,8 @@ def test_the_free_space_already_excludes_the_first_dump(
         # Exactly enough for the second database.
         free = scalar(case.vikunja.owner, backup._RELATION_BYTES)
 
-    def usage(_path: Path) -> types.SimpleNamespace:
+    def usage(path: Path) -> types.SimpleNamespace:
+        assert path == case.work
         return types.SimpleNamespace(free=free)
 
     monkeypatch.setattr(backup, "dump_database", dump)
@@ -819,14 +924,58 @@ def test_a_missing_or_malformed_release_is_refused(
     assert _names(tmp_path / "work") == set()
 
 
+def test_each_database_is_read_with_its_own_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The databases of the other tests share one owner, which would hide a mix-up."""
+    # As the kubelet mounts a Secret: links to a folder that it swaps at once.
+    (tmp_path / "..2026").mkdir()
+    (tmp_path / "..2026" / "username").write_bytes(b"vikunja")
+    (tmp_path / "..2026" / "password").write_text(f"{SENTINEL}\n", encoding="utf-8")
+    (tmp_path / "..data").symlink_to("..2026")
+    for name in ("username", "password"):
+        (tmp_path / name).symlink_to(f"..data/{name}")
+    platform = {
+        "PGHOST": "db.internal",
+        "PGSSLROOTCERT": "/etc/db-trust/ca.crt",
+        "PGUSER": "platform",
+        "PGPASSWORD": SENTINEL[::-1],
+        "PGDATABASE": "platform",
+        "PLATFORM_RELEASE": "1.2.3",
+    }
+    facts = backup_set.parse_facts(json.dumps(_facts()).encode())
+    used: list[Mapping[str, str]] = []
+
+    def dump(_self: object, source: Any) -> backup_set._Dumped:
+        used.append(source.environ)
+        return backup_set._Dumped(
+            facts.databases["platform"], backup_set._ServerFacts("1", 180007), _NOW
+        )
+
+    monkeypatch.setattr(backup_set._Dumper, "dump", dump)
+    backup_set.dump_set(
+        platform,
+        tmp_path / "work",
+        installation="home",
+        vikunja_credentials=tmp_path,
+        vikunja_database="tasks",
+        lock_timeout_s=1,
+    )
+    own = {"PGUSER": "vikunja", "PGPASSWORD": SENTINEL, "PGDATABASE": "tasks"}
+    assert used == [platform, {**platform, **own}]
+
+
+@pytest.mark.parametrize("file", ["username", "password"])
 @pytest.mark.parametrize("content", [None, b"", b"two\nlines", b"\xff", b"x" * 1025])
 def test_an_unusable_credential_file_is_named_and_not_shown(
-    tmp_path: Path, content: bytes | None
+    tmp_path: Path, file: str, content: bytes | None
 ) -> None:
-    (tmp_path / "username").write_bytes(b"vikunja")
+    for name in ("username", "password"):
+        (tmp_path / name).write_bytes(b"usable")
+    (tmp_path / file).unlink()
     if content is not None:
-        (tmp_path / "password").write_bytes(content)
-    with pytest.raises(BackupConfigError, match="password") as caught:
+        (tmp_path / file).write_bytes(content)
+    with pytest.raises(BackupConfigError, match=file) as caught:
         backup_set.dump_set(
             {"PLATFORM_RELEASE": "1.2.3"},
             tmp_path / "work",
@@ -1159,20 +1308,72 @@ def test_a_file_in_place_of_the_work_folder_is_refused_and_kept(
     assert _names(dumped.out) == set()
 
 
-def test_the_encrypted_files_must_fit(dumped: _Case) -> None:
-    limited = {**dumped.sealing(), "DB_BACKUP_SCRATCH_LIMIT_BYTES": "100"}
-    with pytest.raises(BackupPreflightError, match="more space"):
-        backup_set.seal_set(limited, dumped.work, dumped.out)
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("missing", [0, 1])
+def test_the_encrypted_files_must_fit(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, configured: bool, missing: int
+) -> None:
+    environ = dumped.sealing()
+    recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
+    needed = sum(
+        backup_crypto.max_cipher_bytes(
+            (dumped.work / f"{name}.dump").stat().st_size, recipients
+        )
+        for name in ("platform", "vikunja")
+    )
+
+    def usage(path: Path) -> types.SimpleNamespace:
+        assert path == dumped.out
+        return types.SimpleNamespace(free=needed - missing)
+
+    if configured:
+        environ["DB_BACKUP_SCRATCH_LIMIT_BYTES"] = str(needed - missing)
+    else:
+        monkeypatch.setattr(backup.shutil, "disk_usage", usage)
+    if missing:
+        with pytest.raises(BackupPreflightError, match="more space"):
+            backup_set.seal_set(environ, dumped.work, dumped.out)
+        assert _names(dumped.out) == set()
+    else:
+        backup_set.seal_set(environ, dumped.work, dumped.out)
+        assert _names(dumped.out) == _SEALED
     assert _names(dumped.work) == set()
 
 
-@pytest.mark.parametrize("parent", [False, True])
-def test_the_output_folder_must_not_hold_the_work_folder(
-    dumped: _Case, parent: bool
+@pytest.mark.parametrize("keep_plain", [False, True])
+def test_a_plain_dump_goes_as_soon_as_it_is_encrypted(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, keep_plain: bool
 ) -> None:
-    out = dumped.work.parent if parent else dumped.work
+    real = backup_crypto.encrypt_file
+    before: dict[str, set[str]] = {}
+
+    def encrypt(source: Path, *arguments: Any) -> str:
+        before[source.name] = _names(dumped.work)
+        return real(source, *arguments)
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    dumped.seal(keep_plain=keep_plain)
+    assert ("platform.dump" in before["vikunja.dump"]) is keep_plain
+    assert ("vikunja.dump" in before["set.json"]) is keep_plain
+
+
+def test_the_time_in_the_prefix_is_utc(dumped: _Case) -> None:
+    facts = {**_facts(), "taken_at": "2026-12-27T05:04:05+02:00"}
+    (dumped.work / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    assert "/20261227T030405Z-" in dumped.seal().prefix
+
+
+@pytest.mark.parametrize("how", ["the same", "its parent", "through a link"])
+def test_the_output_folder_must_not_hold_the_work_folder(
+    dumped: _Case, tmp_path_factory: pytest.TempPathFactory, how: str
+) -> None:
+    work = dumped.work
+    out = work if how == "the same" else work.parent
+    if how == "through a link":
+        work = tmp_path_factory.mktemp("elsewhere") / "link"
+        work.symlink_to(dumped.work)
     with pytest.raises(BackupSetError, match="must not hold the work folder"):
-        backup_set.seal_set(dumped.sealing(), dumped.work, out)
+        backup_set.seal_set(dumped.sealing(), work, out)
     assert _names(dumped.work) == set()
 
 

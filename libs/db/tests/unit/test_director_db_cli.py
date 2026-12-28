@@ -496,6 +496,16 @@ def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
     assert excinfo.value.code == 2
 
 
+def test_backup_dump_has_the_documented_defaults() -> None:
+    args = cli.build_parser().parse_args(
+        ["backup", "dump", "--work", "/w", "--installation", "home", "--no-vikunja"]
+    )
+    assert args.lock_timeout == 300
+    assert args.dump_timeout == 600
+    # The database that the platform chart creates for the task tracker.
+    assert args.vikunja_database == "vikunja"
+
+
 def test_backup_dump_with_an_unreachable_database_exits_75(
     fresh_db: DbEnv, tmp_path: Path
 ) -> None:

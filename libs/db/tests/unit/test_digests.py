@@ -249,8 +249,13 @@ def test_a_budget_spent_by_the_dump_stops_the_digests(fresh_db: DbEnv) -> None:
         _autocommit(fresh_db.owner) as connection,
         pytest.raises(BackupTimeoutError, match="spent"),
     ):
-        snapshot_digests(connection, lock_timeout_s=5, remaining=remaining)
-    assert steps == ["locking the tables", "the table digests"]
+        snapshot_digests(
+            connection,
+            lock_timeout_s=5,
+            during=lambda _snapshot: steps.append("dumped"),
+            remaining=remaining,
+        )
+    assert steps == ["locking the tables", "the dump", "dumped", "the table digests"]
 
 
 def test_the_server_probes_the_client_while_the_tables_are_locked(

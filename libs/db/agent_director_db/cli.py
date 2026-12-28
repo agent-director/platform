@@ -536,7 +536,7 @@ def _add_backup_parser(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="director-db", description="Agent Director database migrations."
+        prog="director-db", description="Agent Director database operations."
     )
     commands = parser.add_subparsers(dest="command", required=True)
 

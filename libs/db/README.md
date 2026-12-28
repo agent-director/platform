@@ -7,7 +7,7 @@
 - Depends on `agent-director-contracts` only among first-party packages (`implicitDependencies: ["contracts"]` in `project.json`).
 - Never imports `unified_api`, `orchestrator`, `director`, `git_remote`, `repo_scan`, `temporal_access`, or `sandbox_exec`. `libs/contracts` and `apps/sandbox-exec` never import `agent_director_db`. Ruff `TID251` and `tests/unit/test_module_boundaries.py` enforce both directions.
 - Base dependencies are what a runtime consumer needs (SQLAlchemy, Alembic, psycopg, Pydantic). Operational tooling lives in the `ops` extra, which the root workspace and CI install.
-- Besides the canonical data model, the package holds operations code for a backing service on the same cluster, the Vikunja task tracker (`agent_director_db/vikunja.py`, behind `director-db vikunja`). That code has no ORM models, and the tracker's database is separate from the `platform` database.
+- Besides the canonical data model, the package holds operations code for a backing service on the same cluster, the Vikunja task tracker (`agent_director_db/vikunja.py`, behind `director-db vikunja`; `director-db backup` dumps its database too). That code has no ORM models, and the tracker's database is separate from the `platform` database.
 - Supports Python 3.11 and later. Ids are TEXT `<prefix>-<cuid2>` values generated client-side by `agent_director_db.ids.make_id` (`cuid2==3.1.0`); the prefixes and the id pattern come from `contracts.uids`, and no column has a database default for an id.
 
 ## Layout
@@ -63,7 +63,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
-Exit codes: `0` success, `1` error, `2` invalid arguments (argparse), `75` (`EX_TEMPFAIL`) for anything a retry can clear: the database, a role or the migration lock did not become available within `--lock-timeout`, a lock timed out (a DDL statement's included), a deadlock was detected, or the database refused or dropped the connection (`LockTimeout`, `LockConflict` and `DatabaseUnavailable`, see "Import refusals"). This holds for every command; the `backup` commands also exit `130`, `129` or `143` when Ctrl-C, `SIGHUP` or `SIGTERM` stops them. A refused or broken connection carries no SQLSTATE, and neither does a wrong password, so a wrong password exits `75` too; the message carries the driver's reason. An error in a revision's own SQL exits `1`. The kubelet's initContainer backoff retries a `75`. `director db <args>` (the `director` CLI) exits `127` when `director-db` is not installed. The connection comes from the `PG*` variables only; the URL and the environment are never logged. Only `backup dump` needs a second login, Vikunja's, which it reads from files (`--vikunja-credentials`).
+Exit codes: `0` success, `1` error, `2` invalid arguments (argparse), `75` (`EX_TEMPFAIL`) for anything a retry can clear: the database, a role or the migration lock did not become available within `--lock-timeout`, a lock timed out (a DDL statement's included), a deadlock was detected, or the database refused or dropped the connection (`LockTimeout`, `LockConflict` and `DatabaseUnavailable`, see "Import refusals"). This holds for every command; the `backup` commands also exit `130`, `129` or `143` when Ctrl-C, `SIGHUP` or `SIGTERM` stops them. A refused or broken connection carries no SQLSTATE, and neither does a wrong password or a database that does not exist, so both exit `75` too, although a retry does not help; the message carries the driver's reason. An error in a revision's own SQL exits `1`. The kubelet's initContainer backoff retries a `75`. `director db <args>` (the `director` CLI) exits `127` when `director-db` is not installed. The connection comes from the `PG*` variables only; the URL and the environment are never logged. Only `backup dump` needs a second login, Vikunja's, which it reads from files (`--vikunja-credentials`).
 
 The `db-migrator` image has no console scripts. It ships `/usr/local/bin/director-db`, a wrapper that runs `python -P -m agent_director_db.cli`, so the commands in this file run in the image as written. Use `director-db` rather than `python -m agent_director_db.cli`: `-P` keeps the working directory off `sys.path`, so a bundle directory cannot shadow a module, and `PYTHONPATH=/app` names the source packages.
 
@@ -229,7 +229,7 @@ Export, import, a purge, a restore and a backup set run from a one-off pod built
 |---|---|---|
 | Export and import (the application role, `database.appUser`) | `platform-app.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
 | Purge, restore and `backup dump` (the owner) | `platform.<release>-db.credentials.postgresql.acid.zalan.do` | `platform` |
-| Restoring the Vikunja database (its owner, `vikunja`) | `vikunja.<release>-db.credentials.postgresql.acid.zalan.do` | `vikunja` |
+| Restoring the Vikunja database, and the second login of `backup dump`, mounted as files (its owner, `vikunja`) | `vikunja.<release>-db.credentials.postgresql.acid.zalan.do` | `vikunja` (for `backup dump` it stays `platform`) |
 | Dropping and creating the database (the cluster superuser) | `postgres.<release>-db.credentials.postgresql.acid.zalan.do` (the operator's own `postgres` user; confirm with `kubectl get secret -n <ns>`) | `postgres` |
 
 The Secret name is `<role>.<release>-db.credentials.postgresql.acid.zalan.do` with underscores in the role name written as hyphens. Put `username` in `PGUSER` and `password` in `PGPASSWORD` with `secretKeyRef`, never in the manifest. The pod needs the release instance label, because the RustFS NetworkPolicy admits only pods of the release.
@@ -336,7 +336,7 @@ Before pending revisions touch a managed schema, `upgrade` takes a verified dump
 |---|---|
 | `DB_BACKUP_S3_ENDPOINT` | `https://` endpoint of the object store, with no credentials, path, query or fragment |
 | `AWS_CA_BUNDLE` | Absolute path of the mounted trust bundle; the client always verifies TLS against it |
-| `DB_BACKUP_AGE_RECIPIENTS` | Comma- or newline-separated `age1…` X25519 recipients; at least one, and keep at least two (operator and recovery) |
+| `DB_BACKUP_AGE_RECIPIENTS` | Comma- or newline-separated `age1…` X25519 recipients; at least one, and keep at least two (operator and recovery). `director-db backup seal` refuses fewer than two |
 | `DB_BACKUP_BUCKET` | S3 bucket name (3 to 63 characters) |
 | `DB_BACKUP_SCRATCH_DIR` | Absolute, existing, writable directory (the pod's `emptyDir`) |
 | `DB_BACKUP_SCRATCH_LIMIT_BYTES` | Optional. The scratch volume's size limit in bytes, a positive integer; the chart sets it from `dbMigrator.scratchSizeLimit`. Without it the free space of the scratch directory is the limit |
@@ -434,9 +434,9 @@ To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE 
 
 ## Backup sets
 
-`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule, uploads their output or restores a set yet.
+`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule, uploads their output or restores a set yet; "Restoring a set by hand" below says how to do that.
 
-The work is split into two commands so that no process holds both a database login and what comes after it. They can run in two containers that share the work folder.
+The work is split into two commands so that no process needs both a database login and what comes after it. In two containers that share the work folder, only the one of `dump` gets a login. In the one-off pod of "Running commands in the cluster", `seal` inherits the login of the pod and does not use it.
 
 ```sh
 director-db backup dump --work DIR --installation NAME (--vikunja-credentials DIR | --no-vikunja)
@@ -478,6 +478,8 @@ A row written meanwhile is in neither the dump nor the digest, so a database res
 `taken_at` in all JSON files is when the snapshot of the platform database was taken; Vikunja's follows seconds later. All three have `version: 1`, and `backup_set.parse_facts`, `parse_set` and `parse_upload` refuse an unknown field or version.
 
 Other exit codes are those of "Migrations and the `director-db` CLI". An error that only `pg_dump` meets, such as a refused connection, exits `1`.
+
+**Restoring a set by hand.** Decrypt the files on your workstation, each into a file and never into a pipe: `age -d -i key.txt -o set.json set.json.age`, and the dumps in the same way. For each database, `set.json` holds `cipher_sha256` and `plain_sha256`: compare them with the dump before and after decryption, and stop if one differs. Then restore `platform.dump` as in "Restore (the only rollback)" from step 3 on, and `vikunja.dump` as in [the chart README](../../charts/platform/README.md#restoring-the-task-tracker-database) from step 3 on. Run the platform release that `set.json` names, or a newer one. Everything written after `taken_at` is lost.
 
 ## Identity schema
 
@@ -691,7 +693,7 @@ The baseline's OpenAPPA section stores the inputs of the effective-policy compil
 
 `director-db export`, `pack` and `import` move the catalogue between two databases at the same schema head. Every module is in `agent_director_db/yamlio/`; none is imported by `director-db --help` or by the base modules, and the engine needs the `ops` extra (`ruamel.yaml==0.19.1`, `cryptography`). The pin matters: the emitter's output is the file format, so a ruamel upgrade must keep the byte-identity tests green.
 
-**Not a backup.** A definitions-only bundle is a format for sharing, diffing and seeding, not a disaster-recovery backup. Importing it generates new ids for every definition except credentials, so a surviving record that points at an old id would dangle. Recover from the pre-migration dump (see "Restore"), or from a `--include-records` bundle imported into an empty database at the exact schema it was exported at (see "Exact release"). For a large database `pg_dump` is the disaster-recovery route.
+**Not a backup.** A definitions-only bundle is a format for sharing, diffing and seeding, not a disaster-recovery backup. Importing it generates new ids for every definition except credentials, so a surviving record that points at an old id would dangle. Recover from the pre-migration dump (see "Restore"), from a backup set (see "Backup sets"), or from a `--include-records` bundle imported into an empty database at the exact schema it was exported at (see "Exact release"). For a large database `pg_dump` is the disaster-recovery route.
 
 **Bundle.** A directory (or a deterministic `.tar.gz`) with `manifest.yaml`, `manifest.yaml.sig` and one `<kind>.yaml` per registered kind (users, identities, projects, members, repo bindings, integrations, credentials, the catalogue definitions with their nested rows, OpenAPPA, risk profiles and the nine binding kinds). The manifest names the format version, the schema revision, the scope, the narrowing options and the SHA-256 of every file; the signature covers the manifest bytes only. Ids are written for credentials only (their rows are referenced by id in grants); every other row is identified by its natural key, and references are written as logins and slugs.
 
