@@ -117,7 +117,8 @@ _ENV_EXAMPLE = re.compile(r"example|sample|template|dist")
 # Only at the root, and only with exactly these upper and lower case letters: by
 # default, these CI systems run no other file, and having CI lowers the floor.
 _CI_FILE = re.compile(
-    r"\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.yml|Jenkinsfile|\.tekton/.+\.ya?ml"
+    r"\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.yml|Jenkinsfile|\.tekton/.+\.ya?ml",
+    re.DOTALL,
 )
 
 # --- Rules on content ---------------------------------------------------------------
@@ -233,8 +234,8 @@ _NAME = re.compile(r"@?[A-Za-z0-9][\w./-]*")
 
 
 def _leading_name(text: str) -> Iterator[str]:
-    """Read ``name>=1``, ``name[extra]`` and npm's alias ``npm:name@1``."""
-    if match := _NAME.match(text.strip().removeprefix("npm:")):
+    """Read ``name>=1``, ``name[extra]`` and an alias such as ``npm:name@1``."""
+    if match := _NAME.match(re.sub(r"^(?:npm|workspace):", "", text.strip())):
         yield match[0]
 
 
@@ -315,22 +316,21 @@ def _from_requirements(text: str) -> Iterator[str]:
 def _from_go_mod(text: str) -> Iterator[str]:
     """Read the modules that are required, not those excluded or replaced."""
     block = ""
-    for line in text.splitlines():
+    for line in text.split("\n"):
         code, _, comment = line.partition("//")
         words = code.replace("(", " ( ").replace(")", " ) ").split()
         if words[:1] == [")"]:
             block = ""
         elif words[1:2] == ["("]:
-            block = words[0]
+            block = "" if words[2:3] == [")"] else words[0]
         else:
             if block:
                 words.insert(0, block)
-            # An indirect one is needed by a dependency, not by this repository.
-            if (
-                words[:1] == ["require"]
-                and len(words) > 2
-                and not comment.lstrip().startswith("indirect")
-            ):
+            # "// indirect" or "// indirect; more": needed by a dependency, not by this
+            # repository. Go takes any other comment for plain text.
+            note = comment.split()
+            indirect = note == ["indirect"] or (note[:1] == ["indirect;"] and note[1:])
+            if words[:1] == ["require"] and len(words) > 2 and not indirect:
                 yield words[1].strip('"`')
 
 

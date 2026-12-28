@@ -190,7 +190,10 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("schema.prisma", "", "db_migration"),
         ("a.graphql", "", "public_api_schema"),
         ("k/kustomization.yaml", "", "iac"),
+        ("k/kustomization.yml", "", "iac"),
         ("playbook-web.yml", "", "iac"),
+        ("playbook.yaml", "", "iac"),
+        ("playbooks/web", "", "iac"),
         ("ansible.cfg", "", "iac"),
         ("fly.toml", "", "public_ingress"),
         ("web/vercel.json", "", "public_ingress"),
@@ -206,6 +209,7 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         (".github/workflows/ci.yml", "", "ci_workflow"),
         (".gitlab-ci.yml", "", "ci_workflow"),
         ("Jenkinsfile", "", "ci_workflow"),
+        (".tekton/a\nb.yaml", "", "ci_workflow"),
         (".tekton/push/build.yaml", "", "ci_workflow"),
         ("images/a/Dockerfile.dev", "", "container_image"),
         ("Containerfile", "", "container_image"),
@@ -222,6 +226,8 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("src/authors/a.py", ""),
         (".env.example", ""),
         (".env.sample", ""),
+        (".env.template", ""),
+        (".env.dist", ""),
         (".envrc", ""),
         ("go.mod", "require (\n\tgolang.org/x/crypto v0.1.0 // indirect\n)"),
         ("go.mod", "require golang.org/x/crypto v0.1.0 // indirect; pinned"),
@@ -241,7 +247,7 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("k8s/a.yaml", 'tailscale.com/funnel: "false"'),
         (
             "db/a.sql",
-            "create table a (session_number text, classname text, ibanez text)",
+            "create table a (session_number text, classname text, ibanez text, guitarIbanez text)",
         ),
         ("pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages: {}"),
         ("sub/.github/workflows/ci.yml", ""),
@@ -252,6 +258,7 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("JENKINSFILE", ""),
         ("migrations", ""),
         ("package.json", '{"name": "stripe-fan", "description": "passport"}'),
+        ("package.json", '\ufeff{"name": "stripe-fan"}'),
         ("pyproject.toml", '[project]\nname = "cryptography-notes"'),
         ("requirements.txt", "# stripe\n-r stripe.txt\n"),
         ("pyproject.toml", '[project.optional-dependencies]\nstripe = ["requests"]'),
@@ -315,6 +322,10 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
         ("package.json", '\ufeff{"dependencies": {"passport": "1"}}', "auth"),
         ("go.mod", "require (\n\tgolang.org/x/oauth2 v0.1.0\n)", "auth"),
         ("go.mod", "require(\ngolang.org/x/oauth2 v0.1.0 // pinned\n)", "auth"),
+        ("go.mod", "require golang.org/x/oauth2 v0.1.0 // indirectly used", "auth"),
+        ("go.mod", "require golang.org/x/oauth2 v0.1.0 // indirect use", "auth"),
+        ("go.mod", "exclude ()\nrequire golang.org/x/oauth2 v0.1.0", "auth"),
+        ("package.json", '{"dependencies": {"p": "workspace:stripe@*"}}', "payment"),
         (
             "go.mod",
             "exclude (\na.test/b v0.1.0\n)\nrequire golang.org/x/oauth2 v0.1.0",
@@ -430,6 +441,25 @@ def test_ci_maturity() -> None:
 def test_every_security_check_counts(check: str) -> None:
     facts = scan(FakeTree({".gitlab-ci.yml": f"script: {check} ."})).facts
     assert facts["ci_maturity"] == "gated"
+
+
+@pytest.mark.parametrize(
+    ("surface", "names"),
+    [
+        (
+            "auth",
+            "authlib oauthlib passlib pyjwt python-jose jsonwebtoken next-auth passport",
+        ),
+        (
+            "crypto_or_secrets",
+            "cryptography hvac pycryptodome pynacl crypto-js node-forge tweetnacl ring",
+        ),
+        ("payment", "stripe braintree adyen paypal paddle"),
+    ],
+)
+def test_every_dependency_counts(surface: str, names: str) -> None:
+    for name in names.split():
+        assert surfaces({"requirements.txt": name}) == [surface], name
 
 
 @pytest.mark.parametrize(
@@ -790,14 +820,26 @@ def test_every_way_to_read_a_repository_finds_the_same(tmp_path: Path) -> None:
 
 
 def test_a_large_file_ends_in_the_same_result(tmp_path: Path) -> None:
-    big = b"kind: Ingress\n" + b" " * rules.MAX_FILE_BYTES
+    big = b" " * rules.MAX_FILE_BYTES + b"\nkind: Ingress\n"
     files = {"a.yaml": big, "b.sql": "ssn", "c.yaml": big, "d/fly.toml": ""}
     root = write(tmp_path / "r", files)
     walked = scan(DirectoryTree(root))
     commit(root)
     assert walked == scan(DirectoryTree(root)) == scan(BareRepoTree(root / ".git"))
     assert_incomplete(walked, ScanGap.FILE_TOO_LARGE)
-    assert "personal_data" in walked.facts["detected_surfaces"]
+    # From b.sql and d/fly.toml, not from what lies behind the limit.
+    assert walked.facts["detected_surfaces"] == ["personal_data", "public_ingress"]
+
+
+def test_a_reader_stops_at_the_limit(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"a": "0123456789"})
+    commit(root)
+    deadline = time.monotonic() + 10
+    for source in (DirectoryTree(root), BareRepoTree(root / ".git")):
+        (entry,) = source.entries(deadline)
+        with source.reader(deadline) as read:
+            assert read(entry, 4) == (b"0123", False)
+            assert read(entry, 10) == (b"0123456789", True)
 
 
 def test_a_file_of_the_largest_size_is_read_whole(tmp_path: Path) -> None:
@@ -1159,6 +1201,10 @@ def test_what_cannot_be_scanned_is_an_error(
     (tmp_path / ".git").write_text("gitdir: /nonexistent")
     with pytest.raises(TreeError, match="cannot read this checkout"):
         DirectoryTree(tmp_path)
+    # A checkout can hold a program of that name.
+    (tmp_path / "git").write_text("#!/bin/sh\n")
+    (tmp_path / "git").chmod(0o755)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", ".")
     with pytest.raises(TreeError, match="not on the PATH"):
         BareRepoTree(tmp_path)
