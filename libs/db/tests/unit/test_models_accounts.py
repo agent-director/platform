@@ -719,9 +719,14 @@ def test_what_the_account_trigger_read_stays_until_the_binding_is_stored(
             """,
         )
 
+    failures: list[psycopg.Error] = []
+
     def bind() -> None:
-        with connect(migrated_db.app) as binder:
-            _bind(world, credential_id=credential)(Builder(binder, world.owner))
+        try:
+            with connect(migrated_db.app) as binder:
+                _bind(world, credential_id=credential)(Builder(binder, world.owner))
+        except psycopg.Error as error:
+            failures.append(error)
 
     thread = threading.Thread(target=bind)
     with connect(migrated_db.owner) as gate, connect(migrated_db.app) as thief:
@@ -736,6 +741,7 @@ def test_what_the_account_trigger_read_stays_until_the_binding_is_stored(
             run_sql(gate, f"SELECT pg_advisory_unlock({pause})")
             thread.join(timeout=30)
     assert not thread.is_alive()
+    assert failures == []
     assert scalar(world.env, "SELECT count(*) FROM project_integration_bindings") == 1
 
 

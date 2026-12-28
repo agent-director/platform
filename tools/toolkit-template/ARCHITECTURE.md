@@ -9,7 +9,7 @@ A toolkit is one Git repository that builds up to three artifacts (a toolkit may
 | Artifact | Built from | How the platform uses it |
 |----------|------------|--------------------------|
 | Definitions | YAML files in `definitions/` | Ingested into the catalogue: integrations, logical models, instruction profiles, variants, agents, blocks and workflows |
-| MCP server image | `src/<module>/mcp/`, `images/mcp/Dockerfile` | Started inside a sandbox and spoken to over stdio, as declared by an `integration` definition |
+| MCP server image | `src/<module>/mcp/`, `images/mcp/Dockerfile` | Started where the `kind` of its `integration` definition says, inside a sandbox (`sandbox_mcp`) or on the platform (`platform_mcp`), and spoken to over stdio |
 | Nexus worker image | `src/<module>/nexus/`, `images/nexus/Dockerfile` | Run as a Temporal worker that serves a Nexus service to platform workflows |
 
 The generated repository tests all three without a platform: the Nexus service runs against Temporal's test environment, a recorded workflow history guards workflow determinism, and the MCP server is exercised through an in-memory FastMCP client. An optional `make test-e2e` runs the worker on a local kind cluster with the platform deployed.

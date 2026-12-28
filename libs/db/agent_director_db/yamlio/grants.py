@@ -34,6 +34,7 @@ from agent_director_db.yamlio.snapshot import Snapshot
 
 __all__ = [
     "ENTRY_KEYS",
+    "DefinitionLocks",
     "LockTargets",
     "RoleGrantEntry",
     "audit_view",

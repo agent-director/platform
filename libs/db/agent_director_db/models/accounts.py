@@ -64,8 +64,9 @@ class OutsideAccount(
 ):
     """An account in an outside service: a person's, a bot's or a service account.
 
-    Only ``slug`` and ``name`` can change. An account that moves to another area is
-    a new account, so data that was read with the old one keeps its label.
+    Of its own columns only ``slug`` and ``name`` can change. An account that moves to
+    another area is a new account, so data that was read with the old one keeps its
+    label.
     """
 
     __tablename__ = "outside_accounts"

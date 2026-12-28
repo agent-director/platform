@@ -161,7 +161,7 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
         assert not list(bundle.glob(f"{kind.name}.*"))
 
 
-# It looks like a generated key, which only the write path refuses.
+# It looks like a generated key, which the database holds no CHECK against.
 KEY_SLUG = "sk-" + "a1b2c3d4e5f6" * 3
 
 
