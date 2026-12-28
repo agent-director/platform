@@ -1317,8 +1317,9 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
     each ``FOR KEY SHARE``. That is enough, because no compared column changes once
     it is set, and it must not be stronger: the single-override trigger locks an
     integration ``FOR NO KEY UPDATE`` afterwards, so two binders that both held a
-    ``FOR SHARE`` lock would wait for each other. A row that does not exist raises
-    ``23503`` here, because the foreign keys are checked at the end of the statement.
+    ``FOR SHARE`` lock would wait for each other. A credential, account or integration
+    that does not exist raises ``23503`` here, because the foreign keys are checked at
+    the end of the statement. A project without the area breaks a rule (``P0001``).
     """
     function = _create_trigger_function(
         op,

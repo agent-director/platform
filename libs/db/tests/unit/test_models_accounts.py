@@ -292,6 +292,22 @@ def test_a_provider_is_set_once(world: World) -> None:
         assert "immutable column of integrations" in str(error)
 
 
+def test_a_bound_tool_can_get_a_provider_and_then_an_account(world: World) -> None:
+    tool = _stored(world, lambda b: b.integration())
+    binding = _stored(world, _bind(world, integration=tool, account_id=None))
+    with connect(world.env) as connection:
+        run_sql(
+            connection,
+            "UPDATE integrations SET provider = %s WHERE id = %s",
+            (PROVIDER, tool),
+        )
+        run_sql(
+            connection,
+            "UPDATE project_integration_bindings SET account_id = %s WHERE id = %s",
+            (world.account, binding),
+        )
+
+
 # --- What a binding may name -------------------------------------------------------------
 
 

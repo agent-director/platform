@@ -745,6 +745,8 @@ def test_the_purge_removes_every_project_row_and_nothing_else(
         table: scalar(world.env, f"SELECT count(*) FROM {table}")
         for table in (
             "users",
+            "data_areas",
+            "outside_accounts",
             "integrations",
             "logical_models",
             "model_deployments",

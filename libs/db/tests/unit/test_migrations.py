@@ -883,10 +883,14 @@ def test_the_worker_role_lists_what_it_reads_and_what_it_writes() -> None:
         "tasks",
         "project_workflow_bindings",
     } <= reads
-    # Nothing on the tables that hold identities, credentials, deployments and records.
+    # Nothing on the tables that hold identities, accounts, areas, credentials,
+    # deployments and records.
     assert not {
         "users",
         "user_identities",
+        "data_areas",
+        "outside_accounts",
+        "project_areas",
         "credentials",
         "model_deployments",
         "audit_events",

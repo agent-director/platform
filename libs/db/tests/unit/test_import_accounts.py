@@ -28,6 +28,7 @@ from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio import import_ as importer
 from agent_director_db.yamlio.grants import audit_view, role_grants_sha256
 from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
+from agent_director_db.yamlio.registry import DEFINITION_KINDS
 from contracts.admin_jobs import RoleGrant
 
 ACTOR = "tests@host"
@@ -444,6 +445,15 @@ def test_the_audit_row_keeps_only_the_id_of_an_account(
     assert binding["target"]["account"] == {"id": _account_id(target, "gh-bob")}
     assert mixed["target"] == {"areas_total": 2}
     assert mixed["project_slug"] == "alpha"
+    # The entries of the scope ``credential``: a credential itself, and its uses.
+    credentials = [
+        entry
+        for entry in details["role_grants"]
+        if entry["scope"] == "credential" and "account" in (entry["target"] or {})
+    ]
+    assert {entry["used_by"] is None for entry in credentials} == {True, False}
+    for entry in credentials:
+        assert entry["target"]["account"].keys() == {"id"}
 
 
 # --- A project export ---------------------------------------------------------------------
@@ -462,13 +472,33 @@ def test_a_project_export_holds_its_areas_and_only_their_accounts(
             " area_id) VALUES (%s, %s, 'unused', 'Unused', 'github', 'bot', %s)",
             (make_id("acct"), info.users["alice"], info.areas["work"]),
         )
+        # Only a credential of alpha names this one; no tool is bound to it yet.
+        waiting = make_id("acct")
+        run_sql(
+            connection,
+            "INSERT INTO outside_accounts (id, owner_id, slug, name, provider, kind,"
+            " area_id) VALUES (%s, %s, 'waiting', 'Waiting', 'github', 'bot', %s)",
+            (waiting, info.users["alice"], info.areas["work"]),
+        )
+        run_sql(
+            connection,
+            "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
+            " credential_type, account_id)"
+            " VALUES (%s, %s, 'waiting', 'project', %s, 'generic', %s)",
+            (make_id("cred"), info.users["alice"], info.projects["alpha"], waiting),
+        )
         # Bob is a member of alpha; the user an account represents need not be one.
         run_sql(connection, "DELETE FROM project_members")
     signer = Signer(tmp_path)
 
     alpha = export_signed(app_engine(source), signer, tmp_path / "a", project="alpha")
     assert _slugs(alpha, "data_areas") == ["personal", "work"]
-    assert _slugs(alpha, "outside_accounts") == ["gh-bob", "gh-bot", "sheets-robot"]
+    assert _slugs(alpha, "outside_accounts") == [
+        "gh-bob",
+        "gh-bot",
+        "sheets-robot",
+        "waiting",
+    ]
     assert sorted(row["login"] for row in _load(alpha, "users")) == [
         "alice",
         "bob",
@@ -481,6 +511,22 @@ def test_a_project_export_holds_its_areas_and_only_their_accounts(
     beta = export_signed(app_engine(source), signer, tmp_path / "b", project="beta")
     assert _slugs(beta, "data_areas") == ["personal"]
     assert _slugs(beta, "outside_accounts") == []
+
+
+def test_only_three_kinds_of_a_bundle_name_an_account() -> None:
+    """The kinds that the README says to leave out, so that no reader learns of one."""
+    naming = {
+        kind.name
+        for kind in DEFINITION_KINDS
+        for part in (kind, *kind.children)
+        for column in part.cols
+        if column.target == "outside_accounts"
+    }
+    assert naming | {"outside_accounts"} == {
+        "outside_accounts",
+        "credentials",
+        "project_integration_bindings",
+    }
 
 
 # --- What an apply locks -------------------------------------------------------------------
@@ -632,52 +678,55 @@ def test_what_an_account_grant_shows_is_locked_until_the_commit(
     assert waiter.error is None
 
 
+_NEW_CREDENTIAL: Mapping[str, Edit] = {"credentials": _new_credential_of_bob}
+_NEW_ACCOUNT: Mapping[str, Edit] = {
+    "outside_accounts": _new_account_of_bob,
+    BINDINGS: _bound_to_the_new_account,
+}
+
+
 @pytest.mark.parametrize(
-    "statement",
+    ("edits", "account", "statement"),
     [
-        "SELECT 1 FROM outside_accounts WHERE slug = 'gh-bob' FOR NO KEY UPDATE",
-        "UPDATE data_areas SET slug = 'renamed' WHERE slug = 'personal'",
-        "UPDATE users SET login = 'renamed' WHERE login = 'bob'",
+        (
+            _NEW_CREDENTIAL,
+            "gh-bob",
+            "SELECT 1 FROM outside_accounts WHERE slug = 'gh-bob' FOR NO KEY UPDATE",
+        ),
+        (
+            _NEW_CREDENTIAL,
+            "gh-bob",
+            "UPDATE data_areas SET slug = 'renamed' WHERE slug = 'personal'",
+        ),
+        (
+            _NEW_CREDENTIAL,
+            "gh-bob",
+            "UPDATE users SET login = 'renamed' WHERE login = 'bob'",
+        ),
+        # The lock of a non-key update, which the foreign keys of a new account let
+        # through.
+        (
+            _NEW_ACCOUNT,
+            "bobs-second",
+            "SELECT 1 FROM data_areas WHERE slug = 'personal' FOR NO KEY UPDATE",
+        ),
+        (
+            _NEW_ACCOUNT,
+            "bobs-second",
+            "SELECT 1 FROM users WHERE login = 'bob' FOR NO KEY UPDATE",
+        ),
     ],
 )
-def test_the_account_of_an_imported_credential_is_locked_until_the_commit(
-    statement: str, pair: Any, tmp_path: Path
+def test_what_a_new_credential_or_account_depends_on_is_locked_until_the_commit(
+    edits: Mapping[str, Edit], account: str, statement: str, pair: Any, tmp_path: Path
 ) -> None:
-    bundle, signer, target = _merge_bundle(
-        pair, tmp_path, {"credentials": _new_credential_of_bob}
-    )
+    bundle, signer, target = _merge_bundle(pair, tmp_path, edits)
     waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
     report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
     waiter.join()
     (entry,) = report.role_grants
     assert entry["target"] is not None
-    assert entry["target"]["account"]["slug"] == "gh-bob"
-    assert waiter.blocked is True
-    assert waiter.error is None
-
-
-# The lock of a non-key update, which the foreign keys of the new account let through.
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "SELECT 1 FROM data_areas WHERE slug = 'personal' FOR NO KEY UPDATE",
-        "SELECT 1 FROM users WHERE login = 'bob' FOR NO KEY UPDATE",
-    ],
-)
-def test_the_area_and_user_of_a_new_account_are_locked_until_the_commit(
-    statement: str, pair: Any, tmp_path: Path
-) -> None:
-    bundle, signer, target = _merge_bundle(
-        pair,
-        tmp_path,
-        {"outside_accounts": _new_account_of_bob, BINDINGS: _bound_to_the_new_account},
-    )
-    waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
-    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
-    waiter.join()
-    (entry,) = report.role_grants
-    assert entry["target"] is not None
-    assert entry["target"]["account"]["slug"] == "bobs-second"
+    assert entry["target"]["account"]["slug"] == account
     assert waiter.blocked is True
     assert waiter.error is None
 

@@ -605,9 +605,16 @@ def test_the_slug_of_a_model_cannot_be_a_generated_key() -> None:
 
 
 def test_every_slug_and_node_key_carries_the_registry_built_rule() -> None:
-    columns = [(name, "slug") for name in (*CATALOGUE_DEFINITIONS, "credentials")]
+    tables = (
+        *CATALOGUE_DEFINITIONS,
+        "credentials",
+        "data_areas",
+        "outside_accounts",
+    )
+    columns = [(name, "slug") for name in tables]
     columns.append(("workflow_nodes", "node_key"))
     columns.append(("integrations", "provider"))
+    columns.append(("outside_accounts", "provider"))
     for name, column in columns:
         table = _meta(name)
         rules = {
