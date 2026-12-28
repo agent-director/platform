@@ -12,6 +12,7 @@ import pytest
 from director import main as cli
 from director.main import main
 from git_remote import EXTRA_BLOCKED_ENV, GitError, GitErrorReason, GitResult
+from repo_scan import RULES_VERSION
 
 
 def test_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
@@ -253,7 +254,7 @@ def test_cli_repo_scan_prints_json(
             "otel_maturity": "none",
         },
         "floor_tier": "T2",
-        "rules_version": 1,
+        "rules_version": RULES_VERSION,
         "incomplete": False,
         "gaps": [],
     }

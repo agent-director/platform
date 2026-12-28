@@ -44,6 +44,8 @@ SKIPPED_DIRECTORIES = frozenset(
 MIN_GIT_VERSION = (2, 45)
 
 _PROBE_S = 10
+# For an answer of git that is one line.
+_MAX_ANSWER_BYTES = 16 * 1024
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # What a listed item costs in memory beside its path, so that many short names count.
 _ITEM_BYTES = 100
@@ -58,7 +60,7 @@ _SETTINGS = (
     "fetch.bundleURI=",
     # A hint would count as an error.
     "advice.sparseIndexExpanded=false",
-    # Lets git stream a large file where it can, instead of loading it.
+    # Lets git stream a file that is larger than a scan reads, instead of loading it.
     "core.bigFileThreshold=256k",
 )
 
@@ -128,13 +130,14 @@ class BareRepoTree:
     """
 
     def __init__(self, git_dir: Path, commit: str = "HEAD") -> None:
-        self._git_dir = Path(os.path.abspath(git_dir))
+        # Not os.path.abspath(), which drops "link/.." without looking at the link.
+        self._git_dir = git_dir.absolute()
         _require_version(self._git_dir)
         wanted = ("rev-parse", "--verify", "--quiet", "--end-of-options")
         with _Git(
             self._git_dir, *wanted, f"{commit}^{{commit}}", deadline=_probe_deadline()
         ) as git:
-            object_id = git.stdout.read(MAX_PATH_BYTES).strip()
+            object_id = git.stdout.read(_MAX_ANSWER_BYTES).strip()
             if not git.succeeded() or not _OBJECT_ID.fullmatch(object_id):
                 raise TreeError("this is no git repository, or it has no such commit")
         self.commit = object_id.decode("ascii")
@@ -161,7 +164,7 @@ class DirectoryTree:
     """
 
     def __init__(self, path: Path) -> None:
-        self._root = Path(os.path.abspath(path))
+        self._root = path.absolute()
         if not os.path.isdir(self._root):
             raise TreeError("there is no such directory")
         self._git_dir = self._root / ".git"
@@ -171,7 +174,7 @@ class DirectoryTree:
             with _Git(
                 self._git_dir, "rev-parse", "--git-dir", deadline=_probe_deadline()
             ) as git:
-                git.stdout.read(MAX_PATH_BYTES)
+                git.stdout.read(_MAX_ANSWER_BYTES)
                 if not git.succeeded():
                     raise TreeError("git cannot read this checkout")
 
@@ -411,7 +414,7 @@ class _Batch:
             )
         git = self._git
         git.send(entry.object_id + b"\n")
-        header = git.stdout.readline(MAX_PATH_BYTES).split()
+        header = git.stdout.readline(_MAX_ANSWER_BYTES).split()
         if header == [entry.object_id, b"missing"]:
             raise TreeGap(ScanGap.UNREADABLE)
         if len(header) != 3 or header[1] != b"blob":
@@ -484,14 +487,20 @@ def _probe_deadline() -> float:
 def _require_version(git_dir: Path) -> None:
     """Refuse a git that is too old to know every setting it gets."""
     with _Git(git_dir, "version", deadline=_probe_deadline()) as git:
-        match = re.match(rb"git version (\d+)\.(\d+)", git.stdout.read(MAX_PATH_BYTES))
+        match = re.match(
+            rb"git version (\d+)\.(\d+)", git.stdout.read(_MAX_ANSWER_BYTES)
+        )
         if match is None or (int(match[1]), int(match[2])) < MIN_GIT_VERSION:
             wanted = ".".join(str(part) for part in MIN_GIT_VERSION)
             raise TreeError(f"git {wanted} or later is required")
 
 
 def _find_git() -> tuple[str, str]:
-    """Return the path of git and the PATH it gets, without relative entries."""
+    """Return the path of git and the PATH it gets, without relative entries.
+
+    ``git_remote`` has the same rule. The two packages share no code on purpose: each
+    can be changed for its own threat without loosening the other.
+    """
     entries = (os.environ.get("PATH") or os.defpath).split(os.pathsep)
     search_path = os.pathsep.join(entry for entry in entries if os.path.isabs(entry))
     git = shutil.which("git", path=search_path) if search_path else None

@@ -1,6 +1,6 @@
+import codecs
 import errno
 import os
-import resource
 import subprocess
 import sys
 import time
@@ -83,8 +83,10 @@ class FakeTree:
         self,
         files: Mapping[str, str | bytes],
         on_read: Callable[[], None] = lambda: None,
+        kind: EntryKind = EntryKind.FILE,
     ) -> None:
         self.on_read = on_read
+        self.kind = kind
         self.files = {
             name: content.encode() if isinstance(content, str) else content
             for name, content in files.items()
@@ -94,7 +96,7 @@ class FakeTree:
     def entries(self, deadline: float) -> Generator[Entry]:
         del deadline
         for name in self.files:
-            yield Entry(name, EntryKind.FILE)
+            yield Entry(name, self.kind)
 
     def reader(self, deadline: float) -> AbstractContextManager[tree.Reader]:
         del deadline
@@ -142,6 +144,8 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", '{"a": "#", "kind": "Ingress"}', "public_ingress"),
         ("k8s/a.yaml", "{url: http://h/#a, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "kind: Ingress # c", "public_ingress"),
+        ("k8s/a.yaml", "# c\rkind: Ingress\r", "public_ingress"),
+        ("k8s/a.yaml", "# c\u2028kind: Ingress", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
         (
@@ -230,6 +234,8 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages: {}"),
         ("sub/.github/workflows/ci.yml", ""),
         ("sub/.gitlab-ci.yml", ""),
+        (".GitHub/Workflows/ci.yml", ""),
+        ("JENKINSFILE", ""),
         ("migrations", ""),
         ("package.json", '{"name": "stripe-fan", "description": "passport"}'),
         ("pyproject.toml", '[project]\nname = "cryptography-notes"'),
@@ -280,6 +286,7 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
         ("go.mod", "require (\n\tgolang.org/x/oauth2 v0.1.0\n)", "auth"),
         ("go.mod", "require github.com/golang-jwt/jwt/v5 v5.0.0", "auth"),
         ("go.mod", "require github.com/stripe/stripe-go/v80 v80.0.0", "payment"),
+        ("go.mod", 'require "golang.org/x/oauth2" v0.1.0', "auth"),
         ("Cargo.toml", '[dependencies]\nring = "1"', "crypto_or_secrets"),
         (
             "Cargo.toml",
@@ -299,6 +306,23 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
 )
 def test_a_dependency_shows_its_surface(path: str, content: str, surface: str) -> None:
     assert surface in surfaces({path: content})
+
+
+@pytest.mark.parametrize("kind", [EntryKind.LINK, EntryKind.SUBMODULE])
+def test_a_link_or_submodule_counts_as_a_folder_but_not_as_ci(kind: EntryKind) -> None:
+    def look(*paths: str) -> ScanResult:
+        files = FakeTree(dict.fromkeys(paths, "kind: Ingress"), kind=kind)
+        result = scan(files)
+        assert files.read == []
+        return result
+
+    assert look("db/migrations").facts["detected_surfaces"] == ["db_migration"]
+    assert look("ansible").facts["detected_surfaces"] == ["iac"]
+    for path in (".github/workflows/ci.yml", ".gitlab-ci.yml", "Jenkinsfile"):
+        result = look(path, "a.proto")
+        assert result.facts["ci_maturity"] == "none"
+        # With CI it would be T1.
+        assert result.floor_tier == "T2"
 
 
 def test_every_surface_can_be_found() -> None:
@@ -379,15 +403,18 @@ def test_invalid_text_does_not_hide_what_follows() -> None:
     assert surfaces({"a.yaml": b"\xff\x00\xc3\nkind: Ingress"}) == ["public_ingress"]
 
 
-@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
-def test_other_encodings_are_read(encoding: str) -> None:
-    text = "kind: Ingress".encode(encoding)
-    big_endian = b"".join(
-        text[i : i + 2][::-1] if encoding == "utf-16" else text[i : i + 4][::-1]
-        for i in range(0, len(text), 2 if encoding == "utf-16" else 4)
-    )
-    for data in (text, big_endian):
-        assert surfaces({"a.yaml": data}) == ["public_ingress"]
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+        (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (codecs.BOM_UTF32_BE, "utf-32-be"),
+    ],
+)
+def test_other_encodings_are_read(mark: bytes, encoding: str) -> None:
+    data = mark + "kind: Ingress".encode(encoding)
+    assert surfaces({"a.yaml": data}) == ["public_ingress"]
 
 
 @pytest.mark.parametrize(
@@ -428,15 +455,26 @@ def test_no_content_makes_a_rule_slow(text: str) -> None:
 
 
 def test_a_long_line_does_not_use_up_memory() -> None:
-    def peak() -> int:
-        used = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return used if sys.platform == "darwin" else used * 1024
+    """In a process of its own, whose peak no other test has raised."""
+    script = """
+import resource, sys
+from repo_scan import rules
 
-    before = peak()
-    for _ in range(20):
-        for name in ("a.yaml", ".gitlab-ci.yml", "a.sql", "requirements.txt"):
-            rules._check_content(name, "a" * rules.MAX_FILE_BYTES, rules._Findings())
-    assert peak() - before < 100 * 1024 * 1024
+def peak():
+    used = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return used if sys.platform == "darwin" else used * 1024
+
+before = peak()
+for line in ("a", "kind ", "a#"):
+    text = (line * rules.MAX_FILE_BYTES)[: rules.MAX_FILE_BYTES]
+    for name in ("a.yaml", ".gitlab-ci.yml", "a.sql", "requirements.txt") * 10:
+        rules._check_content(name, text, rules._Findings())
+print(peak() - before)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, check=True, text=True
+    )
+    assert int(result.stdout) < 100 * 1024 * 1024
 
 
 # --- Floor --------------------------------------------------------------------------
@@ -507,15 +545,25 @@ def test_a_large_file_that_no_rule_reads_does_not_matter() -> None:
     assert files.read == []
 
 
-def test_only_a_real_lock_file_may_be_large() -> None:
-    big = b" " * rules.MAX_FILE_BYTES
-    lock = FakeTree({"web/pnpm-lock.yaml": b"lockfileVersion: '9.0'\n" + big})
-    assert scan(lock).gaps == ()
-    hidden = scan(FakeTree({"web/pnpm-lock.yaml": b"kind: Ingress\n" + big}))
-    assert_incomplete(hidden, ScanGap.FILE_TOO_LARGE)
-    assert hidden.facts["detected_surfaces"] == ["public_ingress"]
-    other = FakeTree({"web/other.yaml": b"lockfileVersion: '9.0'\n" + big})
-    assert_incomplete(scan(other), ScanGap.FILE_TOO_LARGE)
+@pytest.mark.parametrize("path", ["pnpm-lock.yaml", "web/pnpm-lock.yaml"])
+def test_a_lock_file_may_be_larger_and_is_read_to_its_end(path: str) -> None:
+    def lock(size: int, end: bytes = b"") -> FakeTree:
+        start = b"lockfileVersion: '9.0'\n"
+        fill = b" " * (size - len(start) - len(end))
+        return FakeTree({path: start + fill + end})
+
+    assert scan(lock(rules.MAX_LOCK_FILE_BYTES)).gaps == ()
+    hidden = scan(lock(rules.MAX_LOCK_FILE_BYTES, b"\n---\nkind: Ingress"))
+    assert (hidden.floor_tier, hidden.gaps) == ("T2", ())
+    too_large = scan(lock(rules.MAX_LOCK_FILE_BYTES + 1))
+    assert_incomplete(too_large, ScanGap.FILE_TOO_LARGE)
+
+
+def test_several_gaps_have_a_fixed_order(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"a.yaml": " " * (rules.MAX_FILE_BYTES + 1)})
+    os.mkfifo(root / "b.yaml")
+    result = scan(DirectoryTree(root))
+    assert_incomplete(result, ScanGap.FILE_TOO_LARGE, ScanGap.UNREADABLE)
 
 
 def test_too_much_content(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -589,7 +637,7 @@ def test_listing_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert_incomplete(scan(bare), ScanGap.TOO_MANY_PATHS)
 
 
-def test_a_directory_of_directories_is_limited(
+def test_the_walk_checks_its_deadline_and_the_size_of_its_listing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(TreeGap) as error:
@@ -849,6 +897,16 @@ def test_a_missing_object_does_not_restart_git(
     assert started == ["ls-tree", "cat-file"]
 
 
+def test_an_index_that_git_refuses_is_a_gap(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"fly.toml": ""})
+    commit(root)
+    index = root / ".git/index"
+    whole = index.read_bytes()
+    for broken in (b"garbage" * 10, whole[:20]):
+        index.write_bytes(broken)
+        assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
+
+
 def test_a_checkout_without_an_index_is_not_empty(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"a": ""})
     commit(root)
@@ -897,8 +955,7 @@ def test_a_warning_of_git_is_no_gap(tmp_path: Path) -> None:
     warned = subprocess.run(
         ["git", "ls-files"], cwd=root, env=GIT_ENV, capture_output=True, check=True
     )
-    if not warned.stderr.startswith(b"warning: "):
-        pytest.skip("this git no longer warns about the setting")
+    assert warned.stderr.startswith(b"warning: "), "find another setting"
     result = scan(DirectoryTree(root))
     assert result.gaps == ()
     assert result.facts["detected_surfaces"] == ["auth", "public_ingress"]
@@ -911,8 +968,7 @@ def test_a_warning_cannot_pass_for_a_listed_file(tmp_path: Path) -> None:
     warned = subprocess.run(
         ["git", "ls-files"], cwd=root, env=GIT_ENV, capture_output=True, check=True
     )
-    if b"\n100644 a 0\ty" not in warned.stderr:
-        pytest.skip("this git no longer quotes the setting")
+    assert b"\n100644 a 0\ty" in warned.stderr, "find another setting"
     result = scan(DirectoryTree(root))
     assert_incomplete(result, ScanGap.UNREADABLE)
     assert result.facts["detected_surfaces"] == ["public_ingress"]
@@ -986,7 +1042,20 @@ def test_a_missing_file_is_a_gap_only_if_a_rule_reads_it(tmp_path: Path) -> None
     assert_incomplete(scan(DirectoryTree(root)), ScanGap.UNREADABLE)
 
 
-def test_no_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_dots_after_a_link_lead_where_the_system_says(
+    tmp_path: Path,
+) -> None:
+    real = write(tmp_path / "real", {"fly.toml": "", "sub/x": ""})
+    commit(real)
+    near = write(tmp_path / "near", {"a": ""})
+    (near / "link").symlink_to(real / "sub")
+    assert scan(DirectoryTree(near / "link/..")).floor_tier == "T2"
+    assert scan(BareRepoTree(near / "link/../.git")).floor_tier == "T2"
+
+
+def test_what_cannot_be_scanned_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with pytest.raises(TreeError, match="no such directory"):
         DirectoryTree(tmp_path / "missing")
     with pytest.raises(TreeError, match="no such commit"):
