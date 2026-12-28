@@ -314,6 +314,9 @@ temporal:
   enabled: true
   fullnameOverride: ""
   nameOverride: ""
+  tls:
+    # Raise it and deploy to replace the certificates that Temporal's servers show each other, and their CA.
+    revision: 1
   server:
     replicaCount: 1
     image:

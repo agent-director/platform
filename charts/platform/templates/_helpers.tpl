@@ -266,6 +266,52 @@ ignore-check.kube-linter.io/no-liveness-probe: "Schema/namespace setup use bound
   emptyDir:
     sizeLimit: 1Gi
 {{- end -}}
+{{/* The one name in the internal certificate. Temporal checks it instead of the pod IP that it dials. */}}
+{{- define "platform.temporalInternodeServerName" -}}temporal-internode{{- end -}}
+{{/*
+Name of the Secret with the internal certificate. It ends in a hash of the revision and the server name, so another revision
+is another Secret. A node can hand a new pod an outdated copy of an object that an older pod still uses, but not of one
+with a new name.
+*/}}
+{{- define "platform.temporalInternodeTLSSecret" -}}
+{{- $inputs := printf "%d %s" (int .Values.temporal.tls.revision) (include "platform.temporalInternodeServerName" .) -}}
+{{- printf "%s-internode-tls-%s" (include "platform.temporalFullname" .) (sha256sum $inputs | trunc 10) -}}
+{{- end -}}
+{{/* Where the servers mount the internal certificate; temporal-config.yaml names the files. */}}
+{{- define "platform.temporalInternodeTLSPath" -}}/etc/temporal/tls/internode{{- end -}}
+{{/*
+The certificate that Temporal's servers show each other, as server and as client, and the private CA that signed it: the
+values of the existing Secret, or new ones if there is none under this name or a key is missing. Resolved once per render
+and cached in the root context, because the Secret and the rollout checksum must see the same generated values. The CA's
+private key is dropped here, so a new certificate always comes with a new CA. It never uses the OpenShift service CA, which
+issues no client certificates and is trusted by the whole cluster. Returns JSON. Arg: root context.
+*/}}
+{{- define "platform.temporalInternodeTLS" -}}
+{{- if not (hasKey . "_platformTemporalInternodeTLS") -}}
+{{- $serverName := include "platform.temporalInternodeServerName" . -}}
+{{- $data := dict -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace (include "platform.temporalInternodeTLSSecret" .) -}}
+{{- $stored := $secret.data | default dict -}}
+{{- if and (get $stored "ca.crt") (get $stored "tls.crt") (get $stored "tls.key") -}}
+{{- $_ := set $data "caCert" (get $stored "ca.crt" | b64dec) -}}
+{{- $_ := set $data "tlsCert" (get $stored "tls.crt" | b64dec) -}}
+{{- $_ := set $data "tlsKey" (get $stored "tls.key" | b64dec) -}}
+{{- else -}}
+{{- $ca := genCA (printf "%s-internode-ca" (include "platform.temporalFullname" .)) 3650 -}}
+{{- $cert := genSignedCert $serverName nil (list $serverName) 3650 $ca -}}
+{{- $_ := set $data "caCert" $ca.Cert -}}
+{{- $_ := set $data "tlsCert" $cert.Cert -}}
+{{- $_ := set $data "tlsKey" $cert.Key -}}
+{{- end -}}
+{{- $_ := set . "_platformTemporalInternodeTLS" $data -}}
+{{- end -}}
+{{- get . "_platformTemporalInternodeTLS" | toJson -}}
+{{- end -}}
+{{/* Rollout checksum of the public certificates; every new key comes with a new certificate. Arg: root context. */}}
+{{- define "platform.temporalInternodeTLSChecksum" -}}
+{{- $tls := include "platform.temporalInternodeTLS" . | fromJson -}}
+{{- printf "%s%s" $tls.caCert $tls.tlsCert | sha256sum -}}
+{{- end -}}
 {{/* nodeSelector/affinity/tolerations for a pod spec. Arg: .Values.temporal.server or .Values.temporal.schema. Call via `with include ... | trim`. */}}
 {{- define "platform.temporalScheduling" -}}
 {{- with .nodeSelector }}

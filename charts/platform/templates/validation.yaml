@@ -37,11 +37,11 @@
 {{- if has $frontendPort (list (int $frontend.httpPort) (int $frontend.membershipPort) (include "platform.temporalMetricsPort" . | int) (include "platform.temporalPprofPort" . | int)) }}
 {{- fail (printf "temporal.server.frontend.service.port must not be %d: Temporal's frontend already listens on that port for another purpose" $frontendPort) }}
 {{- end }}
-{{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. */}}
+{{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. Names that end in a hash cannot collide and are left out. */}}
 {{- $platformName := include "platform.fullname" . }}
 {{- $temporalName := include "platform.temporalFullname" . }}
 {{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "db-backup-policy" "db-backup-writer" "db-restore-trust" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "rustfs-tls" "rustfs-trust" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-frontend-netpol" "temporal-namespace-netpol" "temporal-netpol" "temporal-schema" "temporal-schema-netpol" "unified-api" "unified-api-ingress" "vikunja" "vikunja-netpol" "vikunja-token-dashboard" "vikunja-token-orchestrator" "workers" "workers-netpol" }}
-{{- $temporalSuffixes := list "config" "dynamic-config" "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" }}
+{{- $temporalSuffixes := list "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" }}
 {{- range $component := $platformComponents }}
 {{- range $suffix := $temporalSuffixes }}
 {{- if eq (printf "%s-%s" $platformName $component) (printf "%s-%s" $temporalName $suffix) }}
