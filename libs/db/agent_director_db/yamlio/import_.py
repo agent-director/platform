@@ -31,7 +31,9 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 5. target ``credentials`` rows that an inserted deployment or binding uses,
    ``FOR SHARE``, in id order;
 6. target ``outside_accounts`` rows that an inserted binding or credential uses, then
-   the ``data_areas`` rows whose slugs the grant list shows, ``FOR SHARE``, in id order;
+   the target's ``data_areas`` rows of every account that such a row uses, also one that
+   the bundle adds, and those that a project which receives an area gets or has
+   already, ``FOR SHARE``, in id order;
 7. target ``integrations`` rows that an inserted binding with an account uses,
    ``FOR SHARE``, in id order;
 8. target ``logical_models`` rows that an inserted binding gives to a project,
@@ -45,11 +47,12 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
     no other session can add one, and then their ``project_areas`` rows, ``FOR SHARE``,
     so that none is taken away or exchanged. They come last, because a session that
     binds a definition locks that and its global first, and then, through the foreign
-    keys, the project and the owner's ``users`` row. If the import holds that user
-    (step 2) and waits for a model, a global or a project that the other session
-    holds, the two deadlock, which ends in ``LockConflict`` or in an error of that
-    session. So does a session that removes an area of such a project and then adds
-    one in the same transaction.
+    keys, the project and the owner's ``users`` row.
+
+This order does not rule out every deadlock: another session can hold a row of a later
+step and wait for one of an earlier step, or lock two rows of one step the other way
+round. That ends in ``LockConflict`` or in an error of that session.
+"Lock order" in ``libs/db/README.md`` has examples.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write

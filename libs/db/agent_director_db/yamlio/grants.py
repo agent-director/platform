@@ -590,9 +590,10 @@ def lock_targets(
 
     Users are those that receive an inserted identity (their role and
     memberships feed the entry). Credentials, accounts and integrations are those
-    that an inserted deployment, binding or credential uses; represented users and
-    areas are those that such an account names. Projects are those that receive an
-    area, so that no other session can add or change one before the commit. Models
+    that an inserted deployment, binding or credential uses; represented users are
+    those that such an account names. Projects are those that receive an area, so
+    that no other session can add or change one before the commit. Areas are those of
+    these accounts, and those that these projects receive or have already. Models
     are those that an inserted binding gives to a project, also one without a
     credential: a deployment that got one before the commit would make the binding a
     grant that nobody approved. A bundle's own rows are not locked, because nothing
