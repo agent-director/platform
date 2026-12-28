@@ -405,11 +405,11 @@ The chart makes the CA and one certificate for all four servers, also with `glob
 
 **What is not protected yet.** The frontend's ports, 7233 (gRPC) and 7243 (HTTP), are not encrypted and ask for no certificate. The workers, Temporal's namespace Job and Temporal's own worker server call the frontend over them. Whoever reaches the frontend, also with `kubectl port-forward`, can do everything in Temporal, including its admin calls, without the Secret. The metrics port (9090) is not encrypted either, and the profiling port (7936) listens only inside the pod, where `kubectl port-forward` still reaches it.
 
-**Expiry.** Certificate and CA are valid for 10 years and are not renewed by themselves. Temporal's servers log a warning from 90 days and an error from 30 days before. To read the date:
+**Expiry.** Certificate and CA are valid for 10 years and are not renewed by themselves. Temporal's servers log a warning from 90 days and an error from 30 days before. To read the date, look up the Secret's name with the first command and put it into the second:
 
 ```sh
-kubectl get secret -n <ns> -o name | grep -- -internode-tls-   # prints the Secret's name
-kubectl get -n <ns> <that name> -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate
+kubectl get secret -n <ns> -o name | grep -- -internode-tls-
+kubectl get -n <ns> <name from above> -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate
 ```
 
 **Renewal.** Raise `temporal.tls.revision` in your values and deploy. Do the same when the key may have leaked: the servers trust only the new CA after the restart. Keep the new number in your values, and always raise it to a number that you have never used. This also repairs a Secret whose contents were damaged by hand, which a deploy does not notice by itself. Do not delete the Secret to renew it: the new one would have the same name, and a node may still hand a new pod the old copy.
