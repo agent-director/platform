@@ -57,10 +57,11 @@ _SETTINGS = (
     # the environment below rules out.
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
+    # Names an address to fetch from.
     "fetch.bundleURI=",
     # A hint would count as an error.
     "advice.sparseIndexExpanded=false",
-    # Lets git stream a file that is larger than a scan reads, instead of loading it.
+    # Lets git stream a file above the usual read limit instead of loading it.
     "core.bigFileThreshold=256k",
 )
 
@@ -98,7 +99,10 @@ class EntryKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Entry:
-    """One listed path, with ``/`` between its parts."""
+    """One listed path, with ``/`` between its parts.
+
+    Only a ``BareRepoTree`` fills in the id of the object.
+    """
 
     path: str
     kind: EntryKind
@@ -318,7 +322,7 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
         try:
             if not stat.S_ISREG(os.fstat(opened).st_mode):
                 raise TreeGap(ScanGap.UNREADABLE)
-            # open() refuses a folder without closing it, hence the order and closefd.
+            # Only the "finally" closes the file. open() does not when it fails.
             with open(opened, "rb", closefd=False) as file:
                 data = file.read(limit + 1)
         finally:
@@ -329,7 +333,7 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
 
 
 class _Git:
-    """One read-only git command, killed at the deadline."""
+    """One git command that only reads, killed at the deadline."""
 
     def __init__(
         self,

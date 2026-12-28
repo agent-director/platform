@@ -164,9 +164,20 @@ _SECURITY_CHECK = re.compile(
     re.IGNORECASE,
 )
 
-# In a Jenkinsfile. This also cuts off what follows "https://", so a check there is
-# missed; a comment never passes for one.
-_GROOVY_COMMENT = re.compile(r"//[^\n\r]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
+# A "*/" that shares a character with another "/*" does not end the block: that "/*"
+# could be the real start of a comment, and this one part of a string.
+_GROOVY_BLOCK = re.compile(r"/\*.*?(?:(?<!/)\*/(?!\*)|\Z)", re.DOTALL)
+
+
+def _without_possible_comments(path: str, text: str) -> str:
+    # For _SECURITY_CHECK. What only looks like a comment goes too, such as the rest of
+    # a line after "https://" in a Jenkinsfile or after a "#" in a string. That can miss
+    # a check, which is better than to count one that a comment names.
+    if path == "Jenkinsfile":
+        # The rest of the line goes with a block, which can end inside a line comment.
+        text = _GROOVY_BLOCK.sub("#", text).replace("//", "#")
+    return re.sub(r"#[^\n\r]*", "", text)
+
 
 # --- Rules on dependencies ----------------------------------------------------------
 
@@ -494,12 +505,10 @@ def _check_content(path: str, text: str, found: _Findings) -> None:
         found.surfaces.add(RepoSurface.public_ingress)
     if _is_schema(folded) and _PERSONAL_DATA.search(text):
         found.surfaces.add(RepoSurface.personal_data)
-    if _CI_FILE.fullmatch(path):
-        code = _COMMENT.sub("", text)
-        if path == "Jenkinsfile":
-            code = _GROOVY_COMMENT.sub("", code)
-        if _SECURITY_CHECK.search(code):
-            found.ci = "gated"
+    if _CI_FILE.fullmatch(path) and _SECURITY_CHECK.search(
+        _without_possible_comments(path, text)
+    ):
+        found.ci = "gated"
     if dependencies := _manifest_reader(folded):
         for dependency in dependencies(text):
             _check_dependency(_same(dependency), found)

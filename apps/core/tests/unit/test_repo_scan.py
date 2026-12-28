@@ -412,8 +412,16 @@ def test_every_flag_library_counts(name: str) -> None:
         ("/* semgrep\n later */ sh 'make'", "basic"),
         ("sh 'make' /* trivy", "basic"),
         ("# trivy\nsh 'make'", "basic"),
+        # Something in a string looks like the start or the end of a comment.
+        ("git 'https://h/a' /* first\n trivy */\nsh 'make'", "basic"),
+        ("sh 'grep a #' /* first\n trivy */\nsh 'make'", "basic"),
+        ("x = '/*' // '*/' trivy", "basic"),
+        ("x = '/*' /*/\n trivy */", "basic"),
+        ("x = '/*' + 2 */* first\n trivy */ 3", "basic"),
+        ("//* a */ trivy", "basic"),
         ("// first\nsh 'trivy fs .'", "gated"),
-        ("/* a */ sh 'trivy fs .' /* b */", "gated"),
+        ("/* a */\nsh 'trivy fs .' /* b */", "gated"),
+        ("/** a **/\nsh 'trivy fs .'", "gated"),
     ],
 )
 def test_a_comment_in_a_jenkinsfile_is_no_security_check(
@@ -480,6 +488,7 @@ def test_other_encodings_are_read(mark: bytes, encoding: str) -> None:
         "kind#" * 50_000,
         "/*" * 125_000,
         "/* */" * 50_000,
+        "/*/" * 83_000,
         "\n" * 250_000,
         "birth_" * 40_000,
         "@" * 250_000,
