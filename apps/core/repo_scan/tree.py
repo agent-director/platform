@@ -21,7 +21,7 @@ from typing import IO, Protocol, Self
 MAX_LISTING_BYTES = 64 * 1024 * 1024
 """For all paths of a repository together."""
 MAX_PATH_BYTES = 16 * 1024
-"""For one path in git's listing, which has no limit of its own."""
+"""For one record of git's listing, the path with its mode and object id."""
 MAX_DEPTH = 100
 """How many folders deep a file on disk may lie. The walk keeps each one open."""
 
@@ -54,8 +54,8 @@ _OBJECT_ID = re.compile(rb"[0-9a-f]{40,64}")
 
 _SETTINGS = (
     # A repository's own configuration can name programs. Of the commands used here,
-    # git starts one only for the first two settings and to fetch a missing object, which
-    # the environment below rules out.
+    # git can start one only for the first two settings and to fetch a missing object,
+    # which the environment below rules out.
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     # Names an address to fetch from.
@@ -184,7 +184,7 @@ class DirectoryTree:
         if not self._tracked:
             yield from self._walk(deadline)
             return
-        # A sparse index folds directories. To list their files, git reads objects and
+        # A sparse index can fold directories. To list their files, git reads objects and
         # stores new ones, even through a link that leads out of the repository. So it
         # gets an empty store of its own, where it cannot unfold anything: it prints an
         # error, leaves the files out and succeeds. A warning can quote the
@@ -456,7 +456,7 @@ class _Batch:
             self.close()
             raise gap
         if size > limit:
-            # Starting git again is cheaper than reading the rest of the file.
+            # The rest of the file can be of any size, so git starts again instead.
             self.close()
         elif git.stdout.read(1) != b"\n" or not _is_blob(entry.object_id, data):
             self.close()

@@ -110,11 +110,11 @@ mise exec -- uv run --locked director repo scan .
 mise exec -- uv run --locked director repo scan --commit HEAD ~/mirrors/platform.git
 ```
 
-A git checkout is scanned as it is on disk, tracked files only. A tracked file that is missing there, for example in a sparse checkout, makes the scan incomplete if a rule would read it. A checkout with a sparse index is always incomplete. On a disk that ignores case, as on most Macs, files whose names differ only in case are one file. Use `--commit` in these cases. With `--commit`, the files of that commit are read from the history instead; a bare repository needs it. Any other directory, also one inside a checkout, is walked, past folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
+A git checkout is scanned as it is on disk, tracked files only. A tracked file that is missing there, for example in a sparse checkout, makes the scan incomplete if a rule would read it. The scan is also incomplete if the checkout has a sparse index that folds a folder. On a disk that ignores case, as on most Macs, files whose names differ only in case are one file. Use `--commit` in these cases. With `--commit`, the files of that commit are read from the history instead; a bare repository needs it. Any other directory, also one inside a checkout, is walked, past folders such as `node_modules` and `dist`. `commit` in the output names the commit that was read, or is `null` for files on disk.
 
 The scan runs nothing from the repository and follows no link or submodule among its files. Only `.git` itself may lead to another folder, as in a linked worktree. It reads at most 200,000 paths, the first 256 KiB of a file (4 MiB of a `pnpm-lock.yaml`) and 64 MiB in all, reads files on disk at most 100 folders deep, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`. A checkout with no tracked file counts as incomplete too.
 
-The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them. The scan of a git repository needs git 2.45 or later.
+The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them. The scan of a git repository needs git 2.45 or later, and that of a checkout also a writable temporary folder.
 
 ## Database
 

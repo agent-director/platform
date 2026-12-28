@@ -3,6 +3,7 @@ import errno
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -262,8 +263,13 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
     ("path", "content", "surface"),
     [
         ("pyproject.toml", '[project]\ndependencies = ["PyJWT[crypto]>=2"]', "auth"),
-        # Too many dots to parse quickly, so every word counts.
-        ("pyproject.toml", f"[tool.x]\nstripe = 1\n[{'a.' * 101}a]\n", "payment"),
+        # A name with too many parts to parse quickly, so every word counts. The
+        # line separator inside it does not end the line.
+        (
+            "pyproject.toml",
+            f"[tool.x]\nstripe = 1\n[{'a.' * 60}'\u2028'{'.a' * 60}]\n",
+            "payment",
+        ),
         (
             "pyproject.toml",
             '[project.optional-dependencies]\npay = ["stripe"]',
@@ -406,7 +412,7 @@ def test_every_security_check_counts(check: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["openfeature", "launchdarkly", "unleash", "flagsmith"]
+    "name", ["openfeature", "open-feature", "launchdarkly", "unleash", "flagsmith"]
 )
 def test_every_flag_library_counts(name: str) -> None:
     facts = scan(FakeTree({"requirements.txt": f"{name}-client"})).facts
@@ -476,15 +482,7 @@ def test_other_encodings_are_read(mark: bytes, encoding: str) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        # Many keys below one long name.
-        "["
-        + ".".join('"\u2028"' if n % 90 == 0 else "a" for n in range(990))
-        + "]\n"
-        + "".join(f"{'b.' * 19}k{n}=1\n" for n in range(5000)),
-        "["
-        + "a." * 989
-        + "a]\n"
-        + "".join(f"{'b.' * 19}k{n}=1\n" for n in range(5000)),
+        # Many keys below a name with as many parts as are still parsed.
         "[" + "a." * 99 + "a]\n" + "".join(f"k{n}=1\n" for n in range(25_000)),
         "[" + "a." * 99 + "a]\n" + "".join(f"{'b.' * 99}k{n}=1\n" for n in range(1200)),
         "kind " * 50_000,
@@ -684,9 +682,13 @@ def test_nothing_is_left_behind_when_there_are_too_many_paths(
 
     monkeypatch.setattr(tree, "_Git", record)
     monkeypatch.setattr(rules, "MAX_PATHS", 2)
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
     before = len(os.listdir("/dev/fd"))
     assert_incomplete(scan(source), ScanGap.TOO_MANY_PATHS)
     assert len(os.listdir("/dev/fd")) == before
+    assert list(temporary.iterdir()) == []
     assert all(process._process.poll() is not None for process in started)
 
 
@@ -855,8 +857,8 @@ def test_a_folder_that_cannot_be_walked_is_a_gap(
 
     def fake_open(path: str, flags: int, *, dir_fd: int | None = None) -> int:
         if path == "b" and failing == "open":
-            # What O_NOFOLLOW gives when a link took the place of the folder.
-            raise OSError(errno.ELOOP, "link")
+            # What the flags give when a link took the place of the folder.
+            raise OSError(errno.ENOTDIR, "link")
         opened = real_open(path, flags, dir_fd=dir_fd)
         blocked.discard(opened)
         if path == "b":

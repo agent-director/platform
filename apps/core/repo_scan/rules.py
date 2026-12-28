@@ -114,8 +114,8 @@ _FILE_NAMES = {
 _ENV_FILE = _names(".env", ".env[._-]*")
 _ENV_EXAMPLE = re.compile(r"example|sample|template|dist")
 
-# Only at the root, and only with exactly these upper and lower case letters: a file
-# anywhere else or spelled differently never runs, and having CI lowers the floor.
+# Only at the root, and only with exactly these upper and lower case letters: by
+# default, these CI systems run no other file, and having CI lowers the floor.
 _CI_FILE = re.compile(
     r"\.github/workflows/[^/]+\.ya?ml|\.gitlab-ci\.yml|Jenkinsfile|\.tekton/.+\.ya?ml"
 )
@@ -225,7 +225,7 @@ _PAYMENT_DEPENDENCY = re.compile(
     # Not "paddlepaddle", which is a machine learning library.
     r"stripe|braintree|adyen|paypal|(?<![a-z0-9])paddle(?![a-z0-9])"
 )
-_FLAG_DEPENDENCY = re.compile("openfeature|launchdarkly|unleash|flagsmith")
+_FLAG_DEPENDENCY = re.compile("open-?feature|launchdarkly|unleash|flagsmith")
 _OTEL_DEPENDENCY = re.compile("opentelemetry")
 
 _MAX_DOTS = 100
@@ -271,7 +271,7 @@ def _declared(document: object) -> Iterator[str]:
             if isinstance(value, dict):
                 for name, wanted in value.items():
                     # Above a list stands the name of a group, which can be empty or
-                    # include others. Only Poetry writes a list of tables, for one
+                    # include others. Poetry writes a list of tables for one
                     # package with several versions.
                     if not isinstance(wanted, list) or any(
                         isinstance(item, dict) and "include-group" not in item
@@ -340,7 +340,7 @@ def _manifest_reader(path: str) -> Callable[[str], Iterator[str]] | None:
     return _MANIFESTS.get(name)
 
 
-# The longer mark first: the one of UTF-32 starts with the one of UTF-16.
+# UTF-32 first: its little-endian mark starts with that of UTF-16.
 _ENCODINGS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
     (codecs.BOM_UTF32_BE, "utf-32"),
