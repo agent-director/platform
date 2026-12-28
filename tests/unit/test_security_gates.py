@@ -1207,6 +1207,17 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.schemas/**/*",
     } <= set(charts_proj["targets"]["lint"]["inputs"])
 
+    # Without these inputs, a change of the type generator reuses cached results.
+    nx_inputs = json.loads((ROOT / "nx.json").read_text())["namedInputs"]
+    codegen = "{workspaceRoot}/tools/contracts-codegen"
+    assert f"{codegen}/**/*" in nx_inputs["nodeWorkspace"]
+    assert "nodeWorkspace" in ui_proj["targets"]["test"]["inputs"]
+    assert f"{codegen}/generate.mjs" in ui_proj["targets"]["lint"]["inputs"]
+    assert ui_pkg["scripts"]["contracts:types"] == "node scripts/generate-contracts.mjs"
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = makefile.partition("\ncontracts-export:\n")[2].partition("\n\n")[0]
+    assert "pnpm --filter platform-ui run contracts:types" in recipe
+
     repo_tests_proj = json.loads((ROOT / "tests/project.json").read_text())
     assert {
         "{workspaceRoot}/Makefile",
@@ -1226,6 +1237,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
+        "{workspaceRoot}/tools/contracts-codegen/**/*",
     } <= set(repo_tests_proj["targets"]["test"]["inputs"])
     assert (
         "{workspaceRoot}/.trivyignore.yaml"

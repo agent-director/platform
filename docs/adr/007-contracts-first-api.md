@@ -14,7 +14,7 @@ The frontend and the Unified API are built separately, so both need one descript
 - a recorder that turns the frontend's Mock Service Worker (MSW) handlers into a contract file, so the mocks and the contract cannot differ. The file uses the Pact format: a list of example requests with the response expected for each;
 - a verifier that replays the contract file against the FastAPI app. The file is committed, so no Pact broker is needed.
 
-Two version pins made this uncertain. `apps/ui` uses MSW 3.0.9, while the compatibility table in the recorder's README lists only MSW 2 for version 4. Its package accepts MSW 2 or newer. `apps/ui` also uses TypeScript 7.0.2, whose main export no longer has the compiler API that type generators call.
+Two version pins made this uncertain. `apps/ui` uses MSW 3, while the compatibility table in the recorder's README lists only MSW 2 for version 4. Its package accepts MSW 2 or newer. `apps/ui` also uses TypeScript 7.0.2, whose main export no longer has the compiler API that type generators call.
 
 ## Decision: Contract Rules
 

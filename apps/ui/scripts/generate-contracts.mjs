@@ -59,10 +59,14 @@ function renderRoutes(document) {
 		for (const [method, operation] of Object.entries(operations)) {
 			const params = (operation.parameters ?? [])
 				.filter((parameter) => parameter.in === "path")
-				.map(({ name, schema }) => [
-					name,
-					{ pattern: schema.pattern, format: schema.format },
-				]);
+				.map(({ name, schema: { pattern, format } }) => {
+					if (!pattern && !format) {
+						throw new Error(
+							`${operation.operationId}: no pattern or format for {${name}}`,
+						);
+					}
+					return [name, { pattern, format }];
+				});
 			routes[operation.operationId] = {
 				method: method.toUpperCase(),
 				path: template,

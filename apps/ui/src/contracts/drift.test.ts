@@ -51,6 +51,14 @@ for (const file of GENERATED) {
 	});
 }
 
+test("a field with a default is optional in the types", () => {
+	const types = fs.readFileSync(
+		path.join(outRoot, "src/contracts/api.d.ts"),
+		"utf8",
+	);
+	assert.match(types, /\* @default false\n\s+\*\/\n\s+is_global\?: boolean;/);
+});
+
 test("the example index stays below 2 MiB", () => {
 	const { size } = fs.statSync(path.join(outRoot, EXAMPLES_FILE));
 	assert.ok(size < 2 * 1024 * 1024, `${size} bytes`);

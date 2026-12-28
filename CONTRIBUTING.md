@@ -31,7 +31,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `nx`: Nx build graph (`nx.json`, `project.json`), task orchestration
 - `dx`: Developer experience, Ripwire code intelligence, editor/MCP tooling
 - `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`, `git_remote`, `temporal_access`)
-- `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks
+- `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks, generated contract types (`tools/contracts-codegen`)
 - `sandbox-exec`: In-sandbox Robyn execution daemon (`apps/sandbox-exec`)
 - `contracts`: Shared Pydantic schemas (`libs/contracts`)
 - `db`: Database package (`libs/db`): models, migrations, backup, export and import, and the `db-migrator` image
