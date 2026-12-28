@@ -43,10 +43,19 @@ MODELS: dict[str, type[BaseModel]] = {
     "workflow": AuthoredWorkflow,
 }
 
+# Written out, so that a change to the constant is a deliberate edit here.
+TOOL_IMAGE_PATTERN = (
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+    r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
+)
 _PATTERN_NAMES = {
     "^[a-z0-9][a-z0-9-]{0,62}$": "slug",
     f"^{ENDPOINT_URL_PATTERN}$": "endpoint-url",
     r"[^ \t\r\n]": "name",
+    r"^[a-z0-9][a-z0-9-]{0,62}/[A-Za-z0-9_.-]{1,128}@[1-9][0-9]{0,5}$": (
+        "tool-reference"
+    ),
+    TOOL_IMAGE_PATTERN: "image-repository",
 }
 _LIMITS = (
     "maxLength",
@@ -159,8 +168,8 @@ IP_HOST_NOT = r"^https://(?:[^/:]*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)"
 PINNED: dict[str, dict[str, str]] = {
     "agent": {
         "default_tool_scope": "object required",
-        "default_tool_scope.tools": "array required",
-        "default_tool_scope.tools[]": "string pattern=name maxLength=256",
+        "default_tool_scope.tools": "array uniqueItems required",
+        "default_tool_scope.tools[]": "string pattern=tool-reference",
         "description": "string maxLength=2048 nullable",
         "instruction_profiles": "array default=[]",
         "instruction_profiles[]": "object",
@@ -190,7 +199,9 @@ PINNED: dict[str, dict[str, str]] = {
         "integrations": "array uniqueItems default=[]",
         "integrations[]": "object|string pattern=slug not-pattern=^platform$",
         "integrations[].access": 'string enum=change,read default="read"',
-        "integrations[].integration": "string pattern=slug required",
+        "integrations[].integration": (
+            "string pattern=slug not-pattern=^platform$ required"
+        ),
         "integrations[].name": ("string pattern=slug not-pattern=^platform$ required"),
         "name": "string pattern=name maxLength=256 required",
         "override_instructions": "string maxLength=65536 nullable",
@@ -212,10 +223,11 @@ PINNED: dict[str, dict[str, str]] = {
         "kind": "string enum=platform_mcp,sandbox_mcp required",
         "name": "string pattern=name maxLength=256 required",
         "schema_version": "integer const=1 required",
-        "slug": "string pattern=slug required",
+        "slug": "string pattern=slug not-pattern=^platform$ required",
         "transport": "object required",
         "transport.command": "array " + FIRST_ITEM + " maxItems=64 minItems=1 nullable",
         "transport.command[]": "string maxLength=4096",
+        "transport.image": "string pattern=image-repository maxLength=255 nullable",
         "transport.kind": "string enum=http,stdio required",
         "transport.query_params": QUERY_PARAMS,
         "transport.query_params.*": "string maxLength=2048",
@@ -326,7 +338,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
         "name": "Reviewer",
         "description": "Reviews code.",
         "logical_model": "default-model",
-        "default_tool_scope": {"tools": ["read"]},
+        "default_tool_scope": {"tools": ["toolkit-fs/read@1"]},
         "instruction_profiles": [{"profile": "identity-core", "priority": 1}],
         "variants": ["terse"],
     },
@@ -424,7 +436,12 @@ ALTERNATE: dict[str, dict[str, Any]] = {
     "block": {**MAXIMAL["block"], "integrations": ["github"]},
     "integration": {
         **MAXIMAL["integration"],
-        "transport": {"kind": "stdio", "command": ["server", "--stdio"], "url": None},
+        "transport": {
+            "kind": "stdio",
+            "command": ["server", "--stdio"],
+            "url": None,
+            "image": "ghcr.io/agent-director/toolkit-core-mcp",
+        },
     },
 }
 
@@ -631,3 +648,14 @@ def test_names_imported_by_consumers_are_pinned() -> None:
         definitions.guard_keys_and_urls({"a": {"api_key": "v"}})
     with pytest.raises(ValueError, match="URL userinfo is not allowed"):
         definitions.guard_keys_and_urls({"u": "https://u:p@h"})
+
+
+def test_tool_reference_and_image_constants_are_pinned() -> None:
+    """Consumers import these from ``contracts.definitions``; a change is deliberate."""
+    assert definitions.BUILTIN_TOOL_SOURCE == "platform"
+    assert definitions.TOOL_NAME_PATTERN == r"[A-Za-z0-9_.-]{1,128}"
+    assert definitions.TOOL_REF_PATTERN == (
+        r"^[a-z0-9][a-z0-9-]{0,62}/[A-Za-z0-9_.-]{1,128}@[1-9][0-9]{0,5}$"
+    )
+    assert definitions.IMAGE_REPOSITORY_PATTERN == TOOL_IMAGE_PATTERN
+    assert definitions.MAX_IMAGE_REPOSITORY == 255

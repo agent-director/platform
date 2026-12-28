@@ -51,8 +51,8 @@ contract:
 # `access`. A project binds its tools under names, and an entry is met by the binding
 # of the same name. A slug alone uses itself as the name and only asks to read. Use the
 # object to require one integration twice under two names, or to ask for tools that
-# change something outside the workspace. Names may not repeat, and `platform` is
-# reserved:
+# change something outside the workspace. Names may not repeat, and neither `name` nor
+# `integration` may be `platform`. For example:
 #
 #     - name: work-tracker
 #       integration: {{ project_slug }}-mcp

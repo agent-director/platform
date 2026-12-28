@@ -752,6 +752,125 @@ def test_local_definition_resolves_a_reference(
     assert code == 0
 
 
+def _tool_agent(*tools: str) -> str:
+    return _agent(default_tool_scope={"tools": list(tools)})
+
+
+def _integration(slug: str) -> str:
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "slug": slug,
+            "name": slug.upper(),
+            "kind": "sandbox_mcp",
+            "transport": {"kind": "stdio", "command": ["srv"]},
+        }
+    )
+
+
+def test_a_tool_reference_to_an_undeclared_integration_is_reported_once_per_file(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    files = {
+        "agents/a.yaml": _tool_agent(
+            "gone/a@1", "gone/b@1", "gone/a@2", "other/c@1", "platform-x/a@1"
+        ),
+        "requires.yaml": _requires(logical_models=["m"]),
+    }
+    _write(tmp_path, files)
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        f"{tmp_path}/agents/a.yaml: undeclared reference to integrations/gone",
+        f"{tmp_path}/agents/a.yaml: undeclared reference to integrations/other",
+        f"{tmp_path}/agents/a.yaml: undeclared reference to integrations/platform-x",
+    ]
+
+
+@pytest.mark.parametrize("where", ["declared", "defined"])
+def test_a_tool_reference_resolves_to_a_declared_or_a_defined_integration(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, where: str
+) -> None:
+    files = {"agents/a.yaml": _tool_agent("toolkit-fs/read@1")}
+    if where == "declared":
+        files["requires.yaml"] = _requires(
+            logical_models=["m"], integrations=["toolkit-fs"]
+        )
+    else:
+        files["requires.yaml"] = _requires(logical_models=["m"])
+        files["integrations/toolkit-fs.yaml"] = _integration("toolkit-fs")
+    _write(tmp_path, files)
+    code, lines = _run(capsys, tmp_path)
+    assert code == 0, lines
+    assert SUCCESS.fullmatch(lines[0])
+
+
+def test_a_platform_tool_reference_needs_no_declaration(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    files = {
+        "agents/a.yaml": _tool_agent("platform/run_bash@1"),
+        "requires.yaml": _requires(logical_models=["m"]),
+    }
+    _write(tmp_path, files)
+    code, lines = _run(capsys, tmp_path)
+    assert code == 0, lines
+
+
+def test_a_block_cannot_name_platform_as_an_integration(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    requirement = {"name": "tools", "integration": "platform"}
+    _write(tmp_path, {"blocks/b.yaml": _block(integrations=[requirement])})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        (
+            f"{tmp_path}/blocks/b.yaml: integrations.0.integration: platform is "
+            "reserved for tools the platform provides"
+        )
+    ]
+
+
+def test_requires_cannot_declare_platform_as_an_integration(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _write(tmp_path, {"requires.yaml": _requires(integrations=["a", "platform"])})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        (
+            f"{tmp_path}/requires.yaml: requires: integrations/platform is reserved "
+            "for tools the platform provides and needs no declaration"
+        )
+    ]
+
+
+def test_an_integration_file_cannot_use_the_slug_platform(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _write(tmp_path, {"integrations/p.yaml": _integration("platform")})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert len(lines) == 1
+    assert lines[0].startswith(f"{tmp_path}/integrations/p.yaml: slug: ")
+    assert "reserved" in lines[0]
+
+
+def test_a_bare_tool_name_is_an_error_that_does_not_show_the_value(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _write(tmp_path, {"agents/a.yaml": _tool_agent("zq9marker")})
+    code, lines = _run(capsys, tmp_path)
+    assert code == 1
+    assert lines == [
+        (
+            f"{tmp_path}/agents/a.yaml: default_tool_scope.tools.0: must be "
+            "<integration>/<tool>@<major version>, for example github/read_file@1"
+        )
+    ]
+
+
 def test_references_are_not_checked_when_a_file_is_invalid(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

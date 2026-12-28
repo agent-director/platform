@@ -3,7 +3,7 @@ slug: helper
 name: Helper
 logical_model: default
 default_tool_scope:
-  tools: [read_file]
+  tools: [toolkit-fs/read_file@1, platform/run_bash@1]
 instruction_profiles:
   - profile: identity
     priority: 10

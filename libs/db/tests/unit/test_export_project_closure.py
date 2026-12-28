@@ -74,7 +74,7 @@ def _seed(env: DbEnv) -> RecordsInfo:
             slug="beta-agent",
             name="Beta agent",
             logical_model_id=info.definitions.definitions["code-writer"],
-            default_tool_scope={"tools": ["read"]},
+            default_tool_scope={"tools": ["gh-http/read@1"]},
         )
         session.add_all([block, agent])
         session.flush()
@@ -173,6 +173,62 @@ def test_a_project_bundle_follows_nested_workflows_and_overrides(
     # Without the binding of the override, neither of the two is carried.
     beta = _export(source, signer, tmp_path / "beta", "beta")
     assert _slugs(beta, "agents") == ["beta-agent", "reviewer"]
+
+
+def test_a_tool_reference_is_neither_followed_nor_resolved(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    # `beta-agent` names a tool of `gh-http`, which `beta` does not bind.
+    beta = _export(source, signer, tmp_path / "beta", "beta")
+    assert "beta-agent" in _slugs(beta, "agents")
+    assert _slugs(beta, "integrations") == []
+    assert _apply(target, beta, signer).applied is True
+
+
+@pytest.mark.parametrize(
+    ("project", "statement", "kind", "stored", "message"),
+    [
+        (
+            "beta",
+            (
+                """UPDATE agents SET default_tool_scope = '{"tools": ["read"]}'"""
+                " WHERE slug = 'beta-agent'"
+            ),
+            "agents",
+            {"slug": "beta-agent", "default_tool_scope": {"tools": ["read"]}},
+            r"agents\[0\]: default_tool_scope\.tools",
+        ),
+        (
+            "alpha",
+            "UPDATE integrations SET slug = 'platform' WHERE slug = 'local-stdio'",
+            "integrations",
+            {"slug": "platform"},
+            r"integrations\[1\]: slug",
+        ),
+    ],
+    ids=["bare tool name", "reserved slug"],
+)
+def test_a_row_stored_under_an_older_rule_is_exported_and_refused_by_the_import(
+    pair: Any,
+    tmp_path: Path,
+    project: str,
+    statement: str,
+    kind: str,
+    stored: dict[str, Any],
+    message: str,
+) -> None:
+    source, target = pair
+    _seed(source)
+    with owner_engine(source.owner).begin() as connection:
+        connection.exec_driver_sql(statement)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / project, project)
+    assert any(stored.items() <= row.items() for row in _load(bundle, f"{kind}.yaml"))
+    with pytest.raises(ImportRejected, match=message):
+        _apply(target, bundle, signer)
 
 
 def test_the_closure_ends_when_workflows_nest_each_other(

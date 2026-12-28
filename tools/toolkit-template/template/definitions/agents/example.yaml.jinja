@@ -23,11 +23,13 @@ logical_model: platform-default
 
 # The tools the agent may call.
 default_tool_scope:
-  # Tool names, each 1 to 256 characters with at least one that is not a space, tab
-  # or line break.
+  # Each entry is <integration slug>/<tool name>@<major version>. The integration is
+  # defined in this repository or declared in definitions/requires.yaml.
+  # platform/<tool name>@<major version> names a tool the platform provides and is
+  # not declared. An entry may not repeat.
   tools:{{ '' if include_mcp else ' []' }}
 {%- if include_mcp %}
-    - echo
+    - {{ project_slug }}-mcp/echo@1
 {%- endif %}
 
 # Optional. The instruction profiles attached to the agent, by slug. A profile may

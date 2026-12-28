@@ -135,6 +135,7 @@ def test_one_of_sits_on_the_node_and_transport_definitions() -> None:
     assert transport[0]["properties"]["query_params"] == {"maxProperties": 0}
     assert "query_params" not in transport[1]["properties"]
     assert transport[1]["properties"]["command"] == {"type": "null"}
+    assert transport[1]["properties"]["image"] == {"type": "null"}
 
 
 def test_deployment_schema_requires_api_base_with_query_params() -> None:

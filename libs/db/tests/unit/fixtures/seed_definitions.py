@@ -297,7 +297,11 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 slug="local-stdio",
                 name="Local tool",
                 kind="sandbox_mcp",
-                transport={"kind": "stdio", "command": ["python", "-m", "tool", "on"]},
+                transport={
+                    "kind": "stdio",
+                    "command": ["python", "-m", "tool", "on"],
+                    "image": "ghcr.io/example/local-tool",
+                },
             ),
             "shared-tool": Integration(
                 owner_id=owner,
@@ -471,7 +475,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 name="Helper",
                 is_global=True,
                 logical_model_id=models["code-writer"].id,
-                default_tool_scope={"tools": ["read", "write"]},
+                default_tool_scope={"tools": ["gh-http/read@1", "gh-http/write@1"]},
                 **_seeded("base-agent"),
             ),
             "reviewer": Agent(
@@ -479,7 +483,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                 slug="reviewer",
                 name="Reviewer",
                 logical_model_id=models["code-writer"].id,
-                default_tool_scope={"tools": ["read"]},
+                default_tool_scope={"tools": ["gh-http/read@1"]},
             ),
         }
         add(list(agents.values()))
@@ -491,7 +495,9 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     name="Helper",
                     overrides_id=agents["base-agent"].id,
                     logical_model_id=models["code-writer"].id,
-                    default_tool_scope={"tools": ["read", "bash"]},
+                    default_tool_scope={
+                        "tools": ["gh-http/read@1", "platform/run_bash@1"]
+                    },
                 )
             ]
         )

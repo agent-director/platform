@@ -3,4 +3,4 @@ slug: helper
 name: Helper
 logical_model: platform-default
 default_tool_scope:
-  tools: []
+  tools: [toolkit-core-fs/read_file@1, platform/run_bash@1]

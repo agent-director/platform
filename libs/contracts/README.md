@@ -24,7 +24,7 @@ requires:
   logical_models: [platform-default]
 ```
 
-Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each tool name in an agent's tool list, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, a tool list may not repeat a reference, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
@@ -47,7 +47,7 @@ integrations:
 ```
 
 - `name` is the block's own name for the requirement. A project meets it with the integration it binds under that name. Names are unique within the block, and `platform` is reserved for tools the platform provides. One integration may be required several times under different names.
-- `integration` is the slug of the integration, defined in the toolkit or declared in `requires.yaml`.
+- `integration` is the slug of the integration, defined in the toolkit or declared in `requires.yaml`. It cannot be `platform` either.
 - `access` is `read` (the default) or `change`. `read` covers the tools that only read, or that change nothing but the workspace. `change` also covers the tools that change something outside it.
 
 The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
@@ -111,15 +111,35 @@ Names and values are stored unencoded. The caller that makes the request percent
 
 Names that the key rule rejects are refused here, and so are `key`, `code`, `sig`, `signature` and `subscription_key`, in any mix of case, hyphens and underscores, and names ending in `_sig`, `_signature` or `_subscription_key`, such as `X-Amz-Signature`. Several hosted services take a key under these names. Those names stay allowed in other mappings, such as `extra_body`. Values are checked like every other string. A deployment may set `query_params` only together with `api_base`, and a `stdio` transport may not set any.
 
+## Tool references and images
+
+An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. All three parts are required:
+
+- the first part is the integration's own slug, never the name of a block's requirement or of a project's binding, and it must not be shaped like a registered id. The reference does not say which binding is used;
+- the tool is letters, digits, `_`, `.` and `-`, in either case;
+- the major version is a whole number from 1, with no leading zero.
+
+`platform/<tool>@<major>` names a tool the platform provides. No such tool exists yet, and the validator does not report an unknown one. The slug `platform` is reserved for these tools: no integration definition may use it, no block may require it, and `requires.yaml` cannot declare it as an integration. It stays allowed for the other kinds.
+
+The validator resolves only the integration. It must be defined in the tree or declared in `requires.yaml`, except for `platform`. It does not check that the integration has the tool, or that the major version exists. One tool in two major versions is two references and is allowed; an exact repeat is not.
+
+`contracts.parse_tool_ref(ref)` is the only parser. It returns a `contracts.ToolRefParts` of `source`, `tool` and the integer `major`, and raises `ValueError` for any other text. Its messages are fixed text and never repeat the reference. Compare `source` with `contracts.definitions.BUILTIN_TOOL_SOURCE` exactly, without changing case. Do not split a reference by hand, and do not use a tool name as a path or a URL segment.
+
+A `stdio` transport may set `image`, the container image that holds its `command`, as a registry host and path without a port, tag or digest. The name is lowercase, and the host holds a dot, so `localhost/tool` and `library/nginx` are refused. An `http` transport does not set it. A dump leaves an unset `image` out. A definition is committed before its image is built, so a digest cannot be written in it. The name alone pins no version. The image is a claim, not proof of what the image holds: the grammar does not limit which registry it names, and accepts an IPv4 address as the host, so a consumer compares the name exactly with the publishers it trusts before it pulls anything.
+
+`contracts.definitions.TOOL_REF_PATTERN` and `IMAGE_REPOSITORY_PATTERN` are anchored with `^` and `$`. A Python caller uses `re.fullmatch`, because `$` also matches before a final newline.
+
 ## Untrusted definitions
 
-Definitions come from third parties. `command` and `inline_script` run only inside the Kata sandbox, never in platform processes. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|
 | `slug`, a workflow node's `key`, and every reference to one | 63 characters |
 | `name`, `provider`, `upstream_model`, `workspace_mode` | 256 characters |
-| each entry of `tools` and `required_inputs` | 256 characters |
+| each entry of `required_inputs` | 256 characters |
+| a tool reference | 63 characters for the integration, 128 for the tool, a major version up to 999999 |
+| `image` | 255 characters |
 | `description` | 2048 characters |
 | an edge's `condition` | 4096 characters |
 | `body`, `prompt_prefix`, `inline_script`, `override_instructions` | 65536 characters |
@@ -142,7 +162,8 @@ Beyond the field rules in the models, the validator enforces:
 
 - a slug is unique within its kind;
 - node keys are unique within a workflow, every edge joins existing node keys, and a workflow cannot contain itself directly. A cycle that runs through several workflows is not detected;
-- every reference to another definition resolves, as described above. Each missing definition is reported once per file.
+- every reference to another definition resolves, as described above. Each missing definition is reported once per file;
+- the integration of a tool reference resolves, except for `platform`.
 
 The validator treats files as untrusted:
 
@@ -164,6 +185,8 @@ This writes one JSON Schema (2020-12) per kind, plus `requires.json`, to `libs/c
 The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v1/<name>.json`, for example `block.json`. That address resolves only once the repository serves the schemas through GitHub Pages. Until then, point an editor at a local copy of the file with `# yaml-language-server: $schema=<path>`.
 
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
+
+The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 

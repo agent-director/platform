@@ -25,16 +25,16 @@
     },
     "ToolScope": {
       "additionalProperties": false,
-      "description": "The tools an agent may call.",
+      "description": "The tools an agent may call, each as `<integration>/<tool>@<major version>`.\n\n`platform/<tool>@<major version>` names a tool the platform provides.",
       "properties": {
         "tools": {
           "items": {
-            "maxLength": 256,
-            "pattern": "[^ \\t\\r\\n]",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}/[A-Za-z0-9_.-]{1,128}@[1-9][0-9]{0,5}$",
             "type": "string"
           },
           "title": "Tools",
-          "type": "array"
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [

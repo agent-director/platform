@@ -14,8 +14,10 @@ from typing import Any, override
 import pytest
 import yaml
 
+from contracts.definitions import IMAGE_REPOSITORY_PATTERN
 from scripts.image_inventory import (
     MAX_REFERRER_PAGES,
+    REPOSITORY,
     Exemption,
     Image,
     InventoryError,
@@ -1911,3 +1913,42 @@ def test_run_tool_returns_timeout_error_instead_of_hanging(
     result = run_tool(["crane", "digest", "example.com/a:1"], timeout=5)
     assert result.returncode == 124
     assert "timed out" in result.stderr
+
+
+# The contracts pattern for `transport.image` and REPOSITORY must give the same answer.
+IMAGE_NAMES = {
+    "ghcr.io/agent-director/toolkit-core-mcp": True,
+    "registry.example.com/a/b/c": True,
+    "a.b/c": True,
+    "ghcr.io/a--b/c": True,
+    "ghcr.io/a__b/c.d_e-f": True,
+    "ghcr.io/octo_acme/x": True,
+    "127.0.0.1/x": True,
+    "ghcr.io/a:1": False,
+    "ghcr.io/a@sha256:" + "0" * 64: False,
+    "ghcr.io:443/a/b": False,
+    "ghcr.io/Agent/b": False,
+    "GHCR.io/a/b": False,
+    "https://ghcr.io/a/b": False,
+    "library/nginx": False,
+    "localhost/x": False,
+    "ghcr.io": False,
+    "ghcr.io/": False,
+    "ghcr.io/a/b/": False,
+    "ghcr.io/a./b": False,
+    "ghcr.io/a_/b": False,
+    "ghcr.io/a-/b": False,
+    "ghcr.io/a..b/c": False,
+    "ghcr.io/a___b/c": False,
+    "ghcr.io/a_.b/c": False,
+    "ghcr.io/a/b\n": False,
+    "ghcr-.io/a/b": False,
+    "": False,
+}
+
+
+def test_the_definitions_and_the_inventory_agree_on_image_names() -> None:
+    assert IMAGE_REPOSITORY_PATTERN == f"^{REPOSITORY.pattern}$"
+    for name, accepted in IMAGE_NAMES.items():
+        assert bool(re.fullmatch(IMAGE_REPOSITORY_PATTERN, name)) is accepted, name
+        assert bool(REPOSITORY.fullmatch(name)) is accepted, name

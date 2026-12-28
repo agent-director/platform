@@ -5,3 +5,4 @@ kind: sandbox_mcp
 transport:
   kind: stdio
   command: ["toolkit-mcp-server", "--root", "/workspace"]
+  image: ghcr.io/agent-director/toolkit-fs-mcp

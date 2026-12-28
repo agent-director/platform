@@ -10,7 +10,8 @@ schema_version: 1
 
 # The identifier other definitions use to refer to this integration. 1 to 63
 # characters: lowercase letters, digits and hyphens, starting with a letter or
-# digit. Unique among integrations.
+# digit. Unique among integrations. The slug platform is reserved for tools the
+# platform provides.
 slug: {{ project_slug }}-mcp
 
 # Display name. 1 to 256 characters, at least one of them not a space, tab or line break.
@@ -29,14 +30,23 @@ transport:
   kind: stdio
 
   # stdio only: the program and its arguments, 1 to 64 elements of at most 4096
-  # characters each. The first element, the program, must not be blank. It runs only
-  # inside the sandbox. toolkit-mcp-server is the console script that pyproject.toml
-  # defines for this repository's server.
+  # characters each. The first element, the program, must not be blank. It runs
+  # inside the sandbox. A check of a release may also start it once, in a container
+  # without network, so it must start without network or credentials.
+  # toolkit-mcp-server is the console script that pyproject.toml defines for this
+  # repository's server.
   command: ["toolkit-mcp-server"]
 
-# To reach a server over HTTP instead, replace the two lines under `transport`
-# (kind and command) with the lines below. An http transport sets `url` and no
-# `command`; a stdio transport sets `command` and neither `url` nor `query_params`.
+  # stdio only, optional: the container image that holds `command`, as a registry
+  # host and path in lowercase, without a port, tag or digest. The host holds a dot,
+  # as in ghcr.io. This file is committed before the image is built, so it cannot
+  # name a digest.
+  image: {{ image_registry }}/{{ project_slug }}-mcp
+
+# To reach a server over HTTP instead, replace the lines under `transport` (kind,
+# command and image) with the lines below. An http transport sets `url` and no
+# `command` and no `image`; a stdio transport sets `command` and neither `url` nor
+# `query_params`.
 # `url` must be an https URL with a DNS host name (not an IP address), an
 # optional port and an optional path made of printable ASCII characters. It may not
 # hold credentials, a query string or a fragment. `query_params` takes the place of
