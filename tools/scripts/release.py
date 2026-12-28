@@ -622,12 +622,16 @@ def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
     return [Commit(*fields[index : index + 3]) for index in range(0, len(fields), 3)]
 
 
-# The opening line of a code block, also one inside a list item. A backtick after the
-# opening ones makes the line inline code.
-FENCE = re.compile(r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
-DETAILS_START = re.compile(r"\s*<details\b", re.IGNORECASE)
+# What may stand before a block: indentation and the markers of list items.
+BLOCK_INDENT = r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*"
+# The opening line of a code block. A backtick after the opening ones makes the line
+# inline code.
+FENCE = re.compile(rf"{BLOCK_INDENT}(`{{3,}}(?=[^`]*$)|~{{3,}})")
+DETAILS_START = re.compile(rf"{BLOCK_INDENT}<details\b", re.IGNORECASE)
 # The usual opening line, as opposed to prose about the tag.
-DETAILS_BLOCK = re.compile(r"\s*<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE)
+DETAILS_BLOCK = re.compile(
+    rf"{BLOCK_INDENT}<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE
+)
 DETAILS_END = re.compile(r"</details\s*>", re.IGNORECASE)
 TRAILER = re.compile(r"[A-Za-z][A-Za-z-]*(?:: | #)")
 # A Markdown heading or a horizontal rule, which ends a paragraph without a blank line.

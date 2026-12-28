@@ -4169,7 +4169,9 @@ def test_upgrade_base_after_a_release_depends_on_what_the_change_touches(
     publish(registry, released, tag="0.0.9")
     publish(registry, newest, tag="0.0.10")
     publish(registry, base)
-    change = change_file(plan_repo, path)
+    change_file(plan_repo, path)
+    # Every commit of the change counts, not only its last one.
+    change = commit(plan_repo, "fix: something else")
     code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, change)
     assert (code, err) == (0, "")
     record = base_record(plan_repo)

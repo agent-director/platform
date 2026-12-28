@@ -311,8 +311,9 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
             f"{advice} to say so"
         )
     older = older_releases(root)
-    # An entry that a revert brings back is not new either.
-    unchanged = [before, *(entries for _, entries in current)]
+    # A revert may bring an entry back, but only one that the last release still has. The
+    # notes after that release would announce any other one again.
+    unchanged = [before, current[-1][1]]
     for name, files in sorted(now.items()):
         if any(files == known.get(name) for known in unchanged):
             continue

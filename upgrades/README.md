@@ -44,11 +44,11 @@ The title, the steps and the rest of the text are copied into the release notes,
 
 ## Commands
 
-Run them with `mise exec -- uv run --no-project tools/scripts/upgrade_entries.py <command>`.
+Run them with `mise exec -- uv run --no-project tools/scripts/upgrade_entries.py <command>`. `<commit>` is a full SHA.
 
 - `check`: validate every entry. With `--base <commit>` it also refuses to delete an entry that the newest `v*` tag does not contain, to change or repeat one that a release contains, and to add `not-carried` once there is a release. These rules start with the first release commit. For changing, repeating and `not-carried`, a release commit counts even before its tag exists. This needs the full history and the `v*` tags.
 - `pending --base <commit>`: list the entries that the commit does not have, oldest first.
 - `render --base <commit>`: print them as in the release notes.
-- `require --base <commit>`: fail when the pull request is marked as breaking and adds no entry. `--pull-request <file>` is the JSON that `gh api repos/<owner>/<name>/pulls/<number>` prints. Without it, every commit after the base is checked on its own, as in the merge queue.
+- `require --base <commit>`: fail when the pull request is marked as breaking and adds no entry. `--pull-request <file>` is the JSON that `gh api repos/<owner>/<name>/pulls/<number>` prints. Without it, every commit after the base is checked on its own, as in the merge queue, and must also keep the rules of `check --base`. This needs the full history and the `v*` tags too.
 
 [CONTRIBUTING.md](../CONTRIBUTING.md#declaring-a-breaking-change) says when an entry is needed and when it is deleted.

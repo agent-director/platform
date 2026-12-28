@@ -374,6 +374,20 @@ def test_check_accepts_a_revert_that_brings_a_released_entry_back(
     assert run("check", "--base", base) == (0, "", "")
 
 
+def test_check_refuses_to_bring_an_entry_back_that_the_next_release_lacks(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    git(repo, "tag", "v0.0.1")
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    commit_all(repo, "chore: deletes a released entry")
+    base = commit(repo, "chore(release): 0.0.2")
+    add_entry(repo, "2027-01-01-x")
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "v0.0.1 already contains an entry of this name" in err
+
+
 def test_check_refuses_a_released_entry_under_a_new_name(repo: Path, run: Run) -> None:
     add_entry(repo, "2027-01-01-x")
     base = commit_all(repo, "feat!: adds x")
@@ -591,6 +605,7 @@ def test_a_footer_starts_a_paragraph_outside_of_blocks(
         f"* {FENCE}\n\nBREAKING CHANGE: x\n  {FENCE}\n",
         f"+ {FENCE}\n\nBREAKING CHANGE: x\n  {FENCE}\n",
         f"1) {FENCE}\n\nBREAKING CHANGE: x\n   {FENCE}\n",
+        "<details>\n- <details>\n  </details>\n\nBREAKING CHANGE: x\n</details>\n",
         "<DETAILS>\n\nBREAKING CHANGE: x\n</DETAILS>\n",
         # A colon is followed by a space or the end of the line.
         "BREAKING CHANGE:x\n",
@@ -993,8 +1008,12 @@ def test_the_ci_step_sees_the_releases_a_shallow_checkout_lacks(ci: CiStep) -> N
     merge_commit(ci.origin, "wip")
     done = ci.run("pull_request", title="chore: tidies")
     assert done.returncode == 1 and "was deleted" in done.stderr
+    # The queue names the commit at fault, also when others follow it.
+    guilty = head(ci.origin)
+    commit(ci.origin, "fix: ordinary")
     done = ci.run("merge_group", base=base)
     assert done.returncode == 1 and "was deleted" in done.stderr
+    assert guilty in done.stderr
 
 
 @pytest.mark.parametrize("tagged", [False, True])
