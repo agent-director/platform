@@ -531,7 +531,7 @@
           },
           "scope": {
             "const": "global",
-            "description": "Credentials of a single project are not listed. The list can hold credentials of an outside account or made for an integration, which a model cannot use. The response does not say which; a request that names one is refused with a 422.",
+            "description": "Credentials of a single project are not listed, and neither are those of an outside account or made for an integration, which a model cannot use.",
             "title": "Scope",
             "type": "string"
           },
@@ -4697,13 +4697,14 @@
             "description": "Too many requests."
           }
         },
-        "summary": "List the global credentials, without their secrets",
+        "summary": "List the global credentials that a model can use, without their secrets",
         "tags": [
           "catalog"
         ],
         "x-auth": "human",
         "x-constraints": [
-          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+          "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+          "a credential that belongs to an outside account, as every one made for an integration does, is left out"
         ],
         "x-permissions": [
           "platform.catalog.view"

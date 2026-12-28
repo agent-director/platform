@@ -552,6 +552,42 @@ def test_the_account_of_an_imported_credential_is_locked_until_the_commit(
     assert waiter.error is None
 
 
+def _new_account_of_bob(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "gh-bob"]
+    rows[0].update(id="acct-" + "n" * 24, slug="bobs-second")
+
+
+def _bound_to_the_new_account(rows: list[Any]) -> None:
+    _only_personal(rows)
+    rows[0]["account"] = "bobs-second"
+
+
+# The lock of a non-key update, which the foreign keys of the new account let through.
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1 FROM data_areas WHERE slug = 'personal' FOR NO KEY UPDATE",
+        "SELECT 1 FROM users WHERE login = 'bob' FOR NO KEY UPDATE",
+    ],
+)
+def test_the_area_and_user_of_a_new_account_are_locked_until_the_commit(
+    statement: str, pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(
+        pair,
+        tmp_path,
+        {"outside_accounts": _new_account_of_bob, BINDINGS: _bound_to_the_new_account},
+    )
+    waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
+    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
+    waiter.join()
+    (entry,) = report.role_grants
+    assert entry["target"] is not None
+    assert entry["target"]["account"]["slug"] == "bobs-second"
+    assert waiter.blocked is True
+    assert waiter.error is None
+
+
 def test_an_area_added_by_another_session_waits_for_the_import(
     pair: Any, tmp_path: Path
 ) -> None:

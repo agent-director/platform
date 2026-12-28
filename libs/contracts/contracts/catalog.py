@@ -549,10 +549,8 @@ class CredentialSummary(BaseModel):
     credential_type: CredentialType
     scope: Literal["global"] = Field(
         description=(
-            "Credentials of a single project are not listed. The list can hold "
-            "credentials of an outside account or made for an integration, which a "
-            "model cannot use. The response does not say which; a request that names "
-            "one is refused with a 422."
+            "Credentials of a single project are not listed, and neither are those of "
+            "an outside account or made for an integration, which a model cannot use."
         )
     )
     rotated_at: AwareDatetime | None = Field(

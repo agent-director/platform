@@ -1062,7 +1062,13 @@ CATALOG_ROUTES: dict[
         "/api/credentials",
         CATALOG_VIEW,
         {200, 422},
-        (CATALOG_OWNER,),
+        (
+            CATALOG_OWNER,
+            (
+                "a credential that belongs to an outside account, as every one made "
+                "for an integration does, is left out"
+            ),
+        ),
     ),
     "listProjectModels": (
         "GET",

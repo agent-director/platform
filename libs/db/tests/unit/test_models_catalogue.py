@@ -69,6 +69,7 @@ from agent_director_db.models.config_schemas import (
     registered_json_columns,
     validate_row,
 )
+from agent_director_db.yamlio.schemas import BundleDataArea, BundleOutsideAccount
 from contracts import enums as contract_enums
 from contracts.catalog import REDACTED_SLUG, CredentialType
 from contracts.definitions import (
@@ -76,6 +77,7 @@ from contracts.definitions import (
     AgentInstructionProfile,
     BlockDefinition,
     InstructionProfileDefinition,
+    IntegrationDefinition,
     IntegrationTransport,
     Slug,
     VariantDefinition,
@@ -2960,6 +2962,7 @@ class Boundary:
         self.variant = self.builder.variant(slug="bv")
         self.profile = self.builder.profile(slug="bp")
         self.integration = self.builder.integration(slug="bi")
+        self.area = self.builder.area(slug="bd")
         self.count = 0
 
     def accepts(self, action: Callable[[], object]) -> bool:
@@ -2982,6 +2985,35 @@ def _boundary(env: Mapping[str, str], owner: str) -> Generator[Boundary]:
         connection.transaction(force_rollback=True),
     ):
         yield Boundary(connection, owner)
+
+
+_BUNDLE_STAMPS = {
+    "created_at": "2026-01-01T00:00:00.000000Z",
+    "updated_at": "2026-01-01T00:00:00.000000Z",
+    "version": 1,
+}
+
+
+def _bundle_area(**fields: object) -> object:
+    return BundleDataArea.model_validate(
+        {"owner": "alice", "slug": "s", "name": "n", **_BUNDLE_STAMPS, **fields}
+    )
+
+
+def _bundle_account(**fields: object) -> object:
+    return BundleOutsideAccount.model_validate(
+        {
+            "owner": "alice",
+            "slug": "s",
+            "name": "n",
+            "provider": "p",
+            "kind": "bot",
+            "represents": None,
+            "area": "a",
+            **_BUNDLE_STAMPS,
+            **fields,
+        }
+    )
 
 
 def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> None:
@@ -3055,6 +3087,15 @@ def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> N
             lambda v: variant_def(description=v),
             _definition_extra(table),
         )
+    add("data_areas", "name", 256, True, lambda v: _bundle_area(name=v))
+    add(
+        "outside_accounts",
+        "name",
+        256,
+        True,
+        lambda v: _bundle_account(name=v),
+        _definition_extra("outside_accounts"),
+    )
     add("model_deployments", "provider", 256, True, lambda v: deployment(provider=v))
     add(
         "model_deployments",
@@ -3134,6 +3175,11 @@ def _definition_extra(table: str) -> Callable[[Boundary], dict[str, object]]:
             "integrations": {"kind": "platform_mcp", "transport": GOOD_TRANSPORT},
             "instruction_profiles": {"category": "identity", "body": "b"},
             "variants": {"prompt_prefix": "p"},
+            "outside_accounts": {
+                "provider": PROVIDER,
+                "kind": "bot",
+                "area_id": b.area,
+            },
             "agents": {
                 "logical_model_id": b.model,
                 "default_tool_scope": {"tools": []},
@@ -3493,6 +3539,18 @@ SLUG_CASES: list[tuple[str, bool]] = [
 ]
 
 
+def _integration_with(**fields: object) -> object:
+    return IntegrationDefinition.model_validate(
+        {
+            "slug": "s",
+            "name": "n",
+            "kind": "platform_mcp",
+            "transport": GOOD_TRANSPORT,
+            **fields,
+        }
+    )
+
+
 def test_slugs_and_node_keys_agree_with_contracts_and_the_id_rule(
     world: World,
 ) -> None:
@@ -3513,6 +3571,28 @@ def test_slugs_and_node_keys_agree_with_contracts_and_the_id_rule(
                 contracts_slug,
                 expected,
             )
+            for table, column, contract in (
+                ("data_areas", "slug", _bundle_area),
+                ("outside_accounts", "slug", _bundle_account),
+                ("outside_accounts", "provider", _bundle_account),
+                ("integrations", "provider", _integration_with),
+            ):
+                row = _row_for(b, table, _definition_extra(table)(b))
+                row[column] = value
+                _agrees(
+                    f"{table}.{column} {value!r}",
+                    b.accepts(
+                        lambda table=table, row=row: _insert_row(
+                            b.connection, table, row
+                        )
+                    ),
+                    contracts_accepts(
+                        lambda contract=contract, column=column, value=value: contract(
+                            **{column: value}
+                        )
+                    ),
+                    expected,
+                )
             node_row: dict[str, object] = {
                 "id": make_id("wnode"),
                 "owner_id": b.owner,

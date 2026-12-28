@@ -647,7 +647,8 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = {
       "platform.catalog.view"
     ],
     "constraints": [
-      "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+      "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+      "a credential that belongs to an outside account, as every one made for an integration does, is left out"
     ],
     "auth": "human",
     "status": "planned",

@@ -250,7 +250,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List the global credentials, without their secrets */
+        /** List the global credentials that a model can use, without their secrets */
         get: operations["listCredentials"];
         put?: never;
         post?: never;
@@ -876,7 +876,7 @@ export interface components {
             rotated_at: string | null;
             /**
              * Scope
-             * @description Credentials of a single project are not listed. The list can hold credentials of an outside account or made for an integration, which a model cannot use. The response does not say which; a request that names one is refused with a 422.
+             * @description Credentials of a single project are not listed, and neither are those of an outside account or made for an integration, which a model cannot use.
              * @constant
              */
             scope: "global";
