@@ -189,6 +189,7 @@ class DirectoryTree:
         # deadline, while a file or a buffer could fill up and lose the error.
         args = ("ls-files", "--stage", "-z")
         empty = True
+        unclear: TreeGap | None = None
         root = self._open()
         try:
             with _Git(
@@ -197,9 +198,13 @@ class DirectoryTree:
                 for fields, path in _listing(git):
                     empty = False
                     kind = _kind(fields[0])
-                    if kind is not EntryKind.FILE and _is_file_beneath(root, path):
-                        # The disk counts, and a file took the place of the link.
-                        kind = EntryKind.FILE
+                    if kind is not EntryKind.FILE:
+                        # The disk counts, where a file can have taken its place.
+                        try:
+                            if _is_file_beneath(root, path):
+                                kind = EntryKind.FILE
+                        except TreeGap as gap:
+                            unclear = gap
                     yield Entry(path, kind)
                 failed = not all(line.startswith(b"warning: ") for line in git.stderr)
         finally:
@@ -207,6 +212,8 @@ class DirectoryTree:
         if empty or failed:
             # An empty listing is also what git gives when the index is gone.
             raise TreeGap(ScanGap.UNREADABLE)
+        if unclear is not None:
+            raise unclear
 
     def _walk(self, deadline: float) -> Generator[Entry]:
         size = 0
@@ -289,12 +296,16 @@ def _parent_beneath(root: int, path: str) -> Generator[tuple[int, str]]:
 
 
 def _is_file_beneath(root: int, path: str) -> bool:
+    """Raises ``TreeGap`` if the disk does not tell."""
     try:
         with _parent_beneath(root, path) as (directory, name):
             found = os.stat(name, dir_fd=directory, follow_symlinks=False)
             return stat.S_ISREG(found.st_mode)
-    except (OSError, TreeGap):
+    except (FileNotFoundError, NotADirectoryError):
+        # A link in the place of a folder on the way is no directory either.
         return False
+    except OSError:
+        raise TreeGap(ScanGap.UNREADABLE) from None
 
 
 def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:

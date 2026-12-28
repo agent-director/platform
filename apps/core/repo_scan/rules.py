@@ -125,9 +125,10 @@ _CI_FILE = re.compile(
 _YAML = _names("*.yaml", "*.yml")
 _LOCK_FILE = _names("pnpm-lock.yaml", "*/pnpm-lock.yaml")
 
-# At the start of a line or after a space, not in "http://h/#a". The end is any line
-# break of YAML, or what follows a lone carriage return would pass for a comment.
-_COMMENT = re.compile(r"(?<!\S)#[^\n\r\x85\u2028\u2029]*")
+# At the start of a line or after a space or tab, not in "http://h/#a". Only these
+# spaces and line breaks count in YAML: after a no-break space, "#" is plain text, and
+# behind a lone carriage return the next line starts.
+_COMMENT = re.compile(r"(?:\A|(?<=[ \t\n\r\x85\u2028\u2029]))#[^\n\r\x85\u2028\u2029]*")
 
 
 def _without_sure_comments(text: str) -> str:
@@ -162,6 +163,10 @@ _SECURITY_CHECK = re.compile(
     r"trivy|codeql|semgrep|gitleaks|dependency-review|osv-scanner|pip-audit",
     re.IGNORECASE,
 )
+
+# In a Jenkinsfile. This also cuts off what follows "https://", so a check there is
+# missed; a comment never passes for one.
+_GROOVY_COMMENT = re.compile(r"//[^\n\r]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
 
 # --- Rules on dependencies ----------------------------------------------------------
 
@@ -242,6 +247,7 @@ def _declared(document: object) -> Iterator[str]:
         node = waiting.pop()
         if isinstance(node, list):
             waiting.extend(node)
+            continue
         if not isinstance(node, dict):
             continue
         for key, value in node.items():
@@ -488,8 +494,12 @@ def _check_content(path: str, text: str, found: _Findings) -> None:
         found.surfaces.add(RepoSurface.public_ingress)
     if _is_schema(folded) and _PERSONAL_DATA.search(text):
         found.surfaces.add(RepoSurface.personal_data)
-    if _CI_FILE.fullmatch(path) and _SECURITY_CHECK.search(_COMMENT.sub("", text)):
-        found.ci = "gated"
+    if _CI_FILE.fullmatch(path):
+        code = _COMMENT.sub("", text)
+        if path == "Jenkinsfile":
+            code = _GROOVY_COMMENT.sub("", code)
+        if _SECURITY_CHECK.search(code):
+            found.ci = "gated"
     if dependencies := _manifest_reader(folded):
         for dependency in dependencies(text):
             _check_dependency(_same(dependency), found)

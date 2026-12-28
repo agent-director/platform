@@ -101,9 +101,9 @@ def scan_repository(path: Path, commit: str | None) -> int:
 
 def open_tree(path: Path, commit: str | None) -> BareRepoTree | DirectoryTree:
     """Choose how to read ``path``: at a commit, or as it is on disk."""
-    checkout = path / ".git"
-    if os.path.lexists(checkout):
-        return DirectoryTree(path) if commit is None else BareRepoTree(checkout, commit)
+    git_dir = path / ".git"
+    if os.path.lexists(git_dir):
+        return DirectoryTree(path) if commit is None else BareRepoTree(git_dir, commit)
     if commit is not None:
         return BareRepoTree(path, commit)
     if os.path.isfile(path / "HEAD") and os.path.isdir(path / "objects"):

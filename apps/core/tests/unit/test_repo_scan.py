@@ -148,6 +148,8 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", '{"a": "see #1", "kind": "Ingress"}', "public_ingress"),
         ("k8s/a.yaml", "{a: 'see #1', kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "# c\u2028kind: Ingress", "public_ingress"),
+        ("k8s/a.yaml", "{note: b\u00a0#c, kind: Ingress}", "public_ingress"),
+        ("k8s/a.yaml", "{note: b\u3000#c, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
         (
@@ -226,6 +228,7 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("k8s/a.yaml", "# kind: Ingress"),
         ("k8s/a.yaml", "a: 1\n  ## kind: Ingress"),
         ("k8s/a.yaml", "a: 1 # kind: Ingress"),
+        ("k8s/a.yaml", "a: 1\t# kind: Ingress"),
         ("k8s/a.yaml", "kind: IngressClass"),
         ("k8s/a.yaml", "someKind: Ingress\ntype: ClusterIP"),
         ("k8s/a.yaml", 'tailscale.com/funnel: "false"'),
@@ -284,7 +287,7 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
             "payment",
         ),
         ("package.json", '{"dependencies": {"p": "npm:passport@1"}}', "auth"),
-        ("package.json", '﻿{"dependencies": {"passport": "1"}}', "auth"),
+        ("package.json", '\ufeff{"dependencies": {"passport": "1"}}', "auth"),
         ("go.mod", "require (\n\tgolang.org/x/oauth2 v0.1.0\n)", "auth"),
         ("go.mod", "require github.com/golang-jwt/jwt/v5 v5.0.0", "auth"),
         ("go.mod", "require github.com/stripe/stripe-go/v80 v80.0.0", "payment"),
@@ -402,6 +405,24 @@ def test_every_flag_library_counts(name: str) -> None:
     assert facts["flag_maturity"] == "present"
 
 
+@pytest.mark.parametrize(
+    ("content", "maturity"),
+    [
+        ("sh 'make' // then trivy", "basic"),
+        ("/* semgrep\n later */ sh 'make'", "basic"),
+        ("sh 'make' /* trivy", "basic"),
+        ("# trivy\nsh 'make'", "basic"),
+        ("// first\nsh 'trivy fs .'", "gated"),
+        ("/* a */ sh 'trivy fs .' /* b */", "gated"),
+    ],
+)
+def test_a_comment_in_a_jenkinsfile_is_no_security_check(
+    content: str, maturity: str
+) -> None:
+    facts = scan(FakeTree({"Jenkinsfile": content})).facts
+    assert facts["ci_maturity"] == maturity
+
+
 def test_flags_and_telemetry() -> None:
     files = {"requirements.txt": "openfeature-sdk\nopentelemetry-api"}
     facts = scan(FakeTree(files)).facts
@@ -457,6 +478,8 @@ def test_other_encodings_are_read(mark: bytes, encoding: str) -> None:
         "- " * 125_000,
         "a#" * 125_000,
         "kind#" * 50_000,
+        "/*" * 125_000,
+        "/* */" * 50_000,
         "\n" * 250_000,
         "birth_" * 40_000,
         "@" * 250_000,
@@ -468,7 +491,8 @@ def test_no_content_makes_a_rule_slow(text: str) -> None:
     names = ("a.yaml", "a.sql", "package.json", "pyproject.toml", "go.mod")
     for name in (*names, "requirements.txt"):
         rules._check_content(name, text, rules._Findings())
-    rules._check_content(".gitlab-ci.yml", text, rules._Findings())
+    for name in (".gitlab-ci.yml", "Jenkinsfile"):
+        rules._check_content(name, text, rules._Findings())
     # Far above the second it takes, and far below what a quadratic rule would.
     assert time.monotonic() - started < 20
 
@@ -484,9 +508,9 @@ def peak():
     return used if sys.platform == "darwin" else used * 1024
 
 before = peak()
-for line in ("a", "kind ", "a#"):
+for line in ("a", "kind ", "a#", "/*"):
     text = (line * rules.MAX_FILE_BYTES)[: rules.MAX_FILE_BYTES]
-    for name in ("a.yaml", ".gitlab-ci.yml", "a.sql", "requirements.txt") * 10:
+    for name in ("a.yaml", "Jenkinsfile", "a.sql", "requirements.txt") * 10:
         rules._check_content(name, text, rules._Findings())
 print(peak() - before)
 """
@@ -1152,6 +1176,47 @@ def test_a_file_that_replaced_a_tracked_link_is_read(tmp_path: Path) -> None:
     assert (result.floor_tier, result.gaps) == ("T2", ())
 
 
+@pytest.mark.parametrize(
+    ("why", "gap"),
+    [("depth", ScanGap.TOO_DEEP), ("permission", ScanGap.UNREADABLE)],
+)
+def test_a_link_that_cannot_be_checked_on_disk_is_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str, gap: ScanGap
+) -> None:
+    root = write(tmp_path / "r", {"fly.toml": ""})
+    (root / "a/b").mkdir(parents=True)
+    (root / "a/b/migrations").symlink_to("../../fly.toml")
+    commit(root)
+    assert scan(DirectoryTree(root)).gaps == ()
+    if why == "depth":
+        monkeypatch.setattr(tree, "MAX_DEPTH", 1)
+    else:
+        real_open = os.open
+
+        def refuse(path: str, flags: int, *, dir_fd: int | None = None) -> int:
+            if path == "b":
+                raise PermissionError
+            return real_open(path, flags, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", refuse)
+    result = scan(DirectoryTree(root))
+    assert_incomplete(result, gap)
+    # The rest of the listing and what the name of the link says still count.
+    assert result.facts["detected_surfaces"] == ["db_migration", "public_ingress"]
+
+
+def test_a_link_whose_folder_became_a_link_is_no_gap(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"b": ""})
+    (root / "d").mkdir()
+    (root / "d/a.yaml").symlink_to("../b")
+    commit(root)
+    (root / "d/a.yaml").unlink()
+    (root / "d").rmdir()
+    assert scan(DirectoryTree(root)).gaps == ()
+    (root / "d").symlink_to(".")
+    assert scan(DirectoryTree(root)).gaps == ()
+
+
 def test_no_descriptor_stays_open(tmp_path: Path) -> None:
     names = ("folder.yaml", "pipe.yaml", "link.yaml", "gone.yaml", "good.yaml")
     root = write(tmp_path / "r", dict.fromkeys(names, ""))
@@ -1242,8 +1307,7 @@ def test_a_repository_cannot_make_git_run_a_program(
     hooks.mkdir()
     for hook in ("post-index-change", "reference-transaction", "fsmonitor-watchman"):
         os.symlink(trap(), hooks / hook)
-    git_config = ("config", "core.hooksPath", str(hooks))
-    git(root, *git_config)
+    git(root, "config", "core.hooksPath", str(hooks))
     for source in (DirectoryTree(root), BareRepoTree(root / ".git")):
         assert scan(source).facts["detected_surfaces"] == ["public_ingress"]
 
