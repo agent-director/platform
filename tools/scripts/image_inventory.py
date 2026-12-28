@@ -142,14 +142,16 @@ class InventoryLoader(yaml.SafeLoader):
     """A YAML loader for plain data: PyYAML and Helm read anything else differently."""
 
     @override
-    def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
+    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
         event = self.peek_event()
         line = f"line {event.start_mark.line + 1}"
         if isinstance(event, yaml.AliasEvent):
             raise InventoryError(f"{line}: write the value again, not an alias")
         if getattr(event, "tag", None) is not None:
             raise InventoryError(f"{line}: write the value without a tag")
-        node = super().compose_node(parent, index)
+        # PyYAML passes None, an int or a node as `index`, and always returns a node.
+        # types-PyYAML before 6.0.12.20261223 says otherwise, so both are `Any` here.
+        node: Any = super().compose_node(parent, index)
         if (
             isinstance(node, yaml.ScalarNode)
             and node.style is None
