@@ -4151,6 +4151,7 @@ def test_upgrade_base_does_not_expect_an_image_that_the_change_adds(
     ("path", "kind"),
     [
         ("charts/platform/values.yaml", "release"),
+        ("charts/image-policy/values.yaml", "release"),
         ("libs/db/agent_director_db/models/x.py", "release"),
         ("libs/db/tests/x.py", "main"),
         ("apps/core/x.py", "main"),
@@ -6833,6 +6834,7 @@ def test_tag_state_writes_no_output_when_it_refuses(
 
 
 @pytest.mark.usefixtures("platform_repository")
+@pytest.mark.parametrize("flags", [[], ["--github-output"]])
 @pytest.mark.parametrize("state", ["absent", "resumable"])
 @pytest.mark.parametrize(
     ("answer", "message"),
@@ -6847,6 +6849,7 @@ def test_tag_state_refuses_to_pass_over_an_unpublished_tag(
     repo: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
     state: str,
     answer: dict[str, Any],
     message: str,
@@ -6863,7 +6866,7 @@ def test_tag_state_refuses_to_pass_over_an_unpublished_tag(
     output = repo / "github-output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     code = release.main(
-        ["tag-state", "0.0.10", "--commit", RELEASED_COMMIT, "--github-output"],
+        ["tag-state", "0.0.10", "--commit", RELEASED_COMMIT, *flags],
         root=repo,
         runner=api,
     )

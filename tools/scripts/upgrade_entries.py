@@ -298,33 +298,35 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
     if not current:
         return
     before, now = entries_at(root, base), entry_files(source)
-    label, newest = current[0]
-    for name in sorted(before.keys() - newest.keys() - now.keys()):
+    # Only a tag proves which version was released. Without one, any prepared version may
+    # still be the first, also one that lacks the entry.
+    released = current[0][1] if release.version_tags(root) else {}
+    for name in sorted(before.keys() - released.keys() - now.keys()):
         # A release commit fixes the text of the entries it contains.
-        fixed = any(name in released for _, released in current[1:])
+        fixed = any(name in entries for _, entries in current)
         advice = "add a new entry" if fixed else "rewrite its text"
         raise release.ReleaseError(
-            f"{DIRECTORY}/{release.one_line(name)} was deleted, but {label} does not "
-            "contain it; keep it until a release does. If its change was reverted, "
+            f"{DIRECTORY}/{release.one_line(name)} was deleted before the newest v* tag "
+            "contains it; keep it until then. If its change was reverted, "
             f"{advice} to say so"
         )
     older = older_releases(root)
     # An entry that a revert brings back is not new either.
-    unchanged = [before, *(released for _, released in current)]
+    unchanged = [before, *(entries for _, entries in current)]
     for name, files in sorted(now.items()):
         if any(files == known.get(name) for known in unchanged):
             continue
         entry = read_entry(source, name, files)
-        for label, released in [*current, *older]:
+        for label, entries in [*current, *older]:
             # The notes and the pending list go by name, so new text under a name that is
             # already released would reach nobody, and old text under a new name would be
             # announced again.
-            if name in released:
+            if name in entries:
                 raise release.ReleaseError(
                     f"{entry.path}: {label} already contains an entry of this name; "
                     "leave that one as it is and write a new one"
                 )
-            for old_name, old_files in released.items():
+            for old_name, old_files in entries.items():
                 if files == old_files:
                     raise release.ReleaseError(
                         f"{entry.path}: repeats {DIRECTORY}/{release.one_line(old_name)}, "

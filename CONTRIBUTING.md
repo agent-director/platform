@@ -561,7 +561,7 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
 
 ### Declaring a breaking change
-A change is breaking when an existing installation needs more than a normal deploy to keep working, or when it loses something on the way. Examples are a renamed chart value, a Secret that the operator must create, a workflow type that no longer runs, data that cannot be carried over, and a definition or an export that is refused from then on.
+A change is breaking when an existing installation needs more than a normal deploy to keep working, or when it loses something on the way. Examples are a renamed chart value, a Secret that the operator must create, a workflow type that no longer runs, data that cannot be carried over, and a definition or an export that is refused from then on. Until the first release, an in-place edit of `0001_baseline` is breaking only when the import refuses the data that the old version exported.
 
 1. Mark the pull request title with `!`. A footer `BREAKING CHANGE: <text>` in the description has the same effect. It starts a paragraph or follows other footers.
 2. Add a directory `upgrades/<YYYY-MM-DD>-<slug>/`. [`upgrades/README.md`](upgrades/README.md) describes its files.
@@ -572,7 +572,7 @@ The maintainer approves the entry by merging the pull request. The release notes
 
 Entries are not kept forever:
 - Before the first release commit, delete all of them. Only `upgrades/README.md` stays.
-- After that, an entry may be deleted once the newest release contains it. `scan-and-lint` refuses to delete it earlier. If the first version was skipped, entries added since then stay until the next release commit. The notes of the first release leave them out. If the change was reverted before a release commit contains the entry, rewrite the entry to say so. After that, add a new entry that says so.
+- After that, an entry may be deleted once the newest `v*` tag contains it. `scan-and-lint` refuses to delete it earlier, also while the first version is prepared but not tagged. The notes of the first release leave such entries out. If the change was reverted before a release commit contains the entry, rewrite the entry to say so. After that, add a new entry that says so.
 - The content of a release is fixed from its release commit on, hours before its tag exists. From then on `scan-and-lint` refuses to change the entries it contains. To correct one, write a new entry.
 - An entry that repeats a released one word for word is refused, and a copy of any existing entry does not count as the entry of a breaking change. The reviewer has to notice a copy with small edits.
 

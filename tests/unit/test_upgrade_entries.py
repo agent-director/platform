@@ -260,7 +260,7 @@ def test_delete_needs_the_newest_release_to_contain_the_entry(
     shutil.rmtree(repo / "upgrades/2027-02-01-unreleased")
     code, _, err = run("check", "--base", base)
     assert code == 1
-    assert "2027-02-01-unreleased was deleted, but v0.0.1 does not contain it" in err
+    assert "2027-02-01-unreleased was deleted before the newest v* tag" in err
     git(repo, "tag", "v0.0.2")
     assert run("check", "--base", base) == (0, "", "")
 
@@ -312,8 +312,10 @@ def test_the_newest_release_in_preparation_counts(repo: Path, run: Run) -> None:
     add_entry(repo, "2027-01-01-x", MINIMAL.replace('"S"', '"Corrected"'))
     code, _, err = run("check", "--base", base)
     assert code == 1 and "the release commit of 0.0.2 already contains" in err
-    # An entry that the skipped version lacked can go once the next one has it.
+    # Version 0.0.1 can still become the first release, and it lacks the entry.
     shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    assert run("check", "--base", base)[0] == 1
+    git(repo, "tag", "v0.0.2", base)
     assert run("check", "--base", base) == (0, "", "")
 
 
@@ -381,6 +383,20 @@ def test_check_refuses_a_released_entry_under_a_new_name(repo: Path, run: Run) -
     assert code == 1 and "repeats upgrades/2027-01-01-x" in err
 
 
+def test_check_refuses_an_entry_of_an_older_release_under_a_new_name(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    git(repo, "tag", "v0.0.1")
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    base = commit_all(repo, "chore: deletes a released entry")
+    git(repo, "tag", "v0.0.2")
+    add_entry(repo, "2027-01-02-y")
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "repeats upgrades/2027-01-01-x" in err
+
+
 @pytest.mark.parametrize("earlier", [False, True])
 def test_a_release_in_preparation_already_fixes_its_entries(
     repo: Path, run: Run, earlier: bool
@@ -404,7 +420,7 @@ def test_a_release_in_preparation_already_fixes_its_entries(
     # A revert of its change needs an entry of its own as well.
     shutil.rmtree(repo / "upgrades/2027-01-01-x")
     code, _, err = run("check", "--base", base)
-    assert code == (1 if earlier else 0) and ("add a new entry" in err) == earlier
+    assert code == 1 and "add a new entry" in err
     git(repo, "checkout", "-q", "--", "upgrades")
 
     add_entry(repo, "2027-01-02-y", MINIMAL + 'data = "not-carried"\n')
@@ -415,14 +431,13 @@ def test_a_release_in_preparation_already_fixes_its_entries(
     later = commit_all(repo, "feat!: adds y")
     shutil.rmtree(repo / "upgrades/2027-01-02-y")
     # The release will not contain it, so an upgrade from there needs it.
-    oldest = "v0.0.1" if earlier else "the release commit of 0.0.2"
     code, _, err = run("check", "--base", later)
-    assert code == 1 and f"2027-01-02-y was deleted, but {oldest} does not" in err
+    assert code == 1 and "2027-01-02-y was deleted" in err
     assert "rewrite its text" in err
     # Once the tag exists, the release commit is the release.
     git(repo, "tag", "v0.0.2", f"{base}~1")
     code, _, err = run("check", "--base", later)
-    assert code == 1 and "v0.0.2 does not contain it" in err
+    assert code == 1 and "2027-01-02-y was deleted" in err
 
 
 def test_a_base_needs_the_full_history(
@@ -540,6 +555,8 @@ FENCE = "```"
         ("Refs: #1\n\nText\n", False),
         ("Fixes #1\n", True),
         ("## Upgrade\n", True),
+        ("### Upgrade\n", True),
+        ("<details>\n<details>\nx\n</details></details>\n", True),
         ("Text\n\n***\n", True),
         ("Text\n\n---\n", True),
         # Blocks that are closed, or that only look like one, hide nothing after them.
@@ -570,13 +587,20 @@ def test_a_footer_starts_a_paragraph_outside_of_blocks(
     "body",
     [
         "~~~\n\nBREAKING CHANGE: x\n~~~\n",
+        f"{FENCE}\n\nBREAKING CHANGE: x\n{FENCE}``\n",
+        f"* {FENCE}\n\nBREAKING CHANGE: x\n  {FENCE}\n",
+        f"+ {FENCE}\n\nBREAKING CHANGE: x\n  {FENCE}\n",
+        f"1) {FENCE}\n\nBREAKING CHANGE: x\n   {FENCE}\n",
+        "<DETAILS>\n\nBREAKING CHANGE: x\n</DETAILS>\n",
+        # A colon is followed by a space or the end of the line.
+        "BREAKING CHANGE:x\n",
         # A shorter fence, or one of the other character, does not close a block.
         f"{FENCE}`\n{FENCE}\n\nBREAKING CHANGE: x\n{FENCE}`\n",
         f"~~~\n{FENCE}\n\nBREAKING CHANGE: x\n~~~\n",
         "<details>\n<details>\n</details>\n\nBREAKING CHANGE: x\n</details>\n",
     ],
 )
-def test_a_footer_inside_of_a_block_does_not_count(body: str) -> None:
+def test_a_quoted_or_malformed_footer_does_not_count(body: str) -> None:
     assert not release.has_breaking_footer(body)
     assert release.has_breaking_footer(f"{body}\nBREAKING CHANGE: x")
 

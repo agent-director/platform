@@ -297,20 +297,20 @@ class GitCommit(Source):
             raise ValueError(f"invalid revision {sha!r}")
         self.root = root
         self.sha = sha
-        self._modes: dict[str, str] | None = None
+        self._files: dict[str, tuple[str, str]] | None = None
 
-    def _tree(self) -> dict[str, str]:
-        """Map every path of the commit to its mode, read once."""
-        if self._modes is None:
-            listing = git_bytes(self.root, "ls-tree", "-r", "-z", self.sha)
-            modes: dict[str, str] = {}
-            for entry in listing.decode("utf-8").split("\0"):
+    def _tree(self) -> dict[str, tuple[str, str]]:
+        """Map every path of the commit to its mode and blob ID, read once."""
+        if self._files is None:
+            listing = git(self.root, "ls-tree", "-r", "-z", self.sha)
+            files: dict[str, tuple[str, str]] = {}
+            for entry in filter(None, listing.split("\0")):
                 # `<mode> <type> <object>\t<path>`
-                fields, tab, path = entry.partition("\t")
-                if tab:
-                    modes[path] = fields.split(" ", 1)[0]
-            self._modes = modes
-        return self._modes
+                fields, _, path = entry.partition("\t")
+                mode, _, blob = fields.split(" ")
+                files[path] = (mode, blob)
+            self._files = files
+        return self._files
 
     def read_bytes(self, path: str) -> bytes:
         if path not in self._tree():
@@ -327,20 +327,15 @@ class GitCommit(Source):
         return path in self._tree()
 
     def mode(self, path: str) -> str | None:
-        return self._tree().get(path)
+        found = self._tree().get(path)
+        return found[0] if found else None
 
     def files(self, directory: str) -> dict[str, tuple[str, str]]:
-        listing = git(
-            self.root,
-            *("--literal-pathspecs", "ls-tree", "-r", "-z", self.sha, "--", directory),
-        )
-        found: dict[str, tuple[str, str]] = {}
-        for line in filter(None, listing.split("\0")):
-            # `<mode> <type> <object>\t<path>`
-            fields, _, path = line.partition("\t")
-            mode, _, blob = fields.split(" ")
-            found[path] = (mode, blob)
-        return found
+        return {
+            path: file
+            for path, file in self._tree().items()
+            if path == directory or path.startswith(f"{directory}/")
+        }
 
 
 @dataclass(frozen=True, order=True)
