@@ -394,6 +394,22 @@ def test_a_migration_of_vikunja_during_its_dump_is_not_in_the_facts(
     assert facts.databases["vikunja"].revision == _HEAD
 
 
+def test_a_migration_of_vikunja_before_the_snapshot_is_in_the_facts(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = digests._lock_tables
+
+    def lock(connection: Any, names: list[str]) -> None:
+        if "migration" in names:
+            with connect(case.vikunja.owner) as other:
+                run_sql(other, "INSERT INTO public.migration VALUES ('20270101000000')")
+        real(connection, names)
+
+    monkeypatch.setattr(digests, "_lock_tables", lock)
+    facts = case.dump()
+    assert facts.databases["vikunja"].revision == "20270101000000"
+
+
 def test_without_vikunja_the_set_holds_the_platform_only(case: _Case) -> None:
     facts = case.dump(vikunja_credentials=None)
     assert set(facts.databases) == {"platform"}
@@ -925,22 +941,16 @@ def test_a_signal_during_the_removal_leaves_nothing(
         seen.append(name)
         real(name, dir_fd=dir_fd)
 
-    ended = threading.Event()
     folder = backup_set.Folder(dumped.work)
 
     def action() -> None:
         folder.hold(backup_set._PLAIN_FILES)
         folder.discard()
 
-    # The signal may reach a thread other than the one that cleans up.
-    with folder, background(lambda: ended.wait(30)) as thread:
-        thread.start()
+    with folder:
         monkeypatch.setattr(backup_set.os, "unlink", unlink)
-        try:
-            with pytest.raises(SystemExit) as caught:
-                termination.run_until_signal(action, cleanup=folder.discard)
-        finally:
-            ended.set()
+        with pytest.raises(SystemExit) as caught:
+            termination.run_until_signal(action, cleanup=folder.discard)
     assert caught.value.code == 143
     assert set(seen) == {*_PLAIN, "set.json"}
     assert _names(dumped.work) == set()

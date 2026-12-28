@@ -125,7 +125,7 @@ def _set_local(connection: Connection, name: str, value: str) -> None:
 
 def _milliseconds(seconds: float) -> str:
     # The settings are 32-bit integers, and 0 would switch the timeout off.
-    return str(min(2**31 - 1, max(1, int(seconds * 1000))))
+    return str(max(1, int(min(2**31 - 1, seconds * 1000))))
 
 
 def _limit_statement(connection: Connection, seconds: float) -> None:

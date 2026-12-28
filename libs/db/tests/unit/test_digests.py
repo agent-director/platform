@@ -510,7 +510,8 @@ def test_timeouts_beyond_the_range_of_the_settings_are_accepted(
 
 
 @pytest.mark.parametrize(
-    ("seconds", "setting"), [(0.0004, "1"), (0.3, "300"), (1e10, "2147483647")]
+    ("seconds", "setting"),
+    [(0.0004, "1"), (0.3, "300"), (1e10, "2147483647"), (1e306, "2147483647")],
 )
 def test_a_timeout_is_never_switched_off_or_out_of_range(
     seconds: float, setting: str

@@ -61,7 +61,7 @@ class DumpBlockedError(BackupError):
 
 
 class BackupSetError(BackupError):
-    """A backup set's folder or one of its files cannot be used."""
+    """A set's folder or file is unusable, or its databases do not belong together."""
 
 
 class NoBackupConfigured:
