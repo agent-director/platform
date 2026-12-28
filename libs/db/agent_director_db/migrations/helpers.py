@@ -137,7 +137,8 @@ BASELINE_REVISION = "0001_baseline"
 # Imported rows are trusted differently from native ones, so the worker neither
 # writes ``origin``, ``import_batch_id`` and ``imported_at`` nor chooses a
 # credential or an account: it reads every column of a project's integration binding
-# but ``credential_id`` and ``account_id``. ``SELECT`` on the whole of ``runs`` and
+# but ``credential_id`` and ``account_id``, and ``credential_set`` tells it only
+# whether there is one. ``SELECT`` on the whole of ``runs`` and
 # ``run_events`` reaches a column added later; their ``INSERT`` and ``UPDATE`` do not.
 WORKER_TABLES: TableListing = {
     **dict.fromkeys(
@@ -175,6 +176,7 @@ WORKER_TABLES: TableListing = {
                 "integration_id",
                 "name",
                 "access",
+                "credential_set",
                 "auto_created",
                 "config",
                 "version",
@@ -938,7 +940,8 @@ def make_immutable_columns(
     """Reject any ``UPDATE`` that changes one of ``columns`` (null-safe).
 
     A ``set_once`` column may go from ``NULL`` to a value, and then never changes.
-    The trigger is named after the table, so a table can have one call only.
+    The trigger is named after the table, so one call names every column. A later
+    revision that adds one drops the trigger first and names them all again.
     """
     column_names = list(columns)
     if not column_names:
@@ -1278,14 +1281,25 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     )
 
 
-# Shared by the triggers that check an account: the first sets ``a_provider`` and
-# ``a_area``, the second needs ``a_area``.
+# Shared by the triggers that check an account, in the order of their locks: the first
+# sets ``a_provider`` and ``a_area``, which the others need.
 _READ_ACCOUNT = """
   SELECT a.provider, a.area_id INTO a_provider, a_area
     FROM public.outside_accounts AS a WHERE a.id = NEW.account_id FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'the account named by % must exist first', TG_TABLE_NAME
       USING ERRCODE = '23503';
+  END IF;"""
+_SAME_PROVIDER = """
+  SELECT i.provider INTO i_provider
+    FROM public.integrations AS i WHERE i.id = NEW.integration_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the integration named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
+  END IF;
+  IF i_provider IS DISTINCT FROM a_provider THEN
+    RAISE EXCEPTION 'the account and the integration have different providers'
+      USING ERRCODE = 'P0001';
   END IF;"""
 _PROJECT_HAS_AREA = """
   PERFORM 1 FROM public.project_areas AS p
@@ -1329,17 +1343,7 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
       RAISE EXCEPTION 'the credential named by % must exist first', TG_TABLE_NAME
         USING ERRCODE = '23503';
     END IF;
-  END IF;{_READ_ACCOUNT}
-  SELECT i.provider INTO i_provider
-    FROM public.integrations AS i WHERE i.id = NEW.integration_id FOR KEY SHARE;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'the integration named by % must exist first', TG_TABLE_NAME
-      USING ERRCODE = '23503';
-  END IF;
-  IF i_provider IS DISTINCT FROM a_provider THEN
-    RAISE EXCEPTION 'the account and the integration have different providers'
-      USING ERRCODE = 'P0001';
-  END IF;
+  END IF;{_READ_ACCOUNT}{_SAME_PROVIDER}
   IF NEW.credential_id IS NOT NULL
      AND c_account IS DISTINCT FROM NEW.account_id THEN
     RAISE EXCEPTION 'the credential does not belong to the account'
@@ -1357,20 +1361,27 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
 
 
 def create_credential_account_trigger(op: Any) -> None:
-    """Require the account's area on the project of a project credential.
+    """Restrict which account a credential may name.
 
-    It fires on ``INSERT`` only, because ``scope``, ``project_id`` and
-    ``account_id`` of a credential never change. Without the rule a project export
-    would carry an account of an area that the project does not have.
+    A credential made for an integration needs an account of its provider, or no
+    binding could ever use it. The project of a project credential needs the area of
+    the account, or a project export would carry an account of an area that the
+    project does not have. The trigger fires on ``INSERT`` only, because the compared
+    columns of a credential never change, and it reads the rows in the order of the
+    binding's trigger.
     """
     function = _create_trigger_function(
         op,
         "agent_director_credentials_account",
-        "  a_provider text;\n  a_area text;",
+        "  a_provider text;\n  a_area text;\n  i_provider text;",
         f"""
-  IF NEW.account_id IS NULL OR NEW.project_id IS NULL THEN
+  IF NEW.account_id IS NULL THEN
     RETURN NEW;
-  END IF;{_READ_ACCOUNT}{_PROJECT_HAS_AREA}
+  END IF;{_READ_ACCOUNT}
+  IF NEW.integration_id IS NOT NULL THEN{_SAME_PROVIDER}
+  END IF;
+  IF NEW.project_id IS NOT NULL THEN{_PROJECT_HAS_AREA}
+  END IF;
   RETURN NEW;""",
     )
     _create_trigger(op, "credentials", "credentials_account", "BEFORE INSERT", function)

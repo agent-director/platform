@@ -475,7 +475,9 @@ def _binding_kind(entity: str) -> ExportKind:
     reference = column.removesuffix("_id")
     cols: list[Col] = [_OWNER, _PROJECT, Col(reference, column, "slug", entity)]
     key = reference
+    excluded = dict(PROVENANCE)
     if entity == "integrations":
+        excluded["credential_set"] = "generated"
         # A project may bind one integration under several names.
         key = "name"
         cols.extend(
@@ -494,7 +496,7 @@ def _binding_kind(entity: str) -> ExportKind:
         schema=schemas.binding_model(entity),
         cols=tuple(cols),
         natural_key=("owner", "project", key),
-        excluded=dict(PROVENANCE),
+        excluded=excluded,
     )
 
 

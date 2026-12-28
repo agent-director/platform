@@ -17,7 +17,7 @@ The rules had to land before the first release. The test for that was one questi
 - **Binding a tool binds its account.** Two accounts are two bindings with two names. A call names a binding and never an account, so nothing the agent reads can change which account a binding uses. Which of the project's bindings an agent calls is still its own choice.
 - **A tool names its provider, and the account must match it.** The provider comes from the tool's author, so it is a claim and not a proof. Code that sends a credential has to check the address as well.
 - **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and not by convention.
-- **A binding with an account and no credential cannot be used.** Nothing searches the account for another credential.
+- **A binding with an account and no credential cannot be used.** Nothing searches the account for another credential. A binding stores whether it has one, so the worker can refuse a run in time without learning which account or credential it is.
 - **An area limits which projects may use an account.** A project lists its areas. One is the normal case. More than one makes a mixed project, which is an explicit choice.
 - **What identifies an account never changes.** Owner, provider, kind, represented user and area are fixed. An account that moves to another area is a new one, so data that was read before keeps its label.
 - **Models never use an account's credential.** A logical model is shared across projects, so one person's credential would serve all of them.

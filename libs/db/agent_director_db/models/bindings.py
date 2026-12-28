@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Computed,
     ForeignKeyConstraint,
     Text,
     UniqueConstraint,
@@ -144,7 +145,8 @@ class ProjectIntegrationBinding(BindingMixin, Base):
     A project may bind one integration several times, each time under another
     ``name``. ``access`` is stored and not enforced here. ``account_id`` is who the
     tool acts as: a binding without an account has no credential, and one with an
-    account but no credential cannot be used.
+    account but no credential cannot be used. ``credential_set`` is generated, for a
+    reader that may not know which credential it is.
     """
 
     __tablename__ = "project_integration_bindings"
@@ -158,6 +160,9 @@ class ProjectIntegrationBinding(BindingMixin, Base):
 
     account_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    credential_set: Mapped[bool] = mapped_column(
+        Boolean, Computed("credential_id IS NOT NULL", persisted=True), nullable=False
+    )
     # The default is the canonical form of an empty ``IntegrationBindingConfig``,
     # so a row written without a config round-trips byte for byte.
     config: Mapped[dict[str, Any]] = mapped_column(

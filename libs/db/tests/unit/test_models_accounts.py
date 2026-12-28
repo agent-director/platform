@@ -478,6 +478,42 @@ def test_a_project_binds_only_accounts_of_its_areas(world: World) -> None:
     assert NO_AREA in str(error)
 
 
+def test_a_credential_made_for_a_tool_needs_an_account_of_its_provider(
+    world: World,
+) -> None:
+    tool = _stored(world, lambda b: b.integration(provider="slack"))
+    plain = _stored(world, lambda b: b.integration())
+    other = _stored(world, lambda b: b.account(b.area()))
+    for integration in (tool, plain):
+        _refused(
+            world,
+            lambda b, i=integration: b.credential(integration_id=i, account_id=other),
+            OTHER_PROVIDER,
+        )
+    _refused(
+        world,
+        lambda b: b.credential(integration_id=make_id("integ"), account_id=other),
+        "the integration named by credentials must exist first",
+        "23503",
+    )
+    slack = _stored(world, lambda b: b.account(b.area(), provider="slack"))
+    _stored(world, lambda b: b.credential(integration_id=tool, account_id=slack))
+
+
+def test_a_binding_says_whether_it_has_a_credential(world: World) -> None:
+    credential = _stored(world, lambda b: b.credential(account_id=world.account))
+    waiting = _stored(world, _bind(world, name="waiting"))
+    ready = _stored(world, _bind(world, name="ready", credential_id=credential))
+    query = "SELECT credential_set FROM project_integration_bindings WHERE id = '{}'"
+    assert scalar(world.env, query.format(waiting)) is False
+    assert scalar(world.env, query.format(ready)) is True
+    error = error_of_sql(
+        world.env,
+        "UPDATE project_integration_bindings SET credential_set = true",
+    )
+    assert error.sqlstate == "428C9"
+
+
 def test_a_project_credential_needs_the_area_of_its_account(world: World) -> None:
     personal = _stored(world, lambda b: b.area())
     account = _stored(world, lambda b: b.account(personal))

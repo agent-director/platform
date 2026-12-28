@@ -2167,6 +2167,12 @@ END
         ),
         sa.Column("account_id", _id_text(), nullable=True),
         sa.Column("credential_id", _id_text(), nullable=True),
+        sa.Column(
+            "credential_set",
+            sa.Boolean(),
+            sa.Computed("credential_id IS NOT NULL", persisted=True),
+            nullable=False,
+        ),
         sa.Column("integration_id", _id_text(), nullable=False),
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column(

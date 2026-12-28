@@ -1000,6 +1000,7 @@ EXPECTED_WORKER_COLUMN_PRIVILEGES = {
             "integration_id",
             "name",
             "access",
+            "credential_set",
             "auto_created",
             "config",
             "version",
