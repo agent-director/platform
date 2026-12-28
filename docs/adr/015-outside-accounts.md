@@ -14,19 +14,19 @@ The rules had to land before the first release. The test for that was one questi
 
 ## Decision
 - **An account is a record of its own.** It has a provider, a kind (person, bot, service account), the user it represents if it is a person, and one data area. A credential that signs in to an outside service names its account. An account is not a sign-in to the platform.
-- **Binding a tool binds its account.** Two accounts are two bindings with two names. A call names a binding and never an account, so nothing the agent reads can switch it to another one.
+- **Binding a tool binds its account.** Two accounts are two bindings with two names. A call names a binding and never an account, so nothing the agent reads can change which account a binding uses. Which of the project's bindings an agent calls is still its own choice.
 - **A tool names its provider, and the account must match it.** The provider comes from the tool's author, so it is a claim and not a proof. Code that sends a credential has to check the address as well.
 - **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and not by convention.
 - **A binding with an account and no credential cannot be used.** Nothing searches the account for another credential.
 - **An area limits which projects may use an account.** A project lists its areas. One is the normal case. More than one makes a mixed project, which is an explicit choice.
 - **What identifies an account never changes.** Owner, provider, kind, represented user and area are fixed. An account that moves to another area is a new one, so data that was read before keeps its label.
 - **Models never use an account's credential.** A logical model is shared across projects, so one person's credential would serve all of them.
-- **An import that binds an account, or that makes a project mixed, is a role grant.** It needs the flag and the hash of the list, also when the account has no credential yet.
+- **An import that binds an account, or that gives a project an area so that it then has more than one, is a role grant.** It needs the flag and the hash of the list, also when the account has no credential yet.
 
 The database holds the rules between tools, accounts, credentials, areas and models with constraints and triggers, also under concurrency. The importer asks for the role grants. That a call names a binding, and that a binding without a credential is not used, is up to the code that calls the tool. The database does not decide who may bind, connect or approve an account. That belongs to the API and to the code that sends a credential.
 
 ## Rejected
-- **The account as a column of the credential.** Two credentials of one account, for example during a rotation, would describe the same person twice and could disagree. An account also exists before it is connected.
+- **The account as a column of the credential.** Two credentials of one account, for example an API token and an OAuth client, would describe the same account twice and could disagree. An account also exists before it is connected.
 - **Reusing `user_identities`.** Those rows say who someone is on the platform. An account says who an agent is elsewhere, and one user may have several with one service.
 - **A unique rule on project, tool and account.** Two bindings of one tool and one account with different limits are useful, and a rule cannot be dropped after a release without a second release.
 - **Composite foreign keys for "account, area and provider match".** They need a copy of the area and the provider on every binding, and every writer would have to fill in both. Locking triggers read the rows themselves.
@@ -36,7 +36,7 @@ The database holds the rules between tools, accounts, credentials, areas and mod
 ## Consequences
 - Every tool binding with a credential needs a provider, an account, an area and a project area first.
 - A tool whose provider was set wrongly needs a new integration.
-- `access` and the account of a binding are stored before anything enforces them.
+- `access` is stored before anything enforces it, and the account of a binding before anything uses it.
 - A bundle names accounts, whom they represent and their areas. The kinds can be left out of an export.
 - Accounts keep their ids in every bundle, like credentials, because a secret is stored under its credential's id and for one account.
 - Under `REPEATABLE READ` an area could be removed while a binding is being added. Writers use the default isolation level, and the code that sends a credential has to check the area again on every call.

@@ -467,7 +467,7 @@ An account without a credential is allowed: such a binding waits for one and can
 
 **Other rules.** A project credential with an account needs the account's area on its project. A model deployment refuses a credential that belongs to an account, because one person's credential would serve every project through the model, and one that was made for an integration. An area cannot be taken from a project while a binding or a project credential there uses an account of it.
 
-**Lock order for writers.** The triggers read the credential, the account, the integration and the project's area in that order, each `FOR KEY SHARE`; the foreign key checks then lock the project and the owner's `users` row. A session that removes an area locks the `project_areas` row `FOR UPDATE` first, so it waits for a binder that has not committed. The guarantee holds at `READ COMMITTED`, the default.
+**Lock order for writers.** The triggers read the credential, the account, the integration and the project's area in that order, each `FOR KEY SHARE`. A binding of an override then locks the global that it overrides, `FOR NO KEY UPDATE`, and the foreign key checks lock the project and the owner's `users` row at the end. A session that removes an area locks the `project_areas` row `FOR UPDATE` first, so it waits for a binder that has not committed. The guarantee holds at `READ COMMITTED`, the default.
 
 ## Catalogue schema
 

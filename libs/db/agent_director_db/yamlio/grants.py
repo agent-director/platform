@@ -544,13 +544,14 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         item = dict(entry)
         target = item.get("target")
         if isinstance(target, Mapping):
-            rest, reduced = dict(target), dict[str, Any]()
-            if isinstance(transport := rest.get("transport"), Mapping):
-                reduced["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
-                del rest["transport"]
-            if isinstance(account := rest.get("account"), Mapping):
-                reduced["account"] = {"id": account["id"]}
-                del rest["account"]
+            rest = dict(target)
+            reduced: dict[str, Any] = {}
+            if isinstance(rest.get("transport"), Mapping):
+                reduced["transport"] = _digested(
+                    rest.pop("transport"), _CLEAR_TRANSPORT_FIELDS
+                )
+            if isinstance(rest.get("account"), Mapping):
+                reduced["account"] = {"id": rest.pop("account")["id"]}
             if "areas" in rest:
                 reduced["areas_total"] = len(rest.pop("areas"))
             item["target"] = {**_digested(rest, _CLEAR_TARGET_FIELDS), **reduced}
