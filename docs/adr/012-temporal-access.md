@@ -48,6 +48,7 @@ A single replica is interrupted by any restart. This makes the interruption last
 - **Negative:** The frontend still checks nobody, and it also serves Temporal's admin calls. Until it asks for certificates too, whoever reaches it controls Temporal without any Secret.
 - **Negative:** The Secret `<temporal>-internode-tls-<hash>` is the most powerful one of Temporal. Whoever can read it and forward ports controls Temporal completely.
 - **Negative:** The first deploy and every renewal interrupt Temporal. A step that finishes in that time can run again.
+- **Negative:** With one replica per server, a deploy whose new servers cannot start leaves Temporal down until a later deploy succeeds, because the old servers have already stopped.
 - **Negative:** A leaked certificate stays valid until someone raises the revision. Temporal only logs that the expiry date comes near.
 - **Negative:** Helm's release history contains the servers' private key, of this and of earlier revisions, as it does for every password that the chart generates. Whoever can read those release Secrets has the key.
 - **Negative:** Helm deletes the old ConfigMaps and Secret during the upgrade. An old pod that is moved to another node before it is replaced cannot start there.
