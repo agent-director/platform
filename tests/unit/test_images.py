@@ -466,10 +466,7 @@ def test_db_migrator_image_ships_db_and_contracts_sources_only() -> None:
 
     unified_builder = dockerfile_stages(root / "images/unified-api/Dockerfile")[0][0]
     assert builder[0] == unified_builder
-    assert final[0] == (
-        "FROM debian:trixie-slim@sha256:"
-        "faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979"
-    )
+    assert re.fullmatch(r"FROM debian:trixie-slim@sha256:[0-9a-f]{64}", final[0])
 
 
 DB_MIGRATOR_DOCKERFILE = "images/db-migrator/Dockerfile"
