@@ -13,10 +13,10 @@ A project needs one tool as several accounts: a bot that reads issues and a pers
 The rules had to land before the first release. The test for that was one question: would adding the rule later change what stored rows mean, or make a definition file that is already valid invalid? A binding that has a credential and no account could never be repaired by a migration, because nobody can tell afterwards whose it is.
 
 ## Decision
-- **An account is a record of its own.** It has a provider, a kind (person, bot, service account), the user it represents if it is a person, and one data area. A credential that signs in to an outside service names its account. An account is not a sign-in to the platform.
+- **An account is a record of its own.** It has a provider, a kind (person, bot, service account), the user it represents if it is a person, and one data area. A credential that signs in to an outside service names its account. A credential of a project, or one that is made for a tool, always does, and in the second case the account is one of the tool's provider: nothing could use it otherwise. An account is not a sign-in to the platform.
 - **Binding a tool binds its account.** Two accounts are two bindings with two names. A call names a binding and never an account, so nothing the agent reads can change which account a binding uses. Which of the project's bindings an agent calls is still its own choice.
 - **A tool names its provider, and the account must match it.** The provider comes from the tool's author, so it is a claim and not a proof. Code that sends a credential has to check the address as well.
-- **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and not by convention.
+- **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and a trigger and not by convention.
 - **A binding with an account and no credential cannot be used.** Nothing searches the account for another credential. A binding stores whether it has one, so the worker can refuse a run in time without learning which account or credential it is.
 - **An area limits which projects may use an account.** A project lists its areas. One is the normal case. More than one makes a mixed project, which is an explicit choice.
 - **What identifies an account never changes.** Owner, provider, kind, represented user and area are fixed. An account that moves to another area is a new one, so data that was read before keeps its label.
@@ -35,7 +35,7 @@ The database holds the rules between tools, accounts, credentials, areas and mod
 
 ## Consequences
 - Every tool binding with a credential needs a provider, an account, an area and a project area first.
-- A tool whose provider was set wrongly needs a new integration.
+- A tool's provider is set before a credential is made for the tool. A tool whose provider was set wrongly needs a new integration, and credentials made for the old one do not move with it.
 - `access` is stored before anything enforces it, and the account of a binding before anything uses it.
 - A bundle names accounts, whom they represent and their areas. The kinds can be left out of an export.
 - Accounts keep their ids in every bundle, like credentials, because a secret is stored under its credential's id and for one account.

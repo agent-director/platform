@@ -13,10 +13,11 @@ alone never grants access.
 
 Every entry has the same 14 keys, ``null`` where a key does not apply, and the
 list is sorted by each entry's own serialization. The hash covers the grant
-definition, the user's role and memberships after the import, and the target of a
-credential (the deployment's endpoint and ``extra_body``, the binding's
-integration, its transport, ``config``, ``access`` and account), so a change to any
-of them between a dry run and the apply changes the hash.
+definition, the user's role and memberships after the import, and the whole
+``target``: a deployment's endpoint and ``extra_body``, a binding's integration, its
+transport, ``config``, ``access`` and account, the account of a credential itself, and
+the areas of a mixed project. So a change to any of them between a dry run and the
+apply changes the hash.
 """
 
 import hashlib
@@ -589,9 +590,10 @@ def lock_targets(
     """The target rows the grants depend on.
 
     Users are those that receive an inserted identity (their role and
-    memberships feed the entry). Credentials, accounts and integrations are those
-    that an inserted deployment, binding or credential uses; represented users are
-    those that such an account names. Projects are those that receive an area, so
+    memberships feed the entry). Credentials are those that an inserted deployment or
+    binding uses, accounts those of an inserted binding or credential, integrations
+    those of an inserted binding with an account, and represented users those that
+    such an account names. Projects are those that receive an area, so
     that no other session can add or change one before the commit. Areas are those of
     these accounts, and those that these projects receive or have already. Models
     are those that an inserted binding gives to a project, also one without a

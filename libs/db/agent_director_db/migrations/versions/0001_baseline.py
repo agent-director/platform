@@ -1308,6 +1308,10 @@ END
             name=op.f("ck_credentials_integration_needs_account"),
         ),
         sa.CheckConstraint(
+            "(scope <> 'project' OR account_id IS NOT NULL)",
+            name=op.f("ck_credentials_project_needs_account"),
+        ),
+        sa.CheckConstraint(
             "(origin = 'native') = (import_batch_id IS NULL)",
             name=op.f("ck_credentials_origin_batch_consistent"),
         ),
@@ -2598,7 +2602,8 @@ END
         helpers.create_single_override_trigger(op, binding, entity, column)
         # The binding, override and minimum-children rules find a definition by
         # its id, so an id can never pass to another row.
-        # A binding's account was checked against the provider, so that is fixed too.
+        # The account of a binding, and of a credential made for the integration, was
+        # checked against the provider, so that is fixed too.
         helpers.make_immutable_columns(
             op,
             entity,

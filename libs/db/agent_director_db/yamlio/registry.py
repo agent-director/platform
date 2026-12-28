@@ -563,7 +563,7 @@ def _build_kinds() -> tuple[ExportKind, ...]:
         ),
         natural_key=("owner", "slug"),
         excluded=dict(PROVENANCE),
-        # A secret is stored for one account, by its id.
+        # A secret is stored under its credential's id, for one account.
         id_policy="always",
     )
     projects = ExportKind(

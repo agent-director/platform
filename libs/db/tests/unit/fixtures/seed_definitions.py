@@ -81,7 +81,6 @@ class SeedInfo:
     projects: dict[str, str]
     definitions: dict[str, str]
     areas: dict[str, str]
-    accounts: dict[str, str]
 
 
 def _sha(text: str) -> str:
@@ -108,7 +107,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
     """Insert the dataset into the database ``engine`` is connected to as its owner."""
     order = random.Random(order_seed)
     now = datetime.now(UTC)
-    info = SeedInfo({}, {}, {}, {}, {}, {})
+    info = SeedInfo({}, {}, {}, {}, {})
 
     with Session(engine, expire_on_commit=False) as session:
 
@@ -219,7 +218,6 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
             ),
         }
         add(list(accounts.values()))
-        named(accounts, info.accounts)
 
         projects = {
             "alpha": Project(

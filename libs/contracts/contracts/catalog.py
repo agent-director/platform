@@ -551,7 +551,8 @@ class CredentialSummary(BaseModel):
         description=(
             "Credentials of a single project are not listed. The list can hold "
             "credentials of an outside account or made for an integration, which a "
-            "model cannot use."
+            "model cannot use. The response does not say which; a request that names "
+            "one is refused with a 422."
         )
     )
     rotated_at: AwareDatetime | None = Field(

@@ -39,7 +39,7 @@ requires:
   logical_models: [platform-default]
 ```
 
-An integration whose tool signs in to an outside service names that service in `provider`. Only a `platform_mcp` integration may do so, because the sandbox never holds a credential. The project's owner chooses the account; a toolkit never names one.
+An integration whose tool signs in to an outside service names that service in `provider`. Only a `platform_mcp` integration may do so, because the sandbox never holds a credential. The account is chosen when a project binds the tool; a toolkit never names one.
 
 The platform resolves declared references against its catalogue when the toolkit is ingested. A reference that is neither defined in the toolkit nor declared is an error.
 

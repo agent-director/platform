@@ -138,7 +138,7 @@ BASELINE_REVISION = "0001_baseline"
 # writes ``origin``, ``import_batch_id`` and ``imported_at`` nor chooses a
 # credential or an account: it reads every column of a project's integration binding
 # but ``credential_id`` and ``account_id``, and ``credential_set`` tells it only
-# whether there is one. ``SELECT`` on the whole of ``runs`` and
+# whether the binding has a credential. ``SELECT`` on the whole of ``runs`` and
 # ``run_events`` reaches a column added later; their ``INSERT`` and ``UPDATE`` do not.
 WORKER_TABLES: TableListing = {
     **dict.fromkeys(
@@ -1359,10 +1359,11 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
 def create_credential_account_trigger(op: Any) -> None:
     """Restrict which account a credential may name.
 
-    A credential made for an integration has an account (a CHECK), which must be one
-    of its provider, or no binding could ever use the credential. The project of a project credential needs the area of
-    the account, or a project export would carry an account of an area that the
-    project does not have. The trigger fires on ``INSERT`` only, because the compared
+    A credential of a project, or one made for an integration, has an account (two
+    CHECKs). For an integration it must be one of its provider, or no binding could
+    ever use the credential. For a project, the project needs the area of the
+    account, or a project export would carry an account of an area that the project
+    does not have. The trigger fires on ``INSERT`` only, because the compared
     columns of a credential never change, and it reads the rows in the order of the
     binding's trigger.
     """

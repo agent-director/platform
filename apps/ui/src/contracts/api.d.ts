@@ -876,7 +876,7 @@ export interface components {
             rotated_at: string | null;
             /**
              * Scope
-             * @description Credentials of a single project are not listed. The list can hold credentials of an outside account or made for an integration, which a model cannot use.
+             * @description Credentials of a single project are not listed. The list can hold credentials of an outside account or made for an integration, which a model cannot use. The response does not say which; a request that names one is refused with a 422.
              * @constant
              */
             scope: "global";
@@ -1077,7 +1077,7 @@ export interface components {
         ImportRequestCreate: {
             /**
              * Allow Role Grants
-             * @description Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.
+             * @description Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it, nor do the other rows that `role_grants` names as no grants. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.
              * @default false
              */
             allow_role_grants?: boolean;
@@ -1138,7 +1138,7 @@ export interface components {
             kind: "import";
             /**
              * Role Grants
-             * @description Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; a row that adds or uses a credential; a tool bound to an outside account; and a project that gets an area and then has more than one, so that its data may mix. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.
+             * @description Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; a row that adds or uses a credential; a tool bound to an outside account; and a project that gets an area and then has more than one, so that its data may mix. New viewers and project members who are not admins, a tool bound without an account, a new account or area, the first area of a project, and a binding of an agent, block or workflow are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.
              */
             role_grants: components["schemas"]["RoleGrant"][];
             /**
@@ -1735,7 +1735,7 @@ export interface components {
             credential_ref: string | null;
             /**
              * Identity
-             * @description The account that is linked to the user, as `<surface>:<id>`.
+             * @description The sign-in identity that is linked to the user, as `<surface>:<id>`.
              */
             identity: string | null;
             /**

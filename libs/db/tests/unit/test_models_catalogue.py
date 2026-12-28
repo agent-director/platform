@@ -917,8 +917,8 @@ def test_credential_scope_and_project_agree(world: World) -> None:
         assert_check_rejects(
             world.env,
             "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
-            " credential_type) VALUES (%s, %s, 'c', %s, %s, 'generic')",
-            (make_id("cred"), world.owner, scope, project),
+            " credential_type, account_id) VALUES (%s, %s, 'c', %s, %s, 'generic', %s)",
+            (make_id("cred"), world.owner, scope, project, world.account),
             "ck_credentials_scope_matches_project",
         )
     assert_check_rejects(
@@ -941,14 +941,20 @@ def test_credential_slugs_are_unique_per_owner_and_project(world: World) -> None
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
         builder.credential(slug="shared")
-        builder.credential(slug="shared", scope="project", project=world.project)
-        builder.credential(slug="shared", scope="project", project=world.other_project)
+        for project in (world.project, world.other_project):
+            builder.credential(
+                slug="shared",
+                scope="project",
+                project=project,
+                account_id=world.account,
+            )
     for scope, project in (("global", None), ("project", world.project)):
         error = error_of_sql(
             world.env,
             "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
-            " credential_type) VALUES (%s, %s, 'shared', %s, %s, 'generic')",
-            (make_id("cred"), world.owner, scope, project),
+            " credential_type, account_id)"
+            " VALUES (%s, %s, 'shared', %s, %s, 'generic', %s)",
+            (make_id("cred"), world.owner, scope, project, world.account),
         )
         assert isinstance(error, psycopg.errors.UniqueViolation)
     assert_check_rejects(
@@ -995,7 +1001,12 @@ def test_secret_name_equals_the_id_and_cannot_be_written(world: World) -> None:
 def test_credential_scope_and_project_are_immutable(world: World) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        scoped = builder.credential(slug="p", scope="project", project=world.project)
+        scoped = builder.credential(
+            slug="p",
+            scope="project",
+            project=world.project,
+            account_id=world.account,
+        )
         free = builder.credential(slug="g")
     for statement, params in (
         (
@@ -1027,7 +1038,10 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
         project_credential = builder.credential(
-            slug="p", scope="project", project=world.project
+            slug="p",
+            scope="project",
+            project=world.project,
+            account_id=world.account,
         )
         global_credential = builder.credential(slug="g")
     error = error_of_sql(

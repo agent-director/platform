@@ -332,8 +332,9 @@ class ImportRequestCreate(BaseModel):
         description=(
             "Accept a bundle that holds grants, which are the rows that `role_grants` "
             "of a dry run lists. New viewers and project members who are not admins "
-            "do not need it. False with `apply`: the importer refuses a bundle that "
-            "holds any grant, and writes nothing."
+            "do not need it, nor do the other rows that `role_grants` names as no "
+            "grants. False with `apply`: the importer refuses a bundle that holds any "
+            "grant, and writes nothing."
         ),
     )
     expected_role_grants_sha256: Sha256Hex | None = Field(
@@ -474,7 +475,9 @@ class RoleGrant(BaseModel):
     )
     project_slug: Slug | None
     identity: str | None = Field(
-        description="The account that is linked to the user, as `<surface>:<id>`."
+        description=(
+            "The sign-in identity that is linked to the user, as `<surface>:<id>`."
+        )
     )
     tailnet: str | None
     verified: bool | None = Field(
@@ -559,8 +562,10 @@ class ImportResult(BaseModel):
             "user with a privileged role, or is a break-glass identity; a row that "
             "adds or uses a credential; a tool bound to an outside account; and a "
             "project that gets an area and then has more than one, so that its data "
-            "may mix. New viewers and project members who are not "
-            "admins are no grants and show only in `counts`. The list is in the order "
+            "may mix. New viewers and project members who are not admins, a tool "
+            "bound without an account, a new account or area, the first area of a "
+            "project, and a binding of an agent, block or workflow are no grants and "
+            "show only in `counts`. The list is in the order "
             "of the importer, and is never shortened or redacted, because "
             "`role_grants_sha256` covers it."
         )

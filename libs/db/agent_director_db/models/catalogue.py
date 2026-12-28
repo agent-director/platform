@@ -266,7 +266,8 @@ class Credential(
 
     ``account_id`` is the outside account the credential signs in as. It is empty for
     a secret that is nobody's account, such as the key of a model provider. A
-    credential made for an integration always has one.
+    credential of a project, or one made for an integration, always has one, because
+    nothing could use it otherwise.
     """
 
     __tablename__ = "credentials"
@@ -309,6 +310,10 @@ class Credential(
             CheckConstraint(
                 "(integration_id IS NULL OR account_id IS NOT NULL)",
                 name="integration_needs_account",
+            ),
+            CheckConstraint(
+                "(scope <> 'project' OR account_id IS NOT NULL)",
+                name="project_needs_account",
             ),
             owner_fk("project_id", "projects"),
             owner_fk("integration_id", "integrations"),

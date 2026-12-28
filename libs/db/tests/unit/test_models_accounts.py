@@ -520,6 +520,15 @@ def test_a_binding_says_whether_it_has_a_credential(world: World) -> None:
     assert error.sqlstate == "428C9"
 
 
+def test_a_project_credential_needs_an_account(world: World) -> None:
+    _refused(
+        world,
+        lambda b: b.credential(scope="project", project=world.project),
+        "ck_credentials_project_needs_account",
+        "23514",
+    )
+
+
 def test_a_project_credential_needs_the_area_of_its_account(world: World) -> None:
     personal = _stored(world, lambda b: b.area())
     account = _stored(world, lambda b: b.account(personal))

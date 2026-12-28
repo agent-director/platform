@@ -94,7 +94,7 @@ In YAML, put a condition that starts with `!`, or holds ` #` or `: `, in double 
 
 ### The provider of an integration
 
-`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it.
+`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. The account's provider must be exactly the same text, so toolkits that write `github` and `github-com` cannot share an account. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it: a tool with a wrong one needs a new integration. A later version can add a provider, but then every project that has bound the tool has to give it an account and a credential.
 
 ## Secret guard
 
@@ -352,7 +352,7 @@ These rows of a bundle are grants:
 - an integration bound to a project with an outside account: in the scope `credential` when it has a credential, and in the scope `account` when it has none yet. Either way `target.account` says who the tool acts as;
 - a project that gets a data area and then has more than one, listed once with all its areas (scope `account`).
 
-New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.
+New viewers and memberships with the role `member` or `observer` are not grants. Neither are a tool bound without an account, whatever its `access`, a new outside account or data area, the first area of a project, and a binding of an agent, block or workflow, although that may reach a tool which the project already binds, or any model which the agent or block names. All of these need no `allow_role_grants` and show only in `counts`, so review those too.
 
 `allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` or `account` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
 
