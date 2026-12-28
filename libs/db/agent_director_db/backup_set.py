@@ -202,28 +202,6 @@ _PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
 _SEALED_FILES: Final = (UPLOAD_FILE, *get_args(SealedName))
 
 
-def _remove(directory: Path, names: Iterable[str]) -> None:
-    """Remove what is there, and try every name before the first error is raised."""
-    failure: OSError | None = None
-    for name in names:
-        try:
-            (directory / name).unlink(missing_ok=True)
-        except OSError as exc:
-            failure = failure or exc
-    if failure is not None:
-        raise BackupSetError(
-            f"cannot remove a file from {directory}: {failure.strerror}"
-        ) from None
-
-
-def _remove_after_error(directory: Path, names: Iterable[str]) -> None:
-    """``_remove`` that logs a failure, so that the first error is the one raised."""
-    try:
-        _remove(directory, names)
-    except BackupSetError as exc:
-        _logger.error("cleaning up after an error failed: %s", exc)
-
-
 def _require_own_directory(path: Path) -> None:
     try:
         info = path.lstat()
@@ -259,8 +237,10 @@ class Folder:
     """A folder of a backup command, which one run at a time can hold.
 
     ``discard`` removes only the files that this run has claimed. A run claims files
-    only in a folder that it holds, so it never deletes those of another run. The
-    folder is free again when the ``with`` block or the process ends.
+    only in a folder that it holds, so it never deletes those of another run. Files are
+    removed through the held folder and not through its path, which can name another
+    folder by then; ``require`` checks that before something is written. The folder is
+    free again when the ``with`` block or the process ends.
     """
 
     def __init__(self, path: Path) -> None:
@@ -296,18 +276,52 @@ class Folder:
                 raise BackupSetError(
                     f"cannot use {self.path}: {exc.strerror}"
                 ) from None
+            self.require()
             self._claimed = names
+
+    def require(self) -> None:
+        """Raise when the path no longer names the folder that this run holds."""
+        assert self._descriptor is not None
+        try:
+            same = os.path.samestat(os.fstat(self._descriptor), self.path.lstat())
+        except OSError:
+            same = False
+        if not same:
+            raise BackupSetError(
+                f"{self.path} was moved, deleted or replaced while it was in use"
+            )
 
     def claim(self, names: tuple[str, ...]) -> None:
         assert self._descriptor is not None
         self._claimed = names
 
+    def remove(self, names: Iterable[str]) -> None:
+        """Remove what is there, and try every name before the first error is raised."""
+        assert self._descriptor is not None
+        failure: OSError | None = None
+        for name in names:
+            try:
+                os.unlink(name, dir_fd=self._descriptor)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise BackupSetError(
+                f"cannot remove a file from {self.path}: {failure.strerror}"
+            ) from None
+
     def clear(self) -> None:
-        _remove(self.path, self._claimed)
+        self.remove(self._claimed)
 
     def discard(self) -> None:
         """``clear`` after an error or a signal: a failure is logged."""
-        _remove_after_error(self.path, self._claimed)
+        if not self._claimed:
+            return
+        try:
+            self.clear()
+        except BackupSetError as exc:
+            _logger.error("cleaning up after an error failed: %s", exc)
 
 
 def _write_private(path: Path, model: BaseModel) -> None:
@@ -390,17 +404,18 @@ def _create_engine(environ: Mapping[str, str]) -> Engine:
 
 
 class _Dumper:
-    """Dumps one source after the other into ``work``, all within one budget."""
+    """Dumps one source after the other into ``folder``, all within one budget."""
 
     def __init__(
         self,
-        work: Path,
+        folder: Folder,
         *,
         lock_timeout_s: float,
         dump_timeout_s: float,
         clock: Callable[[], datetime],
     ) -> None:
-        self._work = work
+        self._folder = folder
+        self._work = folder.path
         self._lock_timeout_s = lock_timeout_s
         self._dump_timeout_s = dump_timeout_s
         self._clock = clock
@@ -461,6 +476,7 @@ class _Dumper:
                 used_bytes=self._used_bytes,
                 space_hint=_SPACE_HINT,
             )
+            self._folder.require()
             try:
                 backup.dump_database(
                     pg_dump, target, source.environ, budget, snapshot=snapshot
@@ -476,6 +492,7 @@ class _Dumper:
             during=dump_at,
             remaining=budget.remaining,
         )
+        self._folder.require()
         self._used_bytes += target.stat().st_size
         row = connection.exec_driver_sql(
             "SELECT pg_database_size(current_database()), "
@@ -560,7 +577,7 @@ def dump_set(
             )
         )
     dumper = _Dumper(
-        work,
+        folder,
         lock_timeout_s=lock_timeout_s,
         dump_timeout_s=dump_timeout_s,
         clock=clock,
@@ -580,6 +597,7 @@ def dump_set(
             postgresql_version_num=server.version_num,
             databases={name: dumped.facts for name, dumped in results.items()},
         )
+        folder.require()
         _write_private(work / FACTS_FILE, facts)
     except BaseException:
         folder.discard()
@@ -660,11 +678,16 @@ def _read_input(environ: Mapping[str, str], work: Path, out: Path) -> _Input:
     return _Input(recipients, facts, plain)
 
 
-def _seal(given: _Input, work: Path, out: Path, *, keep_plain: bool) -> UploadManifest:
+def _seal(
+    given: _Input, work_folder: Folder, out_folder: Folder, *, keep_plain: bool
+) -> UploadManifest:
     recipients, facts, plain = given.recipients, given.facts, given.plain
+    work, out = work_folder.path, out_folder.path
 
     def encrypt(source: Path) -> tuple[str, UploadFile]:
         """The SHA-256 of ``source``, and its encrypted file in ``out``."""
+        work_folder.require()
+        out_folder.require()
         cipher = out / f"{source.name}.age"
         plain_sha256 = backup_crypto.encrypt_file(source, cipher, recipients)
         digests = backup_crypto.digest_file(cipher)
@@ -688,10 +711,11 @@ def _seal(given: _Input, work: Path, out: Path, *, keep_plain: bool) -> UploadMa
             cipher_sha256=sealed.sha256,
         )
         if not keep_plain:
-            path.unlink()
+            work_folder.remove((path.name,))
     header = {name: getattr(facts, name) for name in _Header.model_fields}
     # In the work folder, so that nothing readable is ever in the output folder.
     description = work / SET_FILE
+    work_folder.require()
     _write_private(description, BackupSet(**header, databases=databases))
     _, sealed_description = encrypt(description)
     stamp = facts.taken_at.astimezone(UTC).strftime(backup.STAMP_FORMAT)
@@ -704,6 +728,7 @@ def _seal(given: _Input, work: Path, out: Path, *, keep_plain: bool) -> UploadMa
         taken_at=facts.taken_at,
         files=(*dumps, sealed_description),
     )
+    out_folder.require()
     _write_private(out / UPLOAD_FILE, manifest)
     return manifest
 
@@ -736,9 +761,9 @@ def seal_set(
         given = _read_input(environ, work, out)
         out_folder.claim(_SEALED_FILES)
         out_folder.clear()
-        _remove(work, (SET_FILE,))
-        manifest = _seal(given, work, out, keep_plain=keep_plain)
-        _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
+        work_folder.remove((SET_FILE,))
+        manifest = _seal(given, work_folder, out_folder, keep_plain=keep_plain)
+        work_folder.remove((SET_FILE,) if keep_plain else _PLAIN_FILES)
     except LockTimeout:
         # Only the output folder is in use, so this run can be repeated.
         raise

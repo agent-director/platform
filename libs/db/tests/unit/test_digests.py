@@ -1,5 +1,6 @@
 """Digests: one snapshot for the dump and the hashes, and what a comparison reports."""
 
+import math
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -74,6 +75,17 @@ def _alter_waits(env: Mapping[str, str]) -> bool:
         "(SELECT oid FROM pg_database WHERE datname = current_database())",
     )
     return waiting == 1
+
+
+def _is_locked(env: Mapping[str, str]) -> bool:
+    """Whether a session holds the lock that a backup takes on ``notes``."""
+    held = scalar(
+        env,
+        "SELECT count(*) FROM pg_locks WHERE granted AND mode = 'AccessShareLock' "
+        "AND relation = 'public.notes'::regclass AND database = "
+        "(SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    return held > 0
 
 
 def _tools(env: Mapping[str, str], server: PgServer) -> dict[str, str]:
@@ -253,11 +265,7 @@ def test_a_stop_drops_the_connection_without_waiting_for_the_server(
         with pytest.raises(SystemExit):
             snapshot_digests(connection, lock_timeout_s=5, during=stop)
         assert connection.invalidated
-    held = (
-        "SELECT count(*) FROM pg_locks WHERE mode = 'AccessShareLock' "
-        "AND relation = 'public.notes'::regclass"
-    )
-    assert wait_until(lambda: scalar(fresh_db.owner, held) == 0)
+    assert wait_until(lambda: not _is_locked(fresh_db.owner))
 
 
 def test_a_spent_budget_stops_a_slow_statement(fresh_db: DbEnv) -> None:
@@ -363,8 +371,9 @@ def test_a_deadlock_can_be_retried(
         snapshot_digests(connection, lock_timeout_s=5)
 
 
+@pytest.mark.parametrize("left", [math.inf, 100])
 def test_the_session_survives_a_long_dump_whatever_the_database_sets(
-    fresh_db: DbEnv,
+    fresh_db: DbEnv, left: float
 ) -> None:
     _notes(fresh_db.owner)
     with connect(fresh_db.owner) as connection:
@@ -375,8 +384,34 @@ def test_the_session_survives_a_long_dump_whatever_the_database_sets(
                 )
             )
     assert scalar(fresh_db.owner, "SHOW transaction_timeout") == "2s"
-    taken = _read(fresh_db.owner, lambda _snapshot: time.sleep(2.5))
+    with _autocommit(fresh_db.owner) as connection:
+        taken = snapshot_digests(
+            connection,
+            lock_timeout_s=30,
+            during=lambda _snapshot: time.sleep(2.5),
+            remaining=lambda _: left,
+        )
     assert taken.tables["notes"].rows == 2
+
+
+def test_the_server_ends_the_session_of_a_frozen_backup(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(digests, "_FROZEN_MARGIN_S", 0.5)
+    _notes(fresh_db.owner)
+
+    def frozen(_snapshot: str) -> None:
+        assert _is_locked(fresh_db.owner)
+        # Our clock says that there is time left, as after the machine slept.
+        assert wait_until(lambda: not _is_locked(fresh_db.owner))
+
+    with (
+        _autocommit(fresh_db.owner) as connection,
+        pytest.raises(BackupTimeoutError, match="exceeded the time budget"),
+    ):
+        snapshot_digests(
+            connection, lock_timeout_s=5, during=frozen, remaining=lambda _: 1
+        )
 
 
 def test_rows_that_a_policy_hides_are_an_error_and_not_left_out(
@@ -597,6 +632,25 @@ def test_a_table_of_an_extension_is_left_out_as_in_a_dump(fresh_db: DbEnv) -> No
     found = _read(fresh_db.owner)
     assert found.tables.keys() == {"notes"}
     assert found.sequences.keys() == {"notes_id_seq"}
+
+
+def test_a_sequence_is_read_with_and_without_a_call(fresh_db: DbEnv) -> None:
+    _execute(
+        fresh_db.owner,
+        "CREATE SEQUENCE public.unused",
+        "CREATE SEQUENCE public.used",
+        "SELECT nextval('public.used')",
+    )
+    assert _read(fresh_db.owner).sequences == {
+        "unused": SequenceState(last_value=1, is_called=False),
+        "used": SequenceState(last_value=1, is_called=True),
+    }
+
+
+def test_the_digest_of_several_rows_is_their_sum(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    # Sets that exist are compared with this. Another value needs a new set version.
+    assert _read(fresh_db.owner).tables["notes"].digest == "12533620365338237950"
 
 
 def test_a_database_without_tables_has_empty_digests(fresh_db: DbEnv) -> None:

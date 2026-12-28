@@ -1,6 +1,7 @@
 """The orderly stop on a signal."""
 
 import signal
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -138,6 +139,79 @@ def test_signals_are_held_again_after_they_were_let_in() -> None:
     assert done == ["end of the block", "cleaned up"]
 
 
+def test_the_exit_is_not_raised_again_in_a_cleanup_of_the_action() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        try:
+            _stop()
+        except SystemExit:
+            with hold_signals():
+                pass
+            done.append("own cleanup")
+            raise
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["own cleanup", "cleaned up"]
+
+
+def test_a_signal_while_the_handlers_are_set_is_cleaned_up_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = signal.signal
+    done: list[str] = []
+
+    def install(number: signal.Signals, handler: Any) -> object:
+        before = real(number, handler)
+        if handler == termination._stop.receive and number == signal.SIGINT:
+            signal.raise_signal(signal.SIGINT)
+        return before
+
+    monkeypatch.setattr(termination.signal, "signal", install)
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(_never, lambda: done.append("cleaned up"))
+    assert caught.value.code == 130
+    assert done == ["cleaned up"]
+
+
+def test_signals_are_let_in_again_after_an_error_in_a_held_block() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        with suppress(RuntimeError), hold_signals():
+            raise RuntimeError("own error")
+        _stop()
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["cleaned up"]
+
+
+def test_signals_are_held_again_after_an_error_that_was_let_in() -> None:
+    done: list[str] = []
+
+    def fail() -> None:
+        raise RuntimeError("own error")
+
+    def action() -> None:
+        with hold_signals():
+            try:
+                let_signals_in(fail)
+            except RuntimeError:
+                _stop()
+                done.append("end of the block")
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["end of the block", "cleaned up"]
+
+
 def test_a_signal_that_arrives_too_late_changes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -146,7 +220,7 @@ def test_a_signal_that_arrives_too_late_changes_nothing(
 
     def restore(number: signal.Signals, handler: Any) -> object:
         if handler != termination._stop.receive and not late:
-            # The first handler that is put back is not that of SIGTERM.
+            # That of SIGINT is put back first, so SIGTERM still meets ours.
             late.append(number)
             _stop()
         return real(number, handler)

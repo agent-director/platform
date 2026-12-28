@@ -31,6 +31,7 @@ from agent_director_db.locks import (
 )
 
 SNAPSHOT_ATTEMPTS = 5
+_FROZEN_MARGIN_S = 60.0
 
 _logger = logging.getLogger("agent_director_db.digests")
 
@@ -172,7 +173,8 @@ def _open_snapshot(
     """
     tables = _relations(connection, "r")
     _run(connection, sql.SQL("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-    _limit_statement(connection, remaining("locking the tables"))
+    left = remaining("locking the tables")
+    _limit_statement(connection, left)
     _set_local(connection, "lock_timeout", _milliseconds(lock_timeout_s))
     # The locks must not outlive a client that was killed, or whose node is gone.
     # The first setting makes the server look for that while a statement runs.
@@ -180,7 +182,14 @@ def _open_snapshot(
         _set_local(connection, name, value)
     # The session is idle while pg_dump runs.
     _set_local(connection, "idle_in_transaction_session_timeout", "0")
+    # A value that the database sets has started a timer, which only 0 stops.
     _set_local(connection, "transaction_timeout", "0")
+    if math.isfinite(left):
+        # The budget runs on our clock. This also ends the session, and with it the
+        # locks, when this process is frozen.
+        _set_local(
+            connection, "transaction_timeout", _milliseconds(left + _FROZEN_MARGIN_S)
+        )
     # An error is better than a digest of the rows a policy lets through.
     _set_local(connection, "row_security", "off")
     try:
@@ -223,7 +232,7 @@ def _attempt(
             digests[table] = _table_digest(connection, table)
         return DatabaseDigests(tables=digests, sequences=sequences)
     except DBAPIError as exc:
-        if (
+        if isinstance(exc.orig, psycopg.errors.TransactionTimeout) or (
             isinstance(exc.orig, psycopg.errors.QueryCanceled)
             # Otherwise somebody cancelled the statement. The server's clock may
             # end it a moment before ours.
