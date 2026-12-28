@@ -509,6 +509,16 @@ def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
     assert excinfo.value.code == 2
 
 
+@pytest.mark.parametrize("option", ["--lock-timeout", "--dump-timeout"])
+@pytest.mark.parametrize("value", ["inf", "nan", "-1"])
+def test_backup_dump_always_has_a_time_limit(option: str, value: str) -> None:
+    args = ["dump", "--work", "/w", "--installation", "home", "--no-vikunja"]
+    args.append(f"{option}={value}")
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
 def test_backup_dump_has_the_documented_defaults() -> None:
     args = cli.build_parser().parse_args(
         ["backup", "dump", "--work", "/w", "--installation", "home", "--no-vikunja"]

@@ -5,6 +5,7 @@ import dataclasses
 import errno
 import hashlib
 import json
+import logging
 import os
 import signal
 import stat
@@ -183,11 +184,19 @@ def _names(directory: Path) -> set[str]:
 
 
 @pytest.fixture(autouse=True)
-def _no_settings_of_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The commands read the environment of this process."""
+def _isolated_commands(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """The commands read the environment of this process and configure its logging."""
     for name in list(os.environ):
         if name.startswith(("PG", "DB_BACKUP_", "PLATFORM_")):
             monkeypatch.delenv(name)
+    root = logging.getLogger()
+    level = root.level
+    yield
+    root.setLevel(level)
+    for handler in list(root.handlers):
+        # Bound to the captured stderr of this test. Those of pytest are subclasses.
+        if type(handler) is logging.StreamHandler:
+            root.removeHandler(handler)
 
 
 @pytest.fixture
@@ -2001,6 +2010,31 @@ def test_the_readable_file_of_an_earlier_set_goes_first(
     dumped.seal()
     assert removed[0] == "upload.json"
     assert set(removed[:4]) == _SEALED
+
+
+@pytest.mark.parametrize("code", [0, 1, 2])
+def test_a_log_that_cannot_be_written_does_not_change_the_exit_code(
+    dumped: _Case, code: int
+) -> None:
+    if code == 1:
+        (dumped.work / "facts.json").unlink()
+    reader, writer = os.pipe()
+    os.close(reader)
+    folders = ["--work", str(dumped.work), "--out", str(dumped.out)]
+    if code == 2:
+        folders = folders[:2]
+    try:
+        ended = subprocess.run(
+            [sys.executable, "-m", "agent_director_db.cli", "backup", "seal", *folders],
+            env=dumped.sealing(),
+            stderr=writer,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        os.close(writer)
+    assert ended.returncode == code
+    assert _names(dumped.out) == (_SEALED if code == 0 else set())
 
 
 def test_an_open_output_folder_becomes_private(dumped: _Case) -> None:

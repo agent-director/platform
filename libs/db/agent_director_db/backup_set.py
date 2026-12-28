@@ -115,7 +115,7 @@ def _require_platform(databases: Mapping[DatabaseName, object]) -> None:
 
 
 class SetFacts(_Header):
-    """``facts.json``: what ``dump_set`` saw, for ``seal_set`` and the restore check."""
+    """``facts.json``: what ``dump_set`` saw, and what ``seal_set`` describes."""
 
     databases: dict[DatabaseName, DatabaseFacts]
 

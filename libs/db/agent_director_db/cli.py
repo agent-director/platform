@@ -58,6 +58,19 @@ def _configure_logging() -> None:
     )
 
 
+def _settle_stderr() -> None:
+    """Keep the exit code when the log cannot be written.
+
+    Python flushes ``stderr`` when it ends, and exits 120 when that fails.
+    """
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.flush()
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+
+
 def _describe(exc: BaseException) -> str:
     if isinstance(exc, DBAPIError):
         first = str(exc.orig).strip().splitlines()
@@ -800,6 +813,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    finally:
+        _settle_stderr()
+
+
+def _main(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if getattr(args, "offline", False) and (args.apply or args.merge):
