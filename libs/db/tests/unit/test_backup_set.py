@@ -1573,6 +1573,7 @@ def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
     else:
         folders["--work"] = real / "work"
     real.mkdir()
+    os.chmod(real, 0o755)
     folders["--work"].mkdir(exist_ok=True)
     monkeypatch.setenv("PLATFORM_RELEASE", "1.2.3")
     arguments = ["backup", command, "--work", str(folders["--work"])]
@@ -2072,6 +2073,16 @@ def test_an_open_output_folder_becomes_private(dumped: _Case) -> None:
     dumped.out.chmod(0o755)
     dumped.seal()
     assert stat.S_IMODE(dumped.out.stat().st_mode) == 0o700
+
+
+def test_the_output_folder_may_be_on_a_mount_that_ignores_modes(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dumped.out.mkdir()
+    dumped.out.chmod(0o755)
+    monkeypatch.setattr(Path, "chmod", _ignore_mode)
+    dumped.seal()
+    assert _names(dumped.out) == _SEALED
 
 
 def test_keep_plain_leaves_the_dumps_and_the_facts_only(dumped: _Case) -> None:

@@ -550,6 +550,8 @@ def dump_database(
     that exported it holds locks and is idle, so a ``pg_dump`` that queues behind a
     third session, which itself waits for those locks, would never go on. It gives
     up after ``SNAPSHOT_LOCK_WAIT_MS`` and ``DumpBlockedError`` is raised.
+
+    After an error the caller removes ``target``, which can hold part of a dump.
     """
     args = [*DUMP_ARGS]
     if snapshot is not None:

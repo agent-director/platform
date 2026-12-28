@@ -903,6 +903,8 @@ def test_the_server_probes_a_pg_dump_that_reads_a_snapshot(
     )
     assert plain == plain_again == "-c work_mem=5MB"
     assert first == second
+    # That limit would also end a healthy dump that waits for a slow disk.
+    assert "tcp_user_timeout" not in first
     expected = {"work_mem": "5MB", **SERVER_KEEPALIVES}
     with psycopg.connect(
         host=environ["PGHOST"],
