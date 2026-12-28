@@ -23,6 +23,10 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.client import Client
     from temporalio.worker import Worker
 
+    from orchestrator.failures import (
+        WITHHOLDING_DATA_CONVERTER,
+        withhold_failures_from_log,
+    )
     from orchestrator.schema_gate import schema_at_head
     from temporal_access import tls_from_environment
 
@@ -53,9 +57,7 @@ async def execute_block(job_input: JobInput) -> str:
         return "blockers_identified"
     else:
         raise ApplicationError(
-            f"Unknown workflow type: {job_input.workflow_type}",
-            type="ValueError",
-            non_retryable=True,
+            "Unknown workflow type", type="ValueError", non_retryable=True
         )
 
 
@@ -83,7 +85,8 @@ class AgentWorkflow:
 
 
 class WorkerSettings(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    # A refused address can hold a password, and the error ends up in the log.
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     temporal_url: str
     namespace: str = Field(default="default", min_length=1)
@@ -94,18 +97,22 @@ class WorkerSettings(BaseModel):
     @field_validator("temporal_url")
     @classmethod
     def validate_temporal_url(cls, value: str) -> str:
-        parsed = urlsplit(f"//{value}")
-        if (
-            any(char.isspace() for char in value)
-            or not parsed.hostname
-            or parsed.port is None
-            or parsed.port == 0
-            or parsed.path
-            or "?" in value
-            or "#" in value
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
+        try:
+            parsed = urlsplit(f"//{value}")
+            valid = bool(
+                not any(char.isspace() for char in value)
+                and parsed.hostname
+                and parsed.port
+                and not parsed.path
+                and "?" not in value
+                and "#" not in value
+                and parsed.username is None
+                and parsed.password is None
+            )
+        except ValueError:
+            # Its message quotes a part of the address.
+            valid = False
+        if not valid:
             raise ValueError(
                 "TEMPORAL_URL must be a host:port address without a scheme"
             )
@@ -124,7 +131,8 @@ class WorkerSettings(BaseModel):
             temporal_url=endpoint,
             namespace=env.get("TEMPORAL_NAMESPACE", "default"),
             task_queue=env.get("TEMPORAL_TASK_QUEUE", "agent-task-queue"),
-            health_port=int(env.get("WORKER_HEALTH_PORT", "8081")),
+            # Converted by the model, whose errors do not repeat the value.
+            health_port=env.get("WORKER_HEALTH_PORT", "8081"),
             schema_head_file=Path(head_file) if head_file else None,
         )
 
@@ -409,6 +417,7 @@ async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -
 
 
 async def main(settings: WorkerSettings | None = None) -> None:
+    withhold_failures_from_log()
     settings = settings or WorkerSettings.from_environment()
     tls = tls_from_environment(os.environ)
     if tls is None:
@@ -434,6 +443,7 @@ async def main(settings: WorkerSettings | None = None) -> None:
                     namespace=settings.namespace,
                     tls=tls or False,
                     connect_timeout=CONNECT_TCP_TIMEOUT,
+                    data_converter=WITHHOLDING_DATA_CONVERTER,
                 ),
                 settings.temporal_url,
             ),
