@@ -10,6 +10,7 @@ describes its files.
 """
 
 import argparse
+import functools
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -43,7 +44,7 @@ CHANGE_KINDS = ("column", "table", "secret", "volume", "workflow")
 MAX_TEXT = 500
 # A title that means to mark a breaking change and misses the conventional pattern, such as
 # `Feat!: x`, `feat-x!: y` or `feat!(api): x`. A quote starts the title of a revert.
-MISPLACED_MARK = re.compile(r"[^:\"]*!\s*:|[A-Za-z]+\s*!\s*\([^()]*\)\s*:")
+MISPLACED_MARK = re.compile(r"[^:\"]*(?:!\s*:|:!)|[A-Za-z]+\s*!\s*\([^()]*\)\s*:")
 HEADING = "## Breaking changes and upgrade steps"
 
 
@@ -73,22 +74,32 @@ def shown(value: object) -> str:
     return release.one_line(repr(value)[:200])
 
 
+# The files of an entry by name, each with its git mode and blob ID.
+EntryFiles = dict[str, tuple[str, str]]
+
+
 # --- Reading ----------------------------------------------------------------
 
 
-def entry_files(source: release.Source) -> dict[str, dict[str, str]]:
-    """The files of every entry directory, as path inside the entry to git mode."""
-    entries: dict[str, dict[str, str]] = {}
-    for path, mode in source.files(DIRECTORY).items():
-        if path == README and mode == "100644":
+def entry_files(source: release.Source) -> dict[str, EntryFiles]:
+    """The files of every entry directory."""
+    entries: dict[str, EntryFiles] = {}
+    for path, file_id in source.files(DIRECTORY).items():
+        if path == README and file_id[0] == "100644":
             continue
         name, slash, file = path.removeprefix(f"{DIRECTORY}/").partition("/")
         if not slash:
             raise release.ReleaseError(
                 f"{shown(path)}: {DIRECTORY}/ holds only README.md and entry directories"
             )
-        entries.setdefault(name, {})[file] = mode
+        entries.setdefault(name, {})[file] = file_id
     return entries
+
+
+@functools.cache
+def entries_at(root: Path, commit: str) -> dict[str, EntryFiles]:
+    """The entries of a commit or a tag, read once: neither changes while this runs."""
+    return entry_files(release.GitCommit(root, commit))
 
 
 def text_line(value: object, where: str) -> str:
@@ -164,7 +175,7 @@ def parse_entry(name: str, data: dict[str, Any]) -> Entry:
     )
 
 
-def read_entry(source: release.Source, name: str, files: Mapping[str, str]) -> Entry:
+def read_entry(source: release.Source, name: str, files: EntryFiles) -> Entry:
     where = f"{DIRECTORY}/{release.one_line(name)}"
     match = ENTRY_NAME.fullmatch(name)
     if match is None:
@@ -173,7 +184,7 @@ def read_entry(source: release.Source, name: str, files: Mapping[str, str]) -> E
         date.fromisoformat(match["date"])
     except ValueError as error:
         raise release.ReleaseError(f"{where}: {match['date']} is not a date") from error
-    for file, mode in files.items():
+    for file, (mode, _) in files.items():
         expected = FILE_MODES.get(file)
         if expected is None:
             raise release.ReleaseError(
@@ -240,19 +251,18 @@ def render(entries: Sequence[Entry]) -> str:
 # --- Rules for a change -----------------------------------------------------
 
 
-def release_trees(root: Path, base: str) -> list[tuple[str, release.Source]]:
-    """The newest release and the one in preparation, each if there is one.
+def current_releases(root: Path, base: str) -> list[tuple[str, dict[str, EntryFiles]]]:
+    """The entries of the newest release and of the one in preparation, if they exist.
 
     A release in preparation is the newest release commit on ``base`` whose version is
     above every tag. Its content is fixed, although its tag follows hours later. A version
     that was skipped looks the same until the next one is tagged.
     """
-    trees: list[tuple[str, release.Source]] = []
+    found: list[tuple[str, dict[str, EntryFiles]]] = []
     tags = release.version_tags(root)
     newest, tag = tags[-1] if tags else ((0, 0, 0), None)
     if tag is not None:
-        commit = release.commit_of(root, f"refs/tags/{tag}")
-        trees.append((tag, release.GitCommit(root, commit)))
+        found.append((tag, entries_at(root, f"refs/tags/{tag}")))
     for commit in release.changes(root, tag, base):
         match = release.RELEASE_COMMIT.fullmatch(commit.subject)
         if (
@@ -260,71 +270,58 @@ def release_trees(root: Path, base: str) -> list[tuple[str, release.Source]]:
             and release.SEMVER.fullmatch(match[1])
             and release.parse_version(match[1]) > newest
         ):
-            name = f"the release commit of {match[1]}"
-            trees.append((name, release.GitCommit(root, commit.sha)))
+            label = f"the release commit of {match[1]}"
+            found.append((label, entries_at(root, commit.sha)))
             break
-    return trees
+    return found
 
 
-def older_releases(root: Path) -> list[tuple[str, release.Source]]:
-    """Every release before the newest one."""
+def older_releases(root: Path) -> list[tuple[str, dict[str, EntryFiles]]]:
+    """The entries of every release before the newest one."""
     return [
-        (tag, release.GitCommit(root, release.commit_of(root, f"refs/tags/{tag}")))
+        (tag, entries_at(root, f"refs/tags/{tag}"))
         for _, tag in release.version_tags(root)[:-1]
     ]
-
-
-def entry_content(source: release.Source, name: str) -> dict[str, tuple[str, bytes]]:
-    """Mode and bytes of an entry by file name; empty when there is no such entry."""
-    directory = f"{DIRECTORY}/{name}"
-    return {
-        path.removeprefix(directory): (mode, source.read_bytes(path))
-        for path, mode in source.files(directory).items()
-    }
 
 
 def check_against_releases(root: Path, base: str, source: release.Source) -> None:
     """Fail when a change breaks the entries that an upgrade from a release relies on.
 
     Only what the change itself does counts, so an entry that is already on the base
-    never blocks an unrelated change. Without a release everything is allowed, because
-    nobody upgrades from one.
+    never blocks an unrelated change. Before the first release commit everything is
+    allowed, because nobody upgrades from an earlier state.
     """
-    trees = release_trees(root, base)
-    if not trees:
+    current = current_releases(root, base)
+    if not current:
         return
-    base_tree = release.GitCommit(root, base)
-    present = read_entries(source)
-    names = {entry.name for entry in present}
-    # Without a tag the next release is the first one, and its notes have no entries.
-    if release.version_tags(root):
-        tag, tagged_tree = trees[0]
-        needed = entry_files(base_tree).keys() - entry_files(tagged_tree).keys()
-        for name in sorted(needed - names):
-            raise release.ReleaseError(
-                f"{DIRECTORY}/{release.one_line(name)} was deleted, but {tag} does not "
-                "contain it; keep it until a release does. If its change was reverted, "
-                "rewrite its text to say so"
-            )
+    before, now = entries_at(root, base), entry_files(source)
+    label, newest = current[0]
+    for name in sorted(before.keys() - newest.keys() - now.keys()):
+        raise release.ReleaseError(
+            f"{DIRECTORY}/{release.one_line(name)} was deleted, but {label} does not "
+            "contain it; keep it until a release does. If its change was reverted, "
+            "rewrite its text to say so"
+        )
     older = older_releases(root)
-    for entry in present:
-        content = entry_content(source, entry.name)
+    for entry in read_entries(source):
+        files = now[entry.name]
         # An entry that a revert brings back is not new either.
-        if content == entry_content(base_tree, entry.name) or any(
-            content == entry_content(tree, entry.name) for _, tree in trees
+        if any(
+            files == known.get(entry.name)
+            for known in [before, *(e for _, e in current)]
         ):
             continue
-        for label, tree in [*trees, *older]:
+        for label, released in [*current, *older]:
             # The notes and the pending list go by name, so new text under a name that is
             # already released would reach nobody, and old text under a new name would be
             # announced again.
-            for name in entry_files(tree):
-                if name == entry.name:
-                    raise release.ReleaseError(
-                        f"{entry.path}: {label} already contains an entry of this name; "
-                        "leave that one as it is and write a new one"
-                    )
-                if content == entry_content(tree, name):
+            if entry.name in released:
+                raise release.ReleaseError(
+                    f"{entry.path}: {label} already contains an entry of this name; "
+                    "leave that one as it is and write a new one"
+                )
+            for name, old_files in released.items():
+                if files == old_files:
                     raise release.ReleaseError(
                         f"{entry.path}: repeats {DIRECTORY}/{release.one_line(name)}, "
                         f"which {label} already contains"
@@ -332,14 +329,17 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
         if entry.data == "not-carried":
             raise release.ReleaseError(
                 f'{entry.path}: data = "not-carried" is allowed only before the first '
-                f"release, and there is {trees[-1][0]}"
+                f"release, and there is {current[-1][0]}"
             )
 
 
 def breaking_mark(subject: str, body: str) -> str | None:
     """What marks a change as breaking, by the rule that ``release.py suggest`` uses."""
     match = release.CONVENTIONAL_SUBJECT.match(subject)
-    if match is None and MISPLACED_MARK.match(subject):
+    misplaced = (
+        "!" in (match["scope"] or "") if match else MISPLACED_MARK.match(subject)
+    )
+    if misplaced:
         raise release.ReleaseError(
             f"the title {shown(subject)} has a `!` but is not in the form "
             "`type(scope)!: text`"
@@ -356,16 +356,13 @@ def adds_entry(root: Path, base: str, source: release.Source) -> bool:
 
     One that is renamed, copied or brought back from a release is not new.
     """
-    base_tree = release.GitCommit(root, base)
-    trees = [tree for _, tree in [*release_trees(root, base), *older_releases(root)]]
-    old = [
-        entry_content(tree, name)
-        for tree in [base_tree, *trees]
-        for name in entry_files(tree)
-    ]
+    released = [*current_releases(root, base), *older_releases(root)]
+    known = [entries_at(root, base), *(entries for _, entries in released)]
+    old = [files for entries in known for files in entries.values()]
+    now = entry_files(source)
     return any(
-        entry_content(source, entry.name) not in old
-        for entry in pending(base_tree, source)
+        now[entry.name] not in old
+        for entry in pending(release.GitCommit(root, base), source)
     )
 
 

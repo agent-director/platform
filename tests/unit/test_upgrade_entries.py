@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import pytest
 import yaml
 
 from scripts import release, upgrade_entries
-from tests.unit.test_release import commit, git, isolate_git, write
+from tests.unit.test_release import commit, git, head, isolate_git, write
 
 ROOT = Path(__file__).absolute().parents[2]
 MINIMAL = 'title = "T"\nbreaks = "B"\nsteps = ["S"]\n'
@@ -26,28 +27,37 @@ def isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     isolate_git(monkeypatch)
 
 
-@pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    root = tmp_path / "repo"
-    root.mkdir()
-    git(root, "init", "-q", "-b", "main")
-    write(root, "upgrades/README.md", "text\n")
-    git(root, "add", ".")
-    commit(root, "chore: baseline")
+@pytest.fixture(scope="session")
+def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The baseline repository, built once per worker and only ever copied."""
+    root = tmp_path_factory.mktemp("upgrades-template")
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_git(patch)
+        # Without the sample hooks, which would be copied for every test.
+        git(root, "init", "-q", "-b", "main", "--template=")
+        write(root, "upgrades/README.md", "text\n")
+        git(root, "add", ".")
+        commit(root, "chore: baseline")
     return root
+
+
+@pytest.fixture
+def repo(tmp_path: Path, template: Path) -> Path:
+    return shutil.copytree(template, tmp_path / "repo")
 
 
 def add_entry(root: Path, name: str, text: str = MINIMAL) -> None:
     write(root, f"upgrades/{name}/entry.toml", text)
 
 
+def add_script(root: Path, path: str, text: str = "#!/bin/bash\n") -> None:
+    write(root, path, text)
+    (root / path).chmod(0o755)
+
+
 def commit_all(root: Path, subject: str) -> str:
     git(root, "add", "-A")
     return commit(root, subject)
-
-
-def head(root: Path) -> str:
-    return git(root, "rev-parse", "HEAD")
 
 
 def pull_request(root: Path, title: str, body: str | None = None) -> str:
@@ -89,8 +99,7 @@ def test_the_example_in_the_readme_is_a_valid_entry(repo: Path, run: Run) -> Non
 def test_check_accepts_a_full_entry(repo: Path, run: Run) -> None:
     add_entry(repo, "2027-01-01-a-1", MINIMAL + 'data = "not-carried"\n' + CHANGE)
     for name in ("before.sh", "after.sh"):
-        write(repo, f"upgrades/2027-01-01-a-1/{name}", "#!/bin/bash\n")
-        (repo / f"upgrades/2027-01-01-a-1/{name}").chmod(0o755)
+        add_script(repo, f"upgrades/2027-01-01-a-1/{name}")
     # Ignored files never reach a commit.
     write(repo, ".gitignore", ".DS_Store\n")
     write(repo, "upgrades/.DS_Store", "x")
@@ -100,6 +109,11 @@ def test_check_accepts_a_full_entry(repo: Path, run: Run) -> None:
     assert entry.expected_changes == (
         upgrade_entries.ExpectedChange("column", "a.b", "R"),
     )
+
+
+def test_check_accepts_a_text_of_the_greatest_length(repo: Path, run: Run) -> None:
+    add_entry(repo, "2027-01-01-x", MINIMAL.replace('"B"', f'"{"x" * 500}"'))
+    assert run("check") == (0, "", "")
 
 
 @pytest.mark.parametrize("missing", ["folder", "entries"])
@@ -178,8 +192,7 @@ def test_check_refuses_every_file_that_is_not_part_of_the_format(
     write(repo, f"{entry}/sub/entry.toml", "x")
     refused("unexpected file 'sub/entry.toml'")
 
-    write(repo, f"{entry}/before.sh", "#!/bin/bash\n")
-    (repo / entry / "before.sh").chmod(0o755)
+    add_script(repo, f"{entry}/before.sh")
     refused("missing entry.toml")
 
     add_entry(repo, "2027-01-01-x")
@@ -203,19 +216,22 @@ def test_check_refuses_every_file_that_is_not_part_of_the_format(
 
 def test_both_sources_list_the_same_files(repo: Path) -> None:
     add_entry(repo, "2027-01-01-x")
+    add_script(repo, "upgrades/2027-01-01-x/before.sh")
     write(repo, "upgrades-other/file", "x")
     (repo / "upgrades/link").symlink_to("2027-01-01-x")
     sha = commit_all(repo, "feat: adds files")
-    expected = {
+    found = release.GitCommit(repo, sha).files("upgrades")
+    assert {path: mode for path, (mode, _) in found.items()} == {
+        "upgrades/2027-01-01-x/before.sh": "100755",
         "upgrades/2027-01-01-x/entry.toml": "100644",
         "upgrades/README.md": "100644",
         "upgrades/link": "120000",
     }
-    assert release.GitCommit(repo, sha).files("upgrades") == expected
-    assert release.WorkingTree(repo).files("upgrades") == expected
+    # Git computes the blob IDs of a commit and release.py those of the working tree.
+    assert release.WorkingTree(repo).files("upgrades") == found
     (repo / "upgrades/link").unlink()
-    del expected["upgrades/link"]
-    assert release.WorkingTree(repo).files("upgrades") == expected
+    del found["upgrades/link"]
+    assert release.WorkingTree(repo).files("upgrades") == found
 
 
 # --- deletion and not-carried ---------------------------------------------------
@@ -260,6 +276,18 @@ def test_not_carried_is_refused_once_a_release_exists(repo: Path, run: Run) -> N
     assert run("check", "--base", commit_all(repo, "feat!: adds x")) == (0, "", "")
 
 
+def test_check_refuses_a_changed_script_of_a_released_entry(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-x")
+    add_script(repo, "upgrades/2027-01-01-x/before.sh")
+    base = commit_all(repo, "feat!: adds x")
+    git(repo, "tag", "v0.0.1")
+    add_script(repo, "upgrades/2027-01-01-x/before.sh", "#!/bin/bash\ntrue\n")
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "already contains an entry of this name" in err
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_check_refuses_new_text_under_a_released_name(
     repo: Path, run: Run, deleted: bool
@@ -274,6 +302,51 @@ def test_check_refuses_new_text_under_a_released_name(
     add_entry(repo, "2027-01-01-x", MINIMAL.replace('"S"', '"Something else"'))
     code, _, err = run("check", "--base", base)
     assert code == 1 and "already contains an entry of this name" in err
+
+
+def test_the_newest_release_in_preparation_counts(repo: Path, run: Run) -> None:
+    commit(repo, "chore(release): 0.0.1")
+    add_entry(repo, "2027-01-01-x")
+    commit_all(repo, "feat!: adds x")
+    base = commit(repo, "chore(release): 0.0.2")
+    add_entry(repo, "2027-01-01-x", MINIMAL.replace('"S"', '"Corrected"'))
+    code, _, err = run("check", "--base", base)
+    assert code == 1 and "the release commit of 0.0.2 already contains" in err
+    # An entry that the skipped version lacked can go once the next one has it.
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    assert run("check", "--base", base) == (0, "", "")
+
+
+def test_old_entries_cost_no_git_process_each(
+    repo: Path, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def processes(entries: int) -> int:
+        for number in range(entries):
+            add_entry(repo, f"2027-01-01-e{entries}-{number}", f"{MINIMAL}# {number}\n")
+        commit_all(repo, "feat!: adds entries")
+        git(repo, "tag", f"v0.0.{entries}")
+        shutil.rmtree(repo / "upgrades")
+        base = commit_all(repo, "chore: deletes released entries")
+        git(repo, "tag", f"v0.1.{entries}")
+        add_entry(repo, "2027-02-01-new")
+        calls: list[str] = []
+        real = upgrade_entries.release.git_bytes
+
+        def counted(root: Path, *args: str) -> bytes:
+            calls.append(args[0])
+            return real(root, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(upgrade_entries.release, "git_bytes", counted)
+            assert run("check", "--base", base) == (0, "", "")
+            option = pull_request(repo, "feat!: x")
+            assert run("require", "--base", base, option) == (0, "", "")
+        shutil.rmtree(repo / "upgrades")
+        return len(calls)
+
+    few = processes(2)
+    # Two more tags were made, and each tag may cost one process.
+    assert processes(12) <= few + 2
 
 
 def test_check_ignores_a_release_commit_that_is_not_above_the_newest_tag(
@@ -335,23 +408,28 @@ def test_a_release_in_preparation_already_fixes_its_entries(
     add_entry(repo, "2027-01-02-y", MINIMAL.replace('"S"', '"New"'))
     later = commit_all(repo, "feat!: adds y")
     shutil.rmtree(repo / "upgrades/2027-01-02-y")
-    # The version may also have been skipped. If it was to be the first one, the entries
-    # still have to go before the next attempt.
+    # The release will not contain it, so an upgrade from there needs it.
+    oldest = "v0.0.1" if earlier else "the release commit of 0.0.2"
     code, _, err = run("check", "--base", later)
-    assert code == (1 if earlier else 0) and ("was deleted" in err) == earlier
+    assert code == 1 and f"2027-01-02-y was deleted, but {oldest} does not" in err
     # Once the tag exists, the release commit is the release.
     git(repo, "tag", "v0.0.2", f"{base}~1")
     code, _, err = run("check", "--base", later)
     assert code == 1 and "v0.0.2 does not contain it" in err
 
 
-def test_check_with_a_base_refuses_a_shallow_clone(tmp_path: Path, repo: Path) -> None:
-    git(repo, "tag", "v0.0.1")
-    commit(repo, "fix: later")
+def test_a_base_needs_the_full_history(
+    tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for number in range(3):
+        commit(repo, f"fix: change {number}")
     clone = tmp_path / "shallow"
-    git(repo, "clone", "-q", "--depth=1", "--no-tags", f"file://{repo}", str(clone))
-    sha = head(clone)
-    assert upgrade_entries.main(["check", "--base", sha], root=clone) == 1
+    git(repo, "clone", "-q", "--depth=2", "--no-tags", f"file://{repo}", str(clone))
+    base = git(clone, "rev-parse", "HEAD^1")
+    option = pull_request(repo, "fix: x")
+    for arguments in (["check"], ["require"], ["require", option]):
+        assert upgrade_entries.main([*arguments, "--base", base], root=clone) == 1
+        assert "shallow" in capsys.readouterr().err
     assert upgrade_entries.main(["check"], root=clone) == 0
 
 
@@ -453,7 +531,9 @@ FENCE = "```"
         (f"Refs: https://example.com/{'x' * 60}\n", True),
         (f"Co-authored-by: {'x' * 50}\n<long@example.com>\n", True),
         ("Refs: #1\n\nText\n", False),
+        ("Fixes #1\n", True),
         ("## Upgrade\n", True),
+        ("Text\n\n***\n", True),
         ("Text\n\n---\n", True),
         # Blocks that are closed, or that only look like one, hide nothing after them.
         (f"- {FENCE}bash\n  make x\n  {FENCE}\n\n", True),
@@ -477,6 +557,48 @@ def test_a_footer_starts_a_paragraph_outside_of_blocks(
     before: str, found: bool
 ) -> None:
     assert release.has_breaking_footer(f"{before}BREAKING CHANGE: x") is found
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "~~~\n\nBREAKING CHANGE: x\n~~~\n",
+        # A shorter fence, or one of the other character, does not close a block.
+        f"{FENCE}`\n{FENCE}\n\nBREAKING CHANGE: x\n{FENCE}`\n",
+        f"~~~\n{FENCE}\n\nBREAKING CHANGE: x\n~~~\n",
+        "<details>\n<details>\n</details>\n\nBREAKING CHANGE: x\n</details>\n",
+    ],
+)
+def test_a_footer_inside_of_a_block_does_not_count(body: str) -> None:
+    assert not release.has_breaking_footer(body)
+    assert release.has_breaking_footer(f"{body}\nBREAKING CHANGE: x")
+
+
+@pytest.mark.parametrize("text", ["\nThe key moved.", "\n- a\n- b", ""])
+def test_the_text_of_a_footer_may_start_on_the_next_line(text: str) -> None:
+    assert release.has_breaking_footer(f"Text.\n\nBREAKING CHANGE:{text}")
+
+
+@pytest.mark.parametrize("lines", [500, 1000])
+def test_every_line_of_a_description_is_read_a_fixed_number_of_times(
+    monkeypatch: pytest.MonkeyPatch, lines: int
+) -> None:
+    class Counted:
+        def __init__(self, pattern: re.Pattern[str]) -> None:
+            self.pattern = pattern
+            self.uses = 0
+
+        def match(self, text: str) -> re.Match[str] | None:
+            self.uses += 1
+            return self.pattern.match(text)
+
+    counted = [Counted(release.FENCE), Counted(release.DETAILS_START)]
+    monkeypatch.setattr(release, "FENCE", counted[0])
+    monkeypatch.setattr(release, "DETAILS_START", counted[1])
+    # Neither the tags nor the code blocks ever close.
+    body = "<details\n" * lines + "~~~a\n" * lines + "\nBREAKING CHANGE: x"
+    assert release.has_breaking_footer(body)
+    assert [use.uses for use in counted] == [2 * lines + 2] * 2
 
 
 @pytest.mark.parametrize(
@@ -588,6 +710,7 @@ def test_require_refuses_an_answer_that_is_not_a_pull_request(
     [
         *("Feat!: x", "feat!(api): x", "feat(api) !: x", "feat(api)!:x"),
         *("feat-x!: y", "[api] feat!: x", "feat(a(b))!: x"),
+        *("feat(api!): x", "feat(api):! x", "feat:! x"),
     ],
 )
 def test_require_refuses_a_breaking_mark_in_the_wrong_form(
@@ -835,6 +958,14 @@ def test_the_ci_step_checks_every_commit_of_the_merge_queue(
         commit(ci.origin, f"fix: ordinary (#{number})")
     done = ci.run("merge_group", base=base)
     assert done.returncode == 0, done.stderr
+    # The format counts for every commit, also for one that is not marked as breaking.
+    add_entry(ci.origin, "2027-01-02-y", "title = 1\n")
+    commit_all(ci.origin, "fix: adds a bad entry (#4)")
+    done = ci.run("merge_group", base=base)
+    assert done.returncode == 1 and "2027-01-02-y/entry.toml: missing" in done.stderr
+    shutil.rmtree(ci.origin / "upgrades/2027-01-02-y")
+    commit_all(ci.origin, "fix: removes it (#4)")
+    base = head(ci.origin)
     commit(ci.origin, "feat!: lacks an entry (#5)")
     commit(ci.origin, "fix: ordinary (#6)")
     done = ci.run("merge_group", base=base)

@@ -3982,6 +3982,44 @@ def test_images_plan_escapes_untrusted_registry_text(
     assert "\\n::error::x" in err
 
 
+def test_images_plan_keeps_only_one_leading_v_off_the_upstream(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(
+        plan_repo,
+        "images/agent-substrate/Dockerfile",
+        SUBSTRATE_DOCKERFILE.replace("=v1.0.1", "=vv1.0.1"),
+    )
+    git(plan_repo, "add", ".")
+    sha = commit(plan_repo, "fix: odd version")
+    registry = plan_registry(sha)
+    for name in ("ateapi", "atecontroller"):
+        registry.labels[image_digest(name)] = {REVISION: sha, UPSTREAM: "vv1.0.1"}
+    code, out, _ = run_images(plan_repo, capsys, sha, registry)
+    assert code == 0
+    assert json.loads(out)[0]["upstream"] == "v1.0.1"
+
+
+@pytest.mark.parametrize("upstream", ["v1.0+x", "v", "v" + "1" * 101])
+def test_images_plan_rejects_an_upstream_version_that_cannot_be_a_tag(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], upstream: str
+) -> None:
+    # The Dockerfile and the label agree, so only the tag-name rule can refuse it.
+    write(
+        plan_repo,
+        "images/agent-substrate/Dockerfile",
+        SUBSTRATE_DOCKERFILE.replace("=v1.0.1", f"={upstream}"),
+    )
+    git(plan_repo, "add", ".")
+    sha = commit(plan_repo, "fix: odd version")
+    registry = plan_registry(sha)
+    for name in ("ateapi", "atecontroller"):
+        registry.labels[image_digest(name)] = {REVISION: sha, UPSTREAM: upstream}
+    code, out, err = run_images(plan_repo, capsys, sha, registry)
+    assert (code, out) == (1, "")
+    assert "invalid upstream version" in err
+
+
 # --- upgrade-base ------------------------------------------------------------
 
 
@@ -4051,9 +4089,18 @@ def test_upgrade_base_is_the_base_when_all_its_images_are_published(
     assert {call[1] for call in registry.calls} == {"digest", "config"}
 
 
-@pytest.mark.parametrize("how", ["not found", "wrong revision", "denied"])
+@pytest.mark.parametrize(
+    ("how", "answer"),
+    [
+        ("not found", "MANIFEST_UNKNOWN: manifest unknown"),
+        ("not found", "NAME_UNKNOWN: repository name not known"),
+        ("denied", "DENIED: requested access is denied"),
+        ("denied", "UNAUTHORIZED: authentication required"),
+        ("wrong revision", ""),
+    ],
+)
 def test_upgrade_base_steps_back_over_a_commit_with_an_unusable_image(
-    plan_repo: Path, capsys: pytest.CaptureFixture[str], how: str
+    plan_repo: Path, capsys: pytest.CaptureFixture[str], how: str, answer: str
 ) -> None:
     earlier = head(plan_repo)
     base = commit(plan_repo, "fix: the base")
@@ -4061,10 +4108,8 @@ def test_upgrade_base_steps_back_over_a_commit_with_an_unusable_image(
     publish(registry, earlier)
     publish(registry, base)
     reference = f"{REGISTRY_PREFIX}/relay:{base}"
-    if how == "not found":
-        del registry.tags[reference]
-    elif how == "denied":
-        registry.failures[reference] = (1, DENIED)
+    if answer:
+        registry.failures[reference] = (1, f"Error: GET {reference}: {answer}")
     else:
         registry.labels[image_digest(f"relay@{base}")] = {REVISION: earlier}
     code, out, err = run_upgrade_base(plan_repo, capsys, registry, base, base)
@@ -4238,6 +4283,28 @@ def test_upgrade_base_stops_at_once_when_the_registry_is_out(
     assert [call[-1] for call in registry.calls] == [first]
 
 
+def test_upgrade_base_stops_at_a_malformed_digest(
+    plan_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    earlier = head(plan_repo)
+    base = commit(plan_repo, "fix: the base")
+    registry = FakeRegistry()
+    publish(registry, earlier)
+    publish(registry, base)
+    registry.tags[f"{REGISTRY_PREFIX}/relay:{base}"] = "sha256:abc"
+    code, _, err = run_upgrade_base(plan_repo, capsys, registry, base, base)
+    assert code == 1 and "malformed digest" in err
+
+
+def test_upgrade_base_refuses_a_commit_without_images(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = head(repo)
+    code, _, err = run_upgrade_base(repo, capsys, FakeRegistry(), base, base)
+    assert code == 1 and "no Dockerfiles found" in err
+    assert not (repo / "out").exists()
+
+
 def test_upgrade_base_refuses_a_shallow_clone(
     plan_repo: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
@@ -4246,44 +4313,6 @@ def test_upgrade_base_refuses_a_shallow_clone(
     sha = head(clone)
     with pytest.raises(release.ReleaseError, match="shallow"):
         release.upgrade_base(clone, sha, sha, FakeRegistry())
-
-
-def test_images_plan_keeps_only_one_leading_v_off_the_upstream(
-    plan_repo: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    write(
-        plan_repo,
-        "images/agent-substrate/Dockerfile",
-        SUBSTRATE_DOCKERFILE.replace("=v1.0.1", "=vv1.0.1"),
-    )
-    git(plan_repo, "add", ".")
-    sha = commit(plan_repo, "fix: odd version")
-    registry = plan_registry(sha)
-    for name in ("ateapi", "atecontroller"):
-        registry.labels[image_digest(name)] = {REVISION: sha, UPSTREAM: "vv1.0.1"}
-    code, out, _ = run_images(plan_repo, capsys, sha, registry)
-    assert code == 0
-    assert json.loads(out)[0]["upstream"] == "v1.0.1"
-
-
-@pytest.mark.parametrize("upstream", ["v1.0+x", "v", "v" + "1" * 101])
-def test_images_plan_rejects_an_upstream_version_that_cannot_be_a_tag(
-    plan_repo: Path, capsys: pytest.CaptureFixture[str], upstream: str
-) -> None:
-    # The Dockerfile and the label agree, so only the tag-name rule can refuse it.
-    write(
-        plan_repo,
-        "images/agent-substrate/Dockerfile",
-        SUBSTRATE_DOCKERFILE.replace("=v1.0.1", f"={upstream}"),
-    )
-    git(plan_repo, "add", ".")
-    sha = commit(plan_repo, "fix: odd version")
-    registry = plan_registry(sha)
-    for name in ("ateapi", "atecontroller"):
-        registry.labels[image_digest(name)] = {REVISION: sha, UPSTREAM: upstream}
-    code, out, err = run_images(plan_repo, capsys, sha, registry)
-    assert (code, out) == (1, "")
-    assert "invalid upstream version" in err
 
 
 # --- verify-attestations ---------------------------------------------------------

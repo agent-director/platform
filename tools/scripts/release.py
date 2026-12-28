@@ -9,6 +9,7 @@ import argparse
 import base64
 import fnmatch
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -89,7 +90,7 @@ PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
 CONVENTIONAL_SUBJECT = re.compile(
     r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
 )
-BREAKING_FOOTER = re.compile(r"BREAKING[ -]CHANGE: ")
+BREAKING_FOOTER = re.compile(r"BREAKING[ -]CHANGE:(?=\s|$)")
 CI_SKIP_DIRECTIVE = re.compile(
     r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE
 )
@@ -200,8 +201,8 @@ class Source(ABC):
         """The git mode of ``path`` (``100644``, ``100755``, ``120000``...), None if absent."""
 
     @abstractmethod
-    def files(self, directory: str) -> dict[str, str]:
-        """Every file below ``directory``, as path to git mode; links are not followed."""
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
+        """Git mode and blob ID of every path below ``directory``; links are not followed."""
 
     def read_text(self, path: str) -> str:
         # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
@@ -250,7 +251,7 @@ class WorkingTree(Source):
             return "100755" if status & stat.S_IXUSR else "100644"
         return f"{stat.S_IFMT(status):o}"
 
-    def files(self, directory: str) -> dict[str, str]:
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
         # Git lists what a commit could hold, so an ignored file such as .DS_Store is
         # left out. A tracked file that was deleted is still listed and has no mode.
         listing = git(
@@ -265,7 +266,22 @@ class WorkingTree(Source):
             directory,
         )
         modes = {path: self.mode(path) for path in listing.split("\0") if path}
-        return {path: mode for path, mode in sorted(modes.items()) if mode is not None}
+        return {
+            path: (mode, self._blob_id(path, mode))
+            for path, mode in sorted(modes.items())
+            if mode is not None
+        }
+
+    def _blob_id(self, path: str, mode: str) -> str:
+        file = self.root / path
+        if mode == "120000":
+            data = os.fsencode(os.readlink(file))
+        elif mode in FILE_MODES:
+            data = file.read_bytes()
+        else:
+            return ""
+        header = f"blob {len(data)}\0".encode()
+        return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
 
 
 @functools.lru_cache(maxsize=2048)
@@ -313,12 +329,18 @@ class GitCommit(Source):
     def mode(self, path: str) -> str | None:
         return self._tree().get(path)
 
-    def files(self, directory: str) -> dict[str, str]:
-        return {
-            path: mode
-            for path, mode in sorted(self._tree().items())
-            if path == directory or path.startswith(f"{directory}/")
-        }
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
+        listing = git(
+            self.root,
+            *("--literal-pathspecs", "ls-tree", "-r", "-z", self.sha, "--", directory),
+        )
+        found: dict[str, tuple[str, str]] = {}
+        for line in filter(None, listing.split("\0")):
+            # `<mode> <type> <object>\t<path>`
+            fields, _, path = line.partition("\t")
+            mode, _, blob = fields.split(" ")
+            found[path] = (mode, blob)
+        return found
 
 
 @dataclass(frozen=True, order=True)
@@ -617,34 +639,47 @@ TRAILER = re.compile(r"(?:[A-Za-z][A-Za-z-]*|BREAKING CHANGE)(?:: | #)")
 PARAGRAPH_BREAK = re.compile(r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,})")
 
 
-def quoted_block_end(lines: Sequence[str], start: int) -> int | None:
-    """The last line of the code or ``<details>`` block that opens at ``start``.
+def code_blocks(lines: Sequence[str]) -> dict[int, int]:
+    """First and last line of every closed code block that can open at that line."""
+    blocks: dict[int, int] = {}
+    # The nearest later line that closes a fence of this character and length.
+    closing: dict[tuple[str, int], int] = {}
+    for index in range(len(lines) - 1, -1, -1):
+        if opened := FENCE.match(lines[index]):
+            end = closing.get((opened[1][0], len(opened[1])))
+            if end is not None:
+                blocks[index] = end
+        text = lines[index].strip()
+        if text and text[0] in "`~" and not text.strip(text[0]):
+            closing |= {(text[0], length): index for length in range(3, len(text) + 1)}
+    return blocks
 
-    None when no block opens there. A code block that never closes is taken as text, but a
-    ``<details>`` block runs to the end: a bot cuts a long description inside of one.
+
+def quoted_blocks(lines: Sequence[str]) -> dict[int, int]:
+    """First and last line of every code and ``<details>`` block.
+
+    A code block that never closes is text. A ``<details>`` block runs to the end then,
+    because a bot cuts a long description inside of one. Every line is read a fixed number
+    of times, so that a description cannot keep the check busy.
     """
-    if opened := FENCE.match(lines[start]):
-        fence = opened[1]
-        for index in range(start + 1, len(lines)):
-            text = lines[index].strip()
-            if text.startswith(fence) and not text.strip(fence[0]):
-                return index
-        return None
-    if DETAILS_START.match(lines[start]) is None:
-        return None
-    depth = 0
-    index = start
+    blocks = code_blocks(lines)
+    opened: list[int] = []
+    index = 0
     while index < len(lines):
-        # The tags in a code block inside of this one are text.
-        if FENCE.match(lines[index]):
-            index = (quoted_block_end(lines, index) or index) + 1
+        # The tags in a code block inside of a <details> block are text.
+        if index in blocks:
+            index = blocks[index] + 1
             continue
-        depth += DETAILS_START.match(lines[index]) is not None
-        depth -= len(DETAILS_END.findall(lines[index]))
-        if depth <= 0:
-            return index
+        if DETAILS_START.match(lines[index]):
+            opened.append(index)
+        for _ in DETAILS_END.findall(lines[index]):
+            if opened:
+                blocks[opened.pop()] = index
         index += 1
-    return len(lines) - 1 if DETAILS_BLOCK.fullmatch(lines[start]) else None
+    for start in opened:
+        if DETAILS_BLOCK.fullmatch(lines[start]):
+            blocks[start] = len(lines) - 1
+    return blocks
 
 
 def has_breaking_footer(body: str) -> bool:
@@ -657,12 +692,12 @@ def has_breaking_footer(body: str) -> bool:
     is a quote.
     """
     lines = body.splitlines()
+    blocks = quoted_blocks(lines)
     index = 0
     fresh, footers = True, False
     while index < len(lines):
-        end = quoted_block_end(lines, index)
-        if end is not None:
-            index = end + 1
+        if index in blocks:
+            index = blocks[index] + 1
             fresh, footers = True, False
             continue
         line = lines[index]
@@ -1112,126 +1147,6 @@ def image_plan(
     return plan
 
 
-# --- Upgrade base -----------------------------------------------------------
-
-# How many earlier commits may stand in for a base whose images are not all published.
-MAX_BASE_STEPS = 20
-# A change to one of these is tested from the last release instead of from main.
-RELEASE_BASE_PATHS = ("charts", "libs/db/agent_director_db")
-CRANE_ERROR = re.compile(r"^Error: .*$", re.MULTILINE)
-CRANE_NOT_FOUND = re.compile(r": (MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
-CRANE_DENIED = re.compile(r": (DENIED|UNAUTHORIZED)\b")
-
-ImageState = Literal["found", "not found", "denied", "wrong revision"]
-
-
-@dataclass(frozen=True)
-class UpgradeBase:
-    commit: str
-    version: str | None  # None for a commit of main that is not a release.
-    images: list[Image]
-    skipped: list[dict[str, Any]]
-
-
-def image_state(runner: Runner, name: str, tag: str, sha: str) -> ImageState:
-    """Whether the registry has ``name:<tag>`` built from ``sha``.
-
-    Only the registry's own "not found" and "denied" codes are states. Any other failure,
-    such as a timeout, a rate limit or a server error, raises, because it says nothing
-    about the image. A private package and one that does not exist yet are both denied.
-    crane retries a failed HEAD as a GET and reports both; its last ``Error:`` line is
-    the answer that counts.
-    """
-    result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
-    if result.returncode != 0:
-        errors = CRANE_ERROR.findall(result.stderr)
-        answer = errors[-1] if errors else ""
-        if CRANE_NOT_FOUND.search(answer):
-            return "not found"
-        if CRANE_DENIED.search(answer):
-            return "denied"
-        raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
-    digest = result.stdout.removesuffix("\n")
-    if DIGEST.fullmatch(digest) is None:
-        raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
-    labels = image_labels(runner, name, digest)
-    return "found" if labels.get(REVISION_LABEL) == sha else "wrong revision"
-
-
-def unusable_images(
-    root: Path, sha: str, runner: Runner, tag: str | None = None
-) -> dict[str, ImageState]:
-    """The images that ``sha`` defines and the registry cannot supply, with the reason."""
-    names = [image["name"] for image in images_at(GitCommit(root, sha))]
-    if not names:
-        raise ReleaseError(f"{sha} defines no images")
-    states = {name: image_state(runner, name, tag or sha, sha) for name in names}
-    return {name: state for name, state in states.items() if state != "found"}
-
-
-def describe_unusable(images: dict[str, ImageState]) -> str:
-    return ", ".join(
-        f"{name}: {state}"
-        + (" (make this package public)" if state == "denied" else "")
-        for name, state in images.items()
-    )
-
-
-def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBase:
-    """The published version that an upgrade to ``head`` starts from.
-
-    That is the newest release when the change touches the schema or the charts, and
-    otherwise ``base`` or the nearest earlier first-parent commit whose images are all
-    published. The images are those that the chosen commit defines.
-    """
-    require_full_history(root)
-    if commit_of(root, base) not in git(root, "rev-list", head, "--").split():
-        raise ReleaseError(
-            f"{base} is not in the history of {head}, so an upgrade from it could be a "
-            "downgrade; rebase the change first"
-        )
-    # A rename out of these paths changes them too, hence --no-renames.
-    changed = git(
-        root,
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "--ignore-submodules=none",
-        base,
-        head,
-        "--",
-        *RELEASE_BASE_PATHS,
-    )
-    # A release that the base does not contain is newer than the change, so starting there
-    # would test a downgrade.
-    releases = version_tags(root, merged=base) if changed else []
-    if releases:
-        tag = releases[-1][1]
-        version, commit = tag.removeprefix("v"), commit_of(root, f"refs/tags/{tag}")
-        if unusable := unusable_images(root, commit, runner, tag=version):
-            raise ReleaseError(
-                f"the images of v{version} are not usable: {describe_unusable(unusable)}"
-            )
-        return UpgradeBase(
-            commit, version, image_plan(root, commit, runner, tag=version), []
-        )
-    skipped: list[dict[str, Any]] = []
-    for sha in first_parent(root, base)[: MAX_BASE_STEPS + 1]:
-        unusable = unusable_images(root, sha, runner)
-        if not unusable:
-            return UpgradeBase(sha, None, image_plan(root, sha, runner), skipped)
-        print(f"skipped {sha}: {describe_unusable(unusable)}")
-        skipped.append({"commit": sha, "images": unusable})
-    raise ReleaseError(
-        f"no commit has a complete set of images, from {base} back to "
-        f"{skipped[-1]['commit']}: "
-        + "; ".join(
-            f"{item['commit'][:12]}: {describe_unusable(item['images'])}"
-            for item in skipped
-        )
-    )
-
-
 def reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token}")
 
@@ -1579,6 +1494,124 @@ def verify_attestations(
     head_sha = commit_of(root, ref)
     chain = first_parent(root, head_sha)
     return [verify_image_evidence(image, sha, chain, runner) for image in images]
+
+
+# --- Upgrade base -----------------------------------------------------------
+
+# How many earlier commits may stand in for a base whose images are not all published.
+MAX_BASE_STEPS = 20
+# A change to one of these is tested from the last release instead of from main.
+RELEASE_BASE_PATHS = ("charts", "libs/db/agent_director_db")
+CRANE_ERROR = re.compile(r"^Error: .*$", re.MULTILINE)
+CRANE_NOT_FOUND = re.compile(r": (MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
+CRANE_DENIED = re.compile(r": (DENIED|UNAUTHORIZED)\b")
+
+ImageState = Literal["found", "not found", "denied", "wrong revision"]
+
+
+@dataclass(frozen=True)
+class UpgradeBase:
+    commit: str
+    version: str | None  # None for a commit of main that is not a release.
+    images: list[Image]
+    skipped: list[dict[str, Any]]
+
+
+def image_state(runner: Runner, name: str, tag: str, sha: str) -> ImageState:
+    """Whether the registry has ``name:<tag>`` built from ``sha``.
+
+    Only the registry's own "not found" and "denied" codes are states. Any other failure,
+    such as a timeout, a rate limit or a server error, raises, because it says nothing
+    about the image. A private package and one that does not exist yet are both denied.
+    crane retries a failed HEAD as a GET and reports both; its last ``Error:`` line is
+    the answer that counts.
+    """
+    result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
+    if result.returncode != 0:
+        errors = CRANE_ERROR.findall(result.stderr)
+        answer = errors[-1] if errors else ""
+        if CRANE_NOT_FOUND.search(answer):
+            return "not found"
+        if CRANE_DENIED.search(answer):
+            return "denied"
+        raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
+    digest = result.stdout.removesuffix("\n")
+    if DIGEST.fullmatch(digest) is None:
+        raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
+    labels = image_labels(runner, name, digest)
+    return "found" if labels.get(REVISION_LABEL) == sha else "wrong revision"
+
+
+def unusable_images(
+    root: Path, sha: str, runner: Runner, tag: str | None = None
+) -> dict[str, ImageState]:
+    """The images that ``sha`` defines and the registry cannot supply, with the reason."""
+    names = [image["name"] for image in images_at(GitCommit(root, sha))]
+    states = {name: image_state(runner, name, tag or sha, sha) for name in names}
+    return {name: state for name, state in states.items() if state != "found"}
+
+
+def describe_unusable(images: dict[str, ImageState]) -> str:
+    return ", ".join(
+        f"{name}: {state}"
+        + (" (make this package public)" if state == "denied" else "")
+        for name, state in images.items()
+    )
+
+
+def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBase:
+    """The published version that an upgrade to ``head`` starts from.
+
+    That is the newest release when the change touches the schema or the charts, and
+    otherwise ``base`` or the nearest earlier first-parent commit whose images are all
+    published. The images are those that the chosen commit defines.
+    """
+    require_full_history(root)
+    if commit_of(root, base) not in git(root, "rev-list", head, "--").split():
+        raise ReleaseError(
+            f"{base} is not in the history of {head}, so an upgrade from it could be a "
+            "downgrade; rebase the change first"
+        )
+    # A rename out of these paths changes them too, hence --no-renames.
+    changed = git(
+        root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        base,
+        head,
+        "--",
+        *RELEASE_BASE_PATHS,
+    )
+    # A release that the base does not contain is newer than the change, so starting there
+    # would test a downgrade.
+    releases = version_tags(root, merged=base) if changed else []
+    if releases:
+        tag = releases[-1][1]
+        version, commit = tag.removeprefix("v"), commit_of(root, f"refs/tags/{tag}")
+        if unusable := unusable_images(root, commit, runner, tag=version):
+            raise ReleaseError(
+                f"the images of v{version} are not usable: {describe_unusable(unusable)}"
+            )
+        return UpgradeBase(
+            commit, version, image_plan(root, commit, runner, tag=version), []
+        )
+    skipped: list[dict[str, Any]] = []
+    for sha in first_parent(root, base)[: MAX_BASE_STEPS + 1]:
+        unusable = unusable_images(root, sha, runner)
+        if not unusable:
+            return UpgradeBase(sha, None, image_plan(root, sha, runner), skipped)
+        print(f"skipped {sha}: {describe_unusable(unusable)}")
+        skipped.append({"commit": sha, "images": unusable})
+    raise ReleaseError(
+        f"no commit has a complete set of images, from {base} back to "
+        f"{skipped[-1]['commit']}: "
+        + "; ".join(
+            f"{item['commit'][:12]}: {describe_unusable(item['images'])}"
+            for item in skipped
+        )
+    )
 
 
 # --- Promote -----------------------------------------------------------------
@@ -3300,8 +3333,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     state = commands.add_parser(
         "tag-state",
-        help="print absent, resumable, released or conflict for the tag of X "
-        "(the last two exit 1)",
+        help="print absent, resumable, released or conflict for the tag of X (the last two "
+        "exit 1, and all do while the newest earlier tag has no GitHub Release)",
     )
     state.add_argument("version", type=version_argument)
     state.add_argument("--commit", type=sha_argument, required=True)
