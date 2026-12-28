@@ -150,7 +150,7 @@ class InventoryLoader(yaml.SafeLoader):
         if getattr(event, "tag", None) is not None:
             raise InventoryError(f"{line}: write the value without a tag")
         # PyYAML passes None, an int or a node as `index`, and always returns a node.
-        # types-PyYAML before 6.0.12.20261226 says otherwise, so both are `Any` here.
+        # types-PyYAML before 6.0.12.20261223 says otherwise, so both are `Any` here.
         node: Any = super().compose_node(parent, index)
         if (
             isinstance(node, yaml.ScalarNode)
