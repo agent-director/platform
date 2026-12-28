@@ -45,7 +45,7 @@ from agent_director_db.models.config_schemas import RowValidationError, validate
 
 STDIO: dict[str, object] = {"kind": "stdio", "command": ["server"]}
 NO_ACCOUNT = "a binding without an account cannot have a credential"
-OTHER_PROVIDER = "the account is not one of the provider of the integration"
+OTHER_PROVIDER = "the account and the integration have different providers"
 OTHER_ACCOUNT = "the credential does not belong to the account"
 NO_AREA = "the project does not have the area of the account"
 IN_USE = "the project uses an account of this area"

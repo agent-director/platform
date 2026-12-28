@@ -13,7 +13,7 @@ A project needs one tool as several accounts: a bot that reads issues and a pers
 The rules had to land before the first release. The test for that was one question: would adding the rule later change what stored rows mean, or make a definition file that is already valid invalid? A binding that has a credential and no account could never be repaired by a migration, because nobody can tell afterwards whose it is.
 
 ## Decision
-- **An account is a record of its own.** It has a provider, a kind (person, bot, service account), the user it represents if it is a person, and one data area. A credential belongs to an account. An account is not a sign-in to the platform.
+- **An account is a record of its own.** It has a provider, a kind (person, bot, service account), the user it represents if it is a person, and one data area. A credential that signs in to an outside service names its account. An account is not a sign-in to the platform.
 - **Binding a tool binds its account.** Two accounts are two bindings with two names. A call names a binding and never an account, so nothing the agent reads can switch it to another one.
 - **A tool names its provider, and the account must match it.** The provider comes from the tool's author, so it is a claim and not a proof. Code that sends a credential has to check the address as well.
 - **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and not by convention.
@@ -23,7 +23,7 @@ The rules had to land before the first release. The test for that was one questi
 - **Models never use an account's credential.** A logical model is shared across projects, so one person's credential would serve all of them.
 - **An import that binds an account, or that makes a project mixed, is a role grant.** It needs the flag and the hash of the list, also when the account has no credential yet.
 
-The database holds these rules with constraints and triggers, also under concurrency. It does not decide who may bind, connect or approve an account. That belongs to the API and to the code that sends a credential.
+The database holds the rules between tools, accounts, credentials, areas and models with constraints and triggers, also under concurrency. The importer asks for the role grants. That a call names a binding, and that a binding without a credential is not used, is up to the code that calls the tool. The database does not decide who may bind, connect or approve an account. That belongs to the API and to the code that sends a credential.
 
 ## Rejected
 - **The account as a column of the credential.** Two credentials of one account, for example during a rotation, would describe the same person twice and could disagree. An account also exists before it is connected.
@@ -39,4 +39,4 @@ The database holds these rules with constraints and triggers, also under concurr
 - `access` and the account of a binding are stored before anything enforces them.
 - A bundle names accounts, whom they represent and their areas. The kinds can be left out of an export.
 - Accounts keep their ids in every bundle, like credentials, because a secret is stored under its credential's id and for one account.
-- Under `REPEATABLE READ` an area could be removed while a binding is being added. Writers use the default isolation level, and the code that sends a credential checks the area again on every call.
+- Under `REPEATABLE READ` an area could be removed while a binding is being added. Writers use the default isolation level, and the code that sends a credential has to check the area again on every call.

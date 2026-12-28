@@ -227,8 +227,9 @@ class _Use:
     """One inserted row that sends a credential somewhere or uses an account.
 
     The grant entry and the rows to lock are both built from these, so a kind
-    that is granted is also locked. The row, the credential, the account and the
-    integration have one owner (composite foreign keys).
+    that is granted is also locked. A use without a credential has an account. The
+    row, the credential, the account and the integration have one owner (composite
+    foreign keys).
     """
 
     owner: str
@@ -447,65 +448,59 @@ def _owned_grants(
                 )
             )
 
+    entries.extend(_credential_and_account_grants(world))
+    return entries
+
+
+def _credential_and_account_grants(
+    world: _World,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """The entries of credentials, of their uses and of accounts, with their owner."""
     names = _credential_names(world)
     for row in world.rows("credentials"):
         owner, project, slug = row.key
         account = row.values["account_id"]
-        entries.append(
-            (
-                str(owner),
-                _entry(
-                    "credential",
-                    credential_ref=_reference(str(owner), project, str(slug)),
-                    credential_id=row.id,
-                    target=None
-                    if account is None
-                    else {"account": world.accounts[account]},
-                ),
-            )
+        yield (
+            str(owner),
+            _entry(
+                "credential",
+                credential_ref=_reference(str(owner), project, str(slug)),
+                credential_id=row.id,
+                target=None
+                if account is None
+                else {"account": world.accounts[account]},
+            ),
         )
 
     for use in _uses(world):
-        if use.credential_id is None:
-            entries.append(
-                (
-                    use.owner,
-                    _entry(
-                        "account",
-                        login=use.target["account"]["represents"],
-                        used_by=use.used_by,
-                        target=use.target,
-                    ),
-                )
+        if use.credential_id is not None:
+            reference, identifier = names[use.credential_id]
+            entry = _entry(
+                "credential",
+                credential_ref=reference,
+                credential_id=identifier,
+                used_by=use.used_by,
+                target=use.target,
             )
-            continue
-        reference, identifier = names[use.credential_id]
-        entries.append(
-            (
-                use.owner,
-                _entry(
-                    "credential",
-                    credential_ref=reference,
-                    credential_id=identifier,
-                    used_by=use.used_by,
-                    target=use.target,
-                ),
+        else:
+            entry = _entry(
+                "account",
+                login=world.accounts[str(use.account_id)]["represents"],
+                used_by=use.used_by,
+                target=use.target,
             )
-        )
+        yield use.owner, entry
 
     for owner, project, areas in _mixed_projects(world):
-        entries.append(
-            (
-                owner,
-                _entry(
-                    "account",
-                    project_owner=owner,
-                    project_slug=project,
-                    target={"areas": areas},
-                ),
-            )
+        yield (
+            owner,
+            _entry(
+                "account",
+                project_owner=owner,
+                project_slug=project,
+                target={"areas": areas},
+            ),
         )
-    return entries
 
 
 _CLEAR_TARGET_FIELDS: Final = frozenset(
@@ -539,27 +534,26 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     in clear; its other fields (``url``, ``command``, ``image``, ``query_params``)
     are stored the same way. An ``account`` keeps only its ``id``, which never
     changes, and no hash of its other fields: they come from short lists, so a hash
-    of one is easily guessed. For the same reason only the number of a project's ``areas`` is kept.
-    The entry's ``login`` stays in clear in every scope. The import's own
-    ``role_grants_sha256`` still binds the whole target, so an operator can tell what
-    was approved.
+    of one is easily guessed. For the same reason only the number of a project's
+    ``areas`` is kept. The entry's ``login`` stays in clear in every scope. The
+    import's own ``role_grants_sha256`` still binds the whole target, so an operator
+    can tell what was approved.
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:
         item = dict(entry)
         target = item.get("target")
         if isinstance(target, Mapping):
-            nested: dict[str, Any] = {}
-            if isinstance(transport := target.get("transport"), Mapping):
-                nested["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
-            if isinstance(account := target.get("account"), Mapping):
-                nested["account"] = {"id": account["id"]}
-            plain = {
-                name: value for name, value in target.items() if name not in nested
-            }
-            if "areas" in plain:
-                nested["areas_total"] = len(plain.pop("areas"))
-            item["target"] = {**_digested(plain, _CLEAR_TARGET_FIELDS), **nested}
+            rest, reduced = dict(target), dict[str, Any]()
+            if isinstance(transport := rest.get("transport"), Mapping):
+                reduced["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
+                del rest["transport"]
+            if isinstance(account := rest.get("account"), Mapping):
+                reduced["account"] = {"id": account["id"]}
+                del rest["account"]
+            if "areas" in rest:
+                reduced["areas_total"] = len(rest.pop("areas"))
+            item["target"] = {**_digested(rest, _CLEAR_TARGET_FIELDS), **reduced}
         shown.append(item)
     return shown
 

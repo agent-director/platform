@@ -16,7 +16,8 @@ migration lock and commits in one transaction: a failure leaves the database
 empty and the next attempt retries.
 
 The outcome line names counts, hashes and a signer fingerprint. It never
-carries the import report, whose role grants name credential targets.
+carries the import report, whose role grants name credential targets, outside
+accounts and the people they represent.
 """
 
 import os

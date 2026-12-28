@@ -876,7 +876,7 @@ export interface components {
             rotated_at: string | null;
             /**
              * Scope
-             * @description Credentials of a single project are not listed.
+             * @description Credentials of a single project are not listed. The list can hold credentials of an outside account or made for an integration, which a model cannot use.
              * @constant
              */
             scope: "global";
@@ -1163,7 +1163,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.
              */
             deployment_credentials: (string | null)[];
             /**
@@ -1256,7 +1256,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.
              */
             deployment_credentials: (string | null)[];
             /**
@@ -1740,7 +1740,7 @@ export interface components {
             identity: string | null;
             /**
              * Login
-             * @description The user who gains access. For a binding of an account, the user whom the account represents, if any. Null for a credential and for a project with several areas.
+             * @description The user who gains access. In the scope `account`, for a tool bound to an account without a credential, the user whom the account represents, if any, and null for a project with several areas. Null in the scope `credential`: there `target.account.represents` names that user, if any.
              */
             login: string | null;
             /**

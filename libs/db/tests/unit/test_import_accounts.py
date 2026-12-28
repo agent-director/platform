@@ -3,6 +3,7 @@
 import json
 import threading
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -263,6 +264,69 @@ def test_binding_an_existing_account_without_a_credential_needs_the_flag(
     assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
     assert scalar(target.owner, f"SELECT count(*) FROM {BINDINGS}") == 0
     assert _apply(target, bundle, signer, merge=True).applied is True
+
+
+def test_the_grant_of_a_bot_without_a_credential_names_no_login(
+    pair: Any, tmp_path: Path
+) -> None:
+    def as_bot(rows: list[Any]) -> None:
+        _only_personal(rows)
+        rows[0]["account"] = "gh-bot"
+
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: as_bot})
+    (entry,) = _run(target, bundle, signer, merge=True).role_grants
+    assert (entry["scope"], entry["login"]) == ("account", None)
+    assert (entry["used_by"], entry["credential_ref"]) == (PERSONAL_BINDING, None)
+    assert entry["target"] is not None
+    assert entry["target"]["account"]["slug"] == "gh-bot"
+    assert _apply(target, bundle, signer, merge=True).applied is True
+
+
+def _in_a_project_without_the_area(rows: list[Any]) -> None:
+    _only_personal(rows)
+    rows[0]["project"] = "omega"
+
+
+def _with_an_account_of_another_provider(rows: list[Any]) -> None:
+    _only_personal(rows)
+    rows[0]["account"] = "sheets-robot"
+
+
+def _with_a_credential_of_another_account(rows: list[Any]) -> None:
+    (bot,) = [
+        row for row in rows if (row["project"], row["name"]) == ("alpha", "gh-http")
+    ]
+    _only_personal(rows)
+    rows[0]["credential_ref"] = bot["credential_ref"]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        _in_a_project_without_the_area,
+        _with_an_account_of_another_provider,
+        _with_a_credential_of_another_account,
+    ],
+)
+def test_a_binding_that_breaks_an_account_rule_is_refused_whole(
+    edit: Edit, pair: Any, tmp_path: Path
+) -> None:
+    def beside_a_valid_one(rows: list[Any]) -> None:
+        (valid,) = [row for row in rows if row["name"] == "gh-personal"]
+        valid = {**deepcopy(valid), "name": "valid"}
+        edit(rows)
+        rows.append(valid)
+
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {BINDINGS: beside_a_valid_one}
+    )
+    # Only the triggers know these rules, so a dry run cannot see them.
+    assert _run(target, bundle, signer, merge=True).conflicts == []
+    with pytest.raises(ImportRejected) as error:
+        _apply(target, bundle, signer, merge=True)
+    assert error.value.code is ImportRejectCode.INVALID
+    assert "SQLSTATE P0001" in str(error.value)
+    assert scalar(target.owner, f"SELECT count(*) FROM {BINDINGS}") == 0
 
 
 def test_a_second_area_for_an_existing_project_is_one_grant(

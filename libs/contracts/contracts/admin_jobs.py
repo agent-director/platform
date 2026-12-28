@@ -454,9 +454,10 @@ class RoleGrant(BaseModel):
     scope: Literal["platform", "project", "identity", "credential", "account"]
     login: str | None = Field(
         description=(
-            "The user who gains access. For a binding of an account, the user whom "
-            "the account represents, if any. Null for a credential and for a project "
-            "with several areas."
+            "The user who gains access. In the scope `account`, for a tool bound to an "
+            "account without a credential, the user whom the account represents, if "
+            "any, and null for a project with several areas. Null in the scope "
+            "`credential`: there `target.account.represents` names that user, if any."
         )
     )
     role: Literal["admin", "operator", "viewer"] | None = Field(

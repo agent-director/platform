@@ -499,7 +499,7 @@ Anything else stops the run before it starts and names every requirement that is
 
 **Credential and integration.** A credential with an `integration_id` may be bound only to that integration; one without stays usable anywhere in its scope. An override is a different integration here, in both directions: it has its own transport, so a credential made for the global definition would be sent to the address the override names. An override that needs a secret gets a credential of its own, or one without an integration. Both sides are closed on `UPDATE`: the binding is checked again when its integration or credential changes, and a credential's `integration_id` is immutable.
 
-**The slug of a logical model** cannot look like a generated key (`sk-` and 20 random characters, for example), because the model catalog shows it to everyone who can read the catalog, and is not `redacted-slug`, which the catalog shows in place of such a slug. The write path and the import refuse it with the rule of the API (`contracts.catalog.is_accepted_slug`); the database holds no CHECK for it, so a plain SQL write is not covered.
+**The slug of a logical model** cannot look like a generated key (`sk-` and 20 random characters, for example), because a slug is stored and exported in clear and the model catalog would show such a model only as `redacted-slug`. For that reason it cannot be `redacted-slug` either. The write path and the import refuse it with the rule of the API (`contracts.catalog.is_accepted_slug`); the database holds no CHECK for it, so a plain SQL write is not covered.
 
 **Minimum children.** A logical model needs one deployment and a workflow one node. A CHECK cannot count rows, so deferred constraint triggers (`make_min_children`) check at commit: a parent inserted with its children, every child replaced in one transaction, and a parent deleted with its children all pass. The check finds the parent by its id at commit, which is one reason that id is immutable. Fixtures must insert a deployment or node with each parent.
 
@@ -775,7 +775,7 @@ Every `ImportRejected` carries exactly one code. Only the last three rows are tr
 
 **Source.** A packed archive (`director-db pack`) or a signed bundle directory. A symbolic link and anything that is not a regular file are refused: Secret and ConfigMap volumes expose every file through a `..data` link, and a Secret is capped at 1 MiB, so the chart reads the bundle from an operator-created PersistentVolumeClaim. The trusted keys are `ssh-ed25519` lines in a regular file that is not writable by group or others and is owned by the invoking user or root.
 
-**Role grants.** A bundle that confers privilege (a privileged user, a project admin, a credential with its target) is refused unless `--role-grants-sha256` carries the hash of its grant list. Read the hash, and review the grants, without a database:
+**Role grants.** A bundle that confers privilege (a privileged user, a project admin, a credential with its target, a tool that acts as an outside account, a project with several data areas) is refused unless `--role-grants-sha256` carries the hash of its grant list. Read the hash, and review the grants, without a database:
 
 ```
 director-db import --tar bundle.tar.gz --trusted-keys trusted_keys --offline

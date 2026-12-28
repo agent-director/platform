@@ -262,7 +262,7 @@
               "type": "null"
             }
           ],
-          "description": "The user who gains access. For a binding of an account, the user whom the account represents, if any. Null for a credential and for a project with several areas.",
+          "description": "The user who gains access. In the scope `account`, for a tool bound to an account without a credential, the user whom the account represents, if any, and null for a project with several areas. Null in the scope `credential`: there `target.account.represents` names that user, if any.",
           "title": "Login"
         },
         "memberships": {

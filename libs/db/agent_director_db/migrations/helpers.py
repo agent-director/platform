@@ -1209,18 +1209,17 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     to the row's own ``project_id``, a global one is allowed in every project,
     and a credential made for an integration may be used only with that
     ``integration_id``) or ``"global_only"`` (for a row that is shared across
-    projects: only a global credential, and none that belongs to an outside account,
-    or one person's account would serve every project, or was made for an
-    integration). A credential made for a definition is not accepted for an override
-    of it, nor the other way round: an override has a transport of its own, so the
-    secret would go to another address. A missing
-    credential raises ``23503`` here rather than passing: the foreign key is
-    checked at the end of the statement, so a data-modifying CTE that wrote the
-    row before the credential would otherwise skip the rule. The compared columns
-    and the id of a credential never change (``make_immutable_columns``), and the
-    read takes ``FOR KEY SHARE``, the lock of the foreign key check, so another
-    session cannot delete the credential and store a different one under its id
-    before that check.
+    projects: only a global credential that was not made for an integration and does
+    not belong to an outside account, because one person's account would serve every
+    project). A credential made for a definition is not accepted for an override of
+    it, nor the other way round: an override has a transport of its own, so the
+    secret would go to another address. A missing credential raises ``23503`` here
+    rather than passing: the foreign key is checked at the end of the statement, so a
+    data-modifying CTE that wrote the row before the credential would otherwise skip
+    the rule. The compared columns and the id of a credential never change
+    (``make_immutable_columns``), and the read takes ``FOR KEY SHARE``, the lock of
+    the foreign key check, so another session cannot delete the credential and store
+    a different one under its id before that check.
     """
     conditions = {
         "integration_binding": (
@@ -1338,7 +1337,7 @@ def create_binding_account_trigger(op: Any, table: str) -> None:
       USING ERRCODE = '23503';
   END IF;
   IF i_provider IS DISTINCT FROM a_provider THEN
-    RAISE EXCEPTION 'the account is not one of the provider of the integration'
+    RAISE EXCEPTION 'the account and the integration have different providers'
       USING ERRCODE = 'P0001';
   END IF;
   IF NEW.credential_id IS NOT NULL

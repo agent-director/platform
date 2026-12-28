@@ -349,7 +349,7 @@ These rows of a bundle are grants:
 - a project membership with the role `admin`;
 - an identity that is linked to a user who already exists, or that is verified and linked to a new user with a privileged role, or that is a break-glass identity;
 - a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project;
-- an integration bound to a project with an outside account, also when it has no credential yet (scope `account`);
+- an integration bound to a project with an outside account: in the scope `credential` when it has a credential, and in the scope `account` when it has none yet. Either way `target.account` says who the tool acts as;
 - a project that gets a data area and then has more than one, listed once with all its areas (scope `account`).
 
 New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.

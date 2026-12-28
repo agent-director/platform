@@ -675,8 +675,8 @@ for _model in (
 ):
     register_slug(_model, "slug")
 register_slug(Integration, "provider")
-# A list of models shows a slug to everyone who can read the catalog, so one that looks
-# like a key is refused, as in the API. The database holds no CHECK for this rule.
+# A slug is stored and exported in clear, so one that looks like a key is refused, as in
+# the API. The database holds no CHECK for this rule.
 register_text_rule(LogicalModel, "slug", "not a credential", is_accepted_slug)
 register_slug(WorkflowNode, "node_key")
 register_tool_name(BlockIntegrationRequirement)
