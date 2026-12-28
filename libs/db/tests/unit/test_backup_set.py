@@ -182,6 +182,14 @@ def _names(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir()} if directory.exists() else set()
 
 
+@pytest.fixture(autouse=True)
+def _no_settings_of_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The commands read the environment of this process."""
+    for name in list(os.environ):
+        if name.startswith(("PG", "DB_BACKUP_", "PLATFORM_")):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def case(
     migrated_db: DbEnv, fresh_db: DbEnv, pg_server: PgServer, tmp_path: Path
@@ -439,9 +447,6 @@ def test_a_smaller_set_replaces_a_larger_one_and_leaves_other_files(
 def test_the_commands_never_print_a_password(
     case: _Case, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    for name in list(os.environ):
-        if name.startswith(("PG", "DB_BACKUP_")):
-            monkeypatch.delenv(name)
     for name, value in {**case.environ, "PGPASSWORD": SENTINEL}.items():
         monkeypatch.setenv(name, value)
     work, out = str(case.work), str(case.out)
@@ -1116,6 +1121,42 @@ def test_plain_files_of_a_killed_run_are_replaced(case: _Case) -> None:
     case.dump(vikunja_credentials=None)
     assert _names(case.work) == {"platform.dump", "facts.json"}
     assert stat.S_IMODE(case.work.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("command", ["dump", "seal"])
+def test_a_left_over_file_that_cannot_be_deleted_ends_the_run(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    folder, left = dumped.work, "vikunja.dump"
+    if command == "seal":
+        folder, left = dumped.out, "vikunja.dump.age"
+        folder.mkdir(mode=0o700)
+        (folder / left).touch()
+    real = os.unlink
+
+    def unlink(name: str, *, dir_fd: int) -> None:
+        if name == left:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        real(name, dir_fd=dir_fd)
+
+    def go_on(*_: object) -> None:
+        raise AssertionError("went on beside a file of an earlier run")
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(backup_set._Dumper, "dump", go_on)
+    monkeypatch.setattr(backup_crypto, "encrypt_file", go_on)
+    with pytest.raises(BackupSetError, match=f"cannot remove a file from {folder}:"):
+        if command == "dump":
+            _dump_set(
+                {"PLATFORM_RELEASE": "1.2.3"},
+                dumped.work,
+                installation="home",
+                vikunja_credentials=None,
+                lock_timeout_s=1,
+            )
+        else:
+            dumped.seal()
+    monkeypatch.undo()
 
 
 def test_the_size_limit_counts_the_first_dump(case: _Case) -> None:
