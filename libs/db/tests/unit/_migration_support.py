@@ -8,10 +8,12 @@ from types import ModuleType
 from typing import Any, LiteralString, Protocol, cast
 
 import psycopg
+from psycopg import sql
 from sqlalchemy import Connection
 
-from agent_director_db import migrate
+from agent_director_db import database_mark, migrate
 from agent_director_db.backup_types import BackupReceipt
+from agent_director_db.engine import create_sync
 from agent_director_db.migrations import versions
 
 
@@ -262,3 +264,24 @@ def scalar(env: Mapping[str, str], query: str, *, user: str | None = None) -> An
     with connect(env, user=user) as connection:
         row = run_sql(connection, query).fetchone()
     return None if row is None else row[0]
+
+
+def set_comment(env: Mapping[str, str], comment: str | None) -> None:
+    """Set the comment of the database, or remove it."""
+    with connect(env) as connection:
+        connection.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS {}").format(
+                sql.Identifier(env["PGDATABASE"]), sql.Literal(comment)
+            )
+        )
+
+
+def read_mark(
+    env: Mapping[str, str],
+) -> database_mark.Mark | database_mark.Missing | database_mark.Unreadable:
+    engine = create_sync(env)
+    try:
+        with engine.connect() as connection:
+            return database_mark.read(connection)
+    finally:
+        engine.dispose()

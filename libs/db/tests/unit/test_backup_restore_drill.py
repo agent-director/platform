@@ -28,6 +28,7 @@ from _migration_support import (
     PgServer,
     connect,
     packaged_head,
+    read_mark,
     run_sql,
     scalar,
     write_test_revision,
@@ -36,7 +37,7 @@ from fixtures.seed_records import seed_records
 from psycopg import sql
 from test_db_privileges import privilege_violations
 
-from agent_director_db import backup, migrate
+from agent_director_db import backup, database_mark, migrate
 from agent_director_db.engine import create_sync
 
 _EXTENSIONS = ("pg_stat_statements", "citext", "hstore")
@@ -169,6 +170,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     engine = create_sync(owner)
     seed_records(engine, 0)
     engine.dispose()
+    assert read_mark(owner) == database_mark.Open()
     rows_at_dump = _contents(owner)
     empty = [table for table, rows in rows_at_dump.items() if not rows]
     assert empty == [], "every platform table holds a row to restore"
@@ -252,6 +254,7 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     assert not any(arg.startswith("--role") for arg in argv)
     assert "--clean" not in argv
     assert "--no-privileges" not in argv
+    assert "--create" not in argv
     done = subprocess.run(
         argv, env=restore_env, capture_output=True, text=True, check=False
     )
@@ -266,11 +269,22 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
         owner, "SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql'"
     ) == (extensions_before)
 
+    # Without --create the new database has no mark, which is how a restore is noticed.
+    assert read_mark(owner) == database_mark.Missing()
+    with_create = subprocess.run(
+        [str(tools / "pg_restore"), "--create", "-f", "-", str(restore)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"IS '{database_mark.render(database_mark.Open())}';" in with_create
+
     # 6. The migrator re-asserts the baseline and applies the newer revision.
     outcome = migrate.upgrade(
         owner, lock_timeout_s=60, backup=NoopHook(), version_locations=[str(versions)]
     )
     assert outcome.outcome == migrate.UpgradeOutcome.UPGRADED
+    assert read_mark(owner) == database_mark.Open()
     assert scalar(owner, "SELECT version_num FROM alembic_version") == _NEXT_REVISION
     assert "after_dump" in _tables(owner)
 

@@ -2,12 +2,15 @@
 
 ``upgrade`` waits for the database and every runtime and probe role, then opens
 one migration connection and takes the session-level migration lock on it. That
-same connection re-asserts the baseline grants, refuses a runtime role that
-does not hold the privileges the baseline gives it (``runtime_grants``),
-decides between a fresh install, an up-to-date schema and a pending upgrade,
-refuses a schema that is ahead of the image, runs the backup hook before
-touching a managed schema, applies Alembic, verifies the stored revision,
-re-asserts the grants again and checks the runtime roles once more.
+same connection refuses a schema that is ahead of the image and a database whose
+mark forbids a migration (``database_mark``), re-asserts the baseline grants,
+refuses a runtime role that does not hold the privileges the baseline gives it
+(``runtime_grants``), decides between a fresh install, an up-to-date schema and
+a pending upgrade, runs the backup hook before touching a managed schema,
+applies Alembic, verifies the stored revision, re-asserts the grants again and
+checks the runtime roles once more. An empty database is marked before its first
+revision, and a schema without a mark once it is at head.
+
 Alembic checks the roles inside the transaction of the last revision
 (``migrations/env.py``), so a refusal rolls that revision back. Because the
 lock and the DDL share a session, losing the session rolls the DDL back
@@ -30,7 +33,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from agent_director_db import runtime_grants
+from agent_director_db import database_mark, runtime_grants
 from agent_director_db.backup_types import BackupHook, BackupReceipt
 from agent_director_db.engine import create_sync, database_url
 from agent_director_db.locks import (
@@ -374,6 +377,17 @@ def upgrade(
         engine.dispose()
 
 
+def _mark_if_missing(conn: Connection) -> None:
+    """Mark a database that has a schema at head and no mark.
+
+    The mark is read again here, because a comment that somebody made during the
+    backup or the DDL must not be overwritten.
+    """
+    if isinstance(database_mark.read(conn), database_mark.Missing):
+        database_mark.write(conn, database_mark.Open())
+        _logger.info("the database had a schema and no mark; marked it as open")
+
+
 def _locked_upgrade(
     config: Config,
     script: ScriptDirectory,
@@ -391,6 +405,7 @@ def _locked_upgrade(
     current = current_revision(conn)
     if current is not None:
         require_known_revision(current, script, head)
+    mark = database_mark.require_migratable(conn)
     # Before the DDL: a restored database has lost its default privileges, and
     # every function a revision creates would otherwise be born executable.
     reassert_baseline_grants(conn)
@@ -403,6 +418,7 @@ def _locked_upgrade(
             conn, applied_revisions(script, current)
         )
     if current is not None and _pending_count(script, current, head) == 0:
+        _mark_if_missing(conn)
         return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
     receipt: BackupReceipt | None = None
@@ -419,6 +435,10 @@ def _locked_upgrade(
                 "refusing to migrate without a backup"
             )
         outcome = UpgradeOutcome.FRESH_INSTALL
+        if isinstance(mark, database_mark.Missing):
+            # Before the first revision: an install that dies half-way must not
+            # look like a schema that was filled from a dump.
+            database_mark.write(conn, database_mark.Open())
 
     # The backup hook above ran while this session sat idle holding the lock.
     _set_isolation(conn, "READ COMMITTED")
@@ -432,4 +452,5 @@ def _locked_upgrade(
         raise RuntimeError(f"expected revision {head} after upgrade, found {stored}")
     reassert_baseline_grants(conn)
     runtime_grants.verify_runtime_role_grants(conn)
+    _mark_if_missing(conn)
     return UpgradeResult(outcome, current, head, receipt)
