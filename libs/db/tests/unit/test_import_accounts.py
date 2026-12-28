@@ -730,6 +730,13 @@ def _bound_to_the_new_account(rows: list[Any]) -> None:
     rows[0]["account"] = "bobs-second"
 
 
+_NEW_CREDENTIAL: Mapping[str, Edit] = {"credentials": _new_credential_of_bob}
+_NEW_ACCOUNT: Mapping[str, Edit] = {
+    "outside_accounts": _new_account_of_bob,
+    BINDINGS: _bound_to_the_new_account,
+}
+
+
 @pytest.mark.parametrize(
     ("edits", "expected"),
     [
@@ -754,7 +761,7 @@ def _bound_to_the_new_account(rows: list[Any]) -> None:
         ),
         ({BINDINGS: _binding("local-stdio")}, {}),
         (
-            {"credentials": _new_credential_of_bob},
+            _NEW_CREDENTIAL,
             {
                 "accounts": ["gh-bob"],
                 "areas": ["personal"],
@@ -763,10 +770,7 @@ def _bound_to_the_new_account(rows: list[Any]) -> None:
         ),
         # The account comes with the bundle, its area and its user are the target's.
         (
-            {
-                "outside_accounts": _new_account_of_bob,
-                BINDINGS: _bound_to_the_new_account,
-            },
+            _NEW_ACCOUNT,
             {
                 "areas": ["personal"],
                 "represented_users": ["bob"],
@@ -857,13 +861,6 @@ def test_what_an_account_grant_shows_is_locked_until_the_commit(
     waiter.join()
     assert waiter.blocked is waits
     assert waiter.error is None
-
-
-_NEW_CREDENTIAL: Mapping[str, Edit] = {"credentials": _new_credential_of_bob}
-_NEW_ACCOUNT: Mapping[str, Edit] = {
-    "outside_accounts": _new_account_of_bob,
-    BINDINGS: _bound_to_the_new_account,
-}
 
 
 @pytest.mark.parametrize(
@@ -1079,8 +1076,9 @@ def test_an_import_that_adds_an_area_and_an_override_does_not_deadlock(
 ) -> None:
     """Another session binds or renames an override between the locks and the inserts.
 
-    It locks the overridden global and then waits for the project, so the import has
-    to hold the global already.
+    A binder locks the overridden global and then waits for the project, so the import
+    has to hold the global already. A rename locks the override and then its global, so
+    the import has to hold the override already.
     """
     bundle, signer, target = _merge_bundle(
         pair, tmp_path, {"project_areas": _areas_of("beta", "work"), kind: edit}

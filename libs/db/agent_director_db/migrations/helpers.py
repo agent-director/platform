@@ -1391,8 +1391,9 @@ def create_area_in_use_trigger(op: Any) -> None:
     The trigger first locks its own row ``FOR UPDATE``, which waits for a binder
     that has read the row ``FOR KEY SHARE`` and has not committed, and then looks
     for bindings and project credentials with an account of the area. They all have
-    the owner of the row (composite foreign keys), which the lookups name so that
-    they can use the indexes that start with it.
+    the owner of the row (composite foreign keys). The lookups of accounts and
+    credentials name it, so that they can use the indexes that start with it; the
+    lookup of bindings starts with the project.
     """
     function = _create_trigger_function(
         op,

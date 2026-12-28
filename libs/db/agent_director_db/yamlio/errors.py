@@ -27,9 +27,9 @@ class ImportRejected(Exception):
     """The bundle or the target was refused.
 
     The message names the rule and the place. A conflict message may name the
-    natural-key parts of a row (logins, slugs, ``owner/project#position``), which
-    are validated for shape and are not secret; every other message names no
-    submitted value.
+    natural-key parts of a row (logins, slugs, ``owner/project#position``) and the id
+    of a credential or an outside account, which are validated for shape and are not
+    secret; every other message names no submitted value.
     """
 
     def __init__(

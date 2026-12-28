@@ -767,12 +767,16 @@ def test_binding_a_global_and_its_override_in_opposite_orders_does_not_deadlock(
         thread = threading.Thread(target=finish_first)
         first_pid, second_pid = first.info.backend_pid, second.info.backend_pid
         thread.start()
-        assert wait_until(
-            lambda: is_blocked_by(migrated_db.superuser, second_pid, first_pid)
-        )
-        _bind(world, integration=shared, name="d")(Builder(second, world.owner))
-        second.commit()
-        thread.join(30)
+        try:
+            assert wait_until(
+                lambda: is_blocked_by(migrated_db.superuser, second_pid, first_pid)
+            )
+            _bind(world, integration=shared, name="d")(Builder(second, world.owner))
+            second.commit()
+        finally:
+            # Frees the first session if this one failed; no effect after a commit.
+            second.rollback()
+            thread.join(30)
         assert not thread.is_alive()
     assert failures == []
     assert scalar(world.env, "SELECT count(*) FROM project_integration_bindings") == 4

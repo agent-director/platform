@@ -229,7 +229,7 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
             r"workflows\[0\]: edges\[1\]\.condition",f"UPDATE logical_models SET slug = '{KEY_SLUG}' WHERE slug = 'code-writer'",
             "logical_models",
             {"slug": KEY_SLUG},
-            r"logical_models\[\d\]",
+            r"logical_models\[\d\].*slug",
         ),
     ],
     ids=["bare tool name", "reserved slug", "free text condition"],"model slug like a key"],
