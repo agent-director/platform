@@ -441,9 +441,10 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
             ),
             cleanup=work.discard,
         )
+    # Logged, not printed: a line that cannot be written must not fail a finished run.
     for name, database in facts.databases.items():
-        sys.stdout.write(
-            f"dumped {name} at {database.revision}: {len(database.tables)} tables\n"
+        _logger.info(
+            "dumped %s at %s: %d tables", name, database.revision, len(database.tables)
         )
     return EXIT_OK
 
@@ -463,7 +464,7 @@ def _cmd_backup_seal(args: argparse.Namespace) -> int:
             ),
             cleanup=discard,
         )
-    sys.stdout.write(f"sealed {len(manifest.files)} files for {manifest.prefix}\n")
+    _logger.info("sealed %d files for %s", len(manifest.files), manifest.prefix)
     return EXIT_OK
 
 

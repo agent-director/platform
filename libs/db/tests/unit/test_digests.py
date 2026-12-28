@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _backup_support import restore_archive
@@ -190,6 +191,21 @@ def test_tables_that_change_before_the_locks_are_held_are_listed_again(
     monkeypatch.setattr(digests, "_lock_tables", lock)
     assert list(_read(fresh_db.owner).tables) == tables
     assert calls == [["notes"], tables]
+
+
+def test_a_table_rewritten_before_the_locks_are_held_is_read_whole(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a snapshot from before the rewrite, the table would look empty."""
+    _notes(fresh_db.owner)
+    real = digests._lock_tables
+
+    def lock(connection: Connection, names: list[str]) -> None:
+        _execute(fresh_db.owner, "ALTER TABLE public.notes ALTER COLUMN id TYPE bigint")
+        real(connection, names)
+
+    monkeypatch.setattr(digests, "_lock_tables", lock)
+    assert _read(fresh_db.owner).tables["notes"].rows == 2
 
 
 def test_a_structure_that_never_settles_ends_in_a_retryable_error(
@@ -403,6 +419,53 @@ def test_a_lost_connection_is_reported_as_what_it_is(
     with pytest.raises(DBAPIError) as caught:
         _read(fresh_db.owner)
     assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
+
+
+@pytest.mark.parametrize("lost", ["while the dump waits", "before the rollback"])
+def test_a_connection_lost_between_two_statements_can_be_retried(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    _notes(fresh_db.owner)
+    real = digests._run
+    snapshots: list[str] = []
+
+    with _autocommit(fresh_db.owner) as connection:
+        pid = connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+
+        def end() -> None:
+            _execute(fresh_db.superuser, f"SELECT pg_terminate_backend({pid}, 5000)")
+
+        def during(snapshot: str) -> None:
+            snapshots.append(snapshot)
+            if lost == "while the dump waits":
+                end()
+                raise DumpBlockedError("busy")
+
+        def run(connection: Connection, statement: sql.Composable) -> Any:
+            if lost == "before the rollback" and statement == sql.SQL("ROLLBACK"):
+                end()
+            return real(connection, statement)
+
+        monkeypatch.setattr(digests, "_run", run)
+        with pytest.raises(DatabaseUnavailable, match="the connection was lost"):
+            snapshot_digests(connection, lock_timeout_s=5, during=during)
+    assert len(snapshots) == 1
+
+
+def test_timeouts_beyond_the_range_of_the_settings_are_accepted(
+    fresh_db: DbEnv,
+) -> None:
+    found: list[object] = []
+    with _autocommit(fresh_db.owner) as connection:
+
+        def during(_snapshot: str) -> None:
+            for name in ("lock_timeout", "statement_timeout"):
+                found.append(connection.exec_driver_sql(f"SHOW {name}").scalar_one())
+
+        snapshot_digests(
+            connection, lock_timeout_s=1e10, during=during, remaining=lambda _: 1e10
+        )
+    assert found == ["2147483647ms", "2147483647ms"]
 
 
 @pytest.mark.parametrize(

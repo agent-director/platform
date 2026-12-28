@@ -23,7 +23,12 @@ from sqlalchemy import Connection, CursorResult
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from agent_director_db.backup_types import BackupTimeoutError, DumpBlockedError
-from agent_director_db.locks import SERVER_KEEPALIVES, LockConflict, LockTimeout
+from agent_director_db.locks import (
+    SERVER_KEEPALIVES,
+    DatabaseUnavailable,
+    LockConflict,
+    LockTimeout,
+)
 
 SNAPSHOT_ATTEMPTS = 5
 
@@ -272,8 +277,9 @@ def snapshot_digests(
     dump taken by it holds the same or a higher value.
     """
     for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
+        found = None
         try:
-            return _attempt(connection, lock_timeout_s, during, remaining)
+            found = _attempt(connection, lock_timeout_s, during, remaining)
         except (_SnapshotLost, DumpBlockedError) as exc:
             _logger.warning(
                 "snapshot attempt %d of %d failed: %s",
@@ -281,6 +287,13 @@ def snapshot_digests(
                 SNAPSHOT_ATTEMPTS,
                 str(exc) or "the set of tables changed",
             )
+        # Also when only the ROLLBACK found out.
+        if connection.invalidated:
+            raise DatabaseUnavailable(
+                "the connection was lost while the tables were read; retry the backup"
+            )
+        if found is not None:
+            return found
     raise LockTimeout(
         "the structure of the database kept changing while its tables were read"
     )

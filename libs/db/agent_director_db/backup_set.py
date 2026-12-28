@@ -521,8 +521,8 @@ def dump_set(
     The platform database is read under the shared migration lock, so no migration
     runs meanwhile. ``dump_timeout_s`` is one budget for all databases, counted from
     the moment that lock is held. After an error no plain file is left in ``folder``,
-    unless the folder itself was refused. The caller calls ``folder.discard`` when a
-    signal ends this function.
+    unless the folder was refused or another run holds it. The caller calls
+    ``folder.discard`` when a signal ends this function.
     """
     work = folder.path
     _private_directory(work)

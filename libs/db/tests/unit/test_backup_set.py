@@ -403,9 +403,10 @@ def test_the_commands_never_print_a_password(
     assert cli.main(seal) == 0
     assert _names(case.work) == set()
     printed = capfd.readouterr()
-    assert f"dumped vikunja at {_HEAD}: " in printed.out
-    assert "sealed 3 files for home/" in printed.out
-    assert SENTINEL not in printed.out + printed.err
+    assert f"dumped vikunja at {_HEAD}: " in printed.err
+    assert "sealed 3 files for home/" in printed.err
+    assert printed.out == ""
+    assert SENTINEL not in printed.err
     assert _names(case.out) == _SEALED
 
 
@@ -560,15 +561,19 @@ def test_the_migration_lock_ends_with_its_block(
         engine.dispose()
 
 
-def test_the_client_notices_a_server_that_is_gone(case: _Case) -> None:
-    engine = backup_set._create_engine(case.environ)
-    try:
-        with engine.connect() as connection:
-            raw = connection.connection.driver_connection
-            assert raw is not None
-            options = raw.info.get_parameters()
-    finally:
-        engine.dispose()
+def test_the_client_notices_a_server_that_is_gone(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup_set.snapshot_digests
+    options: dict[str, str] = {}
+
+    def snapshot(connection: Any, **arguments: Any) -> digests.DatabaseDigests:
+        raw = connection.connection.driver_connection
+        options.update(raw.info.get_parameters())
+        return real(connection, **arguments)
+
+    monkeypatch.setattr(backup_set, "snapshot_digests", snapshot)
+    case.dump(vikunja_credentials=None)
     assert options["keepalives_idle"] == "30"
     assert options["tcp_user_timeout"] == "80000"
 
