@@ -4577,15 +4577,13 @@ def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
     }
     assert "put-bucket-lifecycle-configuration" in aws["args"][0]
 
+    values = yaml.safe_load((Path(chart_dir) / "values.yaml").read_text())
+    admin_image = values["rustfs"]["bucketInit"]["adminImage"]
+    assert admin_image.startswith("cgr.dev/chainguard/minio-client:latest@sha256:")
     steps = {step["name"]: step for step in pod["initContainers"]}
     assert list(steps) == ["mc-user-add", "mc-policy-create", "mc-policy-attach"]
     for step in steps.values():
-        assert step["image"].startswith(
-            "cgr.dev/chainguard/minio-client:latest@sha256:"
-        )
-        assert step["image"].endswith(
-            "42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
-        )
+        assert step["image"] == admin_image
         assert step["securityContext"]["readOnlyRootFilesystem"] is True
         step_env = environment(step)
         assert step_env["HOME"] == "/tmp" and step_env["MC_CONFIG_DIR"] == "/tmp/.mc"
