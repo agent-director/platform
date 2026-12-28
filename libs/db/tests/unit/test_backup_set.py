@@ -1381,7 +1381,8 @@ def test_a_credential_loses_one_line_end_and_nothing_else(
 
 @pytest.mark.parametrize("file", ["username", "password"])
 @pytest.mark.parametrize(
-    "content", [None, b"", b"two\nlines", b"pw\n\n", b"\xff", b"x" * 1025]
+    "content",
+    [None, b"", b"two\nlines", b"pw\n\n", b"pw\r\n", b"\xff", b"x" * 1025],
 )
 def test_an_unusable_credential_file_is_named_and_not_shown(
     tmp_path: Path, file: str, content: bytes | None
