@@ -140,6 +140,11 @@ class _World:
     def user_state(self, login: str) -> dict[str, Any]:
         return self.target_users.get(login) or self.inserted_users[login]
 
+    def acts_as_break_glass(self, account: str | None) -> bool:
+        """Whether the account represents the break-glass user."""
+        login = None if account is None else self.accounts[account]["represents"]
+        return login is not None and bool(self.user_state(login)["is_break_glass"])
+
 
 def _world(
     plan: Plan, target: Snapshot, existing: frozenset[tuple[str, Key]]
@@ -465,6 +470,7 @@ def _credential_and_account_grants(
             str(owner),
             _entry(
                 "credential",
+                break_glass=world.acts_as_break_glass(account),
                 credential_ref=_reference(str(owner), project, str(slug)),
                 credential_id=row.id,
                 target=None
@@ -474,10 +480,12 @@ def _credential_and_account_grants(
         )
 
     for use in _uses(world):
+        break_glass = world.acts_as_break_glass(use.account_id)
         if use.credential_id is not None:
             reference, identifier = names[use.credential_id]
             entry = _entry(
                 "credential",
+                break_glass=break_glass,
                 credential_ref=reference,
                 credential_id=identifier,
                 used_by=use.used_by,
@@ -487,6 +495,7 @@ def _credential_and_account_grants(
             entry = _entry(
                 "account",
                 login=world.accounts[str(use.account_id)]["represents"],
+                break_glass=break_glass,
                 used_by=use.used_by,
                 target=use.target,
             )

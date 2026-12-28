@@ -62,7 +62,7 @@ Always run the validator as `python -P -m contracts.validate`, as the Makefile d
 
 ### Trust boundary
 
-Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. `command` and `inline_script` run inside the platform's sandbox, never in a platform process. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
+Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the platform's sandbox, never in a platform process. The `command` of a `platform_mcp` integration runs on the platform. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
 
 ## Images
 

@@ -27,7 +27,7 @@
       "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
       "properties": {
         "break_glass": {
-          "description": "Whether the grant concerns the break-glass user or identity.",
+          "description": "Whether the grant concerns the break-glass user or identity, also as the user whom the account of a tool or credential represents.",
           "title": "Break Glass",
           "type": "boolean"
         },

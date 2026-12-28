@@ -175,7 +175,7 @@ A `stdio` transport may set `image`, the container image that holds its `command
 
 ## Untrusted definitions
 
-Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the Kata sandbox, never in platform processes. An edge's `condition` is read by the platform's own parser and can only compare values.The `command` of a `platform_mcp` integration runs on the platform. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|

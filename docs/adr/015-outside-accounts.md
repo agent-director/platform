@@ -37,6 +37,6 @@ The database holds the rules between tools, accounts, credentials, areas and mod
 - Every tool binding with a credential needs a provider, an account, an area and a project area first.
 - A tool's provider is set before a credential is made for the tool. A tool whose provider was set wrongly needs a new integration, and credentials made for the old one do not move with it.
 - `access` is stored before anything enforces it, and the account of a binding before anything uses it.
-- A bundle names accounts, whom they represent and their areas. The kinds can be left out of an export.
+- A bundle names accounts, whom they represent and their areas. An export with `--kinds` can leave them out.
 - Accounts keep their ids in every bundle, like credentials, because a secret is stored under its credential's id and for one account.
 - Under `REPEATABLE READ` an area could be removed while a binding is being added. Writers use the default isolation level, and the code that sends a credential has to check the area again on every call.

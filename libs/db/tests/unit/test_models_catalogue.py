@@ -1059,6 +1059,7 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
         (project_credential, world.deployment),
     )
     assert error.sqlstate == "P0001"
+    assert "only a global credential can be used here" in str(error)
     with connect(world.env) as connection:
         run_sql(
             connection,
@@ -1071,6 +1072,7 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
         world.owner,
     )
     assert isinstance(insert_error, psycopg.errors.RaiseException)
+    assert "only a global credential can be used here" in str(insert_error)
 
 
 @pytest.mark.parametrize("made_for_a_tool", [False, True])
@@ -2018,6 +2020,7 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         (foreign, world.project),
     )
     assert error.sqlstate == "P0001"
+    assert "only in its own project" in str(error)
     # Moving a binding to another project keeps the rule.
     with connect(world.env) as connection:
         run_sql(
@@ -2031,7 +2034,7 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         (world.other_project, world.project),
     )
     assert error.sqlstate == "P0001"
-    assert "credential" in str(error)
+    assert "only in its own project" in str(error)
 
 
 def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> None:
@@ -2224,42 +2227,53 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
     assert scalar(world.env, "SELECT count(*) FROM credentials") == 0
 
 
+@pytest.mark.parametrize("table", ["project_integration_bindings", "model_deployments"])
 def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_key(
-    world: World, migrated_db: DbEnv
+    table: str, world: World, migrated_db: DbEnv
 ) -> None:
-    """The scope check holds the credential, so its id cannot pass to another one.
+    """The checks hold the credential, so its id cannot pass to another one.
 
-    A last trigger stops the binding's ``INSERT`` after the scope check and before
-    the foreign key check, the only moment in which the row is not yet referenced.
+    A last trigger stops the ``INSERT`` after the checks and before the foreign key
+    check, the only moment in which the row is not yet referenced. For a deployment
+    only the scope check holds the credential; for a binding the account check does too.
     """
     pause = 7311
-    credential, binding = make_id("cred"), make_id("binding")
+    credential = make_id("cred")
+    if table == "model_deployments":
+        scope = "'global', NULL, 'generic', NULL"
+        insert = (
+            "INSERT INTO model_deployments (id, owner_id, logical_model_id, position,"
+            " provider, upstream_model, credential_id)"
+            f" SELECT '{make_id('deploy')}', owner_id, logical_model_id, 7, 'p', 'm',"
+            f" '{credential}' FROM model_deployments WHERE id = '{world.deployment}'"
+        )
+    else:
+        scope = f"'project', '{world.project}', 'generic', '{world.account}'"
+        insert = (
+            "INSERT INTO project_integration_bindings"
+            " (id, owner_id, project_id, name, integration_id, account_id,"
+            " credential_id)"
+            f" VALUES ('{make_id('binding')}', '{world.owner}', '{world.project}',"
+            f" 'tool', '{world.integration}', '{world.account}', '{credential}')"
+        )
     with connect(migrated_db.owner) as owner:
         run_sql(
             owner,
             f"""
             CREATE FUNCTION zz_pause() RETURNS trigger LANGUAGE plpgsql AS
               $$ BEGIN PERFORM pg_advisory_xact_lock({pause}); RETURN NEW; END $$;
-            CREATE TRIGGER zz_pause BEFORE INSERT ON project_integration_bindings
+            CREATE TRIGGER zz_pause BEFORE INSERT ON {table}
               FOR EACH ROW EXECUTE FUNCTION zz_pause();
             GRANT EXECUTE ON FUNCTION zz_pause() TO platform_app;
             INSERT INTO credentials
               (id, owner_id, slug, scope, project_id, credential_type, account_id)
-              VALUES ('{credential}', '{world.owner}', 'swapped', 'project',
-                      '{world.project}', 'generic', '{world.account}')
+              VALUES ('{credential}', '{world.owner}', 'swapped', {scope})
             """,
         )
 
     def bind() -> None:
         with connect(migrated_db.app) as binder:
-            run_sql(
-                binder,
-                "INSERT INTO project_integration_bindings "
-                "(id, owner_id, project_id, name, integration_id, account_id,"
-                " credential_id) "
-                f"VALUES ('{binding}', '{world.owner}', '{world.project}', 'tool', "
-                f"'{world.integration}', '{world.account}', '{credential}')",
-            )
+            run_sql(binder, insert)
 
     thread = threading.Thread(target=bind)
     with connect(migrated_db.owner) as gate, connect(migrated_db.app) as thief:
@@ -2277,8 +2291,7 @@ def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_
     assert (
         scalar(
             migrated_db.owner,
-            "SELECT count(*) FROM project_integration_bindings "
-            f"WHERE credential_id = '{credential}'",
+            f"SELECT count(*) FROM {table} WHERE credential_id = '{credential}'",
         )
         == 1
     )

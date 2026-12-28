@@ -490,7 +490,10 @@ class RoleGrant(BaseModel):
         )
     )
     break_glass: bool = Field(
-        description="Whether the grant concerns the break-glass user or identity."
+        description=(
+            "Whether the grant concerns the break-glass user or identity, also as the "
+            "user whom the account of a tool or credential represents."
+        )
     )
     credential_ref: str | None = Field(
         description=(

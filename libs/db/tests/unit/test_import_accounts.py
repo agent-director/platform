@@ -267,6 +267,15 @@ def test_binding_an_existing_account_without_a_credential_needs_the_flag(
     (entry,) = report.role_grants
     assert (entry["scope"], entry["login"]) == ("account", "bob")
     assert entry["used_by"] == PERSONAL_BINDING
+    assert entry["target"] is not None
+    assert entry["target"]["account"] == {
+        "id": _account_id(target, "gh-bob"),
+        "slug": "gh-bob",
+        "provider": "github",
+        "kind": "person",
+        "represents": "bob",
+        "area": "personal",
+    }
     with pytest.raises(ImportRejected) as error:
         _run(target, bundle, signer, merge=True, apply=True)
     assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
@@ -288,6 +297,63 @@ def test_the_grant_of_a_bot_without_a_credential_names_no_login(
     assert entry["target"] is not None
     assert entry["target"]["account"]["slug"] == "gh-bot"
     assert _apply(target, bundle, signer, merge=True).applied is True
+
+
+def test_a_grant_says_that_an_account_represents_the_break_glass_user(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+
+    def marked() -> set[tuple[str, str | None]]:
+        """The scope and the use of every marked grant that names an account."""
+        return {
+            (entry["scope"], entry["used_by"])
+            for entry in _run(target, bundle, signer).role_grants
+            if entry["break_glass"] and "account" in (entry["target"] or {})
+        }
+
+    assert marked() == set()
+
+    def of_glass(rows: list[Any]) -> None:
+        for row in rows:
+            if row["slug"] == "gh-bot":
+                row.update(kind="person", represents="glass")
+
+    rewrite_rows(bundle, signer, "outside_accounts.yaml", of_glass)
+    uses = {
+        (entry["scope"], entry["used_by"])
+        for entry in _run(target, bundle, signer).role_grants
+        if ((entry["target"] or {}).get("account") or {}).get("slug") == "gh-bot"
+    }
+    assert ("credential", None) in uses
+    assert ("credential", f"{BINDINGS}:alice/alpha/a-tracker") in uses
+    assert marked() == uses
+
+    def without_credentials(rows: list[Any]) -> None:
+        for row in rows:
+            row["credential_ref"] = None
+
+    rewrite_rows(bundle, signer, f"{BINDINGS}.yaml", without_credentials)
+    assert ("account", f"{BINDINGS}:alice/alpha/a-tracker") in marked()
+
+
+def test_a_tool_without_an_account_is_no_grant_whatever_its_access(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    bundle, signer = _whole(source, tmp_path)
+    before = _run(target, bundle, signer)
+
+    def change(rows: list[Any]) -> None:
+        (row,) = [row for row in rows if row["name"] == "local-stdio"]
+        assert (row["account"], row["access"]) == (None, "read")
+        row["access"] = "change"
+
+    rewrite_rows(bundle, signer, f"{BINDINGS}.yaml", change)
+    after = _run(target, bundle, signer)
+    assert after.role_grants == before.role_grants
+    assert after.role_grants_sha256 == before.role_grants_sha256
 
 
 def _in_a_project_without_the_area(rows: list[Any]) -> None:
@@ -347,6 +413,12 @@ def test_a_second_area_for_an_existing_project_is_one_grant(
     (entry,) = _run(target, bundle, signer, merge=True).role_grants
     assert (entry["project_owner"], entry["project_slug"]) == ("alice", "beta")
     assert entry["target"] == {"areas": ["personal", "work"]}
+    stored = "SELECT count(*) FROM project_areas"
+    before = scalar(target.owner, stored)
+    with pytest.raises(ImportRejected) as error:
+        _run(target, bundle, signer, merge=True, apply=True)
+    assert error.value.code is ImportRejectCode.ROLE_GRANTS_REFUSED
+    assert scalar(target.owner, stored) == before
 
 
 def test_two_new_areas_are_one_grant_and_a_first_one_is_none(

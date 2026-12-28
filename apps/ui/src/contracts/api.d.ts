@@ -1723,7 +1723,7 @@ export interface components {
         RoleGrant: {
             /**
              * Break Glass
-             * @description Whether the grant concerns the break-glass user or identity.
+             * @description Whether the grant concerns the break-glass user or identity, also as the user whom the account of a tool or credential represents.
              */
             break_glass: boolean;
             /** Credential Id */
