@@ -145,6 +145,8 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", "{url: http://h/#a, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "kind: Ingress # c", "public_ingress"),
         ("k8s/a.yaml", "# c\rkind: Ingress\r", "public_ingress"),
+        ("k8s/a.yaml", '{"a": "see #1", "kind": "Ingress"}', "public_ingress"),
+        ("k8s/a.yaml", "{a: 'see #1', kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "# c\u2028kind: Ingress", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
@@ -297,7 +299,24 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
             ("requirements.txt", name, "payment")
             for name in ("braintree", "paypalrestsdk", "paddle-billing")
         ),
-        # Broken manifests: every word counts.
+        # Broken manifests: every word counts, also between dots.
+        *(
+            (name, f"{'.' * 101 if dots else '='}\n{content}", surface)
+            for dots in (True, False)
+            for name, content, surface in (
+                (
+                    "Cargo.toml",
+                    '[dependencies.ring]\nversion = "1"',
+                    "crypto_or_secrets",
+                ),
+                (
+                    "Cargo.toml",
+                    "[dependencies]\nring.workspace = 1",
+                    "crypto_or_secrets",
+                ),
+                ("pyproject.toml", "[tool.poetry.dependencies.pyjwt]", "auth"),
+            )
+        ),
         ("package.json", '{"dependencies": {"stripe": ', "payment"),
         ("pyproject.toml", '<<<<<<<\ndependencies = ["authlib"]', "auth"),
         ("package.json", "[" * 100_000 + '"stripe"', "payment"),
@@ -931,7 +950,8 @@ def test_a_folded_directory_is_a_gap(tmp_path: Path, unfold: str | None) -> None
     git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
     folded = git(root, "rev-parse", "HEAD:out")
     (root / ".git/objects" / folded[:2] / folded[2:]).unlink()
-    # With a remote that promises the rest, git leaves the directory out silently.
+    # With a remote that promises the rest, git prints an error, leaves the directory
+    # out and succeeds.
     for key, value in {
         "core.repositoryFormatVersion": "1",
         "extensions.partialClone": "origin",
@@ -1051,6 +1071,19 @@ def test_two_dots_after_a_link_lead_where_the_system_says(
     (near / "link").symlink_to(real / "sub")
     assert scan(DirectoryTree(near / "link/..")).floor_tier == "T2"
     assert scan(BareRepoTree(near / "link/../.git")).floor_tier == "T2"
+
+
+def test_a_deleted_current_folder_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    for open_tree in (DirectoryTree, BareRepoTree):
+        with pytest.raises(TreeError, match="no longer exists"):
+            open_tree(Path())
+    monkeypatch.undo()
 
 
 def test_what_cannot_be_scanned_is_an_error(

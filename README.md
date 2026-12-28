@@ -114,7 +114,7 @@ A git checkout is scanned as it is on disk, tracked files only. A tracked file t
 
 The scan runs nothing from the repository and follows no link or submodule among its files. Only `.git` itself may lead to another folder, as in a linked worktree. It reads at most 200,000 paths, the first 256 KiB of a file (4 MiB of a `pnpm-lock.yaml`) and 64 MiB in all, reads files on disk at most 100 folders deep, and takes about 60 seconds at most. If it had to leave something out, `incomplete` is true, `gaps` says why and the tier is `T3`. A checkout with no tracked file counts as incomplete too.
 
-The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. The scan of a git repository needs git 2.45 or later. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them.
+The rules go by names of files, folders, dependencies and fields. They are hints, not proof: a repository can hide what it does. [`apps/core/repo_scan/rules.py`](apps/core/repo_scan/rules.py) holds all of them. The scan of a git repository needs git 2.45 or later.
 
 ## Database
 

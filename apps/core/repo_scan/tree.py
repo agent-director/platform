@@ -20,7 +20,7 @@ from typing import IO, Protocol, Self
 MAX_LISTING_BYTES = 64 * 1024 * 1024
 """For all paths of a repository together."""
 MAX_PATH_BYTES = 16 * 1024
-"""Longer than any path a file system takes. Git itself has no limit."""
+"""For one path in git's listing, which has no limit of its own."""
 MAX_DEPTH = 100
 """How many folders deep a file on disk may lie. The walk keeps each one open."""
 
@@ -130,8 +130,7 @@ class BareRepoTree:
     """
 
     def __init__(self, git_dir: Path, commit: str = "HEAD") -> None:
-        # Not os.path.abspath(), which drops "link/.." without looking at the link.
-        self._git_dir = git_dir.absolute()
+        self._git_dir = _absolute(git_dir)
         _require_version(self._git_dir)
         wanted = ("rev-parse", "--verify", "--quiet", "--end-of-options")
         with _Git(
@@ -164,7 +163,7 @@ class DirectoryTree:
     """
 
     def __init__(self, path: Path) -> None:
-        self._root = path.absolute()
+        self._root = _absolute(path)
         if not os.path.isdir(self._root):
             raise TreeError("there is no such directory")
         self._git_dir = self._root / ".git"
@@ -480,12 +479,20 @@ def _kind(mode: bytes) -> EntryKind:
     raise TreeGap(ScanGap.UNREADABLE)
 
 
+def _absolute(path: Path) -> Path:
+    # Not os.path.abspath(), which drops "link/.." without looking at the link.
+    try:
+        return path.absolute()
+    except OSError:
+        raise TreeError("the current folder no longer exists") from None
+
+
 def _probe_deadline() -> float:
     return time.monotonic() + _PROBE_S
 
 
 def _require_version(git_dir: Path) -> None:
-    """Refuse a git that is too old to know every setting it gets."""
+    """Refuse a git that could fetch a missing object although told not to."""
     with _Git(git_dir, "version", deadline=_probe_deadline()) as git:
         match = re.match(
             rb"git version (\d+)\.(\d+)", git.stdout.read(_MAX_ANSWER_BYTES)
