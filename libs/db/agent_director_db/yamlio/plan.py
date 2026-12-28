@@ -1,9 +1,9 @@
 """From validated bundle rows to the rows an import would insert.
 
 The plan resolves every natural-key reference to an id, gives each new row its id
-(a credential and an outside account keep the id they were exported with), checks each row with the same
-``validate_row`` the write path uses, and orders the inserts. It also lists the
-conflicts with what the target already holds. Building a plan reads no database
+(a credential and an outside account keep the id they were exported with), checks
+each row with the same ``validate_row`` the write path uses, and orders the
+inserts. It also lists the conflicts with what the target already holds. Building a plan reads no database
 state beyond the snapshot it is given, so a dry run and an apply see the same
 plan for the same snapshot.
 """
@@ -390,8 +390,8 @@ def find_conflicts(plan: Plan, target: Snapshot, merge: bool) -> list[str]:
     """Every way the plan collides with the target, sorted.
 
     Natural keys (a null part matches a null part), preserved ids (of credentials
-    and outside accounts) and the ``(project, position)`` of repository bindings are always checked; without
-    ``merge``, a table the plan writes to that already holds rows is a conflict too.
+    and outside accounts) and the ``(project, position)`` of repository bindings are
+    always checked; without ``merge``, a table the plan writes to that already holds rows is a conflict too.
     """
     conflicts: set[str] = set()
     for kind in DEFINITION_KINDS:

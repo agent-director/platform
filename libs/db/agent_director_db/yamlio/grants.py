@@ -26,7 +26,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, TypedDict, cast
 
+from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.yamlio.plan import Key, Plan, PlannedRow
+from agent_director_db.yamlio.registry import DEFINITION_KINDS
 from agent_director_db.yamlio.snapshot import Snapshot
 
 __all__ = [
@@ -509,11 +511,7 @@ def _owned_grants(
 _CLEAR_TARGET_FIELDS: Final = frozenset(
     {"provider", "upstream_model", "api_base", "integration", "access"}
 )
-# The fields of ``target`` that are objects of their own, with what each keeps in clear.
-_CLEAR_NESTED_FIELDS: Final[Mapping[str, frozenset[str]]] = {
-    "transport": frozenset({"kind"}),
-    "account": frozenset({"id"}),
-}
+_CLEAR_TRANSPORT_FIELDS: Final = frozenset({"kind"})
 
 
 def _digested(view: Mapping[str, Any], clear: frozenset[str]) -> dict[str, Any]:
@@ -538,22 +536,36 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
     becomes ``<field>_sha256``, the SHA-256 of the canonical JSON that
     ``role_grants_sha256`` hashes. A binding's ``transport`` keeps only its ``kind``
+<<<<<<< HEAD
     in clear; its other fields (``url``, ``command``, ``image``, ``query_params``)
     are stored the same way. An ``account`` keeps only its ``id``, which never
     changes, so a renamed account is still found. The ``areas`` of a project are
     hashed. The import's own ``role_grants_sha256`` still binds the whole target, so
     an operator can tell what was approved.
+||||||| parent of ba2d486 (fix(db): fixes the owner of an account and orders the locks of an import)
+    in clear; its other fields (``url``, ``command``, ``query_params``) are stored
+    the same way. An ``account`` keeps only its ``id``, which never changes, so a
+    renamed account is still found. The ``areas`` of a project are hashed. The
+    import's own ``role_grants_sha256`` still binds the whole target, so an operator can tell what was approved.
+=======
+    in clear; its other fields (``url``, ``command``, ``query_params``) are stored
+    the same way. An ``account`` keeps only its ``id``, which never changes, and no
+    hash of its other fields: they come from short lists, so a hash of one is easily
+    guessed. The entry's ``login`` stays in clear in every scope. The ``areas`` of a
+    project are hashed. The import's own ``role_grants_sha256`` still binds the whole
+    target, so an operator can tell what was approved.
+>>>>>>> ba2d486 (fix(db): fixes the owner of an account and orders the locks of an import)
     """
     shown: list[dict[str, Any]] = []
     for entry in entries:
         item = dict(entry)
         target = item.get("target")
         if isinstance(target, Mapping):
-            nested = {
-                name: _digested(target[name], clear)
-                for name, clear in _CLEAR_NESTED_FIELDS.items()
-                if isinstance(target.get(name), Mapping)
-            }
+            nested: dict[str, Any] = {}
+            if isinstance(transport := target.get("transport"), Mapping):
+                nested["transport"] = _digested(transport, _CLEAR_TRANSPORT_FIELDS)
+            if isinstance(account := target.get("account"), Mapping):
+                nested["account"] = {"id": account["id"]}
             plain = {
                 name: value for name, value in target.items() if name not in nested
             }
@@ -564,7 +576,10 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 @dataclass(frozen=True)
 class LockTargets:
-    """The target rows the grant list depends on, each as a sorted list of ids."""
+    """The target rows an apply locks, each as a sorted list of ids.
+
+    ``overridden`` holds one list for each table of definitions, in load order.
+    """
 
     users: tuple[str, ...]
     represented_users: tuple[str, ...]
@@ -573,6 +588,7 @@ class LockTargets:
     areas: tuple[str, ...]
     integrations: tuple[str, ...]
     models: tuple[str, ...]
+    overridden: tuple[tuple[str, tuple[str, ...]], ...]
     projects: tuple[str, ...]
 
 
@@ -586,9 +602,12 @@ def lock_targets(
     that an inserted deployment, binding or credential uses; represented users and
     areas are those that such an account names. Projects are those that receive an
     area, so that no other session can add one before the commit. Models are those
-    that an inserted binding gives to a project, also one without a credential: a deployment that got one
-    before the commit would make the binding a grant that nobody approved. A
-    bundle's own rows are not locked, because nothing else can reach them.
+    that an inserted binding gives to a project, also one without a credential: a
+    deployment that got one before the commit would make the binding a grant that
+    nobody approved. A bundle's own rows are not locked, because nothing else can
+    reach them.
+
+    ``overridden`` serves the lock order and not the grants (``_overridden``).
     """
     world = _world(plan, target, existing)
     logins = {
@@ -658,5 +677,36 @@ def lock_targets(
         areas=tuple(sorted(areas & stored_areas)),
         integrations=tuple(sorted(integrations)),
         models=tuple(sorted(models)),
+        overridden=_overridden(world),
         projects=tuple(sorted(projects & stored_projects)),
     )
+
+
+def _overridden(world: _World) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The target's global definitions that inserted rows override, by table.
+
+    An inserted override, and an inserted binding of an override, make a trigger lock
+    the global. A session that binds an override locks it too, and then the project,
+    so the import has to lock the globals before the projects.
+    """
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for kind in DEFINITION_KINDS:
+        column = kind.override_column
+        if column is None:
+            continue
+        planned = {
+            row.id: row.values[column] for row in world.plan.rows.get(kind.name, [])
+        }
+        wanted = {row.values[column] for row in world.rows(kind.name)}
+        binding = BINDING_ENTITIES[kind.table].__tablename__
+        for row in world.rows(binding):
+            bound = row.values[entity_column(binding)]
+            wanted.add(
+                planned[bound]
+                if bound in planned
+                else world.target.row(kind.table, bound)[column]
+            )
+        stored = {row["id"] for row in world.target.table(kind.table)}
+        if ids := sorted(wanted & stored):
+            found.append((kind.table, tuple(ids)))
+    return tuple(found)

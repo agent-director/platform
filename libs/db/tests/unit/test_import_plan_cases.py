@@ -969,15 +969,6 @@ def _canonical_sha256(value: object) -> str:
     return hashlib.sha256(text_form.encode("utf-8")).hexdigest()
 
 
-def _hashed_account(account: dict[str, Any]) -> dict[str, Any]:
-    """What the audit row keeps of an account: its id, and the rest as hashes."""
-    return {"id": account["id"]} | {
-        f"{name}_sha256": _canonical_sha256(value)
-        for name, value in account.items()
-        if name != "id"
-    }
-
-
 def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit(
     exported: Any,
 ) -> None:
@@ -1049,7 +1040,7 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
                     "config_sha256": _canonical_sha256(original["config"]),
                     "integration": original["integration"],
                     "access": original["access"],
-                    "account": _hashed_account(original["account"]),
+                    "account": {"id": original["account"]["id"]},
                 }
                 assert original["access"] in {"read", "change"}
                 assert set(transport) - {"kind"}

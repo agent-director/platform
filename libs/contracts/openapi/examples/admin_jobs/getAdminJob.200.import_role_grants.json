@@ -234,6 +234,7 @@
           "integration": "tracker",
           "transport": {
             "kind": "http",
+            "command": null,
             "url": "https://mcp.example.com/tracker",
             "query_params": {}
           },
@@ -284,6 +285,6 @@
         "target": null
       }
     ],
-    "role_grants_sha256": "bac00befb5c8126b4ef46196109cd4167311b8bbd8f708103e025f5ee6c1e6ed"
+    "role_grants_sha256": "22d25703fb19ece58496d293825150593c32689656e1f3cef9f2149a3da2f83a"
   }
 }

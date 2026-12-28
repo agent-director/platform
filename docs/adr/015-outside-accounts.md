@@ -3,8 +3,6 @@
 ## Status
 Accepted. The tables, the rules between them and the bundle format exist. Nothing connects an account to a real service yet and nothing calls a tool, so no account is used.
 
-Number 014 is reserved for the record on stores in their own release.
-
 ## Context
 A project needs one tool as several accounts: a bot that reads issues and a person who answers them, or a work tracker and a private one. Before this decision a credential belonged to an owner or a project, and nothing recorded who an agent is in the other service. Three things could go wrong:
 
@@ -21,7 +19,7 @@ The rules had to land before the first release. The test for that was one questi
 - **Only a tool that runs on the platform has a provider.** So a tool in the sandbox gets no account and no credential, by a CHECK and not by convention.
 - **A binding with an account and no credential cannot be used.** Nothing searches the account for another credential.
 - **An area limits which projects may use an account.** A project lists its areas. One is the normal case. More than one makes a mixed project, which is an explicit choice.
-- **What identifies an account never changes.** Provider, kind, represented user and area are fixed. An account that moves to another area is a new one, so data that was read before keeps its label.
+- **What identifies an account never changes.** Owner, provider, kind, represented user and area are fixed. An account that moves to another area is a new one, so data that was read before keeps its label.
 - **Models never use an account's credential.** A logical model is shared across projects, so one person's credential would serve all of them.
 - **An import that binds an account, or that makes a project mixed, is a role grant.** It needs the flag and the hash of the list, also when the account has no credential yet.
 

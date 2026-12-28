@@ -19,9 +19,11 @@ from _import_support import (
 from _migration_support import DbEnv, connect, run_sql, scalar
 from fixtures.seed_definitions import seed_definitions
 from pydantic import TypeAdapter
+from sqlalchemy import Connection, text
 
 from agent_director_db.ids import make_id
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio import import_ as importer
 from agent_director_db.yamlio.grants import audit_view, role_grants_sha256
 from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
 from contracts.admin_jobs import RoleGrant
@@ -95,8 +97,8 @@ def _account_id(env: DbEnv, slug: str) -> str:
 
 
 def _sha256(value: object) -> str:
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode()).hexdigest()
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 # --- Ids -----------------------------------------------------------------------------
@@ -360,18 +362,9 @@ def test_the_audit_row_keeps_only_the_id_of_an_account(
     kept = [entry for entry in details["role_grants"] if entry["scope"] == "account"]
     assert kept == audit_view(_account_grants(report))
     binding, mixed = sorted(kept, key=lambda entry: entry["used_by"] is None)
-    account = binding["target"]["account"]
+    # The login says whom the tool acts as; no hash of a guessable field is kept.
     assert binding["login"] == "bob"
-    assert account["id"] == _account_id(target, "gh-bob")
-    assert account["represents_sha256"] == _sha256("bob")
-    assert set(account) == {
-        "id",
-        "slug_sha256",
-        "provider_sha256",
-        "kind_sha256",
-        "represents_sha256",
-        "area_sha256",
-    }
+    assert binding["target"]["account"] == {"id": _account_id(target, "gh-bob")}
     assert mixed["target"] == {"areas_sha256": _sha256(["personal", "work"])}
     assert mixed["project_slug"] == "alpha"
 
@@ -483,24 +476,64 @@ def test_an_area_added_by_another_session_waits_for_the_import(
     assert waiter.error is None
 
 
-def test_binding_an_override_does_not_deadlock_with_an_import_that_adds_an_area(
-    pair: Any, tmp_path: Path
+def _bind_an_override(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["name"] == "local-stdio"]
+    rows[0].update(project="beta", name="mine", integration="custom-tool")
+
+
+def _add_an_override(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "custom-tool"]
+    rows[0]["slug"] = "another-custom-tool"
+
+
+@pytest.mark.parametrize(
+    ("kind", "edit"),
+    [(BINDINGS, _bind_an_override), ("integrations", _add_an_override)],
+)
+def test_an_import_that_adds_an_area_and_an_override_does_not_deadlock(
+    kind: str,
+    edit: Edit,
+    pair: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bundle, signer, target = _merge_bundle(
-        pair, tmp_path, "project_areas", _areas_of("beta", "work")
+    """Another session binds an override between the locks and the inserts.
+
+    It locks the overridden global and then waits for the project, so the import has
+    to hold the global already.
+    """
+    source, target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    seed_definitions(owner_engine(target.owner), 2)
+    with connect(target.owner) as connection:
+        run_sql(connection, f"DELETE FROM {BINDINGS}")
+    signer = Signer(tmp_path)
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "b", kinds=["project_areas", kind]
     )
+
+    rewrite_rows(bundle, signer, "project_areas.yaml", _areas_of("beta", "work"))
+    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
     waiter = Waiter(
         target.owner,
         lambda other: run_sql(
             other,
             f"INSERT INTO {BINDINGS} (id, owner_id, project_id, name, integration_id)"
-            " SELECT %s, p.owner_id, p.id, 'custom', i.id"
+            " SELECT %s, p.owner_id, p.id, 'theirs', i.id"
             " FROM projects AS p, integrations AS i"
             " WHERE p.slug = 'beta' AND i.slug = 'custom-tool'",
             (make_id("binding"),),
         ),
     )
-    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
+    insert_plan = importer._insert_plan
+
+    def bind_first(connection: Connection, *args: Any) -> None:
+        pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        waiter.start_and_wait_for(pid)
+        insert_plan(connection, *args)
+
+    monkeypatch.setattr(importer, "_insert_plan", bind_first)
+    report = _apply(target, bundle, signer, merge=True)
     waiter.join()
     assert report.applied is True
     assert waiter.blocked is True

@@ -27,8 +27,9 @@ depends_on: str | Sequence[str] | None = None
 # shared helpers in ``migrations/helpers.py``.
 #
 # The sections run in order: roles and privileges, identity, outside accounts and
-# their areas, catalogue, spec, runs and audit, risk, OpenAPPA, the limits of every timestamp, then the purge
-# functions, which are created once over the final table list.
+# their areas, catalogue, spec, runs and audit, risk, OpenAPPA, the limits of every
+# timestamp, then the purge functions, which are created once over the final table
+# list.
 
 
 def upgrade() -> None:
@@ -575,11 +576,12 @@ def _accounts() -> None:
     op.create_index(
         op.f("ix_project_areas_owner_id"), "project_areas", ["owner_id"], unique=False
     )
-    helpers.make_immutable_columns(op, "data_areas", ["id"])
+    # The owner decides whose projects may use an account.
+    helpers.make_immutable_columns(op, "data_areas", ["id", "owner_id"])
     helpers.make_immutable_columns(
         op,
         "outside_accounts",
-        ["id", "provider", "kind", "represents_user_id", "area_id"],
+        ["id", "owner_id", "provider", "kind", "represents_user_id", "area_id"],
     )
 
 
@@ -2603,7 +2605,7 @@ END
     helpers.make_immutable_columns(
         op,
         "credentials",
-        ["id", "scope", "project_id", "integration_id", "account_id"],
+        ["id", "owner_id", "scope", "project_id", "integration_id", "account_id"],
     )
     helpers.make_min_children(
         op, "logical_models", "model_deployments", "logical_model_id"

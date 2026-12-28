@@ -224,6 +224,30 @@ def test_only_the_names_of_an_account_can_change(world: World) -> None:
         )
 
 
+def test_an_account_cannot_change_its_owner_with_all_that_belongs_to_it(
+    world: World,
+) -> None:
+    """One statement keeps every foreign key true, so only the rule refuses it."""
+    area = _stored(world, lambda b: b.area())
+    account = _stored(world, lambda b: b.account(area))
+    credential = _stored(world, lambda b: b.credential(account_id=account))
+    moves = {"data_areas": area, "credentials": credential, "outside_accounts": account}
+    ctes = ", ".join(
+        f"m{index} AS (UPDATE {table} SET owner_id = '{world.other_owner}'"
+        f" WHERE id = '{row}')"
+        for index, (table, row) in enumerate(moves.items())
+    )
+    error = error_of_sql(world.env, f"WITH {ctes} SELECT 1")
+    assert "immutable column" in str(error)
+    for table, row in moves.items():
+        error = error_of_sql(
+            world.env,
+            f"UPDATE {table} SET owner_id = %s WHERE id = %s",
+            (world.other_owner, row),
+        )
+        assert "immutable column" in str(error), table
+
+
 def test_two_areas_cannot_exchange_their_ids(world: World) -> None:
     other = _stored(world, lambda b: b.area())
     error = error_of_sql(

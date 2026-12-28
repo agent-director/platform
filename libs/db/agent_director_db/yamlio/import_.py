@@ -37,9 +37,13 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 8. target ``logical_models`` rows that an inserted binding gives to a project,
    ``FOR UPDATE``, in id order, so that no deployment can be added to them;
 9. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order;
-10. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
-    no other session can add one. They come last, because a session that binds a tool
-    locks the integration first and the project, through its foreign key, at the end.
+10. the target's global definitions that an inserted override, or an inserted binding
+    of an override, refers to, ``FOR NO KEY UPDATE``, table by table and in id order.
+    The triggers take the same locks during the inserts;
+11. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
+    no other session can add one. They come last, because a session that binds a
+    definition locks that and its global first, and the project, through the foreign
+    key, at the end.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -683,6 +687,12 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
         )
     }
     models = [item for item in targets.models if item not in held]
+    # Also remembered under names of their own: a global can be locked ``FOR SHARE``
+    # as an integration that a binding uses.
+    overridden = [
+        (table, [item for item in wanted if f"override:{item}" not in held])
+        for table, wanted in targets.overridden
+    ]
     projects = [item for item in targets.projects if item not in held]
     if users:
         connection.execute(
@@ -723,6 +733,15 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
             ),
             {"ids": models},
         )
+    for table, wanted in overridden:
+        if wanted:
+            connection.execute(
+                text(
+                    f"SELECT id FROM {table} WHERE id = ANY(:ids) "
+                    'ORDER BY id COLLATE "C" FOR NO KEY UPDATE'
+                ),
+                {"ids": wanted},
+            )
     if projects:
         connection.execute(
             text(
@@ -733,7 +752,17 @@ def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> 
         )
     held.update(users, *shared.values(), models, projects)
     held.update(f"share:{item}" for item in represented)
-    return any((users, represented, *shared.values(), models, projects))
+    held.update(f"override:{item}" for _table, wanted in overridden for item in wanted)
+    return any(
+        (
+            users,
+            represented,
+            *shared.values(),
+            models,
+            *(wanted for _table, wanted in overridden),
+            projects,
+        )
+    )
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:

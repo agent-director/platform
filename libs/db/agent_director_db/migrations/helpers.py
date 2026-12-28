@@ -124,8 +124,8 @@ BASELINE_REVISION = "0001_baseline"
 # What the worker role may do: read the definitions a run executes and write
 # its runs and their events. It holds nothing on identities, credentials, outside
 # accounts, areas, deployments, audit events or decisions. The listing is the
-# whole grant: the role gets no default privileges, so a table added later is out of its reach
-# until it is listed here. The listing carries no revision per privilege: it is
+# whole grant: the role gets no default privileges, so a table added later is out
+# of its reach until it is listed here. The listing carries no revision per privilege: it is
 # edited in place with the baseline until the first release. The runner holds
 # the role to the listing as it stands, so changing a released role's listing
 # needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS`` has),
