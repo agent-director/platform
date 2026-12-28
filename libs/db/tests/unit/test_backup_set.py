@@ -1296,6 +1296,18 @@ def test_each_database_is_read_with_its_own_login(
     assert used == [platform, {**platform, **own}]
 
 
+def test_a_pg_dump_older_than_the_server_is_refused(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def older(*_: Any) -> int:
+        return 17
+
+    monkeypatch.setattr(backup, "client_major", older)
+    with pytest.raises(BackupPreflightError, match="older than server 18"):
+        case.dump()
+    assert _names(case.work) == set()
+
+
 def test_the_longest_names_that_are_allowed_reach_the_set(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:

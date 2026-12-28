@@ -51,10 +51,12 @@ _logger = logging.getLogger("agent_director_db.locks")
 
 
 class LockTimeout(Exception):
-    """Another session kept the work from starting for the whole wait.
+    """Something else kept the work from starting, and a retry can help.
 
-    It held the migration lock, or kept changing the tables that a backup reads. A
-    folder that another backup command uses is refused with this error at once.
+    An advisory lock stayed held for the whole wait (the migration lock, or that of
+    ``vikunja provision``), or another session kept changing the tables that a
+    backup reads. A folder that another backup command uses is refused at once.
+    Subclasses cover other waits, such as that for the database itself.
     """
 
 

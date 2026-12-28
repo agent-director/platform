@@ -68,7 +68,9 @@ def test_fingerprints_are_stable_and_distinct() -> None:
     assert backup_crypto.recipient_fingerprint(_VALID) != (
         backup_crypto.recipient_fingerprint(other)
     )
-    assert len(backup_crypto.recipient_fingerprint(_VALID)) == 16
+    # The README tells the operator to compute it in this way.
+    digest = hashlib.sha256(_VALID.encode()).hexdigest()
+    assert backup_crypto.recipient_fingerprint(_VALID) == digest[:16]
 
 
 def test_round_trip_for_every_recipient_and_reports_the_plain_digest(
