@@ -443,7 +443,7 @@ class ImportCount(BaseModel):
 
 
 class RoleGrant(BaseModel):
-    """One row of a bundle that gives someone privileged access.
+    """One grant: a row that gives someone privileged access, or a project that ends up with several areas.
 
     `role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.
     """

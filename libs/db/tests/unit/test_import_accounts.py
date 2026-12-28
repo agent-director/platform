@@ -24,9 +24,14 @@ from sqlalchemy import Connection, text
 from test_import_plan_cases import _grants_and_locks
 
 from agent_director_db.ids import make_id
+from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio import import_ as importer
-from agent_director_db.yamlio.grants import audit_view, role_grants_sha256
+from agent_director_db.yamlio.grants import (
+    DefinitionLocks,
+    audit_view,
+    role_grants_sha256,
+)
 from agent_director_db.yamlio.import_ import ImportReport, import_bundle, run_import
 from agent_director_db.yamlio.registry import DEFINITION_KINDS
 from contracts.admin_jobs import RoleGrant
@@ -89,6 +94,10 @@ def _binding(name: str) -> Edit:
 
 
 _only_personal = _binding("gh-personal")
+
+
+def _as_exported(rows: list[Any]) -> None:
+    del rows
 
 
 def _areas_of(project: str, *areas: str) -> Edit:
@@ -335,7 +344,37 @@ def test_a_grant_says_that_an_account_represents_the_break_glass_user(
             row["credential_ref"] = None
 
     rewrite_rows(bundle, signer, f"{BINDINGS}.yaml", without_credentials)
-    assert ("account", f"{BINDINGS}:alice/alpha/a-tracker") in marked()
+    expected = marked()
+    assert ("account", f"{BINDINGS}:alice/alpha/a-tracker") in expected
+    # The permanent row keeps the mark, in both scopes.
+    _apply(target, bundle, signer)
+    kept = scalar(
+        target.owner,
+        "SELECT a.details -> 'role_grants' FROM audit_events a"
+        " JOIN users u ON u.id = a.owner_id"
+        " WHERE a.event_type = 'db.import' AND u.login = 'alice'",
+    )
+    assert {scope for scope, _used_by in expected} == {"account", "credential"}
+    assert {
+        (entry["scope"], entry["used_by"])
+        for entry in kept
+        if entry["break_glass"] and "account" in (entry["target"] or {})
+    } == expected
+
+
+def test_a_grant_is_marked_for_a_break_glass_user_of_the_target(
+    pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: _only_personal})
+    for value in (False, True):
+        with connect(target.owner) as connection:
+            run_sql(
+                connection,
+                "UPDATE users SET is_break_glass = %s WHERE login = 'bob'",
+                (value,),
+            )
+        (entry,) = _run(target, bundle, signer, merge=True).role_grants
+        assert (entry["login"], entry["break_glass"]) == ("bob", value)
 
 
 def test_a_tool_without_an_account_is_no_grant_whatever_its_access(
@@ -366,6 +405,13 @@ def _with_an_account_of_another_provider(rows: list[Any]) -> None:
     rows[0]["account"] = "sheets-robot"
 
 
+def _with_a_credential_and_no_account(rows: list[Any]) -> None:
+    rows[:] = [
+        row for row in rows if (row["project"], row["name"]) == ("alpha", "gh-http")
+    ]
+    rows[0]["account"] = None
+
+
 def _with_a_credential_of_another_account(rows: list[Any]) -> None:
     (bot,) = [
         row for row in rows if (row["project"], row["name"]) == ("alpha", "gh-http")
@@ -380,6 +426,7 @@ def _with_a_credential_of_another_account(rows: list[Any]) -> None:
         _in_a_project_without_the_area,
         _with_an_account_of_another_provider,
         _with_a_credential_of_another_account,
+        _with_a_credential_and_no_account,
     ],
 )
 def test_a_binding_that_breaks_an_account_rule_is_refused_whole(
@@ -435,6 +482,41 @@ def test_two_new_areas_are_one_grant_and_a_first_one_is_none(
     rewrite_rows(bundle, signer, "project_areas.yaml", both)
     (entry,) = _run(target, bundle, signer, merge=True).role_grants
     assert entry["target"] == {"areas": ["personal", "work"]}
+
+
+def test_the_areas_of_two_owners_with_one_project_slug_are_kept_apart(
+    pair: Any, tmp_path: Path
+) -> None:
+    def one_each(rows: list[Any]) -> None:
+        rows[:] = [
+            {**rows[0], "owner": owner, "project": "omega", "area": area}
+            for owner, area in (("alice", "work"), ("bob", "home"))
+        ]
+
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {"project_areas": one_each})
+    with connect(target.owner) as connection:
+        for table, prefix, slug in (
+            ("projects", "project", "omega"),
+            ("data_areas", "area", "home"),
+        ):
+            run_sql(
+                connection,
+                f"INSERT INTO {table} (id, owner_id, slug, name)"
+                " SELECT %s, id, %s, 'Of Bob' FROM users WHERE login = 'bob'",
+                (make_id(prefix), slug),
+            )
+    assert _run(target, bundle, signer, merge=True).role_grants == []
+    # Also when Bob's project has its area already.
+    with connect(target.owner) as connection:
+        run_sql(
+            connection,
+            "INSERT INTO project_areas (owner_id, project_id, area_id)"
+            " SELECT p.owner_id, p.id, a.id FROM projects AS p"
+            " JOIN data_areas AS a ON a.owner_id = p.owner_id"
+            " WHERE p.slug = 'omega' AND a.slug = 'home'",
+        )
+    rewrite_rows(bundle, signer, "project_areas.yaml", lambda rows: rows.pop())
+    assert _run(target, bundle, signer, merge=True).role_grants == []
 
 
 def test_a_bundle_cannot_name_an_account_of_another_owner(
@@ -599,6 +681,33 @@ def test_only_three_kinds_of_a_bundle_name_an_account() -> None:
         "credentials",
         "project_integration_bindings",
     }
+
+
+def test_a_narrowed_project_export_still_names_people_and_areas(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, _target = pair
+    seed_definitions(owner_engine(source.owner), 1)
+    with connect(source.owner) as connection:
+        # Now only his account brings Bob into the export.
+        run_sql(connection, "DELETE FROM project_members")
+    signer = Signer(tmp_path)
+    accounts = {"outside_accounts", "credentials", BINDINGS}
+    traces = {"users", "data_areas", "project_areas"}
+
+    def export(name: str, left_out: set[str]) -> Path:
+        kinds = [kind.name for kind in DEFINITION_KINDS if kind.name not in left_out]
+        return export_signed(
+            app_engine(source), signer, tmp_path / name, project="alpha", kinds=kinds
+        )
+
+    narrowed = export("narrowed", accounts)
+    assert "bob" in {row["login"] for row in _load(narrowed, "users")}
+    assert _slugs(narrowed, "data_areas") == ["personal", "work"]
+    assert len(_load(narrowed, "project_areas")) == 2
+    bare = export("bare", accounts | traces)
+    for kind in accounts | traces:
+        assert _load(bare, kind) == []
 
 
 # --- What an apply locks -------------------------------------------------------------------
@@ -801,6 +910,70 @@ def test_what_a_new_credential_or_account_depends_on_is_locked_until_the_commit(
     assert entry["target"]["account"]["slug"] == account
     assert waiter.blocked is True
     assert waiter.error is None
+
+
+def _override_in(target: DbEnv, table: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    """The id and slug of an override in ``table``, and of its global."""
+    pair = (
+        f"SELECT o.id, o.slug, g.id, g.slug FROM {table} AS o"
+        f" JOIN {table} AS g ON g.id = o.overrides_id ORDER BY o.slug LIMIT 1"
+    )
+    with connect(target.owner) as connection:
+        row = run_sql(connection, pair).fetchone()
+        if row is None:
+            run_sql(
+                connection,
+                f"UPDATE {table} SET is_global = true"
+                f" WHERE slug = (SELECT min(slug) FROM {table})",
+            )
+            run_sql(
+                connection,
+                f"UPDATE {table} AS o SET overrides_id = g.id, name = g.name,"
+                f" is_global = false FROM {table} AS g"
+                f" WHERE g.slug = (SELECT min(slug) FROM {table})"
+                f" AND o.slug = (SELECT max(slug) FROM {table})",
+            )
+            row = run_sql(connection, pair).fetchone()
+    assert row is not None
+    return (row[0], row[1]), (row[2], row[3])
+
+
+@pytest.mark.parametrize("table", sorted(BINDING_ENTITIES))
+def test_an_import_locks_the_definitions_that_it_binds_or_overrides(
+    table: str, pair: Any, tmp_path: Path
+) -> None:
+    binding = BINDING_ENTITIES[table].__tablename__
+    reference = entity_column(binding).removesuffix("_id")
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {binding: _as_exported, table: _as_exported}
+    )
+    (override_id, override), (global_id, overridden) = _override_in(target, table)
+    bindings, definitions = _load(bundle, binding), _load(bundle, table)
+
+    def locks(binds: str | None, overrides: str | None) -> tuple[DefinitionLocks, ...]:
+        def bind(rows: list[Any]) -> None:
+            row = {**bindings[0], "project": "beta", reference: binds}
+            if table == "integrations":
+                row.update(account=None, credential_ref=None)
+            rows[:] = [] if binds is None else [row]
+
+        def define(rows: list[Any]) -> None:
+            row = {**definitions[0], "slug": "a-new-one", "is_global": False}
+            row["overrides"] = overrides
+            rows[:] = [] if overrides is None else [row]
+
+        rewrite_rows(bundle, signer, f"{binding}.yaml", bind)
+        rewrite_rows(bundle, signer, f"{table}.yaml", define)
+        _grants, targets = _grants_and_locks(target, bundle, signer)
+        return targets.definitions
+
+    assert locks(override, None) == (
+        DefinitionLocks(table, (override_id,), (global_id,)),
+    )
+    assert locks(overridden, None) == (DefinitionLocks(table, (global_id,), ()),)
+    assert locks(None, overridden) == (DefinitionLocks(table, (), (global_id,)),)
+    # The bundle's own override is locked by nobody, but the global of the target is.
+    assert locks("a-new-one", overridden) == (DefinitionLocks(table, (), (global_id,)),)
 
 
 def test_an_area_added_by_another_session_waits_for_the_import(

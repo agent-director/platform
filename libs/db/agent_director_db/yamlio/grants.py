@@ -324,8 +324,8 @@ def _binding_uses(world: _World) -> Iterator[_Use]:
 
 
 # One extractor per kind that sends a credential somewhere or uses an account, itself
-# or through the model it binds. A binding of an agent or a workflow, which reaches a
-# model or a tool only through other definitions, is not a use.
+# or through the model it binds. A binding of an agent, a block or a workflow, which
+# reaches a model or a tool only through other definitions, is not a use.
 _USE_EXTRACTORS: Final = (_deployment_uses, _binding_uses, _model_binding_uses)
 
 
@@ -545,7 +545,8 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     are stored the same way. An ``account`` keeps only its ``id``, which never
     changes, and no hash of its other fields: they come from short lists, so a hash
     of one is easily guessed. For the same reason only the number of a project's
-    ``areas`` is kept. The entry's ``login`` stays in clear in every scope. The
+    ``areas`` is kept. The entry's ``login`` and ``break_glass`` stay in clear in every
+    scope, so the row can show that an account represents the break-glass user. The
     import's own ``role_grants_sha256`` still binds the whole target, so an operator
     can tell what was approved. It covers the fields that are left out too, so it can
     confirm a guess of them when the import has few grants.

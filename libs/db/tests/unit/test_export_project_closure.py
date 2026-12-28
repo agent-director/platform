@@ -161,6 +161,10 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
         assert not list(bundle.glob(f"{kind.name}.*"))
 
 
+# It looks like a generated key, which only the write path refuses.
+KEY_SLUG = "sk-" + "a1b2c3d4e5f6" * 3
+
+
 def test_a_project_bundle_follows_nested_workflows_and_overrides(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -222,10 +226,13 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
                     {"from": "start", "to": "end", "condition": None},
                 ],
             },
-            r"workflows\[0\]: edges\[1\]\.condition",
+            r"workflows\[0\]: edges\[1\]\.condition",f"UPDATE logical_models SET slug = '{KEY_SLUG}' WHERE slug = 'code-writer'",
+            "logical_models",
+            {"slug": KEY_SLUG},
+            r"logical_models\[\d\]",
         ),
     ],
-    ids=["bare tool name", "reserved slug", "free text condition"],
+    ids=["bare tool name", "reserved slug", "free text condition"],"model slug like a key"],
 )
 def test_a_row_stored_under_an_older_rule_is_exported_and_refused_by_the_import(
     pair: Any,

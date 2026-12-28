@@ -117,6 +117,13 @@ def test_the_tables_follow_the_schema_conventions(migrated_db: DbEnv) -> None:
         assert_composite_fk(
             _meta(table), ("owner_id", column), target, ("owner_id", "id")
         )
+    assert_composite_fk(
+        _meta("outside_accounts"),
+        ("represents_user_id",),
+        "users",
+        ("id",),
+        ondelete="RESTRICT",
+    )
     assert_enum_matches_check(
         migrated_db.owner, "outside_accounts", "kind", enums.AccountKind
     )
@@ -382,6 +389,14 @@ def test_a_credential_is_used_only_with_its_own_account(world: World) -> None:
         world.env, "UPDATE credentials SET account_id = %s WHERE id = %s", (other, mine)
     )
     assert "immutable column" in str(error)
+    # Nor does one that is nobody's, such as the key of a model, become somebody's.
+    free = _stored(world, lambda b: b.credential())
+    error = error_of_sql(
+        world.env,
+        "UPDATE credentials SET account_id = %s WHERE id = %s",
+        (world.account, free),
+    )
+    assert "immutable column" in str(error)
 
 
 def test_two_accounts_of_one_provider_can_use_one_tool(world: World) -> None:
@@ -606,8 +621,19 @@ def test_a_mixed_project_can_lose_the_area_it_does_not_use(world: World) -> None
         Builder(connection, world.owner).project_area(world.project, personal)
     _stored(world, _bind(world))
     _stored(world, _project_credential(world))
+    another = _stored(world, lambda b: b.area())
+    count_of = "SELECT count(*) FROM project_areas WHERE area_id = '{}'"
     with connect(world.env) as connection:
-        run_sql(connection, "DELETE FROM project_areas WHERE area_id = %s", (personal,))
+        run_sql(
+            connection,
+            "UPDATE project_areas SET area_id = %s WHERE area_id = %s",
+            (another, personal),
+        )
+    assert scalar(world.env, count_of.format(personal)) == 0
+    assert scalar(world.env, count_of.format(another)) == 1
+    with connect(world.env) as connection:
+        run_sql(connection, "DELETE FROM project_areas WHERE area_id = %s", (another,))
+    assert scalar(world.env, count_of.format(another)) == 0
     error = error_of_sql(world.env, *_remove_area(world))
     assert IN_USE in str(error)
 

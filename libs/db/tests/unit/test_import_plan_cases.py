@@ -1138,7 +1138,7 @@ def _grants_and_locks(
     return grants, lock_targets(plan, snapshot, existing)
 
 
-def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
+def test_lock_targets_cover_every_kind_with_a_credential_grant(
     exported: Any, tmp_path: Path
 ) -> None:
     _full, signer, source, target = exported
@@ -1182,15 +1182,20 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
 
 
 class _RecordingConnection:
-    """Stands in for a connection and keeps the statements and ids it is given."""
+    """Stands in for a connection, keeps the locks and checks the order of their rows."""
 
     def __init__(self) -> None:
         self.locks: list[tuple[str, str, list[str]]] = []
 
     def execute(self, statement: Any, parameters: dict[str, list[str]]) -> None:
-        found = re.search(r"FROM (\w+) .* FOR ([A-Z ]+)$", str(statement))
+        found = re.search(r"FROM (\w+) .* ORDER BY (.+) FOR ([A-Z ]+)$", str(statement))
         assert found is not None, str(statement)
-        self.locks.append((found[1], found[2], parameters["ids"]))
+        order = {
+            "project_members": 'project_id COLLATE "C", user_id COLLATE "C"',
+            "project_areas": 'project_id COLLATE "C", area_id COLLATE "C"',
+        }.get(found[1], 'id COLLATE "C"')
+        assert found[2] == order, str(statement)
+        self.locks.append((found[1], found[3], parameters["ids"]))
 
 
 def test_an_apply_takes_its_row_locks_in_the_documented_order_and_once() -> None:
