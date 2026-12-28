@@ -385,6 +385,21 @@ def test_without_vikunja_the_set_holds_the_platform_only(case: _Case) -> None:
     assert _names(case.out) == _SEALED - {"vikunja.dump.age"}
 
 
+def test_a_smaller_set_replaces_a_larger_one_and_leaves_other_files(
+    case: _Case,
+) -> None:
+    for folder in (case.work, case.out):
+        folder.mkdir(mode=0o700)
+        (folder / "keep.txt").touch()
+    case.dump()
+    case.seal()
+    assert _names(case.out) == _SEALED | {"keep.txt"}
+    case.dump(vikunja_credentials=None)
+    case.seal()
+    assert _names(case.out) == _SEALED - {"vikunja.dump.age"} | {"keep.txt"}
+    assert _names(case.work) == {"keep.txt"}
+
+
 def test_the_commands_never_print_a_password(
     case: _Case, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -567,6 +582,14 @@ def test_the_migration_lock_ends_with_its_block(
 def test_the_client_notices_a_server_that_is_gone(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A limit of the database, which the session has to switch off.
+    with connect(case.superuser) as connection:
+        connection.execute(
+            sql.SQL("ALTER DATABASE {} SET transaction_timeout = '30s'").format(
+                sql.Identifier(case.environ["PGDATABASE"])
+            )
+        )
+    assert scalar(case.environ, "SHOW transaction_timeout") == "30s"
     real = backup_set.snapshot_digests
     options: dict[str, str] = {}
 
@@ -669,6 +692,25 @@ def test_databases_on_two_servers_are_refused(
     with pytest.raises(BackupSetError, match="not on the same server"):
         case.dump()
     assert _names(case.work) == set()
+
+
+def test_a_minor_update_between_the_dumps_is_not_a_second_server(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup_set._Dumper.dump
+    versions: dict[str, int] = {}
+
+    def dump(self: Any, source: Any) -> Any:
+        dumped = real(self, source)
+        version = dumped.server.version_num + len(versions)
+        versions[source.name] = version
+        server = dataclasses.replace(dumped.server, version_num=version)
+        return dataclasses.replace(dumped, server=server)
+
+    monkeypatch.setattr(backup_set._Dumper, "dump", dump)
+    facts = case.dump()
+    assert versions["vikunja"] == versions["platform"] + 1
+    assert facts.postgresql_version_num == versions["platform"]
 
 
 def test_both_databases_share_one_budget(
@@ -899,9 +941,11 @@ def test_a_stopped_command_deletes_the_plain_files(
 def test_a_failing_second_database_leaves_nothing(case: _Case) -> None:
     with connect(case.vikunja.owner) as connection:
         run_sql(connection, "DROP TABLE public.migration")
+    case.work.mkdir(mode=0o700)
+    (case.work / "keep.txt").touch()
     with pytest.raises(BackupPreflightError, match="the vikunja database"):
         case.dump()
-    assert _names(case.work) == set()
+    assert _names(case.work) == {"keep.txt"}
     with pytest.raises(BackupSetError, match="facts.json"):
         case.seal()
     assert _names(case.out) == set()
@@ -922,6 +966,15 @@ def test_a_database_without_a_finished_schema_is_refused(
     with connect(env) as connection:
         run_sql(connection, statement)
     message = f"the {database} database holds no finished schema"
+    with pytest.raises(BackupPreflightError, match=message):
+        case.dump()
+    assert _names(case.work) == set()
+
+
+def test_a_schema_that_this_image_does_not_know_is_refused(case: _Case) -> None:
+    with connect(case.environ) as connection:
+        run_sql(connection, "UPDATE public.alembic_version SET version_num = 'newer'")
+    message = "at newer, which this image does not know; run the backup from the image"
     with pytest.raises(BackupPreflightError, match=message):
         case.dump()
     assert _names(case.work) == set()
@@ -1854,10 +1907,13 @@ def test_a_failure_in_any_encryption_leaves_nothing(
         return real(plain, cipher, recipients)
 
     monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    dumped.out.mkdir(mode=0o700)
+    for folder in (dumped.work, dumped.out):
+        (folder / "keep.txt").touch()
     with pytest.raises(OSError, match="disk full"):
         dumped.seal(keep_plain=keep_plain)
-    assert _names(dumped.work) == set()
-    assert _names(dumped.out) == set()
+    assert _names(dumped.work) == {"keep.txt"}
+    assert _names(dumped.out) == {"keep.txt"}
 
 
 def test_a_failing_cleanup_does_not_hide_the_first_error(

@@ -84,8 +84,9 @@ _Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 class DatabaseFacts(DatabaseDigests):
     """One database at the moment of its snapshot.
 
-    ``revision`` is the schema head of the platform database, or Vikunja's newest
-    migration.
+    ``revision`` is the schema revision of the platform database, or Vikunja's newest
+    migration. ``database_bytes`` is not from the snapshot: it is the size of the whole
+    database, read just after the digests.
     """
 
     revision: str = Field(min_length=1)
@@ -377,6 +378,24 @@ class _Dumped:
     taken_at: datetime
 
 
+def _platform_revision(connection: Connection) -> str | None:
+    """The schema revision, which must be one of this image.
+
+    ``PLATFORM_RELEASE`` names the release of this image, and a restore needs a release
+    that knows the revision. An older revision is fine: that release migrates it.
+    """
+    revision = migrate.current_revision(connection)
+    if revision:
+        try:
+            migrate.require_known_revision(revision)
+        except migrate.SchemaAheadError:
+            raise BackupPreflightError(
+                f"the platform database is at {revision}, which this image does not "
+                "know; run the backup from the image of the deployed release"
+            ) from None
+    return revision
+
+
 def _vikunja_revision(connection: Connection) -> str | None:
     state = vikunja.read_state(connection)
     return state.head if state is not None else None
@@ -581,7 +600,7 @@ def dump_set(
             "platform",
             environ,
             "alembic_version",
-            migrate.current_revision,
+            _platform_revision,
             takes_migration_lock=True,
         )
     ]
@@ -603,10 +622,13 @@ def dump_set(
     )
     try:
         results = {source.name: dumper.dump(source) for source in sources}
-        servers = {dumped.server for dumped in results.values()}
-        if len(servers) != 1:
+        server = results["platform"].server
+        # The version may differ: the server can get a minor update between the dumps.
+        if any(
+            dumped.server.system_identifier != server.system_identifier
+            for dumped in results.values()
+        ):
             raise BackupSetError("the databases are not on the same server")
-        (server,) = servers
         facts = SetFacts(
             version=1,
             installation=installation,

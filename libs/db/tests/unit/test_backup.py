@@ -931,12 +931,13 @@ def test_a_client_without_zstd_falls_back_to_default_compression(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts: list[list[str]] = []
+    left_over = 16 * 1024**2  # far more than the dump of an almost empty database
 
     def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
         if "--compress=zstd:3" in argv:
             attempts.append(argv)
             # The second attempt must write over what the first one left.
-            Path(argv[-1].removeprefix("--file=")).write_bytes(b"x" * 1_000_000)
+            Path(argv[-1].removeprefix("--file=")).write_bytes(b"x" * left_over)
             return _completed(
                 argv,
                 returncode=1,
@@ -949,6 +950,7 @@ def test_a_client_without_zstd_falls_back_to_default_compression(
     _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
     assert len(attempts) == 1
     assert len(writer.puts) == 1
+    assert len(writer.puts[0].data) < left_over
     final = [a for a in spy.tool_calls("pg_dump") if a[1:2] != ["--version"]][-1]
     assert not any(arg.startswith("--compress") for arg in final)
     assert "--schema=public" in final

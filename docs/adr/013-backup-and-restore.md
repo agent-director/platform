@@ -64,7 +64,7 @@ A backup of files that the database refers to is copied before the database, so 
 - **Positive:** Losing the cluster or using a wrong decryption key leaves a good copy untouched. The code that checks a dump every day is the code that a real restore uses.
 - **Positive:** No schema change is needed.
 - **Negative:** Backups find loss, not corruption. A wrong value is backed up like a right one, and the way back is an older copy: half an hour, a day or a month before it.
-- **Negative:** The two databases are dumped seconds apart, so a task can be in one and not yet in the other. No foreign key joins them.
+- **Negative:** The two databases are dumped one after the other, for a large database minutes apart, so a task can be in one and not yet in the other. No foreign key joins them.
 - **Negative:** A deleted project, or a secret that ended up in a stored event, stays in backups for up to 12 months. A restore brings it back into the live database, so a purge has to be repeated.
 - **Negative:** Encryption with a public key proves nothing about the writer. Something in the cluster can upload a false backup. The locked older versions and the provider's own upload time are the protection.
 - **Negative:** If both private keys are lost, no backup can be opened.

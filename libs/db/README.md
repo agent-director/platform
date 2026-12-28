@@ -310,16 +310,26 @@ kubectl exec -n <ns> db-oneoff -- cat /work/bundle.tar.gz > bundle.tar.gz
 
 Add `--include-records --i-understand-records-contain-sensitive-data` to the export for a records bundle. To import into the same or another platform, copy `bundle.tar.gz` and a `trusted_keys` file (`authorized_keys` lines) into that platform's pod the same way, then run `director-db import --tar /work/bundle.tar.gz --trusted-keys /work/trusted_keys` for the dry run, and the same command with `--apply` (and `--allow-role-grants --role-grants-sha256 <hash>` when the dry run lists grants) to write. Both sides must run the same release. A records bundle can instead be read in the pod with `director-db import --offline` (no database).
 
-**Backup set.** Nothing makes one on a schedule yet. In the owner pod, set `PLATFORM_RELEASE` to the platform release and `DB_BACKUP_AGE_RECIPIENTS` to at least two recipients, and mount the Secret of Vikunja's owner (see the table) read-only at `/etc/vikunja`. If the task tracker has never run here, leave out the mount and use `--no-vikunja` in place of `--vikunja-credentials`. `/work` itself belongs to root and is refused, so name folders below it (see "Backup sets"):
+**Backup set.** Nothing makes one on a schedule yet. Create the owner pod with these additions:
+
+- `PLATFORM_RELEASE`: the release that is deployed now, which is the tag of its images. The pod must run the image of that same release;
+- `DB_BACKUP_AGE_RECIPIENTS`: at least two recipients;
+- the Secret of Vikunja's owner (see the table), mounted read-only at `/etc/vikunja`. If the task tracker has never run here, leave it out and use `--no-vikunja` in place of `--vikunja-credentials`;
+- for a large database, a higher number in `sleep`: the pod ends after that time (one hour), and a set that is still in it is lost.
+
+`/work` itself belongs to root and is refused, so name folders below it (see "Backup sets"):
 
 ```sh
 kubectl exec -it -n <ns> db-oneoff -- director-db backup dump --work /work/plain --installation NAME --vikunja-credentials /etc/vikunja
 kubectl exec -it -n <ns> db-oneoff -- director-db backup seal --work /work/plain --out /work/sealed
+kubectl exec -n <ns> db-oneoff -- sha256sum /work/sealed/upload.json
 ```
 
 With `-it`, Ctrl-C reaches the command in the pod. If the connection breaks, the command may go on there: delete the pod, and with it the plain files, before you try again.
 
-Copy all files of `/work/sealed` out of the pod. Then compare the output of `sha256sum *.age` (macOS: `shasum -a 256 *.age`) with the `sha256` values in `upload.json`, and copy a file again when it differs. Also run `kubectl exec -n <ns> db-oneoff -- sha256sum /work/sealed/upload.json`: your copy of `upload.json` must give the same value. Keep that value and the `prefix` of the set away from the set, for example with the backup key. `upload.json` holds the hashes of the other files, so this one value covers the whole set. Only then delete the pod, because it holds the only complete set until the copy is checked. The pod ends one hour after its start, and a set that is still in it is then lost: for a large database, raise the number in `sleep` before you create the pod. With custom role names, keep them with the set. A restore needs them, and the set does not record them.
+Copy all files of `/work/sealed` out of the pod. Your copy of `upload.json` must give the value of the last command, and `sha256sum *.age` (macOS: `shasum -a 256 *.age`) the `sha256` values in `upload.json`; copy a file again when it differs. Only then delete the pod: until then it holds the only complete set.
+
+Keep the value of `upload.json`, which covers the whole set, and the `prefix` away from the set, for example with the backup key. Keep custom role names with the set, which does not record them: a restore needs them.
 
 **Purge.** No operator entry point calls the purge functions today: they are granted to nobody but the owner, and the artifact reaper is the first intended caller. An owner can run one by hand, with the owner pod above and a caller-made audit id:
 
@@ -452,7 +462,7 @@ director-db backup seal --work DIR --out DIR [--keep-plain]
 | `--vikunja-credentials DIR` | Folder with the files `username` and `password` of Vikunja's owner, as its Secret is mounted. The database `--vikunja-database` (default `vikunja`) is on the same server; a set from two servers is refused |
 | `--no-vikunja` | Backs up the platform only. For an installation where the task tracker has never run: its database exists but is empty, and `dump` refuses it. If the tracker ran and was switched off, its database still holds data, so keep `--vikunja-credentials` |
 | `--installation NAME` | Names the installation in the set and in its upload prefix: 1 to 40 characters of `a-z`, `0-9` and `-` |
-| `PLATFORM_RELEASE` | The platform release, in the form of an image tag (`dump` only) |
+| `PLATFORM_RELEASE` | The release that is deployed when `dump` runs, in the form of an image tag (`dump` only). `dump` must run from the image of that release; it refuses a platform schema that its image does not know |
 | `DB_BACKUP_AGE_RECIPIENTS` | As for the pre-migration backup, but at least **two** different recipients: with a single one, a lost key makes every backup worthless (`seal` only) |
 | `DB_BACKUP_SCRATCH_LIMIT_BYTES` | Optional size limit of the folder that the command writes: both dumps for `dump`, the encrypted files for `seal`. Without it the free space is the limit |
 | `--lock-timeout` | Default 300. How long `dump` waits for a running migration, and for a table lock |
@@ -481,31 +491,33 @@ A finished set in the output folder is replaced only when `seal` has found usabl
 | `set.json.age` | Encrypted. Installation, the server's `system_identifier`, time, platform release, PostgreSQL version and, for each database, the schema head or Vikunja's newest migration, sizes, SHA-256 of the plain and the encrypted dump, the count and digest of every table, and the sequences |
 | `upload.json` | The only readable file: the object prefix `<installation>/<system_identifier>/<UTC time>-<8 hex>/`, the time, and the SHA-256 and MD5 of the other files in upload order, `set.json.age` last. A set without `set.json.age` is incomplete |
 
-`taken_at` in all JSON files is when the snapshot of the platform database was taken; Vikunja's follows seconds later. All three have `version: 1`, and `backup_set.parse_facts`, `parse_set` and `parse_upload` refuse an unknown field or version.
+`taken_at` in all JSON files is the clock of the pod just after the snapshot of the platform database. Vikunja is dumped after the platform, within the same time budget; the time of its snapshot is not recorded. All three have `version: 1`, and `backup_set.parse_facts`, `parse_set` and `parse_upload` refuse an unknown field or version.
 
 Other exit codes are those of "Migrations and the `director-db` CLI". An error that only `pg_dump` meets, such as a refused connection, exits `1`.
 
-**Restoring a set by hand.** Compare the SHA-256 of `upload.json` with the value that you kept away from the set, and stop if it differs. Without that value, the other comparisons show only that the files fit together and are undamaged, not who made them: anyone who knows the public recipients can make a set that decrypts. Then compare the `.age` files with `upload.json` as after the copy (see "Running commands in the cluster"), because nothing else holds the SHA-256 of `set.json.age`. Work in a new folder on your workstation that only you can read and that is neither synced nor backed up: `umask 077`, then `mkdir` it. Delete it when the restore is done, and also when you stop earlier, because it holds both databases in plain text. Decrypt each file into a file and never into a pipe: `age -d -i key.txt -o set.json set.json.age`, and the dumps in the same way. For each database, `set.json` holds `cipher_sha256` and `plain_sha256`: compare them with the dump before and after decryption, and stop if one differs.
+**Restoring a set by hand.** P3 to P6 are the steps of "Restore (the only rollback)", V3 to V6 those of [the chart README](../../charts/platform/README.md#restoring-the-task-tracker-database). Skip V if the set has no Vikunja dump. Everything written after `taken_at` is lost.
 
-The installation must run the platform release that `set.json` names, or a newer one. Deploy a new installation with the same `database.appUser`, `database.workerUser` and `database.probeUser` as the old one, because the dump grants rights to these roles by name and `pg_restore` stops at a role that is missing. Create again what [architecture.md](../../architecture.md#what-survives) lists as kept by the operator.
+1. **Check the set.** Stop if the SHA-256 of `upload.json` is not the value that you kept for this `prefix`. Without that value, the other checks show only that the files are undamaged and fit together: anyone who knows the public recipients can make a set that decrypts. Compare the `.age` files with `upload.json` as after the copy; only it holds the hash of `set.json.age`.
+2. **Decrypt** into a new folder on your workstation that only you can read (`umask 077`, then `mkdir`) and that is neither synced nor backed up. Delete it at the end, and also when you stop earlier: it holds both databases in plain text. Decrypt into files, never into a pipe: `age -d -i key.txt -o set.json set.json.age`, then the dumps. Stop if a dump differs from its `cipher_sha256` (before) or `plain_sha256` (after) in `set.json`.
+3. **Prepare the installation.** It must run the release that `set.json` names, or a newer one. The task tracker of that release must also know the schema of the dump: `VIKUNJA_MIGRATION_HEAD` in the release's `images/vikunja/Dockerfile` must not be lower than the `revision` of `vikunja` in `set.json`. If it is, take a newer release. Deploy a new one with what [architecture.md](../../architecture.md#what-survives) lists as kept by the operator, and with the old `database.appUser`, `database.workerUser` and `database.probeUser`: the dump grants rights to these roles, and `pg_restore` stops at a missing one.
+4. **Stop all writers:** P3 and V3.
+5. **Save what the old database still has,** if you can read it. Create `db-owner` with the settings of "Backup set", take a set and check your copy. Note the access that was taken away after `taken_at`, because it comes back: deactivated people, lowered roles, removed project members and identities, revoked credentials, tightened limits (tool bindings and their `access`, policies, risk profiles, ended graduations), and tracker accounts that you added yourself. Also list the purges, because what they removed comes back. Without the old database, use your own records.
 
-Then restore `platform.dump` as in "Restore (the only rollback)" from step 3 on, and `vikunja.dump` as in [the chart README](../../charts/platform/README.md#restoring-the-task-tracker-database) from step 3 on. Both guides call the local file `restore.dump`. In the first command of their step 5, read `platform.dump` or `vikunja.dump` instead: `... 'cat > /work/restore.dump' < platform.dump`. Everything written after `taken_at` is lost. If the old database can still be read, take a set of it before step 4 drops it.
+   ```sql
+   SELECT id, occurred_at, event_type, project_id, details->>'before' AS before, details->>'reason' AS reason
+   FROM audit_events WHERE event_type IN ('db.purge_project', 'db.purge_runs') ORDER BY occurred_at;
+   ```
 
-Access that was taken away after `taken_at` comes back: deactivated people, lowered roles, removed project members and identities, revoked credentials, and limits that were tightened (tool bindings and their `access`, policies, risk profiles, ended graduations). If the old database still exists, note these before step 4 drops it. Take the access away again with `psql` in the owner's pod, before you delete that pod in step 5 and scale up. In the task tracker this concerns only accounts that you added yourself: `vikunja-provision` resets the platform's accounts and their tokens before the server starts.
+6. **Restore:** P4, P5, V4, V5. **P4 and V4 delete the old databases.** In the first command of P5 and V5, read `< platform.dump` or `< vikunja.dump`; leave out the last one, which deletes the pod.
+7. **Take the access away again** with `psql` in the owner's pods, `db-owner` and `db-vikunja`. `vikunja-provision` resets the platform's own tracker accounts and tokens.
+8. **Repeat the purges** in `db-owner`, as under "Purge" above. Run the query of step 5 on the restored database, and repeat every purge whose `id` is missing there. Do not compare times: a purge that was running at `taken_at` has an earlier time and is still missing. Archive a project first; `project not found` means that nothing came back. The purge of runs skips a run that had not ended at `taken_at`, without counting it: first give it a final `status` and an `ended_at` before the cutoff.
 
-Projects and runs that were purged after `taken_at` come back as well, and with them what they were purged for. If the old database still exists, read its purge rows before step 4; otherwise use a record of your own:
+   ```sql
+   UPDATE projects SET state = 'archived', archived_at = now() WHERE id = '<project id>' AND state <> 'archived';
+   SELECT agent_director_purge_runs_before('<project id>', '<before>', '<reason>', '<audit id>');
+   ```
 
-```sql
-SELECT event_type, project_id, details->>'before', details->>'reason' FROM audit_events
-WHERE event_type IN ('db.purge_project', 'db.purge_runs') ORDER BY occurred_at;
-```
-
-Repeat the purges in the owner's pod, also before you delete it in step 5. A project must be archived first; then purge it as under "Purge" in "Running commands in the cluster". The purge of runs keeps a run that had not ended at `taken_at`, without counting it: give such a run a final `status` and an `ended_at` before the cutoff first.
-
-```sql
-UPDATE projects SET state = 'archived', archived_at = now() WHERE id = '<project id>' AND state <> 'archived';
-SELECT agent_director_purge_runs_before('<project id>', '<before>', '<reason>', '<audit id>');
-```
+9. **Start:** delete the pods, then V6 and P6.
 
 ## Identity schema
 

@@ -529,7 +529,9 @@ def _add_backup_parser(
     dump.set_defaults(handler=_cmd_backup_dump, action="backup dump")
 
     seal = backup_commands.add_parser(
-        "seal", help="encrypt the dumped files and delete them; needs no database"
+        "seal",
+        help="encrypt the dumped files and, without --keep-plain, delete them; "
+        "needs no database",
     )
     seal.add_argument(
         "--work",
