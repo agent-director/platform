@@ -1,4 +1,4 @@
-"""Enumerations used by the toolkit definition schemas."""
+"""Enumerations used by the toolkit definition schemas and the repository scan."""
 
 from enum import StrEnum
 
@@ -51,3 +51,18 @@ class WorkflowNodeKind(StrEnum):
 
     block = "block"
     workflow = "workflow"
+
+
+class RepoSurface(StrEnum):
+    """A kind of file or dependency in a repository that bears on its risk."""
+
+    auth = "auth"
+    payment = "payment"
+    personal_data = "personal_data"
+    crypto_or_secrets = "crypto_or_secrets"
+    public_ingress = "public_ingress"
+    public_api_schema = "public_api_schema"
+    db_migration = "db_migration"
+    iac = "iac"
+    ci_workflow = "ci_workflow"
+    container_image = "container_image"

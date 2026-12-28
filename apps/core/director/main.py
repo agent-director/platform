@@ -1,9 +1,11 @@
 import argparse
 import importlib.metadata
+import json
 import os
 import re
 import shutil
 import sys
+from pathlib import Path
 
 from contracts.remotes import RemoteAddressError, parse_remote
 from git_remote import (
@@ -14,6 +16,7 @@ from git_remote import (
     resolve_public,
     run_git,
 )
+from repo_scan import BareRepoTree, DirectoryTree, TreeError, scan
 
 DB_COMMAND = "director-db"
 DB_MISSING_MESSAGE = (
@@ -72,6 +75,46 @@ def default_branch(pinned: PinnedRemote) -> str | None:
     return match[1] if match else None
 
 
+def scan_repository(path: Path, commit: str | None) -> int:
+    """Print the facts and the lowest tier of a local repository as JSON."""
+    try:
+        tree = open_tree(path, commit)
+        result = scan(tree)
+    except TreeError as error:
+        print(f"cannot scan: {error}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "commit": tree.commit if isinstance(tree, BareRepoTree) else None,
+                "facts": result.facts,
+                "floor_tier": result.floor_tier,
+                "rules_version": result.rules_version,
+                "incomplete": result.incomplete,
+                "gaps": result.gaps,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def open_tree(path: Path, commit: str | None) -> BareRepoTree | DirectoryTree:
+    """Choose how to read ``path``: at a commit, or as it is on disk."""
+    git_dir = path / ".git"
+    if os.path.lexists(git_dir):
+        return DirectoryTree(path) if commit is None else BareRepoTree(git_dir, commit)
+    if commit is not None:
+        return BareRepoTree(path, commit)
+    # HEAD can be a link to a branch that is packed, so that it leads nowhere on disk.
+    if os.path.lexists(path / "HEAD") and os.path.isdir(path / "objects"):
+        # Any folder can hold these names, next to files that a commit does not show.
+        raise TreeError(
+            "this looks like a bare repository; to read it as one, add --commit HEAD"
+        )
+    return DirectoryTree(path)
+
+
 def main(args: list[str] | None = None) -> None:
     arguments = sys.argv[1:] if args is None else args
     if arguments[:1] == ["db"]:
@@ -106,10 +149,24 @@ def main(args: list[str] | None = None) -> None:
         help="Also connect over https and print the default branch",
     )
 
+    scan_parser = repo_commands.add_parser(
+        "scan", help="Infer the lowest risk tier of a local repository from its files"
+    )
+    scan_parser.add_argument(
+        "path", type=Path, help="A checkout, a bare repository or another directory"
+    )
+    scan_parser.add_argument(
+        "--commit",
+        metavar="REV",
+        help="Read this commit instead of the files on disk; required for a bare repository",
+    )
+
     parsed_args = parser.parse_args(arguments)
 
     if parsed_args.command == "run":
         print(f"Running workflow: {parsed_args.workflow_name}")
+    elif parsed_args.command == "repo" and parsed_args.repo_command == "scan":
+        sys.exit(scan_repository(parsed_args.path, parsed_args.commit))
     elif parsed_args.command == "repo":
         sys.exit(check_repository(parsed_args.address, connect=parsed_args.connect))
     else:
