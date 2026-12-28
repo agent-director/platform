@@ -375,6 +375,25 @@ def test_a_restored_set_holds_what_it_describes_despite_later_writes(
     assert restored.tables["written"].rows == 1
 
 
+def test_a_migration_of_vikunja_during_its_dump_is_not_in_the_facts(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup.dump_database
+    late = "INSERT INTO public.migration (id) VALUES ('20270101000000')"
+
+    def dump(pg_dump: str, target: Path, *args: Any, **options: Any) -> None:
+        if target.name == "vikunja.dump":
+            with connect(case.vikunja.owner) as connection:
+                run_sql(connection, late)
+        real(pg_dump, target, *args, **options)
+
+    monkeypatch.setattr(backup, "dump_database", dump)
+    facts = case.dump()
+    newest = scalar(case.vikunja.owner, "SELECT max(id) FROM public.migration")
+    assert newest == "20270101000000"
+    assert facts.databases["vikunja"].revision == _HEAD
+
+
 def test_without_vikunja_the_set_holds_the_platform_only(case: _Case) -> None:
     facts = case.dump(vikunja_credentials=None)
     assert set(facts.databases) == {"platform"}
@@ -1053,10 +1072,15 @@ def test_a_vikunja_login_without_rights_exits_1_and_leaves_nothing(
 
 
 @pytest.mark.parametrize("tool", ["pg_dump", "pg_restore"])
-def test_a_missing_tool_leaves_nothing(
+def test_a_missing_tool_is_noticed_before_any_connection(
     case: _Case, monkeypatch: pytest.MonkeyPatch, tool: str
 ) -> None:
     real = backup.resolve_tool
+
+    def connect_anyway(_environ: Mapping[str, str]) -> None:
+        raise AssertionError("connected without the tool")
+
+    monkeypatch.setattr(backup_set, "_create_engine", connect_anyway)
 
     def resolve(name: str, path: str | None) -> str:
         return real(name, "/nowhere" if name == tool else path)
@@ -1247,8 +1271,26 @@ def test_facts_that_cannot_be_written_leave_nothing(
     assert _names(dumped.work) == set()
 
 
+@pytest.mark.parametrize(
+    ("content", "value"),
+    [
+        (b"pw", "pw"),
+        (b"pw\n", "pw"),
+        (b" pw \n", " pw "),
+        (b"x" * 1024, "x" * 1024),
+    ],
+)
+def test_a_credential_loses_one_line_end_and_nothing_else(
+    tmp_path: Path, content: bytes, value: str
+) -> None:
+    (tmp_path / "password").write_bytes(content)
+    assert backup_set._credential(tmp_path, "password") == value
+
+
 @pytest.mark.parametrize("file", ["username", "password"])
-@pytest.mark.parametrize("content", [None, b"", b"two\nlines", b"\xff", b"x" * 1025])
+@pytest.mark.parametrize(
+    "content", [None, b"", b"two\nlines", b"pw\n\n", b"\xff", b"x" * 1025]
+)
 def test_an_unusable_credential_file_is_named_and_not_shown(
     tmp_path: Path, file: str, content: bytes | None
 ) -> None:

@@ -45,6 +45,7 @@ from agent_director_db.backup_types import (
     DumpBlockedError,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
+from agent_director_db.locks import SERVER_KEEPALIVES
 from agent_director_db.termination import (
     hold_signals,
     let_signals_in,
@@ -554,6 +555,10 @@ def dump_database(
             f"--snapshot={snapshot}",
             f"--lock-wait-timeout={SNAPSHOT_LOCK_WAIT_MS}",
         ]
+        # Its table locks must not outlive a lost node by hours either.
+        probes = [f"-c {name}={value}" for name, value in SERVER_KEEPALIVES.items()]
+        options = " ".join([environ.get("PGOPTIONS", ""), *probes])
+        environ = {**environ, "PGOPTIONS": options}
     file_arg = f"--file={target}"
     result = _run_tool(
         [pg_dump, *args, *ZSTD_ARGS, file_arg], "pg_dump", environ, budget

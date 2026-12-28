@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from _backup_support import (
     AGE_HEADER,
@@ -60,6 +61,7 @@ from agent_director_db.backup_types import (
     DumpBlockedError,
     LazyBackupHook,
 )
+from agent_director_db.locks import SERVER_KEEPALIVES
 
 _BACKUP_VARIABLES = (
     "DB_BACKUP_S3_ENDPOINT",
@@ -882,6 +884,40 @@ def test_only_a_dump_of_a_snapshot_can_be_blocked_by_a_waiting_session(
     assert "--snapshot=00000003-1" in with_snapshot
     assert "--lock-wait-timeout=10000" in with_snapshot
     assert not any(a.startswith(("--snapshot", "--lock-wait")) for a in without)
+
+
+def test_the_server_probes_a_pg_dump_that_reads_a_snapshot(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        failed = "--compress=zstd:3" in argv
+        return _completed(argv, returncode=int(failed), stderr="no zstd")
+
+    spy = _spy(monkeypatch, override=no_zstd)
+    environ["PGOPTIONS"] = "-c work_mem=5MB"
+    target, budget = tmp_path / "platform.dump", backup.Budget(60)
+    backup.dump_database("/bin/pg_dump", target, environ, budget)
+    backup.dump_database("/bin/pg_dump", target, environ, budget, snapshot="00000003-1")
+    plain, plain_again, first, second = (
+        options["env"]["PGOPTIONS"] for _, options in spy.calls
+    )
+    assert plain == plain_again == "-c work_mem=5MB"
+    assert first == second
+    expected = {"work_mem": "5MB", **SERVER_KEEPALIVES}
+    with psycopg.connect(
+        host=environ["PGHOST"],
+        port=int(environ["PGPORT"]),
+        dbname=environ["PGDATABASE"],
+        user=environ["PGUSER"],
+        sslmode="disable",
+        options=first,
+    ) as connection:
+        found = {}
+        for name in expected:
+            row = connection.execute("SELECT current_setting(%s)", (name,)).fetchone()
+            assert row is not None
+            found[name] = row[0]
+    assert found == expected
 
 
 def test_a_tool_sees_no_other_variable_of_this_process(

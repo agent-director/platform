@@ -460,6 +460,10 @@ class _Dumper:
         self._budget: backup.Budget | None = None
 
     def dump(self, source: _Source) -> _Dumped:
+        # Both first of all, so that a missing one costs no dump and holds no lock.
+        path = source.environ.get("PATH")
+        pg_dump = backup.resolve_tool("pg_dump", path)
+        pg_restore = backup.resolve_tool("pg_restore", path)
         engine = _create_engine(source.environ)
         try:
             with engine.connect() as raw:
@@ -475,12 +479,12 @@ class _Dumper:
                         # Not earlier, so that waiting for a migration does not count.
                         self._budget = backup.Budget(self._dump_timeout_s)
                     budget = self._budget
-                    dumped = self._dump_locked(source, connection, budget)
+                    dumped = self._dump_locked(source, connection, pg_dump, budget)
         finally:
             engine.dispose()
         # Not earlier, so that a waiting migration can go on.
         backup.verify_archive(
-            backup.resolve_tool("pg_restore", source.environ.get("PATH")),
+            pg_restore,
             self._work / _dump_name(source.name),
             source.version_table,
             source.environ,
@@ -489,9 +493,12 @@ class _Dumper:
         return dumped
 
     def _dump_locked(
-        self, source: _Source, connection: Connection, budget: backup.Budget
+        self,
+        source: _Source,
+        connection: Connection,
+        pg_dump: str,
+        budget: backup.Budget,
     ) -> _Dumped:
-        pg_dump = backup.resolve_tool("pg_dump", source.environ.get("PATH"))
         client = backup.client_major(pg_dump, source.environ, budget)
         target = self._work / _dump_name(source.name)
         taken_at: datetime | None = None

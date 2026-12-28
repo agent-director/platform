@@ -38,8 +38,9 @@ SERVER_KEEPALIVES: Final = {
 
 A node that loses power or its network sends nothing, and the operating system's
 default lets the server keep the session, and the lock, for about two hours. With
-these the server ends it after about 80 seconds. A Unix-socket connection ignores
-them."""
+these the server ends it after about 80 seconds, unless it was sending data: then
+the operating system decides, usually after about 15 minutes. A Unix-socket connection
+ignores them."""
 
 _LOCK_STATES: Final = frozenset({"55P03", "40P01"})
 _TRANSIENT_CLASSES: Final = frozenset({"08", "40", "53", "57", "58"})
