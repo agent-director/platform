@@ -1,6 +1,7 @@
 """Backup sets: what is dumped, sealed, described, refused, and left on disk."""
 
 import base64
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -181,6 +182,10 @@ def _contents(directory: Path) -> dict[str, bytes]:
 
 def _names(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir()} if directory.exists() else set()
+
+
+def _ignore_mode(path: Path, mode: int) -> None:
+    """Stand in for ``chmod`` on a mount that keeps no permissions."""
 
 
 @pytest.fixture(autouse=True)
@@ -1534,6 +1539,7 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
     [
         ("dump", "--work", "another user"),
         ("dump", "--work", "a link"),
+        ("dump", "--work", "its mode cannot be changed"),
         ("seal", "--work", "another user"),
         ("seal", "--work", "a link"),
         ("seal", "--out", "another user"),
@@ -1562,6 +1568,8 @@ def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
             require(path)
 
         monkeypatch.setattr(backup_set, "_require_own_directory", refuse)
+    elif why == "its mode cannot be changed":
+        monkeypatch.setattr(Path, "chmod", _ignore_mode)
     else:
         folders["--work"] = real / "work"
     real.mkdir()
@@ -1607,6 +1615,24 @@ def test_a_folder_of_another_user_is_refused_with_the_cure(
     monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
     with pytest.raises(BackupSetError, match="such as one below it"):
         backup_set._private_directory(tmp_path)
+
+
+@pytest.mark.parametrize("mode", [0o710, 0o701, 0o2700])
+def test_a_mount_that_ignores_modes_must_not_hold_plain_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    folder = tmp_path / "work"
+    folder.mkdir()
+    folder.chmod(mode)
+    monkeypatch.setattr(Path, "chmod", _ignore_mode)
+    backup_set._private_directory(folder)
+    refused = (
+        pytest.raises(BackupSetError, match="cannot be made private")
+        if mode & 0o077
+        else contextlib.nullcontext()
+    )
+    with refused:
+        backup_set._private_directory(folder, for_plain_data=True)
 
 
 # --- one run at a time ---------------------------------------------------------------
@@ -2012,9 +2038,10 @@ def test_the_readable_file_of_an_earlier_set_goes_first(
     assert set(removed[:4]) == _SEALED
 
 
+@pytest.mark.parametrize("stderr", ["a broken pipe", "closed"])
 @pytest.mark.parametrize("code", [0, 1, 2])
 def test_a_log_that_cannot_be_written_does_not_change_the_exit_code(
-    dumped: _Case, code: int
+    dumped: _Case, code: int, stderr: str
 ) -> None:
     if code == 1:
         (dumped.work / "facts.json").unlink()
@@ -2023,9 +2050,12 @@ def test_a_log_that_cannot_be_written_does_not_change_the_exit_code(
     folders = ["--work", str(dumped.work), "--out", str(dumped.out)]
     if code == 2:
         folders = folders[:2]
+    seal = [sys.executable, "-m", "agent_director_db.cli", "backup", "seal"]
+    if stderr == "closed":
+        seal = ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh", *seal]
     try:
         ended = subprocess.run(
-            [sys.executable, "-m", "agent_director_db.cli", "backup", "seal", *folders],
+            [*seal, *folders],
             env=dumped.sealing(),
             stderr=writer,
             timeout=60,
@@ -2354,6 +2384,9 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
         (("databases", "other"), described["databases"]["platform"]),
         (("version",), 2),
         (("installation",), "No Good"),
+        (("platform_release",), "No Good"),
+        (("databases", "platform", "tables", "secret_table", "rows"), -1),
+        (("databases", "platform", "tables", "secret_table", "digest"), "x"),
         (("postgresql_version_num",), "180007"),
         (("databases", "platform", "plain_sha256"), "A" * 64),
         (("databases", "platform", "cipher_sha256"), "a" * 63),

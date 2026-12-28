@@ -225,14 +225,23 @@ def _require_apart(work: Path, out: Path) -> None:
         raise BackupSetError("the output folder must not hold the work folder")
 
 
-def _private_directory(path: Path) -> None:
-    """Create ``path`` with mode ``0700``, or make an own directory private."""
+def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
+    """Create ``path`` with mode ``0700``, or make an own directory private.
+
+    Some mounts accept a change of the mode and ignore it. With
+    ``for_plain_data`` a directory that stays open to others is refused.
+    """
     try:
         with contextlib.suppress(FileExistsError):
             path.mkdir(mode=0o700)
         _require_own_directory(path)
         if stat.S_IMODE(path.lstat().st_mode) != 0o700:
             path.chmod(0o700)
+        if for_plain_data and path.lstat().st_mode & 0o077:
+            raise BackupSetError(
+                f"{path} cannot be made private; use a folder on a file system "
+                "that keeps permissions"
+            )
     except OSError as exc:
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
 
@@ -467,7 +476,6 @@ class _Dumper:
         clock: Callable[[], datetime],
     ) -> None:
         self._folder = folder
-        self._work = folder.path
         self._lock_timeout_s = lock_timeout_s
         self._dump_timeout_s = dump_timeout_s
         self._clock = clock
@@ -500,7 +508,7 @@ class _Dumper:
         # Not earlier, so that a waiting migration can go on.
         backup.verify_archive(
             pg_restore,
-            self._work / _dump_name(source.name),
+            self._folder.path / _dump_name(source.name),
             source.version_table,
             source.environ,
             budget,
@@ -515,7 +523,7 @@ class _Dumper:
         budget: backup.Budget,
     ) -> _Dumped:
         client = backup.client_major(pg_dump, source.environ, budget)
-        target = self._work / _dump_name(source.name)
+        target = self._folder.path / _dump_name(source.name)
         taken_at: datetime | None = None
         revision: str | None = None
 
@@ -532,7 +540,7 @@ class _Dumper:
                 connection,
                 client,
                 source.environ,
-                self._work,
+                self._folder.path,
                 used_bytes=self._used_bytes,
                 space_hint=_SPACE_HINT,
             )
@@ -602,7 +610,7 @@ def dump_set(
     ``folder.discard`` when a signal ends this function.
     """
     work = folder.path
-    _private_directory(work)
+    _private_directory(work, for_plain_data=True)
     folder.hold(_PLAIN_FILES)
     # First of all: a run that was killed leaves its plain files behind, and they
     # must not stay when this run is refused.
