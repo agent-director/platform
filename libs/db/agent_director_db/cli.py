@@ -485,7 +485,7 @@ def _add_backup_parser(
         type=_parse_folder,
         required=True,
         metavar="DIR",
-        help="private folder for the plain dumps; created with mode 0700",
+        help="private folder for the plain dumps; created with, or set to, mode 0700",
     )
     dump.add_argument(
         "--installation",
@@ -545,8 +545,8 @@ def _add_backup_parser(
         type=_parse_folder,
         required=True,
         metavar="DIR",
-        help="private folder for the encrypted files and upload.json; created with "
-        "mode 0700",
+        help="private folder for the encrypted files and upload.json; created "
+        "with, or set to, mode 0700",
     )
     seal.add_argument(
         "--keep-plain",

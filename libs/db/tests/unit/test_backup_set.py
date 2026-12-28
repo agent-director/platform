@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import types
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
@@ -591,9 +592,11 @@ def test_the_client_notices_a_server_that_is_gone(
         )
     assert scalar(case.environ, "SHOW transaction_timeout") == "30s"
     real = backup_set.snapshot_digests
-    options: dict[str, str] = {}
+    sessions: list[dict[str, str]] = []
 
     def snapshot(connection: Any, **arguments: Any) -> digests.DatabaseDigests:
+        options: dict[str, str] = {}
+        sessions.append(options)
         raw = connection.connection.driver_connection
         options.update(raw.info.get_parameters())
         for name in (
@@ -605,14 +608,19 @@ def test_the_client_notices_a_server_that_is_gone(
         return real(connection, **arguments)
 
     monkeypatch.setattr(backup_set, "snapshot_digests", snapshot)
-    case.dump(vikunja_credentials=None)
-    assert options["keepalives_idle"] == "30"
-    assert options["keepalives_interval"] == "10"
-    assert options["keepalives_count"] == "5"
-    assert options["tcp_user_timeout"] == "80000"
-    assert options["idle_session_timeout"] == "1min"
-    assert options["idle_in_transaction_session_timeout"] == "1min"
-    assert options["transaction_timeout"] == "0"
+    case.dump()
+    assert [options["dbname"] for options in sessions] == [
+        case.environ["PGDATABASE"],
+        case.vikunja.database,
+    ]
+    for options in sessions:
+        assert options["keepalives_idle"] == "30"
+        assert options["keepalives_interval"] == "10"
+        assert options["keepalives_count"] == "5"
+        assert options["tcp_user_timeout"] == "80000"
+        assert options["idle_session_timeout"] == "1min"
+        assert options["idle_in_transaction_session_timeout"] == "1min"
+        assert options["transaction_timeout"] == "0"
 
 
 @pytest.mark.parametrize(
@@ -868,8 +876,10 @@ def test_a_signal_during_a_query_exits_143(
         return digests.TableDigest(rows=0, digest="0")
 
     monkeypatch.setattr(digests, "_table_digest", slow)
+    started = time.monotonic()
     with pytest.raises(SystemExit) as caught:
         case.dump_command(monkeypatch)
+    assert time.monotonic() - started < 25  # it did not wait for the query
     assert caught.value.code == 143
     assert went_on == []
     assert _names(case.work) == set()
@@ -969,6 +979,18 @@ def test_a_database_without_a_finished_schema_is_refused(
     with pytest.raises(BackupPreflightError, match=message):
         case.dump()
     assert _names(case.work) == set()
+
+
+def test_an_older_schema_that_this_image_knows_is_backed_up(
+    case: _Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    write_test_revision(versions, "0002_newer", packaged_head())
+    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(versions)])
+    assert migrate.schema_head() == "0002_newer"
+    facts = case.dump(vikunja_credentials=None)
+    assert facts.databases["platform"].revision == packaged_head()
 
 
 def test_a_schema_that_this_image_does_not_know_is_refused(case: _Case) -> None:
@@ -1865,6 +1887,13 @@ def test_the_readable_file_of_an_earlier_set_goes_first(
     dumped.seal()
     assert removed[0] == "upload.json"
     assert set(removed[:4]) == _SEALED
+
+
+def test_an_open_output_folder_becomes_private(dumped: _Case) -> None:
+    dumped.out.mkdir()
+    dumped.out.chmod(0o755)
+    dumped.seal()
+    assert stat.S_IMODE(dumped.out.stat().st_mode) == 0o700
 
 
 def test_keep_plain_leaves_the_dumps_and_the_facts_only(dumped: _Case) -> None:
