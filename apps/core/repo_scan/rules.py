@@ -270,12 +270,12 @@ def _declared(document: object) -> Iterator[str]:
             yield from _strings(value)
             if isinstance(value, dict):
                 for name, wanted in value.items():
-                    # Above a list stands the name of a group, which can be empty or
-                    # include others. Poetry writes a list of tables for one
-                    # package with several versions.
-                    if not isinstance(wanted, list) or any(
-                        isinstance(item, dict) and "include-group" not in item
-                        for item in wanted
+                    # In "dependency-groups", and above a list, stands the name of a
+                    # group. But Poetry writes a list of tables for one package with
+                    # several versions.
+                    if not key.lower().endswith("groups") and (
+                        not isinstance(wanted, list)
+                        or any(isinstance(item, dict) for item in wanted)
                     ):
                         yield name
                     # Cargo and npm can give a package another name.
@@ -313,15 +313,25 @@ def _from_requirements(text: str) -> Iterator[str]:
 
 
 def _from_go_mod(text: str) -> Iterator[str]:
+    """Read the modules that are required, not those excluded or replaced."""
+    block = ""
     for line in text.splitlines():
-        if "// indirect" in line:
-            # Needed by a dependency, not by this repository.
-            continue
-        words = line.split()
-        if words[:1] == ["require"]:
-            del words[0]
-        if len(words) > 1 and words[1].startswith("v"):
-            yield words[0].strip('"`')
+        code, _, comment = line.partition("//")
+        words = code.replace("(", " ( ").replace(")", " ) ").split()
+        if words[:1] == [")"]:
+            block = ""
+        elif words[1:2] == ["("]:
+            block = words[0]
+        else:
+            if block:
+                words.insert(0, block)
+            # An indirect one is needed by a dependency, not by this repository.
+            if (
+                words[:1] == ["require"]
+                and len(words) > 2
+                and not comment.lstrip().startswith("indirect")
+            ):
+                yield words[1].strip('"`')
 
 
 _MANIFESTS = {
@@ -410,7 +420,9 @@ def scan(tree: FileTree) -> ScanResult:
                 gaps.add(ScanGap.TOO_MUCH_CONTENT)
                 break
             allowed = (
-                MAX_LOCK_FILE_BYTES if _LOCK_FILE.match(entry.path) else MAX_FILE_BYTES
+                MAX_LOCK_FILE_BYTES
+                if _LOCK_FILE.match(entry.path.lower())
+                else MAX_FILE_BYTES
             )
             limit = min(allowed, left)
             try:

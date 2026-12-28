@@ -224,6 +224,11 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         (".env.sample", ""),
         (".envrc", ""),
         ("go.mod", "require (\n\tgolang.org/x/crypto v0.1.0 // indirect\n)"),
+        ("go.mod", "require golang.org/x/crypto v0.1.0 // indirect; pinned"),
+        ("go.mod", "require (\n//golang.org/x/crypto v0.1.0\n)"),
+        ("go.mod", "exclude golang.org/x/crypto v0.1.0"),
+        ("go.mod", "exclude (\n\tgolang.org/x/crypto v0.1.0\n)"),
+        ("go.mod", "replace (\ngolang.org/x/crypto v0.2.0 => example.test/a v0.3.0\n)"),
         ("requirements.txt", "paddlepaddle==2.6\npaddleocr"),
         ("README.md", "kind: Ingress, ssn, stripe"),
         ("src/a.py", 'ssn = "stripe"'),
@@ -242,6 +247,8 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("sub/.github/workflows/ci.yml", ""),
         ("sub/.gitlab-ci.yml", ""),
         (".GitHub/Workflows/ci.yml", ""),
+        (".github/workflows/README.md", ""),
+        (".tekton/notes.txt", ""),
         ("JENKINSFILE", ""),
         ("migrations", ""),
         ("package.json", '{"name": "stripe-fan", "description": "passport"}'),
@@ -252,6 +259,10 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         (
             "pyproject.toml",
             '[dependency-groups]\nt = ["pytest"]\nstripe = [{include-group = "t"}]',
+        ),
+        (
+            "pyproject.toml",
+            '[tool.uv.dependency-groups]\nstripe = {requires-python = ">=3.12"}',
         ),
     ],
 )
@@ -303,6 +314,12 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
         ("package.json", '{"dependencies": {"p": "npm:passport@1"}}', "auth"),
         ("package.json", '\ufeff{"dependencies": {"passport": "1"}}', "auth"),
         ("go.mod", "require (\n\tgolang.org/x/oauth2 v0.1.0\n)", "auth"),
+        ("go.mod", "require(\ngolang.org/x/oauth2 v0.1.0 // pinned\n)", "auth"),
+        (
+            "go.mod",
+            "exclude (\na.test/b v0.1.0\n)\nrequire golang.org/x/oauth2 v0.1.0",
+            "auth",
+        ),
         ("go.mod", "require github.com/golang-jwt/jwt/v5 v5.0.0", "auth"),
         ("go.mod", "require github.com/stripe/stripe-go/v80 v80.0.0", "payment"),
         ("go.mod", 'require "golang.org/x/oauth2" v0.1.0', "auth"),
@@ -384,12 +401,16 @@ def test_ci_maturity() -> None:
     ci = {
         name: scan(FakeTree({name: content})).facts["ci_maturity"]
         for name, content in {
-            "README.md": "trivy",
+            "deploy/values.yaml": "scanner: trivy",
             workflow: "run: make test # we don't run 'trivy' yet",
             "Jenkinsfile": "sh 'trivy fs .'",
         }.items()
     }
-    assert ci == {"README.md": "none", workflow: "basic", "Jenkinsfile": "gated"}
+    assert ci == {
+        "deploy/values.yaml": "none",
+        workflow: "basic",
+        "Jenkinsfile": "gated",
+    }
     both = {workflow: "uses: github/codeql-action", ".gitlab-ci.yml": "make"}
     assert scan(FakeTree(both)).facts["ci_maturity"] == "gated"
 
@@ -463,6 +484,9 @@ def test_an_empty_tree_has_every_fact() -> None:
 
 def test_invalid_text_does_not_hide_what_follows() -> None:
     assert surfaces({"a.yaml": b"\xff\x00\xc3\nkind: Ingress"}) == ["public_ingress"]
+    # Cut off in the middle of a character.
+    cut = codecs.BOM_UTF16_LE + "kind: Ingress\n".encode("utf-16-le") + b"a"
+    assert surfaces({"a.yaml": cut}) == ["public_ingress"]
 
 
 @pytest.mark.parametrize(
@@ -603,7 +627,9 @@ def test_a_large_file_that_no_rule_reads_does_not_matter() -> None:
     assert files.read == []
 
 
-@pytest.mark.parametrize("path", ["pnpm-lock.yaml", "web/pnpm-lock.yaml"])
+@pytest.mark.parametrize(
+    "path", ["pnpm-lock.yaml", "web/pnpm-lock.yaml", "PNPM-Lock.yaml"]
+)
 def test_a_lock_file_may_be_larger_and_is_read_to_its_end(path: str) -> None:
     def lock(size: int, end: bytes = b"") -> FakeTree:
         start = b"lockfileVersion: '9.0'\n"
@@ -744,6 +770,7 @@ MIXED: dict[str, str | bytes] = {
 
 def test_every_way_to_read_a_repository_finds_the_same(tmp_path: Path) -> None:
     root = write(tmp_path / "r", MIXED)
+    (root / "k8s/a.yaml").chmod(0o755)
     walked = scan(DirectoryTree(root))
     head = commit(root)
     checkout = scan(DirectoryTree(root))
@@ -771,6 +798,13 @@ def test_a_large_file_ends_in_the_same_result(tmp_path: Path) -> None:
     assert walked == scan(DirectoryTree(root)) == scan(BareRepoTree(root / ".git"))
     assert_incomplete(walked, ScanGap.FILE_TOO_LARGE)
     assert "personal_data" in walked.facts["detected_surfaces"]
+
+
+def test_a_file_of_the_largest_size_is_read_whole(tmp_path: Path) -> None:
+    root = write(tmp_path / "r", {"a.yaml": " " * rules.MAX_FILE_BYTES})
+    assert scan(DirectoryTree(root)).gaps == ()
+    commit(root)
+    assert scan(BareRepoTree(root / ".git")).gaps == ()
 
 
 def test_a_sha256_repository_works(tmp_path: Path) -> None:
@@ -805,8 +839,9 @@ def test_installed_packages_do_not_count_without_git(tmp_path: Path) -> None:
     root = write(
         tmp_path,
         {
-            **{f"{name}/fly.toml": "" for name in tree.SKIPPED_DIRECTORIES - {".git"}},
+            **{f"a/{name}/fly.toml": "" for name in tree.SKIPPED_DIRECTORIES},
             "sub/Node_Modules/fly.toml": "",
+            "sub/.git/fly.toml": "",
         },
     )
     assert scan(DirectoryTree(root)).facts["detected_surfaces"] == []

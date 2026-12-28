@@ -320,9 +320,10 @@ def test_cli_repo_scan_does_not_guess_what_a_folder_is(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     """An unpacked archive can hold a small bare repository beside its real files."""
-    (tmp_path / "objects").mkdir()
-    (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
     (tmp_path / "fly.toml").touch()
+    (tmp_path / "objects").mkdir()
+    assert run_scan(capsys, str(tmp_path))[0] == 0
+    (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
     code, out, err = run_scan(capsys, str(tmp_path))
     assert (code, out) == (1, "")
     assert "add --commit HEAD" in err

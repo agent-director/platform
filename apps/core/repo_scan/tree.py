@@ -341,7 +341,10 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
 
 
 class _Git:
-    """One git command, killed at the deadline."""
+    """One git command, killed at the deadline.
+
+    That takes a living scan: if something kills the scanning process, git can go on.
+    """
 
     def __init__(
         self,
