@@ -386,7 +386,17 @@ def test_every_change_of_the_content_is_found(
     assert compare(before, _read(fresh_db.owner)) == [f"table notes: {difference}"]
 
 
-def test_the_settings_of_the_role_do_not_change_a_digest(fresh_db: DbEnv) -> None:
+def test_an_empty_text_is_not_the_same_as_none(fresh_db: DbEnv) -> None:
+    _notes(fresh_db.owner)
+    _execute(fresh_db.owner, "UPDATE public.notes SET a = '' WHERE id = 1")
+    before = _read(fresh_db.owner)
+    _execute(fresh_db.owner, "UPDATE public.notes SET a = NULL WHERE id = 1")
+    assert compare(before, _read(fresh_db.owner)) == ["table notes: content differs"]
+
+
+def test_the_settings_of_the_role_do_not_change_a_digest(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _execute(
         fresh_db.owner,
         "CREATE TABLE public.typed "
@@ -402,6 +412,7 @@ def test_the_settings_of_the_role_do_not_change_a_digest(fresh_db: DbEnv) -> Non
             "IntervalStyle": "iso_8601",
             "extra_float_digits": "0",
             "bytea_output": "escape",
+            "lc_monetary": "POSIX",
             "quote_all_identifiers": "on",
             "search_path": "public",
         }.items():
@@ -413,7 +424,17 @@ def test_the_settings_of_the_role_do_not_change_a_digest(fresh_db: DbEnv) -> Non
                 )
             )
     assert scalar(fresh_db.owner, "SHOW TimeZone") == "Asia/Tokyo"
+    real = digests._table_digest
+    monetary: list[object] = []
+
+    def digest(connection: Connection, name: str) -> TableDigest:
+        # Not every server has a locale that writes an amount in another way.
+        monetary.append(connection.exec_driver_sql("SHOW lc_monetary").scalar_one())
+        return real(connection, name)
+
+    monkeypatch.setattr(digests, "_table_digest", digest)
     assert _read(fresh_db.owner) == before
+    assert monetary == ["C"]
 
 
 def test_odd_names_and_empty_tables_are_read(fresh_db: DbEnv) -> None:

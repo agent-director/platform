@@ -477,6 +477,14 @@ def scratch_limit(environ: Mapping[str, str], directory: Path) -> int:
     return limit
 
 
+def _counted_bytes(environ: Mapping[str, str], used_bytes: int) -> int:
+    """How much of ``scratch_limit`` is taken by files of ``used_bytes``.
+
+    The free space already excludes them; the configured limit does not.
+    """
+    return used_bytes if environ.get(SCRATCH_LIMIT_VARIABLE) else 0
+
+
 def client_major(pg_dump: str, environ: Mapping[str, str], budget: Budget) -> int:
     """The major version of ``pg_dump``."""
     version = _run_tool([pg_dump, "--version"], "pg_dump --version", environ, budget)
@@ -509,10 +517,8 @@ def check_server(
             f"pg_dump {client} is older than server {server_major}; "
             "it would produce an unusable dump"
         )
-    limit = scratch_limit(environ, directory)
-    if environ.get(SCRATCH_LIMIT_VARIABLE):
-        # The free space already excludes the earlier dumps; the limit does not.
-        limit = max(0, limit - used_bytes)
+    taken = _counted_bytes(environ, used_bytes)
+    limit = max(0, scratch_limit(environ, directory) - taken)
     if relation_bytes > limit:
         raise BackupPreflightError(
             f"the public relations total {relation_bytes} bytes, above the "
@@ -633,15 +639,13 @@ class PgDumpBackup:
     def _check_cipher_fits(self, dump_bytes: int) -> None:
         """The plain dump and its ciphertext are on disk together."""
         needed = backup_crypto.max_cipher_bytes(dump_bytes, self._config.recipients)
+        needed += _counted_bytes(self._environ, dump_bytes)
         limit = scratch_limit(self._environ, self._config.scratch_dir)
-        if self._environ.get(SCRATCH_LIMIT_VARIABLE):
-            # The free space already excludes the dump; the volume's limit does not.
-            needed += dump_bytes
         if needed > limit:
             raise BackupPreflightError(
                 f"the dump is {dump_bytes} bytes and needs {needed} bytes of scratch "
-                f"space with its ciphertext, above the {limit} byte limit; "
-                f"{MIGRATOR_SPACE_HINT}"
+                f"space with its ciphertext, above the {limit} byte "
+                f"limit; {MIGRATOR_SPACE_HINT}"
             )
 
     def _preflight(self, pg_dump: str, budget: Budget) -> None:

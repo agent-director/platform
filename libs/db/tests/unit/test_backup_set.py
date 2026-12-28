@@ -64,6 +64,17 @@ _PLAIN = {"platform.dump", "vikunja.dump", "facts.json"}
 _SEALED = {"platform.dump.age", "vikunja.dump.age", "set.json.age", "upload.json"}
 
 
+class _NoDatabase:
+    """For a case that never connects."""
+
+    database = ""
+    owner: Mapping[str, str] = {}
+    app: Mapping[str, str] = {}
+    worker: Mapping[str, str] = {}
+    probe: Mapping[str, str] = {}
+    superuser: Mapping[str, str] = {}
+
+
 @dataclass(frozen=True)
 class _Case:
     """A migrated platform database beside a Vikunja one, and the two folders."""
@@ -158,7 +169,6 @@ def dumped(tmp_path: Path) -> _Case:
     for name in ("platform", "vikunja"):
         (work / f"{name}.dump").write_bytes(b"PGDMP plaintext of " + name.encode())
     (work / "facts.json").write_text(json.dumps(_facts()), encoding="utf-8")
-    nowhere = DbEnvStub()
     return _Case(
         environ={
             "DB_BACKUP_AGE_RECIPIENTS": "\n".join(
@@ -166,20 +176,11 @@ def dumped(tmp_path: Path) -> _Case:
             )
         },
         credentials=tmp_path,
-        vikunja=nowhere,
+        vikunja=_NoDatabase(),
         work=work,
         out=tmp_path / "out",
         identities=identities,
     )
-
-
-class DbEnvStub:
-    database = ""
-    owner: Mapping[str, str] = {}
-    app: Mapping[str, str] = {}
-    worker: Mapping[str, str] = {}
-    probe: Mapping[str, str] = {}
-    superuser: Mapping[str, str] = {}
 
 
 def _facts() -> dict[str, Any]:
@@ -219,10 +220,23 @@ def test_a_set_describes_both_databases_and_opens_with_either_key(case: _Case) -
     assert facts.databases["vikunja"].revision == _HEAD
     assert facts.databases["vikunja"].tables["migration"].rows == 1
     assert "alembic_version" in facts.databases["platform"].tables
-    assert facts.system_identifier == scalar(
-        case.vikunja.superuser,
-        "SELECT system_identifier::text FROM pg_control_system()",
-    )
+    header = {
+        "version": 1,
+        "installation": "home",
+        "system_identifier": scalar(
+            case.vikunja.superuser,
+            "SELECT system_identifier::text FROM pg_control_system()",
+        ),
+        "taken_at": _NOW,
+        "platform_release": "1.2.3",
+        "postgresql_version_num": scalar(
+            case.environ, "SELECT current_setting('server_version_num')::int"
+        ),
+    }
+    assert facts.model_dump(include=set(header)) == header
+    for name, env in (("platform", case.environ), ("vikunja", case.vikunja.owner)):
+        size = scalar(env, "SELECT pg_database_size(current_database())")
+        assert facts.databases[name].database_bytes == pytest.approx(size, rel=0.2)
     assert backup_set.parse_facts((case.work / "facts.json").read_bytes()) == facts
 
     manifest = case.seal()
@@ -247,6 +261,7 @@ def test_a_set_describes_both_databases_and_opens_with_either_key(case: _Case) -
         described = backup_set.parse_set(
             decrypt((case.out / "set.json.age").read_bytes(), identity)
         )
+        assert described.model_dump(include=set(header)) == header
         for name, data in plain.items():
             cipher = (case.out / f"{name}.dump.age").read_bytes()
             assert decrypt(cipher, identity) == data
@@ -257,8 +272,10 @@ def test_a_set_describes_both_databases_and_opens_with_either_key(case: _Case) -
                 len(data),
                 len(cipher),
             )
-            assert database.tables == facts.databases[name].tables
-            assert database.sequences == facts.databases[name].sequences
+            fields = set(backup_set.DatabaseFacts.model_fields)
+            assert database.model_dump(include=fields) == (
+                facts.databases[name].model_dump()
+            )
     upload = (case.out / "upload.json").read_bytes()
     assert backup_set.parse_upload(upload) == manifest
     prefix = f"home/{facts.system_identifier}/20261227T030405Z-"
@@ -417,6 +434,48 @@ def test_a_backup_waits_for_a_migration_and_gives_up_with_exit_75(
         thread.start()
         assert waiting.wait(20)
     assert len(results) == 1
+
+
+def test_waiting_for_a_migration_costs_no_dump_time(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    real = backup_set.acquire_migration_shared_lock
+
+    def acquire(connection: Any, *, timeout_s: float) -> None:
+        nonlocal now
+        real(connection, timeout_s=timeout_s)
+        now += 100
+
+    monkeypatch.setattr(backup, "_monotonic", lambda: now)
+    monkeypatch.setattr(backup_set, "acquire_migration_shared_lock", acquire)
+    case.dump(vikunja_credentials=None, dump_timeout_s=90)
+    assert now == 100
+
+
+def test_two_backups_can_run_at_the_same_time(
+    case: _Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    both_hold_their_locks = threading.Barrier(2, timeout=30)
+    real = backup.dump_database
+
+    def dump(*args: Any, **options: Any) -> None:
+        both_hold_their_locks.wait()
+        real(*args, **options)
+
+    monkeypatch.setattr(backup, "dump_database", dump)
+    other = dataclasses.replace(case, work=tmp_path / "other")
+    results: list[backup_set.SetFacts] = []
+    with background(
+        lambda: results.append(other.dump(vikunja_credentials=None))
+    ) as thread:
+        thread.start()
+        facts = case.dump(vikunja_credentials=None)
+    assert [result.databases["platform"].tables for result in results] == [
+        facts.databases["platform"].tables
+    ]
+    for work in (case.work, other.work):
+        assert _names(work) == {"platform.dump", "facts.json"}
 
 
 @pytest.mark.parametrize("release_fails", [False, True])
@@ -894,6 +953,27 @@ def test_a_missing_dump_leaves_no_set(dumped: _Case) -> None:
     assert _names(dumped.out) == set()
 
 
+def test_a_description_that_is_too_large_is_refused(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(backup_set, "_MAX_FACTS_BYTES", 10)
+    with pytest.raises(BackupSetError, match="facts.json is larger than 10 bytes"):
+        dumped.seal()
+    assert _names(dumped.work) == set()
+    assert _names(dumped.out) == set()
+
+
+def test_a_file_in_place_of_the_work_folder_is_refused_and_kept(
+    dumped: _Case, tmp_path: Path
+) -> None:
+    file = tmp_path / "file"
+    file.write_text("x", encoding="utf-8")
+    with pytest.raises(BackupSetError, match="cannot read facts.json"):
+        backup_set.seal_set(dumped.sealing(), file, dumped.out)
+    assert file.read_text(encoding="utf-8") == "x"
+    assert _names(dumped.out) == set()
+
+
 def test_the_encrypted_files_must_fit(dumped: _Case) -> None:
     limited = {**dumped.sealing(), "DB_BACKUP_SCRATCH_LIMIT_BYTES": "100"}
     with pytest.raises(BackupPreflightError, match="more space"):
@@ -912,13 +992,14 @@ def test_the_output_folder_must_not_hold_the_work_folder(
 
 
 @pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("number", termination.STOP_SIGNALS)
 def test_a_signal_during_the_encryption_deletes_everything(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, number: signal.Signals
 ) -> None:
     real = backup_crypto._HashingReader.read
 
     def read(self: Any, size: int = -1, /) -> bytes:
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), number)
         return real(self, size)
 
     monkeypatch.setattr(backup_crypto._HashingReader, "read", read)
@@ -928,7 +1009,7 @@ def test_a_signal_during_the_encryption_deletes_everything(
         cli.main(
             ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
         )
-    assert caught.value.code == 143
+    assert caught.value.code == 128 + number
     assert _names(dumped.work) == set()
     assert _names(dumped.out) == set()
 

@@ -135,6 +135,13 @@ def _completed(
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
+def _sleeping_tool(directory: Path) -> str:
+    tool = directory / "pg_dump"
+    tool.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+    tool.chmod(0o700)
+    return str(tool)
+
+
 def _hook(
     environ: Mapping[str, str], writer: MemoryWriter | RejectingWriter | None = None
 ) -> backup.PgDumpBackup:
@@ -653,13 +660,6 @@ def test_a_tool_that_exceeds_the_budget_is_killed(
             _sleeping_tool(tmp_path), tmp_path / "x.dump", {}, backup.Budget(0.5)
         )
     assert [process.returncode for process in started] == [-signal.SIGKILL]
-
-
-def _sleeping_tool(directory: Path) -> str:
-    tool = directory / "pg_dump"
-    tool.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
-    tool.chmod(0o700)
-    return str(tool)
 
 
 def test_a_non_local_host_defaults_to_verify_full_for_the_child_processes() -> None:

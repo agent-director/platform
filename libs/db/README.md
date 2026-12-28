@@ -34,7 +34,7 @@
 | `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), and turns Ctrl-C, `SIGHUP` and `SIGTERM` into an exit that cleans up; importable without the `ops` extra |
 | `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
-| `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the `Backup*Error` classes |
+| `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the error classes of a backup |
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |

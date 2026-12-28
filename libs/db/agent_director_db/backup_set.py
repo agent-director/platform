@@ -202,6 +202,7 @@ def _remove(directory: Path, names: Iterable[str]) -> None:
             try:
                 (directory / name).unlink(missing_ok=True)
             except NotADirectoryError:
+                # ``directory`` is a file. The caller refuses it with a clearer error.
                 continue
             except OSError as exc:
                 failure = failure or exc
