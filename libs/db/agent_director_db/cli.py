@@ -567,7 +567,7 @@ def _add_backup_parser(
         required=True,
         metavar="DIR",
         help="private folder for the encrypted files and upload.json; created "
-        "with, or set to, mode 0700",
+        "with, or set to, mode 0700 where the file system allows that",
     )
     seal.add_argument(
         "--keep-plain",

@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -186,6 +186,10 @@ def _names(directory: Path) -> set[str]:
 
 def _ignore_mode(path: Path, mode: int) -> None:
     """Stand in for ``chmod`` on a mount that keeps no permissions."""
+
+
+def _refuse_mode(path: Path, mode: int) -> None:
+    raise PermissionError(errno.EPERM, "Operation not permitted")
 
 
 @pytest.fixture(autouse=True)
@@ -1618,14 +1622,18 @@ def test_a_folder_of_another_user_is_refused_with_the_cure(
         backup_set._private_directory(tmp_path)
 
 
+@pytest.mark.parametrize("chmod", [_ignore_mode, _refuse_mode])
 @pytest.mark.parametrize("mode", [0o710, 0o701, 0o2700])
-def test_a_mount_that_ignores_modes_must_not_hold_plain_data(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+def test_a_mount_that_keeps_no_modes_must_not_hold_plain_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: int,
+    chmod: Callable[[Path, int], None],
 ) -> None:
     folder = tmp_path / "work"
     folder.mkdir()
     folder.chmod(mode)
-    monkeypatch.setattr(Path, "chmod", _ignore_mode)
+    monkeypatch.setattr(Path, "chmod", chmod)
     backup_set._private_directory(folder)
     refused = (
         pytest.raises(BackupSetError, match="cannot be made private")
@@ -2075,12 +2083,15 @@ def test_an_open_output_folder_becomes_private(dumped: _Case) -> None:
     assert stat.S_IMODE(dumped.out.stat().st_mode) == 0o700
 
 
-def test_the_output_folder_may_be_on_a_mount_that_ignores_modes(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("chmod", [_ignore_mode, _refuse_mode])
+def test_the_output_folder_may_be_on_a_mount_that_keeps_no_modes(
+    dumped: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    chmod: Callable[[Path, int], None],
 ) -> None:
     dumped.out.mkdir()
     dumped.out.chmod(0o755)
-    monkeypatch.setattr(Path, "chmod", _ignore_mode)
+    monkeypatch.setattr(Path, "chmod", chmod)
     dumped.seal()
     assert _names(dumped.out) == _SEALED
 

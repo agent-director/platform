@@ -168,8 +168,9 @@ def _open_snapshot(
 ) -> tuple[str, list[str], dict[str, SequenceState]]:
     """Lock every table, then take and export the snapshot of this transaction.
 
-    Nothing before ``pg_export_snapshot`` may be a query. A table that is rewritten
-    after the snapshot was taken and before it was locked would look empty in it.
+    In the transaction, nothing before ``pg_export_snapshot`` may be a query. A table
+    that is rewritten after the snapshot was taken and before it was locked would look
+    empty in it.
     """
     tables = _relations(connection, "r")
     _run(connection, sql.SQL("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"))

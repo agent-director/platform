@@ -228,15 +228,16 @@ def _require_apart(work: Path, out: Path) -> None:
 def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
     """Create ``path`` with mode ``0700``, or make an own directory private.
 
-    Some mounts accept a change of the mode and ignore it. With
-    ``for_plain_data`` a directory that stays open to others is refused.
+    Some mounts ignore or refuse a change of the mode. With ``for_plain_data`` a
+    directory that stays open to others is refused.
     """
     try:
         with contextlib.suppress(FileExistsError):
             path.mkdir(mode=0o700)
         _require_own_directory(path)
         if stat.S_IMODE(path.lstat().st_mode) != 0o700:
-            path.chmod(0o700)
+            with contextlib.suppress(OSError):
+                path.chmod(0o700)
         if for_plain_data and path.lstat().st_mode & 0o077:
             raise BackupSetError(
                 f"{path} cannot be made private; use a folder on a file system "
