@@ -380,7 +380,14 @@ def _parse_folder(value: str) -> Path:
     if not value:
         # An unset shell variable. As a path it would mean the current folder.
         raise argparse.ArgumentTypeError("expected the path of a folder")
-    return Path(value)
+    # A relative path can start with "-", which pg_restore would take for an option.
+    return Path(value).absolute()
+
+
+def _parse_name(value: str) -> str:
+    if not value:
+        raise argparse.ArgumentTypeError("expected a name")
+    return value
 
 
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
@@ -505,6 +512,7 @@ def _add_backup_parser(
     )
     dump.add_argument(
         "--vikunja-database",
+        type=_parse_name,
         default=DEFAULT_VIKUNJA_DATABASE,
         metavar="NAME",
         help="name of Vikunja's database, on the platform's server "

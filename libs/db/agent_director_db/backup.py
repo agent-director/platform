@@ -73,6 +73,8 @@ ZSTD_ARGS = ("--compress=zstd:3",)
 SNAPSHOT_LOCK_WAIT_MS = 10_000
 STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 MIGRATOR_SPACE_HINT = "raise dbMigrator.scratchSizeLimit"
+# Python cannot wait for a process for longer than about 24 days.
+_MAX_WAIT_S = 2_000_000.0
 
 _BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _DATABASE_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
@@ -443,7 +445,7 @@ def _run_process(
         )
         try:
             stdout, stderr = let_signals_in(
-                lambda: process.communicate(timeout=timeout)
+                lambda: process.communicate(timeout=min(timeout, _MAX_WAIT_S))
             )
         finally:
             # Closes the pipes and waits. A process that has ended is not signalled.

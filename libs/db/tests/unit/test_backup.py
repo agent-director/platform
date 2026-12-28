@@ -920,6 +920,13 @@ def test_the_server_probes_a_pg_dump_that_reads_a_snapshot(
     assert found == expected
 
 
+def test_a_budget_may_be_longer_than_python_can_wait(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    tool = _fake_tool(tmp_path, "exit 0")
+    backup.dump_database(tool, tmp_path / "x.dump", environ, backup.Budget(1e10))
+
+
 def test_a_tool_sees_no_other_variable_of_this_process(
     environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

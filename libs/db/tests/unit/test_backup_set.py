@@ -844,6 +844,14 @@ def test_a_spent_budget_exits_1_and_leaves_nothing(
     assert _names(case.work) == set()
 
 
+def test_a_relative_folder_that_looks_like_an_option_is_a_folder(
+    case: _Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert case.dump_command(monkeypatch, "--work=-fx") == 0
+    assert _names(tmp_path / "-fx") == {"platform.dump", "facts.json"}
+
+
 def test_the_archive_is_checked_after_the_migration_lock_is_free(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1093,7 +1101,7 @@ def test_a_missing_tool_is_noticed_before_any_connection(
 
 def test_plain_files_of_a_killed_run_are_replaced(case: _Case) -> None:
     case.work.mkdir(mode=0o755)
-    for name in _PLAIN:
+    for name in _PLAIN | {"set.json"}:
         (case.work / name).write_text("left over", encoding="utf-8")
     case.dump(vikunja_credentials=None)
     assert _names(case.work) == {"platform.dump", "facts.json"}
@@ -1240,6 +1248,19 @@ def test_the_longest_names_that_are_allowed_reach_the_set(
     )
     assert taken.platform_release == release
     assert dumped.seal().prefix.startswith(f"{installation}/1/")
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_description_never_replaces_or_follows_what_is_there(
+    tmp_path: Path, linked: bool
+) -> None:
+    facts = backup_set.parse_facts(json.dumps(_facts()).encode())
+    target, path = tmp_path / "other", tmp_path / "facts.json"
+    target.write_text("kept", encoding="utf-8")
+    path.symlink_to(target) if linked else target.rename(path)
+    with pytest.raises(FileExistsError):
+        backup_set._write_private(path, facts)
+    assert path.read_text(encoding="utf-8") == "kept"
 
 
 def test_facts_that_cannot_be_written_leave_nothing(

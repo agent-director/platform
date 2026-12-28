@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from _migration_support import DbEnv, connect, packaged_head
+from _migration_support import DbEnv, PgServer, connect, packaged_head
 
 from agent_director_db import cli, migrate, vikunja
 from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
@@ -493,6 +493,10 @@ def test_vikunja_provision_unreachable_database_exits_75(
             *("dump", "--work", "/w", "--installation", "home"),
             *("--vikunja-credentials", ""),
         ],
+        [
+            *("dump", "--work", "/w", "--installation", "home"),
+            *("--vikunja-credentials", "/c", "--vikunja-database", ""),
+        ],
         ["seal", "--work", "/w"],
         ["seal", "--out", "/o"],
         ["seal", "--work", "", "--out", "/o"],
@@ -516,9 +520,14 @@ def test_backup_dump_has_the_documented_defaults() -> None:
 
 
 def test_backup_dump_with_an_unreachable_database_exits_75(
-    fresh_db: DbEnv, tmp_path: Path
+    fresh_db: DbEnv, pg_server: PgServer, tmp_path: Path
 ) -> None:
-    env = {**_with_sentinel(fresh_db.owner), "PGPORT": "1", "PLATFORM_RELEASE": "1.2.3"}
+    env = {
+        **_with_sentinel(fresh_db.owner),
+        "PATH": f"{pg_server.bin_dir}{os.pathsep}{os.defpath}",
+        "PGPORT": "1",
+        "PLATFORM_RELEASE": "1.2.3",
+    }
     result = _run(
         [
             *("backup", "dump", "--work", str(tmp_path / "work")),
