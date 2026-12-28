@@ -30,6 +30,8 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from agent_director_db.termination import STOP_SIGNALS
+
 _TOOL = "github:theseus-rs/postgresql-binaries"
 _INSTALL_HINT = f"mise install '{_TOOL}'"
 _ROLES = ("platform", "platform_app", "platform_worker", "platform_probe")
@@ -799,19 +801,20 @@ def pair(
 
 
 @pytest.fixture
-def stray_sigterm() -> Iterator[None]:
-    """For a test that sends SIGTERM to its own process: a missing handler fails the
+def stray_signals() -> Iterator[None]:
+    """For a test that sends a signal to its own process: a missing handler fails the
     test and does not end the xdist worker."""
 
     def stray(_signal: int, _frame: object) -> None:
         raise AssertionError("the signal reached the handler of the test")
 
-    before = signal.signal(signal.SIGTERM, stray)
+    before = {number: signal.signal(number, stray) for number in STOP_SIGNALS}
     try:
         yield
-        assert signal.getsignal(signal.SIGTERM) is stray
+        assert {signal.getsignal(number) for number in STOP_SIGNALS} == {stray}
     finally:
-        signal.signal(signal.SIGTERM, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 @pytest.fixture(scope="session")

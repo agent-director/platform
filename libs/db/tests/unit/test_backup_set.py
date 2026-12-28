@@ -554,7 +554,7 @@ def test_an_archive_without_the_version_table_leaves_nothing(
     assert _names(case.work) == set()
 
 
-@pytest.mark.usefixtures("stray_sigterm")
+@pytest.mark.usefixtures("stray_signals")
 def test_a_signal_during_a_query_exits_143(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -578,7 +578,7 @@ def test_a_signal_during_a_query_exits_143(
     assert _names(case.work) == set()
 
 
-@pytest.mark.usefixtures("stray_sigterm")
+@pytest.mark.usefixtures("stray_signals")
 def test_a_signal_during_the_cleanup_does_not_stop_it(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -596,7 +596,7 @@ def test_a_signal_during_the_cleanup_does_not_stop_it(
     with background(lambda: ended.wait(30)) as thread:
         thread.start()
         monkeypatch.setattr(Path, "unlink", unlink)
-        with pytest.raises(SystemExit) as caught, termination.exit_on_sigterm():
+        with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
             backup_set._remove(dumped.work, _PLAIN)
         ended.set()
     assert caught.value.code == 143
@@ -615,18 +615,19 @@ def test_a_table_lock_that_stays_held_ends_the_dump(case: _Case, database: str) 
     assert _names(case.work) == set()
 
 
-@pytest.mark.usefixtures("stray_sigterm")
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("number", termination.STOP_SIGNALS)
 def test_a_stopped_command_deletes_the_plain_files(
-    case: _Case, monkeypatch: pytest.MonkeyPatch
+    case: _Case, monkeypatch: pytest.MonkeyPatch, number: signal.Signals
 ) -> None:
     def stopped(_tool: str, target: Path, *_: object, **__: object) -> None:
         target.write_bytes(b"PGDMP partial")
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), number)
 
     monkeypatch.setattr(backup, "dump_database", stopped)
     with pytest.raises(SystemExit) as caught:
         case.dump_command(monkeypatch)
-    assert caught.value.code == 143
+    assert caught.value.code == 128 + number
     assert _names(case.work) == set()
 
 
@@ -742,11 +743,11 @@ def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> No
             )
 
 
-@pytest.mark.usefixtures("stray_sigterm")
+@pytest.mark.usefixtures("stray_signals")
 def test_a_signal_between_an_error_and_the_cleanup_does_not_prevent_it(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = backup_set.hold_sigterm
+    real = backup_set.hold_signals
     calls: list[int] = []
 
     def hold() -> Any:
@@ -755,8 +756,8 @@ def test_a_signal_between_an_error_and_the_cleanup_does_not_prevent_it(
             os.kill(os.getpid(), signal.SIGTERM)
         return real()
 
-    monkeypatch.setattr(backup_set, "hold_sigterm", hold)
-    with pytest.raises(SystemExit) as caught, termination.exit_on_sigterm():
+    monkeypatch.setattr(backup_set, "hold_signals", hold)
+    with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
         backup_set._remove_after_error(dumped.work, _PLAIN)
     assert caught.value.code == 143
     assert _names(dumped.work) == set()
@@ -910,7 +911,7 @@ def test_the_output_folder_must_not_hold_the_work_folder(
     assert _names(dumped.work) == set()
 
 
-@pytest.mark.usefixtures("stray_sigterm")
+@pytest.mark.usefixtures("stray_signals")
 def test_a_signal_during_the_encryption_deletes_everything(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:

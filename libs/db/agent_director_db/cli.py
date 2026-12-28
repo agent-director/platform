@@ -2,7 +2,8 @@
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
-(``EX_TEMPFAIL``). The ``backup`` commands exit 143 when ``SIGTERM`` stops them.
+(``EX_TEMPFAIL``). When Ctrl-C, ``SIGHUP`` or ``SIGTERM`` stops a ``backup`` command,
+it cleans up and exits 130, 129 or 143.
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
@@ -33,7 +34,7 @@ from agent_director_db.backup_types import (
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout, transient_error
-from agent_director_db.termination import exit_on_sigterm
+from agent_director_db.termination import exit_on_signal
 from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
@@ -417,7 +418,7 @@ def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_dump(args: argparse.Namespace) -> int:
-    with exit_on_sigterm():
+    with exit_on_signal():
         # Imported here so the other commands never load the ops extra.
         from agent_director_db import backup_set
 
@@ -440,7 +441,7 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_seal(args: argparse.Namespace) -> int:
-    with exit_on_sigterm():
+    with exit_on_signal():
         from agent_director_db import backup_set
 
         manifest = backup_set.seal_set(

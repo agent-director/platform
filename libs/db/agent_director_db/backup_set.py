@@ -45,7 +45,7 @@ from agent_director_db.locks import (
     acquire_migration_shared_lock,
     release_migration_shared_lock,
 )
-from agent_director_db.termination import hold_sigterm
+from agent_director_db.termination import hold_signals
 
 RELEASE_VARIABLE = "PLATFORM_RELEASE"
 MIN_RECIPIENTS = 2
@@ -197,7 +197,7 @@ _SEALED_FILES: Final = (*get_args(SealedName), UPLOAD_FILE)
 def _remove(directory: Path, names: Iterable[str]) -> None:
     """Remove what is there, and try every name before the first error is raised."""
     failure: OSError | None = None
-    with hold_sigterm():
+    with hold_signals():
         for name in names:
             try:
                 (directory / name).unlink(missing_ok=True)
@@ -218,7 +218,8 @@ def _remove_after_error(directory: Path, names: Iterable[str]) -> None:
     except BackupSetError as exc:
         _logger.error("cleaning up after an error failed: %s", exc)
     except SystemExit:
-        # SIGTERM can arrive before the removal holds it back. It comes only once.
+        # A signal can arrive before the removal holds it back. Only the first one ends
+        # the program.
         _remove_after_error(directory, names)
         raise
 
