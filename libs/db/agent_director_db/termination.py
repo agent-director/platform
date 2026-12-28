@@ -79,7 +79,7 @@ def exit_on_signal() -> Generator[None]:
 def hold_signals() -> Generator[None]:
     """Inside ``exit_on_signal``, let the block finish before a signal ends it.
 
-    Not to be nested either.
+    Without ``exit_on_signal`` it changes nothing. Not to be nested either.
 
     A signal mask would not do: it covers one thread, and the handler runs in the
     main thread whichever thread the signal reached.

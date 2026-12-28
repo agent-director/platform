@@ -42,7 +42,7 @@ from agent_director_db.backup_types import (
     DumpBlockedError,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
-from agent_director_db.termination import write_termination_message
+from agent_director_db.termination import hold_signals, write_termination_message
 
 ENDPOINT_VARIABLE = "DB_BACKUP_S3_ENDPOINT"
 CA_BUNDLE_VARIABLE = "AWS_CA_BUNDLE"
@@ -417,17 +417,41 @@ class Budget:
         return left
 
 
+def _run_process(
+    argv: list[str], *, timeout: float, **options: Any
+) -> "subprocess.CompletedProcess[str]":
+    """Run ``argv`` to its end, and kill it when an error or a signal comes first.
+
+    ``subprocess.run`` leaves the process running when a signal handler raises while
+    the process is being started.
+    """
+    process: subprocess.Popen[str] | None = None
+    try:
+        with hold_signals():
+            process = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                **options,
+            )
+        stdout, stderr = process.communicate(timeout=timeout)
+    finally:
+        if process is not None:
+            # Closes the pipes and waits. A process that has ended is not signalled.
+            with process:
+                process.kill()
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def _run_tool(
     argv: list[str], label: str, environ: Mapping[str, str], budget: Budget
 ) -> "subprocess.CompletedProcess[str]":
     try:
-        return subprocess.run(
+        return _run_process(
             argv,
             env=child_environment(environ),
-            capture_output=True,
-            text=True,
             timeout=budget.remaining(label),
-            check=False,
             shell=False,
             umask=0o077,
         )

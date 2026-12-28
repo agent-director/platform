@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -94,14 +95,14 @@ def _scratch(environ: Mapping[str, str]) -> Path:
 
 
 class RunSpy:
-    """Delegates to the real ``subprocess.run`` and records every call."""
+    """Delegates to the real ``_run_process`` and records every call."""
 
     def __init__(
         self,
         override: Callable[[list[str]], "subprocess.CompletedProcess[str] | None"]
         | None = None,
     ) -> None:
-        self._real = subprocess.run
+        self._real = backup._run_process
         self._override = override
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
         self.dump_modes: list[int] = []
@@ -124,7 +125,7 @@ class RunSpy:
 
 def _spy(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> RunSpy:
     spy = RunSpy(**kwargs)
-    monkeypatch.setattr(backup.subprocess, "run", spy)
+    monkeypatch.setattr(backup, "_run_process", spy)
     return spy
 
 
@@ -606,6 +607,59 @@ def test_subprocess_calls_use_an_absolute_tool_a_list_argv_and_a_clean_environme
     assert "--compress=zstd:3" in dump_argv
     assert dump_argv.count("--schema=public") == 1
     assert not any(arg.startswith(("--exclude", "--dbname", "-d")) for arg in dump_argv)
+
+
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("moment", ["__init__", "communicate"])
+def test_a_signal_never_leaves_a_tool_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    started: list[subprocess.Popen[str]] = []
+    real = getattr(subprocess.Popen, moment)
+
+    def interrupted(
+        process: "subprocess.Popen[str]", *args: Any, **options: Any
+    ) -> Any:
+        if moment == "__init__":
+            real(process, *args, **options)
+        started.append(process)
+        signal.raise_signal(signal.SIGTERM)
+        return None if moment == "__init__" else real(process, *args, **options)
+
+    monkeypatch.setattr(subprocess.Popen, moment, interrupted)
+    with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
+        backup.dump_database(
+            _sleeping_tool(tmp_path), tmp_path / "x.dump", {}, backup.Budget(60)
+        )
+    assert caught.value.code == 143
+    assert [process.returncode for process in started] == [-signal.SIGKILL]
+
+
+def test_a_tool_that_exceeds_the_budget_is_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[subprocess.Popen[str]] = []
+    real = subprocess.Popen.communicate
+
+    def communicate(
+        process: "subprocess.Popen[str]", *args: Any, **options: Any
+    ) -> Any:
+        started.append(process)
+        return real(process, *args, **options)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    with pytest.raises(BackupTimeoutError, match="pg_dump exceeded"):
+        backup.dump_database(
+            _sleeping_tool(tmp_path), tmp_path / "x.dump", {}, backup.Budget(0.5)
+        )
+    assert [process.returncode for process in started] == [-signal.SIGKILL]
+
+
+def _sleeping_tool(directory: Path) -> str:
+    tool = directory / "pg_dump"
+    tool.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+    tool.chmod(0o700)
+    return str(tool)
 
 
 def test_a_non_local_host_defaults_to_verify_full_for_the_child_processes() -> None:
