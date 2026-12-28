@@ -1,4 +1,4 @@
-"""Helpers shared by the catalogue tests: contract agreement and text-limit cases."""
+"""Helpers shared by the catalogue tests: contract agreement and text cases."""
 
 from collections.abc import Callable
 
@@ -13,6 +13,13 @@ def contracts_accepts(check: Callable[[], object]) -> bool:
     except (ValidationError, ValueError):
         return False
     return True
+
+
+def condition_text(text: str) -> str:
+    """Return a valid edge condition that is as long as ``text``."""
+    frame = "output.a == ''"
+    assert len(text) >= len(frame)
+    return f"{frame[:-1]}{text[len(frame) :]}'"
 
 
 def text_cases(limit: int | None, *, non_blank: bool) -> list[tuple[str, str, bool]]:

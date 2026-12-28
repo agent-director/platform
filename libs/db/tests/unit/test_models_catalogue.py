@@ -14,7 +14,12 @@ from typing import Any, cast
 import psycopg
 import psycopg.errors
 import pytest
-from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
+from _catalogue_support import (
+    GOOD_CONTRACT,
+    condition_text,
+    contracts_accepts,
+    text_cases,
+)
 from _concurrency_support import lock_waiters, race, wait_until
 from _error_support import error_of_action, error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
@@ -2492,7 +2497,6 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
         (Block, "inline_script"),
         (Block, "override_instructions"),
         (Block, "workspace_mode"),
-        (WorkflowEdge, "condition"),
         (ModelDeployment, "provider"),
         (ModelDeployment, "upstream_model"),
         (ModelDeployment, "api_base"),
@@ -2512,6 +2516,17 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
     assert _rejected(Block, {"command": "not a list"}) is not None
     assert _rejected(Block, {"command": ["a", 1]}) is not None
     assert _rejected(Block, {"command": None}) is None
+
+
+def test_a_condition_that_does_not_parse_is_refused_on_write() -> None:
+    for good in ("output.ok == 'yes'", "status == 'failed'", None):
+        assert _rejected(WorkflowEdge, {"condition": good}) is None
+    hostile = "ssh://" + "git@github.com/org/repo.git"
+    for bad in ("", "SENTINEL", "output.a == SENTINEL", "output.a" * 600, hostile):
+        failure = _rejected(WorkflowEdge, {"condition": bad})
+        assert failure is not None, bad
+        assert failure.column == "condition"
+        assert str(failure) == "condition: the value fails the condition syntax rule"
 
 
 def test_the_text_rule_does_not_cover_clone_urls_or_unregistered_columns() -> None:
@@ -2975,7 +2990,9 @@ def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> N
         "condition",
         4096,
         False,
-        lambda v: ContractEdge.model_validate({"from": "a", "to": "b", "condition": v}),
+        lambda v: ContractEdge.model_validate(
+            {"from": "a", "to": "b", "condition": condition_text(v)}
+        ),
     )
 
     with _boundary(world.env, world.owner) as b:

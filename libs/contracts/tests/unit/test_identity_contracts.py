@@ -324,7 +324,8 @@ INVISIBLE = {
     "byte-order-mark": "a\N{ZERO WIDTH NO-BREAK SPACE}b",
 }
 KELVIN = "mi\N{KELVIN SIGN}e"
-# The Default_Ignorable_Code_Point property of Unicode, and the empty braille cell.
+# The Default_Ignorable_Code_Point property of Unicode, and characters that are
+# blank by name, such as the empty braille cell, or in some fonts.
 SHOWS_NOTHING = [
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),
@@ -341,7 +342,11 @@ SHOWS_NOTHING = [
     (0xFEFF, 0xFEFF),
     (0xFFA0, 0xFFA0),
     (0xFFF0, 0xFFF8),
+    (0xFFFC, 0xFFFC),
+    (0x13441, 0x13442),
+    (0x16FE4, 0x16FE4),
     (0x1BCA0, 0x1BCA3),
+    (0x1D159, 0x1D159),
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 ]

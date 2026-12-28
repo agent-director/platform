@@ -9,9 +9,9 @@ Every contracts limit has a database counterpart here, so a row the database
 accepts can be exported and imported again. The endpoint URL rule is built from
 the contracts constants; the other limits are literals, and the boundary test
 that runs each value through the database and the contracts model is their drift
-guard. The exceptions are the reserved integration slug and most limits inside
-JSONB values, such as the shape of a tool reference: only the write-time
-validation enforces them.
+guard. The exceptions are the reserved integration slug, the syntax of an edge
+condition and most limits inside JSONB values, such as the shape of a tool
+reference: only the write-time validation enforces them.
 """
 
 from datetime import datetime
@@ -65,6 +65,7 @@ from agent_director_db.models.config_schemas import (
     register_text_list_guard,
     register_text_rule,
 )
+from contracts.conditions import ConditionError, parse
 from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
@@ -117,6 +118,14 @@ def _max_length(column: str, limit: int) -> CheckConstraint:
 
 def is_not_reserved(value: str) -> bool:
     return value != BUILTIN_TOOL_SOURCE
+
+
+def is_condition(value: str) -> bool:
+    try:
+        parse(value)
+    except ConditionError:
+        return False
+    return True
 
 
 def register_tool_name(model_cls: type) -> None:
@@ -674,4 +683,6 @@ register_text_guard(Block, "workspace_mode", "inline_script", "override_instruct
 register_text_list_guard(Block, "command")
 register_text_guard(ModelDeployment, "provider", "upstream_model", "api_base")
 register_text_guard(WorkflowNode, "node_key")
-register_text_guard(WorkflowEdge, "condition")
+# The bundle model parses a condition, so other text could be exported and then
+# never imported. There is no CHECK for it.
+register_text_rule(WorkflowEdge, "condition", "condition syntax", is_condition)

@@ -24,13 +24,13 @@ requires:
   logical_models: [platform-default]
 ```
 
-Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, a tool list may not repeat a reference, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty, except an edge's `condition` (see "Conditions on edges"). Within one agent, an instruction profile may be attached once, a tool list may not repeat a reference, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
 The promise for version 1 starts at the platform's first `v*` release. Until then, version 1 may change in place, and a commit that does so is marked as breaking. From that release on, within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
 
-Apart from the checks that apply to every string, version 1 limits only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
+Apart from the checks that apply to every string, version 1 limits only the length of a block's `workspace_mode`. The platform defines what it means, so a value that passes validation can still be refused when the definition is used.
 
 ### Integrations a block requires
 
@@ -51,6 +51,46 @@ integrations:
 - `access` is `read` (the default) or `change`. `read` covers the tools that only read, or that change nothing but the workspace. `change` also covers the tools that change something outside it.
 
 The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
+
+### Conditions on edges
+
+An edge's `condition` decides whether the edge is followed once the step it comes from has finished:
+
+```yaml
+edges:
+  - from: review
+    to: merge
+    condition: output.verdict == 'approve'
+  - from: review
+    to: report-failure
+    condition: status == 'failed'
+```
+
+| Part | What it may be |
+|------|----------------|
+| `status` | `'succeeded'` or `'failed'`, compared with `==` or `!=` |
+| `output.<name>` | a field of the step's output. Names can be chained: `output.tests.passed` |
+| `output['<name>']` | the same, for a name that starts with a digit, holds anything other than ASCII letters (`a` to `z`, `A` to `Z`), digits and `_`, such as `output['run-tests'].ok`, or is `true`, `false`, `null` or `in` |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | compare a field, on the left, with one fixed value: text in single or double quotes, an integer, a decimal such as `0.5`, `true`, `false` or `null` |
+| `&&` (and), `\|\|` (or), `!` (not), `( )` | combine comparisons. `!` binds first, then `&&`, then `\|\|`, so `a \|\| b && c` means `a \|\| (b && c)` |
+
+- An edge without a condition is followed when the step succeeded. A condition that does not name `status` is also followed only then, so `output.verdict != 'approve'` does not catch a failed step.
+- Each edge is decided on its own, so several edges that leave one step can all be followed.
+- A field without a comparison, such as `output.ok`, must hold `true` or `false`. Anything else, a missing field included, is an error when the condition is evaluated.
+- A missing field equals `null` and nothing else. The validator does not check that the step has such a field, so a misspelled name counts as missing.
+- Values of different types are never equal: `true` is not `1`, and `1` is not `'1'`. An integer and a decimal are both numbers, so `1` equals `1.0`. Case matters in text: `'Approve'` is not `'approve'`. A list or an object equals none of the fixed values. A condition cannot look into a list: there is no `output.items[0]`, and any name after a list is a missing field.
+- `<`, `<=`, `>` and `>=` compare numbers with numbers, and text with text character by character, so `'10'` is less than `'9'`. Any other pair, a missing field included, is an error when the condition is evaluated.
+- An error does not count when another part of `&&` or `||`, before or after it, decides the result. So check a field that may be missing in the same condition: `output.score != null && output.score > 5`.
+- To negate a comparison, put it in parentheses: `!(output.verdict == 'approve')`. `!output.verdict == 'approve'` is refused, because `!` belongs only to the field right after it. For the same reason `!output.ok == true` means the same as `!output.ok`.
+- These conditions can never work and are refused: `status` compared with any other text, `status` on its own, and an order against `true`, `false` or `null`.
+- Spaces, tabs and line breaks may stand between the parts. Text stands on one line and holds no backslash, tab or invisible character, so that nothing hidden decides a comparison. This also refuses some emoji, which contain invisible characters, and characters that the validator's Python does not know yet. The same holds for a name in brackets. An integer fits in 64 bits, and a number has no leading zero and no exponent.
+- A condition has at most 4096 characters, 64 comparisons (a field on its own counts as one) and 16 levels of parentheses. An empty condition (`condition: ''`) is refused. In YAML, `condition:` with nothing or only a comment after it is the same as leaving the field out.
+
+The language is a small part of [CEL](https://cel.dev). Functions, arithmetic, lists, `in`, and comparing two fields are refused. The validator names the position of a mistake, counted in characters from 1, unless the condition is too long. It never repeats the condition.
+
+In YAML, put a condition that starts with `!`, or holds ` #` or `: `, in double quotes, and use single quotes inside it: `condition: "!(output.verdict == 'approve')"`. Do the same for every condition of an edge written on one line with `{ }`.
+
+`contracts.conditions` holds the parser (`parse`), `evaluate`, and `applies`, which also covers an edge without a condition. They raise `ConditionError`. The validator and the database write path use `parse`. Nothing calls `evaluate` or `applies` yet: the platform does not run workflows from these definitions so far.
 
 ## Secret guard
 
@@ -131,7 +171,7 @@ A `stdio` transport may set `image`, the container image that holds its `command
 
 ## Untrusted definitions
 
-Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|
@@ -188,7 +228,7 @@ The endpoint URL fields export both the URL shape (`pattern`) and the IP address
 
 The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
-JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
+JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the grammar of an edge's `condition`, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 
 ## API contracts
 

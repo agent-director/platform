@@ -670,7 +670,7 @@ def seed_definitions(engine: Engine, order_seed: int = 0) -> SeedInfo:
                     workflow_id=parent.id,
                     from_node_id=nodes["start"].id,
                     to_node_id=nodes["nested"].id,
-                    condition="ok == 'yes'",
+                    condition="output.ok == 'yes'",
                     position=0,
                 ),
                 WorkflowEdge(
