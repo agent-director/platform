@@ -1,5 +1,6 @@
 """``--project``: the rows a project's bundle carries, and nothing of another project."""
 
+import copy
 import dataclasses
 from pathlib import Path
 from typing import Any
@@ -714,6 +715,8 @@ def test_a_whole_bundle_that_names_a_project_is_refused(
             "credentials",
             {"id": "cred-" + "z" * 24, "integration": None, "account": None},
         ),
+        ("data_areas", {}),
+        ("outside_accounts", {"id": "acct-" + "z" * 24}),
     ],
 )
 def test_an_unrelated_definition_of_another_owner_is_refused(
@@ -729,6 +732,34 @@ def test_an_unrelated_definition_of_another_owner_is_refused(
         # refers to the new row and it refers to nothing that is absent.
         row = next(row for row in rows if row.get("project") is None)
         rows.append({**row, "owner": "bob", "slug": "unrelated", **changes})
+
+    rewrite_rows(bundle, signer, f"{kind}.yaml", add)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, f"manifest: a row of {kind} is outside the named project")
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes"),
+    [
+        # A first area is no role grant, so nothing else would show or refuse it.
+        ("project_areas", {}),
+        ("project_integration_bindings", {}),
+        ("credentials", {"id": "cred-" + "z" * 24, "slug": "unrelated"}),
+        ("project_agent_bindings", {}),
+    ],
+)
+def test_a_row_of_another_project_of_the_owner_is_refused(
+    kind: str, changes: dict[str, Any], pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+
+    def add(rows: list[Any]) -> None:
+        row = next(row for row in rows if row["project"] == "alpha")
+        rows.append({**copy.deepcopy(row), "project": "beta", **changes})
 
     rewrite_rows(bundle, signer, f"{kind}.yaml", add)
     with pytest.raises(ImportRejected) as error:

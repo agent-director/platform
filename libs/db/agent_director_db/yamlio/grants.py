@@ -536,7 +536,7 @@ def audit_view(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The grant list as the permanent audit row stores it.
 
     The audit trail is append-only, so a value that can be edited or purged in its
-    own row must not be copied into it. In a credential grant's ``target`` the
+    own row must not be copied into it. In the ``target`` of a credential or account the
     endpoint (``provider``, ``upstream_model``, ``api_base``) and a binding's
     ``integration`` and ``access`` stay in clear and every other field (the
     deployment's ``query_params`` and ``extra_body``, the binding's ``config``)
@@ -583,7 +583,7 @@ class DefinitionLocks:
 
 @dataclass(frozen=True)
 class LockTargets:
-    """The target rows an apply locks, each as a sorted list of ids."""
+    """The target rows an apply locks, as sorted ids; ``definitions`` per table."""
 
     users: tuple[str, ...]
     represented_users: tuple[str, ...]

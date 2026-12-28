@@ -1065,7 +1065,8 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
     seen_deployment = seen_binding = False
     for details in audits:
         for entry in details["role_grants"]:
-            # An account's grants have tests of their own in test_import_accounts.py.
+            # A credential's own entry and a mixed project have tests of their own in
+            # test_import_accounts.py.
             if entry["used_by"] is None:
                 continue
             original = full_targets[(entry["credential_ref"], entry["used_by"])]

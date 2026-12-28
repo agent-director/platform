@@ -468,6 +468,26 @@ def test_a_second_area_for_an_existing_project_is_one_grant(
     assert scalar(target.owner, stored) == before
 
 
+def test_a_further_area_for_a_mixed_project_is_a_grant(
+    pair: Any, tmp_path: Path
+) -> None:
+    # ``alpha`` has ``personal`` and ``work`` already.
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {"project_areas": _areas_of("alpha", "other")}
+    )
+    with connect(target.owner) as connection:
+        run_sql(
+            connection,
+            "INSERT INTO data_areas (id, owner_id, slug, name)"
+            " SELECT %s, owner_id, 'other', 'Other' FROM data_areas"
+            " WHERE slug = 'personal'",
+            (make_id("area"),),
+        )
+    (entry,) = _run(target, bundle, signer, merge=True).role_grants
+    assert entry["project_slug"] == "alpha"
+    assert entry["target"] == {"areas": ["other", "personal", "work"]}
+
+
 def test_two_new_areas_are_one_grant_and_a_first_one_is_none(
     pair: Any, tmp_path: Path
 ) -> None:
