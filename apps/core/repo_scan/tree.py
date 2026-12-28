@@ -187,11 +187,11 @@ class DirectoryTree:
         # A sparse index can fold directories. To list their files, git reads objects and
         # stores new ones, even through a link that leads out of the repository. So it
         # gets an empty store of its own, where it cannot unfold anything: it prints an
-        # error, leaves the files out and succeeds. A warning can quote the
-        # configuration, line breaks included, so this text stays apart from the listing
-        # and can only cause a gap. It is read after the listing: a repository that
-        # floods it blocks git until the deadline, while a file or a buffer could fill
-        # up and lose the error.
+        # error and leaves the files out. It can crash then, but it can also succeed, so
+        # the error has to count. A warning can quote the configuration, line breaks
+        # included, so this text stays apart from the listing and can only cause a gap.
+        # It is read after the listing: a repository that floods it blocks git until the
+        # deadline, while a file or a buffer could fill up and lose the error.
         args = ("ls-files", "--stage", "-z")
         empty = True
         unclear: TreeGap | None = None

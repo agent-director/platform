@@ -1083,8 +1083,12 @@ def test_a_checkout_without_an_index_is_not_empty(tmp_path: Path) -> None:
         "other patterns",
     ],
 )
-def test_a_folded_directory_is_a_gap(tmp_path: Path, unfold: str | None) -> None:
-    root = write(tmp_path / "r", {"in/a": "", "out/fly.toml": "", "top": ""})
+# With a file after the folded directory, git succeeds. Without one, it can crash.
+@pytest.mark.parametrize("last", ["top", "a"])
+def test_a_folded_directory_is_a_gap(
+    tmp_path: Path, unfold: str | None, last: str
+) -> None:
+    root = write(tmp_path / "r", {"in/a": "", "out/fly.toml": "", last: ""})
     commit(root)
     git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
     if unfold and "." in unfold:
