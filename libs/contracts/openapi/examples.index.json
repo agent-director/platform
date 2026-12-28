@@ -5,7 +5,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/acceptInvitation.422.json",
     "429": "examples/_errors/429.json"
   },
   "archiveProject": {
@@ -13,7 +13,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/archiveProject.422.json",
     "429": "examples/_errors/429.json"
   },
   "bindProjectModel": {
@@ -22,7 +22,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/catalog/bindProjectModel.409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/bindProjectModel.422.json",
     "429": "examples/_errors/429.json"
   },
   "cancelAdminJob": {
@@ -31,7 +31,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/admin_jobs/cancelAdminJob.422.json",
     "429": "examples/_errors/429.json"
   },
   "createExport": {
@@ -90,7 +90,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/declineInvitation.422.json",
     "429": "examples/_errors/429.json"
   },
   "deleteMember": {
@@ -98,7 +98,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/deleteMember.422.json",
     "429": "examples/_errors/429.json"
   },
   "deleteModel": {
@@ -106,7 +106,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/deleteModel.422.json",
     "429": "examples/_errors/429.json"
   },
   "deleteUserIdentity": {
@@ -114,7 +114,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/identity/deleteUserIdentity.422.json",
     "429": "examples/_errors/429.json"
   },
   "downloadExport": {
@@ -123,7 +123,7 @@
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
     "410": "examples/_errors/410.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/admin_jobs/downloadExport.422.json",
     "429": "examples/_errors/429.json"
   },
   "getAdminJob": {
@@ -137,7 +137,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/admin_jobs/getAdminJob.422.json",
     "429": "examples/_errors/429.json"
   },
   "getHealth": {
@@ -159,7 +159,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/getModel.422.json",
     "429": "examples/_errors/429.json"
   },
   "getModelBudget": {
@@ -171,7 +171,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/usage/getModelBudget.422.json",
     "429": "examples/_errors/429.json"
   },
   "getModelQuota": {
@@ -179,7 +179,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/usage/getModelQuota.422.json",
     "429": "examples/_errors/429.json"
   },
   "getModelStatus": {
@@ -189,7 +189,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/getModelStatus.422.json",
     "429": "examples/_errors/429.json"
   },
   "getProject": {
@@ -197,7 +197,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/getProject.422.json",
     "429": "examples/_errors/429.json"
   },
   "getProjectUsageCosts": {
@@ -205,7 +205,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/usage/getProjectUsageCosts.422.json",
     "429": "examples/_errors/429.json"
   },
   "getUsageCosts": {
@@ -222,7 +222,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/inviteMember.422.json",
     "429": "examples/_errors/429.json"
   },
   "linkUserIdentity": {
@@ -232,7 +232,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/identity/linkUserIdentity.422.json",
     "429": "examples/_errors/429.json"
   },
   "listAdminJobs": {
@@ -261,7 +261,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/listMembers.422.json",
     "429": "examples/_errors/429.json"
   },
   "listModels": {
@@ -283,7 +283,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/listProjectModels.422.json",
     "429": "examples/_errors/429.json"
   },
   "listProjects": {
@@ -299,7 +299,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/identity/listUserIdentities.422.json",
     "429": "examples/_errors/429.json"
   },
   "listUsers": {
@@ -317,7 +317,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/putMember.422.json",
     "429": "examples/_errors/429.json"
   },
   "reconcileModels": {
@@ -330,7 +330,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/unbindProjectModel.422.json",
     "429": "examples/_errors/429.json"
   },
   "updateModel": {
@@ -340,7 +340,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/catalog/updateModel.409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/catalog/updateModel.422.json",
     "422.slug_mismatch": "examples/catalog/updateModel.422.slug_mismatch.json",
     "429": "examples/_errors/429.json"
   },
@@ -351,7 +351,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/updateProject.422.json",
     "429": "examples/_errors/429.json"
   },
   "updateUser": {
@@ -361,7 +361,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/identity/updateUser.409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/identity/updateUser.422.json",
     "429": "examples/_errors/429.json"
   },
   "uploadImportBundle": {
@@ -381,7 +381,7 @@
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
     "409": "examples/_errors/409.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/identity/verifyUserIdentity.422.json",
     "429": "examples/_errors/429.json"
   },
   "withdrawInvitation": {
@@ -389,7 +389,7 @@
     "401": "examples/_errors/401.json",
     "403": "examples/_errors/403.csrf_failed.json",
     "404": "examples/_errors/404.json",
-    "422": "examples/_errors/422.json",
+    "422": "examples/projects/withdrawInvitation.422.json",
     "429": "examples/_errors/429.json"
   }
 }

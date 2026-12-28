@@ -1,19 +1,74 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
-import { server } from "./server.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
+import { legacyHandlers } from "./handlers/legacy.ts";
+import { handlers } from "./handlers.ts";
+import { scenariosOf } from "./scenario.ts";
+import { startMockServer } from "./testing.ts";
 
-before(() => {
-	server.listen({ onUnhandledFrame: "error" });
+const uiRoot = path.resolve(import.meta.dirname, "../..");
+
+startMockServer();
+
+test("every operation has one handler, and only legacy routes have another", () => {
+	const legacy = new Set<unknown>(legacyHandlers);
+	const mocked = handlers
+		.filter((handler) => !legacy.has(handler))
+		.map(({ info }) => `${info.method} ${info.path}`);
+	const operations = Object.values(ROUTES).map(
+		({ method, mswPath }) => `${method} ${mswPath}`,
+	);
+	assert.deepEqual(mocked.sort(), operations.sort());
 });
 
-after(() => {
-	server.close();
+test("the scenarios cover every documented status", () => {
+	const { paths } = JSON.parse(
+		fs.readFileSync(
+			path.join(
+				uiRoot,
+				"../../libs/contracts/openapi/unified-api.openapi.json",
+			),
+			"utf8",
+		),
+	) as {
+		paths: Record<
+			string,
+			Record<string, { operationId: OperationId; responses: object }>
+		>;
+	};
+	for (const operation of Object.values(paths).flatMap(Object.values)) {
+		const statuses = scenariosOf(operation.operationId).map(
+			(key) => key.split(".")[0],
+		);
+		assert.deepEqual(
+			[...new Set(statuses)].sort(),
+			Object.keys(operation.responses).sort(),
+			operation.operationId,
+		);
+	}
 });
 
-test("GET /health returns ok status", async () => {
-	const res = await fetch("http://localhost/health");
-	assert.equal(res.status, 200);
-	assert.deepEqual(await res.json(), { status: "ok" });
+test("the browser worker belongs to the installed version of MSW", () => {
+	const msw = path.dirname(
+		fs.realpathSync(path.join(uiRoot, "node_modules/msw/package.json")),
+	);
+	const worker = fs.readFileSync(
+		path.join(uiRoot, "public/mockServiceWorker.js"),
+		"utf8",
+	);
+	const { version } = JSON.parse(
+		fs.readFileSync(path.join(msw, "package.json"), "utf8"),
+	);
+	assert.ok(
+		worker.includes(`const PACKAGE_VERSION = '${version}'`),
+		"run `mise exec -- pnpm --filter platform-ui exec msw init public --save`",
+	);
+	assert.equal(
+		worker,
+		fs.readFileSync(path.join(msw, "lib/mockServiceWorker.js"), "utf8"),
+	);
 });
 
 test("GET /api/config returns model_list and router_settings", async () => {

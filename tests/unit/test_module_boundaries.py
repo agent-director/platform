@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 from contracts import (
@@ -350,6 +351,14 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
     assert not unlisted, (
         f"MSW handlers in neither ROUTES nor LEGACY_UNMANIFESTED: {unlisted}"
     )
+    # A planned route needs a mock too: the web interface is built before the backend.
+    counts = Counter(mocked)
+    unmocked = [route for route in manifest if route not in counts]
+    assert not unmocked, (
+        f"add an MSW handler in apps/ui/src/mocks/handlers for: {unmocked}"
+    )
+    repeated = [route for route, count in counts.items() if count > 1]
+    assert not repeated, f"more than one MSW handler for: {repeated}"
 
     app = create_app(Settings(litellm_url="http://localhost:4000"))
     openapi = app.openapi()

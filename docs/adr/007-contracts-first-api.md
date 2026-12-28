@@ -3,7 +3,7 @@
 ## Status
 Accepted
 
-This record covers the rules for the contracts and the toolchain. The contract rules are in use. The type generator is in use too. The rest of the toolchain is decided but not built: the merge script and the contract verification do not exist yet, and the mock handlers do not set `x-mock-scenario-key` yet. The sections on those parts and on conformance are finalized when they are added.
+This record covers the rules for the contracts and the toolchain. The contract rules are in use. The type generator, the mock handlers and the merge script are in use too. The contract verification is decided but not built. The sections on it and on conformance are finalized when it is added.
 
 Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
 
@@ -36,9 +36,10 @@ Today these checks run:
 - `libs/contracts/tests/unit/test_openapi_export.py` validates the assembled document against the OpenAPI 3.1 schema and compares the committed files with a fresh export.
 - `libs/contracts/tests/unit/test_examples.py` validates every example payload against the model of its response.
 - `apps/ui/src/contracts/drift.test.ts` generates the TypeScript files again and compares them with the committed ones.
-- `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
+- `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, every manifest route to have exactly one handler, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
+- `ui:pact-check` records the contract file from the mock handlers again and compares it with the committed one.
 
-No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No recorded contract file exists yet.
+No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. The recorded contract file is not checked against the API yet.
 
 `POST /v1/chat/completions` stays out of the manifest and is listed in `LEGACY_UNMANIFESTED`. It streams its response, which an OpenAPI response model cannot describe.
 
@@ -93,7 +94,9 @@ Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>
 
 Most errors look the same on every route, so a route needs its own file only for a success and for an error that says something specific. Every other error uses the shared `examples/_errors/<status>.json`. The 403 has two shared files: a failed CSRF check for a route with an unsafe method, and a missing permission for a `GET` route.
 
-The export reads `examples/`, never changes it, and writes `libs/contracts/openapi/examples.index.json`, which lists the resolved file of every operation and status. The lookup rule therefore exists once, in Python, and a consumer in another language reads the index. The export fails when a documented response has no example or when a file belongs to no route.
+A route with a path parameter has its own 422, which the export generates by giving the path model an invalid first parameter. The text names the pattern of that parameter, and it equals what the API answers.
+
+The export changes no other file in `examples/`. It writes `libs/contracts/openapi/examples.index.json`, which lists the resolved file of every operation and status. The lookup rule therefore exists once, in Python, and a consumer in another language reads the index. The export fails when a documented response has no example or when a file belongs to no route.
 
 ## Decision: Toolchain
 
@@ -128,11 +131,11 @@ The other two candidates fail with TypeScript 7:
 Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `@hey-api/openapi-ts` works with TypeScript 7 and would avoid the second compiler, but we do not pin a snapshot build. `openapi-typescript` is in maintenance mode, so its support for TypeScript 7 may never come. We will look again when either project releases a version that has it.
 
 ### Merging recordings
-`node --test` runs each test file in its own process, so each file writes its own fragment. A merge script turns the fragments into one contract file. Merging is required: the raw adapter output has request ids as descriptions, empty provider states, and volatile headers, and it does not verify.
+`node --test` runs each test file in its own process, so each file writes its own fragment. `apps/ui/scripts/merge-pacts.mjs` turns the fragments into one contract file, `apps/ui/pacts/platform-ui-unified-api.json`. Merging is required: the raw adapter output has request ids as descriptions, empty provider states, and volatile headers, and it does not verify.
 
 Two markers drive the merge:
 
-- `x-mock-scenario-key` is a response header that every mock handler must set. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`.
+- `x-mock-scenario-key` is a response header that every mock handler must set. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`. A 422 has a suffix unless an invalid first path parameter caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path.
 - `x-status` is a field that every operation in the OpenAPI document must carry. It is `implemented` when the API has the route, and `planned` otherwise.
 
 The merge script:
@@ -140,12 +143,13 @@ The merge script:
 1. Reads fragments in code-unit filename order. It never uses `localeCompare`.
 2. Matches each request path to an OpenAPI path template, trying templates with fewer parameters first. A path that matches nothing is dropped with a warning.
 3. Fails if the operation named in `x-mock-scenario-key` differs from the matched `operationId`.
-4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is one of those chosen for recording. It leaves out routes with a multipart request or a binary response, and any 422 caused by the request body.
+4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is a 2xx, 404 or 422. Identity, CSRF and rate limits are left to the tests of the API. It leaves out routes with a multipart request or a binary response.
 5. Rebuilds each interaction from an allowlist. Request headers: `content-type` and `x-platform-csrf`. Response headers: `content-type`. An empty request body is dropped. `X-Platform-CSRF` is the planned CSRF header. It replaces `X-Requested-With`, which the API checks today.
 6. Writes the description (`GET /api/me -> 200`), the provider state (`getMe:200`), and Pact specification version 3.0.0, replacing what the adapter wrote.
 7. Converts query strings to the version 3 map form.
-8. Walks the response schema next to the body and adds matching rules: a pattern for `uuid` and `date-time` values, and a type match for pagination cursors. Everything else must match exactly.
+8. Walks the response schema next to the body and adds matching rules: the field's own pattern for an id, a pattern for `date-time` values, and a type match for pagination cursors. An id is a field whose pattern ends with `-[a-z][a-z0-9]{23}$`; a test in `libs/contracts` keeps that true. Everything else must match exactly. That includes a slug, a null, the keys and values of a map, and an id inside a longer text such as `download_path`, so a provider state seeds the ids of the examples.
 9. Removes identical interactions, fails if two different ones share a description, sorts interactions and object keys, and writes two-space JSON with a trailing newline.
+10. Fails when an operation from step 4 lacks an interaction for one of its 2xx, 404 or 422 statuses. A 422 is needed only with a path parameter.
 
 ### Identity headers in provider states
 A provider state names the situation the API must be in before a request is replayed, such as `getMe:200`. A handler in the tests sets it up.
@@ -271,9 +275,11 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 **For the MSW handlers:**
 
 - Read request bodies from a clone: `await request.clone().json()` or `.clone().formData()`. The adapter clones the request after the handler has run, so a direct read makes it fail and lose every interaction in that test file. This applies to multipart handlers too. It also happens on MSW 2.15.0, so an older MSW does not help.
+- Read the whole body before answering, also when the answer does not depend on it. Node aborts an upload that is still being sent when the answer is ready, and the recording fails in the same way. `contractRoute` does this for every handler.
+- Do not expect `Origin` or `Referer` in a browser. The browser adds them after the service worker, so the CSRF check of the mocks falls back to `request.referrer` (tested with MSW 3.0.10 in Chrome).
 - Record one request per scenario key. Give a 422 caused by the request body a suffix, such as `<operationId>:422.body`, so the merge script can leave it out.
 - Give each test file its own `pactOutDir`, and empty the parent folder before recording. The adapter names its file after the consumer and provider only, so test files that share a folder overwrite each other (read in its source).
-- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. The default is 200 ms. A slower request is left out of the recording, and only `verifyTest()` fails because of it (read in its source). The tests used 1000 ms.
+- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. The default is 200 ms. A slower request is left out of the recording, and `verifyTest()` does not report every such case (read in its source), so the merge script fails when a required interaction is missing. The tests used 1000 ms.
 - Pass the adapter a silent `logger`; it logs every match by default.
 
 **For the contract verification tests:**
@@ -285,7 +291,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 - Make state handlers thread-safe. They run on a different thread from the test.
 - Reproduce nulls exactly. A timestamp recorded as `null` fails if the API returns a value.
 - Check for extra response fields in a separate conformance test between FastAPI and `libs/contracts`.
-- On the first Linux CI run, compare the hashes of the contract and the generated types with a macOS run. When MSW, the adapter, or `pact-python` changes version, repeat the recording and verification checks. When either TypeScript or the generator changes, repeat the type generation checks.
+- When MSW, the adapter, or `pact-python` changes version, repeat the recording and verification checks. When either TypeScript or the generator changes, repeat the type generation checks.
 
 **For the OpenAPI document and type generation:**
 

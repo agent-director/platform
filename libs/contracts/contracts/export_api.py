@@ -2,13 +2,14 @@
 
 Usage: ``python -m contracts.export_api [--check]``
 
-Writes ``unified-api.openapi.json``, ``schemas/<Name>.schema.json`` and
-``examples.index.json`` to ``libs/contracts/openapi`` with sorted keys and a
-trailing newline, so the output is deterministic. Each schema file is
-self-contained: everything it refers to is copied into its ``$defs``. Schema files
-for components that no longer exist are deleted. The index maps each operation to
-its example files. ``examples/`` itself is read and never changed, and nothing is
-written when a documented response has no example or a file belongs to no route.
+Writes ``unified-api.openapi.json``, ``schemas/<Name>.schema.json``,
+``examples.index.json`` and the 422 example of each route with a path parameter to
+``libs/contracts/openapi`` with sorted keys and a trailing newline, so the output is
+deterministic. Each schema file is self-contained: everything it refers to is copied
+into its ``$defs``. Schema files for components that no longer exist are deleted. The
+index maps each operation to its example files. Every other file in ``examples/`` is
+read and never changed, and nothing is written when a documented response has no
+example or a file belongs to no route.
 With ``--check`` nothing is written; the exit status is 1 when the files differ
 from what the manifest and the examples produce.
 """
@@ -16,19 +17,26 @@ from what the manifest and the examples produce.
 import argparse
 import difflib
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from contracts.manifest import ROUTES
+from pydantic import TypeAdapter, ValidationError
+
+from contracts.conventions import ErrorCode, format_validation_detail
+from contracts.definitions import Slug
+from contracts.manifest import ROUTES, Route
 from contracts.openapi import (
     SCHEMA_REF_PREFIX,
+    ContractError,
     build_openapi,
     map_references,
     resolve_examples,
     schema_closure,
     schema_names,
 )
+from contracts.uids import CUID2_BODY_PATTERN
 
 OPENAPI_DIR = Path(__file__).resolve().parents[1] / "openapi"
 DOCUMENT_NAME = "unified-api.openapi.json"
@@ -74,17 +82,73 @@ def example_files(directory: Path = OPENAPI_DIR / "examples") -> list[str]:
     )
 
 
+_ID_PATTERN = re.compile(rf"\^([a-z]+)-{re.escape(CUID2_BODY_PATTERN)}\$")
+
+
+_SLUG_PATTERN = TypeAdapter(Slug).json_schema()["pattern"]
+
+
+def _path_values(route: Route, name: str) -> tuple[str, str]:
+    """Return a valid and an invalid value of a path parameter.
+
+    ``EXAMPLE_IDS`` in ``apps/ui/src/mocks/scenario.ts`` has the same invalid values.
+    """
+    assert route.path_params is not None
+    field = route.path_params.model_json_schema()["properties"][name]
+    if match := _ID_PATTERN.fullmatch(field.get("pattern", "")):
+        return f"{match[1]}-aexample0000000000000001", "not-an-id"
+    if field.get("pattern") == _SLUG_PATTERN:
+        return "platform-default", "Bad_Slug"
+    raise ContractError(
+        f"{route.operation_id}: no example values for the path parameter {{{name}}}"
+    )
+
+
+def path_error_examples(routes: Sequence[Route]) -> dict[str, dict[str, str]]:
+    """Return the primary 422 example of every route with a path parameter.
+
+    The keys are paths relative to ``openapi/examples``. In each example the first
+    path parameter is invalid and the others are valid. The real models write the
+    text, so it equals what the API answers to the same request.
+    """
+    examples: dict[str, dict[str, str]] = {}
+    for route in routes:
+        if route.path_params is None:
+            continue
+        names = re.findall(r"\{(\w+)\}", route.path)
+        values = {name: _path_values(route, name) for name in names}
+        request = {
+            name: invalid if name == names[0] else valid
+            for name, (valid, invalid) in values.items()
+        }
+        try:
+            route.path_params.model_validate(request)
+        except ValidationError as error:
+            detail = format_validation_detail(error.errors())
+        else:
+            raise ContractError(f"{route.operation_id}: accepts {request}")
+        examples[f"{route.domain}/{route.operation_id}.422.json"] = {
+            "detail": detail,
+            "code": ErrorCode.validation_failed.value,
+        }
+    return examples
+
+
 def render() -> dict[str, bytes]:
     """Return the contents of every generated file, by path in the output directory.
 
-    The examples are always those of `OPENAPI_DIR`.
+    The hand-written examples are always those of `OPENAPI_DIR`.
     """
     document = build_openapi()
     components = document["components"]["schemas"]
     files = {DOCUMENT_NAME: _dump(document)}
     for name in components:
         files[f"schemas/{name}{_SCHEMA_SUFFIX}"] = _dump(_schema_file(name, components))
-    files[EXAMPLES_INDEX_NAME] = _dump(resolve_examples(ROUTES, example_files()))
+    path_errors = path_error_examples(ROUTES)
+    for name, body in path_errors.items():
+        files[f"examples/{name}"] = _dump(body)
+    examples = {*example_files(), *path_errors}
+    files[EXAMPLES_INDEX_NAME] = _dump(resolve_examples(ROUTES, examples))
     return files
 
 

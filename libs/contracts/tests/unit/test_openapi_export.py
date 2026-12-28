@@ -10,7 +10,14 @@ from uuid import UUID
 import pytest
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    create_model,
+)
 
 from contracts import export_api
 from contracts.conventions import (
@@ -19,7 +26,7 @@ from contracts.conventions import (
     ErrorResponse,
     PageQuery,
 )
-from contracts.definitions import LogicalModelDefinition
+from contracts.definitions import LogicalModelDefinition, Slug
 from contracts.export_api import (
     DOCUMENT_NAME,
     EXAMPLES_INDEX_NAME,
@@ -27,9 +34,10 @@ from contracts.export_api import (
     SCHEMA_DIALECT,
     example_files,
     main,
+    path_error_examples,
     render,
 )
-from contracts.manifest import Binary, Route
+from contracts.manifest import ROUTES, Binary, Route
 from contracts.openapi import (
     SCHEMA_REF_PREFIX,
     ContractError,
@@ -38,6 +46,13 @@ from contracts.openapi import (
     map_references,
     resolve_examples,
     schema_names,
+)
+from contracts.uids import (
+    CUID2_BODY_PATTERN,
+    FIRST_PARTY_PREFIXES,
+    ProjectId,
+    UserId,
+    id_pattern,
 )
 
 # Throwaway models and routes
@@ -314,6 +329,28 @@ def test_no_uuid_in_manifest_document(throwaway: dict[str, Any]) -> None:
     # Ids are prefixed text. The throwaway document proves that a UUID is found.
     assert "uuid" in _formats(throwaway)
     assert "uuid" not in _formats(build_openapi())
+
+
+def _patterns(node: object) -> set[str]:
+    if isinstance(node, dict):
+        own = {node["pattern"]} if isinstance(node.get("pattern"), str) else set()
+        return own.union(*(_patterns(value) for value in node.values()))
+    if isinstance(node, list):
+        return set().union(*(_patterns(value) for value in node))
+    return set()
+
+
+def test_an_id_is_recognised_by_the_end_of_its_pattern() -> None:
+    # apps/ui/scripts/merge-pacts.mjs tells an id, which verifies by its shape, from
+    # a slug, which must be equal, by this ending.
+    ending = f"-{CUID2_BODY_PATTERN}$"
+    found = _patterns(build_openapi())
+    ids = found & {id_pattern(prefix) for prefix in FIRST_PARTY_PREFIXES.values()}
+    assert id_pattern("project") in ids
+    assert {pattern for pattern in found if pattern.endswith(ending)} == ids
+    slug = TypeAdapter(Slug).json_schema()["pattern"]
+    assert slug in found
+    assert not slug.endswith(ending)
 
 
 def test_one_path_holds_every_method_of_its_routes() -> None:
@@ -984,6 +1021,60 @@ def test_every_example_problem_is_reported_in_order() -> None:
     ]
 
 
+# The 422 examples of path parameters
+
+
+class ProjectModel(BaseModel):
+    project_id: ProjectId
+    slug: Slug
+
+
+class SlugFirst(BaseModel):
+    slug: Slug
+    user_id: UserId
+
+
+@pytest.mark.parametrize(
+    ("path", "model", "detail"),
+    [
+        (
+            "/projects/{project_id}/models/{slug}",
+            ProjectModel,
+            "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'",
+        ),
+        (
+            "/models/{slug}/users/{user_id}",
+            SlugFirst,
+            "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'",
+        ),
+    ],
+)
+def test_a_path_example_reports_only_the_first_parameter(
+    path: str, model: type[BaseModel], detail: str
+) -> None:
+    found = path_error_examples(
+        [route(path=path, path_params=model, responses={200: Created, **errors(422)})]
+    )
+    assert found == {
+        "catalog/listThings.422.json": {"detail": detail, "code": "validation_failed"}
+    }
+
+
+def test_only_a_route_with_path_parameters_gets_a_path_example() -> None:
+    query_only = route(query=ItemQuery, responses={200: Created, **errors(422)})
+    assert path_error_examples([route(), query_only]) == {}
+
+
+def test_a_path_parameter_of_an_unknown_kind_stops_the_export() -> None:
+    unknown = route(
+        path="/things/{item_id}",
+        path_params=ThingPath,
+        responses={200: Created, **errors(422)},
+    )
+    with pytest.raises(ContractError, match=r"listThings: .*\{item_id\}"):
+        path_error_examples([unknown])
+
+
 # The exporter
 
 
@@ -1002,6 +1093,10 @@ def _committed() -> dict[str, bytes]:
     }
     for path in (OPENAPI_DIR / "schemas").glob("*.schema.json"):
         files[f"schemas/{path.name}"] = path.read_bytes()
+    for listed in ROUTES:
+        if listed.path_params is not None:
+            name = f"examples/{listed.domain}/{listed.operation_id}.422.json"
+            files[name] = (OPENAPI_DIR / name).read_bytes()
     return files
 
 
@@ -1036,7 +1131,7 @@ def test_render_is_deterministic_and_canonical() -> None:
         assert "\r" not in text
         assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
         assert name in (DOCUMENT_NAME, EXAMPLES_INDEX_NAME) or name.startswith(
-            "schemas/"
+            ("schemas/", "examples/")
         )
 
 

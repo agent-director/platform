@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import { after, afterEach, before, test } from "node:test";
+import type { HttpHandler } from "msw";
+import type { operations } from "../contracts/api.d.ts";
+import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
+import { startRecording } from "./pact.ts";
+import {
+	defaultScenario,
+	EXAMPLE_IDS,
+	exampleFor,
+	examplePath,
+	mockFetch,
+	resetScenarios,
+	SCENARIO_KEY_HEADER,
+	SUCCESS_WITHOUT_EXAMPLE,
+	scenariosOf,
+	setScenario,
+} from "./scenario.ts";
+import { server } from "./server.ts";
+
+type JsonBody<Id extends OperationId> = operations[Id] extends {
+	requestBody: { content: { "application/json": infer Body } };
+}
+	? Body
+	: never;
+type Query<Id extends OperationId> = operations[Id]["parameters"] extends {
+	query?: infer Params;
+}
+	? Params
+	: never;
+
+/**
+ * What a request needs besides its path. The recorded contract replays it against the
+ * API, so it must be valid and fit the example of the success.
+ */
+type ExampleRequests = {
+	readonly [Id in OperationId]?: {
+		readonly json?: JsonBody<Id>;
+		readonly form?: () => FormData;
+		readonly query?: Query<Id>;
+	};
+};
+
+/** The query string of a request; a list becomes one entry for each item. */
+function queryString(query: object = {}): string {
+	const params = new URLSearchParams();
+	for (const [name, value] of Object.entries(query)) {
+		for (const item of [value].flat()) params.append(name, String(item));
+	}
+	return params.size > 0 ? `?${params}` : "";
+}
+
+/** Start the mocks for a test file, and reset the scenarios after each test. */
+export function startMockServer(recordedFile?: string): void {
+	let finishRecording = async () => {};
+	before(() => {
+		if (recordedFile) finishRecording = startRecording(server, recordedFile);
+		server.listen({ onUnhandledFrame: "error" });
+	});
+	afterEach(resetScenarios);
+	after(async () => {
+		try {
+			await finishRecording();
+		} finally {
+			server.close();
+		}
+	});
+}
+
+function operationOf({ info }: HttpHandler): OperationId {
+	for (const [id, route] of Object.entries(ROUTES)) {
+		if (route.method === info.method && route.mswPath === info.path) {
+			return id as OperationId;
+		}
+	}
+	throw new Error(`no operation for ${info.method} ${info.path}`);
+}
+
+async function assertAnswer(
+	response: Response,
+	operationId: OperationId,
+	key: string,
+	label = key,
+): Promise<void> {
+	assert.equal(response.status, Number.parseInt(key, 10));
+	assert.equal(
+		response.headers.get(SCENARIO_KEY_HEADER),
+		`${operationId}:${label}`,
+	);
+	if (key !== SUCCESS_WITHOUT_EXAMPLE[operationId]) {
+		assert.deepEqual(await response.json(), exampleFor(operationId, key));
+	} else if (key === "204") {
+		assert.equal(await response.text(), "");
+	}
+}
+
+/**
+ * Test every scenario, the CSRF check and the path parameters of a handler file.
+ *
+ * Under `PACT_RECORD` these requests become the contract, so each scenario that can be
+ * recorded is requested in one form only.
+ */
+export function testHandlers(
+	testFile: string,
+	handlers: readonly HttpHandler[],
+	requests: ExampleRequests = {},
+): void {
+	startMockServer(testFile);
+
+	for (const operationId of handlers.map(operationOf)) {
+		const { method, path: template, params } = ROUTES[operationId];
+		const { json, form, query } = requests[operationId] ?? {};
+		const send = (
+			path = examplePath(operationId),
+			headers: Record<string, string> = {},
+		) =>
+			mockFetch(path + queryString(query), {
+				method,
+				headers,
+				json,
+				body: form?.(),
+			});
+
+		test(`${operationId} is requested with a body exactly when it has one`, () => {
+			const documented = scenariosOf(operationId).includes("400");
+			assert.equal(json !== undefined || form !== undefined, documented);
+		});
+
+		test(`${operationId} answers with a success by default`, async () => {
+			const key = defaultScenario(operationId);
+			await assertAnswer(await send(), operationId, key);
+		});
+
+		for (const key of scenariosOf(operationId)) {
+			test(`${operationId} answers with the scenario ${key}`, async () => {
+				setScenario(operationId, key);
+				const label = key === "422" ? "422.body" : key;
+				await assertAnswer(await send(), operationId, key, label);
+			});
+		}
+
+		for (const name of Object.keys(params)) {
+			test(`${operationId} refuses an invalid ${name}`, async () => {
+				const invalid = EXAMPLE_IDS.invalid[name === "slug" ? "slug" : "id"];
+				const path = examplePath(operationId, { [name]: invalid });
+				const isFirst = template.split("{")[1]?.startsWith(`${name}}`);
+				const label = isFirst ? "422" : "422.path";
+				await assertAnswer(await send(path), operationId, "422", label);
+			});
+		}
+
+		if (Object.keys(params).length > 1) {
+			test(`${operationId} refuses two invalid path parameters`, async () => {
+				const invalid = Object.keys(params).map((name) => [name, "!"]);
+				const path = examplePath(operationId, Object.fromEntries(invalid));
+				await assertAnswer(await send(path), operationId, "422", "422.path");
+			});
+		}
+
+		if (method !== "GET") {
+			test(`${operationId} refuses a request that fails the CSRF check`, async () => {
+				const failures: Record<string, string>[] = [
+					{ "X-Platform-CSRF": "" },
+					{ Origin: "https://evil.example" },
+				];
+				for (const headers of failures) {
+					const response = await send(undefined, headers);
+					await assertAnswer(response, operationId, "403");
+				}
+			});
+		}
+	}
+}

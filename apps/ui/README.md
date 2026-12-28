@@ -33,3 +33,69 @@ Never edit these files by hand, and never merge them by hand after a rebase. Run
 - The budget and quota routes need `platform.usage.view`, which a `viewer` does not have, because spending is more sensitive than the catalog. A viewer sees the catalog pages without budget panels.
 - A route with the status `planned` has no backend yet.
 - `EXAMPLES` is for mocks and tests. Do not import it from a page.
+
+## API mocks
+
+`src/mocks` answers every operation of the API with the examples of the contracts, also the operations that have no backend yet. It uses [Mock Service Worker](https://mswjs.io) (MSW): `server.ts` runs the mocks in Node for tests, and `browser.ts` runs them in a page. No page starts them yet. `public/mockServiceWorker.js` is the script that MSW needs in a browser; `.dockerignore` keeps it out of the image. MSW writes it, so do not edit it. After an update of `msw`, run this and commit the result, or a test fails:
+
+```sh
+mise exec -- pnpm --filter platform-ui exec msw init public --save
+```
+
+### Handlers
+
+Each file in `src/mocks/handlers` holds the operations of one part of the API:
+
+| File | Domain in the route manifest |
+|------|------------------------------|
+| `health.ts` | `health` |
+| `me.ts`, `users.ts`, `surface-identities.ts` | `identity` |
+| `projects.ts`, `members.ts`, `invitations.ts` | `projects`; `invitations.ts` also holds its routes below `/api/me` |
+| `catalog.ts` | `catalog`, with the models that are bound to a project |
+| `admin-jobs.ts` | `admin_jobs` |
+| `usage.ts` | `usage` |
+| `legacy.ts` | None: `/api/config` and `/v1/chat/completions`, which the prototype page uses |
+
+To add an operation, add `http.<method>("<path>", contractRoute("<operationId>"))` to the file of its domain. Write the path as a double-quoted string, with `:name` for a parameter, because `tests/unit/test_module_boundaries.py` reads the source. That test fails when a route of the manifest has no handler or more than one. If the success has no JSON body, also add its status to `SUCCESS_WITHOUT_EXAMPLE` in `scenario.ts`.
+
+The test next to each file except `legacy.ts` calls `testHandlers`, which tests every scenario, the CSRF check and each path parameter of the handlers in it. An operation with a request body needs a valid one there. The types check its fields, but not patterns or lengths.
+
+### Scenarios
+
+A mock answers with the first success. A scenario is a key of `EXAMPLES`, `<status>` or `<status>.<variant>`:
+
+```ts
+setScenario("getMe", "200.observer"); // until resetScenarios()
+```
+
+Call `resetScenarios()` in `afterEach`. For a single request, for example from a development tool, send the header `x-mock-scenario: 200.observer` instead. An unknown scenario is an error.
+
+A mock checks two things itself:
+
+- **CSRF:** a `POST`, `PUT`, `PATCH` or `DELETE` needs `X-Platform-CSRF: 1`, and its `Origin`, or else its `Referer`, must match the page. Otherwise the answer is the 403 `csrf_failed`. A browser adds both headers only after the service worker, so there the mock reads `request.referrer`, and a page with the referrer policy `no-referrer` gets the 403. In Node, `mockFetch` sends the headers. The handlers in `legacy.ts` check `X-Requested-With` instead, as the API does today.
+- **Path parameters:** a value that breaks its pattern gives the 422 of the operation. A slug in the form of an id passes, although the API refuses it, because the pattern does not show that rule.
+
+It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. The upload of a bundle needs a file in the part `bundle`.
+
+### The recorded contract
+
+`pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and for each of them:
+
+- the primary example of each 2xx status and of the 404;
+- the 422 of an invalid first path parameter.
+
+Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape and everything else exactly. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
+
+After you set a route to `implemented`, or change a mock or an example of such a route, record the contract again and commit it:
+
+```sh
+mise exec -- pnpm exec nx run ui:pact-record
+```
+
+`ui:pact-check`, which `make nx-ci` runs, fails when the committed file is out of date.
+
+### Building a page before its backend
+
+- Every operation of the contracts has a mock, so a page needs no backend.
+- Send `X-Platform-CSRF: 1` with every `POST`, `PUT`, `PATCH` and `DELETE`.
+- Start `worker` from `browser.ts` only in development.
