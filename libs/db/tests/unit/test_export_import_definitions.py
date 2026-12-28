@@ -250,12 +250,11 @@ def test_the_export_does_not_depend_on_physical_row_order(
         export_definitions(app_engine(two), tmp_path / "b")
         a, b = read_tree(tmp_path / "a"), read_tree(tmp_path / "b")
         for name in a:
-            if name in {"manifest.yaml", "credentials.yaml", "outside_accounts.yaml"}:
+            if name in {"manifest.yaml", "credentials.yaml"}:
                 continue
-            # created_at / updated_at differ between two seedings; compare the rest
-            assert re.sub(rb'_at: "[^"]*"', b"", a[name]) == re.sub(
-                rb'_at: "[^"]*"', b"", b[name]
-            ), name
+            # Times and the ids of accounts differ between two seedings.
+            varying = rb'_at: "[^"]*"|acct-[a-z0-9]{24}'
+            assert re.sub(varying, b"", a[name]) == re.sub(varying, b"", b[name]), name
 
 
 def test_pack_twice_gives_identical_bytes_and_round_trips(

@@ -3,9 +3,9 @@
 The plan resolves every natural-key reference to an id, gives each new row its id
 (a credential and an outside account keep the id they were exported with), checks
 each row with the same ``validate_row`` the write path uses, and orders the
-inserts. It also lists the conflicts with what the target already holds. Building a plan reads no database
-state beyond the snapshot it is given, so a dry run and an apply see the same
-plan for the same snapshot.
+inserts. It also lists the conflicts with what the target already holds. Building a
+plan reads no database state beyond the snapshot it is given, so a dry run and an
+apply see the same plan for the same snapshot.
 """
 
 from collections import defaultdict
@@ -49,8 +49,8 @@ _PASSED_THROUGH: Final = frozenset({"json", "plain", "time", "numeric"})
 def target_index(snapshot: Snapshot) -> dict[tuple[str, Key], str]:
     """Map ``(kind, natural key)`` to the id of every row the target holds.
 
-    A row of a table without an id (such as ``project_members``) is in the map with an empty
-    id, as in the bundle's own index, so the keys are all the target's rows.
+    A row of a table without an id (such as ``project_members``) is in the map with
+    an empty id, as in the bundle's own index, so the keys are all the target's rows.
     """
     index: dict[tuple[str, Key], str] = {}
     for kind in DEFINITION_KINDS:
@@ -391,7 +391,8 @@ def find_conflicts(plan: Plan, target: Snapshot, merge: bool) -> list[str]:
 
     Natural keys (a null part matches a null part), preserved ids (of credentials
     and outside accounts) and the ``(project, position)`` of repository bindings are
-    always checked; without ``merge``, a table the plan writes to that already holds rows is a conflict too.
+    always checked; without ``merge``, a table the plan writes to that already holds
+    rows is a conflict too.
     """
     conflicts: set[str] = set()
     for kind in DEFINITION_KINDS:

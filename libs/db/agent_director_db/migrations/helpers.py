@@ -125,11 +125,11 @@ BASELINE_REVISION = "0001_baseline"
 # its runs and their events. It holds nothing on identities, credentials, outside
 # accounts, areas, deployments, audit events or decisions. The listing is the
 # whole grant: the role gets no default privileges, so a table added later is out
-# of its reach until it is listed here. The listing carries no revision per privilege: it is
-# edited in place with the baseline until the first release. The runner holds
-# the role to the listing as it stands, so changing a released role's listing
-# needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS`` has),
-# or a database that lacks the change would be refused.
+# of its reach until it is listed here. The listing carries no revision per
+# privilege: it is edited in place with the baseline until the first release. The
+# runner holds the role to the listing as it stands, so changing a released role's
+# listing needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS``
+# has), or a database that lacks the change would be refused.
 #
 # The column lists are allow-lists, written out and never computed as "every
 # column but": a column that nobody lists stays out of the worker's reach for the
@@ -1211,9 +1211,9 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     ``integration_id``) or ``"global_only"`` (for a row that is shared across
     projects: only a global credential, and none that belongs to an outside account,
     or one person's account would serve every project, or was made for an
-    integration). A credential made for a definition is not
-    accepted for an override of it, nor the other way round: an override has a
-    transport of its own, so the secret would go to another address. A missing
+    integration). A credential made for a definition is not accepted for an override
+    of it, nor the other way round: an override has a transport of its own, so the
+    secret would go to another address. A missing
     credential raises ``23503`` here rather than passing: the foreign key is
     checked at the end of the statement, so a data-modifying CTE that wrote the
     row before the credential would otherwise skip the rule. The compared columns
@@ -1238,14 +1238,14 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
         raise ValueError(f"unknown credential rule: {rule!r}")
     condition, message, event = conditions[rule]
     if rule == "integration_binding":
-        integration_sql = """
+        extra_checks_sql = """
   IF c_integration IS NOT NULL
      AND c_integration IS DISTINCT FROM NEW.integration_id THEN
     RAISE EXCEPTION 'the credential was made for another integration'
       USING ERRCODE = 'P0001';
   END IF;"""
     else:
-        integration_sql = """
+        extra_checks_sql = """
   IF c_account IS NOT NULL THEN
     RAISE EXCEPTION 'a credential of an outside account cannot be used here'
       USING ERRCODE = 'P0001';
@@ -1271,7 +1271,7 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
   END IF;
   IF {condition} THEN
     RAISE EXCEPTION '{message}' USING ERRCODE = 'P0001';
-  END IF;{integration_sql}
+  END IF;{extra_checks_sql}
   RETURN NEW;""",
     )
     _create_trigger(

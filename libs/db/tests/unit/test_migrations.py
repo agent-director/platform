@@ -872,7 +872,7 @@ def test_the_worker_role_lists_what_it_reads_and_what_it_writes() -> None:
     assert updated.isdisjoint({"id", "owner_id", "project_id", "task_id", "created_at"})
     assert list(columns("project_integration_bindings")) == ["SELECT"]
     bindings = columns("project_integration_bindings")["SELECT"]
-    assert "credential_id" not in bindings
+    assert {"account_id", "credential_id"}.isdisjoint(bindings)
     assert import_columns <= set(bindings)
     reads = {table for table, privileges in tables.items() if privileges == ("SELECT",)}
     assert reads == set(tables) - {"runs", "run_events", "project_integration_bindings"}

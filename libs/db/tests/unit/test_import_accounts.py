@@ -1,14 +1,14 @@
 """Outside accounts and data areas in a bundle: ids, role grants, closure and locks."""
 
-import hashlib
 import json
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from _concurrency_support import Waiter, pause
+from _concurrency_support import Waiter, blocked_by, pause
 from _import_support import (
     Signer,
     app_engine,
@@ -61,17 +61,20 @@ def _whole(source: DbEnv, tmp_path: Path) -> tuple[Path, Signer]:
 
 
 def _merge_bundle(
-    pair: tuple[DbEnv, DbEnv], tmp_path: Path, kind: str, edit: Edit
+    pair: tuple[DbEnv, DbEnv], tmp_path: Path, edits: Mapping[str, Edit]
 ) -> tuple[Path, Signer, DbEnv]:
-    """A bundle of one kind for a target that holds the seed but no tool binding."""
+    """A bundle of the edited kinds, for a target with the seed but no tool binding."""
     source, target = pair
     seed_definitions(owner_engine(source.owner), 1)
     seed_definitions(owner_engine(target.owner), 2)
     with connect(target.owner) as connection:
         run_sql(connection, f"DELETE FROM {BINDINGS}")
     signer = Signer(tmp_path)
-    bundle = export_signed(app_engine(source), signer, tmp_path / "b", kinds=[kind])
-    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
+    bundle = export_signed(
+        app_engine(source), signer, tmp_path / "b", kinds=list(edits)
+    )
+    for kind, edit in edits.items():
+        rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
     return bundle, signer, target
 
 
@@ -96,11 +99,6 @@ def _account_id(env: DbEnv, slug: str) -> str:
     )
 
 
-def _sha256(value: object) -> str:
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
 # --- Ids -----------------------------------------------------------------------------
 
 
@@ -122,6 +120,32 @@ def test_an_account_keeps_its_id_and_an_area_gets_a_new_one(
     assert ids(target, "outside_accounts") == ids(source, "outside_accounts")
     assert len(ids(target, "data_areas")) == 2
     assert ids(target, "data_areas").isdisjoint(ids(source, "data_areas"))
+
+
+@pytest.mark.parametrize(
+    ("slug", "accepted"),
+    [
+        ("sk-" + "a1b2c3d4e5f6" * 3, False),
+        ("redacted-slug", False),
+        ("sk-platform-inference-gateway", True),
+    ],
+)
+def test_a_model_slug_that_looks_like_a_key_is_not_imported(
+    slug: str, accepted: bool, pair: Any, tmp_path: Path
+) -> None:
+    def rename(rows: list[Any]) -> None:
+        rows[:] = [row for row in rows if row["slug"] == "base-model"]
+        rows[0]["slug"] = slug
+
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {"logical_models": rename})
+    if accepted:
+        assert _run(target, bundle, signer, merge=True).conflicts == []
+        return
+    with pytest.raises(ImportRejected) as error:
+        _run(target, bundle, signer, merge=True)
+    assert str(error.value).startswith("logical_models[0]: ")
+    assert "slug" in str(error.value)
+    assert slug not in str(error.value)
 
 
 def test_an_account_without_its_id_is_refused(pair: Any, tmp_path: Path) -> None:
@@ -229,7 +253,7 @@ def test_the_account_of_a_credential_that_nothing_uses_is_part_of_the_hash(
 def test_binding_an_existing_account_without_a_credential_needs_the_flag(
     pair: Any, tmp_path: Path
 ) -> None:
-    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, _only_personal)
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: _only_personal})
     report = _run(target, bundle, signer, merge=True)
     (entry,) = report.role_grants
     assert (entry["scope"], entry["login"]) == ("account", "bob")
@@ -246,7 +270,7 @@ def test_a_second_area_for_an_existing_project_is_one_grant(
 ) -> None:
     # ``beta`` has ``personal`` already.
     bundle, signer, target = _merge_bundle(
-        pair, tmp_path, "project_areas", _areas_of("beta", "work")
+        pair, tmp_path, {"project_areas": _areas_of("beta", "work")}
     )
     (entry,) = _run(target, bundle, signer, merge=True).role_grants
     assert (entry["project_owner"], entry["project_slug"]) == ("alice", "beta")
@@ -257,7 +281,7 @@ def test_two_new_areas_are_one_grant_and_a_first_one_is_none(
     pair: Any, tmp_path: Path
 ) -> None:
     bundle, signer, target = _merge_bundle(
-        pair, tmp_path, "project_areas", _areas_of("omega", "work")
+        pair, tmp_path, {"project_areas": _areas_of("omega", "work")}
     )
     assert _run(target, bundle, signer, merge=True).role_grants == []
 
@@ -276,7 +300,7 @@ def test_a_bundle_cannot_name_an_account_of_another_owner(
         _only_personal(rows)
         rows[0].update(owner="bob", project="gamma", integration="gh-http")
 
-    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, steal)
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: steal})
     with connect(target.owner) as connection:
         # The tool resolves, so only the account can be the reason.
         run_sql(
@@ -293,48 +317,30 @@ def test_a_bundle_cannot_name_an_account_of_another_owner(
 
 
 @pytest.mark.parametrize(
-    "change",
+    "changes",
     [
-        "UPDATE outside_accounts SET slug = 'other' WHERE slug = 'gh-bob'",
-        "UPDATE data_areas SET slug = 'other' WHERE slug = 'personal'",
-        "UPDATE users SET login = 'robert' WHERE login = 'bob'",
+        # The bundle finds the account by its slug, so another one takes it over.
+        (
+            "UPDATE outside_accounts SET slug = 'old' WHERE slug = 'gh-bob'",
+            (
+                "INSERT INTO outside_accounts (id, owner_id, slug, name, provider,"
+                " kind, area_id) SELECT 'acct-' || repeat('b', 24), owner_id, 'gh-bob',"
+                " 'Other', 'github', 'bot', area_id FROM outside_accounts"
+                " WHERE slug = 'old'"
+            ),
+        ),
+        ("UPDATE data_areas SET slug = 'other' WHERE slug = 'personal'",),
+        ("UPDATE users SET login = 'robert' WHERE login = 'bob'",),
     ],
 )
 def test_a_rename_after_the_dry_run_is_refused_by_the_apply(
-    change: str, pair: Any, tmp_path: Path
+    changes: tuple[str, ...], pair: Any, tmp_path: Path
 ) -> None:
-    source, target = pair
-    seed_definitions(owner_engine(source.owner), 1)
-    seed_definitions(owner_engine(target.owner), 2)
-    with connect(target.owner) as connection:
-        run_sql(connection, f"DELETE FROM {BINDINGS}")
-        run_sql(
-            connection, "UPDATE outside_accounts SET slug = 'gh' WHERE slug = 'gh-bob'"
-        )
-    signer = Signer(tmp_path)
-    bundle = export_signed(app_engine(source), signer, tmp_path / "b", kinds=[BINDINGS])
-
-    def edit(rows: list[Any]) -> None:
-        _only_personal(rows)
-        rows[0]["account"] = "gh"
-
-    rewrite_rows(bundle, signer, f"{BINDINGS}.yaml", edit)
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: _only_personal})
     seen = _run(target, bundle, signer, merge=True).role_grants_sha256
     with connect(target.owner) as connection:
-        if "outside_accounts" in change:
-            # The bundle finds the account by its slug, so another one takes it over.
-            run_sql(
-                connection, "UPDATE outside_accounts SET slug = 'old' WHERE slug = 'gh'"
-            )
-            run_sql(
-                connection,
-                "INSERT INTO outside_accounts (id, owner_id, slug, name, provider, kind,"
-                " area_id) SELECT %s, owner_id, 'gh', 'Other', 'github', 'bot', area_id"
-                " FROM outside_accounts WHERE slug = 'old'",
-                (make_id("acct"),),
-            )
-        else:
-            run_sql(connection, change)
+        for statement in changes:
+            run_sql(connection, statement)
     with pytest.raises(ImportRejected, match="the grant list changed"):
         run_import(
             app_engine(target),
@@ -365,7 +371,7 @@ def test_the_audit_row_keeps_only_the_id_of_an_account(
     # The login says whom the tool acts as; no hash of a guessable field is kept.
     assert binding["login"] == "bob"
     assert binding["target"]["account"] == {"id": _account_id(target, "gh-bob")}
-    assert mixed["target"] == {"areas_sha256": _sha256(["personal", "work"])}
+    assert mixed["target"] == {"areas_total": 2}
     assert mixed["project_slug"] == "alpha"
 
 
@@ -437,7 +443,7 @@ def test_a_project_export_holds_its_areas_and_only_their_accounts(
 def test_what_an_account_grant_shows_is_locked_until_the_commit(
     statement: str, waits: bool, pair: Any, tmp_path: Path
 ) -> None:
-    bundle, signer, target = _merge_bundle(pair, tmp_path, BINDINGS, _only_personal)
+    bundle, signer, target = _merge_bundle(pair, tmp_path, {BINDINGS: _only_personal})
     waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
     _apply(
         target,
@@ -451,11 +457,42 @@ def test_what_an_account_grant_shows_is_locked_until_the_commit(
     assert waiter.error is None
 
 
+def _new_credential_of_bob(rows: list[Any]) -> None:
+    rows[:] = [row for row in rows if row["slug"] == "login-client"]
+    rows[0].update(
+        id="cred-" + "n" * 24, slug="bobs-client", account="gh-bob", integration=None
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1 FROM outside_accounts WHERE slug = 'gh-bob' FOR NO KEY UPDATE",
+        "UPDATE data_areas SET slug = 'renamed' WHERE slug = 'personal'",
+        "UPDATE users SET login = 'renamed' WHERE login = 'bob'",
+    ],
+)
+def test_the_account_of_an_imported_credential_is_locked_until_the_commit(
+    statement: str, pair: Any, tmp_path: Path
+) -> None:
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {"credentials": _new_credential_of_bob}
+    )
+    waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
+    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
+    waiter.join()
+    (entry,) = report.role_grants
+    assert entry["target"] is not None
+    assert entry["target"]["account"]["slug"] == "gh-bob"
+    assert waiter.blocked is True
+    assert waiter.error is None
+
+
 def test_an_area_added_by_another_session_waits_for_the_import(
     pair: Any, tmp_path: Path
 ) -> None:
     bundle, signer, target = _merge_bundle(
-        pair, tmp_path, "project_areas", _areas_of("omega", "work")
+        pair, tmp_path, {"project_areas": _areas_of("omega", "work")}
     )
     waiter = Waiter(
         target.owner,
@@ -486,45 +523,43 @@ def _add_an_override(rows: list[Any]) -> None:
     rows[0]["slug"] = "another-custom-tool"
 
 
+_BIND = (
+    f"INSERT INTO {BINDINGS} (id, owner_id, project_id, name, integration_id)"
+    " SELECT 'binding-' || repeat('b', 24), p.owner_id, p.id, 'theirs', i.id"
+    " FROM projects AS p, integrations AS i"
+    " WHERE p.slug = 'beta' AND i.slug = 'custom-tool'"
+)
+# It locks the override, whose slug is part of a key, and then checks its global.
+_RENAME = (
+    "UPDATE integrations SET slug = 'renamed', name = name WHERE slug = 'custom-tool'"
+)
+
+
 @pytest.mark.parametrize(
-    ("kind", "edit"),
-    [(BINDINGS, _bind_an_override), ("integrations", _add_an_override)],
+    ("kind", "edit", "statement"),
+    [
+        (BINDINGS, _bind_an_override, _BIND),
+        ("integrations", _add_an_override, _BIND),
+        (BINDINGS, _bind_an_override, _RENAME),
+    ],
 )
 def test_an_import_that_adds_an_area_and_an_override_does_not_deadlock(
     kind: str,
     edit: Edit,
+    statement: str,
     pair: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Another session binds an override between the locks and the inserts.
+    """Another session binds or renames an override between the locks and the inserts.
 
     It locks the overridden global and then waits for the project, so the import has
     to hold the global already.
     """
-    source, target = pair
-    seed_definitions(owner_engine(source.owner), 1)
-    seed_definitions(owner_engine(target.owner), 2)
-    with connect(target.owner) as connection:
-        run_sql(connection, f"DELETE FROM {BINDINGS}")
-    signer = Signer(tmp_path)
-    bundle = export_signed(
-        app_engine(source), signer, tmp_path / "b", kinds=["project_areas", kind]
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {"project_areas": _areas_of("beta", "work"), kind: edit}
     )
-
-    rewrite_rows(bundle, signer, "project_areas.yaml", _areas_of("beta", "work"))
-    rewrite_rows(bundle, signer, f"{kind}.yaml", edit)
-    waiter = Waiter(
-        target.owner,
-        lambda other: run_sql(
-            other,
-            f"INSERT INTO {BINDINGS} (id, owner_id, project_id, name, integration_id)"
-            " SELECT %s, p.owner_id, p.id, 'theirs', i.id"
-            " FROM projects AS p, integrations AS i"
-            " WHERE p.slug = 'beta' AND i.slug = 'custom-tool'",
-            (make_id("binding"),),
-        ),
-    )
+    waiter = Waiter(target.owner, lambda other: run_sql(other, statement))
     insert_plan = importer._insert_plan
 
     def bind_first(connection: Connection, *args: Any) -> None:
@@ -538,3 +573,36 @@ def test_an_import_that_adds_an_area_and_an_override_does_not_deadlock(
     assert report.applied is True
     assert waiter.blocked is True
     assert waiter.error is None
+
+
+def test_an_import_locks_an_overridden_tool_before_the_project(
+    pair: Any, tmp_path: Path
+) -> None:
+    """The other session holds the global already and asks for the project next.
+
+    An import that held the project while it waits for the global would deadlock.
+    """
+    bundle, signer, target = _merge_bundle(
+        pair,
+        tmp_path,
+        {"project_areas": _areas_of("beta", "work"), BINDINGS: _bind_an_override},
+    )
+    reports: list[ImportReport] = []
+    thread = threading.Thread(
+        target=lambda: reports.append(_apply(target, bundle, signer, merge=True))
+    )
+    with connect(target.owner, autocommit=False) as other:
+        run_sql(
+            other,
+            "SELECT id FROM integrations WHERE slug = 'shared-tool' FOR NO KEY UPDATE",
+        )
+        thread.start()
+        try:
+            assert blocked_by(target, other.info.backend_pid)
+            run_sql(other, _BIND)
+        finally:
+            other.commit()
+            thread.join(30)
+    assert not thread.is_alive()
+    assert [report.applied for report in reports] == [True]
+    assert scalar(target.owner, f"SELECT count(*) FROM {BINDINGS}") == 2

@@ -37,9 +37,10 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 8. target ``logical_models`` rows that an inserted binding gives to a project,
    ``FOR UPDATE``, in id order, so that no deployment can be added to them;
 9. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order;
-10. the target's global definitions that an inserted override, or an inserted binding
-    of an override, refers to, ``FOR NO KEY UPDATE``, table by table and in id order.
-    The triggers take the same locks during the inserts;
+10. table by table, the target's definitions that an inserted binding binds, ``FOR KEY
+    SHARE``, and then the globals that these or an inserted override refer to,
+    ``FOR NO KEY UPDATE``, each in id order. The triggers take the same locks in the
+    same order during the inserts;
 11. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
     no other session can add one. They come last, because a session that binds a
     definition locks that and its global first, and the project, through the foreign
@@ -668,101 +669,59 @@ def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
         connection.close()
 
 
-def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> bool:
-    """Lock what ``targets`` names and has not been locked yet; report whether anything was."""
-    users = [item for item in targets.users if item not in held]
-    # A user can need both locks, so a shared one is remembered under a name of its own.
-    represented = [
-        item
-        for item in targets.represented_users
-        if item not in held and item not in users and f"share:{item}" not in held
+# The rows that are locked together with a row that they belong to.
+_DEPENDENT_LOCKS: Final[Mapping[tuple[str, str], str]] = {
+    ("users", "UPDATE"): (
+        "SELECT 1 FROM project_members WHERE user_id = ANY(:ids) "
+        'ORDER BY project_id COLLATE "C", user_id COLLATE "C" FOR SHARE'
+    ),
+    ("logical_models", "UPDATE"): (
+        "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
+        'ORDER BY id COLLATE "C" FOR SHARE'
+    ),
+}
+
+
+def _lock_rows(
+    connection: Connection, targets: LockTargets, held: set[tuple[str, str, str]]
+) -> bool:
+    """Lock what ``targets`` names and has not been locked yet; report whether anything was.
+
+    ``held`` holds the table, strength and id of each lock, because one row can need
+    several. The order below is the lock order in the module docstring.
+    """
+    order: list[tuple[str, str, tuple[str, ...]]] = [
+        ("users", "UPDATE", targets.users),
+        ("users", "SHARE", targets.represented_users),
+        ("credentials", "SHARE", targets.credentials),
+        ("outside_accounts", "SHARE", targets.accounts),
+        ("data_areas", "SHARE", targets.areas),
+        ("integrations", "SHARE", targets.integrations),
+        ("logical_models", "UPDATE", targets.models),
     ]
-    shared = {
-        table: [item for item in wanted if item not in held]
-        for table, wanted in (
-            ("credentials", targets.credentials),
-            ("outside_accounts", targets.accounts),
-            ("data_areas", targets.areas),
-            ("integrations", targets.integrations),
-        )
-    }
-    models = [item for item in targets.models if item not in held]
-    # Also remembered under names of their own: a global can be locked ``FOR SHARE``
-    # as an integration that a binding uses.
-    overridden = [
-        (table, [item for item in wanted if f"override:{item}" not in held])
-        for table, wanted in targets.overridden
-    ]
-    projects = [item for item in targets.projects if item not in held]
-    if users:
+    for item in targets.definitions:
+        order.append((item.table, "KEY SHARE", item.bound))
+        order.append((item.table, "NO KEY UPDATE", item.overridden))
+    order.append(("projects", "UPDATE", targets.projects))
+
+    locked = False
+    for table, strength, ids in order:
+        wanted = [item for item in ids if (table, strength, item) not in held]
+        if not wanted:
+            continue
         connection.execute(
             text(
-                'SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR UPDATE"
+                f"SELECT id FROM {table} WHERE id = ANY(:ids) "
+                f'ORDER BY id COLLATE "C" FOR {strength}'
             ),
-            {"ids": users},
+            {"ids": wanted},
         )
-        connection.execute(
-            text(
-                "SELECT 1 FROM project_members WHERE user_id = ANY(:ids) "
-                'ORDER BY project_id COLLATE "C", user_id COLLATE "C" FOR SHARE'
-            ),
-            {"ids": users},
-        )
-    for table, wanted in (("users", represented), *shared.items()):
-        if wanted:
-            connection.execute(
-                text(
-                    f"SELECT id FROM {table} WHERE id = ANY(:ids) "
-                    'ORDER BY id COLLATE "C" FOR SHARE'
-                ),
-                {"ids": wanted},
-            )
-    if models:
-        connection.execute(
-            text(
-                "SELECT id FROM logical_models WHERE id = ANY(:ids) "
-                'ORDER BY id COLLATE "C" FOR UPDATE'
-            ),
-            {"ids": models},
-        )
-        connection.execute(
-            text(
-                "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
-                'ORDER BY id COLLATE "C" FOR SHARE'
-            ),
-            {"ids": models},
-        )
-    for table, wanted in overridden:
-        if wanted:
-            connection.execute(
-                text(
-                    f"SELECT id FROM {table} WHERE id = ANY(:ids) "
-                    'ORDER BY id COLLATE "C" FOR NO KEY UPDATE'
-                ),
-                {"ids": wanted},
-            )
-    if projects:
-        connection.execute(
-            text(
-                'SELECT id FROM projects WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR UPDATE"
-            ),
-            {"ids": projects},
-        )
-    held.update(users, *shared.values(), models, projects)
-    held.update(f"share:{item}" for item in represented)
-    held.update(f"override:{item}" for _table, wanted in overridden for item in wanted)
-    return any(
-        (
-            users,
-            represented,
-            *shared.values(),
-            models,
-            *(wanted for _table, wanted in overridden),
-            projects,
-        )
-    )
+        dependents = _DEPENDENT_LOCKS.get((table, strength))
+        if dependents is not None:
+            connection.execute(text(dependents), {"ids": wanted})
+        held.update((table, strength, item) for item in wanted)
+        locked = True
+    return locked
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:
@@ -794,7 +753,7 @@ def _apply_locked(
         snapshot, existing = Snapshot(), frozenset[Any]()
         conflicts = _lock_empty_target(connection)
     else:
-        held: set[str] = set()
+        held: set[tuple[str, str, str]] = set()
         for _ in range(_LOCK_PASSES):
             try:
                 snapshot = read_snapshot(connection)

@@ -70,7 +70,7 @@ from agent_director_db.models.config_schemas import (
     validate_row,
 )
 from contracts import enums as contract_enums
-from contracts.catalog import CredentialType
+from contracts.catalog import REDACTED_SLUG, CredentialType
 from contracts.definitions import (
     AgentDefinition,
     AgentInstructionProfile,
@@ -590,6 +590,16 @@ def test_natural_keys_and_deferred_positions() -> None:
         ("agent_instruction_profiles", ("agent_id", "position")),
         ("workflow_edges", ("from_node_id", "position")),
     }
+
+
+def test_the_slug_of_a_model_cannot_be_a_generated_key() -> None:
+    generated = "sk-" + "a1b2c3d4e5f6" * 3
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(LogicalModel, {"slug": generated})
+    assert generated not in str(caught.value)
+    with pytest.raises(RowValidationError):
+        validate_row(LogicalModel, {"slug": REDACTED_SLUG})
+    validate_row(LogicalModel, {"slug": "sk-platform-inference-gateway"})
 
 
 def test_every_slug_and_node_key_carries_the_registry_built_rule() -> None:

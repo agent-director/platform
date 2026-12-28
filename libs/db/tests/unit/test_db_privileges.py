@@ -987,9 +987,9 @@ EXPECTED_WORKER_RELATION_PRIVILEGES = {
 }
 
 # Every column privilege the worker role holds at head, written out: it reads
-# every column of a project's integration binding but ``credential_id``, inserts
-# its runs and events without the import fields and updates five columns of a
-# run.
+# every column of a project's integration binding but ``account_id`` and
+# ``credential_id``, inserts its runs and events without the import fields and
+# updates five columns of a run.
 EXPECTED_WORKER_COLUMN_PRIVILEGES = {
     *(
         ("project_integration_bindings", column, "SELECT")
@@ -1305,6 +1305,10 @@ _EVENT_VALUES = (
     "statement",
     [
         "SELECT credential_id FROM project_integration_bindings",
+        "SELECT account_id FROM project_integration_bindings",
+        "SELECT id FROM outside_accounts",
+        "SELECT id FROM data_areas",
+        "SELECT project_id FROM project_areas",
         "SELECT * FROM project_integration_bindings",
         "SELECT id FROM project_integration_bindings WHERE credential_id IS NULL",
         "UPDATE project_integration_bindings SET config = '{}'",

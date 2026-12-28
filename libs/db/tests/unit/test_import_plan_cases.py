@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,8 @@ from agent_director_db.yamlio import snapshot as snapshot_module
 from agent_director_db.yamlio.export import export_definitions
 from agent_director_db.yamlio.grants import (
     ENTRY_KEYS,
+    DefinitionLocks,
+    LockTargets,
     RoleGrantEntry,
     audit_view,
     lock_targets,
@@ -1128,6 +1131,61 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
         "project_integration_bindings",
         "project_logical_model_bindings",
     }
+
+
+class _RecordingConnection:
+    """Stands in for a connection and keeps the statements and ids it is given."""
+
+    def __init__(self) -> None:
+        self.locks: list[tuple[str, str, list[str]]] = []
+
+    def execute(self, statement: Any, parameters: dict[str, list[str]]) -> None:
+        found = re.search(r"FROM (\w+) .* FOR ([A-Z ]+)$", str(statement))
+        assert found is not None, str(statement)
+        self.locks.append((found[1], found[2], parameters["ids"]))
+
+
+def test_an_apply_takes_its_row_locks_in_the_documented_order_and_once() -> None:
+    targets = LockTargets(
+        users=("u1",),
+        represented_users=("u1", "u2"),
+        credentials=("c1",),
+        accounts=("a1",),
+        areas=("d1",),
+        integrations=("i1",),
+        models=("m1",),
+        definitions=(
+            DefinitionLocks("integrations", ("i1", "i2"), ("i3",)),
+            DefinitionLocks("agents", (), ("g1",)),
+        ),
+        projects=("p1",),
+    )
+    held: set[tuple[str, str, str]] = set()
+    first = _RecordingConnection()
+    assert importer._lock_rows(cast("Any", first), targets, held) is True
+    # The order of the list in the docstring of ``yamlio/import_.py``.
+    assert first.locks == [
+        ("users", "UPDATE", ["u1"]),
+        ("project_members", "SHARE", ["u1"]),
+        ("users", "SHARE", ["u1", "u2"]),
+        ("credentials", "SHARE", ["c1"]),
+        ("outside_accounts", "SHARE", ["a1"]),
+        ("data_areas", "SHARE", ["d1"]),
+        ("integrations", "SHARE", ["i1"]),
+        ("logical_models", "UPDATE", ["m1"]),
+        ("model_deployments", "SHARE", ["m1"]),
+        ("integrations", "KEY SHARE", ["i1", "i2"]),
+        ("integrations", "NO KEY UPDATE", ["i3"]),
+        ("agents", "NO KEY UPDATE", ["g1"]),
+        ("projects", "UPDATE", ["p1"]),
+    ]
+    again = _RecordingConnection()
+    assert importer._lock_rows(cast("Any", again), targets, held) is False
+    assert again.locks == []
+    # A later pass locks only what is new.
+    more = dataclasses.replace(targets, accounts=("a1", "a2"))
+    assert importer._lock_rows(cast("Any", again), more, held) is True
+    assert again.locks == [("outside_accounts", "SHARE", ["a2"])]
 
 
 def test_render_all_is_gone_because_export_renders_through_render_kind() -> None:

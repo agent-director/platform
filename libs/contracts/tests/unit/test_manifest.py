@@ -842,7 +842,10 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         {202, 400, 404, 409, 410, 422, 503},
         (
             "allow_role_grants=true additionally requires platform.users.manage",
-            "applying a credential grant additionally requires platform.catalog.manage",
+            (
+                "applying a credential or account grant additionally requires "
+                "platform.catalog.manage"
+            ),
             ONE_JOB,
             "a bundle that is unknown, or that the caller may not use, is a 404",
             "expected_sha256 must equal the sha256 of the bundle (409)",
@@ -964,7 +967,10 @@ CATALOG_OWNER = (
     "installation; a record of another owner counts as missing"
 )
 MODEL_CONTENT = (
-    "each deployment credential must name an existing global credential (422)",
+    (
+        "each deployment credential must name an existing global credential that "
+        "belongs to no outside account and was not made for an integration (422)"
+    ),
     (
         "the host of each deployment must be one that the configuration of the "
         "platform allows for its provider and its credential (422)"

@@ -576,7 +576,7 @@ def _accounts() -> None:
     op.create_index(
         op.f("ix_project_areas_owner_id"), "project_areas", ["owner_id"], unique=False
     )
-    # The owner decides whose projects may use an account.
+    # ``owner_id`` is fixed as well: it decides whose projects may use an account.
     helpers.make_immutable_columns(op, "data_areas", ["id", "owner_id"])
     helpers.make_immutable_columns(
         op,

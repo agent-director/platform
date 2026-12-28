@@ -65,7 +65,7 @@ from agent_director_db.models.config_schemas import (
     register_text_list_guard,
     register_text_rule,
 )
-from contracts.conditions import ConditionError, parsecontracts.catalog import is_generated_key
+from contracts.conditions import ConditionError, parsecontracts.catalog import is_accepted_slug
 from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
@@ -675,11 +675,9 @@ for _model in (
 ):
     register_slug(_model, "slug")
 register_slug(Integration, "provider")
-# The API refuses such a slug, because the list of models shows it to everyone who
-# can read the catalog. The database holds no CHECK for it.
-register_text_rule(
-    LogicalModel, "slug", "not a credential", lambda slug: not is_generated_key(slug)
-)
+# A list of models shows a slug to everyone who can read the catalog, so one that looks
+# like a key is refused, as in the API. The database holds no CHECK for this rule.
+register_text_rule(LogicalModel, "slug", "not a credential", is_accepted_slug)
 register_slug(WorkflowNode, "node_key")
 register_tool_name(BlockIntegrationRequirement)
 # The bundle model refuses this slug, so a stored one could be exported and then

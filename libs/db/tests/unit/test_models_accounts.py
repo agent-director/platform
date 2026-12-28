@@ -38,7 +38,7 @@ from agent_director_db import enums, ids
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
 from agent_director_db.models.accounts import DataArea, OutsideAccount
-from agent_director_db.models.catalogue import Integration, LogicalModel
+from agent_director_db.models.catalogue import Integration
 from agent_director_db.models.config_schemas import RowValidationError, validate_row
 
 # ruff: noqa: F811 - tests take the imported fixture ``world``
@@ -135,14 +135,6 @@ def test_the_write_path_applies_the_text_rules(model: type) -> None:
     for column, value in refused:
         with pytest.raises(RowValidationError):
             validate_row(model, {column: value})
-
-
-def test_the_slug_of_a_model_cannot_be_a_generated_key() -> None:
-    generated = "sk-" + "a1b2c3d4e5f6" * 3
-    with pytest.raises(RowValidationError) as caught:
-        validate_row(LogicalModel, {"slug": generated})
-    assert generated not in str(caught.value)
-    validate_row(LogicalModel, {"slug": "sk-platform-inference-gateway"})
 
 
 # --- Accounts --------------------------------------------------------------------------
@@ -347,6 +339,13 @@ def test_an_account_is_only_for_a_tool_of_its_provider(world: World) -> None:
     )
     for integration in (slack, none, sandbox):
         _refused(world, _bind(world, integration=integration), OTHER_PROVIDER)
+    # So a tool in the sandbox gets no credential, with or without its account.
+    credential = _stored(world, lambda b: b.credential(account_id=world.account))
+    for account, message in ((world.account, OTHER_PROVIDER), (None, NO_ACCOUNT)):
+        bind = _bind(
+            world, integration=sandbox, account_id=account, credential_id=credential
+        )
+        _refused(world, bind, message)
     binding = _stored(world, _bind(world))
     error = error_of_sql(
         world.env,
@@ -428,6 +427,36 @@ def test_a_row_written_before_its_account_is_refused(world: World) -> None:
         assert "the account named by" in str(error), first[0]
 
 
+def test_a_binding_written_before_its_integration_is_refused(world: World) -> None:
+    integration = make_id("integ")
+    binding: dict[str, object] = {
+        "owner_id": world.owner,
+        "project_id": world.project,
+        "name": "tool",
+        "integration_id": integration,
+        "account_id": world.account,
+    }
+    late: dict[str, object] = {
+        "id": integration,
+        "owner_id": world.owner,
+        "slug": "late",
+        "name": "n",
+        "kind": "platform_mcp",
+        "transport": STDIO,
+        "provider": "slack",
+    }
+    error = error_of_action(
+        world.env,
+        lambda c: _binding_before(
+            c,
+            ("project_integration_bindings", "binding", binding),
+            ("integrations", late),
+        ),
+    )
+    assert error.sqlstate == "23503"
+    assert "the integration named by" in str(error)
+
+
 # --- Areas -------------------------------------------------------------------------------
 
 
@@ -497,6 +526,18 @@ def test_an_area_in_use_stays(
         run_sql(connection, f"DELETE FROM {table} WHERE id = %s", (row,))
         run_sql(connection, *_remove_area(world))
     assert scalar(world.env, "SELECT count(*) FROM project_areas") == 0
+
+
+def test_a_mixed_project_can_lose_the_area_it_does_not_use(world: World) -> None:
+    personal = _stored(world, lambda b: b.area())
+    with _transaction(world.env) as connection:
+        Builder(connection, world.owner).project_area(world.project, personal)
+    _stored(world, _bind(world))
+    _stored(world, _project_credential(world))
+    with connect(world.env) as connection:
+        run_sql(connection, "DELETE FROM project_areas WHERE area_id = %s", (personal,))
+    error = error_of_sql(world.env, *_remove_area(world))
+    assert IN_USE in str(error)
 
 
 # --- Concurrency -------------------------------------------------------------------------

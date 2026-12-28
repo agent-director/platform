@@ -118,7 +118,10 @@ _CATALOG_OWNER_CONSTRAINT = (
 )
 
 _MODEL_CONTENT_CONSTRAINTS = (
-    "each deployment credential must name an existing global credential (422)",
+    (
+        "each deployment credential must name an existing global credential that "
+        "belongs to no outside account and was not made for an integration (422)"
+    ),
     (
         "the host of each deployment must be one that the configuration of the "
         "platform allows for its provider and its credential (422)"
@@ -654,7 +657,7 @@ ROUTES: tuple[Route, ...] = (
         constraints=(
             "allow_role_grants=true additionally requires platform.users.manage",
             (
-                "applying a credential grant additionally requires "
+                "applying a credential or account grant additionally requires "
                 "platform.catalog.manage"
             ),
             _ONE_ACTIVE_JOB_CONSTRAINT,
