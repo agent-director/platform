@@ -65,11 +65,13 @@ _PRIVATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_CREDENTIAL_BYTES = 1024
 _MAX_FACTS_BYTES = 16 * 1024**2
 _TCP_USER_TIMEOUT_MS = 80_000
+_IDLE_LIMIT = "60s"
 # For ``upload.json``, for what ``set.json`` adds to ``facts.json``, and for the
 # rounding of every file to whole blocks.
 _SMALL_FILES_BYTES = 64 * 1024
 _SPACE_HINT = "give the volume of the backup more space"
-_INSTALLATION = r"^[a-z0-9-]{1,40}$"
+_INSTALLATION_NAME = r"[a-z0-9-]{1,40}"
+_INSTALLATION = rf"^{_INSTALLATION_NAME}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
 
 _logger = logging.getLogger("agent_director_db.backup_set")
@@ -147,7 +149,8 @@ class UploadManifest(StrictModel):
 
     version: Literal[1]
     prefix: str = Field(
-        pattern=r"^[a-z0-9-]{1,40}/[0-9]{1,20}/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/$"
+        pattern=rf"^{_INSTALLATION_NAME}"
+        r"/[0-9]{1,20}/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/$"
     )
     taken_at: AwareDatetime
     files: tuple[UploadFile, ...] = Field(min_length=2, max_length=3)
@@ -211,8 +214,8 @@ def _require_own_directory(path: Path) -> None:
         raise BackupSetError(f"{path} is not a directory")
     if info.st_uid != os.geteuid():
         raise BackupSetError(
-            f"{path} belongs to another user; name a folder below it, which is "
-            "then created"
+            f"{path} belongs to another user; use a folder of your own, such as one "
+            "below it"
         )
 
 
@@ -391,6 +394,21 @@ def _shared_migration_lock(connection: Connection, timeout_s: float) -> Generato
             connection.invalidate()
 
 
+def _limit_idle_session(connection: Connection) -> None:
+    """Let the server end the session, and with it the migration lock, when we freeze.
+
+    ``snapshot_digests`` has a limit of its own, but only inside its transaction and
+    only until one of its statements fails. These apply before, between and after.
+    """
+    for name, value in (
+        ("idle_session_timeout", _IDLE_LIMIT),
+        ("idle_in_transaction_session_timeout", _IDLE_LIMIT),
+        # A shorter value of the database would switch the one above off.
+        ("transaction_timeout", "0"),
+    ):
+        connection.exec_driver_sql(f"SET {name} = '{value}'")
+
+
 def _create_engine(environ: Mapping[str, str]) -> Engine:
     """An engine whose connections notice within about 80 seconds that the server is gone.
 
@@ -427,6 +445,7 @@ class _Dumper:
         try:
             with engine.connect() as raw:
                 connection = raw.execution_options(isolation_level="AUTOCOMMIT")
+                _limit_idle_session(connection)
                 lock = (
                     _shared_migration_lock(connection, self._lock_timeout_s)
                     if source.takes_migration_lock
@@ -728,6 +747,7 @@ def _seal(
         taken_at=facts.taken_at,
         files=(*dumps, sealed_description),
     )
+    work_folder.require()
     out_folder.require()
     _write_private(out / UPLOAD_FILE, manifest)
     return manifest

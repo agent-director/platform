@@ -140,13 +140,6 @@ def test_the_ciphertext_file_is_private_and_never_overwritten(tmp_path: Path) ->
         backup_crypto.encrypt_file(plain, cipher, [_VALID])
 
 
-def test_a_failed_encryption_leaves_no_ciphertext(tmp_path: Path) -> None:
-    cipher = tmp_path / "missing.bin.age"
-    with pytest.raises(FileNotFoundError):
-        backup_crypto.encrypt_file(tmp_path / "missing.bin", cipher, [_VALID])
-    assert not cipher.exists()
-
-
 def test_encrypting_for_nobody_is_refused(tmp_path: Path) -> None:
     plain = tmp_path / "plain.bin"
     plain.write_bytes(b"rows")

@@ -180,8 +180,6 @@ def _open_snapshot(
     # The first setting makes the server look for that while a statement runs.
     for name, value in _CLIENT_CHECKS.items():
         _set_local(connection, name, value)
-    # The session is idle while pg_dump runs.
-    _set_local(connection, "idle_in_transaction_session_timeout", "0")
     # A value that the database sets has started a timer, which only 0 stops.
     _set_local(connection, "transaction_timeout", "0")
     if math.isfinite(left):
@@ -190,6 +188,8 @@ def _open_snapshot(
         _set_local(
             connection, "transaction_timeout", _milliseconds(left + _FROZEN_MARGIN_S)
         )
+    # The session is idle while pg_dump runs.
+    _set_local(connection, "idle_in_transaction_session_timeout", "0")
     # An error is better than a digest of the rows a policy lets through.
     _set_local(connection, "row_security", "off")
     try:
@@ -240,6 +240,10 @@ def _attempt(
         ):
             raise BackupTimeoutError(
                 "locking or reading the tables exceeded the time budget"
+            ) from None
+        if isinstance(exc.orig, psycopg.errors.IdleInTransactionSessionTimeout):
+            raise DatabaseUnavailable(
+                "the server ended the session of a backup that stood still; retry it"
             ) from None
         if isinstance(
             exc.orig,

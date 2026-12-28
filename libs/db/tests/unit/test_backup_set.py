@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import types
@@ -38,6 +39,8 @@ from _migration_support import (
     write_test_revision,
 )
 from fixtures.seed_records import seed_records
+from psycopg import sql
+from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import (
     backup,
@@ -570,6 +573,12 @@ def test_the_client_notices_a_server_that_is_gone(
     def snapshot(connection: Any, **arguments: Any) -> digests.DatabaseDigests:
         raw = connection.connection.driver_connection
         options.update(raw.info.get_parameters())
+        for name in (
+            "idle_session_timeout",
+            "idle_in_transaction_session_timeout",
+            "transaction_timeout",
+        ):
+            options[name] = connection.exec_driver_sql(f"SHOW {name}").scalar_one()
         return real(connection, **arguments)
 
     monkeypatch.setattr(backup_set, "snapshot_digests", snapshot)
@@ -578,6 +587,70 @@ def test_the_client_notices_a_server_that_is_gone(
     assert options["keepalives_interval"] == "10"
     assert options["keepalives_count"] == "5"
     assert options["tcp_user_timeout"] == "80000"
+    assert options["idle_session_timeout"] == "1min"
+    assert options["idle_in_transaction_session_timeout"] == "1min"
+    assert options["transaction_timeout"] == "0"
+
+
+@pytest.mark.parametrize(
+    ("moment", "code"),
+    [
+        ("before the transaction", 75),
+        ("after its start", 75),
+        ("after a failed statement", 1),
+    ],
+)
+def test_the_server_frees_the_migration_lock_of_a_frozen_dump(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, moment: str, code: int
+) -> None:
+    monkeypatch.setattr(backup_set, "_IDLE_LIMIT", "3s")
+    engine = create_sync(case.environ)
+    frozen: list[bool] = []
+
+    def holders() -> int:
+        with engine.connect() as connection:
+            return len(locks.lock_holders(connection))
+
+    def freeze() -> None:
+        assert holders() == 1
+        frozen.append(wait_until(lambda: holders() == 0))
+
+    if moment == "before the transaction":
+        client_major = backup.client_major
+
+        def version(*arguments: Any) -> int:
+            major = client_major(*arguments)
+            freeze()
+            return major
+
+        monkeypatch.setattr(backup, "client_major", version)
+    elif moment == "after its start":
+        run = digests._run
+
+        def begin(connection: Any, statement: sql.Composable) -> Any:
+            result = run(connection, statement)
+            if "BEGIN" in repr(statement):
+                freeze()
+            return result
+
+        monkeypatch.setattr(digests, "_run", begin)
+    else:
+
+        def fail(connection: Any, _name: str) -> digests.TableDigest:
+            try:
+                connection.exec_driver_sql("SELECT 1 / 0")
+            except DBAPIError:
+                freeze()
+                raise
+            raise AssertionError("the statement did not fail")
+
+        monkeypatch.setattr(digests, "_table_digest", fail)
+    try:
+        assert case.dump_command(monkeypatch) == code
+    finally:
+        engine.dispose()
+    assert frozen == [True]
+    assert _names(case.work) == set()
 
 
 def test_databases_on_two_servers_are_refused(
@@ -877,7 +950,7 @@ def test_a_refused_vikunja_login_exits_75_and_leaves_nothing(
     )
     printed = capfd.readouterr()
     assert code == 75
-    assert "nobody_here" in printed.err or "no_such_database" in printed.err
+    assert ("nobody_here" if wrong == "user" else database) in printed.err
     assert SENTINEL not in printed.out + printed.err
     assert _names(case.work) == set()
 
@@ -1334,7 +1407,7 @@ def test_a_folder_of_another_user_is_refused_with_the_cure(
 ) -> None:
     other = os.geteuid() + 1
     monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
-    with pytest.raises(BackupSetError, match="name a folder below it"):
+    with pytest.raises(BackupSetError, match="such as one below it"):
         backup_set._private_directory(tmp_path)
 
 
@@ -1489,11 +1562,53 @@ def test_a_dump_whose_folder_was_replaced_touches_only_its_own_files(
         case.dump(vikunja_credentials=None)
     assert len(moved) == 1
     assert _names(moved[0]) == set()
+    assert _names(case.work) == _PLAIN | _SEALED
     assert set(_contents(case.work).values()) == {b"of another run"}
 
 
+def test_a_blocked_dump_whose_folder_was_replaced_touches_only_its_own_files(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup._run_process
+    moved: list[Path] = []
+
+    def run(argv: list[str], **options: Any) -> "subprocess.CompletedProcess[str]":
+        if not any(argument.startswith("--snapshot=") for argument in argv):
+            return real(argv, **options)
+        moved.append(_replace(case.work))
+        return subprocess.CompletedProcess(argv, 1, "", "timeout\nLOCK TABLE")
+
+    monkeypatch.setattr(backup, "_run_process", run)
+    with pytest.raises(BackupSetError, match="was moved, deleted or replaced"):
+        case.dump(vikunja_credentials=None)
+    assert len(moved) == 1
+    assert _names(case.work) == _PLAIN | _SEALED
+    assert set(_contents(case.work).values()) == {b"of another run"}
+
+
+def test_a_failed_encryption_in_a_replaced_folder_touches_only_its_own_files(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moved: list[Path] = []
+
+    def read(_self: object, _size: int = -1, /) -> bytes:
+        moved.append(_replace(dumped.out))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(backup_crypto._HashingReader, "read", read)
+    # The library makes an error of its own out of it.
+    with pytest.raises(Exception, match="disk full"):
+        dumped.seal()
+    assert len(moved) == 1
+    assert _names(moved[0]) == set()
+    assert _names(dumped.work) == set()
+    assert _names(dumped.out) == _PLAIN | _SEALED
+    assert set(_contents(dumped.out).values()) == {b"of another run"}
+
+
 @pytest.mark.parametrize(
-    ("option", "files"), [("work", 1), ("work", 2), ("out", 1), ("out", 2), ("out", 3)]
+    ("option", "files"),
+    [("work", 1), ("work", 2), ("work", 3), ("out", 1), ("out", 2), ("out", 3)],
 )
 def test_a_seal_whose_folder_was_replaced_touches_only_its_own_files(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch, option: str, files: int
@@ -1523,7 +1638,8 @@ def test_a_seal_whose_folder_was_replaced_touches_only_its_own_files(
         dumped.seal()
     assert len(calls) == files
     assert _names(moved[0]) == set()
-    assert _names(folder) == _PLAIN | _SEALED
+    written = {"set.json"} if (option, files) == ("work", 3) else set()
+    assert _names(folder) == _PLAIN | _SEALED | written
     other = dumped.out if option == "work" else dumped.work
     assert _names(other) == set()
 
@@ -1970,11 +2086,52 @@ def test_a_changed_upload_file_is_refused(dumped: _Case) -> None:
         (("files",), [files[2]]),
         (("files",), [files[0], *files]),
         (("taken_at",), "2026-12-27T03:04:05"),
-        (("prefix",), "home/1/../20261227T030405Z-00000000/"),
         (("version",), 2),
     ):
         with pytest.raises(BackupSetError, match="upload.json is not valid"):
             backup_set.parse_upload(_changed(upload, *path, value=value))
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "home/1/../20261227T030405Z-00000000/",
+        "../1/20261227T030405Z-00000000/",
+        "home/1/20261227T030405Z-00000000",
+        "home/x/20261227T030405Z-00000000/",
+        "home//20261227T030405Z-00000000/",
+        f"home/{'1' * 21}/20261227T030405Z-00000000/",
+        "HOME/1/20261227T030405Z-00000000/",
+        f"{'a' * 41}/1/20261227T030405Z-00000000/",
+        "home/1/20261227T030405Z-0000000/",
+        "home/1/20261227T030405Z-0000000G/",
+        "home/1/2026-12-27-00000000/",
+    ],
+)
+def test_an_unsafe_upload_prefix_is_refused(dumped: _Case, prefix: str) -> None:
+    dumped.seal()
+    upload = json.loads((dumped.out / "upload.json").read_text(encoding="utf-8"))
+    valid = "home/1/20261227T030405Z-0000000f/"
+    changed = _changed(upload, "prefix", value=valid)
+    assert backup_set.parse_upload(changed).prefix == valid
+    with pytest.raises(BackupSetError, match="upload.json is not valid: prefix"):
+        backup_set.parse_upload(_changed(upload, "prefix", value=prefix))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("system_identifier", "12a"),
+        ("system_identifier", ""),
+        ("system_identifier", "1" * 21),
+        ("installation", "../home"),
+    ],
+)
+def test_facts_that_would_make_an_unsafe_prefix_are_refused(
+    field: str, value: str
+) -> None:
+    with pytest.raises(BackupSetError, match=f"facts.json is not valid: {field}"):
+        backup_set.parse_facts(_changed(_facts(), field, value=value))
 
 
 def test_facts_without_the_platform_database_are_refused(dumped: _Case) -> None:

@@ -541,7 +541,7 @@ def dump_database(
     *,
     snapshot: str | None = None,
 ) -> None:
-    """Write a custom-format dump of ``public`` to the new file ``target``.
+    """Write a custom-format dump of ``public`` to ``target``, replacing an older file.
 
     With ``snapshot`` the dump holds what that exported snapshot sees. The session
     that exported it holds locks and is idle, so a ``pg_dump`` that queues behind a
@@ -560,12 +560,10 @@ def dump_database(
     )
     if result.returncode != 0 and "zstd" in result.stderr.lower():
         _logger.warning("pg_dump lacks zstd support; using its default compression")
-        target.unlink(missing_ok=True)
         result = _run_tool([pg_dump, *args, file_arg], "pg_dump", environ, budget)
     if result.returncode == 0:
         return
     if snapshot is not None and _LOCK_WAIT_PATTERN.search(result.stderr):
-        target.unlink(missing_ok=True)
         raise DumpBlockedError(
             "pg_dump could not lock a table that another session wants to change"
         )

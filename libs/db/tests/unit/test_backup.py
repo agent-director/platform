@@ -876,13 +876,25 @@ def test_only_a_dump_of_a_snapshot_can_be_blocked_by_a_waiting_session(
         backup.dump_database(
             "/bin/pg_dump", target, environ, budget, snapshot="00000003-1"
         )
-    assert not target.exists()
     with pytest.raises(BackupVerificationError, match="statement timeout"):
         backup.dump_database("/bin/pg_dump", target, environ, budget)
     with_snapshot, without = spy.tool_calls("pg_dump")
     assert "--snapshot=00000003-1" in with_snapshot
     assert "--lock-wait-timeout=10000" in with_snapshot
     assert not any(a.startswith(("--snapshot", "--lock-wait")) for a in without)
+
+
+def test_a_tool_sees_no_other_variable_of_this_process(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "of-this-process")
+    seen = tmp_path / "seen"
+    tool = _fake_tool(tmp_path, f'/usr/bin/env > "{seen}"')
+    backup.dump_database(tool, tmp_path / "x.dump", environ, backup.Budget(60))
+    found = seen.read_text(encoding="utf-8")
+    assert f"PGDATABASE={environ['PGDATABASE']}" in found
+    assert "AWS_" not in found
+    assert "DB_BACKUP_" not in found
 
 
 @pytest.mark.parametrize(
@@ -923,6 +935,8 @@ def test_a_client_without_zstd_falls_back_to_default_compression(
     def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
         if "--compress=zstd:3" in argv:
             attempts.append(argv)
+            # The second attempt must write over what the first one left.
+            Path(argv[-1].removeprefix("--file=")).write_bytes(b"x" * 1_000_000)
             return _completed(
                 argv,
                 returncode=1,

@@ -100,8 +100,8 @@ def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
 def encrypt_file(plain: Path, cipher: Path, recipients: Sequence[str]) -> str:
     """Stream ``plain`` into the new file ``cipher`` and return the plaintext SHA-256.
 
-    ``cipher`` is created exclusively with mode ``0600`` and removed again when
-    encryption fails.
+    ``cipher`` is created exclusively with mode ``0600``. After an error the caller
+    removes it, because only the caller knows whether the path still names its folder.
     """
     parsed = [_x25519.Recipient.from_str(entry) for entry in recipients]
     if not parsed:
@@ -111,13 +111,9 @@ def encrypt_file(plain: Path, cipher: Path, recipients: Sequence[str]) -> str:
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
         _PRIVATE_FILE_MODE,
     )
-    try:
-        with os.fdopen(descriptor, "wb") as writer, plain.open("rb") as source:
-            reader = _HashingReader(source)
-            _pyrage.encrypt_io(reader, writer, parsed)
-    except BaseException:
-        cipher.unlink(missing_ok=True)
-        raise
+    with os.fdopen(descriptor, "wb") as writer, plain.open("rb") as source:
+        reader = _HashingReader(source)
+        _pyrage.encrypt_io(reader, writer, parsed)
     return reader.sha256.hexdigest()
 
 

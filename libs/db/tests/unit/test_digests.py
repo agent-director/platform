@@ -310,8 +310,8 @@ def test_each_step_limits_its_statements_to_what_is_left(
     found: list[str] = []
     real = digests._table_digest
 
-    def show(connection: Connection) -> None:
-        found.append(connection.exec_driver_sql("SHOW statement_timeout").scalar_one())
+    def show(connection: Connection, name: str = "statement_timeout") -> None:
+        found.append(connection.exec_driver_sql(f"SHOW {name}").scalar_one())
 
     def digest(connection: Connection, name: str) -> TableDigest:
         show(connection)
@@ -319,13 +319,19 @@ def test_each_step_limits_its_statements_to_what_is_left(
 
     monkeypatch.setattr(digests, "_table_digest", digest)
     with _autocommit(fresh_db.owner) as connection:
+
+        def during(_snapshot: str) -> None:
+            show(connection)
+            # A minute more than was left when the transaction began.
+            show(connection, "transaction_timeout")
+
         snapshot_digests(
             connection,
             lock_timeout_s=5,
-            during=lambda _snapshot: show(connection),
+            during=during,
             remaining=lambda step: left[step],
         )
-    assert found == ["30s", "7s"]
+    assert found == ["30s", "110s", "7s"]
 
 
 def test_the_server_probes_the_client_while_the_tables_are_locked(
