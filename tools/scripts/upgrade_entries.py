@@ -240,14 +240,6 @@ def render(entries: Sequence[Entry]) -> str:
 # --- Rules for a change -----------------------------------------------------
 
 
-def require_history(root: Path) -> None:
-    """A shallow clone lacks release tags and commits, which would read as no release."""
-    if release.git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise release.ReleaseError(
-            "this is a shallow clone; fetch the full history and the v* tags first"
-        )
-
-
 def release_trees(root: Path, base: str) -> list[tuple[str, release.Source]]:
     """The newest release and the one in preparation, each if there is one.
 
@@ -344,20 +336,15 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
             )
 
 
-def is_breaking(subject: str) -> bool:
-    if match := release.CONVENTIONAL_SUBJECT.match(subject):
-        return match["breaking"] is not None
-    if MISPLACED_MARK.match(subject):
+def breaking_mark(subject: str, body: str) -> str | None:
+    """What marks a change as breaking, by the rule that ``release.py suggest`` uses."""
+    match = release.CONVENTIONAL_SUBJECT.match(subject)
+    if match is None and MISPLACED_MARK.match(subject):
         raise release.ReleaseError(
             f"the title {shown(subject)} has a `!` but is not in the form "
             "`type(scope)!: text`"
         )
-    return False
-
-
-def breaking_mark(subject: str, body: str) -> str | None:
-    """What marks a change as breaking, by the rule that ``release.py suggest`` uses."""
-    if is_breaking(subject):
+    if match and match["breaking"]:
         return f"the title {shown(subject)}"
     if release.has_breaking_footer(body):
         return "a BREAKING CHANGE footer in the description"
@@ -411,7 +398,6 @@ def require_for_commits(root: Path, base: str) -> None:
 
     A later commit of the same merge group must not undo what an earlier one added.
     """
-    require_history(root)
     chain = release.first_parent(root, "HEAD")
     if base not in chain:
         raise release.ReleaseError(f"{base} is not on the first-parent history of HEAD")
@@ -447,7 +433,7 @@ def command_check(args: argparse.Namespace, root: Path) -> None:
     source = release.WorkingTree(root)
     read_entries(source)
     if args.base is not None:
-        require_history(root)
+        release.require_full_history(root)
         check_against_releases(root, base_commit(args, root).sha, source)
 
 
@@ -463,13 +449,13 @@ def command_render(args: argparse.Namespace, root: Path) -> None:
 
 
 def command_require(args: argparse.Namespace, root: Path) -> None:
+    release.require_full_history(root)
     if args.pull_request is None:
         require_for_commits(root, args.base)
-    else:
-        require_history(root)
-        title, body = read_pull_request(args.pull_request)
-        base = base_commit(args, root).sha
-        require_for_pull_request(root, title, body, base, release.WorkingTree(root))
+        return
+    title, body = read_pull_request(args.pull_request)
+    base = base_commit(args, root).sha
+    require_for_pull_request(root, title, body, base, release.WorkingTree(root))
 
 
 def build_parser() -> argparse.ArgumentParser:

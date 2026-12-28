@@ -33,7 +33,7 @@ reason = "The key orchestrator-password moved to platform-orchestrator."
 | `title` | yes | The change in one line |
 | `breaks` | yes | What stops working without the steps, in one line |
 | `steps` | yes | What the operator does, one line per step, in order. It must cover everything that the scripts do |
-| `data` | no | `"kept"` (default), or `"not-carried"` when the new version cannot take over the old data. The second is allowed only until the first release commit |
+| `data` | no | `"kept"` (default), or `"not-carried"` when the new version cannot take over the old data. The second is allowed only until the first release commit, even if that version is skipped later |
 | `expected_changes` | no | Differences that are part of the change. `kind` is `column`, `table`, `secret`, `volume` or `workflow`. `name` and `reason` are one line each |
 
 Each text has at most 500 characters, and an unknown key is refused. An entry never switches a check off: it only holds steps and names expected differences.

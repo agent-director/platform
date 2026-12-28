@@ -9,7 +9,6 @@ import argparse
 import base64
 import fnmatch
 import functools
-import importlib
 import importlib.util
 import json
 import os
@@ -148,6 +147,14 @@ def git_bytes(root: Path, *args: str) -> bytes:
 
 def git(root: Path, *args: str) -> str:
     return git_bytes(root, *args).decode("utf-8")
+
+
+def require_full_history(root: Path) -> None:
+    """A shallow clone lacks release tags and commits, which would read as no release."""
+    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise ReleaseError(
+            "this is a shallow clone; fetch the full history and the v* tags first"
+        )
 
 
 def parse_version(text: str) -> tuple[int, int, int]:
@@ -540,10 +547,16 @@ def write_atomic(path: Path, data: bytes) -> None:
     os.replace(temporary, path)
 
 
-def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
-    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored."""
+def version_tags(
+    root: Path, merged: str | None = None
+) -> list[tuple[tuple[int, int, int], str]]:
+    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored.
+
+    With ``merged``, only the tags that this commit contains.
+    """
+    only = ("--merged", merged) if merged else ()
     tags: list[tuple[tuple[int, int, int], str]] = []
-    for tag in git(root, "tag", "--list", "v*").split("\n"):
+    for tag in git(root, "tag", "--list", "v*", *only).split("\n"):
         if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
             tags.append((parse_version(tag[1:]), tag))
     return sorted(tags)
@@ -1164,20 +1177,6 @@ def describe_unusable(images: dict[str, ImageState]) -> str:
     )
 
 
-def newest_release_before(root: Path, base: str) -> tuple[str, str] | None:
-    """Version and commit of the newest release that ``base`` contains.
-
-    A release that is not in the history of ``base`` is newer than the change, and
-    starting there would test a downgrade.
-    """
-    chain = set(git(root, "rev-list", base, "--").split())
-    for _, tag in reversed(version_tags(root)):
-        commit = commit_of(root, f"refs/tags/{tag}")
-        if commit in chain:
-            return tag.removeprefix("v"), commit
-    return None
-
-
 def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBase:
     """The published version that an upgrade to ``head`` starts from.
 
@@ -1185,8 +1184,7 @@ def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBas
     otherwise ``base`` or the nearest earlier first-parent commit whose images are all
     published. The images are those that the chosen commit defines.
     """
-    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    require_full_history(root)
     if commit_of(root, base) not in git(root, "rev-list", head, "--").split():
         raise ReleaseError(
             f"{base} is not in the history of {head}, so an upgrade from it could be a "
@@ -1199,14 +1197,17 @@ def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBas
         "--name-only",
         "--no-renames",
         "--ignore-submodules=none",
-        commit_of(root, base),
-        commit_of(root, head),
+        base,
+        head,
         "--",
         *RELEASE_BASE_PATHS,
     )
-    newest = newest_release_before(root, base) if changed else None
-    if newest is not None:
-        version, commit = newest
+    # A release that the base does not contain is newer than the change, so starting there
+    # would test a downgrade.
+    releases = version_tags(root, merged=base) if changed else []
+    if releases:
+        tag = releases[-1][1]
+        version, commit = tag.removeprefix("v"), commit_of(root, f"refs/tags/{tag}")
         if unusable := unusable_images(root, commit, runner, tag=version):
             raise ReleaseError(
                 f"the images of v{version} are not usable: {describe_unusable(unusable)}"
@@ -1800,8 +1801,7 @@ def require_version_bump_only(
 
 def resolve_release_commit(root: Path, version: str, ref: str) -> str:
     """The first-parent commit of ``ref`` that bumped every version file to ``version``."""
-    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    require_full_history(root)
     paths = sorted({field.path for field in version_files(GitCommit(root, ref))})
     listing = git(
         root,

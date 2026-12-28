@@ -814,11 +814,8 @@ def test_the_ci_step_sees_the_releases_a_shallow_checkout_lacks(ci: CiStep) -> N
     git(ci.origin, "tag", "v0.0.1")
     add_entry(ci.origin, "2027-01-01-x")
     base = commit_all(ci.origin, "feat!: adds x")
-    git(ci.origin, "switch", "-q", "-c", "change")
     shutil.rmtree(ci.origin / "upgrades/2027-01-01-x")
-    commit_all(ci.origin, "wip")
-    git(ci.origin, "switch", "-q", "main")
-    git(ci.origin, "merge", "-q", "--no-ff", "-m", "Merge", "change")
+    merge_commit(ci.origin, "wip")
     done = ci.run("pull_request", title="chore: tidies")
     assert done.returncode == 1 and "was deleted" in done.stderr
     done = ci.run("merge_group", base=base)

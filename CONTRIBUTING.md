@@ -573,7 +573,6 @@ Entries are not kept forever:
 - Before the first release, delete all of them. Only `upgrades/README.md` stays.
 - After that, an entry may be deleted once the newest release contains it. `scan-and-lint` refuses to delete it earlier. If the change was reverted before a release, rewrite the entry to say so.
 - The content of a release is fixed from its release commit on, hours before its tag exists. From then on `scan-and-lint` refuses to change the entries it contains. To correct one, write a new entry.
-- `data = "not-carried"` is allowed only until the first release commit, even if that version is skipped later. After that a change has to carry the data over.
 - An entry that repeats another one word for word is refused, but one with small edits is not. The reviewer has to notice that.
 
 ### Database Migrations
