@@ -253,16 +253,17 @@ def test_the_transaction_and_its_locks_end_after_an_error(fresh_db: DbEnv) -> No
         assert snapshot_digests(connection, lock_timeout_s=5).tables
 
 
+@pytest.mark.parametrize("stopped_by", [SystemExit(143), KeyboardInterrupt()])
 def test_a_stop_drops_the_connection_without_waiting_for_the_server(
-    fresh_db: DbEnv,
+    fresh_db: DbEnv, stopped_by: BaseException
 ) -> None:
     _notes(fresh_db.owner)
 
     def stop(_snapshot: str) -> None:
-        raise SystemExit(143)
+        raise stopped_by
 
     with _autocommit(fresh_db.owner) as connection:
-        with pytest.raises(SystemExit):
+        with pytest.raises(type(stopped_by)):
             snapshot_digests(connection, lock_timeout_s=5, during=stop)
         assert connection.invalidated
     assert wait_until(lambda: not _is_locked(fresh_db.owner))

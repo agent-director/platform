@@ -482,6 +482,8 @@ def test_the_commands_never_print_a_password(
     printed = capfd.readouterr()
     assert f"dumped vikunja at {_HEAD}: " in printed.err
     assert "sealed 3 files for home/" in printed.err
+    for key in case.environ["DB_BACKUP_AGE_RECIPIENTS"].split(","):
+        assert backup_crypto.recipient_fingerprint(key.strip()) in printed.err
     assert printed.out == ""
     assert SENTINEL not in printed.err
     assert _names(case.out) == _SEALED

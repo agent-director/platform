@@ -21,7 +21,7 @@ A backup counts only if it can be restored without the machine that made it, and
 - Pre-migration dumps stay in RustFS. They serve the rollback of one upgrade in a living cluster.
 
 ### What a backup is
-- A backup is a **set**: `platform.dump.age`, `vikunja.dump.age` and `set.json.age`. `set.json.age` is uploaded last, so a set without it is incomplete and is ignored.
+- A backup is a **set**: `platform.dump.age`, `vikunja.dump.age` and `set.json.age`. An installation where the task tracker never ran has no `vikunja.dump.age`. `set.json.age` is uploaded last, so a set without it is incomplete and is ignored.
 - Databases are encrypted with **`age`** for public keys, by the tool that already encrypts the pre-migration dumps, and for at least two recipients. With `restic` the cluster would hold a password that opens every old backup, and would need the right to delete. `restic` stays possible for the shadow repositories.
 - The **private key never enters the cluster**, not even during a restore. The operator's computer decrypts and streams the dump into a short-lived pod.
 - The count and the digest of every table come from **the dump's own snapshot**. One session locks the tables, exports its snapshot for `pg_dump`, and then counts and hashes. A row that is written meanwhile is in neither, so a restored table must give the same digest.

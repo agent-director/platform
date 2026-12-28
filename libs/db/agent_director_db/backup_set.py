@@ -126,7 +126,7 @@ class SetFacts(_Header):
 
 
 class BackupSet(_Header):
-    """``set.json``: the whole description of a set. It exists only encrypted."""
+    """``set.json``: the whole description of a set. It leaves the work folder only encrypted."""
 
     databases: dict[DatabaseName, SealedDatabase]
 
@@ -607,8 +607,9 @@ def dump_set(
     The platform database is read under the shared migration lock, so no migration
     runs meanwhile. ``dump_timeout_s`` is one budget for all databases, counted from
     the moment that lock is held. After an error no plain file is left in ``folder``,
-    unless the folder was refused or another run holds it. The caller calls
-    ``folder.discard`` when a signal ends this function.
+    unless the folder was refused, another run holds it, or a file cannot be
+    removed, which is logged or ends the run. The caller calls ``folder.discard``
+    when a signal ends this function.
     """
     work = folder.path
     _private_directory(work, for_plain_data=True)
@@ -687,6 +688,11 @@ def _recipients(environ: Mapping[str, str]) -> tuple[str, ...]:
             f"{MIN_RECIPIENTS} different recipients; with a single one, a lost key "
             "makes every backup worthless"
         )
+    # A set does not show for whom it is encrypted.
+    _logger.info(
+        "recipients=%s",
+        ",".join(backup_crypto.recipient_fingerprint(r) for r in recipients),
+    )
     return recipients
 
 
@@ -817,8 +823,9 @@ def seal_set(
 ) -> UploadManifest:
     """Encrypt what ``dump_set`` wrote for every recipient, without a database login.
 
-    The plain files are deleted, also after an error. Only ``keep_plain`` leaves the
-    dumps and ``facts.json`` after success, for the check that restores them.
+    The plain files are deleted, also after an error; one that cannot be removed is
+    logged or ends the run. Only ``keep_plain`` leaves the dumps and ``facts.json``
+    after success, for the check that restores them.
 
     An earlier set in the output folder stays until everything that the new one needs
     has been checked. After a later error the folder holds none of the set's files.
