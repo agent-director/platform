@@ -130,8 +130,9 @@ _LOCK_FILE = _names("pnpm-lock.yaml", "*/pnpm-lock.yaml")
 _COMMENT = re.compile(r"(?<!\S)#[^\n\r\x85\u2028\u2029]*")
 
 
-def _without_comments(text: str) -> str:
-    # With a quote after it, the "#" can stand inside a string: {"a": "b #1", ...}.
+def _without_sure_comments(text: str) -> str:
+    # With a quote after it, the "#" can stand inside a string: {"a": "b #1", ...}. A
+    # real comment with a quote in it then counts too, which only adds a finding.
     return _COMMENT.sub(
         lambda found: found[0] if '"' in found[0] or "'" in found[0] else "", text
     )
@@ -483,11 +484,11 @@ def _is_read(path: str) -> bool:
 
 def _check_content(path: str, text: str, found: _Findings) -> None:
     folded = path.lower()
-    if _YAML.match(folded) and _INGRESS.search(_without_comments(text)):
+    if _YAML.match(folded) and _INGRESS.search(_without_sure_comments(text)):
         found.surfaces.add(RepoSurface.public_ingress)
     if _is_schema(folded) and _PERSONAL_DATA.search(text):
         found.surfaces.add(RepoSurface.personal_data)
-    if _CI_FILE.fullmatch(path) and _SECURITY_CHECK.search(_without_comments(text)):
+    if _CI_FILE.fullmatch(path) and _SECURITY_CHECK.search(_COMMENT.sub("", text)):
         found.ci = "gated"
     if dependencies := _manifest_reader(folded):
         for dependency in dependencies(text):

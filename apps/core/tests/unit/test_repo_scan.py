@@ -368,7 +368,7 @@ def test_ci_maturity() -> None:
         name: scan(FakeTree({name: content})).facts["ci_maturity"]
         for name, content in {
             "README.md": "trivy",
-            workflow: "run: make test # not trivy",
+            workflow: "run: make test # we don't run 'trivy' yet",
             "Jenkinsfile": "sh 'trivy fs .'",
         }.items()
     }
