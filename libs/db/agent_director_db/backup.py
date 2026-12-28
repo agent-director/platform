@@ -42,7 +42,11 @@ from agent_director_db.backup_types import (
     DumpBlockedError,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
-from agent_director_db.termination import hold_signals, write_termination_message
+from agent_director_db.termination import (
+    hold_signals,
+    let_signals_in,
+    write_termination_message,
+)
 
 ENDPOINT_VARIABLE = "DB_BACKUP_S3_ENDPOINT"
 CA_BUNDLE_VARIABLE = "AWS_CA_BUNDLE"
@@ -423,21 +427,21 @@ def _run_process(
     """Run ``argv`` to its end, and kill it when an error or a signal comes first.
 
     ``subprocess.run`` leaves the process running when a signal handler raises while
-    the process is being started.
+    the process is being started. Here a signal gets in only while it runs.
     """
-    process: subprocess.Popen[str] | None = None
-    try:
-        with hold_signals():
-            process = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **options,
+    with hold_signals():
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **options,
+        )
+        try:
+            stdout, stderr = let_signals_in(
+                lambda: process.communicate(timeout=timeout)
             )
-        stdout, stderr = process.communicate(timeout=timeout)
-    finally:
-        if process is not None:
+        finally:
             # Closes the pipes and waits. A process that has ended is not signalled.
             with process:
                 process.kill()

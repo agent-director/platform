@@ -7,8 +7,9 @@ import json
 import os
 import signal
 import stat
+import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -361,7 +362,7 @@ def test_the_commands_never_print_a_password(
 # --- the migration lock --------------------------------------------------------------
 
 
-def test_a_migrator_waits_for_the_digests_and_then_migrates(
+def test_a_migrator_waits_for_the_dump_and_the_digests_and_then_migrates(
     case: _Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     versions = tmp_path / "versions"
@@ -392,17 +393,22 @@ def test_a_migrator_waits_for_the_digests_and_then_migrates(
         return real_holders(connection, key)
 
     monkeypatch.setattr(locks, "lock_holders", holders)
+    real_dump = backup.dump_database
     real_digest = digests._table_digest
 
     with background(upgrade) as migrator:
 
+        def dump(*args: Any, **options: Any) -> None:
+            migrator.start()
+            assert waiting.wait(20), "the migrator did not meet the lock"
+            real_dump(*args, **options)
+
         def digest(connection: Any, name: str) -> digests.TableDigest:
-            if migrator.ident is None:
-                migrator.start()
-                assert waiting.wait(20), "the migrator did not meet the lock"
-            assert outcome == [], "the migration ran while the digests were read"
+            assert outcome == [], "the migration ran before the digests were read"
+            assert locks.lock_held_by_session(connection), "the lock was given up early"
             return real_digest(connection, name)
 
+        monkeypatch.setattr(backup, "dump_database", dump)
         monkeypatch.setattr(digests, "_table_digest", digest)
         facts = case.dump(vikunja_credentials=None)
 
@@ -655,11 +661,14 @@ def test_a_signal_during_the_cleanup_does_not_stop_it(
     with background(lambda: ended.wait(30)) as thread:
         thread.start()
         monkeypatch.setattr(Path, "unlink", unlink)
-        with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
-            backup_set._remove(dumped.work, _PLAIN)
+        with pytest.raises(SystemExit) as caught:
+            termination.run_until_signal(
+                lambda: backup_set.discard_dump(dumped.work),
+                cleanup=lambda: backup_set.discard_dump(dumped.work),
+            )
         ended.set()
     assert caught.value.code == 143
-    assert len(seen) == len(_PLAIN)
+    assert set(seen) == {*_PLAIN, "set.json"}
     assert _names(dumped.work) == set()
 
 
@@ -702,6 +711,26 @@ def test_a_failing_second_database_leaves_nothing(case: _Case) -> None:
     with pytest.raises(BackupSetError, match="facts.json"):
         case.seal()
     assert _names(case.out) == set()
+
+
+@pytest.mark.parametrize(
+    ("database", "statement"),
+    [
+        ("platform", "DROP TABLE public.alembic_version"),
+        ("platform", "DELETE FROM public.alembic_version"),
+        ("vikunja", "DELETE FROM public.migration"),
+    ],
+)
+def test_a_database_without_a_finished_schema_is_refused(
+    case: _Case, database: str, statement: str
+) -> None:
+    env = case.environ if database == "platform" else case.vikunja.owner
+    with connect(env) as connection:
+        run_sql(connection, statement)
+    message = f"the {database} database holds no finished schema"
+    with pytest.raises(BackupPreflightError, match=message):
+        case.dump()
+    assert _names(case.work) == set()
 
 
 def test_plain_files_of_a_killed_run_are_replaced(case: _Case) -> None:
@@ -802,24 +831,157 @@ def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> No
             )
 
 
+def _run_with_a_signal_at(position: int, command: list[str]) -> tuple[int, bool]:
+    """Run ``command`` and send SIGTERM at the given line or call of its own code.
+
+    Returns the exit code and whether the command got that far.
+    """
+    ours = {backup_set.__file__, termination.__file__}
+    stray = signal.getsignal(signal.SIGTERM)
+    seen = 0
+
+    def trace(frame: Any, _event: str, _argument: object) -> Any:
+        nonlocal seen
+        if frame.f_code.co_filename not in ours:
+            return None
+        # Before the first handler is set and after it is reset, nothing is at stake.
+        if signal.getsignal(signal.SIGTERM) is not stray:
+            seen += 1
+            if seen == position:
+                signal.raise_signal(signal.SIGTERM)
+        return trace
+
+    def run() -> Generator[int]:
+        yield cli.main(command)
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        # An error out of a trace function can leave an older one marked as being
+        # handled. A generator has a state of its own for that, which ends with it.
+        code = next(run())
+    except SystemExit as exc:
+        assert isinstance(exc.code, int)
+        code = exc.code
+    finally:
+        sys.settrace(before)
+    assert sys.exception() is None
+    return code, seen >= position
+
+
 @pytest.mark.usefixtures("stray_signals")
-def test_a_signal_between_an_error_and_the_cleanup_does_not_prevent_it(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("command", ["dump", "seal"])
+def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, fails: bool
 ) -> None:
-    real = backup_set.hold_signals
-    calls: list[int] = []
+    """Wherever the signal arrives, no plain file outlives a stopped command."""
+    work, out = tmp_path / "work", tmp_path / "out"
+    facts = json.dumps(_facts())
+    described = backup_set.parse_facts(facts.encode())
 
-    def hold() -> Any:
-        calls.append(1)
-        if len(calls) == 1:
-            os.kill(os.getpid(), signal.SIGTERM)
-        return real()
+    def dump(_self: object, source: Any) -> backup_set._Dumped:
+        (work / f"{source.name}.dump").write_bytes(b"PGDMP")
+        if fails:
+            raise BackupVerificationError("no")
+        return backup_set._Dumped(
+            described.databases["platform"], backup_set._ServerFacts("1", 180007), _NOW
+        )
 
-    monkeypatch.setattr(backup_set, "hold_signals", hold)
-    with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
-        backup_set._remove_after_error(dumped.work, _PLAIN)
-    assert caught.value.code == 143
-    assert _names(dumped.work) == set()
+    def encrypt(_source: Path, target: Path, _recipients: object) -> str:
+        target.write_bytes(b"cipher")
+        if fails:
+            raise BackupVerificationError("no")
+        return "0" * 64
+
+    monkeypatch.setattr(backup_set._Dumper, "dump", dump)
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    monkeypatch.setenv("PLATFORM_RELEASE", "1.2.3")
+    recipients = ",".join(str(new_identity().to_public()) for _ in range(2))
+    monkeypatch.setenv("DB_BACKUP_AGE_RECIPIENTS", recipients)
+    arguments = ["backup", command, "--work", str(work)]
+    if command == "dump":
+        arguments += ["--installation", "home", "--no-vikunja"]
+        finished = (work, {"platform.dump", "facts.json"})
+    else:
+        arguments += ["--out", str(out)]
+        finished = (out, _SEALED)
+
+    codes: list[int] = []
+    reached = True
+    while reached:
+        work.mkdir(mode=0o700, exist_ok=True)
+        if command == "seal":
+            for name in ("platform", "vikunja"):
+                (work / f"{name}.dump").write_bytes(b"PGDMP")
+            (work / "facts.json").write_text(facts, encoding="utf-8")
+        code, reached = _run_with_a_signal_at(len(codes) + 1, arguments)
+        codes.append(code)
+        left = {folder: _names(folder) for folder in (work, out)}
+        if code == 0:
+            assert left.pop(finished[0]) == finished[1]
+        assert not any(left.values()), f"at position {len(codes)}: {left}"
+        for folder in (work, out):
+            for name in _names(folder):
+                (folder / name).unlink()
+    assert len(codes) > 50
+    assert set(codes) == {143, 1 if fails else 0}
+
+
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize(
+    ("command", "why"),
+    [
+        ("dump", "another user"),
+        ("dump", "a link"),
+        ("seal", "another user"),
+        ("seal", "a link"),
+        ("seal", "it holds the work folder"),
+    ],
+)
+def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, why: str
+) -> None:
+    real, work = tmp_path / "real", tmp_path / "work"
+    refused = real
+    if why == "a link":
+        refused = tmp_path / "link"
+        refused.symlink_to(real)
+    elif why == "another user":
+        other = os.geteuid() + 1
+        monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
+    else:
+        work = real / "work"
+    work.mkdir(parents=True)
+    real.mkdir(exist_ok=True)
+    monkeypatch.setenv("PLATFORM_RELEASE", "1.2.3")
+    if command == "dump":
+        arguments = ["--work", str(refused), "--installation", "home", "--no-vikunja"]
+    else:
+        arguments = ["--work", str(work), "--out", str(refused)]
+    for name in _PLAIN if command == "dump" else _SEALED:
+        (real / name).write_text("kept", encoding="utf-8")
+    kept = _names(real)
+
+    codes: list[int] = []
+    reached = True
+    while reached:
+        if command == "seal":
+            for name in _PLAIN:
+                (work / name).write_text("plain", encoding="utf-8")
+        code, reached = _run_with_a_signal_at(
+            len(codes) + 1, ["backup", command, *arguments]
+        )
+        codes.append(code)
+        assert _names(real) == kept, f"at position {len(codes)}"
+        # What seal was given goes, whatever is wrong with the output folder.
+        assert _names(work) == set(), f"at position {len(codes)}"
+    assert set(codes) == {143, 1}
+
+
+def test_a_folder_that_cannot_be_created_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(BackupSetError, match="cannot use .*: No such file"):
+        backup_set._private_directory(tmp_path / "missing" / "work")
 
 
 def test_a_folder_of_another_user_is_refused_with_the_cure(
@@ -1055,6 +1217,9 @@ def test_unknown_fields_and_wrong_types_are_refused(dumped: _Case) -> None:
         assert "No Good" not in str(caught.value)
         assert "secret_table" not in str(caught.value)
         assert "a_seq" not in str(caught.value)
+        if path[-1] == "surprise" and len(path) == 5:
+            where = f"databases.platform.{path[2]}.<name>.surprise"
+            assert f"set.json is not valid: {where}: " in str(caught.value)
     del described["databases"]["platform"]
     with pytest.raises(BackupSetError, match="platform database is missing"):
         backup_set.parse_set(json.dumps(described).encode())
@@ -1072,6 +1237,10 @@ def test_a_changed_upload_file_is_refused(dumped: _Case) -> None:
         (("files", 0, "md5"), "no"),
         (("files",), [files[2], files[0], files[1]]),
         (("files",), [files[0], files[0], files[2]]),
+        (("files",), [files[2], files[0]]),
+        (("files",), [files[2]]),
+        (("files",), [files[0], *files]),
+        (("taken_at",), "2026-12-27T03:04:05"),
         (("prefix",), "home/1/../20261227T030405Z-00000000/"),
         (("version",), 2),
     ):

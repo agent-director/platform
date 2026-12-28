@@ -281,6 +281,21 @@ def test_a_statement_that_somebody_cancelled_can_be_retried(
     assert isinstance(transient_error(caught.value, "backup"), DatabaseUnavailable)
 
 
+def test_a_deadlock_can_be_retried(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def deadlocked(connection: Connection, _name: str) -> TableDigest:
+        connection.exec_driver_sql(
+            "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = 'deadlock_detected'; END $$"
+        )
+        raise AssertionError("the statement did not fail")
+
+    _notes(fresh_db.owner)
+    monkeypatch.setattr(digests, "_table_digest", deadlocked)
+    with _autocommit(fresh_db.owner) as connection, pytest.raises(LockConflict):
+        snapshot_digests(connection, lock_timeout_s=5)
+
+
 def test_the_session_survives_a_long_dump_whatever_the_database_sets(
     fresh_db: DbEnv,
 ) -> None:

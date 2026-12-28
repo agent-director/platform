@@ -6,8 +6,9 @@ import pytest
 
 from agent_director_db.termination import (
     STOP_SIGNALS,
-    exit_on_signal,
     hold_signals,
+    let_signals_in,
+    run_until_signal,
 )
 
 pytestmark = pytest.mark.usefixtures("stray_signals")
@@ -15,6 +16,10 @@ pytestmark = pytest.mark.usefixtures("stray_signals")
 
 def _stop() -> None:
     signal.raise_signal(signal.SIGTERM)
+
+
+def _never() -> None:
+    raise AssertionError("nothing was stopped")
 
 
 @pytest.mark.parametrize(
@@ -25,23 +30,30 @@ def test_the_first_signal_ends_the_program_and_no_later_one_interrupts_the_clean
     number: signal.Signals, code: int
 ) -> None:
     done: list[str] = []
-    with pytest.raises(SystemExit) as caught, exit_on_signal():
-        try:
-            signal.raise_signal(number)
-            done.append("went on")
-        finally:
-            for later in STOP_SIGNALS:
-                signal.raise_signal(later)
-            done.append("cleaned up")
+
+    def action() -> None:
+        signal.raise_signal(number)
+        done.append("went on")
+
+    def cleanup() -> None:
+        for later in STOP_SIGNALS:
+            signal.raise_signal(later)
+        done.append("cleaned up")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, cleanup)
     assert caught.value.code == code
     assert done == ["cleaned up"]
+
+
+def test_the_result_is_returned_when_no_signal_arrives() -> None:
+    assert run_until_signal(lambda: "result", _never) == "result"
 
 
 def test_a_signal_that_is_ignored_stays_ignored() -> None:
     before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        with exit_on_signal():
-            signal.raise_signal(signal.SIGHUP)
+        run_until_signal(lambda: signal.raise_signal(signal.SIGHUP), _never)
         assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
     finally:
         signal.signal(signal.SIGHUP, before)
@@ -49,42 +61,79 @@ def test_a_signal_that_is_ignored_stays_ignored() -> None:
 
 def test_a_held_signal_ends_the_program_after_the_block() -> None:
     done: list[str] = []
-    with pytest.raises(SystemExit) as caught, exit_on_signal():
+
+    def action() -> None:
         with hold_signals():
             _stop()
             _stop()
             done.append("block")
         done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
     assert caught.value.code == 143
-    assert done == ["block"]
+    assert done == ["block", "cleaned up"]
 
 
-def test_a_cleanup_after_the_signal_is_not_ended_by_it_again() -> None:
+@pytest.mark.parametrize("before", [False, True])
+def test_a_signal_is_let_in_while_others_are_held(before: bool) -> None:
     done: list[str] = []
-    with pytest.raises(SystemExit), exit_on_signal():
-        try:
+
+    def inner() -> None:
+        if not before:
             _stop()
-        finally:
-            with hold_signals():
-                done.append("first")
-            with hold_signals():
-                done.append("second")
-    assert done == ["first", "second"]
+        done.append("inner went on")
+
+    def action() -> None:
+        with hold_signals():
+            if before:
+                _stop()
+            try:
+                let_signals_in(inner)
+            finally:
+                done.append("end of the block")
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["end of the block", "cleaned up"]
 
 
 def test_an_error_that_replaced_the_exit_becomes_the_exit_again() -> None:
-    with pytest.raises(SystemExit) as caught, exit_on_signal():
+    def action() -> None:
         try:
             _stop()
         except SystemExit:
             raise RuntimeError("from a library") from None
+
+    done: list[str] = []
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
     assert caught.value.code == 143
+    assert done == ["cleaned up"]
+
+
+def test_an_exit_that_a_library_swallowed_ends_the_program_after_all() -> None:
+    def action() -> None:
+        with pytest.raises(SystemExit):
+            _stop()
+
+    done: list[str] = []
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["cleaned up"]
 
 
 def test_an_error_without_a_signal_is_unchanged_also_after_an_earlier_stop() -> None:
-    with pytest.raises(SystemExit), exit_on_signal():
-        _stop()
-    with pytest.raises(RuntimeError, match="own error"), exit_on_signal():
+    with pytest.raises(SystemExit):
+        run_until_signal(_stop, lambda: None)
+
+    def action() -> None:
         with hold_signals():
             pass
         raise RuntimeError("own error")
+
+    with pytest.raises(RuntimeError, match="own error"):
+        run_until_signal(action, _never)

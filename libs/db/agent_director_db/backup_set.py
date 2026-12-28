@@ -45,7 +45,6 @@ from agent_director_db.locks import (
     acquire_migration_shared_lock,
     release_migration_shared_lock,
 )
-from agent_director_db.termination import hold_signals
 
 RELEASE_VARIABLE = "PLATFORM_RELEASE"
 MIN_RECIPIENTS = 2
@@ -197,15 +196,14 @@ _SEALED_FILES: Final = (*get_args(SealedName), UPLOAD_FILE)
 def _remove(directory: Path, names: Iterable[str]) -> None:
     """Remove what is there, and try every name before the first error is raised."""
     failure: OSError | None = None
-    with hold_signals():
-        for name in names:
-            try:
-                (directory / name).unlink(missing_ok=True)
-            except NotADirectoryError:
-                # ``directory`` is a file. The caller refuses it with a clearer error.
-                continue
-            except OSError as exc:
-                failure = failure or exc
+    for name in names:
+        try:
+            (directory / name).unlink(missing_ok=True)
+        except NotADirectoryError:
+            # ``directory`` is a file. The caller refuses it with a clearer error.
+            continue
+        except OSError as exc:
+            failure = failure or exc
     if failure is not None:
         raise BackupSetError(
             f"cannot remove a file from {directory}: {failure.strerror}"
@@ -218,11 +216,25 @@ def _remove_after_error(directory: Path, names: Iterable[str]) -> None:
         _remove(directory, names)
     except BackupSetError as exc:
         _logger.error("cleaning up after an error failed: %s", exc)
-    except SystemExit:
-        # A signal can arrive before the removal holds it back. Only the first one ends
-        # the program.
-        _remove_after_error(directory, names)
-        raise
+
+
+def _require_own_directory(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise BackupSetError(f"{path} is not a directory")
+    if info.st_uid != os.geteuid():
+        raise BackupSetError(
+            f"{path} belongs to another user; name a folder below it, which is "
+            "then created"
+        )
+
+
+def _require_apart(work: Path, out: Path) -> None:
+    if work.resolve().is_relative_to(out.resolve()):
+        raise BackupSetError("the output folder must not hold the work folder")
 
 
 def _private_directory(path: Path) -> None:
@@ -230,18 +242,30 @@ def _private_directory(path: Path) -> None:
     try:
         with contextlib.suppress(FileExistsError):
             path.mkdir(mode=0o700)
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode):
-            raise BackupSetError(f"{path} is not a directory")
-        if info.st_uid != os.geteuid():
-            raise BackupSetError(
-                f"{path} belongs to another user; name a folder below it, which is "
-                "then created"
-            )
-        if stat.S_IMODE(info.st_mode) != 0o700:
+        _require_own_directory(path)
+        if stat.S_IMODE(path.lstat().st_mode) != 0o700:
             path.chmod(0o700)
     except OSError as exc:
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+
+
+def discard_dump(work: Path) -> None:
+    """Remove what a stopped ``dump_set`` left, but nothing from a refused folder."""
+    with contextlib.suppress(BackupSetError):
+        _require_own_directory(work)
+        _remove_after_error(work, _PLAIN_FILES)
+
+
+def discard_set(work: Path, out: Path) -> None:
+    """Remove what a stopped ``seal_set`` left, but nothing from a refused ``out``.
+
+    The plain files go whatever is wrong with ``out``, as after an error.
+    """
+    with contextlib.suppress(BackupSetError):
+        _require_own_directory(out)
+        _require_apart(work, out)
+        _remove_after_error(out, _SEALED_FILES)
+    _remove_after_error(work, _PLAIN_FILES)
 
 
 def _write_private(path: Path, model: BaseModel) -> None:
@@ -454,7 +478,8 @@ def dump_set(
     ``environ`` holds the platform's ``PG*`` variables and ``PLATFORM_RELEASE``.
     The platform database is read under the shared migration lock, so no migration
     runs meanwhile. ``dump_timeout_s`` is one budget for all databases, counted from
-    the moment that lock is held. After an error no plain file is left in ``work``.
+    the moment that lock is held. After an error no plain file is left in ``work``,
+    unless ``work`` itself was refused.
     """
     _private_directory(work)
     # First of all: a run that was killed leaves its plain files behind, and they
@@ -622,12 +647,11 @@ def seal_set(
 
     The plain files are deleted, also after an error. Only ``keep_plain`` leaves the
     dumps and ``facts.json`` after success, for the check that restores them. After an
-    error ``out`` holds none of the set's files.
+    error ``out`` holds none of the set's files, unless ``out`` itself was refused.
     """
     try:
         _private_directory(out)
-        if work.resolve().is_relative_to(out.resolve()):
-            raise BackupSetError("the output folder must not hold the work folder")
+        _require_apart(work, out)
         # What a run that was killed left behind.
         _remove(out, _SEALED_FILES)
         _remove(work, (SET_FILE,))

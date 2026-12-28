@@ -34,7 +34,7 @@ from agent_director_db.backup_types import (
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout, transient_error
-from agent_director_db.termination import exit_on_signal
+from agent_director_db.termination import run_until_signal
 from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
@@ -418,13 +418,14 @@ def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_dump(args: argparse.Namespace) -> int:
-    with exit_on_signal():
-        # Imported here so the other commands never load the ops extra.
-        from agent_director_db import backup_set
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup_set
 
-        facts = backup_set.dump_set(
+    work = Path(args.work)
+    facts = run_until_signal(
+        lambda: backup_set.dump_set(
             os.environ,
-            Path(args.work),
+            work,
             installation=args.installation,
             vikunja_credentials=(
                 None if args.no_vikunja else Path(args.vikunja_credentials)
@@ -432,7 +433,9 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
             vikunja_database=args.vikunja_database,
             lock_timeout_s=args.lock_timeout,
             dump_timeout_s=args.dump_timeout,
-        )
+        ),
+        cleanup=lambda: backup_set.discard_dump(work),
+    )
     for name, database in facts.databases.items():
         sys.stdout.write(
             f"dumped {name} at {database.revision}: {len(database.tables)} tables\n"
@@ -441,12 +444,13 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup_seal(args: argparse.Namespace) -> int:
-    with exit_on_signal():
-        from agent_director_db import backup_set
+    from agent_director_db import backup_set
 
-        manifest = backup_set.seal_set(
-            os.environ, Path(args.work), Path(args.out), keep_plain=args.keep_plain
-        )
+    work, out = Path(args.work), Path(args.out)
+    manifest = run_until_signal(
+        lambda: backup_set.seal_set(os.environ, work, out, keep_plain=args.keep_plain),
+        cleanup=lambda: backup_set.discard_set(work, out),
+    )
     sys.stdout.write(f"sealed {len(manifest.files)} files for {manifest.prefix}\n")
     return EXIT_OK
 

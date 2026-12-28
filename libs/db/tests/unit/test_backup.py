@@ -135,9 +135,9 @@ def _completed(
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
-def _sleeping_tool(directory: Path) -> str:
+def _fake_tool(directory: Path, command: str) -> str:
     tool = directory / "pg_dump"
-    tool.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+    tool.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8")
     tool.chmod(0o700)
     return str(tool)
 
@@ -634,12 +634,23 @@ def test_a_signal_never_leaves_a_tool_running(
         return None if moment == "__init__" else real(process, *args, **options)
 
     monkeypatch.setattr(subprocess.Popen, moment, interrupted)
-    with pytest.raises(SystemExit) as caught, termination.exit_on_signal():
-        backup.dump_database(
-            _sleeping_tool(tmp_path), tmp_path / "x.dump", {}, backup.Budget(60)
+    with pytest.raises(SystemExit) as caught:
+        termination.run_until_signal(
+            lambda: backup.dump_database(
+                _fake_tool(tmp_path, "exec /bin/sleep 30"),
+                tmp_path / "x.dump",
+                {},
+                backup.Budget(60),
+            ),
+            cleanup=lambda: None,
         )
     assert caught.value.code == 143
     assert [process.returncode for process in started] == [-signal.SIGKILL]
+
+
+def test_a_pg_dump_that_cannot_tell_its_version_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(BackupPreflightError, match="pg_dump --version failed"):
+        backup.client_major(_fake_tool(tmp_path, "exit 1"), {}, backup.Budget(60))
 
 
 def test_a_tool_that_exceeds_the_budget_is_killed(
@@ -657,7 +668,10 @@ def test_a_tool_that_exceeds_the_budget_is_killed(
     monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
     with pytest.raises(BackupTimeoutError, match="pg_dump exceeded"):
         backup.dump_database(
-            _sleeping_tool(tmp_path), tmp_path / "x.dump", {}, backup.Budget(0.5)
+            _fake_tool(tmp_path, "exec /bin/sleep 30"),
+            tmp_path / "x.dump",
+            {},
+            backup.Budget(0.5),
         )
     assert [process.returncode for process in started] == [-signal.SIGKILL]
 
