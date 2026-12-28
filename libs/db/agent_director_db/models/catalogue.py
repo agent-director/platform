@@ -10,7 +10,9 @@ accepts can be exported and imported again. The endpoint URL rule is built from
 the contracts constants; the other limits are literals, and the boundary test
 that runs each value through the database and the contracts model is their drift
 guard. The exceptions are the reserved integration slug, the syntax of an edge
-condition and most limits inside JSONB values, such as the shape of a tool
+conditiona logical model's slug that
+looks like a generated key, and most limits inside JSONB values, such as the shape of
+a tool
 reference: only the write-time validation enforces them.
 """
 

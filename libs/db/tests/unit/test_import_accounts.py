@@ -577,6 +577,44 @@ def test_an_area_added_by_another_session_waits_for_the_import(
     assert waiter.error is None
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        (
+            "UPDATE project_areas SET area_id ="
+            " (SELECT id FROM data_areas WHERE slug = 'other')"
+        ),
+        "DELETE FROM project_areas",
+    ],
+)
+def test_an_area_that_a_project_has_stays_until_the_import_commits(
+    change: str, pair: Any, tmp_path: Path
+) -> None:
+    # ``beta`` has ``personal``, and nothing there uses an account of it.
+    bundle, signer, target = _merge_bundle(
+        pair, tmp_path, {"project_areas": _areas_of("beta", "work")}
+    )
+    with connect(target.owner) as connection:
+        run_sql(
+            connection,
+            "INSERT INTO data_areas (id, owner_id, slug, name)"
+            " SELECT %s, owner_id, 'other', 'Other' FROM data_areas"
+            " WHERE slug = 'personal'",
+            (make_id("area"),),
+        )
+    old = (
+        " WHERE project_id = (SELECT id FROM projects WHERE slug = 'beta')"
+        " AND area_id = (SELECT id FROM data_areas WHERE slug = 'personal')"
+    )
+    waiter = Waiter(target.owner, lambda other: run_sql(other, change + old))
+    report = _apply(target, bundle, signer, merge=True, before_commit=pause(waiter))
+    waiter.join()
+    (entry,) = report.role_grants
+    assert entry["target"] == {"areas": ["personal", "work"]}
+    assert waiter.blocked is True
+    assert waiter.error is None
+
+
 def _bind_an_override(rows: list[Any]) -> None:
     rows[:] = [row for row in rows if row["name"] == "local-stdio"]
     rows[0].update(project="beta", name="mine", integration="custom-tool")

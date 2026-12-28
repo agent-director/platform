@@ -11,13 +11,13 @@ they have no id aliases here. Adding a prefix is allowed. Renaming, removing or
 reusing one is not, because stored ids and database checks depend on it.
 
 Adding a prefix is also a schema change. The database's not-an-id CHECKs on
-every slug, login and node key, and its first-party id CHECKs, embed the
-registry as frozen literals, so one revision must rewrite them. It first
-refuses a database whose stored values already match ``<prefix>-<id body>``,
-then rewrites each constraint (the procedure is in CONTRIBUTING.md, "Adding an
-id prefix"). It is a breaking change for a definition author whose existing
-slug matches the new id shape: ``Slug`` is built from this registry, so that
-definition stops validating.
+every login and every column with the shape of a slug, and its first-party id
+CHECKs, embed the registry as frozen literals, so one revision must rewrite
+them. It first refuses a database whose stored values already match
+``<prefix>-<id body>``, then rewrites each constraint (the procedure is in
+CONTRIBUTING.md, "Adding an id prefix"). It is a breaking change for a definition
+author whose existing slug or ``provider`` matches the new id shape: ``Slug`` is
+built from this registry, so that definition stops validating.
 
 This module imports only the standard library and pydantic.
 """

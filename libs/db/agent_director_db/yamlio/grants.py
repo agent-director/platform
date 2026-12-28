@@ -591,11 +591,11 @@ def lock_targets(
     memberships feed the entry). Credentials, accounts and integrations are those
     that an inserted deployment, binding or credential uses; represented users and
     areas are those that such an account names. Projects are those that receive an
-    area, so that no other session can add one before the commit. Models are those
-    that an inserted binding gives to a project, also one without a credential: a
-    deployment that got one before the commit would make the binding a grant that
-    nobody approved. A bundle's own rows are not locked, because nothing else can
-    reach them.
+    area, so that no other session can add or change one before the commit. Models
+    are those that an inserted binding gives to a project, also one without a
+    credential: a deployment that got one before the commit would make the binding a
+    grant that nobody approved. A bundle's own rows are not locked, because nothing
+    else can reach them.
 
     ``definitions`` serves the lock order and not the grants (``_definition_locks``).
     """

@@ -42,11 +42,14 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
     ``FOR NO KEY UPDATE``, each in id order. The triggers take the same locks in the
     same order during the inserts;
 11. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
-    no other session can add one. They come last, because a session that binds a
-    definition locks that and its global first, and then, through the foreign keys,
-    the project and the owner's ``users`` row. If the import holds that user (step 2)
-    and waits for a model, a global or a project that the other session holds, the
-    two deadlock, which ends in ``LockConflict`` or in an error of that session.
+    no other session can add one, and then their ``project_areas`` rows, ``FOR SHARE``,
+    so that none is taken away or exchanged. They come last, because a session that
+    binds a definition locks that and its global first, and then, through the foreign
+    keys, the project and the owner's ``users`` row. If the import holds that user
+    (step 2) and waits for a model, a global or a project that the other session
+    holds, the two deadlock, which ends in ``LockConflict`` or in an error of that
+    session. So does a session that removes an area of such a project and then adds
+    one in the same transaction.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -680,6 +683,10 @@ _DEPENDENT_LOCKS: Final[Mapping[tuple[str, str], str]] = {
     ("logical_models", "UPDATE"): (
         "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
         'ORDER BY id COLLATE "C" FOR SHARE'
+    ),
+    ("projects", "UPDATE"): (
+        "SELECT 1 FROM project_areas WHERE project_id = ANY(:ids) "
+        'ORDER BY project_id COLLATE "C", area_id COLLATE "C" FOR SHARE'
     ),
 }
 

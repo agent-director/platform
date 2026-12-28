@@ -1178,6 +1178,7 @@ def test_an_apply_takes_its_row_locks_in_the_documented_order_and_once() -> None
         ("integrations", "NO KEY UPDATE", ["i3"]),
         ("agents", "NO KEY UPDATE", ["g1"]),
         ("projects", "UPDATE", ["p1"]),
+        ("project_areas", "SHARE", ["p1"]),
     ]
     again = _RecordingConnection()
     assert importer._lock_rows(cast("Any", again), targets, held) is False
