@@ -2,8 +2,8 @@
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
-(``EX_TEMPFAIL``). When Ctrl-C, ``SIGHUP`` or ``SIGTERM`` stops a ``backup`` command,
-it cleans up and exits 130, 129 or 143.
+(``EX_TEMPFAIL``). When Ctrl-C, ``SIGHUP``, ``SIGQUIT`` or ``SIGTERM`` stops a
+``backup`` command, it cleans up and exits 130, 129, 131 or 143.
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.

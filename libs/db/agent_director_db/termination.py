@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import NoReturn, TypeVar
 
 TERMINATION_LOG = Path("/dev/termination-log")
-# Ctrl-C, a closed terminal, and the kubelet or ``kill``.
-STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+# Ctrl-C, a closed terminal, Ctrl-\, and the kubelet or ``kill``.
+STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM)
 
 _T = TypeVar("_T")
 

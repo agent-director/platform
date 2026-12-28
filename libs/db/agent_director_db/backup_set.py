@@ -65,6 +65,9 @@ _PRIVATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_CREDENTIAL_BYTES = 1024
 _MAX_FACTS_BYTES = 16 * 1024**2
 _TCP_USER_TIMEOUT_MS = 80_000
+# For ``upload.json``, for what ``set.json`` adds to ``facts.json``, and for the
+# rounding of every file to whole blocks.
+_SMALL_FILES_BYTES = 64 * 1024
 _SPACE_HINT = "give the volume of the backup more space"
 _INSTALLATION = r"^[a-z0-9-]{1,40}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
@@ -154,6 +157,8 @@ class UploadManifest(StrictModel):
         names = [file.name for file in self.files]
         if len(set(names)) != len(names) or names[-1] != SEALED_SET_FILE:
             raise ValueError("every file is named once and the set comes last")
+        if "platform.dump.age" not in names:
+            raise ValueError("the platform database is missing")
         return self
 
 
@@ -294,6 +299,7 @@ class Folder:
             self._claimed = names
 
     def claim(self, names: tuple[str, ...]) -> None:
+        assert self._descriptor is not None
         self._claimed = names
 
     def clear(self) -> None:
@@ -607,14 +613,18 @@ def _read_facts(work: Path) -> SetFacts:
 
 def _check_space(
     environ: Mapping[str, str],
+    work: Path,
     out: Path,
     plain: Iterable[Path],
     recipients: tuple[str, ...],
 ) -> None:
-    needed = sum(
+    dumps = sum(
         backup_crypto.max_cipher_bytes(path.stat().st_size, recipients)
         for path in plain
     )
+    # ``set.json`` is about as large as ``facts.json``. Both folders may be on one
+    # volume, which then holds it in plain text and encrypted.
+    needed = dumps + 2 * (work / FACTS_FILE).stat().st_size + _SMALL_FILES_BYTES
     limit = backup.scratch_limit(environ, out)
     if not environ.get(backup.SCRATCH_LIMIT_VARIABLE):
         # An earlier set goes before the new one is written.
@@ -625,7 +635,7 @@ def _check_space(
         )
     if needed > limit:
         raise BackupPreflightError(
-            f"the encrypted dumps need {needed} bytes, above the {limit} byte limit "
+            f"the encrypted set needs {needed} bytes, above the {limit} byte limit "
             f"of {out}; {_SPACE_HINT}"
         )
 
@@ -646,7 +656,7 @@ def _read_input(environ: Mapping[str, str], work: Path, out: Path) -> _Input:
     for path in plain.values():
         if not path.is_file():
             raise BackupSetError(f"{path.name} is missing from {work}")
-    _check_space(environ, out, plain.values(), recipients)
+    _check_space(environ, work, out, plain.values(), recipients)
     return _Input(recipients, facts, plain)
 
 

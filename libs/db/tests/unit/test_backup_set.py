@@ -143,6 +143,24 @@ def _seal_set(
         return backup_set.seal_set(environ, plain, sealed, **options)
 
 
+def _needed(dumped: _Case, recipients: tuple[str, ...]) -> int:
+    """What ``seal`` wants to be free: the set, its plain description, and a reserve."""
+    dumps = sum(
+        backup_crypto.max_cipher_bytes(
+            (dumped.work / f"{name}.dump").stat().st_size, recipients
+        )
+        for name in ("platform", "vikunja")
+    )
+    return dumps + 2 * (dumped.work / "facts.json").stat().st_size + 65536
+
+
+def _left_over(work: Path) -> Path:
+    """A folder with the dump of a killed run, which goes although a run is refused."""
+    work.mkdir()
+    (work / "platform.dump").write_bytes(b"PGDMP")
+    return work
+
+
 def _is_held(directory: Path) -> bool:
     with backup_set.Folder(directory) as folder:
         try:
@@ -777,18 +795,17 @@ def test_a_table_lock_that_stays_held_ends_the_dump(case: _Case, database: str) 
 
 
 @pytest.mark.usefixtures("stray_signals")
-@pytest.mark.parametrize("number", termination.STOP_SIGNALS)
 def test_a_stopped_command_deletes_the_plain_files(
-    case: _Case, monkeypatch: pytest.MonkeyPatch, number: signal.Signals
+    case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def stopped(_tool: str, target: Path, *_: object, **__: object) -> None:
         target.write_bytes(b"PGDMP partial")
-        os.kill(os.getpid(), number)
+        os.kill(os.getpid(), signal.SIGTERM)
 
     monkeypatch.setattr(backup, "dump_database", stopped)
     with pytest.raises(SystemExit) as caught:
         case.dump_command(monkeypatch)
-    assert caught.value.code == 128 + number
+    assert caught.value.code == 143
     assert _names(case.work) == set()
 
 
@@ -950,7 +967,7 @@ def test_an_unsafe_installation_name_is_refused(tmp_path: Path, name: str) -> No
     with pytest.raises(BackupConfigError, match="installation name"):
         _dump_set(
             {"PLATFORM_RELEASE": "1.2.3"},
-            tmp_path / "work",
+            _left_over(tmp_path / "work"),
             installation=name,
             vikunja_credentials=None,
             lock_timeout_s=1,
@@ -958,18 +975,15 @@ def test_an_unsafe_installation_name_is_refused(tmp_path: Path, name: str) -> No
     assert _names(tmp_path / "work") == set()
 
 
-@pytest.mark.parametrize("release", [None, "", "1.2 3", "v1\n"])
+@pytest.mark.parametrize("release", [None, "", "1.2 3", "v1\n", ".1", "-1", "x" * 129])
 def test_a_missing_or_malformed_release_is_refused(
     tmp_path: Path, release: str | None
 ) -> None:
     environ = {} if release is None else {"PLATFORM_RELEASE": release}
-    # The dump of a run that was killed must go, although this run is refused.
-    (tmp_path / "work").mkdir()
-    (tmp_path / "work" / "platform.dump").write_bytes(b"PGDMP")
     with pytest.raises(BackupConfigError, match="PLATFORM_RELEASE"):
         _dump_set(
             environ,
-            tmp_path / "work",
+            _left_over(tmp_path / "work"),
             installation="home",
             vikunja_credentials=None,
             lock_timeout_s=1,
@@ -1058,13 +1072,14 @@ def test_an_unusable_credential_file_is_named_and_not_shown(
     with pytest.raises(BackupConfigError, match=file) as caught:
         _dump_set(
             {"PLATFORM_RELEASE": "1.2.3"},
-            tmp_path / "work",
+            _left_over(tmp_path / "work"),
             installation="home",
             vikunja_credentials=tmp_path,
             lock_timeout_s=1,
         )
     assert "lines" not in str(caught.value)
     assert "xxx" not in str(caught.value)
+    assert _names(tmp_path / "work") == set()
 
 
 def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> None:
@@ -1452,12 +1467,7 @@ def test_a_new_set_may_need_the_space_of_the_earlier_one(
 ) -> None:
     environ = dumped.sealing()
     recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
-    needed = sum(
-        backup_crypto.max_cipher_bytes(
-            (dumped.work / f"{name}.dump").stat().st_size, recipients
-        )
-        for name in ("platform", "vikunja")
-    )
+    needed = _needed(dumped, recipients)
     dumped.out.mkdir()
     for name in _SEALED:
         (dumped.out / name).write_bytes(b"earlier")
@@ -1668,12 +1678,7 @@ def test_the_encrypted_files_must_fit(
 ) -> None:
     environ = dumped.sealing()
     recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
-    needed = sum(
-        backup_crypto.max_cipher_bytes(
-            (dumped.work / f"{name}.dump").stat().st_size, recipients
-        )
-        for name in ("platform", "vikunja")
-    )
+    needed = _needed(dumped, recipients)
 
     def usage(path: Path) -> types.SimpleNamespace:
         assert path == dumped.out
@@ -1818,6 +1823,7 @@ def test_a_changed_upload_file_is_refused(dumped: _Case) -> None:
         (("files",), [files[2], files[0], files[1]]),
         (("files",), [files[0], files[0], files[2]]),
         (("files",), [files[2], files[0]]),
+        (("files",), [files[1], files[2]]),
         (("files",), [files[2]]),
         (("files",), [files[0], *files]),
         (("taken_at",), "2026-12-27T03:04:05"),

@@ -225,6 +225,25 @@ def test_the_transaction_and_its_locks_end_after_an_error(fresh_db: DbEnv) -> No
         assert snapshot_digests(connection, lock_timeout_s=5).tables
 
 
+def test_a_stop_drops_the_connection_without_waiting_for_the_server(
+    fresh_db: DbEnv,
+) -> None:
+    _notes(fresh_db.owner)
+
+    def stop(_snapshot: str) -> None:
+        raise SystemExit(143)
+
+    with _autocommit(fresh_db.owner) as connection:
+        with pytest.raises(SystemExit):
+            snapshot_digests(connection, lock_timeout_s=5, during=stop)
+        assert connection.invalidated
+    held = (
+        "SELECT count(*) FROM pg_locks WHERE mode = 'AccessShareLock' "
+        "AND relation = 'public.notes'::regclass"
+    )
+    assert wait_until(lambda: scalar(fresh_db.owner, held) == 0)
+
+
 def test_a_spent_budget_stops_a_slow_statement(fresh_db: DbEnv) -> None:
     _notes(fresh_db.owner)
     with (

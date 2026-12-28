@@ -235,6 +235,10 @@ def _attempt(
                 "another session is changing the structure of a table; retry the backup"
             ) from None
         raise
+    except (KeyboardInterrupt, SystemExit):
+        # Ends the transaction as well. What is stopped must not wait for an answer.
+        connection.invalidate()
+        raise
     finally:
         # Ends the transaction and with it the locks. SQLAlchemy drops a connection
         # that broke or was interrupted, and that must not hide the first error.

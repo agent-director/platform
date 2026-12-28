@@ -26,7 +26,12 @@ def _never() -> None:
 
 @pytest.mark.parametrize(
     ("number", "code"),
-    [(signal.SIGINT, 130), (signal.SIGHUP, 129), (signal.SIGTERM, 143)],
+    [
+        (signal.SIGINT, 130),
+        (signal.SIGHUP, 129),
+        (signal.SIGQUIT, 131),
+        (signal.SIGTERM, 143),
+    ],
 )
 def test_the_first_signal_ends_the_program_and_no_later_one_interrupts_the_cleanup(
     number: signal.Signals, code: int
@@ -141,7 +146,7 @@ def test_a_signal_that_arrives_too_late_changes_nothing(
 
     def restore(number: signal.Signals, handler: Any) -> object:
         if handler != termination._stop.receive and not late:
-            # The handler of SIGTERM is the last one that is put back.
+            # The first handler that is put back is not that of SIGTERM.
             late.append(number)
             _stop()
         return real(number, handler)
