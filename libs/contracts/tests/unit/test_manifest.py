@@ -806,7 +806,8 @@ def test_a_route_that_takes_a_login_does_not_show_who_has_an_account(
 
 
 # Every admin job route, reading included, is for platform admins: a job result
-# shows project names, memberships and the configuration of integrations.
+# shows project names, memberships, the configuration of integrations, and outside
+# accounts with the people they represent.
 ONE_JOB = "a user has at most one pending or running job"
 ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "createExport": (

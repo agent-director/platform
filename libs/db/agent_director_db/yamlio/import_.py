@@ -43,8 +43,10 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
     same order during the inserts;
 11. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
     no other session can add one. They come last, because a session that binds a
-    definition locks that and its global first, and the project, through the foreign
-    key, at the end.
+    definition locks that and its global first, and then, through the foreign keys,
+    the project and the owner's ``users`` row. If the import holds that user (step 2)
+    and waits for a model, a global or a project that the other session holds, the
+    two deadlock, which ends in ``LockConflict`` or in an error of that session.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write

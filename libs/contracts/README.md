@@ -179,8 +179,8 @@ Definitions come from third parties. `command` and `inline_script` run inside th
 
 | Field | Limit |
 |-------|-------|
-| `slug`, a workflow node's `key`, and every reference to one | 63 characters |
-| `name`, `provider`, `upstream_model`, `workspace_mode` | 256 characters |
+| `slug`, an integration's `provider`, a workflow node's `key`, and every reference to one | 63 characters |
+| `name`, a deployment's `provider`, `upstream_model`, `workspace_mode` | 256 characters |
 | each entry of `required_inputs` | 256 characters |
 | a tool reference | 63 characters for the integration, 128 for the tool, a major version up to 999999 |
 | `image` | 255 characters |
@@ -230,7 +230,7 @@ The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v
 
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
 
-The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
+The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, an `http` transport must leave `image` null, and only a `platform_mcp` integration may set `provider`. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the grammar of an edge's `condition`, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 
@@ -331,7 +331,7 @@ Whitespace at the ends of a display name or project name in a request is removed
 
 `contracts.admin_jobs` holds an administrator's export and import jobs. A request starts a job and returns 202; the client then reads the job until its state is final. `ADMIN_JOB_TRANSITIONS` lists the states that can follow each state.
 
-Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships and the configuration of integrations.
+Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships, the configuration of integrations, and outside accounts with the people they represent.
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
