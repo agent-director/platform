@@ -34,7 +34,7 @@ ENTRY_NAME = re.compile(
     r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})-[a-z0-9]+(?:-[a-z0-9]+)*"
 )
 # The files of an entry and the git mode each must have.
-FILE_MODES = {ENTRY_FILE: "100644", "before.sh": "100755", "after.sh": "100755"}
+ENTRY_FILES = {ENTRY_FILE: "100644", "before.sh": "100755", "after.sh": "100755"}
 REQUIRED_KEYS = ("title", "breaks", "steps")
 OPTIONAL_KEYS = ("data", "expected_changes")
 DATA = ("kept", "not-carried")
@@ -185,11 +185,11 @@ def read_entry(source: release.Source, name: str, files: EntryFiles) -> Entry:
     except ValueError as error:
         raise release.ReleaseError(f"{where}: {match['date']} is not a date") from error
     for file, (mode, _) in files.items():
-        expected = FILE_MODES.get(file)
+        expected = ENTRY_FILES.get(file)
         if expected is None:
             raise release.ReleaseError(
                 f"{where}: unexpected file {shown(file)}; an entry holds only "
-                f"{', '.join(FILE_MODES)}"
+                f"{', '.join(ENTRY_FILES)}"
             )
         if mode != expected:
             need = "an executable" if expected == "100755" else "a non-executable"
@@ -212,11 +212,14 @@ def read_entries(source: release.Source) -> list[Entry]:
 def pending(base: release.Source, source: release.Source) -> list[Entry]:
     """The entries of ``source`` that ``base`` does not have, oldest first.
 
-    ``base`` may be older than the format of today's entries, so only the names of its
-    entries are read.
+    The entries of ``base`` are not read, because it may be older than today's format.
     """
     known = entry_files(base)
-    return [entry for entry in read_entries(source) if entry.name not in known]
+    return [
+        read_entry(source, name, files)
+        for name, files in sorted(entry_files(source).items())
+        if name not in known
+    ]
 
 
 def render(entries: Sequence[Entry]) -> str:
@@ -297,33 +300,34 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
     before, now = entries_at(root, base), entry_files(source)
     label, newest = current[0]
     for name in sorted(before.keys() - newest.keys() - now.keys()):
+        # A release commit fixes the text of the entries it contains.
+        fixed = any(name in released for _, released in current[1:])
+        advice = "add a new entry" if fixed else "rewrite its text"
         raise release.ReleaseError(
             f"{DIRECTORY}/{release.one_line(name)} was deleted, but {label} does not "
             "contain it; keep it until a release does. If its change was reverted, "
-            "rewrite its text to say so"
+            f"{advice} to say so"
         )
     older = older_releases(root)
-    for entry in read_entries(source):
-        files = now[entry.name]
-        # An entry that a revert brings back is not new either.
-        if any(
-            files == known.get(entry.name)
-            for known in [before, *(e for _, e in current)]
-        ):
+    # An entry that a revert brings back is not new either.
+    unchanged = [before, *(released for _, released in current)]
+    for name, files in sorted(now.items()):
+        if any(files == known.get(name) for known in unchanged):
             continue
+        entry = read_entry(source, name, files)
         for label, released in [*current, *older]:
             # The notes and the pending list go by name, so new text under a name that is
             # already released would reach nobody, and old text under a new name would be
             # announced again.
-            if entry.name in released:
+            if name in released:
                 raise release.ReleaseError(
                     f"{entry.path}: {label} already contains an entry of this name; "
                     "leave that one as it is and write a new one"
                 )
-            for name, old_files in released.items():
+            for old_name, old_files in released.items():
                 if files == old_files:
                     raise release.ReleaseError(
-                        f"{entry.path}: repeats {DIRECTORY}/{release.one_line(name)}, "
+                        f"{entry.path}: repeats {DIRECTORY}/{release.one_line(old_name)}, "
                         f"which {label} already contains"
                     )
         if entry.data == "not-carried":
@@ -472,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     add(
         "check",
         command_check,
-        "validate every entry; with --base also refuse to drop an unreleased one",
+        "validate every entry; with --base also protect those that releases rely on",
         base_required=False,
     )
     add("pending", command_pending, "list the entries BASE lacks", base_required=True)

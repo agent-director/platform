@@ -401,6 +401,12 @@ def test_a_release_in_preparation_already_fixes_its_entries(
     assert code == 1 and "the release commit of 0.0.2 already contains" in err
     git(repo, "checkout", "-q", "--", "upgrades")
 
+    # A revert of its change needs an entry of its own as well.
+    shutil.rmtree(repo / "upgrades/2027-01-01-x")
+    code, _, err = run("check", "--base", base)
+    assert code == (1 if earlier else 0) and ("add a new entry" in err) == earlier
+    git(repo, "checkout", "-q", "--", "upgrades")
+
     add_entry(repo, "2027-01-02-y", MINIMAL + 'data = "not-carried"\n')
     code, _, err = run("check", "--base", base)
     assert code == 1 and "there is the release commit of 0.0.2" in err
@@ -412,6 +418,7 @@ def test_a_release_in_preparation_already_fixes_its_entries(
     oldest = "v0.0.1" if earlier else "the release commit of 0.0.2"
     code, _, err = run("check", "--base", later)
     assert code == 1 and f"2027-01-02-y was deleted, but {oldest} does not" in err
+    assert "rewrite its text" in err
     # Once the tag exists, the release commit is the release.
     git(repo, "tag", "v0.0.2", f"{base}~1")
     code, _, err = run("check", "--base", later)
@@ -665,6 +672,27 @@ def test_require_does_not_accept_a_renamed_or_copied_entry(
     assert run("require", "--base", base, option)[0] == 1
     shutil.rmtree(repo / "upgrades/2027-01-01-old")
     assert run("require", "--base", base, option)[0] == 1
+
+
+def test_require_does_not_accept_an_edited_entry(repo: Path, run: Run) -> None:
+    add_entry(repo, "2027-01-01-old")
+    base = commit_all(repo, "feat!: adds an entry")
+    add_entry(repo, "2027-01-01-old", MINIMAL.replace('"S"', '"S and more"'))
+    code, _, err = run("require", "--base", base, pull_request(repo, "feat!: another"))
+    assert code == 1 and "adds no entry" in err
+
+
+def test_require_does_not_accept_an_entry_of_a_release_in_preparation(
+    repo: Path, run: Run
+) -> None:
+    add_entry(repo, "2027-01-01-old")
+    commit_all(repo, "feat!: adds an entry")
+    commit(repo, "chore(release): 0.0.1")
+    shutil.rmtree(repo / "upgrades/2027-01-01-old")
+    base = commit_all(repo, "chore: deletes a released entry")
+    add_entry(repo, "2027-01-01-old")
+    code, _, err = run("require", "--base", base, pull_request(repo, "feat!: another"))
+    assert code == 1 and "adds no entry" in err
 
 
 @pytest.mark.parametrize("queued", [False, True])

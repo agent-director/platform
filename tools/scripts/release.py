@@ -634,7 +634,7 @@ DETAILS_START = re.compile(r"\s*<details\b", re.IGNORECASE)
 # The usual opening line, as opposed to prose about the tag.
 DETAILS_BLOCK = re.compile(r"\s*<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE)
 DETAILS_END = re.compile(r"</details\s*>", re.IGNORECASE)
-TRAILER = re.compile(r"(?:[A-Za-z][A-Za-z-]*|BREAKING CHANGE)(?:: | #)")
+TRAILER = re.compile(r"[A-Za-z][A-Za-z-]*(?:: | #)")
 # A Markdown heading or a horizontal rule, which ends a paragraph without a blank line.
 PARAGRAPH_BREAK = re.compile(r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,})")
 
