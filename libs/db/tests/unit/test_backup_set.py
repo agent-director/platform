@@ -9,6 +9,7 @@ import signal
 import stat
 import sys
 import threading
+import types
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -765,6 +766,27 @@ def test_the_size_limit_counts_the_first_dump(case: _Case) -> None:
     case.dump(environ=limited(vikunja + 2 * first))
 
 
+def test_the_free_space_already_excludes_the_first_dump(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = backup.dump_database
+    free = 10**12
+
+    def dump(*args: Any, **options: Any) -> None:
+        nonlocal free
+        real(*args, **options)
+        # Exactly enough for the second database.
+        free = scalar(case.vikunja.owner, backup._RELATION_BYTES)
+
+    def usage(_path: Path) -> types.SimpleNamespace:
+        return types.SimpleNamespace(free=free)
+
+    monkeypatch.setattr(backup, "dump_database", dump)
+    monkeypatch.setattr(backup.shutil, "disk_usage", usage)
+    case.dump()
+    assert _names(case.work) == _PLAIN
+
+
 @pytest.mark.parametrize("name", ["", "Home", "a" * 41, "a/b", "..", "home\n"])
 def test_an_unsafe_installation_name_is_refused(tmp_path: Path, name: str) -> None:
     with pytest.raises(BackupConfigError, match="installation name"):
@@ -844,7 +866,8 @@ def _run_with_a_signal_at(position: int, command: list[str]) -> tuple[int, bool]
         nonlocal seen
         if frame.f_code.co_filename not in ours:
             return None
-        # Before the first handler is set and after it is reset, nothing is at stake.
+        # Before the first handler is set the work has not begun, and after it is
+        # reset the work is finished.
         if signal.getsignal(signal.SIGTERM) is not stray:
             seen += 1
             if seen == position:

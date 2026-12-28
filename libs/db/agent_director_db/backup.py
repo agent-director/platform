@@ -1,12 +1,15 @@
-"""Pre-migration backup: a verified ``pg_dump``, age-encrypted, uploaded write-only.
+"""The steps of a dump, and the pre-migration backup made of them.
 
-Imported lazily by the CLI. The order is fixed: dump, ``pg_restore --list``
-verification, encryption, plaintext removal, upload. Nothing that failed
-verification is ever encrypted or uploaded, and the per-run scratch
-directory is removed whatever happens. One deadline covers the whole backup,
-upload included, and the scratch space is checked before the dump and again
-before encryption so a dump that cannot fit fails with a clear error instead
-of a pod eviction.
+Imported lazily by the CLI. ``backup_set`` uses the same steps: the preflight
+checks, ``pg_dump``, the check of the archive and the time budget.
+
+``PgDumpBackup`` makes a verified ``pg_dump``, age-encrypted and uploaded
+write-only. Its order is fixed: dump, ``pg_restore --list`` verification,
+encryption, plaintext removal, upload. Nothing that failed verification is ever
+encrypted or uploaded, and the per-run scratch directory is removed whatever
+happens. One deadline covers the whole backup, upload included, and the scratch
+space is checked before the dump and again before encryption so a dump that
+cannot fit fails with a clear error instead of a pod eviction.
 """
 
 import base64
