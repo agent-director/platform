@@ -100,6 +100,37 @@ def test_a_signal_is_let_in_while_others_are_held(before: bool) -> None:
     assert done == ["end of the block", "cleaned up"]
 
 
+def test_a_signal_after_a_held_block_ends_the_program_at_once() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        with hold_signals():
+            pass
+        _stop()
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["cleaned up"]
+
+
+def test_signals_are_held_again_after_they_were_let_in() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        with hold_signals():
+            let_signals_in(lambda: None)
+            _stop()
+            done.append("end of the block")
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 143
+    assert done == ["end of the block", "cleaned up"]
+
+
 def test_an_error_that_replaced_the_exit_becomes_the_exit_again() -> None:
     def action() -> None:
         try:

@@ -376,6 +376,13 @@ def _parse_positive_seconds(value: str) -> float:
     return parsed
 
 
+def _parse_folder(value: str) -> Path:
+    if not value:
+        # An unset shell variable. As a path it would mean the current folder.
+        raise argparse.ArgumentTypeError("expected the path of a folder")
+    return Path(value)
+
+
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
     def build_backup() -> BackupHook:
         # Imported here so runs that need no backup never load the ops extra.
@@ -421,21 +428,19 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
     # Imported here so the other commands never load the ops extra.
     from agent_director_db import backup_set
 
-    work = Path(args.work)
-    facts = run_until_signal(
-        lambda: backup_set.dump_set(
-            os.environ,
-            work,
-            installation=args.installation,
-            vikunja_credentials=(
-                None if args.no_vikunja else Path(args.vikunja_credentials)
+    with backup_set.Folder(args.work) as work:
+        facts = run_until_signal(
+            lambda: backup_set.dump_set(
+                os.environ,
+                work,
+                installation=args.installation,
+                vikunja_credentials=args.vikunja_credentials,
+                vikunja_database=args.vikunja_database,
+                lock_timeout_s=args.lock_timeout,
+                dump_timeout_s=args.dump_timeout,
             ),
-            vikunja_database=args.vikunja_database,
-            lock_timeout_s=args.lock_timeout,
-            dump_timeout_s=args.dump_timeout,
-        ),
-        cleanup=lambda: backup_set.discard_dump(work),
-    )
+            cleanup=work.discard,
+        )
     for name, database in facts.databases.items():
         sys.stdout.write(
             f"dumped {name} at {database.revision}: {len(database.tables)} tables\n"
@@ -446,11 +451,18 @@ def _cmd_backup_dump(args: argparse.Namespace) -> int:
 def _cmd_backup_seal(args: argparse.Namespace) -> int:
     from agent_director_db import backup_set
 
-    work, out = Path(args.work), Path(args.out)
-    manifest = run_until_signal(
-        lambda: backup_set.seal_set(os.environ, work, out, keep_plain=args.keep_plain),
-        cleanup=lambda: backup_set.discard_set(work, out),
-    )
+    with backup_set.Folder(args.work) as work, backup_set.Folder(args.out) as out:
+
+        def discard() -> None:
+            out.discard()
+            work.discard()
+
+        manifest = run_until_signal(
+            lambda: backup_set.seal_set(
+                os.environ, work, out, keep_plain=args.keep_plain
+            ),
+            cleanup=discard,
+        )
     sys.stdout.write(f"sealed {len(manifest.files)} files for {manifest.prefix}\n")
     return EXIT_OK
 
@@ -469,6 +481,7 @@ def _add_backup_parser(
     )
     dump.add_argument(
         "--work",
+        type=_parse_folder,
         required=True,
         metavar="DIR",
         help="private folder for the plain dumps; created with mode 0700",
@@ -482,6 +495,7 @@ def _add_backup_parser(
     vikunja_source = dump.add_mutually_exclusive_group(required=True)
     vikunja_source.add_argument(
         "--vikunja-credentials",
+        type=_parse_folder,
         metavar="DIR",
         help="folder with the files 'username' and 'password' of Vikunja's owner",
     )
@@ -517,10 +531,15 @@ def _add_backup_parser(
         "seal", help="encrypt the dumped files and delete them; needs no database"
     )
     seal.add_argument(
-        "--work", required=True, metavar="DIR", help="the folder 'backup dump' wrote"
+        "--work",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="the folder 'backup dump' wrote",
     )
     seal.add_argument(
         "--out",
+        type=_parse_folder,
         required=True,
         metavar="DIR",
         help="private folder for the encrypted files and upload.json; created with "

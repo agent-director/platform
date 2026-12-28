@@ -10,6 +10,7 @@ Imported lazily by the CLI, because it needs the ``ops`` extra.
 """
 
 import contextlib
+import fcntl
 import logging
 import os
 import re
@@ -42,6 +43,7 @@ from agent_director_db.backup_types import (
 from agent_director_db.digests import DatabaseDigests, StrictModel, snapshot_digests
 from agent_director_db.engine import database_url
 from agent_director_db.locks import (
+    LockTimeout,
     acquire_migration_shared_lock,
     release_migration_shared_lock,
 )
@@ -190,7 +192,8 @@ def _dump_name(name: DatabaseName) -> str:
 
 
 _PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
-_SEALED_FILES: Final = (*get_args(SealedName), UPLOAD_FILE)
+# ``upload.json`` goes first, so that it never names a file that is gone.
+_SEALED_FILES: Final = (UPLOAD_FILE, *get_args(SealedName))
 
 
 def _remove(directory: Path, names: Iterable[str]) -> None:
@@ -199,9 +202,6 @@ def _remove(directory: Path, names: Iterable[str]) -> None:
     for name in names:
         try:
             (directory / name).unlink(missing_ok=True)
-        except NotADirectoryError:
-            # ``directory`` is a file. The caller refuses it with a clearer error.
-            continue
         except OSError as exc:
             failure = failure or exc
     if failure is not None:
@@ -249,23 +249,51 @@ def _private_directory(path: Path) -> None:
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
 
 
-def discard_dump(work: Path) -> None:
-    """Remove what a stopped ``dump_set`` left, but nothing from a refused folder."""
-    with contextlib.suppress(BackupSetError):
-        _require_own_directory(work)
-        _remove_after_error(work, _PLAIN_FILES)
+class Folder:
+    """A folder of a backup command, which one run at a time can hold.
 
-
-def discard_set(work: Path, out: Path) -> None:
-    """Remove what a stopped ``seal_set`` left, but nothing from a refused ``out``.
-
-    The plain files go whatever is wrong with ``out``, as after an error.
+    ``discard`` removes only the files that this run has claimed. A run claims files
+    only in a folder that it holds, so it never deletes those of another run. The
+    folder is free again when the ``with`` block or the process ends.
     """
-    with contextlib.suppress(BackupSetError):
-        _require_own_directory(out)
-        _require_apart(work, out)
-        _remove_after_error(out, _SEALED_FILES)
-    _remove_after_error(work, _PLAIN_FILES)
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._descriptor: int | None = None
+        self._claimed: tuple[str, ...] = ()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+
+    def hold(self) -> None:
+        """Refuse the folder with ``LockTimeout`` while another run holds it."""
+        try:
+            # Stored before it is locked: a signal in between must not leave a lock
+            # behind that nothing can release.
+            self._descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LockTimeout(
+                f"another run of 'director-db backup' is using {self.path}; "
+                "try again when it has ended"
+            ) from None
+        except OSError as exc:
+            raise BackupSetError(f"cannot use {self.path}: {exc.strerror}") from None
+
+    def claim(self, names: tuple[str, ...]) -> None:
+        self._claimed = names
+
+    def clear(self) -> None:
+        _remove(self.path, self._claimed)
+
+    def discard(self) -> None:
+        """``clear`` after an error or a signal: a failure is logged."""
+        _remove_after_error(self.path, self._claimed)
 
 
 def _write_private(path: Path, model: BaseModel) -> None:
@@ -464,7 +492,7 @@ def _vikunja_environment(
 
 def dump_set(
     environ: Mapping[str, str],
-    work: Path,
+    folder: Folder,
     *,
     installation: str,
     vikunja_credentials: Path | None,
@@ -478,13 +506,17 @@ def dump_set(
     ``environ`` holds the platform's ``PG*`` variables and ``PLATFORM_RELEASE``.
     The platform database is read under the shared migration lock, so no migration
     runs meanwhile. ``dump_timeout_s`` is one budget for all databases, counted from
-    the moment that lock is held. After an error no plain file is left in ``work``,
-    unless ``work`` itself was refused.
+    the moment that lock is held. After an error no plain file is left in ``folder``,
+    unless the folder itself was refused. The caller calls ``folder.discard`` when a
+    signal ends this function.
     """
+    work = folder.path
     _private_directory(work)
+    folder.hold()
     # First of all: a run that was killed leaves its plain files behind, and they
     # must not stay when this run is refused.
-    _remove(work, _PLAIN_FILES)
+    folder.claim(_PLAIN_FILES)
+    folder.clear()
     _require_match(
         installation,
         _INSTALLATION,
@@ -537,7 +569,7 @@ def dump_set(
         )
         _write_private(work / FACTS_FILE, facts)
     except BaseException:
-        _remove_after_error(work, _PLAIN_FILES)
+        folder.discard()
         raise
     return facts
 
@@ -577,6 +609,13 @@ def _check_space(
         for path in plain
     )
     limit = backup.scratch_limit(environ, out)
+    if not environ.get(backup.SCRATCH_LIMIT_VARIABLE):
+        # An earlier set goes before the new one is written.
+        limit += sum(
+            path.lstat().st_size
+            for path in map(out.joinpath, _SEALED_FILES)
+            if path.exists()
+        )
     if needed > limit:
         raise BackupPreflightError(
             f"the encrypted dumps need {needed} bytes, above the {limit} byte limit "
@@ -584,9 +623,16 @@ def _check_space(
         )
 
 
-def _seal(
-    environ: Mapping[str, str], work: Path, out: Path, *, keep_plain: bool
-) -> UploadManifest:
+@dataclass(frozen=True)
+class _Input:
+    """What a set is made of, checked before anything is written or replaced."""
+
+    recipients: tuple[str, ...]
+    facts: SetFacts
+    plain: Mapping[DatabaseName, Path]
+
+
+def _read_input(environ: Mapping[str, str], work: Path, out: Path) -> _Input:
     recipients = _recipients(environ)
     facts = _read_facts(work)
     plain = {name: work / _dump_name(name) for name in facts.databases}
@@ -594,6 +640,11 @@ def _seal(
         if not path.is_file():
             raise BackupSetError(f"{path.name} is missing from {work}")
     _check_space(environ, out, plain.values(), recipients)
+    return _Input(recipients, facts, plain)
+
+
+def _seal(given: _Input, work: Path, out: Path, *, keep_plain: bool) -> UploadManifest:
+    recipients, facts, plain = given.recipients, given.facts, given.plain
 
     def encrypt(source: Path) -> tuple[str, UploadFile]:
         """The SHA-256 of ``source``, and its encrypted file in ``out``."""
@@ -641,27 +692,40 @@ def _seal(
 
 
 def seal_set(
-    environ: Mapping[str, str], work: Path, out: Path, *, keep_plain: bool = False
+    environ: Mapping[str, str],
+    work_folder: Folder,
+    out_folder: Folder,
+    *,
+    keep_plain: bool = False,
 ) -> UploadManifest:
     """Encrypt what ``dump_set`` wrote for every recipient, without a database login.
 
     The plain files are deleted, also after an error. Only ``keep_plain`` leaves the
-    dumps and ``facts.json`` after success, for the check that restores them. After an
-    error ``out`` holds none of the set's files, unless ``out`` itself was refused.
+    dumps and ``facts.json`` after success, for the check that restores them.
+
+    An earlier set in the output folder stays until everything that the new one needs
+    has been checked. After a later error the folder holds none of the set's files.
+    When another run uses one of the folders, nothing is deleted. The caller calls
+    ``discard`` of both folders when a signal ends this function.
     """
+    work, out = work_folder.path, out_folder.path
+    work_folder.hold()
+    work_folder.claim(_PLAIN_FILES)
     try:
-        _private_directory(out)
         _require_apart(work, out)
-        # What a run that was killed left behind.
-        _remove(out, _SEALED_FILES)
+        _private_directory(out)
+        out_folder.hold()
+        given = _read_input(environ, work, out)
+        out_folder.claim(_SEALED_FILES)
+        out_folder.clear()
         _remove(work, (SET_FILE,))
-        try:
-            manifest = _seal(environ, work, out, keep_plain=keep_plain)
-            _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
-        except BaseException:
-            _remove_after_error(out, _SEALED_FILES)
-            raise
+        manifest = _seal(given, work, out, keep_plain=keep_plain)
+        _remove(work, (SET_FILE,) if keep_plain else _PLAIN_FILES)
+    except LockTimeout:
+        # Only the output folder is in use, so this run can be repeated.
+        raise
     except BaseException:
-        _remove_after_error(work, _PLAIN_FILES)
+        out_folder.discard()
+        work_folder.discard()
         raise
     return manifest

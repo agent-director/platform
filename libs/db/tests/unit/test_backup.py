@@ -885,6 +885,36 @@ def test_only_a_dump_of_a_snapshot_can_be_blocked_by_a_waiting_session(
     assert not any(a.startswith(("--snapshot", "--lock-wait")) for a in without)
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        (
+            "pg_dump: error: query failed: ERROR:  permission denied for table tasks\n"
+            "pg_dump: detail: Query was: LOCK TABLE public.tasks IN ACCESS SHARE MODE\n"
+        ),
+        'pg_dump: error: connection to server at "db" failed: timeout expired\n',
+    ],
+)
+def test_another_error_of_a_dump_of_a_snapshot_is_not_a_lock_wait(
+    environ: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+) -> None:
+    def fail(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        return _completed(argv, returncode=1, stderr=stderr)
+
+    _spy(monkeypatch, override=fail)
+    with pytest.raises(BackupVerificationError):
+        backup.dump_database(
+            "/bin/pg_dump",
+            tmp_path / "platform.dump",
+            environ,
+            backup.Budget(60),
+            snapshot="00000003-1",
+        )
+
+
 def test_a_client_without_zstd_falls_back_to_default_compression(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

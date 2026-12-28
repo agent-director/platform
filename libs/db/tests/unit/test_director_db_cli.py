@@ -487,7 +487,16 @@ def test_vikunja_provision_unreachable_database_exits_75(
             *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
             *("--dump-timeout", "0"),
         ],
+        ["dump", "--installation", "home", "--no-vikunja"],
+        ["dump", "--work", "", "--installation", "home", "--no-vikunja"],
+        [
+            *("dump", "--work", "/w", "--installation", "home"),
+            *("--vikunja-credentials", ""),
+        ],
         ["seal", "--work", "/w"],
+        ["seal", "--out", "/o"],
+        ["seal", "--work", "", "--out", "/o"],
+        ["seal", "--work", "/w", "--out", ""],
     ],
 )
 def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:

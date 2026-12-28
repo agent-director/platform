@@ -10,6 +10,7 @@ from _backup_support import restore_archive
 from _concurrency_support import background, wait_until
 from _migration_support import DbEnv, PgServer, connect, run_sql, scalar
 from psycopg import sql
+from pydantic import ValidationError
 from sqlalchemy import Connection
 from sqlalchemy.exc import DBAPIError
 
@@ -202,7 +203,7 @@ def test_a_structure_that_never_settles_ends_in_a_retryable_error(
 
     with pytest.raises(LockTimeout):
         _read(fresh_db.owner, blocked)
-    assert len(calls) == digests.SNAPSHOT_ATTEMPTS
+    assert len(calls) == 5
 
 
 def test_the_transaction_and_its_locks_end_after_an_error(fresh_db: DbEnv) -> None:
@@ -256,6 +257,32 @@ def test_a_budget_spent_by_the_dump_stops_the_digests(fresh_db: DbEnv) -> None:
             remaining=remaining,
         )
     assert steps == ["locking the tables", "the dump", "dumped", "the table digests"]
+
+
+def test_each_step_limits_its_statements_to_what_is_left(
+    fresh_db: DbEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _notes(fresh_db.owner)
+    left = {"locking the tables": 50, "the dump": 30, "the table digests": 7}
+    found: list[str] = []
+    real = digests._table_digest
+
+    def show(connection: Connection) -> None:
+        found.append(connection.exec_driver_sql("SHOW statement_timeout").scalar_one())
+
+    def digest(connection: Connection, name: str) -> TableDigest:
+        show(connection)
+        return real(connection, name)
+
+    monkeypatch.setattr(digests, "_table_digest", digest)
+    with _autocommit(fresh_db.owner) as connection:
+        snapshot_digests(
+            connection,
+            lock_timeout_s=5,
+            during=lambda _snapshot: show(connection),
+            remaining=lambda step: left[step],
+        )
+    assert found == ["30s", "7s"]
 
 
 def test_the_server_probes_the_client_while_the_tables_are_locked(
@@ -425,6 +452,8 @@ def test_the_settings_of_the_role_do_not_change_a_digest(
         "0.1::float8 + 0.2::float8, '\\x00ff', 'public.typed')",
     )
     before = _read(fresh_db.owner)
+    # Sets that exist are compared with this. Another value needs a new set version.
+    assert before.tables["typed"].digest == "7594472576534593877"
     with connect(fresh_db.owner) as connection:
         for name, value in {
             "TimeZone": "Asia/Tokyo",
@@ -502,6 +531,12 @@ def _facts(
             for k, (v, c) in sequences.items()
         },
     )
+
+
+def test_an_error_does_not_repeat_the_bad_value() -> None:
+    with pytest.raises(ValidationError) as caught:
+        TableDigest(rows=1, digest="secret")
+    assert "secret" not in str(caught.value)
 
 
 def test_a_comparison_names_each_difference_and_no_value() -> None:
