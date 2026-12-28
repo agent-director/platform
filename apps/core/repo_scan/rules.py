@@ -141,7 +141,7 @@ def _without_sure_comments(text: str) -> str:
 
 _INGRESS = re.compile(
     r"""(?<![\w-])(?:
-        kind["']?[ \t]*:[ \t]*["']?(?:ingress|gateway|(?:http|grpc|tls|tcp|udp|ingress)?route)(?![\w-])
+        kind["']?[ \t]*:[ \t]*["']?(?:ingress|gateway|(?:http|grpc|tls|tcp|udp)?route|ingressroute(?:tcp|udp)?)(?![\w-])
         | type["']?[ \t]*:[ \t]*["']?loadbalancer(?![\w-])
         | tailscale\.com/funnel["']?[ \t]*:[ \t]*["']?true
         | allowfunnel
@@ -270,10 +270,12 @@ def _declared(document: object) -> Iterator[str]:
             yield from _strings(value)
             if isinstance(value, dict):
                 for name, wanted in value.items():
-                    # Above a list of requirements stands the name of a group. Poetry
-                    # writes a list of tables for one package with several versions.
-                    if not isinstance(wanted, list) or not any(
-                        isinstance(item, str) for item in wanted
+                    # Above a list stands the name of a group, which can be empty or
+                    # include others. Only Poetry writes a list of tables, for one
+                    # package with several versions.
+                    if not isinstance(wanted, list) or any(
+                        isinstance(item, dict) and "include-group" not in item
+                        for item in wanted
                     ):
                         yield name
                     # Cargo and npm can give a package another name.

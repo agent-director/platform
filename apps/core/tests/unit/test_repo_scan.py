@@ -151,6 +151,7 @@ def surfaces(files: Mapping[str, str | bytes]) -> list[str]:
         ("k8s/a.yaml", "{note: b\u00a0#c, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "{note: b\u3000#c, kind: Ingress}", "public_ingress"),
         ("k8s/a.yaml", "kind: IngressRoute", "public_ingress"),
+        ("k8s/a.yaml", "kind: IngressRouteTCP", "public_ingress"),
         ("k8s/a.yaml", "spec:\r\n  type: LoadBalancer\r\n", "public_ingress"),
         (
             "k8s/a.yaml",
@@ -246,6 +247,11 @@ def test_a_file_shows_its_surface(path: str, content: str, surface: str) -> None
         ("pyproject.toml", '[project]\nname = "cryptography-notes"'),
         ("requirements.txt", "# stripe\n-r stripe.txt\n"),
         ("pyproject.toml", '[project.optional-dependencies]\nstripe = ["requests"]'),
+        ("pyproject.toml", "[project.optional-dependencies]\nstripe = []"),
+        (
+            "pyproject.toml",
+            '[dependency-groups]\nt = ["pytest"]\nstripe = [{include-group = "t"}]',
+        ),
     ],
 )
 def test_a_file_shows_nothing(path: str, content: str) -> None:
@@ -256,6 +262,8 @@ def test_a_file_shows_nothing(path: str, content: str) -> None:
     ("path", "content", "surface"),
     [
         ("pyproject.toml", '[project]\ndependencies = ["PyJWT[crypto]>=2"]', "auth"),
+        # Too many dots to parse quickly, so every word counts.
+        ("pyproject.toml", f"[tool.x]\nstripe = 1\n[{'a.' * 101}a]\n", "payment"),
         (
             "pyproject.toml",
             '[project.optional-dependencies]\npay = ["stripe"]',
@@ -981,18 +989,8 @@ def test_a_folded_directory_is_a_gap(tmp_path: Path, unfold: str | None) -> None
     root = write(tmp_path / "r", {"in/a": "", "out/fly.toml": "", "top": ""})
     commit(root)
     git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
-    folded = git(root, "rev-parse", "HEAD:out")
-    (root / ".git/objects" / folded[:2] / folded[2:]).unlink()
-    # With a remote that promises the rest, git prints an error, leaves the directory
-    # out and succeeds.
-    for key, value in {
-        "core.repositoryFormatVersion": "1",
-        "extensions.partialClone": "origin",
-        "remote.origin.promisor": "true",
-        "remote.origin.url": "file:///nonexistent",
-        **({unfold: "false"} if unfold and "." in unfold else {}),
-    }.items():
-        git(root, "config", key, value)
+    if unfold and "." in unfold:
+        git(root, "config", unfold, "false")
     patterns = root / ".git/info/sparse-checkout"
     if unfold == "missing patterns":
         patterns.unlink()
@@ -1033,8 +1031,6 @@ def test_a_flood_of_warnings_cannot_hide_an_error(
     root = write(tmp_path / "r", {"in/a": "", "out/fly.toml": "", "top": ""})
     commit(root)
     git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
-    folded = git(root, "rev-parse", "HEAD:out")
-    (root / ".git/objects" / folded[:2] / folded[2:]).unlink()
     # Far more text than a pipe holds.
     git(root, "config", "core.fsync", ",".join("x" * 20_000))
     monkeypatch.setattr(rules, "MAX_SECONDS", 2)
@@ -1054,9 +1050,6 @@ def test_an_honest_sparse_checkout_is_complete(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"in/a.yaml": "", "out/fly.toml": "", "top": ""})
     commit(root)
     git(root, "sparse-checkout", "set", "--cone", "--no-sparse-index", "in")
-    result = scan(DirectoryTree(root))
-    assert (result.floor_tier, result.gaps) == ("T2", ())
-    git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
     result = scan(DirectoryTree(root))
     assert (result.floor_tier, result.gaps) == ("T2", ())
 
@@ -1425,13 +1418,24 @@ def test_the_environment_and_the_callers_repository_do_not_matter(
         assert scan(DirectoryTree(root)).floor_tier == "T2"
 
 
-def test_the_scan_changes_nothing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("index", ["full", "sparse", "split"])
+def test_the_scan_changes_nothing(tmp_path: Path, index: str) -> None:
     root = write(tmp_path / "r", MIXED)
     commit(root)
+    if index == "sparse":
+        # git would unfold the other directories, and store what the new file changes.
+        git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "in")
+        git(write(root, {"in/new": "x"}), "add", "in/new")
+    elif index == "split":
+        git(root, "update-index", "--split-index")
 
     def state() -> Sequence[tuple[str, int, int]]:
         found = [(p, p.lstat()) for p in sorted(root.rglob("*"))]
-        return [(str(p), s.st_mtime_ns, s.st_size) for p, s in found]
+        return [
+            # git renews the date of this one file.
+            (str(p), 0 if "sharedindex" in p.name else s.st_mtime_ns, s.st_size)
+            for p, s in found
+        ]
 
     before = state()
     scan(DirectoryTree(root))

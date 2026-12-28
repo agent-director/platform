@@ -326,3 +326,8 @@ def test_cli_repo_scan_does_not_guess_what_a_folder_is(
     code, out, err = run_scan(capsys, str(tmp_path))
     assert (code, out) == (1, "")
     assert "add --commit HEAD" in err
+    (tmp_path / "HEAD").unlink()
+    (tmp_path / "HEAD").symlink_to("refs/heads/main")
+    code, out, err = run_scan(capsys, str(tmp_path))
+    assert (code, out) == (1, "")
+    assert "add --commit HEAD" in err

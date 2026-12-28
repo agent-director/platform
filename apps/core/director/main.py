@@ -106,7 +106,8 @@ def open_tree(path: Path, commit: str | None) -> BareRepoTree | DirectoryTree:
         return DirectoryTree(path) if commit is None else BareRepoTree(git_dir, commit)
     if commit is not None:
         return BareRepoTree(path, commit)
-    if os.path.isfile(path / "HEAD") and os.path.isdir(path / "objects"):
+    # HEAD can be a link to a branch that is packed, so that it leads nowhere on disk.
+    if os.path.lexists(path / "HEAD") and os.path.isdir(path / "objects"):
         # Any folder can hold these names, next to files that a commit does not show.
         raise TreeError(
             "this looks like a bare repository; to read it as one, add --commit HEAD"

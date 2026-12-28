@@ -8,6 +8,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -59,8 +60,6 @@ _SETTINGS = (
     "core.hooksPath=/dev/null",
     # Names an address to fetch from.
     "fetch.bundleURI=",
-    # A hint would count as an error.
-    "advice.sparseIndexExpanded=false",
     # Lets git stream a file above the usual read limit instead of loading it.
     "core.bigFileThreshold=256k",
 )
@@ -185,20 +184,29 @@ class DirectoryTree:
         if not self._tracked:
             yield from self._walk(deadline)
             return
-        # In a sparse checkout, git may have to read the objects of a folded directory
-        # to list its files. If that fails, it only prints an error, leaves them out
-        # and succeeds. A warning can quote the configuration, line breaks included,
-        # so this text stays apart from the listing and can only cause a gap. It is
-        # read after the listing: a repository that floods it blocks git until the
-        # deadline, while a file or a buffer could fill up and lose the error.
+        # A sparse index folds directories. To list their files, git reads objects and
+        # stores new ones, even through a link that leads out of the repository. So it
+        # gets an empty store of its own, where it cannot unfold anything: it prints an
+        # error, leaves the files out and succeeds. A warning can quote the
+        # configuration, line breaks included, so this text stays apart from the listing
+        # and can only cause a gap. It is read after the listing: a repository that
+        # floods it blocks git until the deadline, while a file or a buffer could fill
+        # up and lose the error.
         args = ("ls-files", "--stage", "-z")
         empty = True
         unclear: TreeGap | None = None
         root = self._open()
         try:
-            with _Git(
-                self._git_dir, *args, deadline=deadline, stderr=subprocess.PIPE
-            ) as git:
+            with (
+                _temporary_folder() as store,
+                _Git(
+                    self._git_dir,
+                    *args,
+                    deadline=deadline,
+                    stderr=subprocess.PIPE,
+                    object_store=store,
+                ) as git,
+            ):
                 for fields, path in _listing(git):
                     empty = False
                     kind = _kind(fields[0])
@@ -333,7 +341,7 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
 
 
 class _Git:
-    """One git command that only reads, killed at the deadline."""
+    """One git command, killed at the deadline."""
 
     def __init__(
         self,
@@ -343,16 +351,21 @@ class _Git:
         takes_input: bool = False,
         # It can quote the repository, so nobody gets to see it.
         stderr: int = subprocess.DEVNULL,
+        # Instead of the objects of the repository.
+        object_store: str | None = None,
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
         argv = [git, "--no-pager", f"--git-dir={git_dir}"]
         for setting in _SETTINGS:
             argv += ["-c", setting]
+        env = _environment(search_path)
+        if object_store is not None:
+            env["GIT_OBJECT_DIRECTORY"] = object_store
         try:
             self._process = subprocess.Popen(
                 [*argv, *args],
-                env=_environment(search_path),
+                env=env,
                 cwd="/",
                 stdin=subprocess.PIPE if takes_input else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -492,6 +505,13 @@ def _kind(mode: bytes) -> EntryKind:
     if mode == b"160000":
         return EntryKind.SUBMODULE
     raise TreeGap(ScanGap.UNREADABLE)
+
+
+def _temporary_folder() -> tempfile.TemporaryDirectory[str]:
+    try:
+        return tempfile.TemporaryDirectory(prefix="repo-scan-")
+    except OSError:
+        raise TreeError("no temporary folder can be made") from None
 
 
 def _absolute(path: Path) -> Path:
