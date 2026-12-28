@@ -4,7 +4,7 @@ The `orchestrator` package (`apps/core/orchestrator/` in the `agent-director-cor
 
 ## Runtime configuration
 
-Run `mise exec -- uv run --locked -m orchestrator.temporal_worker` after setting the required `TEMPORAL_URL=host:port` (for example `TEMPORAL_URL=127.0.0.1:7233` against `make dev-temporal`, which listens on `127.0.0.1:7233` with UI on `8233`). Unit tests live in `apps/core/tests/unit/test_orchestrator.py` and run via `make pytest-unit` or `mise exec -- uv run --locked pytest apps/core/tests/unit/test_orchestrator.py`. The typed `WorkerSettings` boundary rejects missing or malformed addresses; Helm supplies the Service endpoint for the selected kind-CLI or full-server profile.
+Run `mise exec -- uv run --locked -m orchestrator.temporal_worker` after setting the required `TEMPORAL_URL=host:port` (for example `TEMPORAL_URL=127.0.0.1:7233` against `make dev-temporal`, which listens on `127.0.0.1:7233` with UI on `8233`). Unit tests live in `test_orchestrator.py`, `test_failures.py` and `test_schema_gate.py` in `apps/core/tests/unit/` and run via `make pytest-unit` or `mise exec -- uv run --locked pytest apps/core/tests/unit`. The typed `WorkerSettings` boundary rejects missing or malformed addresses; Helm supplies the Service endpoint for the selected kind-CLI or full-server profile.
 
 - `TEMPORAL_NAMESPACE`: defaults to `default`.
 - `TEMPORAL_TASK_QUEUE`: defaults to `agent-task-queue`; clients must use the same queue.
@@ -19,13 +19,19 @@ The health endpoint is implemented in-process, requiring no shell or extra utili
 
 The message of an exception can quote a password or a token, so `failures.py` keeps it inside the worker. `main` turns this on for every worker it starts.
 
-- **In Temporal,** a failed activity, workflow, query or update shows a fixed text, its type, the file, line and function of each call, and the types of its causes. When a workflow fails because of an activity, the place is in the activity's own event. There is no message, detail or source line. Retries work as before: the type name still matches `non_retryable_error_types`, and `non_retryable` and the retry delay are kept. An `ApplicationError` whose `type` is not a plain name appears as `ApplicationError`.
-- **In the worker's log,** a logged exception shows its type and the file, line and function of each call, without the message and the source lines. This holds for every logger in the process, and for exceptions that end a thread. The SDK logs failed activities and repeated workflow errors. It does not log a failed workflow or update; look at those in Temporal. An update that its validator refused is reported to its caller only. A failed query is recorded nowhere, and its caller gets only the fixed text, so a query that can fail should log the error itself.
+- **In Temporal,** a failed activity, workflow or update shows a fixed text, its type, the file, line and function of each call, and the same for at most nine causes. Of more than 30 calls only the first 10 and the last 20 stay. The innermost call comes last, except when a workflow blocks the worker for too long: there it comes first. When a workflow fails because of an activity, the place is in the activity's own event. There is no message, detail or source line. Retries work as before for an error with a plain type name: it still matches `non_retryable_error_types`, and `non_retryable` and the retry delay are kept. An `ApplicationError` whose `type` is not a plain name (letters, digits and `_.:-`, at most 200) appears as `ApplicationError`, and a retry policy that lists it no longer matches. One without a `type` appears without one. So give each a plain type.
+- **In the worker's log,** a logged exception shows its type, the name of a system error such as `EMFILE`, and the same calls, without the message and the source lines. It names at most ten errors that led to each other or belong to an exception group; Temporal shows the group only. This holds for every logger in the process, and for exceptions that end a thread or that Python ignores. The SDK logs failed activities, unless their category is `BENIGN`, and repeated workflow errors. At the default log level it does not log a failed workflow or update; look at those in Temporal. Look there too for an activity that fails before its code starts, such as one that is not registered: the log shows the failure but names neither the activity nor the workflow. An update that its validator refused is reported to its caller only. A failed query is recorded nowhere, and its caller gets only the fixed text, so a query that can fail should log the error itself.
+
+Three rules for code in the worker:
+
+- Of the error classes in `temporalio.exceptions`, an activity raises only `ApplicationError`, and `CancelledError` when it was cancelled. Temporal refuses most of the others, and the activity then ends with a timeout. Wrap them: `raise ApplicationError("...", type="...") from error`.
+- A log call cannot print a stack (`stack_info`) or deeply nested containers: from the fifth or sixth level on it prints `...`.
+- A log handler that fails does so silently, because Python would print the exception with its text.
 
 This does not cover:
 
 - text that code builds or prints itself, such as `logger.warning(f"... {error}")`. Pass the exception as an argument instead (`logger.warning("... %s", error)`), then only its type is logged;
-- an exception inside an object of another class that is given to a logger;
+- an exception inside an object that is given to a logger and is not a list, dictionary or similar container, or in the `extra` of a log call, which the default log format does not print;
 - inputs, results and heartbeats;
 - Temporal's built-in stack trace queries, which show source code to whoever may query the workflow;
 - the error that ends the whole worker process, such as an unreachable Temporal, which is printed in full.

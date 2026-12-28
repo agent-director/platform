@@ -132,6 +132,15 @@ def test_worker_settings_reject_invalid_temporal_endpoint(endpoint: str) -> None
     assert "hunter2" not in str(error.value)
 
 
+def test_worker_settings_do_not_repeat_a_refused_port() -> None:
+    with pytest.raises(ValidationError) as error:
+        WorkerSettings.from_environment(
+            {"TEMPORAL_URL": "localhost:7233", "WORKER_HEALTH_PORT": "hunter2"}
+        )
+    assert "health_port" in str(error.value)
+    assert "hunter2" not in str(error.value)
+
+
 def test_worker_settings_custom_environment() -> None:
     settings = WorkerSettings.from_environment(
         {

@@ -99,7 +99,7 @@ class WorkerSettings(BaseModel):
     def validate_temporal_url(cls, value: str) -> str:
         try:
             parsed = urlsplit(f"//{value}")
-            valid = (
+            valid = bool(
                 not any(char.isspace() for char in value)
                 and parsed.hostname
                 and parsed.port
@@ -131,7 +131,8 @@ class WorkerSettings(BaseModel):
             temporal_url=endpoint,
             namespace=env.get("TEMPORAL_NAMESPACE", "default"),
             task_queue=env.get("TEMPORAL_TASK_QUEUE", "agent-task-queue"),
-            health_port=int(env.get("WORKER_HEALTH_PORT", "8081")),
+            # Converted by the model, whose errors do not repeat the value.
+            health_port=env.get("WORKER_HEALTH_PORT", "8081"),
             schema_head_file=Path(head_file) if head_file else None,
         )
 

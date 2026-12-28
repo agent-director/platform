@@ -1,19 +1,28 @@
 """No text of a failure reaches Temporal or the log of a worker started by ``main``."""
 
+import ast
 import asyncio
+import errno
 import gc
 import logging
+import re
 import signal
+import socket
+import ssl
+import sys
 import threading
+from collections import OrderedDict, UserList, defaultdict, deque
 from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Any, NoReturn
+from pathlib import Path
+from typing import Any, NamedTuple, NoReturn
 from unittest.mock import Mock, patch
 
 import nexusrpc
 import pytest
-from temporalio import activity, workflow
+import temporalio
+from temporalio import activity, nexus, workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.api.failure.v1 import Failure
 from temporalio.client import (
@@ -31,14 +40,16 @@ from temporalio.exceptions import (
     ApplicationErrorCategory,
     CancelledError,
     TimeoutError,
+    WorkflowAlreadyStartedError,
 )
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
+from typing_extensions import override
 
 from orchestrator.failures import (
     WITHHELD,
     WithheldFailureConverter,
-    describe,
+    describe_without_text,
     withhold_failures_from_log,
 )
 from orchestrator.temporal_worker import WorkerSettings, main
@@ -54,14 +65,33 @@ class Unsendable:
         raise ValueError(PLANTED)
 
 
+class Pair(NamedTuple):
+    first: Any
+
+
 class FailingFinalizer:
     def __del__(self) -> None:
         raise KeyError(PLANTED)
 
 
 class UnfinishedError(ApplicationError):
-    def __init__(self) -> None:
-        pass
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class BrokenTypeError(ApplicationError):
+    @property
+    def type(self) -> str:  # pyrefly: ignore[missing-override-decorator]
+        raise RuntimeError(PLANTED)
+
+
+class FailingHandler(logging.Handler):
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            raise ValueError(PLANTED)
+        except ValueError:
+            self.handleError(record)
 
 
 class StubbornError(Exception):
@@ -146,7 +176,7 @@ async def log_failures() -> None:
     def fail() -> NoReturn:
         raise error
 
-    thread = threading.Thread(target=fail)
+    thread = threading.Thread(target=fail, name="failing")
     thread.start()
     await asyncio.to_thread(thread.join)
     unraisable = FailingFinalizer()
@@ -163,6 +193,11 @@ async def wait_for_cancel() -> None:
     while True:
         activity.heartbeat()
         await asyncio.sleep(0.05)
+
+
+def stuck_call() -> NoReturn:
+    while True:
+        pass
 
 
 @workflow.defn
@@ -195,6 +230,8 @@ class FailingWorkflow:
             )
         if how == "bug":
             raise RuntimeError(PLANTED)
+        if how == "blocked":
+            stuck_call()
         if how == "abandoned task":
 
             async def fail() -> NoReturn:
@@ -336,7 +373,6 @@ def output(
         ("fail_with_context", "RuntimeError", ["RuntimeError", "KeyError"]),
         ("fail_with_details", "Rejected", ["Rejected"]),
         ("fail_with_unsendable_details", "Rejected", ["Rejected"]),
-        ("fail_with_cancelled_error", None, ["CancelledError"]),
         ("return_unsendable", "ValueError", ["ValueError"]),
         ("heartbeat_unsendable", "ValueError", ["ValueError"]),
         ("fail_with_broken_type", "ApplicationError", ["ApplicationError"]),
@@ -344,7 +380,7 @@ def output(
     ],
 )
 async def test_activity_failure_shows_its_type_and_place_only(
-    output: Output, name: str, error_type: str | None, logged: list[str]
+    output: Output, name: str, error_type: str, logged: list[str]
 ) -> None:
     async with worker_from_main() as client:
         handle = await start(client, RunActivity.run, [name, 1.0])
@@ -356,12 +392,30 @@ async def test_activity_failure_shows_its_type_and_place_only(
     assert PLANTED not in log
     assert WITHHELD in stored
     assert "raise " not in stored
-    if error_type is not None:
-        assert f'type: "{error_type}"' in stored
-        assert __file__ in stored
+    assert f'type: "{error_type}"' in stored
+    assert __file__ in stored
     for error in logged:
         assert f": {error}\n" in log
     assert f'{__file__}", line ' in log
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_without_a_cancellation_shows_no_text(
+    output: Output,
+) -> None:
+    """Temporal refuses this failure, with the SDK's own converter too."""
+    async with worker_from_main() as client:
+        handle = await start(
+            client, RunActivity.run, ["fail_with_cancelled_error", 1.0]
+        )
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        stored = await everything_stored(handle)
+    log = output.read()
+    assert "TIMEOUT_TYPE_HEARTBEAT" in stored
+    assert "Error: CancelledError\n" in log
+    assert PLANTED not in stored
+    assert PLANTED not in log
 
 
 @pytest.mark.asyncio
@@ -391,8 +445,11 @@ async def test_logged_exceptions_of_an_activity_show_no_text(output: Output) -> 
     assert "results: ['RuntimeError']" in log
     assert "placeholder forgotten ({'activity_id': " in log
     assert "Result:\nstatus: ok after 3" in log
-    assert "Uncaught RuntimeError in a thread\nError: RuntimeError\n" in log
-    assert "KeyError ignored by Python\nError: KeyError\n" in log
+    assert "Uncaught RuntimeError in thread failing\nError: RuntimeError\n" in log
+    assert (
+        "KeyError ignored by Python in FailingFinalizer.__del__\nError: KeyError\n"
+        in log
+    )
     assert PLANTED not in log
 
 
@@ -438,6 +495,19 @@ async def test_bug_in_a_workflow_is_repeated_and_shows_no_text(output: Output) -
     log = output.read()
     assert "Error: RuntimeError" in log
     assert PLANTED not in log
+
+
+@pytest.mark.asyncio
+async def test_blocked_workflow_shows_the_stuck_call_first(output: Output) -> None:
+    async with worker_from_main() as client:
+        handle = await start(client, FailingWorkflow.run, ["blocked"])
+        async with asyncio.timeout(30):
+            while "_DeadlockError" not in (stored := await everything_stored(handle)):
+                await asyncio.sleep(0.1)
+        await handle.terminate()
+    first_place = output.read().split("Error: _DeadlockError\n")[1].splitlines()[0]
+    assert first_place.endswith(", in stuck_call")
+    assert "in stuck_call" in stored
 
 
 @pytest.mark.asyncio
@@ -552,13 +622,37 @@ def test_converter_keeps_what_decides_about_retries() -> None:
     assert unsendable.application_failure_info.non_retryable
 
 
+def test_converter_treats_unusual_errors_like_the_sdk() -> None:
+    truthy = ApplicationError("", non_retryable=1)  # pyrefly: ignore[bad-argument-type]
+    no_category = ApplicationError("", non_retryable=True, category=None)  # pyrefly: ignore[bad-argument-type]
+    for error in (ApplicationError(""), truthy, no_category):
+        expected = Failure()
+        DataConverter.default.failure_converter.to_failure(
+            error, PayloadConverter.default, expected
+        )
+        assert convert(error).application_failure_info == (
+            expected.application_failure_info
+        )
+
+
+def test_path_that_is_not_utf8_can_be_sent() -> None:
+    def fail() -> NoReturn:
+        raise ValueError
+
+    fail.__code__ = fail.__code__.replace(co_filename="bad \udcff.py")
+    with pytest.raises(ValueError) as raised:
+        fail()
+    assert '"bad \\udcff.py"' in convert(raised.value).stack_trace
+
+
 def test_converter_withholds_text_received_from_another_worker() -> None:
     received = Failure()
     DataConverter.default.failure_converter.to_failure(
-        ApplicationError(PLANTED, PLANTED, type="Rejected"),
+        ApplicationError(PLANTED, PLANTED, type=f"refused {PLANTED}"),
         PayloadConverter.default,
         received.cause,
     )
+    received.source = PLANTED
     received.message = received.stack_trace = PLANTED
     quoting = PayloadConverter.default.to_payloads([PLANTED])
     received.encoded_attributes.CopyFrom(quoting[0])
@@ -570,7 +664,7 @@ def test_converter_withholds_text_received_from_another_worker() -> None:
     failure = convert(error)
     assert PLANTED not in str(failure)
     assert failure.HasField("timeout_failure_info")
-    assert failure.cause.application_failure_info.type == "Rejected"
+    assert failure.cause.application_failure_info.type == "ApplicationError"
 
 
 def test_nexus_handler_error_keeps_its_kind() -> None:
@@ -583,13 +677,13 @@ def test_nexus_handler_error_keeps_its_kind() -> None:
 def test_free_text_in_the_type_of_an_application_error_is_replaced() -> None:
     error = ApplicationError("text", type=f"refused {PLANTED}")
     assert convert(error).application_failure_info.type == "ApplicationError"
-    assert PLANTED not in describe(error)
+    assert PLANTED not in describe_without_text(error)
 
 
 def test_describe_handles_groups_and_loops() -> None:
     first, second = ValueError(PLANTED), KeyError(PLANTED)
     first.__cause__, second.__cause__ = second, first
-    assert describe(ExceptionGroup(PLANTED, [first])).splitlines() == [
+    assert describe_without_text(ExceptionGroup(PLANTED, [first])).splitlines() == [
         "Error: ExceptionGroup",
         "Related: ValueError",
         "Related: KeyError",
@@ -611,10 +705,44 @@ def test_a_long_chain_of_causes_is_cut_so_that_temporal_accepts_it() -> None:
         received = Failure(message=PLANTED, cause=received)
     foreign = CancelledError(PLANTED)
     foreign._failure = received
-    for failure in (convert(error), convert(foreign)):
-        assert str(failure).count(WITHHELD) in (10, 11)
+    cancelled = CancelledError(PLANTED)
+    cancelled.__cause__ = error
+    assert convert(cancelled).HasField("canceled_failure_info")
+    wrapped = ValueError(PLANTED)
+    wrapped.__cause__ = foreign
+    for failure in map(convert, (error, foreign, cancelled, wrapped)):
+        assert str(failure).count(WITHHELD) == 10
         assert PLANTED not in str(failure)
         assert Failure.FromString(failure.SerializeToString()) == failure
+
+
+def test_converter_reports_the_type_when_an_error_cannot_be_converted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = ValueError(PLANTED)
+    error.__cause__ = KeyError(PLANTED)
+    broken = Mock(side_effect=RuntimeError(PLANTED))
+    monkeypatch.setattr("orchestrator.failures._convert_one", broken)
+    failure = convert(error)
+    assert failure.message == failure.cause.message == WITHHELD
+    assert failure.application_failure_info.type == "ValueError"
+    assert failure.cause.application_failure_info.type == "KeyError"
+    assert PLANTED not in str(failure)
+
+
+def test_error_with_a_broken_type_is_converted_and_logged() -> None:
+    failure = convert(BrokenTypeError(PLANTED))
+    assert failure.application_failure_info.type == "BrokenTypeError"
+    assert PLANTED not in str(failure)
+    assert describe_without_text(BrokenTypeError(PLANTED)) == "Error: BrokenTypeError"
+
+
+def test_sdk_error_without_a_kind_of_its_own_shows_its_type() -> None:
+    error = WorkflowAlreadyStartedError(PLANTED, "Child")
+    failure = convert(error)
+    assert failure.application_failure_info.type == "WorkflowAlreadyStartedError"
+    assert not failure.application_failure_info.non_retryable
+    assert PLANTED not in str(failure)
 
 
 def test_text_that_cannot_be_encoded_changes_nothing_else() -> None:
@@ -632,10 +760,80 @@ def test_error_that_skipped_its_constructor_is_converted_and_logged(
     output: Output,
 ) -> None:
     withhold_failures_from_log()
-    error = UnfinishedError()
-    assert convert(error).application_failure_info.type == "UnfinishedError"
+    error = UnfinishedError(PLANTED)
+    assert convert(error).HasField("application_failure_info")
     activity.logger.error(error)
-    assert "UnfinishedError" in output.read()
+    log = output.read()
+    assert " UnfinishedError\n" in log
+    assert PLANTED not in log
+
+
+# The logger for workflows works inside a workflow only, where another test uses it.
+@pytest.mark.parametrize("adapter", [activity.logger, nexus.logger])
+def test_sdk_logger_withholds_an_exception_given_as_message(
+    output: Output, adapter: logging.LoggerAdapter[logging.Logger]
+) -> None:
+    withhold_failures_from_log()
+    adapter.error(ValueError(PLANTED))
+    log = output.read()
+    assert " ValueError\n" in log
+    assert PLANTED not in log
+
+
+def test_suppressed_context_is_not_reported() -> None:
+    try:
+        try:
+            raise KeyError(PLANTED)
+        except KeyError:
+            raise RuntimeError(PLANTED) from None
+    except RuntimeError as error:
+        assert error.__context__ is not None
+        assert not convert(error).HasField("cause")
+        assert "KeyError" not in describe_without_text(error)
+
+
+def test_both_ends_of_a_long_list_of_calls_are_reported() -> None:
+    def fail(depth: int) -> NoReturn:
+        if depth:
+            fail(depth - 1)
+        raise RuntimeError(PLANTED)
+
+    with pytest.raises(RuntimeError) as raised:
+        fail(60)
+    for places in (
+        convert(raised.value).stack_trace,
+        describe_without_text(raised.value),
+    ):
+        assert places.count("  File ") == 30
+        assert places.count("\n  ...\n") == 1
+        assert places.split("\n  ...\n")[1].count(", in fail") == 20
+        assert "in test_both_ends" in places
+        assert places.endswith(f"line {fail.__code__.co_firstlineno + 3}, in fail")
+
+
+def test_generator_that_python_closes_is_named(output: Output) -> None:
+    def stubborn() -> Iterator[None]:
+        try:
+            yield
+        except GeneratorExit:
+            yield
+
+    withhold_failures_from_log()
+    generator = stubborn()
+    next(generator)
+    del generator
+    gc.collect()
+    log = output.read()
+    assert "RuntimeError ignored by Python in test_generator_" in log
+    assert "stubborn\nError: RuntimeError\n" in log
+
+
+def test_thread_that_exits_on_purpose_is_not_logged(output: Output) -> None:
+    withhold_failures_from_log()
+    thread = threading.Thread(target=sys.exit)
+    thread.start()
+    thread.join()
+    assert "in thread" not in output.read()
 
 
 def test_log_withholds_exceptions_given_as_message_or_argument(output: Output) -> None:
@@ -649,12 +847,143 @@ def test_log_withholds_exceptions_given_as_message_or_argument(output: Output) -
     logging.getLogger("temporalio.activity").error(
         f"Exception handling failed, original error: {error} ({{'activity_id': '5'}})"
     )
+    logger.error("tasks %s", {error: 1, ValueError(PLANTED): 2})
     logging.getLogger("asyncio").error(f"Task <Task exception={error!r}> has errored")
+    logging.getLogger("asyncio").warning(
+        "Executing %s took %.3f seconds", f"<Task exception={error!r}>", 0.154
+    )
+    logging.getLogger("asyncio").error(
+        "Task was destroyed but it is pending!\n"
+        f"task: <Task pending name='Task-1' coro=<Worker.poll() running at {PLANTED}>>"
+    )
+    logging.getLogger("temporalio.nexus").warning(f"Invalid Nexus link: a. {error}")
     log = output.read()
     assert "step 7: ValueError" in log
     assert "Exception handling failed ({'activity_id': '5'})" in log
     assert "logger.error(" not in log
+    assert "tasks [('ValueError', 1), ('ValueError', 2)]" in log
+    assert "Executing  took 0.154 seconds" in log
+    assert "but it is pending! (coroutine Worker.poll)" in log
     assert PLANTED not in log
+
+
+def test_log_cleans_every_usual_container(output: Output) -> None:
+    withhold_failures_from_log()
+    logger = logging.getLogger("some.library")
+    error = ValueError(PLANTED)
+    for value in (
+        OrderedDict(k=error),
+        defaultdict(list, k=[error]),
+        deque([error]),
+        Pair(error),
+        {"k": error}.values(),
+        {error: 1}.keys(),
+        {"k": error}.items(),
+        {error},
+        UserList([error]),
+        {Pair(error)},
+        {Pair(error): 1},
+    ):
+        logger.error("value %s", value)
+        logger.error("two %s %s", value, 1)
+        activity.logger.error(value)
+    logger.error("%(k)s", defaultdict(list, k=[error]))
+    logger.error("unchanged %s", OrderedDict(k=1))
+    log = output.read()
+    assert log.count("ValueError") >= 3 * 11 + 1
+    assert "could not be checked" not in log
+    assert f"unchanged {OrderedDict(k=1)}\n" in log
+    assert PLANTED not in log
+
+
+def test_text_that_looks_like_a_task_is_not_logged(output: Output) -> None:
+    withhold_failures_from_log()
+    error = ValueError(f"<Task pending name='x' coro=<{PLANTED.replace('-', '_')}()")
+    logging.getLogger("asyncio").error(
+        f"Future exception was never retrieved\nfuture: <Future exception={error!r}>"
+    )
+    assert "hunter2" not in output.read()
+
+
+def test_failing_log_handler_prints_nothing(output: Output) -> None:
+    withhold_failures_from_log()
+    logger = logging.getLogger("some.library")
+    handler = FailingHandler()
+    logger.addHandler(handler)
+    try:
+        logger.error("a message")
+    finally:
+        logger.removeHandler(handler)
+    log = output.read()
+    assert "a message" in log
+    assert PLANTED not in log
+
+
+def test_log_names_a_system_error(output: Output) -> None:
+    withhold_failures_from_log()
+    error = OSError(errno.EMFILE, PLANTED)
+    logging.getLogger("asyncio").error(
+        f"socket.accept() out of system resource\nsocket: <{PLANTED}>", exc_info=error
+    )
+    logging.getLogger("asyncio").error("no number", exc_info=OSError(PLANTED))
+    for other in (
+        ssl.SSLCertVerificationError(1, PLANTED),
+        socket.gaierror(8, PLANTED),
+        socket.herror(1, PLANTED),
+    ):
+        logging.getLogger("asyncio").error("other numbers", exc_info=other)
+    log = output.read()
+    assert "socket.accept() out of system resource\nError: OSError (EMFILE)\n" in log
+    assert "no number\nError: OSError\n" in log
+    for name in ("SSLCertVerificationError", "gaierror", "herror"):
+        assert f"other numbers\nError: {name}\n" in log
+    assert PLANTED not in log
+
+
+def quoting_log_calls() -> Iterator[tuple[str, str]]:
+    """Find the log calls of the SDK that put an exception into their message."""
+    package = Path(temporalio.__file__).parent
+    for path in sorted(package.rglob("*.py")):
+        module = path.relative_to(package.parent).with_suffix("")
+        if module.parts[1] == "contrib":
+            continue
+        for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and "logger" in ast.unparse(call.func.value)
+                and call.args
+                and isinstance(call.args[0], ast.JoinedStr)
+            ):
+                continue
+            quoted = "".join(
+                PLANTED
+                if re.search(r"\b(?:e|\w*err|\w*error|exc|ex)\b", ast.unparse(part))
+                and isinstance(part, ast.FormattedValue)
+                else str(part.value)
+                if isinstance(part, ast.Constant)
+                else "x"
+                for part in call.args[0].values
+            )
+            if PLANTED in quoted:
+                logger = ast.unparse(call.func.value)
+                yield (
+                    "temporalio.activity"
+                    if logger.endswith("activity.logger")
+                    else ".".join(module.parts),
+                    quoted,
+                )
+
+
+def test_every_log_call_of_the_sdk_that_quotes_an_error_is_known(
+    output: Output,
+) -> None:
+    withhold_failures_from_log()
+    calls = list(quoting_log_calls())
+    assert len(calls) >= 7
+    for name, message in calls:
+        logging.getLogger(name).error(message)
+    assert PLANTED not in output.read()
 
 
 def test_log_call_never_raises(output: Output, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -675,11 +1004,12 @@ def test_log_call_never_raises(output: Output, monkeypatch: pytest.MonkeyPatch) 
         broken.setattr(
             "orchestrator.failures._without_text", Mock(side_effect=KeyError)
         )
-        logger.error("%s", ValueError(PLANTED))
+        logger.error("%s", ValueError(PLANTED), exc_info=KeyError(PLANTED))
+        activity.logger.error("a message")
     record = logging.makeLogRecord({"msg": "copied"})
     assert record.getMessage() == "copied"
     log = output.read()
     assert "nested [[" in log
     assert "finished <Future>" in log
-    assert "could not be checked" in log
+    assert log.count("could not be checked\nError: KeyError\n") == 1
     assert PLANTED not in log
