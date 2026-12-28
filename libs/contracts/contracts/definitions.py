@@ -32,6 +32,7 @@ from pydantic import (
     model_validator,
 )
 
+from contracts.conditions import MAX_LENGTH, ConditionError, parse
 from contracts.enums import (
     BlockKind,
     InstructionCategory,
@@ -770,17 +771,33 @@ class WorkflowNode(DefinitionModel):
         return self
 
 
+def _check_condition(value: str) -> str:
+    try:
+        parse(value)
+    except ConditionError as error:
+        # Pydantic keeps every error of a document. Without this, each one would
+        # hold all frames of its parser in memory.
+        raise error.with_traceback(None) from None
+    return value
+
+
 class WorkflowEdge(DefinitionModel):
     """A directed edge between two nodes of a workflow, named by node key.
 
-    In YAML the source is written `from`.
+    In YAML the source is written `from`. `condition` compares the status of the
+    source step, or fields of its output, with fixed values, for example
+    `output.verdict == 'approve'` or `status == 'failed'`. An edge without a
+    condition is followed when the source step succeeded.
     """
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
     from_: Slug = Field(alias="from")
     to: Slug
-    condition: Annotated[str, Field(max_length=4096)] | None = None
+    condition: (
+        Annotated[str, Field(max_length=MAX_LENGTH), AfterValidator(_check_condition)]
+        | None
+    ) = None
 
 
 # Definitions

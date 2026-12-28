@@ -3,7 +3,7 @@
     "JsonValue": {},
     "WorkflowEdge": {
       "additionalProperties": false,
-      "description": "A directed edge between two nodes of a workflow, named by node key.\n\nIn YAML the source is written `from`.",
+      "description": "A directed edge between two nodes of a workflow, named by node key.\n\nIn YAML the source is written `from`. `condition` compares the status of the\nsource step, or fields of its output, with fixed values, for example\n`output.verdict == 'approve'` or `status == 'failed'`. An edge without a\ncondition is followed when the source step succeeded.",
       "properties": {
         "condition": {
           "anyOf": [

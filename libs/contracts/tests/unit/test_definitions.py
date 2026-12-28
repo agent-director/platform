@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+import traceback
 import tracemalloc
 from collections.abc import Callable
 from typing import Any, Literal, Self, cast
@@ -1541,9 +1542,16 @@ def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None
         model.model_validate({**sample, field: _CHAR * (limit + 1)})
 
 
-def _with_condition(text: str) -> dict[str, Any]:
+def _edge_with_condition(text: str) -> dict[str, Any]:
     edge = {"from": "a", "to": "b", "condition": text}
     return {**SAMPLES["workflows"](), "edges": [edge]}
+
+
+def _with_long_condition(text: str) -> dict[str, Any]:
+    """A workflow whose condition is valid and as long as ``text``."""
+    frame = "output.a == ''"
+    assert len(text) >= len(frame)
+    return _edge_with_condition(f"{frame[:-1]}{text[len(frame) :]}'")
 
 
 def _with_required_input(text: str) -> dict[str, Any]:
@@ -1562,13 +1570,49 @@ TEXT_FIELDS: dict[str, tuple[type[BaseModel], Callable[[str], dict[str, Any]], i
     ),
     "workspace_mode": (AuthoredBlock, lambda text: _block(workspace_mode=text), 256),
     "required_inputs": (AuthoredBlock, _with_required_input, 256),
-    "condition": (AuthoredWorkflow, _with_condition, 4096),
+    "condition": (AuthoredWorkflow, _with_long_condition, 4096),
     "override_instructions": (
         AuthoredBlock,
         lambda text: _block(override_instructions=text),
         65536,
     ),
 }
+
+
+@pytest.mark.parametrize("text", ["", " ", "ok", "os.system('x')", "output.a = 1"])
+def test_a_condition_must_parse(text: str) -> None:
+    for model, data in (
+        (WorkflowEdge, {"from": "a", "to": "b", "condition": text}),
+        (AuthoredWorkflow, _edge_with_condition(text)),
+    ):
+        with pytest.raises(ValidationError, match="the condition fails at character"):
+            model.model_validate(data)
+
+
+def test_a_refused_condition_is_not_echoed() -> None:
+    with pytest.raises(ValidationError) as caught:
+        AuthoredWorkflow.model_validate(
+            _edge_with_condition("output.SENTINEL == 'SENTINEL' SENTINEL")
+        )
+    assert "SENTINEL" not in str(caught.value)
+
+
+def test_a_refused_condition_does_not_keep_the_parser_in_memory() -> None:
+    with pytest.raises(ValidationError) as caught:
+        AuthoredWorkflow.model_validate(_edge_with_condition("(" * 16 + "x"))
+    error = caught.value.errors()[0].get("ctx", {})["error"]
+    functions = [frame.name for frame in traceback.extract_tb(error.__traceback__)]
+    assert functions == ["_check_condition"]
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["output.verdict == 'approve'", "status == 'failed'", " output.ok\n", None],
+)
+def test_a_condition_is_kept_as_written(text: str | None) -> None:
+    edge = WorkflowEdge.model_validate({"from": "a", "to": "b", "condition": text})
+    assert edge.condition == text
 
 
 @pytest.mark.parametrize("field", sorted(TEXT_FIELDS))

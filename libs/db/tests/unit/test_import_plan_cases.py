@@ -12,7 +12,12 @@ from typing import Any, cast
 import psycopg.errors
 import pytest
 import yaml
-from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
+from _catalogue_support import (
+    GOOD_CONTRACT,
+    condition_text,
+    contracts_accepts,
+    text_cases,
+)
 from _import_support import (
     Signer,
     app_engine,
@@ -637,9 +642,9 @@ def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
             "condition",
             4096,
             False,
-            lambda r, v: r["edges"][1].update(condition=v),
+            lambda r, v: r["edges"][1].update(condition=condition_text(v)),
             lambda v: ContractEdge.model_validate(
-                {"from": "a", "to": "b", "condition": v}
+                {"from": "a", "to": "b", "condition": condition_text(v)}
             ),
         ),
     ]

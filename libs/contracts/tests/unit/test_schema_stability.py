@@ -425,7 +425,7 @@ MAXIMAL: dict[str, dict[str, Any]] = {
             },
             {"key": "b", "kind": "workflow", "workflow": "other-flow", "block": None},
         ],
-        "edges": [{"from": "a", "to": "b", "condition": "ok"}],
+        "edges": [{"from": "a", "to": "b", "condition": "output.ok"}],
     },
 }
 
