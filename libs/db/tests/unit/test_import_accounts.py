@@ -80,8 +80,14 @@ def _merge_bundle(
     return bundle, signer, target
 
 
-def _only_personal(rows: list[Any]) -> None:
-    rows[:] = [row for row in rows if row["name"] == "gh-personal"]
+def _binding(name: str) -> Edit:
+    def edit(rows: list[Any]) -> None:
+        rows[:] = [row for row in rows if row["name"] == name]
+
+    return edit
+
+
+_only_personal = _binding("gh-personal")
 
 
 def _areas_of(project: str, *areas: str) -> Edit:
@@ -478,13 +484,6 @@ def test_a_project_export_holds_its_areas_and_only_their_accounts(
 
 
 # --- What an apply locks -------------------------------------------------------------------
-
-
-def _binding(name: str) -> Edit:
-    def edit(rows: list[Any]) -> None:
-        rows[:] = [row for row in rows if row["name"] == name]
-
-    return edit
 
 
 def _new_credential_of_bob(rows: list[Any]) -> None:

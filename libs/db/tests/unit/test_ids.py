@@ -195,7 +195,7 @@ def test_every_binding_table_uses_the_binding_prefix() -> None:
 
 
 def test_an_unmapped_table_has_no_prefix() -> None:
-    for table in ("project_members", "nonexistent", "bindings"):
+    for table in ("project_members", "project_areas", "nonexistent", "bindings"):
         with pytest.raises(ValueError, match="no id prefix"):
             prefix_for(table)
 

@@ -119,8 +119,9 @@ _CATALOG_OWNER_CONSTRAINT = (
 
 _MODEL_CONTENT_CONSTRAINTS = (
     (
-        "each deployment credential must name an existing global credential that "
-        "belongs to no outside account and was not made for an integration (422)"
+        "each deployment credential must name an existing global credential; one that "
+        "belongs to an outside account, as every one made for an integration does, "
+        "counts as missing, and the answer does not say so (422)"
     ),
     (
         "the host of each deployment must be one that the configuration of the "

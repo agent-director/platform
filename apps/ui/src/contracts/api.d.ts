@@ -1163,7 +1163,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.
              */
             deployment_credentials: (string | null)[];
             /**
@@ -1256,7 +1256,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.
              */
             deployment_credentials: (string | null)[];
             /**

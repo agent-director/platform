@@ -306,7 +306,7 @@ class LogicalModelWriteBase(BaseModel):
             "The slug of the global credential of each deployment, in the order of "
             "`definition.deployments`; null for a deployment without one. A "
             "credential that belongs to an outside account, or was made for an "
-            "integration, is refused."
+            "integration, counts as missing."
         )
     )
 

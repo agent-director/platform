@@ -1027,7 +1027,7 @@
             "description": "The model and its deployments. The gateway tries the deployments in this order. They share one `extra_body` and one effective `cache_enabled`."
           },
           "deployment_credentials": {
-            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.",
+            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.",
             "items": {
               "anyOf": [
                 {
@@ -1221,7 +1221,7 @@
             "description": "The model and its deployments. The gateway tries the deployments in this order. They share one `extra_body` and one effective `cache_enabled`."
           },
           "deployment_credentials": {
-            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, is refused.",
+            "description": "The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.",
             "items": {
               "anyOf": [
                 {
@@ -3914,7 +3914,7 @@
           "a slug must not have the form of a platform id",
           "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
           "the slug must not be in use by another logical model (409)",
-          "each deployment credential must name an existing global credential that belongs to no outside account and was not made for an integration (422)",
+          "each deployment credential must name an existing global credential; one that belongs to an outside account, as every one made for an integration does, counts as missing, and the answer does not say so (422)",
           "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
           "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
           "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
@@ -4255,7 +4255,7 @@
           "a slug never changes: definition.slug must equal the one in the path (422)",
           "expected_version must be the current version of the model (409)",
           "the name of a model that overrides another model, or that another model overrides, cannot be changed (409)",
-          "each deployment credential must name an existing global credential that belongs to no outside account and was not made for an integration (422)",
+          "each deployment credential must name an existing global credential; one that belongs to an outside account, as every one made for an integration does, counts as missing, and the answer does not say so (422)",
           "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
           "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
           "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",

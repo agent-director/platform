@@ -463,11 +463,54 @@ def test_an_unknown_enum_value_is_refused_for_every_enum_field(exported: Any) ->
             lambda r: r.update(surface="x"),
             f"user_identities[0]: surface: {rule}",
         ),
+        (
+            "outside_accounts",
+            lambda r: r.update(kind="x"),
+            f"outside_accounts[0]: kind: {rule}",
+        ),
+        (
+            "project_integration_bindings",
+            lambda r: r.update(access="x"),
+            f"project_integration_bindings[0]: access: {enum}",
+        ),
     ]
     for kind, edit, expected in cases:
         changed = copy.deepcopy(rows[kind])
         edit(changed[0])
         assert _verdict(kind, changed) == expected, kind
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("data_areas", "id", "acct-" + "a" * 24),
+        ("outside_accounts", "id", "area-" + "a" * 24),
+        ("outside_accounts", "area", "Not a slug"),
+        ("project_areas", "area", "Not a slug"),
+        ("credentials", "account", "Not a slug"),
+        ("project_integration_bindings", "account", "Not a slug"),
+    ],
+)
+def test_the_ids_and_slugs_of_accounts_and_areas_have_their_shape(
+    kind: str, field: str, value: str, exported: Any
+) -> None:
+    rows = copy.deepcopy(_rows(exported[0])[kind])
+    rows[0][field] = value
+    assert _verdict(kind, rows) == (
+        f"{kind}[0]: {field}: a string does not match the required pattern"
+        " (string_pattern_mismatch)"
+    )
+
+
+@pytest.mark.parametrize("kind", ["credentials", "project_integration_bindings"])
+def test_a_row_that_does_not_say_whether_it_has_an_account_is_refused(
+    kind: str, exported: Any
+) -> None:
+    rows = copy.deepcopy(_rows(exported[0])[kind])
+    del rows[0]["account"]
+    verdict = _verdict(kind, rows)
+    assert verdict.startswith(f"{kind}[0]: account: ")
+    assert verdict.endswith("(missing)")
 
 
 def test_a_sentinel_in_a_rejected_field_is_never_echoed(exported: Any) -> None:
@@ -481,6 +524,11 @@ def test_a_sentinel_in_a_rejected_field_is_never_echoed(exported: Any) -> None:
         ("agents", lambda r: r.update({LEAK_SENTINEL: 1})),
         ("users", lambda r: r.update(platform_role=LEAK_SENTINEL)),
         ("credentials", lambda r: r.update(id=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(id=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(kind=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(provider=LEAK_SENTINEL)),
+        ("data_areas", lambda r: r.update(slug=LEAK_SENTINEL)),
+        ("project_areas", lambda r: r.update(area=LEAK_SENTINEL)),
         ("workflows", lambda r: r["nodes"][0].update(kind=LEAK_SENTINEL)),
         ("integrations", lambda r: r["transport"].update(command=[LEAK_SENTINEL])),
         (
