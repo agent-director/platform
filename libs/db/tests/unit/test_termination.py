@@ -1,9 +1,11 @@
 """The orderly stop on a signal."""
 
 import signal
+from typing import Any
 
 import pytest
 
+from agent_director_db import termination
 from agent_director_db.termination import (
     STOP_SIGNALS,
     hold_signals,
@@ -129,6 +131,45 @@ def test_signals_are_held_again_after_they_were_let_in() -> None:
         run_until_signal(action, lambda: done.append("cleaned up"))
     assert caught.value.code == 143
     assert done == ["end of the block", "cleaned up"]
+
+
+def test_a_signal_that_arrives_too_late_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = signal.signal
+    late: list[object] = []
+
+    def restore(number: signal.Signals, handler: Any) -> object:
+        if handler != termination._stop.receive and not late:
+            # The handler of SIGTERM is the last one that is put back.
+            late.append(number)
+            _stop()
+        return real(number, handler)
+
+    monkeypatch.setattr(termination.signal, "signal", restore)
+    assert run_until_signal(lambda: "result", _never) == "result"
+    assert late
+    with hold_signals():
+        pass
+
+
+def test_a_held_signal_does_not_interrupt_a_cleanup_that_holds_signals_itself() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        with hold_signals():
+            _stop()
+            raise RuntimeError("own error")
+
+    def cleanup() -> None:
+        with hold_signals():
+            pass
+        done.append("cleaned up")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, cleanup)
+    assert caught.value.code == 143
+    assert done == ["cleaned up"]
 
 
 def test_an_error_that_replaced_the_exit_becomes_the_exit_again() -> None:

@@ -564,7 +564,8 @@ def test_databases_on_two_servers_are_refused(
         dumped = real(self, source)
         if source.name != "vikunja":
             return dumped
-        return dataclasses.replace(dumped, server=backup_set._ServerFacts("1", 180000))
+        other = dataclasses.replace(dumped.server, system_identifier="1")
+        return dataclasses.replace(dumped, server=other)
 
     monkeypatch.setattr(backup_set._Dumper, "dump", dump)
     with pytest.raises(BackupSetError, match="not on the same server"):
@@ -592,20 +593,33 @@ def test_both_databases_share_one_budget(
     assert _names(case.work) == set()
 
 
-def test_the_budget_covers_the_digests(
-    case: _Case, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("module", "slow_step", "next_step"),
+    [
+        (backup, "check_server", "pg_dump"),
+        (backup, "dump_database", "the table digests"),
+        (backup_set, "snapshot_digests", "pg_restore --list"),
+    ],
+)
+def test_the_budget_covers_every_step(
+    case: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    module: types.ModuleType,
+    slow_step: str,
+    next_step: str,
 ) -> None:
     now = 0.0
-    real = backup.dump_database
+    real = getattr(module, slow_step)
 
-    def slow(*args: Any, **options: Any) -> None:
+    def slow(*args: Any, **options: Any) -> Any:
         nonlocal now
-        real(*args, **options)
+        result = real(*args, **options)
         now += 100
+        return result
 
     monkeypatch.setattr(backup, "_monotonic", lambda: now)
-    monkeypatch.setattr(backup, "dump_database", slow)
-    with pytest.raises(BackupTimeoutError, match="before the table digests"):
+    monkeypatch.setattr(module, slow_step, slow)
+    with pytest.raises(BackupTimeoutError, match=f"before {next_step};"):
         case.dump(vikunja_credentials=None, dump_timeout_s=90)
     assert _names(case.work) == set()
 
@@ -718,7 +732,7 @@ def test_a_signal_during_a_query_exits_143(
 
 
 @pytest.mark.usefixtures("stray_signals")
-def test_a_signal_during_the_cleanup_does_not_stop_it(
+def test_a_signal_during_the_removal_leaves_nothing(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real = Path.unlink
@@ -734,17 +748,18 @@ def test_a_signal_during_the_cleanup_does_not_stop_it(
     folder = backup_set.Folder(dumped.work)
 
     def action() -> None:
-        folder.hold()
-        folder.claim(backup_set._PLAIN_FILES)
+        folder.hold(backup_set._PLAIN_FILES)
         folder.discard()
 
     # The signal may reach a thread other than the one that cleans up.
     with folder, background(lambda: ended.wait(30)) as thread:
         thread.start()
         monkeypatch.setattr(Path, "unlink", unlink)
-        with pytest.raises(SystemExit) as caught:
-            termination.run_until_signal(action, cleanup=folder.discard)
-        ended.set()
+        try:
+            with pytest.raises(SystemExit) as caught:
+                termination.run_until_signal(action, cleanup=folder.discard)
+        finally:
+            ended.set()
     assert caught.value.code == 143
     assert set(seen) == {*_PLAIN, "set.json"}
     assert _names(dumped.work) == set()
@@ -1189,36 +1204,49 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
 
 @pytest.mark.usefixtures("stray_signals")
 @pytest.mark.parametrize(
-    ("command", "why"),
+    ("command", "option", "why"),
     [
-        ("dump", "another user"),
-        ("dump", "a link"),
-        ("seal", "another user"),
-        ("seal", "a link"),
-        ("seal", "it holds the work folder"),
+        ("dump", "--work", "another user"),
+        ("dump", "--work", "a link"),
+        ("seal", "--work", "another user"),
+        ("seal", "--work", "a link"),
+        ("seal", "--out", "another user"),
+        ("seal", "--out", "a link"),
+        ("seal", "--out", "it holds the work folder"),
     ],
 )
 def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, why: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    option: str,
+    why: str,
 ) -> None:
-    real, work = tmp_path / "real", tmp_path / "work"
-    refused = real
+    real = tmp_path / "real"
+    folders = {"--work": tmp_path / "work", "--out": tmp_path / "out", option: real}
     if why == "a link":
-        refused = tmp_path / "link"
-        refused.symlink_to(real)
+        folders[option] = tmp_path / "link"
+        folders[option].symlink_to(real)
     elif why == "another user":
-        other = os.geteuid() + 1
-        monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
+        require = backup_set._require_own_directory
+
+        def refuse(path: Path) -> None:
+            if path == real:
+                raise BackupSetError("belongs to another user")
+            require(path)
+
+        monkeypatch.setattr(backup_set, "_require_own_directory", refuse)
     else:
-        work = real / "work"
-    work.mkdir(parents=True)
-    real.mkdir(exist_ok=True)
+        folders["--work"] = real / "work"
+    real.mkdir()
+    folders["--work"].mkdir(exist_ok=True)
     monkeypatch.setenv("PLATFORM_RELEASE", "1.2.3")
+    arguments = ["backup", command, "--work", str(folders["--work"])]
     if command == "dump":
-        arguments = ["--work", str(refused), "--installation", "home", "--no-vikunja"]
+        arguments += ["--installation", "home", "--no-vikunja"]
     else:
-        arguments = ["--work", str(work), "--out", str(refused)]
-    for name in _PLAIN if command == "dump" else _SEALED:
+        arguments += ["--out", str(folders["--out"])]
+    for name in _PLAIN if option == "--work" else _SEALED:
         (real / name).write_text("kept", encoding="utf-8")
     kept = _names(real)
 
@@ -1226,18 +1254,18 @@ def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
     begun = False
     reached = True
     while reached:
-        if command == "seal":
+        if option == "--out":
             for name in _PLAIN:
-                (work / name).write_text("plain", encoding="utf-8")
-        code, reached = _run_with_a_signal_at(
-            len(codes) + 1, ["backup", command, *arguments]
-        )
+                (folders["--work"] / name).write_text("plain", encoding="utf-8")
+        code, reached = _run_with_a_signal_at(len(codes) + 1, arguments)
         codes.append(code)
         assert _names(real) == kept, f"at position {len(codes)}"
-        # What seal was given goes, whatever is wrong with the output folder.
-        begun = begun or _names(work) != _PLAIN
-        assert not begun or _names(work) == set(), f"at position {len(codes)}"
-    assert begun
+        if option == "--out":
+            # What seal was given goes, whatever is wrong with the output folder.
+            left = _names(folders["--work"])
+            begun = begun or left != _PLAIN
+            assert not begun or left == set(), f"at position {len(codes)}"
+    assert begun is (option == "--out")
     assert set(codes) == {143, 1}
 
 
@@ -1287,42 +1315,30 @@ def test_a_folder_that_another_run_uses_is_left_alone(
 
 
 @pytest.mark.usefixtures("stray_signals")
-@pytest.mark.parametrize("ends", ["well", "with an error", "with a signal"])
+@pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("command", ["dump", "seal"])
 def test_a_run_holds_its_folders_until_it_has_cleaned_up(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch, command: str, ends: str
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, command: str, stopped: bool
 ) -> None:
     folders = [dumped.work] if command == "dump" else [dumped.work, dumped.out]
     held: list[bool] = []
-    facts = backup_set.parse_facts((dumped.work / "facts.json").read_bytes())
     real = backup_set._remove_after_error
 
     def check() -> None:
         held.extend(map(_is_held, folders))
 
-    def end() -> None:
+    def fail(*_: object, **__: object) -> None:
         check()
-        if ends == "with an error":
-            raise BackupVerificationError("no")
-        if ends == "with a signal":
+        if stopped:
             signal.raise_signal(signal.SIGTERM)
-
-    def dump(_self: object, _source: object) -> backup_set._Dumped:
-        end()
-        return backup_set._Dumped(
-            facts.databases["platform"], backup_set._ServerFacts("1", 180007), _NOW
-        )
-
-    def seal(*_: object, **__: object) -> None:
-        end()
         raise BackupVerificationError("no")
 
     def remove(directory: Path, names: tuple[str, ...]) -> None:
         check()
         real(directory, names)
 
-    monkeypatch.setattr(backup_set._Dumper, "dump", dump)
-    monkeypatch.setattr(backup_set, "_seal", seal)
+    monkeypatch.setattr(backup_set._Dumper, "dump", fail)
+    monkeypatch.setattr(backup_set, "_seal", fail)
     monkeypatch.setattr(backup_set, "_remove_after_error", remove)
     monkeypatch.setenv("PLATFORM_RELEASE", "1.2.3")
     for name, value in dumped.sealing().items():
@@ -1332,16 +1348,59 @@ def test_a_run_holds_its_folders_until_it_has_cleaned_up(
         arguments += ["--installation", "home", "--no-vikunja"]
     else:
         arguments += ["--out", str(dumped.out)]
-    if ends == "with a signal":
+    if stopped:
         with pytest.raises(SystemExit):
             cli.main(arguments)
-        # After the unwinding, the outermost cleanup runs as well.
-        assert len(held) > 2 * len(folders)
     else:
-        cli.main(arguments)
-    assert held
-    assert all(held)
+        assert cli.main(arguments) == 1
+    # During the work, at each removal, and once more in the outermost cleanup.
+    removals = len(folders) * (2 if stopped else 1)
+    assert held == [True] * len(folders) * (1 + removals)
     assert not any(map(_is_held, folders))
+
+
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_signal_while_a_folder_is_locked_deletes_only_what_the_run_holds(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    real = backup_set.fcntl.flock
+
+    def flock(descriptor: int, operation: int) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        real(descriptor, operation)
+
+    with backup_set.Folder(dumped.work) as other:
+        if busy:
+            other.hold()
+        monkeypatch.setattr(backup_set.fcntl, "flock", flock)
+        with pytest.raises(SystemExit) as caught:
+            cli.main(
+                ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+            )
+    assert caught.value.code == 143
+    assert _names(dumped.work) == (_PLAIN if busy else set())
+
+
+def test_an_output_folder_that_cannot_be_locked_keeps_the_finished_set(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dumped.seal(keep_plain=True)
+    before = _contents(dumped.out)
+    real = backup_set.fcntl.flock
+    calls: list[int] = []
+
+    def flock(descriptor: int, operation: int) -> None:
+        calls.append(descriptor)
+        if len(calls) == 2:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        real(descriptor, operation)
+
+    monkeypatch.setattr(backup_set.fcntl, "flock", flock)
+    with pytest.raises(BackupSetError, match="cannot use .*/out: Bad file descriptor"):
+        dumped.seal()
+    assert _contents(dumped.out) == before
+    assert _names(dumped.work) == set()
 
 
 @pytest.mark.parametrize("command", ["dump", "seal"])
@@ -1387,13 +1446,12 @@ def test_a_refused_setting_keeps_the_finished_set(
     assert _names(dumped.work) == set()
 
 
-@pytest.mark.parametrize("missing", [0, 1])
+@pytest.mark.parametrize(("missing", "configured"), [(0, False), (1, False), (1, True)])
 def test_a_new_set_may_need_the_space_of_the_earlier_one(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch, missing: int
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, missing: int, configured: bool
 ) -> None:
-    recipients = backup_crypto.parse_recipients(
-        dumped.sealing()["DB_BACKUP_AGE_RECIPIENTS"]
-    )
+    environ = dumped.sealing()
+    recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
     needed = sum(
         backup_crypto.max_cipher_bytes(
             (dumped.work / f"{name}.dump").stat().st_size, recipients
@@ -1409,13 +1467,42 @@ def test_a_new_set_may_need_the_space_of_the_earlier_one(
         return types.SimpleNamespace(free=free)
 
     monkeypatch.setattr(backup.shutil, "disk_usage", usage)
+    if configured:
+        # This limit is for the new set alone.
+        environ["DB_BACKUP_SCRATCH_LIMIT_BYTES"] = str(needed - missing)
     if missing:
         with pytest.raises(BackupPreflightError, match="more space"):
-            dumped.seal()
+            _seal_set(environ, dumped.work, dumped.out)
         assert set(_contents(dumped.out).values()) == {b"earlier"}
     else:
-        dumped.seal()
+        _seal_set(environ, dumped.work, dumped.out)
         assert b"earlier" not in _contents(dumped.out).values()
+
+
+def test_only_the_encrypted_files_and_last_the_manifest_enter_the_output_folder(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[str] = []
+
+    def watch(module: Any, name: str) -> None:
+        real = getattr(module, name)
+
+        def watched(*arguments: Any) -> Any:
+            result = real(*arguments)
+            created.extend(_names(dumped.out) - set(created))
+            return result
+
+        monkeypatch.setattr(module, name, watched)
+
+    watch(backup_crypto, "encrypt_file")
+    watch(backup_set, "_write_private")
+    dumped.seal()
+    assert created == [
+        "platform.dump.age",
+        "vikunja.dump.age",
+        "set.json.age",
+        "upload.json",
+    ]
 
 
 def test_the_readable_file_of_an_earlier_set_goes_first(
@@ -1568,7 +1655,7 @@ def test_a_file_in_place_of_the_work_folder_is_refused_and_kept(
 ) -> None:
     file = tmp_path / "file"
     file.write_text("x", encoding="utf-8")
-    with pytest.raises(BackupSetError, match="cannot use .*: Not a directory"):
+    with pytest.raises(BackupSetError, match="is not a directory"):
         _seal_set(dumped.sealing(), file, dumped.out)
     assert file.read_text(encoding="utf-8") == "x"
     assert _names(dumped.out) == set()
@@ -1636,8 +1723,9 @@ def test_the_output_folder_must_not_hold_the_work_folder(
     work = dumped.work
     out = work if how == "the same" else work.parent
     if how == "through a link":
-        work = tmp_path_factory.mktemp("elsewhere") / "link"
-        work.symlink_to(dumped.work)
+        link = tmp_path_factory.mktemp("elsewhere") / "link"
+        link.symlink_to(work.parent)
+        work = link / work.name
     out.chmod(0o755)
     with pytest.raises(BackupSetError, match="must not hold the work folder"):
         _seal_set(dumped.sealing(), work, out)

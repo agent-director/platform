@@ -47,6 +47,7 @@ from agent_director_db.locks import (
     acquire_migration_shared_lock,
     release_migration_shared_lock,
 )
+from agent_director_db.termination import hold_signals
 
 RELEASE_VARIABLE = "PLATFORM_RELEASE"
 MIN_RECIPIENTS = 2
@@ -270,20 +271,27 @@ class Folder:
             os.close(self._descriptor)
             self._descriptor = None
 
-    def hold(self) -> None:
-        """Refuse the folder with ``LockTimeout`` while another run holds it."""
-        try:
-            # Stored before it is locked: a signal in between must not leave a lock
-            # behind that nothing can release.
-            self._descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
-            fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise LockTimeout(
-                f"another run of 'director-db backup' is using {self.path}; "
-                "try again when it has ended"
-            ) from None
-        except OSError as exc:
-            raise BackupSetError(f"cannot use {self.path}: {exc.strerror}") from None
+    def hold(self, names: tuple[str, ...] = ()) -> None:
+        """Lock the folder and claim ``names``, without a signal in between.
+
+        ``LockTimeout`` says that another run holds it. Nothing is claimed then.
+        """
+        with hold_signals():
+            try:
+                self._descriptor = os.open(
+                    self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+                fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LockTimeout(
+                    f"another run of 'director-db backup' is using {self.path}; "
+                    "try again when it has ended"
+                ) from None
+            except OSError as exc:
+                raise BackupSetError(
+                    f"cannot use {self.path}: {exc.strerror}"
+                ) from None
+            self._claimed = names
 
     def claim(self, names: tuple[str, ...]) -> None:
         self._claimed = names
@@ -512,10 +520,9 @@ def dump_set(
     """
     work = folder.path
     _private_directory(work)
-    folder.hold()
+    folder.hold(_PLAIN_FILES)
     # First of all: a run that was killed leaves its plain files behind, and they
     # must not stay when this run is refused.
-    folder.claim(_PLAIN_FILES)
     folder.clear()
     _require_match(
         installation,
@@ -705,12 +712,13 @@ def seal_set(
 
     An earlier set in the output folder stays until everything that the new one needs
     has been checked. After a later error the folder holds none of the set's files.
-    When another run uses one of the folders, nothing is deleted. The caller calls
-    ``discard`` of both folders when a signal ends this function.
+    When another run uses one of the folders, or the work folder is refused, nothing is
+    deleted. The caller calls ``discard`` of both folders when a signal ends this
+    function.
     """
     work, out = work_folder.path, out_folder.path
-    work_folder.hold()
-    work_folder.claim(_PLAIN_FILES)
+    _require_own_directory(work)
+    work_folder.hold(_PLAIN_FILES)
     try:
         _require_apart(work, out)
         _private_directory(out)

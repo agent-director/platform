@@ -98,6 +98,8 @@ def run_until_signal(action: Callable[[], _T], cleanup: Callable[[], object]) ->
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
+        # One that arrived too late must not end a later ``hold_signals`` block.
+        _stop.received = None
 
 
 @contextmanager

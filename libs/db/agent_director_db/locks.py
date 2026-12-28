@@ -50,7 +50,8 @@ _logger = logging.getLogger("agent_director_db.locks")
 class LockTimeout(Exception):
     """Another session kept the work from starting for the whole wait.
 
-    It held the migration lock, or kept changing the tables that a backup reads.
+    It held the migration lock, or kept changing the tables that a backup reads. A
+    folder that another backup command uses is refused with this error at once.
     """
 
 
