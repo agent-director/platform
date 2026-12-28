@@ -1381,7 +1381,9 @@ def create_area_in_use_trigger(op: Any) -> None:
 
     The trigger first locks its own row ``FOR UPDATE``, which waits for a binder
     that has read the row ``FOR KEY SHARE`` and has not committed, and then looks
-    for bindings and project credentials with an account of the area.
+    for bindings and project credentials with an account of the area. They all have
+    the owner of the row (composite foreign keys), which the lookups name so that
+    they can use the indexes that start with it.
     """
     function = _create_trigger_function(
         op,
@@ -1397,11 +1399,12 @@ def create_area_in_use_trigger(op: Any) -> None:
     WHERE mine.project_id = OLD.project_id AND mine.area_id = OLD.area_id FOR UPDATE;
   IF EXISTS (
     SELECT 1 FROM public.outside_accounts AS a
-    WHERE a.area_id = OLD.area_id AND (
+    WHERE a.owner_id = OLD.owner_id AND a.area_id = OLD.area_id AND (
       EXISTS (SELECT 1 FROM public.project_integration_bindings AS b
               WHERE b.project_id = OLD.project_id AND b.account_id = a.id)
       OR EXISTS (SELECT 1 FROM public.credentials AS c
-                 WHERE c.project_id = OLD.project_id AND c.account_id = a.id))
+                 WHERE c.owner_id = OLD.owner_id
+                   AND c.project_id = OLD.project_id AND c.account_id = a.id))
   ) THEN
     RAISE EXCEPTION 'the project uses an account of this area'
       USING ERRCODE = 'P0001';
