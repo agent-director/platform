@@ -1,13 +1,13 @@
 """List and read the files of a repository without trusting anything in it."""
 
 import hashlib
+import io
 import os
 import re
 import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -182,18 +182,26 @@ class DirectoryTree:
         # In a sparse checkout, git may have to read the objects of a folded directory
         # to list its files. If that fails, it only prints an error, leaves them out
         # and succeeds. A warning can quote the configuration, line breaks included,
-        # so this text stays apart from the listing and can only cause a gap.
+        # so this text stays apart from the listing and can only cause a gap. It is
+        # read after the listing: a repository that floods it blocks git until the
+        # deadline, while a file or a buffer could fill up and lose the error.
         args = ("ls-files", "--stage", "-z")
         empty = True
-        with (
-            tempfile.TemporaryFile() as errors,
-            _Git(self._git_dir, *args, deadline=deadline, stderr=errors) as git,
-        ):
-            for fields, path in _listing(git):
-                empty = False
-                yield Entry(path, _kind(fields[0]))
-            errors.seek(0)
-            failed = not all(line.startswith(b"warning: ") for line in errors)
+        root = self._open()
+        try:
+            with _Git(
+                self._git_dir, *args, deadline=deadline, stderr=subprocess.PIPE
+            ) as git:
+                for fields, path in _listing(git):
+                    empty = False
+                    kind = _kind(fields[0])
+                    if kind is not EntryKind.FILE and _is_file_beneath(root, path):
+                        # The disk counts, and a file took the place of the link.
+                        kind = EntryKind.FILE
+                    yield Entry(path, kind)
+                failed = not all(line.startswith(b"warning: ") for line in git.stderr)
+        finally:
+            os.close(root)
         if empty or failed:
             # An empty listing is also what git gives when the index is gone.
             raise TreeGap(ScanGap.UNREADABLE)
@@ -255,8 +263,9 @@ class DirectoryTree:
             os.close(root)
 
 
-def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
-    """Read a regular file below ``root`` without passing through any link.
+@contextmanager
+def _parent_beneath(root: int, path: str) -> Generator[tuple[int, str]]:
+    """Open the folder of ``path`` below ``root`` without passing through any link.
 
     The disk can differ from what was listed, so every part of the path is opened by
     itself: a link in the middle of it would lead out of the tree.
@@ -266,18 +275,33 @@ def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
         raise TreeGap(ScanGap.UNREADABLE)
     if len(parents) > MAX_DEPTH:
         raise TreeGap(ScanGap.TOO_DEEP)
+    directory = os.dup(root)
     try:
-        directory = os.dup(root)
-        try:
-            for parent in parents:
-                below = os.open(parent, _FOLDER, dir_fd=directory)
-                os.close(directory)
-                directory = below
+        for parent in parents:
+            below = os.open(parent, _FOLDER, dir_fd=directory)
+            os.close(directory)
+            directory = below
+        yield directory, name
+    finally:
+        os.close(directory)
+
+
+def _is_file_beneath(root: int, path: str) -> bool:
+    try:
+        with _parent_beneath(root, path) as (directory, name):
+            found = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            return stat.S_ISREG(found.st_mode)
+    except (OSError, TreeGap):
+        return False
+
+
+def _read_beneath(root: int, path: str, limit: int) -> tuple[bytes, bool]:
+    """Read a regular file below ``root``, never through a link."""
+    try:
+        with _parent_beneath(root, path) as (directory, name):
             # Without O_NONBLOCK, opening a named pipe waits for a writer.
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             opened = os.open(name, flags, dir_fd=directory)
-        finally:
-            os.close(directory)
         try:
             if not stat.S_ISREG(os.fstat(opened).st_mode):
                 raise TreeGap(ScanGap.UNREADABLE)
@@ -301,7 +325,7 @@ class _Git:
         deadline: float,
         takes_input: bool = False,
         # It can quote the repository, so nobody gets to see it.
-        stderr: int | IO[bytes] = subprocess.DEVNULL,
+        stderr: int = subprocess.DEVNULL,
     ) -> None:
         self._deadline = deadline
         git, search_path = _find_git()
@@ -321,6 +345,7 @@ class _Git:
             raise TreeError("git cannot be started") from None
         assert self._process.stdout is not None
         self.stdout: IO[bytes] = self._process.stdout
+        self.stderr: IO[bytes] = self._process.stderr or io.BytesIO()
         remaining = max(0.0, deadline - time.monotonic())
         self._timer = threading.Timer(remaining, self._process.kill)
         self._timer.daemon = True
@@ -334,7 +359,7 @@ class _Git:
 
     def close(self) -> None:
         self._process.kill()
-        for stream in (self._process.stdin, self.stdout):
+        for stream in (self._process.stdin, self.stdout, self.stderr):
             if stream is not None:
                 with suppress(OSError):
                     stream.close()
