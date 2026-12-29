@@ -271,15 +271,6 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
             rule.audience("write"),
             options=(*masters, "--as-group=system:nodes"),
         ),
-        "a pod's permission for a node without a pod": rule.ask(
-            rule.workers,
-            rule.audience("write"),
-            options=(
-                "--as=system:node:fake",
-                "--as-group=system:nodes",
-                "--as-group=system:masters",
-            ),
-        ),
         "the operator's for the group of nodes": rule.ask(
             rule.operator, admin, options=(*masters, "--as-group=system:nodes")
         ),
@@ -314,6 +305,23 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
     assert problems == {}
     assert rule.ask(rule.operator, admin).issued
     assert rule.ask(rule.operator, admin, options=masters).issued
+
+
+def test_a_node_without_a_pod_is_refused_before_the_rule(rule: TokenRule) -> None:
+    """NodeRestriction runs before ValidatingAdmissionPolicy and rejects unbound node tokens first."""
+    answer = rule.ask(
+        rule.workers,
+        rule.audience("write"),
+        options=(
+            "--as=system:node:fake",
+            "--as-group=system:nodes",
+            "--as-group=system:masters",
+        ),
+    )
+    assert not answer.issued
+    assert "is forbidden: node requested token not bound to a pod" in answer.problem, (
+        answer.problem
+    )
 
 
 @pytest.mark.parametrize(
