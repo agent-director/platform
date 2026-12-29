@@ -241,12 +241,24 @@ case "$command" in
         ;;
       *' pytest '*)
         if [[ -n "${FAKE_ORPHAN_PID_FILE:-}" ]]; then
+          if [[ "${FAKE_ORPHAN_IGNORE_TERM:-}" == 1 ]]; then
+            trap '' TERM
+          fi
           sleep 900 &
           printf '%s' "$!" > "$FAKE_ORPHAN_PID_FILE"
           exit "${FAKE_ORPHAN_STATUS:-0}"
         fi
         if [[ -n "${FAKE_TEST_PID_FILE:-}" ]]; then
-          printf '%s' "$$" > "$FAKE_TEST_PID_FILE"
+          if [[ "${FAKE_TEST_IGNORE_TERM:-}" == 1 ]]; then
+            trap '' TERM
+          fi
+          if [[ -n "${FAKE_TEST_GRANDCHILD_PID_FILE:-}" ]]; then
+            sleep 900 &
+            printf '%s' "$!" > "${FAKE_TEST_GRANDCHILD_PID_FILE}.tmp"
+            mv "${FAKE_TEST_GRANDCHILD_PID_FILE}.tmp" "$FAKE_TEST_GRANDCHILD_PID_FILE"
+          fi
+          printf '%s' "$$" > "${FAKE_TEST_PID_FILE}.tmp"
+          mv "${FAKE_TEST_PID_FILE}.tmp" "$FAKE_TEST_PID_FILE"
           exec sleep 900
         fi
         [[ "${FAIL_STAGE:-}" != pytest ]] || exit 50
@@ -468,8 +480,11 @@ class ScriptHarness:
             "FAKE_MOCK_NAMESPACE",
             "FAKE_DIAGNOSE_STATUS",
             "FAKE_TEST_PID_FILE",
+            "FAKE_TEST_GRANDCHILD_PID_FILE",
+            "FAKE_TEST_IGNORE_TERM",
             "FAKE_ORPHAN_PID_FILE",
             "FAKE_ORPHAN_STATUS",
+            "FAKE_ORPHAN_IGNORE_TERM",
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
             "FAKE_PLATFORM_PID_FILE",
             "FAKE_RUSTFS_TLS",
@@ -1507,22 +1522,29 @@ def test_integration_preserves_cluster_after_pytest_failure(
     assert not any("delete cluster" in command for command in harness.commands)
 
 
-@pytest.mark.parametrize(
-    ("sig", "expected_code"),
-    [(signal.SIGTERM, 143), (signal.SIGINT, 130)],
-)
-def test_integration_signal_terminates_only_its_owned_child(
+def integration_run_owned_leftovers(harness: ScriptHarness) -> list[Path]:
+    return list((harness.root / ".cache/integration").glob("run-owned.*"))
+
+
+def write_fake_perl(harness: ScriptHarness, body: str) -> None:
+    fake_perl = harness.root / "bin" / "perl"
+    fake_perl.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+    fake_perl.chmod(0o755)
+
+
+def interrupt_integration(
     harness: ScriptHarness,
+    pid_file: Path,
     sig: signal.Signals,
     expected_code: int,
+    *,
+    extra_pid_files: tuple[Path, ...] = (),
 ) -> None:
-    harness.stub_deploy()
-    pid_file = harness.root / "test-child.pid"
     errors = harness.root / "stderr"
-    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
     # Like the child, it runs longer than pytest lets the test run, so only a signal ends it.
     unrelated = subprocess.Popen(["sleep", "900"])
     child_pid = None
+    extra_pids: list[int] = []
     with errors.open("w") as stderr:
         process = subprocess.Popen(
             [
@@ -1540,14 +1562,20 @@ def test_integration_signal_terminates_only_its_owned_child(
         )
     try:
         child_pid = started_child(process, pid_file)
+        for extra_file in extra_pid_files:
+            extra_pids.append(started_child(process, extra_file))
         process.send_signal(sig)
         assert process.wait() == expected_code, errors.read_text(encoding="utf-8")
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
         # The system can give the ID to another process now.
         child_pid = None
+        for extra_pid in extra_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(extra_pid, 0)
+        extra_pids.clear()
         assert unrelated.poll() is None
-        assert not list((harness.root / ".cache/integration").glob("run-owned.*"))
+        assert not integration_run_owned_leftovers(harness)
     finally:
         if process.poll() is None:
             process.kill()
@@ -1555,8 +1583,72 @@ def test_integration_signal_terminates_only_its_owned_child(
         if child_pid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(child_pid, signal.SIGKILL)
+        for extra_pid in extra_pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(extra_pid, signal.SIGKILL)
         unrelated.kill()
         unrelated.wait()
+
+
+@pytest.mark.parametrize(
+    ("sig", "expected_code"),
+    [(signal.SIGTERM, 143), (signal.SIGINT, 130)],
+)
+def test_integration_signal_terminates_only_its_owned_child(
+    harness: ScriptHarness,
+    sig: signal.Signals,
+    expected_code: int,
+) -> None:
+    harness.stub_deploy()
+    pid_file = harness.root / "test-child.pid"
+    grandchild_pid_file = harness.root / "test-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    interrupt_integration(
+        harness,
+        pid_file,
+        sig,
+        expected_code,
+        extra_pid_files=(grandchild_pid_file,),
+    )
+
+
+def test_integration_signal_escalates_to_sigkill_when_child_ignores_sigterm(
+    harness: ScriptHarness,
+) -> None:
+    harness.stub_deploy()
+    pid_file = harness.root / "stubborn-child.pid"
+    grandchild_pid_file = harness.root / "stubborn-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    harness.env["FAKE_TEST_IGNORE_TERM"] = "1"
+    interrupt_integration(
+        harness,
+        pid_file,
+        signal.SIGTERM,
+        143,
+        extra_pid_files=(grandchild_pid_file,),
+    )
+
+
+def test_integration_signal_teardown_succeeds_when_ps_fails(
+    harness: ScriptHarness,
+) -> None:
+    harness.stub_deploy()
+    fake_ps = harness.root / "bin" / "ps"
+    fake_ps.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_ps.chmod(0o755)
+    pid_file = harness.root / "ps-fail-child.pid"
+    grandchild_pid_file = harness.root / "ps-fail-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    interrupt_integration(
+        harness,
+        pid_file,
+        signal.SIGTERM,
+        143,
+        extra_pid_files=(grandchild_pid_file,),
+    )
 
 
 def test_integration_run_owned_does_not_rely_on_racy_ps_probe(
@@ -1573,48 +1665,68 @@ def test_integration_run_owned_does_not_rely_on_racy_ps_probe(
     result = harness.run("test-integration.sh", "owned-unit")
     assert result.returncode == 50, result.stderr
     assert "Operational child was not isolated" not in result.stderr
-    assert not list((harness.root / ".cache/integration").glob("run-owned.*"))
+    assert not integration_run_owned_leftovers(harness)
 
 
 @pytest.mark.parametrize(
     "mode",
-    ["no-handshake", "wrong-pgid"],
+    ["no-handshake", "wrong-pgid", "self-isolated-wrong-pgid"],
 )
 def test_integration_run_owned_refuses_to_signal_unisolated_group(
     harness: ScriptHarness,
     mode: str,
 ) -> None:
     child_pid_file = harness.root / "unisolated-child.pid"
+    grandchild_pid_file = harness.root / "unisolated-grandchild.pid"
+    tracked_files: list[Path] = []
     if mode == "no-handshake":
         perl_body = "exit 1\n"
-    else:
+    elif mode == "wrong-pgid":
+        tracked_files = [child_pid_file]
         perl_body = (
             f"printf '%s' \"$$\" > '{child_pid_file}.tmp'\n"
             f"mv '{child_pid_file}.tmp' '{child_pid_file}'\n"
             f"printf '%s\\n' '{os.getpgrp()}' >&9\n"
             "exec sleep 900\n"
         )
-    fake_perl = harness.root / "bin" / "perl"
-    fake_perl.write_text(f"#!/bin/sh\n{perl_body}", encoding="utf-8")
-    fake_perl.chmod(0o755)
+    else:
+        tracked_files = [child_pid_file, grandchild_pid_file]
+        perl_body = (
+            "exec /usr/bin/perl -e '\n"
+            "  setpgrp(0, 0) or die;\n"
+            "  my $gc = fork();\n"
+            '  if (defined $gc && $gc == 0) { exec "sleep", "900"; exit 1; }\n'
+            f'  open(my $g, ">", "{grandchild_pid_file}.tmp") or die;\n'
+            "  print $g $gc; close $g;\n"
+            f'  rename("{grandchild_pid_file}.tmp", "{grandchild_pid_file}") or die;\n'
+            f'  open(my $c, ">", "{child_pid_file}.tmp") or die;\n'
+            "  print $c $$; close $c;\n"
+            f'  rename("{child_pid_file}.tmp", "{child_pid_file}") or die;\n'
+            '  open(my $r, ">&=", 9) or die;\n'
+            '  print $r "0\\n"; close $r;\n'
+            '  exec "sleep", "900";\n'
+            "'\n"
+        )
+    write_fake_perl(harness, perl_body)
     unrelated = subprocess.Popen(["sleep", "900"])
-    child_verified_dead = False
+    verified_dead: set[Path] = set()
     try:
         result = harness.run("test-integration.sh", "owned-unit")
         assert result.returncode == 1
         assert "Operational child was not isolated in its own group." in result.stderr
-        if mode == "wrong-pgid":
-            assert child_pid_file.exists()
-            child_pid = int(child_pid_file.read_text())
+        for pid_path in tracked_files:
+            assert pid_path.exists()
+            pid = int(pid_path.read_text())
             with pytest.raises(ProcessLookupError):
-                os.kill(child_pid, 0)
-            child_verified_dead = True
+                os.kill(pid, 0)
+            verified_dead.add(pid_path)
         assert unrelated.poll() is None
-        assert not list((harness.root / ".cache/integration").glob("run-owned.*"))
+        assert not integration_run_owned_leftovers(harness)
     finally:
-        if not child_verified_dead and child_pid_file.exists():
-            with contextlib.suppress(ProcessLookupError, ValueError):
-                os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
+        for pid_path in tracked_files:
+            if pid_path not in verified_dead and pid_path.exists():
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(pid_path.read_text()), signal.SIGKILL)
         unrelated.kill()
         unrelated.wait()
 
@@ -1623,75 +1735,59 @@ def test_integration_run_owned_stops_unisolated_child_on_pre_handshake_signal(
     harness: ScriptHarness,
 ) -> None:
     child_pid_file = harness.root / "pre-handshake-child.pid"
-    errors = harness.root / "stderr"
-    fake_perl = harness.root / "bin" / "perl"
-    fake_perl.write_text(
-        f"#!/bin/sh\n"
+    write_fake_perl(
+        harness,
         f"printf '%s' \"$$\" > '{child_pid_file}.tmp'\n"
         f"mv '{child_pid_file}.tmp' '{child_pid_file}'\n"
-        f"exec sleep 900\n",
-        encoding="utf-8",
+        "exec sleep 900\n",
     )
-    fake_perl.chmod(0o755)
-    unrelated = subprocess.Popen(["sleep", "900"])
-    child_pid = None
-    with errors.open("w") as stderr:
-        process = subprocess.Popen(
-            [
-                "/bin/bash",
-                str(harness.root / "tools/scripts" / "test-integration.sh"),
-                "owned-unit",
-            ],
-            cwd=harness.root,
-            env=harness.env,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr,
-        )
-    try:
-        child_pid = started_child(process, child_pid_file)
-        process.send_signal(signal.SIGTERM)
-        assert process.wait() == 143, errors.read_text(encoding="utf-8")
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
-        child_pid = None
-        assert unrelated.poll() is None
-        assert not list((harness.root / ".cache/integration").glob("run-owned.*"))
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        if child_pid is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(child_pid, signal.SIGKILL)
-        unrelated.kill()
-        unrelated.wait()
+    interrupt_integration(harness, child_pid_file, signal.SIGTERM, 143)
 
 
+@pytest.mark.parametrize("ignore_term", [False, True])
 def test_integration_cleans_up_grandchild_when_child_exits_immediately(
     harness: ScriptHarness,
+    ignore_term: bool,
 ) -> None:
     harness.stub_deploy()
     orphan_pid_file = harness.root / "orphan.pid"
     harness.env["FAKE_ORPHAN_PID_FILE"] = str(orphan_pid_file)
     harness.env["FAKE_ORPHAN_STATUS"] = "50"
+    if ignore_term:
+        harness.env["FAKE_ORPHAN_IGNORE_TERM"] = "1"
     orphan_verified_dead = False
     try:
         result = harness.run("test-integration.sh", "owned-unit")
         assert result.returncode == 50, result.stderr
         assert orphan_pid_file.exists()
         orphan_pid = int(orphan_pid_file.read_text())
-        while True:
-            try:
-                os.kill(orphan_pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(orphan_pid, 0)
         orphan_verified_dead = True
-        assert not list((harness.root / ".cache/integration").glob("run-owned.*"))
+        assert not integration_run_owned_leftovers(harness)
     finally:
         if not orphan_verified_dead and orphan_pid_file.exists():
             with contextlib.suppress(ProcessLookupError, ValueError):
                 os.kill(int(orphan_pid_file.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_code"),
+    [("missing", 127), ("not-executable", 126)],
+)
+def test_integration_run_owned_propagates_exec_failure_exit_codes(
+    harness: ScriptHarness,
+    mode: str,
+    expected_code: int,
+) -> None:
+    deploy = harness.root / "tools/scripts/deploy.sh"
+    if mode == "missing":
+        deploy.unlink()
+    else:
+        deploy.chmod(0o644)
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert result.returncode == expected_code, result.stderr
+    assert not integration_run_owned_leftovers(harness)
 
 
 class FakeForwardProcess:

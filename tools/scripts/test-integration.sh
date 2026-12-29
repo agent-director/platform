@@ -45,28 +45,75 @@ OWNED_GROUP=
 OWNED_FIFO_DIR=
 KIND_LISTING=
 
-_target_alive() {
-    local mode="$1" id="$2" pgid stat ps_out
+target_alive() {
+    local mode="$1" id="$2" pgid stat ps_out proc_file line rest state _ppid pgrp
     if [[ "$mode" == group ]]; then
         kill -0 -- "-$id" 2>/dev/null || return 1
-        ps_out=$(ps -eo pgid=,stat= 2>/dev/null) || return 0
-        while read -r pgid stat; do
-            if [[ "$pgid" == "$id" && "${stat#Z}" == "$stat" ]]; then
-                return 0
-            fi
-        done <<< "$ps_out"
-        return 1
+        if ps_out=$(ps -eo pgid=,stat= 2>/dev/null); then
+            while read -r pgid stat; do
+                if [[ "$pgid" == "$id" && "${stat#Z}" == "$stat" ]]; then
+                    return 0
+                fi
+            done <<< "$ps_out"
+            return 1
+        fi
+        # Linux kill -0 -- -pgid still succeeds on an unreaped zombie leader;
+        # fall back to /proc when ps is unavailable.
+        if [[ -d /proc ]]; then
+            for proc_file in /proc/[0-9]*/stat; do
+                [[ -r "$proc_file" ]] || continue
+                IFS= read -r line 2>/dev/null < "$proc_file" || continue
+                rest=${line##*)}
+                read -r state _ppid pgrp _ <<< "$rest"
+                if [[ "$pgrp" == "$id" && "$state" != Z ]]; then
+                    return 0
+                fi
+            done
+            return 1
+        fi
+        return 0
     fi
     kill -0 "$id" 2>/dev/null || return 1
-    stat=$(ps -o stat= -p "$id" 2>/dev/null || true)
-    stat=${stat//[[:space:]]/}
-    [[ -n "$stat" && "${stat#Z}" == "$stat" ]]
+    if stat=$(ps -o stat= -p "$id" 2>/dev/null); then
+        stat=${stat//[[:space:]]/}
+        [[ -n "$stat" && "${stat#Z}" == "$stat" ]]
+        return
+    fi
+    if [[ -r "/proc/$id/stat" ]]; then
+        IFS= read -r line 2>/dev/null < "/proc/$id/stat" || return 0
+        rest=${line##*)}
+        read -r state _ <<< "$rest"
+        [[ -n "$state" && "$state" != Z ]]
+        return
+    fi
+    return 0
+}
+
+pid_pgid() {
+    local pid="$1" pgid="" line rest _state _ppid
+    if pgid=$(ps -o pgid= -p "$pid" 2>/dev/null); then
+        pgid=${pgid//[[:space:]]/}
+    elif [[ -r "/proc/$pid/stat" ]]; then
+        if IFS= read -r line 2>/dev/null < "/proc/$pid/stat"; then
+            rest=${line##*)}
+            read -r _state _ppid pgid _ <<< "$rest"
+        fi
+    fi
+    printf '%s' "$pgid"
+}
+
+job_active() {
+    local target="$1" pid
+    for pid in $(jobs -p); do
+        if [[ "$pid" == "$target" ]]; then return 0; fi
+    done
+    return 1
 }
 
 stop_owned() {
     local mode="$1" id="$2" label="child" sig attempt alive=true
     if [[ "$mode" == group ]]; then label="process group"; fi
-    if ! _target_alive "$mode" "$id"; then
+    if ! target_alive "$mode" "$id"; then
         if [[ "$mode" == group ]]; then wait "$id" 2>/dev/null || true; fi
         return 0
     fi
@@ -77,7 +124,7 @@ stop_owned() {
             kill "-$sig" "$id" 2>/dev/null || true
         fi
         for ((attempt=0; attempt<50; attempt++)); do
-            if ! _target_alive "$mode" "$id"; then alive=false; break 2; fi
+            if ! target_alive "$mode" "$id"; then alive=false; break 2; fi
             sleep 0.1
         done
     done
@@ -90,19 +137,19 @@ stop_owned() {
 
 stop_unconfirmed_child() {
     local pid="$1" pgid status=0
-    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null || true)
-    pgid=${pgid//[[:space:]]/}
+    pgid=$(pid_pgid "$pid")
     if [[ "$pgid" == "$pid" ]]; then
-        stop_owned group "$pid" || return 1
-        return 0
+        stop_owned group "$pid"
+        return
     fi
     stop_owned pid "$pid" || status=1
-    # Re-check before reaping: if the child isolated itself before exiting,
-    # also stop any grandchildren left in that group.
-    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null || true)
-    pgid=${pgid//[[:space:]]/}
-    if [[ "$pgid" == "$pid" ]]; then
-        stop_owned group "$pid" || status=1
+    if job_active "$pid"; then
+        pgid=$(pid_pgid "$pid")
+        if [[ "$pgid" == "$pid" ]]; then
+            stop_owned group "$pid" || status=1
+        else
+            wait "$pid" 2>/dev/null || true
+        fi
     else
         wait "$pid" 2>/dev/null || true
     fi
@@ -114,9 +161,13 @@ cleanup() {
     trap - EXIT INT TERM
     exec 3<&- 2>/dev/null || true
     if [[ -n "$OWNED_GROUP" ]]; then
-        stop_owned group "$OWNED_GROUP" || status=1
+        if job_active "$OWNED_GROUP"; then
+            stop_owned group "$OWNED_GROUP" || status=1
+        fi
     elif [[ -n "$OWNED_PID" ]]; then
-        stop_unconfirmed_child "$OWNED_PID" || status=1
+        if job_active "$OWNED_PID"; then
+            stop_unconfirmed_child "$OWNED_PID" || status=1
+        fi
     else
         for pid in $(jobs -p); do
             stop_unconfirmed_child "$pid" || status=1
@@ -131,7 +182,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Isolate each child synchronously from the child side so only one process calls
-# setpgrp and group ownership is confirmed before the command executes.
+# setpgrp, group ownership is confirmed before the command runs, and surviving
+# grandchildren are stopped while the leader still pins the process group ID.
 run_owned() {
     local ready_fifo ready_pgid="" attempt status=0
     if [[ -z "$OWNED_FIFO_DIR" ]]; then
@@ -141,7 +193,7 @@ run_owned() {
     ready_fifo="$OWNED_FIFO_DIR/ready"
     mkfifo "$ready_fifo"
     exec 3<>"$ready_fifo"
-    perl -e '
+    perl -MErrno -e '
         setpgrp(0, 0) or die "setpgrp failed: $!\n";
         getpgrp(0) == $$ or die "pgrp mismatch\n";
         open(my $fh, ">&=", 9) or die "ready fd failed: $!\n";
@@ -149,15 +201,86 @@ run_owned() {
         close($fh) or die "ready close failed: $!\n";
         $SIG{INT} = "DEFAULT";
         $SIG{QUIT} = "DEFAULT";
-        exec { $ARGV[0] } @ARGV;
-        my $err = $!;
-        warn "exec $ARGV[0] failed: $err\n";
-        exit($err == 2 ? 127 : 126);
+        my $kid = fork();
+        if (!defined $kid) {
+            warn "fork failed: $!\n";
+            exit 126;
+        }
+        if ($kid == 0) {
+            exec { $ARGV[0] } @ARGV;
+            my $err = $!;
+            my $is_enoent = $!{ENOENT};
+            warn "exec $ARGV[0] failed: $err\n";
+            exit($is_enoent ? 127 : 126);
+        }
+        my $rc = 1;
+        while (1) {
+            my $w = waitpid($kid, 0);
+            if ($w == $kid) {
+                $rc = ($? & 127) ? (128 + ($? & 127)) : ($? >> 8);
+                last;
+            }
+            last if $w < 0 && !$!{EINTR};
+        }
+        my $self = $$;
+        my $group_survivors = sub {
+            my $ps_pid = open(my $ps, "-|", "ps", "-eo", "pid=,pgid=,stat=");
+            if ($ps_pid) {
+                my @pids;
+                while (my $line = <$ps>) {
+                    if ($line =~ /^\s*(\d+)\s+(\d+)\s+(\S+)/) {
+                        my ($pid, $pgid, $stat) = ($1, $2, $3);
+                        push @pids, $pid if $pgid == $self && $pid != $self && $pid != $ps_pid && $stat !~ /^Z/;
+                    }
+                }
+                if (close($ps)) {
+                    return @pids;
+                }
+            }
+            return () unless -d "/proc";
+            my @pids;
+            if (opendir(my $dh, "/proc")) {
+                for my $entry (readdir($dh)) {
+                    next unless $entry =~ /^\d+$/ && $entry != $self;
+                    open(my $sf, "<", "/proc/$entry/stat") or next;
+                    local $/;
+                    my $line = <$sf>;
+                    close($sf);
+                    if (defined $line && $line =~ /.*\)\s+(\S+)\s+\S+\s+(\d+)/s) {
+                        push @pids, $entry if $2 == $self && $1 ne "Z";
+                    }
+                }
+                closedir($dh);
+            }
+            return @pids;
+        };
+        { local $SIG{TERM} = "IGNORE"; kill("TERM", -$self); }
+        my @survivors = $group_survivors->();
+        if (@survivors) {
+            for my $sig ("TERM", "KILL") {
+                for (1 .. 50) {
+                    if ($sig eq "KILL") {
+                        @survivors = $group_survivors->();
+                        last unless @survivors;
+                        kill("KILL", @survivors);
+                    }
+                    select(undef, undef, undef, 0.1);
+                    @survivors = $group_survivors->();
+                    last unless @survivors;
+                }
+                last unless @survivors;
+            }
+            if (@survivors) {
+                warn "Owned process group $self did not exit after bounded cancellation.\n";
+                exit 1;
+            }
+        }
+        exit $rc;
     ' -- "$@" 3<&- 9>"$ready_fifo" &
     OWNED_PID=$!
     for ((attempt=0; attempt<30; attempt++)); do
         if IFS= read -r -t 1 ready_pgid <&3; then break; fi
-        if ! _target_alive pid "$OWNED_PID"; then
+        if ! job_active "$OWNED_PID" || ! target_alive pid "$OWNED_PID"; then
             IFS= read -r -t 1 ready_pgid <&3 || true
             break
         fi
@@ -165,13 +288,16 @@ run_owned() {
     exec 3<&-
     rm -f "$ready_fifo"
     if [[ "$ready_pgid" != "$OWNED_PID" ]]; then
-        if [[ -n "$OWNED_PID" ]]; then stop_unconfirmed_child "$OWNED_PID" || true; fi
+        if job_active "$OWNED_PID"; then
+            stop_unconfirmed_child "$OWNED_PID" || true
+        else
+            wait "$OWNED_PID" 2>/dev/null || true
+        fi
         OWNED_PID=
         fail 'Operational child was not isolated in its own group.'
     fi
     OWNED_GROUP=$OWNED_PID
     wait "$OWNED_PID" || status=$?
-    stop_owned group "$OWNED_GROUP" || status=1
     OWNED_PID=
     OWNED_GROUP=
     return "$status"
