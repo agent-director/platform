@@ -421,14 +421,15 @@ def _locked_upgrade(
     if current is not None:
         # Refused before any backup or DDL: a revision applied over a role
         # without its default privileges would leave its new tables ungranted.
-        # The database is judged by the rules of the revisions it holds; what a
-        # pending revision introduces is checked after the DDL.
+        # Before pending revisions run, the database is judged by the revisions
+        # it holds; at head every entry applies, matching the post-DDL check.
+        is_head = _pending_count(script, current, head) == 0
         runtime_grants.verify_runtime_role_grants(
-            conn, applied_revisions(script, current)
+            conn, None if is_head else applied_revisions(script, current)
         )
-    if current is not None and _pending_count(script, current, head) == 0:
-        _mark_if_missing(conn)
-        return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
+        if is_head:
+            _mark_if_missing(conn)
+            return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
     receipt: BackupReceipt | None = None
     if current is not None:

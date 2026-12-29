@@ -125,9 +125,9 @@ class RuntimeRole:
     ``SELECT`` on ``alembic_version``, ``CONNECT`` on the database and
     ``EXECUTE`` on every CHECK function.
 
-    ``tables`` maps each revision id to the ``TableListing`` that revision
-    grants; ``narrowed_runtime_roles`` merges the listings of the applied
-    revisions.
+    ``tables`` maps each revision id (in revision order) to the
+    ``RevisionTableDelta`` of grants and revokes that revision applies;
+    ``narrowed_runtime_roles`` merges the deltas of the applied revisions.
     """
 
     x_key: str
@@ -914,11 +914,26 @@ def _narrowed_grant_statements(revision: str) -> list[str]:
                     f"narrowed role {role_name!r} lists privileges for "
                     f"{rev_keys[0]!r} before its introducing revision {role.revision!r}"
                 )
-        seen_revs: list[str] = []
-        for rev in rev_keys:
-            seen_revs.append(rev)
-            _check_protected_tables(merged_tables(role.tables, seen_revs), seen_revs)
-        _check_protected_tables(merged_tables(role.tables, None), None)
+        merged: dict[str, dict[str, list[str] | None]] = {}
+        seen_revs: set[str] = set()
+        effective: dict[str, tuple[str | ColumnPrivilege, ...]] = {}
+        for rev, listing in role.tables.items():
+            if not listing:
+                raise ValueError(f"no table is listed for revision {rev!r}")
+            for table, entries in listing.items():
+                _merge_table_entries(merged, table, entries)
+            seen_revs.add(rev)
+            effective = {
+                table: tuple(
+                    privilege
+                    if columns is None
+                    else ColumnPrivilege(privilege, tuple(columns))
+                    for privilege, columns in table_privs.items()
+                )
+                for table, table_privs in merged.items()
+            }
+            _check_protected_tables(effective, seen_revs)
+        _check_protected_tables(effective, None)
         if role.revision == revision:
             introduced.append(role_name)
         tables = role.tables.get(revision)
@@ -1013,7 +1028,7 @@ def grant_narrowed_roles(op: Operations, revision: str) -> None:
     take away on a protected table, for a ``ColumnPrivilege`` with no column,
     for a column listed twice (within a revision or across active revisions),
     for a column-scoped entry outside ``COLUMN_PRIVILEGES``, or for a revision
-    entry listed before its role's introducing revision.
+    entry listed before its role's introducing revision in ``tables``.
     """
     for statement in _narrowed_grant_statements(revision):
         _execute(op, statement)

@@ -944,7 +944,7 @@ def test_revoke_privilege_removes_and_narrows_rights_across_revisions(
                 "runs": (helpers.RevokePrivilege("UPDATE", ("ended_at",)),),
             },
             rev3: {
-                "runs": (helpers.RevokePrivilege("UPDATE", ("status",)),),
+                "runs": (helpers.RevokePrivilege("UPDATE"),),
             },
         },
     )
@@ -963,9 +963,7 @@ def test_revoke_privilege_removes_and_narrows_rights_across_revisions(
     }
     op3 = RecordingOp()
     helpers.grant_narrowed_roles(op3, rev3)
-    assert op3.statements == [
-        "REVOKE UPDATE (status) ON public.runs FROM platform_narrow"
-    ]
+    assert op3.statements == ["REVOKE UPDATE ON public.runs FROM platform_narrow"]
     assert helpers.narrowed_runtime_roles() == {
         "platform_narrow": {
             "workflows": (helpers.ColumnPrivilege("SELECT", ("id", "name")),),
@@ -1013,6 +1011,13 @@ def test_revoke_privilege_removes_and_narrows_rights_across_revisions(
                 },
             },
             "revoked more than once",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {"runs": ("DELETE",)},
+                "9002_bad": {"runs": (helpers.RevokePrivilege("DELETE", ("id",)),)},
+            },
+            "cannot be limited to columns",
         ),
     ],
 )
