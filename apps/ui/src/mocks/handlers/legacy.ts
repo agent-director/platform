@@ -113,8 +113,8 @@ export const legacyHandlers = [
 		}
 		const body = (await request.json().catch(() => ({}))) as {
 			stream?: boolean;
-		};
-		if (body.stream === false) {
+		} | null;
+		if (body?.stream === false) {
 			return HttpResponse.json({
 				id: "chatcmpl-mock",
 				object: "chat.completion",

@@ -20,6 +20,14 @@ export function startRecording(
 	if (process.env.PACT_RECORD !== "1") return async () => {};
 	const fragmentDir = process.env.PACT_FRAGMENT_DIR;
 	assert.ok(fragmentDir, "PACT_RECORD needs PACT_FRAGMENT_DIR");
+	const srcRoot = path.resolve(import.meta.dirname, "..");
+	const relativeFile = path.relative(srcRoot, testFile);
+	assert.ok(
+		relativeFile &&
+			!relativeFile.startsWith(".") &&
+			!path.isAbsolute(relativeFile),
+		`Pact recording test file must live under ${srcRoot}: ${testFile}`,
+	);
 	const adapter = setupPactMswAdapter({
 		server,
 		options: {
@@ -27,7 +35,7 @@ export function startRecording(
 			providers: { "unified-api": ["/api/", "/health"] },
 			pactOutDir: path.join(
 				fragmentDir,
-				path.relative(import.meta.dirname, testFile).replaceAll(path.sep, "-"),
+				relativeFile.replaceAll(path.sep, "-"),
 			),
 			logger: {
 				debug: ignore,

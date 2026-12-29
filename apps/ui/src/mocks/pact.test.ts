@@ -37,6 +37,20 @@ test("startRecording throws when PACT_RECORD is 1 without PACT_FRAGMENT_DIR", ()
 	);
 });
 
+test("startRecording rejects a test file outside apps/ui/src", () => {
+	process.env.PACT_RECORD = "1";
+	process.env.PACT_FRAGMENT_DIR = os.tmpdir();
+	const server = setupServer();
+	assert.throws(
+		() =>
+			startRecording(
+				server,
+				path.resolve(import.meta.dirname, "..", "..", "outside.test.ts"),
+			),
+		/must live under/,
+	);
+});
+
 test("startRecording writes a pact fragment under the flattened test path", async () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "pact-unit-"));
 	const server = setupServer(
@@ -58,7 +72,7 @@ test("startRecording writes a pact fragment under the flattened test path", asyn
 		assert.equal(response.status, 200);
 		await finish();
 
-		const expectedDir = path.join(dir, "handlers-sample.test.ts");
+		const expectedDir = path.join(dir, "mocks-handlers-sample.test.ts");
 		const files = readdirSync(expectedDir);
 		assert.equal(files.length, 1);
 		const pact = JSON.parse(
