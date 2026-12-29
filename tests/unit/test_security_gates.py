@@ -2633,7 +2633,8 @@ def test_makefile_scan_image_splits_os_and_library_severity_gates(
         assert proc.returncode == 0, proc.stdout + proc.stderr
     else:
         assert proc.returncode != 0, proc.stdout + proc.stderr
-    assert list((tmp_path / ".cache/trivy/reports").glob("*.json")) == []
+    reports_dir = tmp_path / ".cache/trivy/reports"
+    assert (list(reports_dir.iterdir()) if reports_dir.exists() else []) == []
 
 
 _SCAN_REF = "ghcr.io/agent-director/unified-api@sha256:" + "a" * 64
@@ -2698,7 +2699,7 @@ def _run_scan(
     while it removes files.
     """
     repo = tmp_path / "repo"
-    (repo / "tools/scripts").mkdir(parents=True)
+    (repo / "tools/scripts").mkdir(parents=True, exist_ok=True)
     for rel in (
         "Makefile",
         "trivy.yaml",
@@ -3915,124 +3916,46 @@ def test_scan_local_scans_all_images_when_only_branch_upstream_exists(
     repo = tmp_path / "repo"
     origin = tmp_path / "origin.git"
     repo.mkdir()
-    git_env = {
-        **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
-    }
-    subprocess.run(
-        ["git", "init", "--bare", str(origin)],
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "init", "-b", "feature"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-    )
+    _git(tmp_path, "init", "--bare", str(origin))
+    _git(repo, "init", "-b", "feature")
 
-    shutil.copy2(ROOT / "Makefile", repo / "Makefile")
-    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
-        shutil.copy2(ROOT / name, repo / name)
     (repo / "tools/scripts").mkdir(parents=True)
-    shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts/images.py")
-    shutil.copy2(
-        ROOT / "tools/scripts/scan-images.sh", repo / "tools/scripts/scan-images.sh"
-    )
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/images.py",
+        "tools/scripts/scan-images.sh",
+    ):
+        shutil.copy2(ROOT / rel, repo / rel)
     for name in ("unified-api", "sandbox"):
         img_dir = repo / "images" / name
         img_dir.mkdir(parents=True)
         (img_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
 
-    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "remote", "add", "origin", str(origin)],
-        cwd=repo,
-        env=git_env,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "push", "-u", "origin", "feature"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "feature")
 
     # Modify a Dockerfile, commit, and push so @{upstream} == HEAD and the tree is clean.
     (repo / "images/sandbox/Dockerfile").write_text(
         "FROM scratch\nLABEL test=1\n", encoding="utf-8"
     )
-    subprocess.run(
-        ["git", "add", "images/sandbox/Dockerfile"], cwd=repo, env=git_env, check=True
-    )
-    subprocess.run(
-        ["git", "commit", "-m", "change sandbox"],
-        cwd=repo,
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "push"], cwd=repo, env=git_env, check=True, capture_output=True
-    )
+    _git(repo, "add", "images/sandbox/Dockerfile")
+    _git(repo, "commit", "-m", "change sandbox")
+    _git(repo, "push")
+    assert _git(repo, "status", "--porcelain") == ""
 
-    fake_mise = _write_fake_scan_mise(tmp_path)
-    report_path = tmp_path / "clean-report.json"
-    report_path.write_text(json.dumps({"Results": []}), encoding="utf-8")
-    log_path = tmp_path / "scan.log"
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_"))
-        and k not in ("IMAGE_REF", "IMAGE")
-    }
-    env.update(
-        FAKE_SCAN_LOG=str(log_path),
-        FAKE_TRIVY_REPORT=str(report_path),
-        FAKE_REPO_ROOT=str(repo),
-        REAL_JQ=_tool_binary("jq"),
-        REAL_PYTHON=sys.executable,
-        MISE=str(fake_mise),
-        CI="true",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_SYSTEM=os.devnull,
+    run = _run_scan(
+        tmp_path,
+        command="scan-local",
+        env={**GIT_ENV, "GIT_DIR": None, "GIT_INDEX_FILE": None},
     )
-
-    result = subprocess.run(
-        [str(repo / "tools/scripts/scan-images.sh"), "scan-local"],
-        cwd=repo,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "No image or runtime dependency files modified" not in result.stdout
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert "No image or runtime dependency files modified" not in run.proc.stdout
     for expected_image in ("unified-api", "sandbox"):
-        assert f"PASS {expected_image}" in result.stdout
+        assert f"PASS {expected_image}" in run.proc.stdout
 
 
 def test_trivy_yaml_cache_dir_takes_effect_without_env_var(tmp_path: Path) -> None:
@@ -4120,7 +4043,7 @@ def test_scan_image_mktemp_templates_expand_under_bsd_mktemp(tmp_path: Path) -> 
     # Two parallel scan-local workers must both succeed without colliding on report files.
     parallel_root = tmp_path / "parallel"
     parallel_root.mkdir()
-    # Pre-seed literal unexpanded names so any non-expanding template collides deterministically.
+    # Pre-seed the legacy unexpanded .json names so reverting to them collides deterministically.
     reports_dir = parallel_root / "repo/.cache/trivy/reports"
     reports_dir.mkdir(parents=True)
     for literal in ("full.XXXXXXXX.json", "lib.XXXXXXXX.json", "os.XXXXXXXX.json"):
