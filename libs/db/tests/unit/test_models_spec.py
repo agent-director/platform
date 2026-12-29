@@ -417,6 +417,7 @@ def test_append_only_tables_are_registered_by_the_revision(
     for trigger in (
         ("tasks", "tasks_lineage_parent"),
         ("tasks", "tasks_immutable_columns"),
+        ("tasks", "tasks_workflow_profile_no_downgrade"),
         ("spec_artifacts", "spec_artifacts_append_only"),
     ):
         assert trigger in frozen_registries.triggers
@@ -1665,7 +1666,10 @@ def test_the_lineage_helper_rejects_an_unsafe_table() -> None:
     for unsafe in ("things; DROP TABLE users", 'th"ings', "public.things", ""):
         with pytest.raises(ValueError):
             helpers.create_lineage_parent_trigger(recorder, unsafe)
+        with pytest.raises(ValueError):
+            helpers.create_workflow_profile_no_downgrade_trigger(recorder, unsafe)
     assert recorder.statements == []
+    assert set(helpers.REGISTERED_TRIGGERS) == before
     try:
         helpers.create_lineage_parent_trigger(recorder, "things")
         assert ("things", "things_lineage_parent") in helpers.REGISTERED_TRIGGERS
@@ -1677,7 +1681,3 @@ def test_the_lineage_helper_rejects_an_unsafe_table() -> None:
     finally:
         helpers.REGISTERED_TRIGGERS.intersection_update(before)
     assert all("public." in statement for statement in recorder.statements)
-
-    for unsafe in ("things; DROP TABLE users", 'th"ings', "public.things", ""):
-        with pytest.raises(ValueError):
-            helpers.create_workflow_profile_no_downgrade_trigger(recorder, unsafe)
