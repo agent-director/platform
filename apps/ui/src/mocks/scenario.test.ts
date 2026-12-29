@@ -20,7 +20,7 @@ startMockServer();
 const exampleValue = (operationId: OperationId, name: string) =>
 	examplePath(operationId).split("/")[
 		ROUTES[operationId].path.split("/").indexOf(`{${name}}`)
-	] ?? "";
+	];
 const idOf = (value: string) => new RegExp(`"${value.split("-")[0]}-[a-z]`);
 
 const getMe = async (headers: Record<string, string> = {}) =>

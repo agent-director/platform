@@ -6,23 +6,20 @@ import type { HttpHandler } from "msw";
 import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
 import { legacyHandlers } from "./handlers/legacy.ts";
 import { handlers } from "./handlers.ts";
-import {
-	examplePath,
-	mockFetch,
-	SCENARIO_KEY_HEADER,
-	scenariosOf,
-} from "./scenario.ts";
+import { examplePath, mockFetch, scenariosOf } from "./scenario.ts";
 import { startMockServer } from "./testing.ts";
 
 const uiRoot = path.resolve(import.meta.dirname, "../..");
 
+const legacy = new Set<unknown>(legacyHandlers);
+const contractHandlers = handlers.filter((handler) => !legacy.has(handler));
+
 startMockServer();
 
 test("every operation has one handler, and only legacy routes have another", () => {
-	const legacy = new Set<unknown>(legacyHandlers);
-	const mocked = handlers
-		.filter((handler) => !legacy.has(handler))
-		.map(({ info }) => `${info.method} ${info.path}`);
+	const mocked = contractHandlers.map(
+		({ info }) => `${info.method} ${info.path}`,
+	);
 	const operations = Object.values(ROUTES).map(
 		({ method, mswPath }) => `${method} ${mswPath}`,
 	);
@@ -44,25 +41,18 @@ test("each file of contract handlers is tested as a whole", async () => {
 		for (const [name, group] of Object.entries(exported)) {
 			assert.match(
 				source,
-				new RegExp(`^testHandlers\\(import\\.meta\\.filename, ${name}\\b`, "m"),
+				new RegExp(
+					`^testHandlers\\(import\\.meta\\.filename, ${name}\\s*[,)]`,
+					"m",
+				),
 				file,
 			);
 			tested.push(...group);
 		}
 	}
-	const legacy = new Set<unknown>(legacyHandlers);
-	const untested = new Set(handlers.filter((handler) => !legacy.has(handler)));
+	const untested = new Set(contractHandlers);
 	for (const handler of tested) untested.delete(handler);
 	assert.deepEqual([...untested], []);
-});
-
-test("every operation answers as itself", async () => {
-	for (const [id, { method }] of Object.entries(ROUTES)) {
-		const url = examplePath(id as OperationId);
-		const response = await mockFetch(url, { method });
-		const key = response.headers.get(SCENARIO_KEY_HEADER);
-		assert.ok(key?.startsWith(`${id}:`), `${id} is answered by ${key}`);
-	}
 });
 
 // Not in admin-jobs.test.ts, because the recorder cannot read such a request.
@@ -129,7 +119,10 @@ test("GET /api/config returns model_list and router_settings", async () => {
 });
 
 test("GET /api/config/models is rejected as unhandled", async () => {
-	await assert.rejects(fetch("http://localhost/api/config/models"));
+	await assert.rejects(
+		fetch("http://localhost/api/config/models"),
+		({ cause }: Error) => /onUnhandledFrame/.test(String(cause)),
+	);
 });
 
 test("POST /api/config enforces X-Requested-With CSRF header and creates PR", async () => {

@@ -11,9 +11,7 @@ const script = path.resolve(
 	import.meta.dirname,
 	"../../scripts/merge-pacts.mjs",
 );
-const { merge, mergeInteractions, recordContract, writeOrCheck } = await import(
-	script
-);
+const { merge, mergeInteractions, recordContract, run } = await import(script);
 
 const ID = "project-aexample0000000000000001";
 const ID_PATTERN = "^project-[a-z][a-z0-9]{23}$";
@@ -41,31 +39,10 @@ const PROJECT = {
 		created_at: { type: "string", format: "date-time" },
 		archived_at: nullable({ type: "string", format: "date-time" }),
 		grants: { type: "object", additionalProperties: { type: "string" } },
-		phase: {
-			anyOf: [
-				{ type: "string", enum: ["open", "closed"] },
-				{ type: "string", pattern: ID_PATTERN },
-			],
-		},
 		links: {
 			anyOf: [
 				{ type: "string" },
 				{ type: "array", items: { type: "string", pattern: ID_PATTERN } },
-			],
-		},
-		target: {
-			anyOf: [
-				{ type: "object", required: ["name"] },
-				{
-					type: "object",
-					properties: { id: { type: "string", pattern: ID_PATTERN } },
-				},
-			],
-		},
-		subject: {
-			anyOf: [
-				{ type: "string", pattern: "^user-[a-z][a-z0-9]{23}$" },
-				{ type: "string", pattern: ID_PATTERN },
 			],
 		},
 		parent: nullable({
@@ -221,10 +198,7 @@ const UPDATE = interaction(
 	{
 		...project,
 		owner_id: ID,
-		subject: ID,
-		phase: ID,
 		links: [ID],
-		target: { id: ID },
 		parent: { kind: "project", id: ID },
 	},
 	{ requestBody: { goals: "x" } },
@@ -295,7 +269,7 @@ test("a query becomes a list of values for each name", () => {
 		...LIST,
 		request: { ...LIST.request, query: "tag=b%20c&limit=1&tag=a" },
 	};
-	const found = only([...COMPLETE.slice(1), listed], DESCRIPTIONS[0] ?? "");
+	const found = only([...COMPLETE.slice(1), listed], DESCRIPTIONS[0]);
 	assert.deepEqual(found.request.query, { limit: ["1"], tag: ["b c", "a"] });
 });
 
@@ -305,31 +279,23 @@ test("ids, times and cursors match by shape, everything else exactly", () => {
 		matchers: [{ match: "regex", regex: value }],
 	});
 	// No rule for a slug, a null, an id without the pattern of an id, or a map.
-	assert.deepEqual(
-		only(COMPLETE, DESCRIPTIONS[0] ?? "").response.matchingRules,
-		{
-			body: {
-				"$.items[0].created_at": regex(DATE_TIME),
-				"$.items[0].id": regex(ID_PATTERN),
-				"$.next_cursor": { combine: "AND", matchers: [{ match: "type" }] },
-			},
+	assert.deepEqual(only(COMPLETE, DESCRIPTIONS[0]).response.matchingRules, {
+		body: {
+			"$.items[0].created_at": regex(DATE_TIME),
+			"$.items[0].id": regex(ID_PATTERN),
+			"$.next_cursor": { combine: "AND", matchers: [{ match: "type" }] },
 		},
-	);
+	});
 	assert.deepEqual(
-		Object.keys(
-			only(COMPLETE, "PATCH /api/projects/{project_id} -> 200").response
-				.matchingRules.body,
-		),
-		[
-			"$.created_at",
-			"$.id",
-			"$.links[0]",
-			"$.owner_id",
-			"$.parent.id",
-			"$.phase",
-			"$.subject",
-			"$.target.id",
-		],
+		only(COMPLETE, "PATCH /api/projects/{project_id} -> 200").response
+			.matchingRules.body,
+		{
+			"$.created_at": regex(DATE_TIME),
+			"$.id": regex(ID_PATTERN),
+			"$.links[0]": regex(ID_PATTERN),
+			"$.owner_id": regex(ID_PATTERN),
+			"$.parent.id": regex(ID_PATTERN),
+		},
 	);
 	const closed = structuredClone(LIST);
 	closed.response.body = {
@@ -337,10 +303,28 @@ test("ids, times and cursors match by shape, everything else exactly", () => {
 		next_cursor: null,
 	};
 	assert.equal(
-		only([...COMPLETE.slice(1), closed], DESCRIPTIONS[0] ?? "").response
+		only([...COMPLETE.slice(1), closed], DESCRIPTIONS[0]).response
 			.matchingRules,
 		undefined,
 	);
+});
+
+test("a value that two schemas describe is refused", () => {
+	const ambiguous = structuredClone(document);
+	Object.assign(ambiguous.components.schemas.Project.properties, {
+		slug: { anyOf: [{ type: "string" }, { type: "string", enum: ["a"] }] },
+	});
+	assert.throws(
+		() => mergeInteractions(COMPLETE, ambiguous),
+		/slug: more than one schema/,
+	);
+});
+
+test("an empty request body is left out", () => {
+	const empty = structuredClone(READ);
+	empty.request.body = "";
+	const found = only([LIST, empty, UPDATE, MISSING, INVALID], DESCRIPTIONS[1]);
+	assert.equal(Object.hasOwn(found.request, "body"), false);
 });
 
 test("only a primary 2xx, 404 or 422 of an implemented route is kept", () => {
@@ -444,15 +428,23 @@ test("the recordings of all test files become one file with sorted keys", () => 
 	assert.ok(text.indexOf('"archived_at"') < text.indexOf('"created_at"'));
 });
 
-test("record writes the contract, and check only compares it", () => {
+test("record writes the contract, and check only compares it", (t) => {
+	const error = t.mock.method(console, "error", () => {});
 	const file = path.join(fragmentDir, "new/pact.json");
-	assert.throws(() => writeOrCheck("check", "{}\n", file), /out of date/);
+	const first = () => "{}\n";
+	const second = () => "[]\n";
+	assert.equal(run("check", first, file), 1);
 	assert.equal(fs.existsSync(file), false);
 
-	writeOrCheck("record", "{}\n", file);
-	writeOrCheck("check", "{}\n", file);
-	assert.throws(() => writeOrCheck("check", "[]\n", file), /out of date/);
+	assert.equal(run("record", first, file), 0);
+	assert.equal(run("check", first, file), 0);
+	assert.equal(run("check", second, file), 1);
 	assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
+	for (const { arguments: args } of error.mock.calls) {
+		assert.match(String(args[0]), /out of date/);
+	}
+	assert.equal(run("verify", first, file), 2);
+	assert.equal(run(undefined, first, file), 2);
 });
 
 test("a failed test run gives no contract", () => {
@@ -463,20 +455,16 @@ test("a failed test run gives no contract", () => {
 	assert.throws(recording({ status: 0 }), /no recording of .*getHealth:200/);
 });
 
-test("the command fails when the tests fail or the mode is unknown", () => {
+test("the command fails when the tests fail", () => {
 	const bin = path.join(fragmentDir, "bin");
 	fs.mkdirSync(bin);
 	fs.writeFileSync(path.join(bin, "pnpm"), "#!/bin/sh\nexit 1\n", {
 		mode: 0o755,
 	});
-	const run = (...args: string[]) =>
-		spawnSync(process.execPath, [script, ...args], {
-			encoding: "utf8",
-			env: { ...process.env, PATH: bin },
-		});
-	const failed = run("check");
-	assert.equal(failed.status, 1);
-	assert.match(failed.stderr, /the tests failed/);
-	assert.equal(run("verify").status, 2);
-	assert.equal(run().status, 2);
+	const { status, stderr } = spawnSync(process.execPath, [script, "check"], {
+		encoding: "utf8",
+		env: { ...process.env, PATH: bin },
+	});
+	assert.equal(status, 1);
+	assert.match(stderr, /the tests failed/);
 });

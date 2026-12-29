@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import type { HttpHandler } from "msw";
 import type { operations } from "../contracts/api.d.ts";
@@ -18,6 +20,11 @@ import {
 	setScenario,
 } from "./scenario.ts";
 import { server } from "./server.ts";
+
+const DOCUMENT = path.resolve(
+	import.meta.dirname,
+	"../../../../libs/contracts/openapi/unified-api.openapi.json",
+);
 
 type JsonBody<Id extends OperationId> = operations[Id] extends {
 	requestBody: { content: { "application/json": infer Body } };
@@ -43,6 +50,23 @@ type ExampleRequests = {
 		readonly query?: Query<Id>;
 	};
 };
+
+interface Parameter {
+	readonly in: string;
+	readonly name: string;
+	readonly required?: boolean;
+}
+
+/** The names of the query parameters that the API requires for an operation. */
+function requiredQuery(operationId: OperationId): string[] {
+	const { method, path: template } = ROUTES[operationId];
+	const { paths } = JSON.parse(fs.readFileSync(DOCUMENT, "utf8"));
+	const parameters: Parameter[] =
+		paths[template][method.toLowerCase()].parameters ?? [];
+	return parameters
+		.filter((parameter) => parameter.in === "query" && parameter.required)
+		.map(({ name }) => name);
+}
 
 /** The query string of a request; a list becomes one entry for each item. */
 function queryString(query: object = {}): string {
@@ -138,6 +162,14 @@ export function testHandlers(
 			assert.equal(json !== undefined || form !== undefined, hasBody);
 		});
 
+		test(`${operationId} is requested with every query value it needs`, () => {
+			const needed = requiredQuery(operationId);
+			assert.deepEqual(
+				needed.filter((name) => !Object.hasOwn(query ?? {}, name)),
+				[],
+			);
+		});
+
 		test(`${operationId} answers with a success by default`, async () => {
 			const key = defaultScenario(operationId);
 			await assertAnswer(await send(), operationId, key);
@@ -146,10 +178,9 @@ export function testHandlers(
 		for (const key of scenarios) {
 			test(`${operationId} answers with the scenario ${key}`, async () => {
 				setScenario(operationId, key);
-				const unknown = Object.entries(EXAMPLE_IDS.unknown).filter(
-					([name]) => key === "404" && name === names.at(-1),
-				);
-				const path = examplePath(operationId, Object.fromEntries(unknown));
+				const last = key === "404" ? names.at(-1) : undefined;
+				const unknown = last ? { [last]: EXAMPLE_IDS.unknown[last] } : {};
+				const path = examplePath(operationId, unknown);
 				const label = key === "422" ? "422.body" : key;
 				const hasOwn = Object.hasOwn(EXAMPLES[operationId], label);
 				const body = key === "404" ? missing : undefined;

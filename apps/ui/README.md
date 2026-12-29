@@ -61,7 +61,7 @@ To add an operation, add `http.<method>("<path>", contractRoute("<operationId>")
 - `SUCCESS_WITHOUT_EXAMPLE`, if the success has no JSON body;
 - `EXAMPLE_IDS`, if the path has a new parameter, or if the example describes another id than the usual one.
 
-The test next to each file except `legacy.ts` calls `testHandlers`, which tests every scenario, the CSRF check and each path parameter of the handlers in it. An operation with a request body needs a valid one there. The types check its fields, but not patterns or lengths.
+The test next to each file except `legacy.ts` calls `testHandlers`, which tests every scenario, the CSRF check and each path parameter of the handlers in it. An operation with a request body or a required query needs a valid one there. The types check its fields, but not patterns or lengths. If a 404 is about something that the body names, such as the bundle of an import, add a second body as `missing` and give it an unknown id.
 
 ### Scenarios
 
@@ -75,12 +75,12 @@ Call `resetScenarios()` in `afterEach`. For a single request, for example from a
 
 The mocks keep no state. A `POST` does not change what a later `GET` returns, and an operation returns the same example for every id, filter and page.
 
-A mock checks two things itself, before it looks at the scenario:
+Every mock checks two things itself, before it looks at the scenario:
 
 - **CSRF:** a `POST`, `PUT`, `PATCH` or `DELETE` needs `X-Platform-CSRF: 1`, and its `Origin`, or else its `Referer`, must match the page. Otherwise the answer is the 403 `csrf_failed`. A browser adds both headers only after the service worker, so there the mock reads `request.referrer`, and a page with the referrer policy `no-referrer` gets the 403. In Node, `mockFetch` sends the headers. The handlers in `legacy.ts` check `X-Requested-With` instead, as the API does today.
 - **Path parameters:** a value that breaks its pattern gives the 422 of the operation. A slug in the form of an id passes, although the API refuses it, because the pattern does not show that rule.
 
-It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. If the operation has the example `422.body`, that is the answer, because its example `422` is about the path. The upload of a bundle needs a multipart form (else 415) with a file in the part `bundle` (else 422).
+It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. If the operation has the example `422.body`, that is the answer, because its example `422` is about the path. The mock of the bundle upload is the one exception: before it looks at the scenario, it also checks that the body is a multipart form (else 415) with a file in the part `bundle` (else 422).
 
 Expect two more differences from the API: it will check who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
 
@@ -89,7 +89,7 @@ Expect two more differences from the API: it will check who the caller is before
 `pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and for each of them:
 
 - the primary example of each 2xx status;
-- the 404; if the path has parameters, the last one is an unknown id;
+- the 404, with an unknown id as the last path parameter or in the body;
 - the 422 of an invalid first path parameter.
 
 Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape and everything else exactly. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
@@ -121,4 +121,4 @@ mise exec -- pnpm exec nx run ui:pact-record
   }
   ```
 
-  Await it in an effect of a client component. Each part is needed. Next.js also compiles such a component for the server, where `msw/browser` does not exist: that needs the dynamic import and the check of `window`. React runs an effect twice in development, and a second `start()` is an error. The check of `NODE_ENV` keeps the mocks out of the production bundle.
+  Await it in an effect of a client component. Each part is needed. Next.js also compiles such a component for the server, where `msw/browser` does not exist, so it needs the dynamic import and the check of `window`. React runs an effect twice in development, and a second `start()` is an error. The check of `NODE_ENV` keeps the mocks out of the production bundle.

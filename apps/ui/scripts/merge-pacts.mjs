@@ -91,26 +91,21 @@ function resolve(schema, document) {
 	return resolve(document.components.schemas[name], document);
 }
 
-/** Whether a schema is the branch of an `anyOf` or `oneOf` that describes a value. */
+/**
+ * Whether a branch of an `anyOf` or `oneOf` can describe a value. Two branches with
+ * objects are told apart by their constant properties.
+ */
 function describesValue(branch, value, document) {
 	const schema = resolve(branch, document);
 	const branches = schema.anyOf ?? schema.oneOf;
 	if (branches) {
 		return branches.some((item) => describesValue(item, value, document));
 	}
-	if ("const" in schema) return schema.const === value;
-	if (schema.enum) return schema.enum.includes(value);
-	if (typeof value === "string") {
-		return (
-			schema.type === "string" &&
-			(!schema.pattern || new RegExp(schema.pattern).test(value))
-		);
-	}
+	if (typeof value === "string") return schema.type === "string";
 	if (Array.isArray(value)) return schema.type === "array";
-	if (typeof value !== "object") return false;
 	return (
+		typeof value === "object" &&
 		schema.type === "object" &&
-		(schema.required ?? []).every((name) => Object.hasOwn(value, name)) &&
 		Object.entries(schema.properties ?? {}).every(
 			([name, property]) =>
 				!("const" in property) || property.const === value[name],
@@ -135,10 +130,15 @@ function matchingRules(schema, value, document, location = "$") {
 	);
 	const branches = anyOf ?? oneOf;
 	if (branches) {
-		const branch = branches.find((item) =>
+		const fitting = branches.filter((item) =>
 			describesValue(item, value, document),
 		);
-		return branch ? matchingRules(branch, value, document, location) : [];
+		if (fitting.length > 1) {
+			throw new Error(`${location}: more than one schema describes the value`);
+		}
+		return fitting.flatMap((item) =>
+			matchingRules(item, value, document, location),
+		);
 	}
 	if (typeof value === "string") {
 		if (format === "date-time")
@@ -166,7 +166,7 @@ const pick = (headers, names) =>
 /** `limit=1&tag=a&tag=b` as `{limit: ["1"], tag: ["a", "b"]}`. */
 function queryValues(query) {
 	const params = new URLSearchParams(query);
-	const names = [...new Set(params.keys())];
+	const names = [...params.keys()];
 	return names.length > 0
 		? Object.fromEntries(names.map((name) => [name, params.getAll(name)]))
 		: undefined;
@@ -309,28 +309,27 @@ export function recordContract(spawn = spawnSync) {
 	}
 }
 
-/** Write the contract to `file`, or throw when `file` does not hold it. */
-export function writeOrCheck(mode, contract, file = pactPath) {
-	if (mode === "record") {
-		mkdirSync(path.dirname(file), { recursive: true });
-		writeFileSync(file, contract);
-	} else if (!existsSync(file) || readFileSync(file, "utf8") !== contract) {
-		throw new Error(
-			"apps/ui/pacts is out of date: run `mise exec -- pnpm exec nx run ui:pact-record` and commit the result",
-		);
+/** Run the command and return its exit code. */
+export function run(mode, record = recordContract, file = pactPath) {
+	if (mode !== "record" && mode !== "check") {
+		console.error("usage: node scripts/merge-pacts.mjs record|check");
+		return 2;
+	}
+	try {
+		const contract = record();
+		if (mode === "record") {
+			mkdirSync(path.dirname(file), { recursive: true });
+			writeFileSync(file, contract);
+		} else if (!existsSync(file) || readFileSync(file, "utf8") !== contract) {
+			throw new Error(
+				"apps/ui/pacts is out of date: run `mise exec -- pnpm exec nx run ui:pact-record` and commit the result",
+			);
+		}
+		return 0;
+	} catch (error) {
+		console.error(error.message);
+		return 1;
 	}
 }
 
-if (import.meta.main) {
-	const mode = process.argv[2];
-	if (mode !== "record" && mode !== "check") {
-		console.error("usage: node scripts/merge-pacts.mjs record|check");
-		process.exit(2);
-	}
-	try {
-		writeOrCheck(mode, recordContract());
-	} catch (error) {
-		console.error(error.message);
-		process.exit(1);
-	}
-}
+if (import.meta.main) process.exitCode = run(process.argv[2]);

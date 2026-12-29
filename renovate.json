@@ -477,7 +477,7 @@
       "groupName": "api-mocks",
       "automerge": false,
       "prBodyNotes": [
-        "Before merging, run `mise exec -- pnpm --filter platform-ui exec msw init public --save` and `mise exec -- pnpm exec nx run ui:pact-record`, and commit the changes."
+        "Before merging, run `mise exec -- pnpm --filter platform-ui exec msw init public --save` and `mise exec -- pnpm exec nx run ui:pact-record`, and commit the changes. Update the version of the adapter in `docs/adr/007-contracts-first-api.md`."
       ]
     },
     {

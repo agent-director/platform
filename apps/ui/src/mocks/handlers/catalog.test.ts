@@ -24,7 +24,7 @@ testHandlers(import.meta.filename, catalogHandlers, {
 		missing: {
 			definition: {
 				...updated.definition,
-				slug: EXAMPLE_IDS.unknown.slug ?? "",
+				slug: EXAMPLE_IDS.unknown.slug,
 			},
 			deployment_credentials: updated.deployment_credentials,
 			expected_version: updated.version - 1,

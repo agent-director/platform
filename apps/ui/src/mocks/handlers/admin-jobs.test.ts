@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { examplePath, mockFetch, SCENARIO_KEY_HEADER } from "../scenario.ts";
+import {
+	examplePath,
+	mockFetch,
+	SCENARIO_HEADER,
+	SCENARIO_KEY_HEADER,
+} from "../scenario.ts";
 import { testHandlers } from "../testing.ts";
 import { adminJobHandlers } from "./admin-jobs.ts";
 
@@ -50,6 +55,22 @@ test("uploadImportBundle needs a form with a file in the part `bundle`", async (
 			response.headers.get(SCENARIO_KEY_HEADER),
 			`uploadImportBundle:${key}`,
 		);
+	}
+});
+
+test("an upload is checked after CSRF and before the scenario", async () => {
+	const cases = [
+		[{ "X-Platform-CSRF": "" }, "403"],
+		[{ [SCENARIO_HEADER]: "201" }, "415"],
+	] as const;
+	for (const [headers, key] of cases) {
+		const response = await mockFetch("/api/admin/import-bundles", {
+			method: "POST",
+			headers: { ...headers },
+			body: "age",
+		});
+		const label = response.headers.get(SCENARIO_KEY_HEADER);
+		assert.equal(label, `uploadImportBundle:${key}`);
 	}
 });
 
