@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 from contracts import (
@@ -16,6 +17,7 @@ from contracts import (
     ConfigUpdateResponse,
     HealthResponse,
 )
+from contracts.uids import CUID2_BODY_PATTERN
 from unified_api.main import create_app
 from unified_api.settings import Settings
 
@@ -338,6 +340,11 @@ def _msw_routes() -> list[tuple[str, str]]:
     return routes
 
 
+def test_the_merge_script_recognises_the_ids_of_the_contracts() -> None:
+    script = (REPO_ROOT / "apps/ui/scripts/merge-pacts.mjs").read_text(encoding="utf-8")
+    assert f'const ID_PATTERN_END = "-{CUID2_BODY_PATTERN}$";' in script
+
+
 def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
     mocked = _msw_routes()
     assert mocked, "no MSW handler found under apps/ui/src/mocks"
@@ -350,6 +357,14 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
     assert not unlisted, (
         f"MSW handlers in neither ROUTES nor LEGACY_UNMANIFESTED: {unlisted}"
     )
+    # A planned route needs a mock too: the web interface is built before the backend.
+    counts = Counter(mocked)
+    unmocked = [route for route in manifest if route not in counts]
+    assert not unmocked, (
+        f"add an MSW handler in apps/ui/src/mocks/handlers for: {unmocked}"
+    )
+    repeated = [route for route, count in counts.items() if count > 1]
+    assert not repeated, f"more than one MSW handler for: {repeated}"
 
     app = create_app(Settings(litellm_url="http://localhost:4000"))
     openapi = app.openapi()

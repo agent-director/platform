@@ -24,6 +24,20 @@
       "command": "mise exec -- pnpm --filter platform-ui run test",
       "inputs": ["default", "^default", "nodeWorkspace"]
     },
+    "pact-record": {
+      "command": "mise exec -- node apps/ui/scripts/merge-pacts.mjs record",
+      "cache": false
+    },
+    "pact-check": {
+      "command": "mise exec -- node apps/ui/scripts/merge-pacts.mjs check",
+      "cache": true,
+      "inputs": [
+        "default",
+        "^default",
+        "nodeWorkspace",
+        "{projectRoot}/pacts/**"
+      ]
+    },
     "build": {
       "command": "mise exec -- pnpm --filter platform-ui run build",
       "dependsOn": ["typecheck"],

@@ -1,19 +1,100 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
-import { server } from "./server.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import type { HttpHandler } from "msw";
+import { ROUTES } from "../contracts/routes.gen.ts";
+import { legacyHandlers } from "./handlers/legacy.ts";
+import { handlers } from "./handlers.ts";
+import { examplePath, mockFetch, scenariosOf } from "./scenario.ts";
+import { DOCUMENTED, startMockServer } from "./testing.ts";
 
-before(() => {
-	server.listen({ onUnhandledFrame: "error" });
+const uiRoot = path.resolve(import.meta.dirname, "../..");
+
+const legacy = new Set<unknown>(legacyHandlers);
+const contractHandlers = handlers.filter((handler) => !legacy.has(handler));
+
+startMockServer();
+
+test("every operation has one handler, and only legacy routes have another", () => {
+	const mocked = contractHandlers.map(
+		({ info }) => `${info.method} ${info.path}`,
+	);
+	const operations = Object.values(ROUTES).map(
+		({ method, mswPath }) => `${method} ${mswPath}`,
+	);
+	assert.deepEqual(mocked.sort(), operations.sort());
 });
 
-after(() => {
-	server.close();
+test("each file of contract handlers is tested as a whole", async () => {
+	const folder = path.join(import.meta.dirname, "handlers");
+	const tested: HttpHandler[] = [];
+	for (const file of fs.readdirSync(folder)) {
+		if (file.endsWith(".test.ts") || file === "legacy.ts") continue;
+		const source = fs.readFileSync(
+			path.join(folder, file.replace(".ts", ".test.ts")),
+			"utf8",
+		);
+		const exported: Record<string, HttpHandler[]> = await import(
+			path.join(folder, file)
+		);
+		for (const [name, group] of Object.entries(exported)) {
+			assert.match(
+				source,
+				new RegExp(
+					`^testHandlers\\(import\\.meta\\.filename, ${name}\\s*[,)]`,
+					"m",
+				),
+				file,
+			);
+			tested.push(...group);
+		}
+	}
+	const untested = new Set(contractHandlers);
+	for (const handler of tested) untested.delete(handler);
+	assert.deepEqual([...untested], []);
 });
 
-test("GET /health returns ok status", async () => {
-	const res = await fetch("http://localhost/health");
-	assert.equal(res.status, 200);
-	assert.deepEqual(await res.json(), { status: "ok" });
+// Not in admin-jobs.test.ts, because the recorder cannot read these requests.
+test("uploadImportBundle refuses a broken multipart form", async () => {
+	for (const [type, status] of [
+		["multipart/form-data", 400],
+		["Multipart/Form-Data", 400],
+		["multipart/form-data-x", 415],
+	] as const) {
+		const response = await mockFetch(examplePath("uploadImportBundle"), {
+			method: "POST",
+			headers: { "Content-Type": `${type}; boundary=x` },
+			body: "age",
+		});
+		assert.equal(response.status, status, type);
+	}
+});
+
+test("the scenarios cover every documented status", () => {
+	for (const [operationId, { responses }] of DOCUMENTED) {
+		const statuses = scenariosOf(operationId).map((key) => key.split(".")[0]);
+		assert.deepEqual(
+			[...new Set(statuses)].sort(),
+			Object.keys(responses).sort(),
+			operationId,
+		);
+	}
+});
+
+test("the browser worker belongs to the installed version of MSW", () => {
+	const msw = path.dirname(
+		fs.realpathSync(path.join(uiRoot, "node_modules/msw/package.json")),
+	);
+	const worker = fs.readFileSync(
+		path.join(uiRoot, "public/mockServiceWorker.js"),
+		"utf8",
+	);
+	assert.ok(
+		worker ===
+			fs.readFileSync(path.join(msw, "lib/mockServiceWorker.js"), "utf8"),
+		"run `mise exec -- pnpm --filter platform-ui exec msw init public --save`",
+	);
 });
 
 test("GET /api/config returns model_list and router_settings", async () => {
@@ -28,7 +109,10 @@ test("GET /api/config returns model_list and router_settings", async () => {
 });
 
 test("GET /api/config/models is rejected as unhandled", async () => {
-	await assert.rejects(fetch("http://localhost/api/config/models"));
+	await assert.rejects(
+		fetch("http://localhost/api/config/models"),
+		({ cause }: Error) => /onUnhandledFrame/.test(String(cause)),
+	);
 });
 
 test("POST /api/config enforces X-Requested-With CSRF header and creates PR", async () => {
@@ -141,6 +225,20 @@ test("POST /api/config does not validate YAML syntax", async () => {
 	const config_yaml = "model_list: []\nfoo: [unclosed list";
 	const res = await postConfig(JSON.stringify({ config_yaml }));
 	assert.equal(res.status, 200);
+});
+
+test("POST /v1/chat/completions requires X-Requested-With header", async () => {
+	const res = await fetch("http://localhost/v1/chat/completions", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			messages: [{ role: "user", content: "hello" }],
+			stream: false,
+		}),
+	});
+	assert.equal(res.status, 403);
+	const body = (await res.json()) as { detail: string };
+	assert.match(body.detail, /CSRF/);
 });
 
 test("POST /v1/chat/completions supports SSE stream and JSON completion", async () => {

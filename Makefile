@@ -6,7 +6,7 @@ MISE := mise
 RUN := $(MISE) exec --
 NX := $(RUN) pnpm exec nx
 NX_PARALLEL ?= 3
-NX_CI_TARGETS := lint,format-check,typecheck,test,build
+NX_CI_TARGETS := lint,format-check,typecheck,test,build,pact-check
 NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,db,repo-tests
 # Prek hooks whose checks are owned by cached Nx targets; `lint-residual` skips them in CI.
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).

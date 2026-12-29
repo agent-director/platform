@@ -127,8 +127,8 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
     fields: list[str] = []
     if route.path_params is not None:
         fields = published_names(route.path_params)
-    if set(placeholders) != set(fields):
-        found.append("path placeholders must equal the path_params fields")
+    if placeholders != fields:
+        found.append("path placeholders must be the path_params fields in order")
 
     if route.auth == "human" and not route.permissions:
         found.append("a human route names a permission")
@@ -368,20 +368,30 @@ BROKEN_ROUTES = [
             responses={200: ItemOut, **errors(404, 422)},
         ),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="placeholder-not-a-field",
     ),
     pytest.param(
         make_route(path="/items/{item_id}", responses={200: ItemOut, **errors(404)}),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="placeholder-without-path-params",
     ),
     pytest.param(
         make_route(path_params=ItemPath, responses={200: ItemOut, **errors(404, 422)}),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="path-params-without-placeholder",
+    ),
+    pytest.param(
+        make_route(
+            path="/items/{b}/parts/{a}",
+            path_params=create_model("PartPath", a=(UUID, ...), b=(UUID, ...)),
+            responses={200: ItemOut, **errors(404, 422)},
+        ),
+        [],
+        "path placeholders must be the path_params fields in order",
+        id="path-params-in-another-order",
     ),
     pytest.param(
         make_route(auth="human", responses={200: ItemOut, **errors(401, 403, 429)}),
@@ -439,7 +449,7 @@ def test_a_path_field_is_matched_by_its_alias() -> None:
     responses = {200: ItemOut, **errors(404, 422)}
     assert violations(
         make_route(path="/items/{item_id}", path_params=model, responses=responses)
-    ) == ["path placeholders must equal the path_params fields"]
+    ) == ["path placeholders must be the path_params fields in order"]
     assert not violations(
         make_route(path="/items/{itemId}", path_params=model, responses=responses)
     )
