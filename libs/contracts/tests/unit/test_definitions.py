@@ -524,6 +524,34 @@ def test_exemption_does_not_cover_a_plain_mapping_named_inputs() -> None:
         Holder.model_validate({"inputs": {"api_key": "v"}})
 
 
+class _SchemaHolder(GuardedModel):
+    __free_key_fields__ = frozenset({"spec"})
+
+    spec: dict[str, Any]
+    other: dict[str, Any] | None = None
+
+
+class _SchemaHolders(GuardedModel):
+    holders: list[_SchemaHolder]
+    spec: dict[str, Any] | None = None
+
+
+def test_a_model_can_name_a_field_with_free_keys() -> None:
+    holder = {"spec": _inputs_with_token_property()}
+    assert _SchemaHolder.model_validate(holder)
+    assert _SchemaHolders.model_validate({"holders": [holder]})
+
+
+def test_free_keys_are_free_only_below_the_named_field() -> None:
+    free = _inputs_with_token_property()
+    with pytest.raises(ValidationError, match="secret-like key at other"):
+        _SchemaHolder.model_validate({"spec": {}, "other": free})
+    with pytest.raises(ValidationError, match="secret-like key at spec"):
+        _SchemaHolders.model_validate({"holders": [], "spec": free})
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        _SchemaHolder.model_validate({"spec": {"token": "https://u:p@h"}})
+
+
 def test_values_inside_contract_inputs_are_still_screened() -> None:
     userinfo = "https://u:p@h"
     with pytest.raises(ValidationError, match="URL userinfo is not allowed"):

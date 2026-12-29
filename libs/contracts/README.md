@@ -108,7 +108,7 @@ Every `DefinitionModel`, authored or not, also rejects any string value that loo
 
 Free-form JSON values (`extra_body`, `parameter_overrides` and a block's `contract.inputs` and `contract.outputs`) must hold finite numbers: NaN and infinity cannot be stored as JSON.
 
-Property names inside a block's `contract.inputs` and `contract.outputs` are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers.
+Property names inside a block's `contract.inputs` and `contract.outputs`, and inside the schemas of a `DiscoveredTool`, are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers, and those of a tool also have the limits [below](#what-is-kept-of-a-tool). A model lists fields with free property names in `__free_key_fields__`.
 
 Limits of the guard:
 
@@ -172,6 +172,76 @@ The validator resolves only the integration. It must be defined in the tree or d
 A `stdio` transport may set `image`, the container image that holds its `command`, as a registry host and path without a port, tag or digest. The name is lowercase, and the host holds a dot, so `localhost/tool` and `library/nginx` are refused. An `http` transport does not set it. A dump leaves an unset `image` out. A definition is committed before its image is built, so a digest cannot be written in it. The name alone pins no version. The image is a claim, not proof of what the image holds: the grammar does not limit which registry it names, and accepts an IPv4 address as the host, so a consumer compares the name exactly with the publishers it trusts before it pulls anything.
 
 `contracts.definitions.TOOL_REF_PATTERN` and `IMAGE_REPOSITORY_PATTERN` are anchored with `^` and `$`. A Python caller uses `re.fullmatch`, because `$` also matches before a final newline.
+
+## Tool versions
+
+Every tool of a toolkit's MCP server has a version of its own, `MAJOR.MINOR.PATCH`, which starts at `1.0.0` or higher. A tool reference names the major version, so an agent keeps working until a change that could break it.
+
+`contracts.compare(old, new)` classifies a change, and `contracts.check_version(baseline, tool)` raises `ValueError` when the version is too low:
+
+| What changed | `Change` | Smallest allowed version after 1.2.3 |
+|--------------|----------|--------------------------------------|
+| Nothing | `identical` | 1.2.3 |
+| Only the title, the description, the annotations or descriptive keywords in a schema (`title`, `description`, `examples`, `$comment`) | `text` | 1.2.4 |
+| The input schema has new optional top-level properties, with or without `text` changes | `compatible` | 1.3.0 |
+| Anything else, including every other change to the output schema | `breaking` | 2.0.0 |
+
+After an earlier release, a higher version than needed is always accepted. Versions that pass from release to release also pass when releases are skipped.
+
+`contracts.version_problems(tools, earlier, beside)` compares the tools of one release with the other releases of the toolkit and returns one line for each version that does not fit. History decides how a release counts, not its number:
+
+- `earlier` are the releases in the history of the commit. A tool needs a version that is allowed after each of them. A tag counts even if its own check failed, because Git cannot tell whether something was published for it.
+- `beside` are releases that are neither in the history nor built on the commit, such as those of other branches. One of the two orders has to be allowed. A fix such as 1.0.1 passes beside 2.0.0, and 2.0.0 still passes when its check is repeated afterwards.
+
+A line names a release that is in the way, and the smallest version that fits both groups. A higher one can clash with another release of `beside`; the check of the next release tag says so.
+
+`contracts.later_problems(tools, later)` is for releases that are built on the commit. Their tools need a version that is allowed after the ones of this commit, as in their own check, which has this commit in its history. A higher version here cannot help, so a line names none. If a change was made and taken back together with its version, only one of the two commits can be released. After the first one, the other needs a new commit with a higher version.
+
+The verdict on two releases is therefore the same whichever of them is checked. Only a release that gives no more than a note, as described below, is an exception.
+
+`compatible` is proven, never guessed. A new property is `breaking` when it is required, when the old schema does not say `additionalProperties: false` (a caller may already send that name and mean something else), when the old schema has `patternProperties` or a `$ref` at its top level, or when the new property holds a reference or an anchor, as one with a recursive type does. When either schema refers to anything but one of its own `$defs` or `definitions`, every change is `breaking`.
+
+**The rules see only what a server says about a tool.** A tool that behaves differently behind the same description and schema counts as `identical`. A tool that is removed or renamed is not reported either, although every agent that names it stops working.
+
+### What is kept of a tool
+
+`contracts.tools_from_mcp(raw)` reads the list that a server returns into `DiscoveredTool` models. It also returns, for each tool, the known fields that are not kept, such as `icons`. It reports every refused tool at once, one line each, in a `ToolListError`. The lines can hold names from the list: escape them before printing. It refuses:
+
+- a tool without a version, which FastMCP writes to `_meta.fastmcp.version`, and a server that keeps an older version of a tool behind the listed one. The second rule catches honest mistakes only, because a server can leave the older version out;
+- a name that is not 1 to 128 letters, digits, `_`, `.` or `-`, which MCP only recommends, and a repeated name;
+- an unknown field, a value shaped like a credential and more than 256 tools;
+- a title over 256 characters, a description over 16,384 characters, and a schema or annotations over 65,536 bytes in canonical form or 48 levels deep.
+
+`contracts.fingerprint(tool)` is the SHA-256 of all fields except the version, in the form that `contracts.canonical_json` writes: sorted keys, no spaces, and whole numbers without a fraction. The form is the same after the value was stored as PostgreSQL `jsonb`. `contracts.has_hidden_characters(tool)` finds characters that a reader cannot see. Annotations such as `readOnlyHint` are claims of the server and decide nothing.
+
+`contracts.discover.list_tools(launch, timeout=...)` starts a server and asks it for its tools. It limits the time and the size of the output, and never repeats the server's text in an error. The time limit does not interrupt `launch` or its cleanup, so commands in them need a limit of their own. It ends the server's process group and runs the cleanup of `launch` however the call ends, Ctrl-C included. A container that the command starts is not in that group, so the cleanup has to remove it. A process that leaves the group on purpose can survive, and so does everything when a signal ends Python itself: a program that calls it turns SIGTERM and SIGHUP into an exception, as the command below does.
+
+`contracts.ToolkitLock` is the record of one checked release: repository, tag, commit, and for each integration its definition, image digest, tools, scan time and publisher. It holds no fingerprints, so that a file cannot claim one. `contracts.same_content` compares two records of an integration and leaves out times and publisher.
+
+### The `tool_list` command
+
+```sh
+python -P -m contracts.tool_list write FILE -- COMMAND...
+python -P -m contracts.tool_list check FILE [--baseline OLD]... [--beside OTHER]... [--later NEW]... [--later-note NEW]... -- COMMAND...
+```
+
+`COMMAND` starts the server over stdio, without a shell and with the environment of the caller, so run it only for a server you trust to run on this machine. `write` stores the list in `FILE`. Characters that a reader cannot see are written as escapes, so a review of the file shows them. `check` compares the server with `FILE`, and with the lists of other releases by the rules above: `--baseline` for each one in the history, `--later` for each one built on the commit and `--beside` for each other one, in any order. `--later-note` compares like `--later`, but if the release does not fit or its list cannot be read, a note says so and the check passes. A tool that was removed and comes back is held to its last version. The command exits 0 when all is well, 1 with one line for each problem, 2 for a usage error, and 128 plus the number of a signal that ends it. Repositories made from the toolkit template run it through `make snapshot-tools` and `make check-tools`.
+
+A toolkit can switch its CI off or change it, so a passed check there proves nothing to others. `contracts.tool_list.conformance_problems` is the whole check as a function of the lists alone. With the tools of an image and the Git history of the repository, anyone can repeat it. Read each file with `contracts.read_tool_list`, which refuses what the command refuses, such as a repeated name or a repeated key. Choose the releases as `make check-tools` does:
+
+- A release is a tag `vMAJOR.MINOR.PATCH` whose commit holds `tools.json`. Other tags do not count. If the checked commit has several release tags, its number is the highest one. Each tag of another commit is a release of its own.
+- `earlier` is every release in the history of the checked commit, its own tags included.
+- `later` is every release with a lower number that is built on the commit, and `beside` every release that is neither in the history nor built on it. Both are empty for a commit without a release tag.
+- A release with a higher number that is built on the commit does not count, because it normally came afterwards, and a mistake in it must not count against this one. `make check-tools` compares with it for a note only.
+
+Git does not say when a tag was made or what was published for it. A check that passed can therefore fail when it is repeated, if the commit itself got its first release tag or a higher one, or if one of these was tagged in between: a release of another branch that clashes with this one, an old commit in its history, or a release with a lower number that is built on it. A tag for which nothing was published can be deleted.
+
+A caller that keeps a record of the releases it accepted can do better:
+
+- It checks a new release against the tags, as above, and against every accepted release, also when its tag is gone or names another commit now. The recorded commit decides the group. Fetch it by its id first: a commit that cannot be found belongs in `beside`.
+- An accepted release that is built on the commit belongs in `later`, whatever its number.
+- A tag that was refused and for which nothing was published can be left out.
+- To repeat the check of an accepted release, it compares with the other accepted releases alone, in all three groups, also when the release has no tag any more. Tags that were added or moved since then do not change the answer.
 
 ## Untrusted definitions
 
@@ -276,7 +346,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 ### Writing models
 
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
-- An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
+- An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough`, `EndpointUrlStr`, `ToolRef` and `ImageRepository`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
 - A model used as both a request and a response must have the same schema in both modes and must not refer to itself, directly or through another model. Pydantic otherwise names it `Model-Input` and `Model-Output`, which raises `ContractError`. A `Decimal` field also differs between the modes.
 - A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. A list that is short by nature, such as the identities of one user, has only `items` and takes no `PageQuery`. The assembler marks every property named `next_cursor` with `x-cursor: true`, gives it a description, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.

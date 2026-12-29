@@ -11,8 +11,10 @@
 # What it does, in order:
 #   1  snapshot the platform virtual environment
 #   2  render the template into a scratch directory
-#   3  lock, record a history, test and validate the rendered repository, scan its
-#      committed tree for secrets and check what it would commit
+#   3  lock, record a history, list the tools, test and validate the rendered
+#      repository, scan its committed tree for secrets and check what it would commit;
+#      then follow the README's first run in a second render and check the tool
+#      versions over several releases of it
 #   4  check that the negative definitions are rejected by the JSON Schemas
 #   5  check that hostile answers are refused, and that include_examples=false
 #      renders no definitions
@@ -360,8 +362,8 @@ has_fixed "$DUMMY/tests/nexus/histories/example.json" "toolkit-history-recorder"
     || die "the recorded history does not carry the fixed identity"
 
 # A local contracts path makes the Makefile bypass uv's cache.
-run validate dummy_make validate-definitions \
-    CONTRACTS_SPEC="$CONTRACTS_LOCAL" SCHEMA_BASE="file://$SCHEMAS_LOCAL"
+LOCAL_CONTRACTS=(CONTRACTS_SPEC="$CONTRACTS_LOCAL" SCHEMA_BASE="file://$SCHEMAS_LOCAL")
+run validate dummy_make validate-definitions "${LOCAL_CONTRACTS[@]}"
 expect_definitions_valid
 note "contracts.validate and the JSON Schemas accept every sample"
 
@@ -373,6 +375,23 @@ if [ "$REMOTE" -eq 1 ]; then
     expect_definitions_valid
     note "the default validator and schema URLs work at the platform's HEAD"
 fi
+
+# There is no commit yet, so there is no earlier release to compare with.
+run snapshot-tools dummy_make snapshot-tools "${LOCAL_CONTRACTS[@]}"
+has_regex "$DUMMY/tools.json" '^    "name": "echo",$' && has_regex "$DUMMY/tools.json" '^    "version": "1\.0\.0"$' \
+    || die "make snapshot-tools did not write echo 1.0.0 to tools.json"
+run check-tools dummy_make check-tools "${LOCAL_CONTRACTS[@]}"
+note "make snapshot-tools lists the sample tool, and make check-tools accepts it before the first commit"
+
+for goal in validate-definitions snapshot-tools check-tools; do
+    capture "$goal-no-ref" dummy_make "$goal" CONTRACTS_REF=
+    [ "$CAPTURE_RC" -ne 0 ] && has_fixed "$CAPTURE_LOG" "CONTRACTS_REF is empty and CONTRACTS_SPEC is not set" \
+        || die "make $goal should ask for a platform commit without CONTRACTS_REF; see $CAPTURE_LOG"
+    capture "$goal-bad-ref" dummy_make "$goal" CONTRACTS_REF="-x;y"
+    [ "$CAPTURE_RC" -ne 0 ] && has_fixed "$CAPTURE_LOG" "CONTRACTS_REF is not a valid git ref" \
+        || die "make $goal should refuse a malformed CONTRACTS_REF; see $CAPTURE_LOG"
+done
+note "every target that uses the platform contracts checks CONTRACTS_REF"
 
 run tools dummy_make tools
 [ -x "$DUMMY/.cache/bin/betterleaks" ] || die "make tools did not install betterleaks"
@@ -462,6 +481,213 @@ for goals in publish "scan-local publish" "build-image publish"; do
     esac
 done
 note "make publish refuses VERSION=dev, and builds, scans and pushes in that order"
+
+# A second render follows the "First run" block of its own README, without the remote,
+# and must then pass `make check`, which is what CI runs.
+TOOLS="$E2E/tools"
+SERVER_PY="$TOOLS/src/$MODULE/mcp/server.py"
+run render-tools uvx "$COPIER" copy --defaults --vcs-ref HEAD "${ANSWERS[@]}" "$ROOT" "$TOOLS"
+tools_make() {
+    scratch "$TOOLS" env -u UV_NO_CONFIG -u VIRTUAL_ENV "UV_PROJECT_ENVIRONMENT=$TOOLS/.venv" UV_PYTHON=3.14 \
+        make "$@" "${LOCAL_CONTRACTS[@]}"
+}
+awk '/^## / { part = ($0 == "## First run"); next }
+    part && /^```/ { if (open) exit; open = 1; next }
+    part && open' "$TOOLS/README.md" > "$E2E/first-run.txt"
+first_run_makes=0
+while IFS= read -r line; do
+    case "$line" in
+        "git remote "* | "git push "*) ;;
+        "git "*) run first-run-git scratch "$TOOLS" bash -c "$line" ;;
+        "make "*)
+            read -r -a words <<< "$line"
+            run first-run-make tools_make "${words[@]:1}"
+            first_run_makes=$((first_run_makes + 1))
+            ;;
+        *) die "the README's first run holds a command this script does not know: $line" ;;
+    esac
+done < "$E2E/first-run.txt"
+[ "$first_run_makes" -gt 0 ] || die "found no make command in the README's first run"
+[ -z "$(scratch "$TOOLS" git status --porcelain)" ] || die "the README's first run left uncommitted files"
+run first-run-check tools_make check
+has_fixed "$CAPTURE_LOG" "1 tool(s) valid" || die "make check did not check the tools; see $CAPTURE_LOG"
+note "the README's first run leaves a repository that passes make check"
+
+tools_commit() {
+    scratch "$TOOLS" git add -A
+    scratch "$TOOLS" git commit -q --allow-empty -m "$1"
+}
+# expect_tools_refused NAME TEXT: check-tools must fail and say TEXT.
+expect_tools_refused() {
+    capture "check-tools-$1" tools_make check-tools
+    [ "$CAPTURE_RC" -ne 0 ] || die "check-tools accepted: $1"
+    has_fixed "$CAPTURE_LOG" "$2" || die "check-tools refused '$1' without saying '$2'; see $CAPTURE_LOG"
+    note "refused: $1"
+}
+# snapshot_and_commit NAME: what a developer does after a change to a tool.
+snapshot_and_commit() {
+    run "snapshot-$1" tools_make snapshot-tools
+    tools_commit "$1"
+}
+
+mv "$TOOLS/tools.json" "$E2E/tools-saved.json"
+expect_tools_refused missing-file "run 'make snapshot-tools' first"
+# A release from before the toolkit had a tool list. It is skipped below.
+tools_commit "without a tool list"
+scratch "$TOOLS" git tag v0.9.0
+mv "$E2E/tools-saved.json" "$TOOLS/tools.json"
+tools_commit "with a tool list"
+cp "$SERVER_PY" "$E2E/server-first.py"
+scratch "$TOOLS" git tag -a -m "First release" v1.0.0
+
+edit_file "$SERVER_PY" 's/^def echo(text: str)/def echo(text: str, times: int)/'
+tools_commit "new required input"
+expect_tools_refused stale-file "tools.json"
+expect_tools_refused required-input-without-bump "must be 2.0.0 or higher"
+snapshot_and_commit required-input
+expect_tools_refused required-input-without-bump "must be 2.0.0 or higher"
+edit_file "$SERVER_PY" 's/version="1.0.0"/version="2.0.0"/'
+snapshot_and_commit required-input-bumped
+run check-tools-major tools_make check-tools
+
+# The major version above was never tagged, so 1.0.0 is still the last release.
+cp "$E2E/server-first.py" "$SERVER_PY"
+edit_file "$SERVER_PY" 's/^def echo(text: str)/def echo(text: str, times: int = 1)/'
+snapshot_and_commit optional-input
+expect_tools_refused optional-input-without-bump "must be 1.1.0 or higher"
+
+cp "$E2E/server-first.py" "$SERVER_PY"
+edit_file "$SERVER_PY" 's/"""Return the text unchanged."""/"""Return the same text."""/'
+snapshot_and_commit description
+expect_tools_refused description-without-bump "must be 1.0.1 or higher"
+# The commit is compared with its own tag too. That must not hide that the version is
+# too low after v1.0.0.
+scratch "$TOOLS" git tag v1.0.1
+expect_tools_refused low-version-on-its-own-tag "must be 1.0.1 or higher"
+# That tag stays. The refused change must not pass on the next commit because of it.
+tools_commit "after a refused release"
+expect_tools_refused refused-change-after-its-tag "must be 1.0.1 or higher"
+edit_file "$SERVER_PY" 's/version="1.0.0"/version="1.0.1"/'
+snapshot_and_commit description-bumped
+run check-tools-patch tools_make check-tools
+
+# Another branch releases echo 1.0.1 with another content. A commit without a tag
+# ignores it, but only one of the two contents can be released.
+scratch "$TOOLS" git switch -q -c maintenance v1.0.0
+edit_file "$SERVER_PY" 's/"""Return the text unchanged."""/"""Return the given text."""/; s/version="1.0.0"/version="1.0.1"/'
+snapshot_and_commit maintenance
+scratch "$TOOLS" git tag v1.0.2
+scratch "$TOOLS" git switch -q main
+run check-tools-other-branch tools_make check-tools
+scratch "$TOOLS" git tag v1.1.0
+expect_tools_refused low-version-beside-another-branch "must be 1.0.2 or higher"
+scratch "$TOOLS" git switch -q maintenance
+expect_tools_refused version-with-two-contents "must be 1.0.2 or higher"
+edit_file "$SERVER_PY" 's/version="1.0.1"/version="1.0.2"/'
+snapshot_and_commit maintenance-bumped
+scratch "$TOOLS" git tag -f v1.0.2 > /dev/null
+# expect_compared NAME COUNT: check-tools must pass and compare with COUNT releases.
+expect_compared() {
+    run "check-tools-$1" tools_make check-tools
+    has_fixed "$CAPTURE_LOG" "compared with $2 release(s)" || die "check-tools should compare with $2 releases: $1; see $CAPTURE_LOG"
+}
+# v1.0.0 and its own tag, v1.0.2, are in its history. v1.0.1 and v1.1.0 are beside it.
+expect_compared maintenance 4
+# The releases built on the first one do not count against it, also not the refused one.
+scratch "$TOOLS" git switch -q --detach v1.0.0
+# A tag of another form is no release and does not change the commit's number.
+scratch "$TOOLS" git tag v9.0.0-rc.1
+expect_compared first-release-again 1
+has_fixed "$CAPTURE_LOG" "note: releases that are built on this commit do not fit." \
+    || die "check-tools should name the later release that does not fit; see $CAPTURE_LOG"
+# Unless this older commit gets a higher number than they have.
+scratch "$TOOLS" git tag v2.0.0
+scratch "$TOOLS" git tag v0-v2.0.0 v1.1.0
+expect_tools_refused older-commit-under-a-higher-number \
+    "v1.0.1 is built on this commit, but its version 1.0.0 is not allowed after 1.0.0"
+# Without the refused one, all of them are allowed after it.
+REFUSED="$(scratch "$TOOLS" git rev-parse "v1.0.1^{commit}")"
+scratch "$TOOLS" git tag -d v1.0.1 > /dev/null
+expect_compared older-commit-that-fits-the-releases-built-on-it 4
+scratch "$TOOLS" git tag v1.0.1 "$REFUSED"
+scratch "$TOOLS" git tag -d v2.0.0 > /dev/null
+# The fix on the other branch does not count against the release on this one either.
+# v0-v2.0.0 is on this commit too, but it is no release.
+scratch "$TOOLS" git switch -q main
+expect_compared release-again-after-a-fix-elsewhere 4
+scratch "$TOOLS" git tag -d v0-v2.0.0 > /dev/null
+# Tags are sorted by number: v10.0.0 is later than v9.0.0, and v9.5.0 lies between them.
+scratch "$TOOLS" git tag v9.0.0
+tools_commit "built on the release"
+scratch "$TOOLS" git tag v10.0.0
+# A list that cannot be read in a later release does not make this one fail.
+printf '{' > "$TOOLS/tools.json"
+tools_commit "broken list"
+scratch "$TOOLS" git tag v11.0.0
+scratch "$TOOLS" git switch -q --detach
+rm "$TOOLS/tools.json"
+mkdir "$TOOLS/tools.json"
+touch "$TOOLS/tools.json/file"
+tools_commit "a directory in place of the list"
+scratch "$TOOLS" git tag v12.0.0
+scratch "$TOOLS" git switch -q --detach v9.0.0
+expect_compared below-ten 5
+for later in v11.0.0 v12.0.0; do
+    has_fixed "$CAPTURE_LOG" "$later.json: not valid JSON" || die "check-tools should name the later list that it cannot read, $later; see $CAPTURE_LOG"
+done
+scratch "$TOOLS" git tag -f v9.5.0 v10.0.0 > /dev/null
+scratch "$TOOLS" git tag -f v10.0.0 > /dev/null
+expect_compared several-tags-on-one-commit 7
+scratch "$TOOLS" git switch -q main
+scratch "$TOOLS" git tag -d v9.0.0 v9.5.0 v10.0.0 v11.0.0 v12.0.0 > /dev/null
+scratch "$TOOLS" git switch -q --detach v1.1.0
+# On a commit with a release tag, a change that is not committed comes after that release.
+cp "$SERVER_PY" "$E2E/server-tagged.py"
+edit_file "$SERVER_PY" 's/^def echo(text: str)/def echo(text: str, times: int)/'
+run snapshot-uncommitted tools_make snapshot-tools
+expect_tools_refused uncommitted-change-after-a-release "must be 2.0.0 or higher"
+cp "$E2E/server-tagged.py" "$SERVER_PY"
+run snapshot-restored tools_make snapshot-tools
+[ -z "$(scratch "$TOOLS" git status --porcelain)" ] || die "the restored tool list differs from the committed one"
+scratch "$TOOLS" git switch -q main
+
+edit_file "$SERVER_PY" 's/^def echo(/def repeat(/'
+snapshot_and_commit tool-removed
+run check-tools-removed tools_make check-tools
+scratch "$TOOLS" git tag v1.2.0
+cp "$E2E/server-first.py" "$SERVER_PY"
+snapshot_and_commit tool-returns
+# v1.0.1 holds echo 1.0.0 with another content, which would refuse this one by any rule.
+# Without that tag, only the rule for releases in the history does.
+scratch "$TOOLS" git tag -d v1.0.1 > /dev/null
+expect_tools_refused returning-tool-below-its-last-version "must be 1.0.2 or higher"
+
+# A change that was taken back with its version. The release built on it would fail its
+# own check if this commit were released too.
+scratch "$TOOLS" git switch -q -c taken-back v1.0.0
+edit_file "$SERVER_PY" 's/"""Return the text unchanged."""/"""Return it."""/; s/version="1.0.0"/version="1.0.3"/'
+snapshot_and_commit tried
+cp "$E2E/server-first.py" "$SERVER_PY"
+snapshot_and_commit taken-back
+scratch "$TOOLS" git tag v3.0.0
+run check-tools-taken-back tools_make check-tools
+scratch "$TOOLS" git switch -q --detach HEAD~1
+scratch "$TOOLS" git tag v1.0.5
+expect_compared old-commit-tagged-late 5
+MISFIT="v3.0.0 is built on this commit, but its version 1.0.0 is not allowed after 1.0.3"
+has_fixed "$CAPTURE_LOG" "$MISFIT" || die "check-tools should name the release that the late tag breaks; see $CAPTURE_LOG"
+scratch "$TOOLS" git tag v4.0.0
+expect_tools_refused old-commit-under-a-higher-number "$MISFIT"
+scratch "$TOOLS" git tag -d v1.0.5 v3.0.0 v4.0.0 > /dev/null
+scratch "$TOOLS" git switch -q main
+
+SHALLOW="$E2E/tools-shallow"
+mkdir -p "$SHALLOW"
+scratch "$SHALLOW" git clone -q --depth 1 "file://$TOOLS" .
+capture check-tools-shallow scratch "$SHALLOW" make check-tools "${LOCAL_CONTRACTS[@]}"
+[ "$CAPTURE_RC" -ne 0 ] && has_fixed "$CAPTURE_LOG" "git fetch --unshallow --tags" \
+    || die "check-tools must refuse a shallow clone, which has no earlier releases; see $CAPTURE_LOG"
+note "tool versions fit every release in the history and those of other branches"
 
 # ---------------------------------------------------------------- 4 negatives
 
@@ -558,25 +784,28 @@ single_artifact_checks() {
     local repo="$1" name kinds="$2"
     shift 2
     name="$(basename "$repo")"
-    run "$name-lock-test" in_repo "$repo" make "$@" test
+    run "$name-prepare" in_repo "$repo" make "$@" "${LOCAL_CONTRACTS[@]}"
+    run "$name-check" in_repo "$repo" make check "${LOCAL_CONTRACTS[@]}"
     has_regex "$CAPTURE_LOG" '[1-9][0-9]* passed' || die "$name: the tests did not report a passing test; see $CAPTURE_LOG"
-    run "$name-validate" in_repo "$repo" make validate-definitions \
-        CONTRACTS_SPEC="$CONTRACTS_LOCAL" SCHEMA_BASE="file://$SCHEMAS_LOCAL"
     expect_definitions_valid "$kinds"
     # An update needs a clean repository.
     scratch "$repo" git add -A
     scratch "$repo" git commit -q -m "Lock and record"
 }
 single_artifact_checks "$ONLY_NEXUS" 6 lock record-history
-single_artifact_checks "$ONLY_MCP" 7 lock
-note "the one-artifact renders lack the other side, lock, test and validate"
+single_artifact_checks "$ONLY_MCP" 7 lock snapshot-tools
+# Without an MCP server neither the targets nor their help or documentation exist.
+if search E '(snapshot|check)-tools' "$ONLY_NEXUS/Makefile" "$ONLY_NEXUS/README.md"; then
+    die "the Nexus-only render mentions the targets for the MCP server's tools"
+fi
+note "the one-artifact renders lack the other side, lock and pass make check"
 
 # Switching an artifact off in a repository that has both: `copier update` with the new
 # answer removes what the template owns, the user deletes the rest as the README says,
-# and the repository must then lock, test and validate like a one-artifact render.
+# and the repository must then lock and pass `make check` like a one-artifact render.
 SWITCH="$E2E/upd-switch"
 render_old "$SWITCH"
-run switch-lock-test in_repo "$SWITCH" make lock record-history test
+run switch-lock-test in_repo "$SWITCH" make lock record-history snapshot-tools test "${LOCAL_CONTRACTS[@]}"
 scratch "$SWITCH" git add -A
 scratch "$SWITCH" git commit -q -m "chore: lock and record"
 has_fixed "$SWITCH/uv.lock" 'name = "fastmcp"' || die "switch: the full render does not lock fastmcp, so the check below proves nothing"
@@ -585,10 +814,10 @@ has_fixed "$SWITCH/.copier-answers.yml" "include_mcp: false" || die "switch: the
 expect_absent "$SWITCH" switch-template-owned images/mcp
 [ -d "$SWITCH/src/$MODULE/mcp" ] && [ -f "$SWITCH/tests/mcp/test_server.py" ] && [ -f "$SWITCH/definitions/integrations/example.yaml" ] \
     || die "switch: the update removed files the user owns"
-# The deletions the README lists: the server, its tests, its integration, every
-# `integrations` entry that names it and its tools in every agent's tool list. A list
-# left without entries becomes `[]`.
-rm -r "$SWITCH/src/$MODULE/mcp" "$SWITCH/tests/mcp" "$SWITCH/definitions/integrations"
+# The deletions the README lists: the server, its tests, tools.json, its integration,
+# every `integrations` entry that names it and its tools in every agent's tool list. A
+# list left without entries becomes `[]`.
+rm -r "$SWITCH/src/$MODULE/mcp" "$SWITCH/tests/mcp" "$SWITCH/tools.json" "$SWITCH/definitions/integrations"
 edit_file "$SWITCH/definitions/blocks/example.yaml" \
     "s/^integrations:\$/integrations: []/; /^  - $SLUG-mcp\$/d"
 edit_file "$SWITCH/definitions/agents/example.yaml" \
@@ -598,7 +827,7 @@ single_artifact_checks "$SWITCH" 6 lock
 if has_fixed "$SWITCH/uv.lock" 'name = "fastmcp"'; then
     die "switch: fastmcp is still in uv.lock after the MCP server was switched off"
 fi
-note "switching the MCP server off in a repository with both: update, documented deletions, lock, test and validate pass"
+note "switching the MCP server off in a repository with both: update, documented deletions, lock and make check pass"
 
 # What a user does to the repository after the first render: edits two files, and
 # renames one file and deletes another in each of the three user-owned trees.

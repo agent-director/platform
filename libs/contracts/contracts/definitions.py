@@ -120,17 +120,16 @@ def _walk(root: object) -> Iterator[tuple[_Path, str | None, object, bool]]:
 
     ``key`` is the mapping key or explicitly set field name that leads to the
     value, or None. ``checked`` is False when the key is not subject to the key
-    rule: the ``inputs`` and ``outputs`` of a ``BlockContract`` instance hold
-    JSON Schema property names, so keys below them are not checked.
+    rule: it is below a field that its model lists in ``__free_key_fields__``.
     """
     stack: list[tuple[_Path, str | None, object, bool]] = [(None, None, root, True)]
     while stack:
         path, key, value, checked = stack.pop()
         yield path, key, value, checked
         if isinstance(value, BaseModel):
-            exempt = (
-                frozenset({"inputs", "outputs"})
-                if isinstance(value, BlockContract)
+            exempt: frozenset[str] = (
+                value.__free_key_fields__
+                if isinstance(value, GuardedModel)
                 else frozenset()
             )
             for name, item in value:
@@ -196,6 +195,11 @@ class GuardedModel(BaseModel):
     any depth, and so is a string that is a URL with embedded credentials. Keys
     such as ``node_key`` and ``idempotency_key`` are accepted.
 
+    A subclass lists in ``__free_key_fields__`` the fields that hold JSON Schemas.
+    Their keys are property names, such as ``token``, so the key rule does not
+    apply below them, also when the model is nested in another guarded model.
+    Every other rule still does.
+
     Validation errors from this model omit the rejected input. A plain
     ``BaseModel`` that wraps it still echoes input in its own errors, and
     ``ValidationError.errors()`` includes input unless asked not to. Objects the
@@ -203,6 +207,8 @@ class GuardedModel(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    __free_key_fields__: ClassVar[frozenset[str]] = frozenset()
 
     @model_validator(mode="before")
     @classmethod
@@ -345,7 +351,7 @@ It stands in place of the integration in a tool reference.
 """
 
 TOOL_NAME_PATTERN = r"[A-Za-z0-9_.-]{1,128}"
-"""The tool part of a tool reference. It is not anchored."""
+"""The name of a tool, as in a tool reference. It is not anchored."""
 
 TOOL_REF_PATTERN = rf"^[a-z0-9][a-z0-9-]{{0,62}}/{TOOL_NAME_PATTERN}@[1-9][0-9]{{0,5}}$"
 """The shape of a tool reference, ``<integration>/<tool>@<major version>``.
@@ -376,7 +382,7 @@ def _check_image_repository(value: str) -> str:
     return value
 
 
-_ImageRepository = Annotated[
+ImageRepository = Annotated[
     str,
     AfterValidator(_check_image_repository),
     WithJsonSchema(
@@ -387,6 +393,7 @@ _ImageRepository = Annotated[
         }
     ),
 ]
+"""A container image name with a registry host and without a port, tag or digest."""
 
 
 class ToolRefParts(NamedTuple):
@@ -613,7 +620,7 @@ class IntegrationTransport(DefinitionModel):
     command: _Command | None = None
     # Left out of a dump when unset, so a stored transport without an image keeps
     # its exact form.
-    image: _ImageRepository | None = Field(
+    image: ImageRepository | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     url: EndpointUrlStr | None = None
@@ -642,6 +649,8 @@ class BlockContract(DefinitionModel):
     still are.
     """
 
+    __free_key_fields__: ClassVar[frozenset[str]] = frozenset({"inputs", "outputs"})
+
     inputs: _JsonObject
     outputs: _JsonObject
     required_inputs: _UniqueNames = []
@@ -653,7 +662,8 @@ class IntegrationRequirement(DefinitionModel):
     A project meets the requirement with the integration it binds under the same
     `name`, so one block can require one integration twice under two names.
     `access` is what the block needs: `read`, or `change` for a tool that changes
-    something outside the workspace.
+    something outside the workspace. Neither `name` nor `integration` may be
+    `platform`, which is reserved for tools the platform provides.
     """
 
     name: _UnreservedSlug

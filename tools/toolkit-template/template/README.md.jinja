@@ -19,23 +19,26 @@ You need Python 3.14, [uv](https://docs.astral.sh/uv/), GNU Make, Git and, for t
 
 ```sh
 git init -b main
-make lock{{ ' record-history' if include_nexus else '' }} test validate-definitions
+make lock{{ ' record-history' if include_nexus else '' }}{{ ' snapshot-tools' if include_mcp else '' }} test validate-definitions
 git add -A
 git commit -m "feat: initial toolkit"
 git remote add origin {{ repo_url | replace('https://github.com/', 'git@github.com:') }}.git
 git push -u origin main
 ```
 
-Then make a branch, change something, push it and open the first pull request. CI runs the same targets.
+Then make a branch, change something, push it and open the first pull request. CI runs `make check`, which runs the same checks, and a secret scan.
 
 - `make lock` resolves the dependencies into `uv.lock`. A new repository has none, and `make test` refuses to run without it.
 {%- if include_nexus %}
 - `make record-history` runs one Nexus round trip and stores the history of the workflow it starts in `tests/nexus/histories/example.json`. The replay test checks your workflows against it and fails until one exists. The first run downloads Temporal's test server.
 {%- endif %}
+{%- if include_mcp %}
+- `make snapshot-tools` starts the MCP server and writes the tools it offers to `tools.json`. `make check` fails while the file is missing or out of date.
+{%- endif %}
 - `make test` runs the tests.
 - `make validate-definitions` validates `definitions/` against the platform contracts.
 
-Commit `uv.lock`{{ ' and `tests/nexus/histories/*.json`' if include_nexus else '' }}. The {{ 'images build' if both else 'image builds' }} from the lock file{{ ', and the replay test needs the histories' if include_nexus else '' }}.
+Commit `uv.lock`{{ ', `tests/nexus/histories/*.json` and `tools.json`' if both else (' and `tests/nexus/histories/*.json`' if include_nexus else ' and `tools.json`') }}. The {{ 'images build' if both else 'image builds' }} from the lock file{{ ', and the replay test needs the histories' if include_nexus else '' }}{{ '. Later versions of your tools are compared with the `tools.json` of each release' if include_mcp else '' }}.
 
 Install the Git hooks once:
 
@@ -53,6 +56,37 @@ The template owns the pinned packages in `pyproject.toml`. Add what your {{ 'ser
 ```sh
 uv add --group toolkit <package>
 ```
+{%- if include_mcp %}
+
+## Changing a tool
+
+Every tool states its own version, `@mcp.tool(version="1.0.0")`, as `MAJOR.MINOR.PATCH`. Agents name a tool with its major version, such as `{{ project_slug }}-mcp/echo@1`, so a change that could break them needs a new major version. A server offers one version of each tool, and a new tool starts at any version from `1.0.0`.
+
+After a change:
+
+1. Raise the version of the tool, compared with every earlier release that had it. Normally the last one decides:
+
+   | What changed | Example | Raise at least the |
+   |--------------|---------|--------------------|
+   | Only text and annotations | The docstring, a title, `readOnlyHint` | patch: `1.2.3` to `1.2.4` |
+   | Only new optional parameters, with or without changed text. If a type in the tool refers to itself, a parameter with a type of its own, such as an enum or a model, is not one of them | `def echo(text: str, times: int = 1)` | minor: `1.2.3` to `1.3.0` |
+   | Anything else | A new required parameter, another type or default, a removed parameter, a result of another type | major: `1.2.3` to `2.0.0` |
+
+2. Run `make snapshot-tools` and commit `tools.json` with the change.
+3. After a new major version, change the references in `definitions/agents/`.
+
+`make check-tools` starts the server and fails when `tools.json` does not match it, or when a version is too low. For a version that is too low, it names the release that is in the way and, unless that release is built on this commit, the smallest version that fits. When it passes, the last line says how many releases it compared with; a clone without tags has none. If the server does not start or answer, run `uv run --locked toolkit-mcp-server` to see its messages.
+
+- A commit is compared with every release in its history.
+- A commit with a release tag must also fit the releases of other branches. A fix of an old release passes, but two releases may not offer tools under one major version that do not fit. To publish a fix of an old release, merge its branch with a merge commit, not a squash. Then tag the last commit of the fix itself, not the merge commit, which holds the content of the default branch. CI publishes only commits of the default branch.
+- A commit with a release tag must also fit the releases that are built on it. If you tag an old commit late, check it out, run `git fetch --tags`, create the tag locally and run `make check-tools` before you push the tag. Without the tag, the check compares with the history only. When the later release has a higher number, the check only prints a note, so CI would publish. If they do not fit, release a new commit instead.
+- A tag counts even if its CI run failed, so raise the version to get past a refused change. If you take the change back instead, or if the tag is on another branch, delete the refused tag. Delete a tag only if nothing was published for it.
+- A tool that was removed and comes back continues from its last version.
+
+What a server says about its tools must not depend on where it runs, for example through a path in a default value. The check gives it a new workspace each time, and CI runs it in another directory, so such a tool does not match `tools.json` there.
+
+The check sees only what the server says about a tool. If a tool behaves differently behind the same description and parameters, nothing reports it, so raise the version yourself. No version rule covers a removed or renamed tool either: agents that name it stop working.
+{%- endif %}
 {%- if include_nexus %}
 
 ## Adding a workflow
@@ -77,6 +111,9 @@ Never replace a history of a workflow that is still running in production. `make
 {%- if include_nexus %}
 | `src/{{ module_name }}/nexus/` | The Nexus service, its handler, workflows, activities and worker |
 {%- endif %}
+{%- if include_mcp %}
+| `tools.json` | The tools the MCP server offers, written by `make snapshot-tools` |
+{%- endif %}
 | `tests/` | Tests{{ ', including the workflow replay test' if include_nexus else '' }} |
 | `images/` | Dockerfile{{ 's for the two images' if include_nexus and include_mcp else ' for the image' }} |
 {%- if include_nexus %}
@@ -89,10 +126,15 @@ Never replace a history of a workflow that is still running in production. `make
 |--------|--------------|
 | `make lock`, `make lock-check` | Resolve, or verify, `uv.lock` |
 | `make test` | Run the tests |
+| `make check` | Run the checks of CI's test job except the secret scan: `lock-check`, `test`, `validate-definitions`{{ ' and `check-tools`' if include_mcp else '' }} |
 {%- if include_nexus %}
 | `make record-history` | Record a workflow history (`HISTORY=<name>`, default `example`; `FORCE=1` to overwrite) |
 {%- endif %}
 | `make validate-definitions` | Check `definitions/` against the platform contracts |
+{%- if include_mcp %}
+| `make snapshot-tools` | Write the tools of the MCP server to `tools.json` |
+| `make check-tools` | Check that `tools.json` is up to date and that every changed tool has a new enough version |
+{%- endif %}
 | `make build-image` | Build the image{{ 's' if include_nexus and include_mcp else '' }} (`VERSION` defaults to `dev`) |
 | `make scan-local` | Scan the image{{ 's' if include_nexus and include_mcp else '' }} for fixable HIGH and CRITICAL findings (needs [Trivy](https://trivy.dev)) |
 {%- if include_nexus %}
@@ -122,10 +164,10 @@ git switch -c chore/template-update
 uvx copier==9.19.1 update --vcs-ref <commit>
 ```
 
-Resolve any conflicts, then run `make lock test validate-definitions` and commit.
+Resolve any conflicts, then run `make lock{{ ' snapshot-tools' if include_mcp else '' }} test validate-definitions` and commit.{{ ' If `make snapshot-tools` asks for a version, give each tool one in `src/' ~ module_name ~ '/mcp/`. If `tools.json` changed, run `make check-tools` after the commit: new pins can change how a tool is described.' if include_mcp else '' }}
 
 Always pass the platform commit to `--vcs-ref`, so the update uses the one you chose. Without it Copier picks the newest release tag, or the latest commit when there is none.
 
 Updates never touch `src/`, `tests/` or `definitions/`, and they do not bring back files you deleted or renamed there. Three things follow. New template files under those directories do not reach your repository. Your code does not follow API changes behind new version pins: after an update, read the pin changes (`git diff pyproject.toml`) and fix your code by hand. And the update moves the platform commit that checks your definitions, so the definition rules move with it while your files under `definitions/` stay as they are: run `make validate-definitions` after an update and correct what it reports. An update does not change this README either, but it creates it again if you deleted it.
 
-To ship one artifact instead of two, pass `--data include_nexus=false` or `--data include_mcp=false` to `copier update`. The template's files for the left-out artifact go away, but yours stay. Delete by hand its `src/{{ module_name }}/nexus/` or `src/{{ module_name }}/mcp/` directory, its tests under `tests/`, and, for the MCP server, its integration in `definitions/integrations/`, the `integrations` entries that name it and its entries in the tool lists of agents in `definitions/agents/`. A list left without entries must be written as `[]`, for example `tools: []`. Passing `=true` again brings back the template's files, but not your `src/`, `tests/` and `definitions/` files; copy those from a fresh render. See the platform repository's `tools/toolkit-template/ARCHITECTURE.md` for details.
+To ship one artifact instead of two, pass `--data include_nexus=false` or `--data include_mcp=false` to `copier update`. The template's files for the left-out artifact go away, but yours stay. Delete by hand its `src/{{ module_name }}/nexus/` or `src/{{ module_name }}/mcp/` directory, its tests under `tests/`, and, for the MCP server, `tools.json`, its integration in `definitions/integrations/`, the `integrations` entries that name it and its entries in the tool lists of agents in `definitions/agents/`. A list left without entries must be written as `[]`, for example `tools: []`. Passing `=true` again brings back the template's files, but not your `src/`, `tests/` and `definitions/` files; copy those from a fresh render, then run the `make` commands under "First run" in the README of that render. See the platform repository's `tools/toolkit-template/ARCHITECTURE.md` for details.
