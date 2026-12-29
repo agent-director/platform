@@ -406,22 +406,23 @@ test("an interaction that an implemented route lacks is named", () => {
 	);
 });
 
-const fragmentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacts-"));
-after(() => fs.rmSync(fragmentDir, { recursive: true, force: true }));
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacts-"));
+after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 
 test("the recordings of all test files become one file with sorted keys", () => {
+	const fragments = path.join(tempDir, "fragments");
 	for (const [file, interactions] of Object.entries({
 		"b.test.ts": [LIST, READ, INVALID],
 		"a.test.ts": [UPDATE, MISSING],
 	})) {
-		const directory = path.join(fragmentDir, file);
-		fs.mkdirSync(directory);
+		const directory = path.join(fragments, file);
+		fs.mkdirSync(directory, { recursive: true });
 		fs.writeFileSync(
 			path.join(directory, "platform-ui-unified-api.json"),
 			JSON.stringify({ interactions }),
 		);
 	}
-	const text = merge(fragmentDir, document);
+	const text = merge(fragments, document);
 	assert.ok(text.endsWith("}\n") && text.startsWith('{\n  "consumer"'));
 	assert.deepEqual(
 		JSON.parse(text),
@@ -432,7 +433,7 @@ test("the recordings of all test files become one file with sorted keys", () => 
 
 test("record writes the contract, and check only compares it", (t) => {
 	const error = t.mock.method(console, "error", () => {});
-	const file = path.join(fragmentDir, "new/pact.json");
+	const file = path.join(tempDir, "new/pact.json");
 	const first = () => "{}\n";
 	const second = () => "[]\n";
 	assert.equal(run("check", first, file), 1);
@@ -474,7 +475,7 @@ test("the folder with the recordings is removed", () => {
 });
 
 test("the command fails when the tests fail", () => {
-	const bin = path.join(fragmentDir, "bin");
+	const bin = path.join(tempDir, "bin");
 	fs.mkdirSync(bin);
 	fs.writeFileSync(path.join(bin, "pnpm"), "#!/bin/sh\nexit 1\n", {
 		mode: 0o755,

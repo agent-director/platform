@@ -25,7 +25,10 @@ export function startRecording(
 		options: {
 			consumer: "platform-ui",
 			providers: { "unified-api": ["/api/", "/health"] },
-			pactOutDir: path.join(fragmentDir, path.basename(testFile)),
+			pactOutDir: path.join(
+				fragmentDir,
+				path.relative(import.meta.dirname, testFile).replaceAll(path.sep, "-"),
+			),
 			logger: {
 				debug: ignore,
 				info: ignore,

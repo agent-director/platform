@@ -3,8 +3,8 @@ import { contractRoute } from "../route.ts";
 
 /** An upload is a form with a file in the part `bundle`. */
 async function refuseUpload(request: Request) {
-	const type = request.headers.get("content-type")?.toLowerCase();
-	if (!type?.startsWith("multipart/form-data")) return "415";
+	const [type] = (request.headers.get("content-type") ?? "").split(";");
+	if (type?.trim().toLowerCase() !== "multipart/form-data") return "415";
 	// Reading the request itself would lose the recording of the whole test file.
 	const form = await request
 		.clone()

@@ -197,7 +197,9 @@ export function testHandlers(
 
 		for (const name of names) {
 			test(`${operationId} refuses an invalid ${name}`, async () => {
-				const invalid = EXAMPLE_IDS.invalid[name === "slug" ? "slug" : "id"];
+				const pattern = new RegExp(params[name]?.pattern ?? "");
+				const { id, slug } = EXAMPLE_IDS.invalid;
+				const invalid = pattern.test(id) ? slug : id;
 				const path = examplePath(operationId, { [name]: invalid });
 				const label = name === names[0] ? "422" : "422.path";
 				setScenario(operationId, "404"); // the path is checked before the scenario

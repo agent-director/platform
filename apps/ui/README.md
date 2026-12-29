@@ -90,7 +90,7 @@ Expect two more differences from the API: it will check who the caller is before
 
 `pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and of their answers only these:
 
-- the primary example of each 2xx status;
+- each 2xx status, with its primary example if it has a JSON body;
 - the 404, with an unknown id as the last path parameter or in the body;
 - the 422 of an invalid first path parameter.
 

@@ -55,15 +55,19 @@ test("each file of contract handlers is tested as a whole", async () => {
 	assert.deepEqual([...untested], []);
 });
 
-// Not in admin-jobs.test.ts, because the recorder cannot read such a request.
+// Not in admin-jobs.test.ts, because the recorder cannot read these requests.
 test("uploadImportBundle refuses a broken multipart form", async () => {
-	for (const type of ["multipart/form-data", "Multipart/Form-Data"]) {
+	for (const [type, status] of [
+		["multipart/form-data", 400],
+		["Multipart/Form-Data", 400],
+		["multipart/form-data-x", 415],
+	] as const) {
 		const response = await mockFetch(examplePath("uploadImportBundle"), {
 			method: "POST",
 			headers: { "Content-Type": `${type}; boundary=x` },
 			body: "age",
 		});
-		assert.equal(response.status, 400, type);
+		assert.equal(response.status, status, type);
 	}
 });
 
