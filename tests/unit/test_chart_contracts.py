@@ -4752,8 +4752,31 @@ def test_substrate_reaches_rustfs_over_https_with_the_platform_ca(
     assert custom_volume["configMap"]["items"][0]["key"] == "service-ca.crt"
 
 
+CLUSTER_SCOPED_KINDS = {
+    "ClusterRole",
+    "ClusterRoleBinding",
+    "CustomResourceDefinition",
+    "KataConfig",
+    "Namespace",
+    "ValidatingAdmissionPolicy",
+    "ValidatingAdmissionPolicyBinding",
+}
+STORED_KINDS = {
+    "Secret",
+    "ConfigMap",
+    "Namespace",
+    "OperatorGroup",
+    "Subscription",
+    "KataConfig",
+}
+CRD_GROUPS = {
+    "kataconfiguration.openshift.io",
+    "operators.coreos.com",
+}
+
+
 class FakeCluster:
-    """A loopback API server that holds Secrets and ConfigMaps for the templates' lookup calls."""
+    """A loopback API server that answers the templates' lookup calls."""
 
     def __init__(self, directory: Path) -> None:
         self.objects: dict[tuple[str, str], Manifest] = {}
@@ -4764,6 +4787,7 @@ class FakeCluster:
             ("v1", "ConfigMap"),
             ("v1", "Service"),
             ("v1", "Endpoints"),
+            ("v1", "Namespace"),
             ("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
         }
         cluster = self
@@ -4838,7 +4862,7 @@ class FakeCluster:
                         "name": f"{kind.lower()}s",
                         "singularName": kind.lower(),
                         "kind": kind,
-                        "namespaced": True,
+                        "namespaced": kind not in CLUSTER_SCOPED_KINDS,
                         "verbs": ["get"],
                     }
                     for group_version, kind in sorted(self.kinds)
@@ -4847,9 +4871,18 @@ class FakeCluster:
             }
         if path in discovery:
             return 200, discovery[path]
-        kinds = {"secrets": "Secret", "configmaps": "ConfigMap"}
-        *_, plural, name = path.split("/")
-        found = self.objects.get((kinds.get(plural, plural), name))
+        plurals = {f"{kind.lower()}s": kind for _, kind in self.kinds}
+        parts = path.split("/")
+        plural, name = parts[-2], parts[-1]
+        kind_name = plurals.get(plural)
+        found = self.objects.get((kind_name, name)) if kind_name else None
+        if found is not None:
+            stored_ns = found.get("metadata", {}).get("namespace")
+            if stored_ns is not None and (
+                "namespaces" not in parts[:-2]
+                or parts[parts.index("namespaces") + 1] != stored_ns
+            ):
+                found = None
         if found is not None:
             return 200, found
         return 404, {
@@ -4862,7 +4895,7 @@ class FakeCluster:
 
     def store(self, documents: list[Manifest]) -> None:
         for document in documents:
-            if document["kind"] not in {"Secret", "ConfigMap"}:
+            if document["kind"] not in STORED_KINDS:
                 continue
             stored = json.loads(json.dumps(document))
             # Helm refuses to install over an object that it does not own.
@@ -4883,17 +4916,33 @@ class FakeCluster:
             self.objects[document["kind"], document["metadata"]["name"]] = stored
 
     def upgrade(self, chart: Path, settings: Mapping[str, Setting]) -> list[Manifest]:
-        self.kinds |= {
+        new_kinds = {
             (document["apiVersion"], document["kind"])
             for document in render(chart, settings)
         }
+        self.kinds |= new_kinds
+        for api_version, kind in new_kinds:
+            group = api_version.partition("/")[0]
+            if "/" in api_version and group in CRD_GROUPS:
+                crd_name = f"{kind.lower()}s.{group}"
+                self.objects.setdefault(
+                    ("CustomResourceDefinition", crd_name),
+                    {
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "CustomResourceDefinition",
+                        "metadata": {"name": crd_name},
+                    },
+                )
         result = helm_template(chart, settings, kubeconfig=self.kubeconfig)
         assert result.returncode == 0, result.stderr
         documents = [item for item in yaml.safe_load_all(result.stdout) if item]
-        # Helm deletes what the chart no longer renders.
+        # Helm deletes what the chart no longer renders, unless the live object has resource-policy=keep.
         rendered = {(item["kind"], item["metadata"]["name"]) for item in documents}
         for identity in self.rendered.get(chart, set()) - rendered:
-            self.objects.pop(identity, None)
+            live = self.objects.get(identity)
+            annotations = (live or {}).get("metadata", {}).get("annotations", {})
+            if annotations.get("helm.sh/resource-policy") != "keep":
+                self.objects.pop(identity, None)
         self.rendered[chart] = rendered
         self.store(documents)
         return documents
@@ -6096,3 +6145,22 @@ def test_vikunja_trusts_the_service_ca_on_openshift(chart_dir: str) -> None:
     assert environment(containers["vikunja-prepare"])["AWS_CA_BUNDLE"] == (
         "/etc/rustfs-ca/ca.crt"
     )
+
+
+KATA_RESOURCES = (
+    ("Namespace", "openshift-sandboxed-containers-operator"),
+    ("OperatorGroup", "openshift-sandboxed-containers-operator"),
+    ("Subscription", "sandboxed-containers-operator"),
+    ("KataConfig", "cluster-kataconfig"),
+)
+
+
+def test_sandboxed_containers_is_off_by_default_and_opt_in(chart_dir: str) -> None:
+    default_docs = render(Path(chart_dir))
+    default_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in default_docs}
+    assert not (set(KATA_RESOURCES) & default_ids)
+
+    enabled_docs = render(Path(chart_dir), {"sandboxedContainers.enabled": True})
+    for kind, name in KATA_RESOURCES:
+        obj = resource(enabled_docs, kind, name)
+        assert obj["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"

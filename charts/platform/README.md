@@ -517,3 +517,40 @@ configuration, with these differences:
 Rate limiting (100 requests per 10 seconds per client) and body limits (10 MB for chat,
 1 MB elsewhere) apply before the WAF. Oversized requests get 413, or 500 when sent with
 chunked encoding.
+
+## Sandboxed Containers (Kata)
+
+`sandboxedContainers.enabled` is `false` by default: enabling or removing OpenShift
+Sandboxed Containers (`KataConfig`) reboots a single-node server, and no sandbox uses it.
+
+When `sandboxedContainers.enabled` is set to `true`, the chart renders the
+`openshift-sandboxed-containers-operator` `Namespace`, `OperatorGroup`, `Subscription`,
+and cluster-scoped `KataConfig` (`cluster-kataconfig`), each annotated with
+`helm.sh/resource-policy: keep` so a later upgrade with `sandboxedContainers.enabled=false`
+does not delete them or reboot the server.
+
+**Upgrading an existing installation that already has Kata.** On `helm upgrade`, Helm
+reads `helm.sh/resource-policy: keep` from the live object, not from the new chart
+(`helm uninstall` reads the stored release manifest, so `kubectl annotate` protects
+upgrades only). If this release owns any of the four live objects without that annotation
+and you upgrade with `sandboxedContainers.enabled=false`, template validation refuses the
+upgrade and prints the `kubectl annotate` commands to mark all four objects first:
+
+```sh
+kubectl annotate --overwrite namespace/openshift-sandboxed-containers-operator kataconfig.kataconfiguration.openshift.io/cluster-kataconfig helm.sh/resource-policy=keep
+kubectl annotate --overwrite -n openshift-sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator helm.sh/resource-policy=keep
+```
+
+After annotating, re-run the upgrade; the four objects leave the release and Kata stays in
+place.
+
+**Removing a kept Kata installation.** Removing `KataConfig` reboots a single-node server;
+schedule a maintenance window first, then delete the objects in order and wait for
+`KataConfig` deletion to finish before removing the operator:
+
+```sh
+kubectl delete kataconfig.kataconfiguration.openshift.io/cluster-kataconfig
+kubectl wait --for=delete kataconfig.kataconfiguration.openshift.io/cluster-kataconfig --timeout=30m
+kubectl delete -n openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator
+kubectl delete namespace/openshift-sandboxed-containers-operator
+```

@@ -363,8 +363,10 @@ temporal:
     affinity: {}
     podAnnotations: {}
 
+# OpenShift Sandboxed Containers (Kata). Off by default: switching it on or off
+# reboots a single-node server, and no sandbox uses it.
 sandboxedContainers:
-  enabled: true
+  enabled: false
   channel: stable
   checkNodeEligibility: true
 
