@@ -1,6 +1,10 @@
-# Public age recipient for lint, render and scanner runs only. It has no known private identity
-# and protects no data; operators supply their own recipient.
+# Public age recipient and RFC 5737 documentation API server CIDR for lint, render and scanner runs only.
+# Neither protects real data or points at a real cluster; operators supply their own values.
 dbMigrator:
   backupEncryption:
     recipients:
       - age1t86j3wmmy2wg58mefkh9uewej0qd544edmkhnvr8h63m8t8hp90s6uelwt
+networkPolicy:
+  kubeApiServer:
+    cidrs:
+      - 192.0.2.1/32

@@ -242,6 +242,7 @@ class _FakeAPIServer:
                             "method": method,
                             "path": self.path,
                             "auth": self.headers.get("Authorization"),
+                            "accept": self.headers.get("Accept"),
                             "body": req_body,
                         }
                     )
@@ -2026,3 +2027,18 @@ def test_restart_with_refused_state_and_missing_keys_does_not_become_ready_on_un
         assert guard.is_started
         assert guard.is_ready
         assert cfg.keys_file.is_file()
+
+
+def test_jwks_fetch_accepts_jwk_set_media_type(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    """Kubernetes /openid/v1/jwks serves application/jwk-set+json and returns 406 without it."""
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        api.jwks_response = _StubResponse(200, _jwks_bytes(_rsa_jwk("k1")))
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        guard = TokenGuard(cfg)
+        guard.run_once()
+        jwks_requests = [r for r in api.requests if r["path"] == "/openid/v1/jwks"]
+        assert len(jwks_requests) == 1
+        assert "application/jwk-set+json" in (jwks_requests[0]["accept"] or "")

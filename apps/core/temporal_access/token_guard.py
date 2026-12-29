@@ -640,6 +640,7 @@ class TokenGuard:
         body: bytes | None = None,
         max_bytes: int,
         drop_body_on_status: int | None = None,
+        accept: str = "application/json",
     ) -> tuple[int, bytes]:
         token = _read_token(self.config.token_file)
         ctx = _build_ssl_context(self.config.ca_file)
@@ -648,7 +649,7 @@ class TokenGuard:
 
         headers: dict[str, str] = {
             "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
+            "Accept": accept,
             "Connection": "close",
         }
         if body is not None:
@@ -718,6 +719,7 @@ class TokenGuard:
             "GET",
             "/openid/v1/jwks",
             max_bytes=_MAX_JWKS_BYTES,
+            accept="application/jwk-set+json, application/json",
         )
         if 300 <= status < 400:
             raise _JWKSError(f"HTTP {status}: unexpected redirect")

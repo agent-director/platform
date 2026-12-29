@@ -14,6 +14,11 @@ networkPolicy:
       port: 53
     - namespace: openshift-dns
       port: 5353
+  # IPv4/IPv6 CIDR blocks of the Kubernetes API server endpoints (port 6443).
+  # Required when temporal.enabled is true; find them with:
+  #   kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'
+  kubeApiServer:
+    cidrs: []
 
 database:
   teamId: agent-director
@@ -322,6 +327,16 @@ temporal:
     # Set another number, never used before, and deploy to end every token that anyone got for Temporal. See "Tokens for
     # Temporal" in the README for when to do it.
     generation: 1
+    guard:
+      # Kept as IfNotPresent even when workers.image.pullPolicy is Always so a registry outage does not block Temporal.
+      pullPolicy: IfNotPresent
+      resources:
+        requests:
+          cpu: 25m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
   server:
     replicaCount: 1
     image:

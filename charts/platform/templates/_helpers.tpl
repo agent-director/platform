@@ -325,6 +325,39 @@ each name comes from here. Arg: root context.
 {{- define "platform.temporalOperatorServiceAccount" -}}
 {{- printf "%s-operator" (include "platform.temporalFullname" .) -}}
 {{- end -}}
+{{- define "platform.temporalGuardServiceAccount" -}}
+{{- printf "%s-guard" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{/* HTTP probe port of the frontend's token guard sidecar. */}}
+{{- define "platform.temporalGuardPort" -}}8086{{- end -}}
+{{/* Shared emptyDir mount for the guard's fetched JWKS file and persisted state. */}}
+{{- define "platform.temporalTokenKeysPath" -}}/run/temporal-token-keys{{- end -}}
+{{/* Projected ServiceAccount token and cluster CA mount for the guard container only. */}}
+{{- define "platform.temporalGuardTokenPath" -}}/var/run/secrets/kubernetes.io/serviceaccount{{- end -}}
+{{/* CLI arguments for python -m temporal_access.token_guard. Arg: root context. */}}
+{{- define "platform.temporalGuardArgs" -}}
+{{- $rule := include "platform.temporalTokenRuleName" . -}}
+- --audience
+- {{ printf "%s/rule-check" (include "platform.temporalTokenAddress" .) | quote }}
+- --policy
+- {{ $rule | quote }}
+- --binding
+- {{ $rule | quote }}
+- --namespace
+- {{ .Release.Namespace | quote }}
+- --service-account
+- {{ include "platform.temporalGuardServiceAccount" . | quote }}
+- --keys-file
+- {{ printf "%s/jwks.json" (include "platform.temporalTokenKeysPath" .) | quote }}
+- --port
+- {{ include "platform.temporalGuardPort" . | quote }}
+- --api-server
+- "https://kubernetes.default.svc"
+- --token-file
+- {{ printf "%s/token" (include "platform.temporalGuardTokenPath" .) | quote }}
+- --ca-file
+- {{ printf "%s/ca.crt" (include "platform.temporalGuardTokenPath" .) | quote }}
+{{- end -}}
 {{/*
 Who may do what in Temporal, and the only place that says so: the lists of the rule and the pattern come from here.
 issuedTo is `pod` for a token that only the kubelet gets, for a running pod, and `person` for one that only people get.

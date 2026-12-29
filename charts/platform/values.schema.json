@@ -139,7 +139,7 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["dnsEgress"],
+      "required": ["dnsEgress", "kubeApiServer"],
       "properties": {
         "dnsEgress": {
           "type": "array",
@@ -150,6 +150,21 @@
             "properties": {
               "namespace": { "$ref": "#/definitions/dnsLabel" },
               "port": { "$ref": "#/definitions/port" }
+            }
+          }
+        },
+        "kubeApiServer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cidrs"],
+          "properties": {
+            "cidrs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^([0-9]{1,3}(\\.[0-9]{1,3}){3}/([0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
+              }
             }
           }
         }
@@ -650,9 +665,21 @@
         "access": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["generation"],
+          "required": ["generation", "guard"],
           "properties": {
-            "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+            "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "guard": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pullPolicy", "resources"],
+              "properties": {
+                "pullPolicy": {
+                  "type": "string",
+                  "enum": ["Always", "IfNotPresent", "Never"]
+                },
+                "resources": { "$ref": "#/definitions/resources" }
+              }
+            }
           }
         },
         "server": {

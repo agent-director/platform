@@ -40,7 +40,10 @@ EXEMPTIONS_FILE = "tests/integration/coverage-exemptions.toml"
 # Values that every production deploy has to set, by chart. Never add a value here that
 # switches something off: the guard would no longer ask for it.
 REQUIRED_VALUES: dict[str, dict[str, Setting]] = {
-    "platform": {"caddyTailscale.tailnet": "example.ts.net"},
+    "platform": {
+        "caddyTailscale.tailnet": "example.ts.net",
+        "networkPolicy.kubeApiServer.cidrs[0]": "192.0.2.1/32",
+    },
     "image-policy": {
         "firstPartyImages[0]": f"ghcr.io/agent-director/example@sha256:{'0' * 64}"
     },
@@ -404,11 +407,26 @@ def admission_parts(document: Manifest) -> dict[str, object]:
     return parts
 
 
+def guard_netpol_spec(document: Manifest) -> dict[str, object]:
+    """Compare temporal-guard-netpol without cluster-specific API server CIDRs."""
+    spec: dict[str, Any] = copy.deepcopy(document["spec"])
+    for rule in spec.get("egress") or []:
+        if "to" in rule and all(
+            isinstance(peer, dict) and set(peer) == {"ipBlock"} for peer in rule["to"]
+        ):
+            rule["to"] = [{"ipBlock": {"cidr": "API_SERVER_CIDR"}}]
+    return spec
+
+
 def compared_parts(document: Manifest) -> dict[str, object]:
     """The parts of an object that both renders must share, by the name a message shows."""
     parts = {
         path: field(document, path) for path in KIND_FIELDS.get(document["kind"], ())
     }
+    if document["kind"] == "NetworkPolicy" and document["metadata"]["name"].endswith(
+        "-temporal-guard-netpol"
+    ):
+        parts["spec"] = guard_netpol_spec(document)
     if document["kind"] in (ADMISSION_POLICY, ADMISSION_BINDING):
         parts |= admission_parts(document)
     for template in all_pod_templates([document]):

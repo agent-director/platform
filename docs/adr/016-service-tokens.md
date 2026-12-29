@@ -1,7 +1,7 @@
 # ADR 016: Tokens for Services
 
 ## Status
-Accepted. The rule that decides who can get a token for Temporal is in place in the full profile. No pod asks for such a token yet, and Temporal does not check any. Until it does, [ADR 012](012-temporal-access.md) describes who can use it.
+Accepted. The admission rule and the frontend `token-guard` sidecar are in place in the full profile. No pod asks for a Temporal permission token yet, and Temporal does not check any. Until it does, [ADR 012](012-temporal-access.md) describes who can use it.
 
 ## Context
 Whoever reaches Temporal's frontend can start, signal and stop every workflow. Temporal can check a signed token and read permissions from it, but something has to issue these tokens. They must expire within an hour, name their permissions, and be signed with a key that Temporal can check. No program may be able to give itself more than it was granted, and no password should be stored for it.
@@ -34,7 +34,18 @@ If the pattern is missing from Temporal's settings, Temporal silently reads `<na
 ### The rule belongs to the platform chart
 It applies to the whole cluster, but its lists must match the accounts and the names of this Temporal exactly. In the same release they come from one place and are removed together. A chart of its own, like that of the image policy, would need a second copy of the names. There is no switch to turn the rule off. Only the kind profile renders none, because it runs Temporal's development server, which has no login.
 
+### A native sidecar guards Temporal's frontend and fetches its keys
+Temporal's frontend runs a native sidecar (`initContainers` with `restartPolicy: Always`), `python -m temporal_access.token_guard`, in the workers' image (`temporal.access.guard.pullPolicy: IfNotPresent` by default so a registry outage does not block Temporal). It runs under its own `<temporal>-guard` ServiceAccount, whose Role grants `create` on `serviceaccounts/token` for that one account only. Only the guard mounts the projected Kubernetes API token and cluster CA; the Temporal server container mounts only the shared `emptyDir` (`/run/temporal-token-keys`) read-only.
+
+Once a minute (every 5 seconds before startup or after an HTTP 201), the guard probes the Kubernetes API server over HTTPS without following redirects:
+1. It requests a token for itself with the unlisted audience `<address>/rule-check`. Only HTTP 403 naming both the expected policy and binding counts as active. HTTP 201 (rule missing or warn-only) drops the body unread, marks `/ready` and `/started` 503, and records that `temporal.access.generation` must be changed. Transient API outages keep the last known state (persisted beside `jwks.json`) so an API server outage never takes a running Temporal frontend down.
+2. It fetches `/openid/v1/jwks` with its own token and replaces `jwks.json` atomically only when the response contains at least one usable RSA or P-256 key with a `kid`. Having the guard fetch the keys keeps `/openid/v1/jwks` private to authenticated ServiceAccounts, prevents an error page from emptying Temporal's key list, and bounds request timeouts.
+
+Because Kubernetes NetworkPolicies filter post-DNAT endpoint addresses rather than the `kubernetes` Service ClusterIP, the frontend pod gets its own egress policy (`<fullname>-temporal-guard-netpol`) targeting `networkPolicy.kubeApiServer.cidrs` on TCP port 6443.
+
 ## Rejected options
+- **Temporal downloads the keys itself:** would require public key discovery, would replace a good key list with an empty one on an error page, and has no request timeout.
+- **A one-shot init container instead of a native sidecar:** would not detect a rule removed after startup, and Kubernetes' restart backoff would turn a brief API outage into a long Temporal outage.
 - **OpenBao or Keycloak:** a large server with its own storage, upgrades and attack surface, for a handful of callers.
 - **An issuer of our own:** a signing key and security code that we would have to maintain ourselves.
 - **Dex:** smaller, but it needs a stored password for each caller. It is the fallback if a cluster treats the rule differently, and the likely addition when machines without a person must log in from outside.
@@ -45,7 +56,7 @@ It applies to the whole cluster, but its lists must match the accounts and the n
 - **Positive:** No server to run, no password to store, and no key of our own.
 - **Positive:** While the rule is active, an account can get only the permission on the list, whoever asks.
 - **Negative:** The rule is what stands between the right to create tokens or pods, in any namespace, and every permission. Whoever may change admission policies can switch it off. That right equals cluster administration.
-- **Negative:** Nothing in the cluster notices when the rule is missing or changed. `tools/scripts/check-token-rule.sh` compares it with the installed release when someone runs it, and it cannot see a change that was undone.
+- **Negative:** A running `token-guard` notices a missing or warn-only rule within about two minutes (and blocks a new frontend from starting), and `deploy.sh` runs `tools/scripts/check-token-rule.sh` before and after each full-profile upgrade. A short gap between polls, a narrowed binding, or an edit undone before a deploy still shows only in the cluster's audit log.
 - **Negative:** After every gap the operator has to restore the rule and then change the number, in two deploys.
 - **Negative:** Whoever may create pods in the platform's namespace can act as every account there. Whoever may impersonate a person can get the operator's token.
 - **Negative:** Other programs in the cluster cannot use audiences of the form `<name>:read`, `:write`, `:admin` or `:worker` when the name has no `/` or `:`, apart from OpenShell's four.

@@ -5,12 +5,16 @@ import json
 import re
 import secrets
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from tests.integration.conftest import (
     ClusterContract,
@@ -369,3 +373,627 @@ def test_the_check_cannot_compare_a_rule_that_the_release_does_not_hold(
     result = replace(rule, name="no-such-rule").check()
     assert result.returncode == 11
     assert "holds no ValidatingAdmissionPolicy named no-such-rule" in result.stdout
+
+
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+def _verify_jwt_with_jwks(token: str, jwks: dict[str, Any]) -> None:
+    header_b64, payload_b64, sig_b64 = token.split(".")
+    header = json.loads(_b64url_decode(header_b64))
+    alg = header["alg"]
+    kid = header["kid"]
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = _b64url_decode(sig_b64)
+    (jwk,) = (key for key in jwks["keys"] if key.get("kid") == kid)
+    if alg == "RS256":
+        n = int.from_bytes(_b64url_decode(jwk["n"]), "big")
+        e = int.from_bytes(_b64url_decode(jwk["e"]), "big")
+        pub = rsa.RSAPublicNumbers(e, n).public_key()
+        pub.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    elif alg == "ES256":
+        x = int.from_bytes(_b64url_decode(jwk["x"]), "big")
+        y = int.from_bytes(_b64url_decode(jwk["y"]), "big")
+        pub_ec = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+        half = len(signature) // 2
+        r = int.from_bytes(signature[:half], "big")
+        s = int.from_bytes(signature[half:], "big")
+        pub_ec.verify(
+            encode_dss_signature(r, s), signing_input, ec.ECDSA(hashes.SHA256())
+        )
+    else:
+        raise AssertionError(f"Unsupported JWT algorithm: {alg}")
+
+
+def _guard_image(integration_env: IntegrationEnvironment) -> str:
+    frontend_name = required_value(integration_env.lifecycle, "temporalService")
+    (deployment,) = (
+        item
+        for item in integration_env.platform_manifest
+        if item["kind"] == "Deployment" and item["metadata"]["name"] == frontend_name
+    )
+    (guard,) = deployment["spec"]["template"]["spec"]["initContainers"]
+    return str(guard["image"])
+
+
+def _pod_json(contract: ClusterContract, namespace: str, name: str) -> dict[str, Any]:
+    return json.loads(
+        contract.kubectl("get", "pod", name, "-n", namespace, "-o", "json").stdout
+    )
+
+
+def _pod_is_ready(pod: dict[str, Any]) -> bool:
+    return any(
+        cond.get("type") == "Ready" and cond.get("status") == "True"
+        for cond in (pod.get("status") or {}).get("conditions") or []
+    )
+
+
+def _service_has_ready_endpoints(
+    contract: ClusterContract, namespace: str, service: str
+) -> bool:
+    slices = json.loads(
+        contract.kubectl(
+            "get",
+            "endpointslice",
+            "-n",
+            namespace,
+            "-l",
+            f"kubernetes.io/service-name={service}",
+            "-o",
+            "json",
+        ).stdout
+    )
+    return any(
+        (ep.get("conditions") or {}).get("ready") is True
+        for item in slices.get("items") or []
+        for ep in item.get("endpoints") or []
+    )
+
+
+def _wait_for(predicate: Any, timeout: float, message: str) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(2)
+    raise AssertionError(message)
+
+
+@pytest.mark.timeout(300)
+def test_frontend_guard_is_ready_and_fetched_keys_verify_real_token(
+    integration_env: IntegrationEnvironment, rule: TokenRule
+) -> None:
+    contract = rule.contract
+    frontend_svc = required_value(integration_env.lifecycle, "temporalService")
+    pods = json.loads(
+        contract.kubectl(
+            "get",
+            "pods",
+            "-n",
+            contract.namespace,
+            "-l",
+            f"app.kubernetes.io/component=frontend,app.kubernetes.io/instance={contract.release}",
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert pods, "No frontend pod found"
+    pod = pods[0]
+    assert _pod_is_ready(pod)
+    assert _service_has_ready_endpoints(contract, contract.namespace, frontend_svc)
+    (guard_status,) = (
+        status
+        for status in pod["status"]["initContainerStatuses"]
+        if status["name"] == "token-guard"
+    )
+    assert guard_status["ready"] is True
+    assert guard_status["started"] is True
+
+    jwks_raw = contract.kubectl(
+        "exec",
+        "-n",
+        contract.namespace,
+        pod["metadata"]["name"],
+        "-c",
+        "token-guard",
+        "--",
+        "python",
+        "-c",
+        "import pathlib; print(pathlib.Path('/run/temporal-token-keys/jwks.json').read_text())",
+    ).stdout
+    jwks = json.loads(jwks_raw)
+    assert jwks.get("keys")
+
+    # Fetch a real operator token (signed by the cluster's signing key) and verify against the guard's JWKS.
+    token_result = contract.kubectl(
+        "create",
+        "token",
+        rule.operator,
+        "--namespace",
+        contract.namespace,
+        f"--audience={rule.audience('admin')}",
+        "--duration=3600s",
+    )
+    try:
+        _verify_jwt_with_jwks(token_result.stdout.strip(), jwks)
+    except Exception as exc:  # noqa: BLE001 -- never echo the raw token in traceback
+        raise AssertionError(
+            f"JWKS signature check failed: {type(exc).__name__}"
+        ) from None
+
+
+def _guard_test_pod_manifest(
+    *,
+    namespace: str,
+    name: str,
+    image: str,
+    service_account: str,
+    policy_name: str,
+    audience: str,
+    api_server: str = "https://kubernetes.default.svc",
+    ca_file: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+) -> dict[str, Any]:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"app": name},
+        },
+        "spec": {
+            "automountServiceAccountToken": False,
+            "serviceAccountName": service_account,
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 10001,
+                "runAsGroup": 10001,
+                "fsGroup": 10001,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "initContainers": [
+                {
+                    "name": "token-guard",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "restartPolicy": "Always",
+                    "command": ["python", "-m", "temporal_access.token_guard"],
+                    "args": [
+                        "--audience",
+                        audience,
+                        "--policy",
+                        policy_name,
+                        "--binding",
+                        policy_name,
+                        "--namespace",
+                        namespace,
+                        "--service-account",
+                        service_account,
+                        "--keys-file",
+                        "/run/temporal-token-keys/jwks.json",
+                        "--port",
+                        "8086",
+                        "--api-server",
+                        api_server,
+                        "--token-file",
+                        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+                        "--ca-file",
+                        ca_file,
+                    ],
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "readOnlyRootFilesystem": True,
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "ports": [
+                        {
+                            "name": "guard-probe",
+                            "containerPort": 8086,
+                            "protocol": "TCP",
+                        }
+                    ],
+                    "startupProbe": {
+                        "httpGet": {"path": "/started", "port": "guard-probe"},
+                        "periodSeconds": 2,
+                        "failureThreshold": 300,
+                    },
+                    "readinessProbe": {
+                        "httpGet": {"path": "/ready", "port": "guard-probe"},
+                        "periodSeconds": 2,
+                    },
+                    "livenessProbe": {
+                        "httpGet": {"path": "/alive", "port": "guard-probe"},
+                        "periodSeconds": 10,
+                    },
+                    "env": [
+                        {"name": "HOME", "value": "/tmp"},
+                        {"name": "USER", "value": "temporal"},
+                    ],
+                    "volumeMounts": [
+                        {"name": "token-keys", "mountPath": "/run/temporal-token-keys"},
+                        {
+                            "name": "kube-api-access",
+                            "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+                            "readOnly": True,
+                        },
+                        {"name": "scratch", "mountPath": "/tmp"},
+                    ],
+                }
+            ],
+            "containers": [
+                {
+                    "name": "frontend-stub",
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["python", "-c", "import time; time.sleep(600)"],
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "readOnlyRootFilesystem": True,
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "env": [
+                        {"name": "HOME", "value": "/tmp"},
+                        {"name": "USER", "value": "temporal"},
+                    ],
+                    "volumeMounts": [
+                        {
+                            "name": "token-keys",
+                            "mountPath": "/run/temporal-token-keys",
+                            "readOnly": True,
+                        },
+                        {"name": "scratch", "mountPath": "/tmp"},
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "token-keys", "emptyDir": {"sizeLimit": "1Mi"}},
+                {"name": "scratch", "emptyDir": {"sizeLimit": "16Mi"}},
+                {
+                    "name": "kube-api-access",
+                    "projected": {
+                        "defaultMode": 0o440,
+                        "sources": [
+                            {
+                                "serviceAccountToken": {
+                                    "expirationSeconds": 3600,
+                                    "path": "token",
+                                }
+                            },
+                            {
+                                "configMap": {
+                                    "name": "kube-root-ca.crt",
+                                    "items": [{"key": "ca.crt", "path": "ca.crt"}],
+                                }
+                            },
+                        ],
+                    },
+                },
+            ],
+        },
+    }
+
+
+@pytest.mark.timeout(400)
+def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
+    integration_env: IntegrationEnvironment, rule: TokenRule
+) -> None:
+    contract = rule.contract
+    image = _guard_image(integration_env)
+    suffix = secrets.token_hex(4)
+    ns = f"guard-test-{suffix}"
+    policy_name = f"guard-test-policy-{suffix}"
+    sa = "guard-sa"
+    audience = f"guard-test-{suffix}.{ns}.svc/rule-check"
+
+    def apply_obj(obj: dict[str, Any]) -> None:
+        contract.kubectl("apply", "-f", "-", stdin=json.dumps(obj))
+
+    policy_obj = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {"name": policy_name},
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [
+                    {
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["serviceaccounts/token"],
+                    }
+                ]
+            },
+            "matchConditions": [
+                {
+                    "name": "only-this-test",
+                    "expression": f"object.spec.audiences.exists(a, a == '{audience}')",
+                }
+            ],
+            "validations": [
+                {
+                    "expression": "false",
+                    "reason": "Forbidden",
+                    "message": "refused by guard test policy",
+                }
+            ],
+        },
+    }
+    binding_obj = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {"name": policy_name},
+        "spec": {
+            "policyName": policy_name,
+            "validationActions": ["Deny", "Audit"],
+        },
+    }
+
+    try:
+        contract.kubectl("create", "namespace", ns)
+        contract.kubectl("create", "serviceaccount", sa, "-n", ns)
+        apply_obj(
+            {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": sa, "namespace": ns},
+                "rules": [
+                    {
+                        "apiGroups": [""],
+                        "resources": ["serviceaccounts/token"],
+                        "resourceNames": [sa],
+                        "verbs": ["create"],
+                    }
+                ],
+            }
+        )
+        apply_obj(
+            {
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": sa, "namespace": ns},
+                "roleRef": {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "Role",
+                    "name": sa,
+                },
+                "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": ns}],
+            }
+        )
+        apply_obj(
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "guard-pod", "namespace": ns},
+                "spec": {
+                    "selector": {"app": "guard-pod"},
+                    "ports": [{"name": "rpc", "port": 7233, "targetPort": 7233}],
+                },
+            }
+        )
+
+        # 1. Policy exists WITHOUT binding -> main container must not start, Service has no ready endpoints.
+        apply_obj(policy_obj)
+        apply_obj(
+            _guard_test_pod_manifest(
+                namespace=ns,
+                name="guard-pod",
+                image=image,
+                service_account=sa,
+                policy_name=policy_name,
+                audience=audience,
+            )
+        )
+        _wait_for(
+            lambda: (
+                "Restoring the rule"
+                in contract.kubectl(
+                    "logs", "guard-pod", "-n", ns, "-c", "token-guard", check=False
+                ).stdout
+                + contract.kubectl(
+                    "logs", "guard-pod", "-n", ns, "-c", "token-guard", check=False
+                ).stderr
+            ),
+            timeout=90,
+            message="guard did not log Restoring the rule without binding",
+        )
+        pod = _pod_json(contract, ns, "guard-pod")
+        assert not _pod_is_ready(pod)
+        assert not _service_has_ready_endpoints(contract, ns, "guard-pod")
+        main_statuses = (pod.get("status") or {}).get("containerStatuses") or []
+        assert not any(
+            (st.get("state") or {}).get("running") for st in main_statuses
+        ), f"frontend-stub started without binding: {main_statuses}"
+
+        # 2. Add binding -> main container starts and Service gains ready endpoint.
+        apply_obj(binding_obj)
+        _wait_for(
+            lambda: (
+                _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                and _service_has_ready_endpoints(contract, ns, "guard-pod")
+            ),
+            timeout=90,
+            message="guard pod did not become ready after binding was created",
+        )
+
+        # 3. Delete binding -> pod turns not ready within 150 s and Service loses ready endpoints.
+        contract.kubectl("delete", "validatingadmissionpolicybinding", policy_name)
+        _wait_for(
+            lambda: (
+                not _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                and not _service_has_ready_endpoints(contract, ns, "guard-pod")
+            ),
+            timeout=150,
+            message="guard pod stayed ready after binding was deleted",
+        )
+        apply_obj(binding_obj)
+        _wait_for(
+            lambda: (
+                _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                and _service_has_ready_endpoints(contract, ns, "guard-pod")
+            ),
+            timeout=90,
+            message="guard pod did not recover after binding was restored",
+        )
+
+        # 4. Wrong rule (Audit-only binding) -> pod turns not ready within 150 s, then recovers.
+        contract.kubectl(
+            "patch",
+            "validatingadmissionpolicybinding",
+            policy_name,
+            "--type=merge",
+            "-p",
+            json.dumps({"spec": {"validationActions": ["Audit"]}}),
+        )
+        _wait_for(
+            lambda: (
+                not _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                and not _service_has_ready_endpoints(contract, ns, "guard-pod")
+            ),
+            timeout=150,
+            message="guard pod stayed ready when binding was Audit-only",
+        )
+        contract.kubectl(
+            "patch",
+            "validatingadmissionpolicybinding",
+            policy_name,
+            "--type=merge",
+            "-p",
+            json.dumps({"spec": {"validationActions": ["Deny", "Audit"]}}),
+        )
+        _wait_for(
+            lambda: _pod_is_ready(_pod_json(contract, ns, "guard-pod")),
+            timeout=90,
+            message="guard pod did not recover after Deny was restored",
+        )
+
+        # 5. Kill the guard process -> guard restarts, pod becomes ready again, main container is NOT restarted.
+        contract.kubectl(
+            "exec",
+            "-n",
+            ns,
+            "guard-pod",
+            "-c",
+            "token-guard",
+            "--",
+            "python",
+            "-c",
+            "import os, signal; os.kill(1, signal.SIGTERM)",
+            check=False,
+        )
+        _wait_for(
+            lambda: (
+                any(
+                    st["name"] == "token-guard"
+                    and st.get("restartCount", 0) >= 1
+                    and st.get("ready") is True
+                    for st in (
+                        _pod_json(contract, ns, "guard-pod").get("status") or {}
+                    ).get("initContainerStatuses")
+                    or []
+                )
+                and _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+            ),
+            timeout=90,
+            message="guard did not restart and recover after SIGTERM",
+        )
+        pod_after_kill = _pod_json(contract, ns, "guard-pod")
+        (main_after_kill,) = pod_after_kill["status"]["containerStatuses"]
+        assert main_after_kill["restartCount"] == 0
+
+        # 6. Wrong API server address -> pod waits on /started and logs networkPolicy.kubeApiServer.cidrs.
+        apply_obj(
+            _guard_test_pod_manifest(
+                namespace=ns,
+                name="guard-bad-api",
+                image=image,
+                service_account=sa,
+                policy_name=policy_name,
+                audience=audience,
+                api_server="https://127.0.0.1:1",
+            )
+        )
+        _wait_for(
+            lambda: (
+                "networkPolicy.kubeApiServer.cidrs"
+                in contract.kubectl(
+                    "logs", "guard-bad-api", "-n", ns, "-c", "token-guard", check=False
+                ).stdout
+                + contract.kubectl(
+                    "logs", "guard-bad-api", "-n", ns, "-c", "token-guard", check=False
+                ).stderr
+            ),
+            timeout=90,
+            message="guard did not log networkPolicy.kubeApiServer.cidrs on unreachable API server",
+        )
+        bad_api_pod = _pod_json(contract, ns, "guard-bad-api")
+        assert not _pod_is_ready(bad_api_pod)
+        assert not any(
+            (st.get("state") or {}).get("running")
+            for st in (bad_api_pod.get("status") or {}).get("containerStatuses") or []
+        )
+
+        # 7. Missing CA / unable to fetch keys -> pod waits on /started and never becomes ready.
+        apply_obj(
+            _guard_test_pod_manifest(
+                namespace=ns,
+                name="guard-no-keys",
+                image=image,
+                service_account=sa,
+                policy_name=policy_name,
+                audience=audience,
+                ca_file="/nonexistent/ca.crt",
+            )
+        )
+        _wait_for(
+            lambda: bool(
+                (
+                    contract.kubectl(
+                        "logs",
+                        "guard-no-keys",
+                        "-n",
+                        ns,
+                        "-c",
+                        "token-guard",
+                        check=False,
+                    ).stdout
+                    + contract.kubectl(
+                        "logs",
+                        "guard-no-keys",
+                        "-n",
+                        ns,
+                        "-c",
+                        "token-guard",
+                        check=False,
+                    ).stderr
+                ).strip()
+            ),
+            timeout=90,
+            message="guard-no-keys produced no error log",
+        )
+        no_keys_pod = _pod_json(contract, ns, "guard-no-keys")
+        assert not _pod_is_ready(no_keys_pod)
+        assert not any(
+            (st.get("state") or {}).get("running")
+            for st in (no_keys_pod.get("status") or {}).get("containerStatuses") or []
+        )
+    finally:
+        contract.kubectl(
+            "delete",
+            "validatingadmissionpolicybinding",
+            policy_name,
+            "--ignore-not-found",
+            check=False,
+        )
+        contract.kubectl(
+            "delete",
+            "validatingadmissionpolicy",
+            policy_name,
+            "--ignore-not-found",
+            check=False,
+        )
+        contract.kubectl("delete", "namespace", ns, "--wait=false", check=False)
