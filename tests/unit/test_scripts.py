@@ -3757,11 +3757,12 @@ def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
     superseded = rule_check.cluster["revisions"][0]["manifest"]
     rule_check.cluster["live"] = RuleCheck.live(superseded)
     assert rule_check.run().returncode == DIFFERENT
-    # After a successful upgrade the older rule is a difference.
-    rule_check.cluster["revisions"][1]["status"] = "superseded"
+    # After a successful upgrade the older rule is a difference, even if Helm could not mark its revision as superseded.
     rule_check.cluster["revisions"][3]["status"] = "deployed"
     rule_check.cluster["live"] = RuleCheck.live(rule_check.manifest)
-    assert rule_check.run().returncode == DIFFERENT
+    for status in ("deployed", "superseded"):
+        rule_check.cluster["revisions"][1]["status"] = status
+        assert rule_check.run().returncode == DIFFERENT
 
 
 @pytest.mark.parametrize(

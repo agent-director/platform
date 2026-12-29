@@ -482,7 +482,7 @@ A token cannot be withdrawn: not by deleting its pod, and not by deleting its ac
 
 **Always use two deploys: first make sure that the rule is whole, then change the number.** In a single deploy someone could read the new generation and use it before the rule is back. Only a throw-away test cluster may skip this.
 
-Whoever may write Secrets in the platform's namespace could put digits of their choice into the Secret before the number changes. If anyone but an administrator has or had this right, first take it away. Then delete the Secret `<temporal>-token-generation` right before the deploy that changes the number, because without it the chart always makes new digits.
+Whoever may write Secrets in the platform's namespace could put digits of their choice into the Secret before the number changes. The Postgres operator has this right and needs it. It can also run commands in every pod there, so treat it like an administrator of this namespace. If you suspect someone who has or had the right, first make sure that they can write no more. Then delete the Secret `<temporal>-token-generation` right before the deploy that changes the number, because without it the chart always makes new digits.
 
 A changed number does not end a token with an audience like `temporal-system:admin` that was made while the rule was missing, because it contains no generation. Only a new signing key of the cluster does, once the old public key is no longer published.
 
@@ -490,7 +490,7 @@ A render without cluster access (`helm template`, or a GitOps tool that uses it)
 
 ### Is the rule whole?
 
-A successful Helm deploy does not prove it. Helm leaves in place what someone added to the rule by hand. What someone removed comes back without a word. A field that someone changed can make the deploy fail with a conflict on the policy or its binding. The script compares the `spec` of both objects with the installed release and changes nothing:
+A successful Helm deploy does not prove it. Helm leaves in place what someone added to the rule by hand. What someone removed comes back without a word. A field that someone changed can make the deploy fail with an error that names the policy or its binding. The script compares the `spec` of both objects with the installed release and changes nothing:
 
 ```sh
 tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
@@ -502,24 +502,25 @@ tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
 | `different` | 10 | It names the object that is missing or changed, or says that policy and binding come from different revisions. Follow "Restoring the rule" |
 | `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule. After a failed `helm rollback`, Helm may no longer record which revision is installed. Then deploy again before you run the script |
 
-Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run. It also needs a Helm release. Where a tool applies the output of `helm template`, it can only say `cannot read`. There, compare the `spec` of both live objects with the manifest that the tool applied, here and under "Restoring the rule", and skip `helm history`. In the policy the API server adds `matchPolicy: Equivalent`, an empty `namespaceSelector` and `objectSelector`, and `scope: "*"`; these are no change. If you render the chart anew for this, the 32 digits differ as well. Any other difference counts as `different`.
+Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run. It also needs a Helm release. Where a tool applies the output of `helm template`, it can only say `cannot read`. There, compare the `spec` of both live objects with the manifest that the tool applied, here and under "Restoring the rule", and skip step 1 there. In the policy the API server adds `matchPolicy: Equivalent`, an empty `namespaceSelector` and `objectSelector`, and `scope: "*"`; these are no change. If you render the chart anew for this, the 32 digits differ as well. Any other difference counts as `different`.
 
 ### Restoring the rule
 
-1. Look at `helm history <release> -n <ns>`. If the last revision is `pending-…` and no deploy is running, Helm refuses every deploy. Settle that before you delete anything, or the cluster stays without the rule. Do not use `helm rollback` for it.
-2. Run the script and follow its answer:
-   - `same`: delete nothing and go on with step 4.
-   - `different`, and it names nothing but missing objects: deploy the installed release again.
-   - Any other `different`: delete both objects and then deploy: `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`.
-   - `cannot read`: delete nothing and remove the reason first. Check the names. After a failed `helm rollback`, deploy again. Only if that deploy fails because of a conflict on the policy or its binding, delete both and deploy once more.
-3. After a deploy, run the script again. It must say `same`.
-4. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
+Use one cluster for every command: `--context <context>` for `kubectl` and `--kube-context <context>` for `helm`. "Deploy" means the newest chart that you have deployed or tried to deploy, with its values, also when that deploy was cut off or failed, or when a `helm rollback` failed after it. Do not go back to an older chart here: the database schema may already be newer (see "Schema migrations").
+
+"Delete both" means `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`. Do it only where a step says so, and deploy right after it: until then the rule is missing. Step 6 ends the tokens with a generation that someone got in that time, so never leave it out.
+
+1. Look at `helm history <release> -n <ns>`. If the last revision is `pending-…` and no deploy is running, a deploy was cut off, and Helm refuses every further one. Remove Helm's record of this one revision with `kubectl delete secret -n <ns> sh.helm.release.v1.<release>.v<number>`, and deploy, with `helm upgrade --install` if it was the only revision. If this deploy fails because of the rule, go on with step 2. Do not use `helm rollback` or `helm uninstall` for it.
+2. Run the script. If it says `different` and names more than missing objects, delete both. If it says `cannot read`, remove the reason first; after a failed `helm rollback`, go on with step 3.
+3. Deploy. If this fails because of the policy or its binding, with a conflict or `is invalid`, delete both and deploy again. That can happen even after `same`, when someone had undone a change by hand. After any other error, delete nothing and remove its cause first.
+4. Run the script again. It must say `same`. If not, go back to step 2.
+5. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
 
    ```sh
    kubectl create token <temporal>-operator -n <ns> --audience <temporal>-frontend.<ns>.svc/rule-check
    ```
 
-5. Change the number in a second deploy.
+6. Change the number in a second deploy. If this one fails with such an error, delete both, deploy again, and then use another new number in one more deploy, because the rule was missing for a moment.
 
 **In an emergency.** Almost every new pod in the cluster needs a token, and the rule looks at each request. If it ever keeps unrelated pods from starting, delete the binding with `kubectl delete validatingadmissionpolicybinding <rule>`. From then on whoever may create tokens or pods, in any namespace, can get any of them. The next deploy brings the binding back, and the problem with it. Restore the rule once the cause is gone.
 
