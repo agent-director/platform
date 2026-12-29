@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import os
 import stat
 from pathlib import Path
 
@@ -151,6 +152,48 @@ def test_encrypting_for_nobody_is_refused(tmp_path: Path) -> None:
     with pytest.raises(BackupNotConfigured):
         backup_crypto.encrypt_file(plain, tmp_path / "out.age", [])
     assert not (tmp_path / "out.age").exists()
+
+
+def test_encrypt_file_rejects_symlink_and_fifo_without_creating_cipher(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "real.bin"
+    target.write_bytes(b"secret")
+    link = tmp_path / "link.bin"
+    link.symlink_to(target)
+    fifo = tmp_path / "pipe.bin"
+    os.mkfifo(fifo)
+    for bad in (link, fifo):
+        cipher = tmp_path / f"{bad.name}.age"
+        with pytest.raises(OSError):
+            backup_crypto.encrypt_file(bad, cipher, [_VALID])
+        assert not cipher.exists()
+
+
+def test_encrypt_file_supports_explicit_dir_fds(tmp_path: Path) -> None:
+    identity = new_identity()
+    plain_dir = tmp_path / "plain"
+    cipher_dir = tmp_path / "cipher"
+    plain_dir.mkdir()
+    cipher_dir.mkdir()
+    plain = plain_dir / "data.dump"
+    plain.write_bytes(b"PGDMP-dir-fd")
+    cipher = cipher_dir / "data.dump.age"
+    plain_fd = os.open(plain_dir, os.O_RDONLY | os.O_DIRECTORY)
+    cipher_fd = os.open(cipher_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        encrypted = backup_crypto.encrypt_file(
+            plain,
+            cipher,
+            [str(identity.to_public())],
+            plain_dir_fd=plain_fd,
+            cipher_dir_fd=cipher_fd,
+        )
+    finally:
+        os.close(plain_fd)
+        os.close(cipher_fd)
+    assert encrypted.plain_bytes == len(b"PGDMP-dir-fd")
+    assert decrypt(cipher.read_bytes(), identity) == b"PGDMP-dir-fd"
 
 
 def test_digest_file_matches_hashlib_in_one_pass(tmp_path: Path) -> None:

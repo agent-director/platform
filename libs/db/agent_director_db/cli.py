@@ -68,11 +68,13 @@ def _settle_stderr() -> None:
     try:
         sys.stderr.flush()
     except OSError:
+        target = sys.stderr.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stderr.fileno())
-        finally:
-            os.close(devnull)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
 
 
 def _describe(exc: BaseException) -> str:

@@ -1430,6 +1430,20 @@ def test_an_unusable_credential_file_is_named_and_not_shown(
     assert _names(tmp_path / "work") == set()
 
 
+@pytest.mark.parametrize("kind", ["fifo", "dir"])
+def test_a_non_regular_credential_file_is_refused_without_blocking(
+    tmp_path: Path, kind: str
+) -> None:
+    (tmp_path / "username").write_bytes(b"usable")
+    target = tmp_path / "password"
+    if kind == "fifo":
+        os.mkfifo(target)
+    else:
+        target.mkdir()
+    with pytest.raises(BackupConfigError, match="password"):
+        backup_set._credential(tmp_path, "password")
+
+
 def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> None:
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "real")

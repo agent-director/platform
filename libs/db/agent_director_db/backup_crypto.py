@@ -163,22 +163,18 @@ def encrypt_file(
     parsed = [_x25519.Recipient.from_str(entry) for entry in recipients]
     if not parsed:
         raise BackupNotConfigured(RECIPIENTS_VARIABLE)
-    plain_fd = _open_regular_read(plain, dir_fd=plain_dir_fd)
-    try:
-        cipher_target: Path | str = cipher.name if cipher_dir_fd is not None else cipher
+    cipher_target: Path | str = cipher.name if cipher_dir_fd is not None else cipher
+    with os.fdopen(_open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
         cipher_fd = os.open(
             cipher_target,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             _PRIVATE_FILE_MODE,
             dir_fd=cipher_dir_fd,
         )
-    except BaseException:
-        os.close(plain_fd)
-        raise
-    with os.fdopen(cipher_fd, "wb") as sink, os.fdopen(plain_fd, "rb") as source:
-        reader = _HashingReader(source)
-        writer = _HashingWriter(sink)
-        _pyrage.encrypt_io(reader, writer, parsed)
+        with os.fdopen(cipher_fd, "wb") as sink:
+            reader = _HashingReader(source)
+            writer = _HashingWriter(sink)
+            _pyrage.encrypt_io(reader, writer, parsed)
     digests = FileDigests(
         writer.sha256.hexdigest(), base64.b64encode(writer.md5.digest()).decode()
     )

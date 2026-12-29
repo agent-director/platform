@@ -130,6 +130,23 @@ def test_heads_and_help_open_no_database_connection() -> None:
         assert _run(argv, {}).returncode == 0
 
 
+def test_settle_stderr_keeps_exit_code_when_fd_2_is_closed() -> None:
+    script = (
+        "import os, sys; "
+        "from agent_director_db import cli; "
+        "os.close(2); "
+        "sys.stderr.write('buffered'); "
+        "cli._settle_stderr()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0
+
+
 def test_vikunja_help_lists_prepare_and_provision() -> None:
     result = _run(["vikunja", "--help"], {})
     assert result.returncode == 0

@@ -230,10 +230,6 @@ def _open_own_directory(path: Path) -> int:
     return fd
 
 
-def _require_own_directory(path: Path) -> None:
-    os.close(_open_own_directory(path))
-
-
 def _require_apart(work: Path, out: Path) -> None:
     work_real, out_real = work.resolve(), out.resolve()
     if work_real.is_relative_to(out_real):
@@ -242,8 +238,8 @@ def _require_apart(work: Path, out: Path) -> None:
         raise BackupSetError("the work folder must not hold the output folder")
 
 
-def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
-    """Create ``path`` with mode ``0700``, or make an own directory private.
+def _open_private_directory(path: Path, *, for_plain_data: bool = False) -> int:
+    """Create ``path`` with mode ``0700``, or make an own directory private, and return its fd.
 
     Some mounts ignore or refuse a change of the mode. With ``for_plain_data`` a
     directory that stays open to others is refused.
@@ -263,10 +259,16 @@ def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
                 f"{path} cannot be made private; use a folder on a file system "
                 "that keeps permissions"
             )
-    except OSError as exc:
-        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
-    finally:
+    except BaseException as exc:
         os.close(fd)
+        if isinstance(exc, OSError):
+            raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+        raise
+    return fd
+
+
+def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
+    os.close(_open_private_directory(path, for_plain_data=for_plain_data))
 
 
 class Folder:
@@ -297,16 +299,24 @@ class Folder:
             os.close(self._descriptor)
             self._descriptor = None
 
-    def hold(self, names: tuple[str, ...] = ()) -> None:
+    def hold(
+        self,
+        names: tuple[str, ...] = (),
+        *,
+        opener: Callable[[Path], int] | None = None,
+    ) -> None:
         """Lock the folder and claim ``names``, without a signal in between.
 
         ``LockTimeout`` says that another run holds it. Nothing is claimed then.
         """
         with hold_signals():
             try:
-                self._descriptor = os.open(
-                    self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                )
+                if opener is not None:
+                    self._descriptor = opener(self.path)
+                else:
+                    self._descriptor = os.open(
+                        self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    )
                 fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise LockTimeout(
@@ -659,8 +669,10 @@ def dump_set(
     when a signal ends this function.
     """
     work = folder.path
-    _private_directory(work, for_plain_data=True)
-    folder.hold(_PLAIN_FILES)
+    folder.hold(
+        _PLAIN_FILES,
+        opener=lambda path: _open_private_directory(path, for_plain_data=True),
+    )
     # First of all: a run that was killed leaves its plain files behind, and they
     # must not stay when this run is refused.
     folder.clear()
@@ -914,12 +926,10 @@ def seal_set(
     function.
     """
     work, out = work_folder.path, out_folder.path
-    _require_own_directory(work)
-    work_folder.hold(_PLAIN_FILES)
+    work_folder.hold(_PLAIN_FILES, opener=_open_own_directory)
     try:
         _require_apart(work, out)
-        _private_directory(out)
-        out_folder.hold()
+        out_folder.hold(opener=_open_private_directory)
         given = _read_input(environ, work_folder, out_folder)
         out_folder.claim(_SEALED_FILES)
         out_folder.clear()

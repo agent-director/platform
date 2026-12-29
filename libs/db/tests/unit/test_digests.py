@@ -395,11 +395,17 @@ def test_the_session_survives_a_long_dump_whatever_the_database_sets(
                 )
             )
     assert scalar(fresh_db.owner, "SHOW transaction_timeout") == "2s"
+    assert scalar(fresh_db.owner, "SHOW statement_timeout") == "2s"
     with _autocommit(fresh_db.owner) as connection:
+
+        def slow_dump(_snapshot: str) -> None:
+            time.sleep(2.1)
+            connection.exec_driver_sql("SELECT pg_sleep(2.1)")
+
         taken = snapshot_digests(
             connection,
             lock_timeout_s=30,
-            during=lambda _snapshot: time.sleep(2.5),
+            during=slow_dump,
             remaining=lambda _: left,
         )
     assert taken.tables["notes"].rows == 2
