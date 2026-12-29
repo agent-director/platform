@@ -797,6 +797,9 @@ def _relation_gaps(
                         f"TO {role.quoted}"
                     )
         found.add(kind, ("relation", name), statements)
+    if role.tables is not None:
+        for missing_table in sorted(set(role.tables) - tables):
+            found.add(RELATIONS, ("relation", missing_table))
     return tables
 
 

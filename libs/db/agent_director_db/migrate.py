@@ -225,7 +225,16 @@ def _version_table_exists(conn: Connection) -> bool:
 def current_revision(conn: Connection) -> str | None:
     if not _version_table_exists(conn):
         return None
-    return MigrationContext.configure(conn).get_current_revision()
+    heads = MigrationContext.configure(conn).get_current_heads()
+    if not heads:
+        return None
+    if len(heads) > 1:
+        listed = ", ".join(sorted(heads))
+        raise SchemaAheadError(
+            f"public.alembic_version holds {len(heads)} revisions ({listed}); "
+            "only a single linear revision is supported"
+        )
+    return heads[0]
 
 
 def _pending_count(script: ScriptDirectory, current: str | None, head: str) -> int:

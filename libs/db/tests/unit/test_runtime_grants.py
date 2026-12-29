@@ -2916,6 +2916,51 @@ class Release:
     holds: str
 
 
+def _with_worker_revisions(
+    monkeypatch: pytest.MonkeyPatch,
+    extra: helpers.RevisionTableListing,
+) -> helpers.RevisionTableListing:
+    updated: helpers.RevisionTableListing = {**helpers.WORKER_TABLES, **extra}
+    monkeypatch.setattr(helpers, "WORKER_TABLES", updated)
+    monkeypatch.setattr(
+        helpers,
+        "RUNTIME_ROLES",
+        tuple(
+            helpers.RuntimeRole(
+                role.x_key,
+                role.env_key,
+                role.default,
+                revision=role.revision,
+                tables=updated,
+            )
+            if role.x_key == "worker_role"
+            else role
+            for role in helpers.RUNTIME_ROLES
+        ),
+    )
+    return updated
+
+
+def _prepare_worker_note_revision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> list[str]:
+    _with_worker_revisions(
+        monkeypatch,
+        {
+            NEXT: {
+                "runs": (
+                    helpers.ColumnPrivilege("INSERT", ("worker_note",)),
+                    helpers.ColumnPrivilege("UPDATE", ("worker_note",)),
+                )
+            }
+        },
+    )
+    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(tmp_path)])
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, NEXT)
+    return ["ALTER TABLE public.runs ADD COLUMN worker_note text", *op.statements]
+
+
 @pytest.fixture(
     params=[
         "role",
@@ -2930,31 +2975,16 @@ def release(
     request: pytest.FixtureRequest, migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Release]:
     if request.param == "worker column":
-        updated_tables: helpers.RevisionTableListing = {
-            **helpers.WORKER_TABLES,
-            NEXT: {
-                "runs": (
-                    helpers.ColumnPrivilege("INSERT", ("worker_note",)),
-                    helpers.ColumnPrivilege("UPDATE", ("worker_note",)),
-                )
+        _with_worker_revisions(
+            monkeypatch,
+            {
+                NEXT: {
+                    "runs": (
+                        helpers.ColumnPrivilege("INSERT", ("worker_note",)),
+                        helpers.ColumnPrivilege("UPDATE", ("worker_note",)),
+                    )
+                }
             },
-        }
-        monkeypatch.setattr(helpers, "WORKER_TABLES", updated_tables)
-        monkeypatch.setattr(
-            helpers,
-            "RUNTIME_ROLES",
-            tuple(
-                helpers.RuntimeRole(
-                    role.x_key,
-                    role.env_key,
-                    role.default,
-                    revision=role.revision,
-                    tables=updated_tables,
-                )
-                if role.x_key == "worker_role"
-                else role
-                for role in helpers.RUNTIME_ROLES
-            ),
         )
         op = RecordingOp()
         helpers.grant_narrowed_roles(op, NEXT)
@@ -3205,6 +3235,11 @@ def test_every_entry_names_a_packaged_revision() -> None:
         ),
     }
     assert named <= known
+    for role in helpers.RUNTIME_ROLES:
+        if role.tables is None:
+            continue
+        for revision in role.tables:
+            assert role.revision in migrate.applied_revisions(script, revision)
 
 
 def test_a_column_added_later_does_not_change_what_an_older_revision_renders(
@@ -3226,52 +3261,10 @@ def test_a_column_added_later_does_not_change_what_an_older_revision_renders(
     assert helpers.update_columns("users") == ()
 
 
-def _with_worker_revisions(
-    monkeypatch: pytest.MonkeyPatch,
-    extra: helpers.RevisionTableListing,
-) -> helpers.RevisionTableListing:
-    updated: helpers.RevisionTableListing = {**helpers.WORKER_TABLES, **extra}
-    monkeypatch.setattr(helpers, "WORKER_TABLES", updated)
-    monkeypatch.setattr(
-        helpers,
-        "RUNTIME_ROLES",
-        tuple(
-            helpers.RuntimeRole(
-                role.x_key,
-                role.env_key,
-                role.default,
-                revision=role.revision,
-                tables=updated,
-            )
-            if role.x_key == "worker_role"
-            else role
-            for role in helpers.RUNTIME_ROLES
-        ),
-    )
-    return updated
-
-
 def test_worker_column_upgrade_refuses_missing_extra_and_unknown_revision(
     migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _with_worker_revisions(
-        monkeypatch,
-        {
-            NEXT: {
-                "runs": (
-                    helpers.ColumnPrivilege("INSERT", ("worker_note",)),
-                    helpers.ColumnPrivilege("UPDATE", ("worker_note",)),
-                )
-            }
-        },
-    )
-    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(tmp_path)])
-    op = RecordingOp()
-    helpers.grant_narrowed_roles(op, NEXT)
-    valid_statements = [
-        "ALTER TABLE public.runs ADD COLUMN worker_note text",
-        *op.statements,
-    ]
+    valid_statements = _prepare_worker_note_revision(monkeypatch, tmp_path)
 
     # Extra right granted by the revision is refused and rolled back.
     extra_result, _ = _upgrade_to_next(
@@ -3294,12 +3287,15 @@ def test_worker_column_upgrade_refuses_missing_extra_and_unknown_revision(
     assert isinstance(upgraded, migrate.UpgradeResult)
     assert upgraded.outcome is UpgradeOutcome.UPGRADED
 
-    # Missing right after upgrade is refused, and repair prints the exact grant.
+    # Missing right after upgrade is refused before backup, and repair prints the exact grant.
     _owner_executes(
         migrated_db, "REVOKE UPDATE (worker_note) ON public.runs FROM platform_worker"
     )
-    missing_result, _ = _upgrade_to_next(migrated_db, tmp_path, valid_statements)
+    missing_result, missing_hook = _upgrade_to_next(
+        migrated_db, tmp_path, valid_statements
+    )
     assert isinstance(missing_result, RuntimeGrantsError)
+    assert missing_hook.calls == []
     repair = _repair(migrated_db)
     assert repair == [
         "GRANT UPDATE (worker_note) ON TABLE public.runs TO platform_worker"
@@ -3307,34 +3303,68 @@ def test_worker_column_upgrade_refuses_missing_extra_and_unknown_revision(
     _owner_executes(migrated_db, *repair)
     assert _repair(migrated_db) == []
 
-    # Unknown revision in alembic_version is refused by both upgrade and repair.
+    # Multiple rows in alembic_version are refused with a clear message.
     _owner_executes(
-        migrated_db, "UPDATE public.alembic_version SET version_num = '9999_unknown'"
+        migrated_db,
+        f"INSERT INTO public.alembic_version (version_num) VALUES ('{BASELINE}')",
     )
-    with pytest.raises(migrate.SchemaAheadError):
+    with pytest.raises(migrate.SchemaAheadError, match="holds 2 revisions"):
         migrate.upgrade(
             migrated_db.owner,
             lock_timeout_s=30,
             backup=NoopHook(),
             version_locations=[str(tmp_path)],
         )
-    with pytest.raises(migrate.SchemaAheadError):
+    with pytest.raises(migrate.SchemaAheadError, match="holds 2 revisions"):
+        _repair(migrated_db)
+    _owner_executes(
+        migrated_db,
+        f"DELETE FROM public.alembic_version WHERE version_num = '{BASELINE}'",
+    )
+
+    # Unknown revision in alembic_version is refused by both upgrade and repair.
+    _owner_executes(
+        migrated_db, "UPDATE public.alembic_version SET version_num = '9999_unknown'"
+    )
+    with pytest.raises(migrate.SchemaAheadError, match="9999_unknown"):
+        migrate.upgrade(
+            migrated_db.owner,
+            lock_timeout_s=30,
+            backup=NoopHook(),
+            version_locations=[str(tmp_path)],
+        )
+    with pytest.raises(migrate.SchemaAheadError, match="9999_unknown"):
         _repair(migrated_db)
 
-    # Unknown revision in WORKER_TABLES fails the post-DDL check at head.
+    # Unapplied/unknown revision in WORKER_TABLES fails the head check (revisions=None),
+    # both for a missing column on an existing table and for a non-existent table.
     _owner_executes(
         migrated_db, f"UPDATE public.alembic_version SET version_num = '{NEXT}'"
     )
-    _with_worker_revisions(
-        monkeypatch,
-        {"9999_ghost": {"runs": (helpers.ColumnPrivilege("INSERT", ("ghost_col",)),)}},
-    )
-    engine = create_sync(migrated_db.owner)
-    try:
-        with engine.connect() as connection, pytest.raises(RuntimeGrantsError):
-            runtime_grants.verify_runtime_role_grants(connection)
-    finally:
-        engine.dispose()
+    for ghost_tables, expected_kind in (
+        (
+            {
+                "9999_ghost": {
+                    "runs": (helpers.ColumnPrivilege("INSERT", ("ghost_col",)),)
+                }
+            },
+            runtime_grants.COLUMNS,
+        ),
+        (
+            {"9999_ghost": {"ghost_table": ("SELECT",)}},
+            runtime_grants.RELATIONS,
+        ),
+    ):
+        _with_worker_revisions(monkeypatch, ghost_tables)
+        engine = create_sync(migrated_db.owner)
+        try:
+            with (
+                engine.connect() as connection,
+                pytest.raises(RuntimeGrantsError, match=expected_kind),
+            ):
+                runtime_grants.verify_runtime_role_grants(connection)
+        finally:
+            engine.dispose()
 
 
 def test_worker_column_interrupted_upgrade_resumes_cleanly(
@@ -3390,21 +3420,31 @@ def test_worker_column_interrupted_upgrade_resumes_cleanly(
     # At rev1 the database has no drift against rev1's rules (rev2 is not required yet).
     assert _repair(migrated_db) == []
 
-    # Drift against rev1 is still caught before retry.
-    _owner_executes(
-        migrated_db, "REVOKE UPDATE (worker_note) ON public.runs FROM platform_worker"
-    )
-    hook = RecordingHook()
-    with pytest.raises(RuntimeGrantsError):
-        migrate.upgrade(
-            migrated_db.owner,
-            lock_timeout_s=30,
-            backup=hook,
-            version_locations=[str(tmp_path)],
-        )
-    assert hook.calls == []
-    _owner_executes(migrated_db, *_repair(migrated_db))
-    assert _repair(migrated_db) == []
+    # Both missing and extra rights at rev1 are caught before retry.
+    for drift, expected_repair in (
+        (
+            "REVOKE UPDATE (worker_note) ON public.runs FROM platform_worker",
+            ["GRANT UPDATE (worker_note) ON TABLE public.runs TO platform_worker"],
+        ),
+        (
+            "GRANT INSERT (origin) ON public.runs TO platform_worker",
+            ["REVOKE INSERT (origin) ON TABLE public.runs FROM platform_worker"],
+        ),
+    ):
+        _owner_executes(migrated_db, drift)
+        hook = RecordingHook()
+        with pytest.raises(RuntimeGrantsError):
+            migrate.upgrade(
+                migrated_db.owner,
+                lock_timeout_s=30,
+                backup=hook,
+                version_locations=[str(tmp_path)],
+            )
+        assert hook.calls == []
+        repair = _repair(migrated_db)
+        assert repair == expected_repair
+        _owner_executes(migrated_db, *repair)
+        assert _repair(migrated_db) == []
 
     # Fix rev2 and resume: upgrades cleanly from rev1 to rev2.
     write_test_revision(
@@ -3454,21 +3494,7 @@ def test_worker_column_restore_of_older_backup_is_accepted_and_upgrades(
     assert dump.returncode == 0, dump.stderr
 
     # Now the newer release adds a worker column in NEXT.
-    _with_worker_revisions(
-        monkeypatch,
-        {
-            NEXT: {
-                "runs": (
-                    helpers.ColumnPrivilege("INSERT", ("worker_note",)),
-                    helpers.ColumnPrivilege("UPDATE", ("worker_note",)),
-                )
-            }
-        },
-    )
-    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(tmp_path)])
-    op = RecordingOp()
-    helpers.grant_narrowed_roles(op, NEXT)
-    statements = ["ALTER TABLE public.runs ADD COLUMN worker_note text", *op.statements]
+    statements = _prepare_worker_note_revision(monkeypatch, tmp_path)
 
     # Upgrade the original database to NEXT.
     upgraded, _ = _upgrade_to_next(migrated_db, tmp_path, statements)
@@ -3566,3 +3592,113 @@ def test_worker_column_restore_of_older_backup_is_accepted_and_upgrades(
                     sql.Identifier(restored_name)
                 )
             )
+
+
+def test_worker_new_table_noop_revision_and_revoke_on_postgres(
+    migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rev1 = "9002_add_scratch"
+    rev2 = "9003_noop_for_worker"
+    rev3 = "9004_revoke_scratch"
+    _with_worker_revisions(
+        monkeypatch,
+        {
+            rev1: {
+                "worker_scratch": (
+                    "SELECT",
+                    helpers.ColumnPrivilege("INSERT", ("id", "note")),
+                )
+            },
+            rev3: {"worker_scratch": (helpers.RevokePrivilege("INSERT", ("note",)),)},
+        },
+    )
+    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(tmp_path)])
+    op1 = RecordingOp()
+    helpers.grant_narrowed_roles(op1, rev1)
+    op2 = RecordingOp()
+    helpers.grant_narrowed_roles(op2, rev2)
+    assert op2.statements == []
+    op3 = RecordingOp()
+    helpers.grant_narrowed_roles(op3, rev3)
+
+    write_test_revision(
+        tmp_path,
+        rev1,
+        packaged_head(),
+        [
+            "CREATE TABLE public.worker_scratch (id text PRIMARY KEY, note text)",
+            *op1.statements,
+        ],
+    )
+    write_test_revision(tmp_path, rev2, rev1, [])
+    write_test_revision(tmp_path, rev3, rev2, op3.statements)
+
+    result = migrate.upgrade(
+        migrated_db.owner,
+        lock_timeout_s=30,
+        backup=NoopHook(),
+        version_locations=[str(tmp_path)],
+    )
+    assert result.outcome is UpgradeOutcome.UPGRADED
+    assert result.to_rev == rev3
+    assert scalar(
+        migrated_db.owner,
+        "SELECT has_table_privilege('platform_worker', 'public.worker_scratch', 'SELECT')"
+        " AND has_column_privilege('platform_worker', 'public.worker_scratch', 'id', 'INSERT')"
+        " AND NOT has_column_privilege('platform_worker', 'public.worker_scratch', 'note', 'INSERT')",
+    )
+    assert _repair(migrated_db) == []
+
+    # Re-granting the revoked column is refused as an extra right.
+    _owner_executes(
+        migrated_db,
+        "GRANT INSERT (note) ON public.worker_scratch TO platform_worker",
+    )
+    with pytest.raises(RuntimeGrantsError):
+        migrate.upgrade(
+            migrated_db.owner,
+            lock_timeout_s=30,
+            backup=NoopHook(),
+            version_locations=[str(tmp_path)],
+        )
+    assert _repair(migrated_db) == [
+        "REVOKE INSERT (note) ON TABLE public.worker_scratch FROM platform_worker"
+    ]
+
+
+def test_intermediate_revision_with_extra_right_rolls_back_in_its_own_transaction(
+    migrated_db: DbEnv, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rev1 = "9002_bad_intermediate"
+    rev2 = "9003_final"
+    monkeypatch.setattr(migrate, "EXTRA_VERSION_LOCATIONS", [str(tmp_path)])
+    write_test_revision(
+        tmp_path,
+        rev1,
+        packaged_head(),
+        [
+            "ALTER TABLE public.runs ADD COLUMN scratch_col text",
+            "GRANT INSERT (origin) ON public.runs TO platform_worker",
+        ],
+    )
+    write_test_revision(tmp_path, rev2, rev1, [])
+
+    with pytest.raises(RuntimeGrantsError):
+        migrate.upgrade(
+            migrated_db.owner,
+            lock_timeout_s=30,
+            backup=NoopHook(),
+            version_locations=[str(tmp_path)],
+        )
+    assert (
+        scalar(migrated_db.owner, "SELECT version_num FROM alembic_version") == BASELINE
+    )
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+        "WHERE attrelid = 'public.runs'::regclass AND attname = 'scratch_col')",
+    )
+    assert not scalar(
+        migrated_db.owner,
+        "SELECT has_column_privilege('platform_worker', 'public.runs', 'origin', 'INSERT')",
+    )
