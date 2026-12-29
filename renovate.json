@@ -467,6 +467,20 @@
       "automerge": false
     },
     {
+      "description": [
+        "public/mockServiceWorker.js must be the copy that belongs to the installed msw, and a unit test compares them. The recorded contract comes from both packages. So an update needs work by hand and must not hold up other updates."
+      ],
+      "matchPackageNames": [
+        "msw",
+        "@pactflow/pact-msw-adapter"
+      ],
+      "groupName": "api-mocks",
+      "automerge": false,
+      "prBodyNotes": [
+        "Before merging, run `mise exec -- pnpm --filter platform-ui exec msw init public --save` and `mise exec -- pnpm exec nx run ui:pact-record`, and commit the changes."
+      ]
+    },
+    {
       "matchFileNames": [
         "tools/contracts-codegen/package.json"
       ],

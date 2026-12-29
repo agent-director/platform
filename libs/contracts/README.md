@@ -553,7 +553,7 @@ make contracts-export
 python -m contracts.export_api [--check]
 ```
 
-This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, the index of the examples, `examples.index.json`, and the 422 example of each route with a path parameter, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted. Every other example is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest, a contract model or an example, and commit the result. It also writes the TypeScript files of the frontend, which [`apps/ui/README.md`](../../apps/ui/README.md#api-contracts) lists; the Python command alone does not.
+This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, the example index `examples.index.json` and the 422 example of each route with a path parameter. All have sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted. Every other example is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest, a contract model or an example, and commit the result. It also writes the TypeScript files of the frontend, which [`apps/ui/README.md`](../../apps/ui/README.md#api-contracts) lists; the Python command alone does not.
 
 ### Examples
 
@@ -564,7 +564,7 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 | `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when its text differs from the shared one. It keeps the code of the shared one: an example with another code is a variant |
 | `_errors/<status>.json` | The shared primary example of an error status |
 | `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
-| `<domain>/<operationId>.422.json` | Generated for a route with a path parameter; do not edit it. It shows the error for an invalid first parameter, written by the real model. Delete it when its route goes |
+| `<domain>/<operationId>.422.json` | Generated for a route with a path parameter; do not edit it. It shows the error for an invalid first parameter, written by the real model. If the route also has a query or a body, the shared 422 is its variant `422.body`. Delete the file when its route goes |
 | `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |
 
 `contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route (whatever its suffix; hidden files are ignored), so a shared error file can be added only once a route documents its status.

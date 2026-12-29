@@ -17,6 +17,7 @@ from contracts import (
     ConfigUpdateResponse,
     HealthResponse,
 )
+from contracts.uids import CUID2_BODY_PATTERN
 from unified_api.main import create_app
 from unified_api.settings import Settings
 
@@ -337,6 +338,11 @@ def _msw_routes() -> list[tuple[str, str]]:
             for method, route_path in parsed
         ]
     return routes
+
+
+def test_the_merge_script_recognises_the_ids_of_the_contracts() -> None:
+    script = (REPO_ROOT / "apps/ui/scripts/merge-pacts.mjs").read_text(encoding="utf-8")
+    assert f'const ID_PATTERN_END = "-{CUID2_BODY_PATTERN}$";' in script
 
 
 def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:

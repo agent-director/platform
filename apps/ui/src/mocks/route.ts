@@ -6,11 +6,12 @@ import {
 	SCENARIO_KEY_HEADER,
 	SUCCESS_WITHOUT_EXAMPLE,
 	scenarioFor,
+	scenariosOf,
 } from "./scenario.ts";
 
 interface RouteOptions {
-	/** Return false to refuse the request with a 422. Read the body from a clone. */
-	readonly accepts?: (request: Request) => Promise<boolean>;
+	/** The status that refuses the body of a request. Read the body from a clone. */
+	readonly refuse?: (request: Request) => Promise<"415" | "422" | undefined>;
 	/** The body and headers of a success that is not JSON. */
 	readonly download?: (params: PathParams) => {
 		body: Uint8Array<ArrayBuffer>;
@@ -33,8 +34,17 @@ function answer(operationId: OperationId, key: string, label = key) {
 	});
 }
 
-/** The names of the path parameters that break their pattern, in path order. */
-function invalidParams(operationId: OperationId, params: PathParams) {
+/** Answer with the 422 of a query or a body. It is never recorded. */
+function answerInvalidInput(operationId: OperationId) {
+	const own = scenariosOf(operationId).includes("422.body");
+	return answer(operationId, own ? "422.body" : "422", "422.body");
+}
+
+/**
+ * The scenario label of a path with a value that breaks its pattern. The example is
+ * about the first parameter alone, so every other case has a label with a suffix.
+ */
+function pathErrorLabel(operationId: OperationId, params: PathParams) {
 	const { path, params: rules } = ROUTES[operationId];
 	const names = Array.from(path.matchAll(/\{(\w+)\}/g), ([, name]) => name);
 	const invalid = names.filter((name) => {
@@ -42,21 +52,19 @@ function invalidParams(operationId: OperationId, params: PathParams) {
 		if (!pattern) throw new Error(`${operationId}: no pattern for {${name}}`);
 		return !new RegExp(pattern).test(String(params[name]));
 	});
-	return {
-		invalid,
-		onlyFirst: invalid.length === 1 && invalid[0] === names[0],
-	};
+	if (invalid.length === 0) return undefined;
+	return invalid.length === 1 && invalid[0] === names[0] ? "422" : "422.path";
 }
 
 /**
  * The mock of one operation of the API.
  *
- * It checks CSRF and the path parameters as the API does, and then answers with the
+ * It checks CSRF first and the path parameters second. Then it answers with the
  * selected example. It does not check the query or a JSON body.
  */
 export function contractRoute(
 	operationId: OperationId,
-	{ accepts, download }: RouteOptions = {},
+	{ refuse, download }: RouteOptions = {},
 ): HttpResponseResolver {
 	return async ({ request, params }) => {
 		// Node aborts an upload that is still being sent when the answer is ready, and
@@ -65,17 +73,11 @@ export function contractRoute(
 
 		if (!requireCsrf(request)) return answer(operationId, "403");
 
-		// The example describes a request whose first parameter alone is invalid.
-		const { invalid, onlyFirst } = invalidParams(operationId, params);
-		if (invalid.length > 0) {
-			return answer(operationId, "422", onlyFirst ? "422" : "422.path");
-		}
-		if (accepts && !(await accepts(request))) {
-			return answer(operationId, "422", "422.body");
-		}
+		const pathError = pathErrorLabel(operationId, params);
+		if (pathError) return answer(operationId, "422", pathError);
 
-		const key = scenarioFor(operationId, request);
-		if (key === "422") return answer(operationId, "422", "422.body");
+		const key = (await refuse?.(request)) ?? scenarioFor(operationId, request);
+		if (key === "422") return answerInvalidInput(operationId);
 		if (key !== SUCCESS_WITHOUT_EXAMPLE[operationId]) {
 			return answer(operationId, key);
 		}

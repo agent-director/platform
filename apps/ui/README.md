@@ -56,7 +56,10 @@ Each file in `src/mocks/handlers` holds the operations of one part of the API:
 | `usage.ts` | `usage` |
 | `legacy.ts` | None: `/api/config` and `/v1/chat/completions`, which the prototype page uses |
 
-To add an operation, add `http.<method>("<path>", contractRoute("<operationId>"))` to the file of its domain. Write the path as a double-quoted string, with `:name` for a parameter, because `tests/unit/test_module_boundaries.py` reads the source. That test fails when a route of the manifest has no handler or more than one. If the success has no JSON body, also add its status to `SUCCESS_WITHOUT_EXAMPLE` in `scenario.ts`.
+To add an operation, add `http.<method>("<path>", contractRoute("<operationId>"))` to the file of its domain. Write the path as a double-quoted string, with `:name` for a parameter, because `tests/unit/test_module_boundaries.py` reads the source. That test fails when a route of the manifest has no handler or more than one. Two tables in `scenario.ts` may need an entry, and a test names the operation that lacks one:
+
+- `SUCCESS_WITHOUT_EXAMPLE`, if the success has no JSON body;
+- `EXAMPLE_IDS`, if the path has a new parameter, or if the example describes another id than the usual one.
 
 The test next to each file except `legacy.ts` calls `testHandlers`, which tests every scenario, the CSRF check and each path parameter of the handlers in it. An operation with a request body needs a valid one there. The types check its fields, but not patterns or lengths.
 
@@ -70,18 +73,23 @@ setScenario("getMe", "200.observer"); // until resetScenarios()
 
 Call `resetScenarios()` in `afterEach`. For a single request, for example from a development tool, send the header `x-mock-scenario: 200.observer` instead. An unknown scenario is an error.
 
-A mock checks two things itself:
+The mocks keep no state. A `POST` does not change what a later `GET` returns, and an operation returns the same example for every id, filter and page.
+
+A mock checks two things itself, before it looks at the scenario:
 
 - **CSRF:** a `POST`, `PUT`, `PATCH` or `DELETE` needs `X-Platform-CSRF: 1`, and its `Origin`, or else its `Referer`, must match the page. Otherwise the answer is the 403 `csrf_failed`. A browser adds both headers only after the service worker, so there the mock reads `request.referrer`, and a page with the referrer policy `no-referrer` gets the 403. In Node, `mockFetch` sends the headers. The handlers in `legacy.ts` check `X-Requested-With` instead, as the API does today.
 - **Path parameters:** a value that breaks its pattern gives the 422 of the operation. A slug in the form of an id passes, although the API refuses it, because the pattern does not show that rule.
 
-It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. The upload of a bundle needs a file in the part `bundle`.
+It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. The upload of a bundle needs a multipart form (else 415) with a file in the part `bundle` (else 422).
+
+The API differs in two more ways: it checks who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
 
 ### The recorded contract
 
 `pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and for each of them:
 
-- the primary example of each 2xx status and of the 404;
+- the primary example of each 2xx status;
+- the 404, for a path that ends in an unknown id;
 - the 422 of an invalid first path parameter.
 
 Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape and everything else exactly. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
@@ -98,4 +106,4 @@ mise exec -- pnpm exec nx run ui:pact-record
 
 - Every operation of the contracts has a mock, so a page needs no backend.
 - Send `X-Platform-CSRF: 1` with every `POST`, `PUT`, `PATCH` and `DELETE`.
-- Start `worker` from `browser.ts` only in development.
+- In development only, call `await worker.start()` with the `worker` of `browser.ts` before the first request.

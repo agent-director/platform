@@ -8,7 +8,7 @@ function isSameOrigin(address: string): boolean {
 }
 
 /**
- * Return whether a request passes the CSRF check of the API.
+ * Return whether a request passes the CSRF check that the contract describes.
  *
  * An unsafe method needs `X-Platform-CSRF: 1` and a matching `Origin`, or a matching
  * `Referer` when there is no `Origin`. A browser writes both headers only when it

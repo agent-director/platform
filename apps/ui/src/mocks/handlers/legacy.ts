@@ -1,15 +1,15 @@
 import { HttpResponse, http } from "msw";
 
-export interface ModelConfigContract {
+interface ModelConfigContract {
 	model_list: Array<{ model_name: string }>;
 	router_settings: Record<string, unknown>;
 }
 
-export interface ConfigUpdateRequestContract {
+interface ConfigUpdateRequestContract {
 	config_yaml: string;
 }
 
-export interface ConfigUpdateResponseContract {
+interface ConfigUpdateResponseContract {
 	status: "pr_created";
 	url: string;
 	pr_url?: string;

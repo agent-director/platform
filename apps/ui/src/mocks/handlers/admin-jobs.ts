@@ -1,21 +1,23 @@
 import { http } from "msw";
 import { contractRoute } from "../route.ts";
 
-/** True for a form with a file in the part `bundle`. */
-async function hasBundle(request: Request): Promise<boolean> {
+/** An upload is a form with a file in the part `bundle`. */
+async function refuseUpload(request: Request) {
+	const type = request.headers.get("content-type") ?? "";
+	if (!type.startsWith("multipart/form-data")) return "415";
 	// Reading the request itself would lose the recording of the whole test file.
 	const form = await request
 		.clone()
 		.formData()
 		.catch(() => null);
-	return form?.get("bundle") instanceof File;
+	return form?.get("bundle") instanceof File ? undefined : "422";
 }
 
 export const adminJobHandlers = [
 	http.post("/api/admin/exports", contractRoute("createExport")),
 	http.post(
 		"/api/admin/import-bundles",
-		contractRoute("uploadImportBundle", { accepts: hasBundle }),
+		contractRoute("uploadImportBundle", { refuse: refuseUpload }),
 	),
 	http.post("/api/admin/imports", contractRoute("createImport")),
 	http.get("/api/admin/jobs", contractRoute("listAdminJobs")),

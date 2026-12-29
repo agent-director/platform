@@ -5,7 +5,12 @@ import { test } from "node:test";
 import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
 import { legacyHandlers } from "./handlers/legacy.ts";
 import { handlers } from "./handlers.ts";
-import { scenariosOf } from "./scenario.ts";
+import {
+	examplePath,
+	mockFetch,
+	SCENARIO_KEY_HEADER,
+	scenariosOf,
+} from "./scenario.ts";
 import { startMockServer } from "./testing.ts";
 
 const uiRoot = path.resolve(import.meta.dirname, "../..");
@@ -21,6 +26,15 @@ test("every operation has one handler, and only legacy routes have another", () 
 		({ method, mswPath }) => `${method} ${mswPath}`,
 	);
 	assert.deepEqual(mocked.sort(), operations.sort());
+});
+
+test("every operation answers as itself", async () => {
+	for (const [id, { method }] of Object.entries(ROUTES)) {
+		const path = examplePath(id as OperationId);
+		const response = await mockFetch(path, { method });
+		const key = response.headers.get(SCENARIO_KEY_HEADER);
+		assert.ok(key?.startsWith(`${id}:`), `${id} is answered by ${key}`);
+	}
 });
 
 test("the scenarios cover every documented status", () => {
@@ -58,16 +72,10 @@ test("the browser worker belongs to the installed version of MSW", () => {
 		path.join(uiRoot, "public/mockServiceWorker.js"),
 		"utf8",
 	);
-	const { version } = JSON.parse(
-		fs.readFileSync(path.join(msw, "package.json"), "utf8"),
-	);
 	assert.ok(
-		worker.includes(`const PACKAGE_VERSION = '${version}'`),
+		worker ===
+			fs.readFileSync(path.join(msw, "lib/mockServiceWorker.js"), "utf8"),
 		"run `mise exec -- pnpm --filter platform-ui exec msw init public --save`",
-	);
-	assert.equal(
-		worker,
-		fs.readFileSync(path.join(msw, "lib/mockServiceWorker.js"), "utf8"),
 	);
 });
 

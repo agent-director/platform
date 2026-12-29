@@ -30,15 +30,21 @@ testHandlers(import.meta.filename, adminJobHandlers, {
 test("uploadImportBundle needs a form with a file in the part `bundle`", async () => {
 	const text = new FormData();
 	text.set("bundle", "age");
-	for (const body of [bundleForm("file"), text, "age", null]) {
+	const cases = [
+		[bundleForm("file"), "422.body"],
+		[text, "422.body"],
+		["age", "415"],
+		[null, "415"],
+	] as const;
+	for (const [body, key] of cases) {
 		const response = await mockFetch("/api/admin/import-bundles", {
 			method: "POST",
 			body,
 		});
-		assert.equal(response.status, 422);
+		assert.equal(response.status, Number.parseInt(key, 10));
 		assert.equal(
 			response.headers.get(SCENARIO_KEY_HEADER),
-			"uploadImportBundle:422.body",
+			`uploadImportBundle:${key}`,
 		);
 	}
 });

@@ -41,7 +41,7 @@ make replay-fixtures
 
 The generator (`apps/core/tests/regenerate_replay_fixtures.py`) runs each workflow against the SDK time-skipping test server, including the `AgentWorkflow` signal-path history (`update_status`). Regenerate a single history with `make replay-fixtures REPLAY_ARGS="--only agent_workflow_signal_history.json"`. Output is normalized (worker identity, run IDs, event times and per-run server metadata), so a fixture only changes when its recorded history content changes (workflow commands, activity inputs or results, retry policies, or an SDK version bump). Add new histories to the generator and to `EXPECTED_HISTORY_FIXTURES` in `test_orchestrator.py`. Never regenerate fixtures to silence an unintended replay failure.
 
-The frontend tests (`apps/ui/src/**/*.test.ts`) run with Node's native test runner and cover the page, the MSW contract handlers and the generated contract files (`make test` or `mise exec -- pnpm --filter platform-ui run test`).
+The frontend tests (`apps/ui/src/**/*.test.ts`) run with Node's native test runner and cover the page, the MSW contract handlers, the script that records the contract and the generated contract files (`make test` or `mise exec -- pnpm --filter platform-ui run test`).
 
 The unit suite does not create a live Kubernetes cluster or build Docker images. The only image it pulls is the PostgreSQL test server's, on macOS. You can also run per-project targets with isolated `--basetemp` directories via Nx (`make nx-affected` or `mise exec -- pnpm exec nx run-many -t test --parallel=3`).
 

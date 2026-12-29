@@ -276,10 +276,11 @@ export function merge(fragmentDir, document = readJson(documentPath)) {
 	return `${JSON.stringify(mergeInteractions(recorded, document), null, 2)}\n`;
 }
 
-function recordTests() {
+/** Run the tests with recording on and return the contract. */
+export function recordContract(spawn = spawnSync) {
 	const fragmentDir = mkdtempSync(path.join(tmpdir(), "pacts-"));
 	try {
-		const { status, error } = spawnSync(
+		const { status, error } = spawn(
 			"pnpm",
 			["--fail-if-no-match", "--filter", "platform-ui", "run", "test"],
 			{
@@ -300,9 +301,12 @@ function recordTests() {
 	}
 }
 
-/** Throw when the committed contract is not the one that was just recorded. */
-export function assertCurrent(contract, committed) {
-	if (committed !== contract) {
+/** Write the contract to `file`, or throw when `file` does not hold it. */
+export function writeOrCheck(mode, contract, file = pactPath) {
+	if (mode === "record") {
+		mkdirSync(path.dirname(file), { recursive: true });
+		writeFileSync(file, contract);
+	} else if (!existsSync(file) || readFileSync(file, "utf8") !== contract) {
 		throw new Error(
 			"apps/ui/pacts is out of date: run `mise exec -- pnpm exec nx run ui:pact-record` and commit the result",
 		);
@@ -316,17 +320,7 @@ if (import.meta.main) {
 		process.exit(2);
 	}
 	try {
-		const contract = recordTests();
-		if (mode === "check") {
-			const isCommitted = existsSync(pactPath);
-			assertCurrent(
-				contract,
-				isCommitted ? readFileSync(pactPath, "utf8") : "",
-			);
-		} else {
-			mkdirSync(path.dirname(pactPath), { recursive: true });
-			writeFileSync(pactPath, contract);
-		}
+		writeOrCheck(mode, recordContract());
 	} catch (error) {
 		console.error(error.message);
 		process.exit(1);

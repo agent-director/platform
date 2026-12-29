@@ -12,7 +12,8 @@ test("the glob of the test script finds the contract and handler tests", () => {
 	const glob = /^node --test "([^"]+)"$/.exec(manifest.scripts.test)?.[1];
 	assert.ok(glob, `unexpected test script: ${manifest.scripts.test}`);
 	const files = fs.globSync(glob, { cwd: uiRoot });
-	for (const directory of ["src/contracts/", "src/mocks/handlers/"]) {
-		assert.ok(files.some((file) => file.startsWith(directory)));
+	const folders = new Set(files.map((file) => path.dirname(file)));
+	for (const folder of ["src/contracts", "src/mocks", "src/mocks/handlers"]) {
+		assert.ok(folders.has(folder), folder);
 	}
 });

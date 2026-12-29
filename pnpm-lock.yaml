@@ -35,7 +35,7 @@ importers:
     devDependencies:
       '@pactflow/pact-msw-adapter':
         specifier: 4.0.3
-        version: 4.0.3(msw@3.0.10(@types/node@26.6.11)(supports-color@7.2.0)(typescript@7.0.2))
+        version: 4.0.3(msw@3.0.10(@types/node@26.6.11)(supports-color@10.2.2)(typescript@7.0.2))
       '@types/node':
         specifier: 26.6.12
         version: 26.6.12
@@ -1620,9 +1620,9 @@ snapshots:
 
   '@open-draft/until@3.0.1': {}
 
-  '@pactflow/pact-msw-adapter@4.0.3(msw@3.0.10(@types/node@26.6.11)(supports-color@7.2.0)(typescript@7.0.2))':
+  '@pactflow/pact-msw-adapter@4.0.3(msw@3.0.10(@types/node@26.6.11)(supports-color@10.2.2)(typescript@7.0.2))':
     dependencies:
-      msw: 3.0.10(@types/node@26.6.11)(supports-color@7.2.0)(typescript@7.0.2)
+      msw: 3.0.10(@types/node@26.6.11)(supports-color@10.2.2)(typescript@7.0.2)
 
   '@redocly/ajv@8.11.2':
     dependencies:

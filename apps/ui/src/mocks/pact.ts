@@ -25,10 +25,10 @@ export function startRecording(
 		options: {
 			consumer: "platform-ui",
 			providers: { "unified-api": ["/api/", "/health"] },
-			includeUrl: ["/api/", "/health"],
 			pactOutDir: path.join(fragmentDir, path.basename(testFile)),
-			// The adapter leaves out a request that takes longer. Its default is 200 ms.
-			timeout: 5000,
+			// The adapter leaves out a request that takes longer to answer, and keeps the
+			// process alive for this long after the last one.
+			timeout: 1000,
 			logger: {
 				debug: ignore,
 				info: ignore,

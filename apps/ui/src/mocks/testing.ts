@@ -109,6 +109,8 @@ export function testHandlers(
 
 	for (const operationId of handlers.map(operationOf)) {
 		const { method, path: template, params } = ROUTES[operationId];
+		const names = Object.keys(params);
+		const scenarios = scenariosOf(operationId);
 		const { json, form, query } = requests[operationId] ?? {};
 		const send = (
 			path = examplePath(operationId),
@@ -122,8 +124,9 @@ export function testHandlers(
 			});
 
 		test(`${operationId} is requested with a body exactly when it has one`, () => {
-			const documented = scenariosOf(operationId).includes("400");
-			assert.equal(json !== undefined || form !== undefined, documented);
+			// Exactly the routes with a request body document a 400.
+			const hasBody = scenarios.includes("400");
+			assert.equal(json !== undefined || form !== undefined, hasBody);
 		});
 
 		test(`${operationId} answers with a success by default`, async () => {
@@ -131,27 +134,33 @@ export function testHandlers(
 			await assertAnswer(await send(), operationId, key);
 		});
 
-		for (const key of scenariosOf(operationId)) {
+		for (const key of scenarios) {
 			test(`${operationId} answers with the scenario ${key}`, async () => {
 				setScenario(operationId, key);
+				const unknown = Object.entries(EXAMPLE_IDS.unknown).filter(
+					([name]) => key === "404" && name === names.at(-1),
+				);
+				const path = examplePath(operationId, Object.fromEntries(unknown));
 				const label = key === "422" ? "422.body" : key;
-				await assertAnswer(await send(), operationId, key, label);
+				const example = scenarios.includes(label) ? label : key;
+				await assertAnswer(await send(path), operationId, example, label);
 			});
 		}
 
-		for (const name of Object.keys(params)) {
+		for (const name of names) {
 			test(`${operationId} refuses an invalid ${name}`, async () => {
 				const invalid = EXAMPLE_IDS.invalid[name === "slug" ? "slug" : "id"];
 				const path = examplePath(operationId, { [name]: invalid });
 				const isFirst = template.split("{")[1]?.startsWith(`${name}}`);
 				const label = isFirst ? "422" : "422.path";
+				setScenario(operationId, "404"); // the path is checked before the scenario
 				await assertAnswer(await send(path), operationId, "422", label);
 			});
 		}
 
-		if (Object.keys(params).length > 1) {
+		if (names.length > 1) {
 			test(`${operationId} refuses two invalid path parameters`, async () => {
-				const invalid = Object.keys(params).map((name) => [name, "!"]);
+				const invalid = names.map((name) => [name, "!"]);
 				const path = examplePath(operationId, Object.fromEntries(invalid));
 				await assertAnswer(await send(path), operationId, "422", "422.path");
 			});
@@ -163,9 +172,14 @@ export function testHandlers(
 					{ "X-Platform-CSRF": "" },
 					{ Origin: "https://evil.example" },
 				];
+				// CSRF is checked before the path.
+				const invalid = names.map((name) => [name, "!"]);
+				const badPath = examplePath(operationId, Object.fromEntries(invalid));
 				for (const headers of failures) {
-					const response = await send(undefined, headers);
-					await assertAnswer(response, operationId, "403");
+					for (const path of [undefined, badPath]) {
+						const response = await send(path, headers);
+						await assertAnswer(response, operationId, "403");
+					}
 				}
 			});
 		}

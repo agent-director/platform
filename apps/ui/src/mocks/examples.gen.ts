@@ -2006,6 +2006,10 @@ export const EXAMPLES: Readonly<
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
+    },
     "429": {
       "detail": "too many requests",
       "code": "rate_limited"
@@ -2632,6 +2636,10 @@ export const EXAMPLES: Readonly<
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
+    },
     "429": {
       "detail": "too many requests",
       "code": "rate_limited"
@@ -2668,6 +2676,10 @@ export const EXAMPLES: Readonly<
     "422": {
       "code": "validation_failed",
       "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
     },
     "429": {
       "detail": "too many requests",
@@ -2890,6 +2902,10 @@ export const EXAMPLES: Readonly<
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
+    },
     "429": {
       "detail": "too many requests",
       "code": "rate_limited"
@@ -3107,6 +3123,10 @@ export const EXAMPLES: Readonly<
     "422": {
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
     },
     "429": {
       "detail": "too many requests",
@@ -3358,6 +3378,10 @@ export const EXAMPLES: Readonly<
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
+    },
     "429": {
       "detail": "too many requests",
       "code": "rate_limited"
@@ -3475,6 +3499,10 @@ export const EXAMPLES: Readonly<
       "code": "validation_failed",
       "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
+    },
     "422.slug_mismatch": {
       "detail": "definition.slug must equal the slug in the path",
       "code": "validation_failed"
@@ -3516,6 +3544,10 @@ export const EXAMPLES: Readonly<
     "422": {
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
     },
     "429": {
       "detail": "too many requests",
@@ -3563,6 +3595,10 @@ export const EXAMPLES: Readonly<
     "422": {
       "code": "validation_failed",
       "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
     },
     "429": {
       "detail": "too many requests",
@@ -3662,6 +3698,10 @@ export const EXAMPLES: Readonly<
     "422": {
       "code": "validation_failed",
       "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
+      "detail": "<unknown field>: Extra inputs are not permitted",
+      "code": "validation_failed"
     },
     "429": {
       "detail": "too many requests",

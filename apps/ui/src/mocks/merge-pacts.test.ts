@@ -10,7 +10,9 @@ const script = path.resolve(
 	import.meta.dirname,
 	"../../scripts/merge-pacts.mjs",
 );
-const { assertCurrent, merge, mergeInteractions } = await import(script);
+const { merge, mergeInteractions, recordContract, writeOrCheck } = await import(
+	script
+);
 
 const ID = "project-aexample0000000000000001";
 const ID_PATTERN = "^project-[a-z][a-z0-9]{23}$";
@@ -26,7 +28,6 @@ const error = json({
 	properties: { detail: { type: "string" } },
 });
 const nullable = (schema: object) => ({ anyOf: [schema, { type: "null" }] });
-const idParam = { in: "path", name: "project_id", schema: {} };
 
 const PROJECT = {
 	type: "object",
@@ -39,6 +40,27 @@ const PROJECT = {
 		created_at: { type: "string", format: "date-time" },
 		archived_at: nullable({ type: "string", format: "date-time" }),
 		grants: { type: "object", additionalProperties: { type: "string" } },
+		phase: {
+			anyOf: [
+				{ type: "string", enum: ["open", "closed"] },
+				{ type: "string", pattern: ID_PATTERN },
+			],
+		},
+		links: {
+			anyOf: [
+				{ type: "string" },
+				{ type: "array", items: { type: "string", pattern: ID_PATTERN } },
+			],
+		},
+		target: {
+			anyOf: [
+				{ type: "object", required: ["name"] },
+				{
+					type: "object",
+					properties: { id: { type: "string", pattern: ID_PATTERN } },
+				},
+			],
+		},
 		subject: {
 			anyOf: [
 				{ type: "string", pattern: "^user-[a-z][a-z0-9]{23}$" },
@@ -79,7 +101,6 @@ const document = {
 			patch: {
 				operationId: "updateProject",
 				"x-status": "implemented",
-				parameters: [idParam],
 				responses: {
 					200: json({ $ref: "#/components/schemas/Project" }),
 					404: error,
@@ -88,13 +109,12 @@ const document = {
 			},
 			get: {
 				operationId: "getProject",
-				"x-status": "planned",
+				"x-status": "implemented",
 				responses: { 200: {} },
 			},
 			delete: {
 				operationId: "deleteProject",
 				"x-status": "planned",
-				parameters: [idParam],
 				responses: { 204: {} },
 			},
 		},
@@ -102,7 +122,6 @@ const document = {
 			get: {
 				operationId: "download",
 				"x-status": "implemented",
-				parameters: [idParam],
 				responses: { 200: { content: { "application/octet-stream": {} } } },
 			},
 		},
@@ -202,6 +221,9 @@ const UPDATE = interaction(
 		...project,
 		owner_id: ID,
 		subject: ID,
+		phase: ID,
+		links: [ID],
+		target: { id: ID },
 		parent: { kind: "project", id: ID },
 	},
 	{ requestBody: { goals: "x" } },
@@ -218,9 +240,10 @@ const INVALID = interaction(
 	{ detail: "bad" },
 	{ requestBody: { goals: "x" } },
 );
-const COMPLETE = [LIST, UPDATE, MISSING, INVALID];
+const READ = interaction(`GET /api/projects/${ID}`, "getProject:200", {});
+const COMPLETE = [LIST, READ, UPDATE, MISSING, INVALID];
 
-const describe = (interactions: Interaction[]): string[] =>
+const descriptionsOf = (interactions: Interaction[]): string[] =>
 	mergeInteractions(interactions, document).interactions.map(
 		(item: { description: string }) => item.description,
 	);
@@ -230,13 +253,14 @@ const only = (interactions: Interaction[], description: string) =>
 	);
 const DESCRIPTIONS = [
 	"GET /api/projects -> 200",
+	"GET /api/projects/{project_id} -> 200",
 	"PATCH /api/projects/{project_id} -> 200",
 	"PATCH /api/projects/{project_id} -> 404",
 	"PATCH /api/projects/{project_id} -> 422",
 ];
 
 test("an interaction is built from an allowlist", () => {
-	assert.deepEqual(only(COMPLETE, DESCRIPTIONS[2] ?? ""), {
+	assert.deepEqual(only(COMPLETE, "PATCH /api/projects/{project_id} -> 404"), {
 		description: "PATCH /api/projects/{project_id} -> 404",
 		providerStates: [{ name: "updateProject:404" }],
 		request: {
@@ -292,9 +316,19 @@ test("ids, times and cursors match by shape, everything else exactly", () => {
 	);
 	assert.deepEqual(
 		Object.keys(
-			only(COMPLETE, DESCRIPTIONS[1] ?? "").response.matchingRules.body,
+			only(COMPLETE, "PATCH /api/projects/{project_id} -> 200").response
+				.matchingRules.body,
 		),
-		["$.created_at", "$.id", "$.owner_id", "$.parent.id", "$.subject"],
+		[
+			"$.created_at",
+			"$.id",
+			"$.links[0]",
+			"$.owner_id",
+			"$.parent.id",
+			"$.phase",
+			"$.subject",
+			"$.target.id",
+		],
 	);
 	const closed = structuredClone(LIST);
 	closed.response.body = {
@@ -317,18 +351,18 @@ test("only a primary 2xx, 404 or 422 of an implemented route is kept", () => {
 		interaction(`GET /api/projects/${ID}/file`, "download:200", "age"),
 		interaction("POST /api/projects/import", "upload:201", {}),
 	];
-	assert.deepEqual(describe([...dropped, ...COMPLETE]), DESCRIPTIONS);
+	assert.deepEqual(descriptionsOf([...dropped, ...COMPLETE]), DESCRIPTIONS);
 });
 
 test("a path belongs to the most literal template", () => {
 	const literal = interaction("GET /api/projects/import", "getImport:200", {});
-	assert.deepEqual(describe([literal, ...COMPLETE]), DESCRIPTIONS);
+	assert.deepEqual(descriptionsOf([literal, ...COMPLETE]), DESCRIPTIONS);
 });
 
 test("a path without an operation is dropped with a warning", (t) => {
 	const warn = t.mock.method(console, "warn", () => {});
 	const legacy = interaction("GET /api/config", "x:200", {});
-	assert.deepEqual(describe([legacy, ...COMPLETE]), DESCRIPTIONS);
+	assert.deepEqual(descriptionsOf([legacy, ...COMPLETE]), DESCRIPTIONS);
 	assert.match(String(warn.mock.calls[0]?.arguments[0]), /GET \/api\/config/);
 });
 
@@ -337,45 +371,45 @@ test("the order of the recordings does not matter, and repeats count once", () =
 		JSON.stringify(mergeInteractions(interactions, document));
 	const repeated = [...COMPLETE, ...COMPLETE].reverse();
 	assert.equal(text(repeated), text(COMPLETE));
+	assert.deepEqual(descriptionsOf(repeated), DESCRIPTIONS);
 });
 
 test("a recording that contradicts itself or the document is refused", () => {
 	const other = structuredClone(UPDATE);
 	other.request.body = { goals: "y" };
 	assert.throws(
-		() => describe([...COMPLETE, other]),
+		() => descriptionsOf([...COMPLETE, other]),
 		/PATCH \/api\/projects\/\{project_id\} -> 200: two different/,
 	);
 
 	const wrongKey = interaction("GET /api/projects", "updateProject:200", {});
-	assert.throws(() => describe([wrongKey]), /listProjects.*updateProject:200/);
+	assert.throws(
+		() => descriptionsOf([wrongKey]),
+		/listProjects.*updateProject:200/,
+	);
 
 	const wrongStatus = structuredClone(LIST);
 	wrongStatus.response.status = 201;
-	assert.throws(() => describe([wrongStatus]), /listProjects:200.*201/);
+	assert.throws(() => descriptionsOf([wrongStatus]), /listProjects:200.*201/);
 
 	const noKey = structuredClone(LIST);
 	Object.assign(noKey.response.headers, { "x-mock-scenario-key": undefined });
-	assert.throws(() => describe([noKey]), /listProjects.*x-mock-scenario-key/);
+	assert.throws(
+		() => descriptionsOf([noKey]),
+		/listProjects.*x-mock-scenario-key/,
+	);
 });
 
 test("an interaction that an implemented route lacks is named", () => {
 	assert.throws(
-		() => describe([LIST, UPDATE]),
+		() => descriptionsOf([LIST, READ, UPDATE]),
 		/no recording of updateProject:404, updateProject:422$/,
 	);
-	assert.throws(() => describe([]), /listProjects:200/);
+	assert.throws(() => descriptionsOf([]), /listProjects:200/);
 	assert.throws(
 		() => mergeInteractions([], { paths: {} }),
 		/the contract has no interaction/,
 	);
-});
-
-test("a committed contract that differs from the recording is refused", () => {
-	assertCurrent("{}\n", "{}\n");
-	for (const committed of ["", "{}"]) {
-		assert.throws(() => assertCurrent("{}\n", committed), /out of date/);
-	}
 });
 
 const fragmentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacts-"));
@@ -383,7 +417,7 @@ after(() => fs.rmSync(fragmentDir, { recursive: true, force: true }));
 
 test("the recordings of all test files become one file with sorted keys", () => {
 	for (const [file, interactions] of Object.entries({
-		"b.test.ts": [LIST, INVALID],
+		"b.test.ts": [LIST, READ, INVALID],
 		"a.test.ts": [UPDATE, MISSING],
 	})) {
 		const directory = path.join(fragmentDir, file);
@@ -400,4 +434,23 @@ test("the recordings of all test files become one file with sorted keys", () => 
 		JSON.parse(JSON.stringify(mergeInteractions(COMPLETE, document))),
 	);
 	assert.ok(text.indexOf('"archived_at"') < text.indexOf('"created_at"'));
+});
+
+test("record writes the contract, and check only compares it", () => {
+	const file = path.join(fragmentDir, "new/pact.json");
+	assert.throws(() => writeOrCheck("check", "{}\n", file), /out of date/);
+	assert.equal(fs.existsSync(file), false);
+
+	writeOrCheck("record", "{}\n", file);
+	writeOrCheck("check", "{}\n", file);
+	assert.throws(() => writeOrCheck("check", "[]\n", file), /out of date/);
+	assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
+});
+
+test("a failed test run gives no contract", () => {
+	const recording = (result: object) => () => recordContract(() => result);
+	assert.throws(recording({ status: 1 }), /the tests failed/);
+	assert.throws(recording({ status: null }), /the tests failed/);
+	assert.throws(recording({ error: new Error("no pnpm") }), /no pnpm/);
+	assert.throws(recording({ status: 0 }), /no recording of getHealth:200/);
 });

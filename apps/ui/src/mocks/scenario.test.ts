@@ -4,6 +4,7 @@ import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
 import { EXAMPLES } from "./examples.gen.ts";
 import {
 	defaultScenario,
+	EXAMPLE_IDS,
 	exampleFor,
 	examplePath,
 	mockFetch,
@@ -14,6 +15,13 @@ import {
 import { startMockServer } from "./testing.ts";
 
 startMockServer();
+
+/** The value that `examplePath` gives a parameter. */
+const exampleValue = (operationId: OperationId, name: string) =>
+	examplePath(operationId).split("/")[
+		ROUTES[operationId].path.split("/").indexOf(`{${name}}`)
+	] ?? "";
+const idOf = (value: string) => new RegExp(`"${value.split("-")[0]}-[a-z]`);
 
 const getMe = async (headers: Record<string, string> = {}) =>
 	(await mockFetch("/api/me", { headers })).json();
@@ -60,21 +68,61 @@ test("the default scenario is a success", () => {
 });
 
 test("a path names what its example describes", () => {
-	let compared = 0;
-	for (const [id, { path, params }] of Object.entries(ROUTES)) {
+	const unnamed: string[] = [];
+	for (const [id, { params }] of Object.entries(ROUTES)) {
 		const operationId = id as OperationId;
 		const example = EXAMPLES[operationId][defaultScenario(operationId)];
-		const text = JSON.stringify(example ?? null);
-		const segments = examplePath(operationId).split("/");
+		if (!example) continue;
+		const text = JSON.stringify(example);
 		for (const [name, { pattern }] of Object.entries(params)) {
-			const value = segments[path.split("/").indexOf(`{${name}}`)] ?? "";
+			const value = exampleValue(operationId, name);
 			assert.match(value, new RegExp(pattern ?? ""), operationId);
 			// An example can leave a parameter out, but it may not name another one.
-			const kind = name === "slug" ? `"slug":"` : `"${value.split("-")[0]}-`;
-			if (!text.includes(kind)) continue;
-			assert.ok(text.includes(`"${value}"`), `${operationId}: ${value}`);
-			compared += 1;
+			const kind = name === "slug" ? /"(slug|logical_model)":"/ : idOf(value);
+			if (!kind.test(text)) unnamed.push(`${id} ${name}`);
+			else assert.ok(text.includes(`"${value}"`), `${id}: ${value}`);
 		}
 	}
-	assert.ok(compared > 10, `${compared}`);
+	assert.deepEqual(unnamed, [
+		"getModelStatus slug",
+		"linkUserIdentity user_id",
+		"listMembers project_id",
+		"listProjectModels project_id",
+		"listUserIdentities user_id",
+		"putMember project_id",
+		"verifyUserIdentity user_id",
+	]);
+});
+
+test("no example has an unknown id", () => {
+	const text = JSON.stringify(EXAMPLES);
+	assert.deepEqual(
+		Object.keys(EXAMPLE_IDS.unknown).sort(),
+		Object.keys(EXAMPLE_IDS.valid).sort(),
+	);
+	for (const value of Object.values(EXAMPLE_IDS.unknown)) {
+		assert.ok(!text.includes(value), value);
+	}
+});
+
+test("a path parameter without a value or a pattern is an error", async () => {
+	const { params } = ROUTES.getProject;
+	const missing = { project_id: undefined } as unknown as Record<
+		string,
+		string
+	>;
+	assert.throws(
+		() => examplePath("getProject", missing),
+		/no value for "project_id"/,
+	);
+
+	const { project_id } = params;
+	const writable = params as Record<string, object | undefined>;
+	writable.project_id = {};
+	try {
+		const response = await mockFetch(examplePath("getProject"));
+		assert.equal(response.status, 500);
+	} finally {
+		writable.project_id = project_id;
+	}
 });

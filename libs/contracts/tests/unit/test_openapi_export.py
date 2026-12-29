@@ -342,7 +342,8 @@ def _patterns(node: object) -> set[str]:
 
 def test_an_id_is_recognised_by_the_end_of_its_pattern() -> None:
     # apps/ui/scripts/merge-pacts.mjs tells an id, which verifies by its shape, from
-    # a slug, which must be equal, by this ending.
+    # a slug, which must be equal, by this ending. test_module_boundaries.py compares
+    # the script's copy of it.
     ending = f"-{CUID2_BODY_PATTERN}$"
     found = _patterns(build_openapi())
     ids = found & {id_pattern(prefix) for prefix in FIRST_PARTY_PREFIXES.values()}
@@ -946,6 +947,30 @@ def test_variants_are_listed_next_to_the_primary_example() -> None:
     }
 
 
+def test_a_route_with_a_path_and_other_input_has_two_validation_errors() -> None:
+    responses = {200: Created, **errors(422)}
+    path = {"path": "/things/{item_id}", "path_params": ThingPath}
+    routes = [
+        route(operation_id="queried", query=ItemQuery, responses=responses, **path),
+        route(operation_id="sent", request=ItemBody, responses=responses, **path),
+        route(operation_id="pathOnly", responses=responses, **path),
+        route(operation_id="queryOnly", query=ItemQuery, responses=responses),
+    ]
+    files = [f"catalog/{item.operation_id}.200.json" for item in routes]
+    files += ["_errors/422.json", "catalog/sent.422.json"]
+    index = resolve_examples(routes, files)
+    shared = "examples/_errors/422.json"
+    assert index["sent"]["422"] == "examples/catalog/sent.422.json"
+    assert index["sent"]["422.body"] == index["queried"]["422.body"] == shared
+    assert "422.body" not in index["pathOnly"].keys() | index["queryOnly"].keys()
+
+    own = resolve_examples(routes, [*files, "catalog/sent.422.body.json"])
+    assert own["sent"]["422.body"] == "examples/catalog/sent.422.body.json"
+
+    with pytest.raises(ContractError, match=r"missing example: sent 422\.body"):
+        resolve_examples(routes, [name for name in files if "_errors" not in name])
+
+
 def test_responses_without_a_json_body_are_exempt() -> None:
     assert example_is_exempt(None)
     assert example_is_exempt(Binary)
@@ -1029,9 +1054,15 @@ class ProjectModel(BaseModel):
     slug: Slug
 
 
-class SlugFirst(BaseModel):
-    slug: Slug
+class UserAndSlug(BaseModel):
     user_id: UserId
+    slug: Slug
+
+
+class Unchecked(BaseModel):
+    project_id: Annotated[
+        str, Field(json_schema_extra={"pattern": id_pattern("project")})
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1043,8 +1074,9 @@ class SlugFirst(BaseModel):
             "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'",
         ),
         (
+            # The order of the path counts, not the order of the fields.
             "/models/{slug}/users/{user_id}",
-            SlugFirst,
+            UserAndSlug,
             "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'",
         ),
     ],
@@ -1073,6 +1105,26 @@ def test_a_path_parameter_of_an_unknown_kind_stops_the_export() -> None:
     )
     with pytest.raises(ContractError, match=r"listThings: .*\{item_id\}"):
         path_error_examples([unknown])
+
+
+def test_a_path_model_that_accepts_the_invalid_value_stops_the_export() -> None:
+    lax = route(
+        path="/projects/{project_id}",
+        path_params=Unchecked,
+        responses={200: Created, **errors(422)},
+    )
+    with pytest.raises(ContractError, match="listThings: accepts"):
+        path_error_examples([lax])
+
+
+def test_the_index_names_a_path_example_before_its_file_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "catalog/getModel.422.json"
+    files = [file for file in example_files() if file != name]
+    monkeypatch.setattr(export_api, "example_files", lambda: files)
+    index = json.loads(render()[EXAMPLES_INDEX_NAME])
+    assert index["getModel"]["422"] == f"examples/{name}"
 
 
 # The exporter

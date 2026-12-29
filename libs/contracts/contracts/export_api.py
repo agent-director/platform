@@ -43,6 +43,8 @@ DOCUMENT_NAME = "unified-api.openapi.json"
 EXAMPLES_INDEX_NAME = "examples.index.json"
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _SCHEMA_SUFFIX = ".schema.json"
+_ID_PATTERN = re.compile(rf"\^([a-z]+)-{re.escape(CUID2_BODY_PATTERN)}\$")
+_SLUG_PATTERN = TypeAdapter(Slug).json_schema()["pattern"]
 
 
 def _dump(value: object) -> bytes:
@@ -82,45 +84,38 @@ def example_files(directory: Path = OPENAPI_DIR / "examples") -> list[str]:
     )
 
 
-_ID_PATTERN = re.compile(rf"\^([a-z]+)-{re.escape(CUID2_BODY_PATTERN)}\$")
-
-
-_SLUG_PATTERN = TypeAdapter(Slug).json_schema()["pattern"]
-
-
-def _path_values(route: Route, name: str) -> tuple[str, str]:
-    """Return a valid and an invalid value of a path parameter.
+def _path_values(schema: dict[str, Any]) -> tuple[str, str] | None:
+    """Return a valid and an invalid value for the schema of a path parameter.
 
     ``EXAMPLE_IDS`` in ``apps/ui/src/mocks/scenario.ts`` has the same invalid values.
     """
-    assert route.path_params is not None
-    field = route.path_params.model_json_schema()["properties"][name]
-    if match := _ID_PATTERN.fullmatch(field.get("pattern", "")):
+    pattern = schema.get("pattern", "")
+    if match := _ID_PATTERN.fullmatch(pattern):
         return f"{match[1]}-aexample0000000000000001", "not-an-id"
-    if field.get("pattern") == _SLUG_PATTERN:
-        return "platform-default", "Bad_Slug"
-    raise ContractError(
-        f"{route.operation_id}: no example values for the path parameter {{{name}}}"
-    )
+    return ("platform-default", "Bad_Slug") if pattern == _SLUG_PATTERN else None
 
 
 def path_error_examples(routes: Sequence[Route]) -> dict[str, dict[str, str]]:
     """Return the primary 422 example of every route with a path parameter.
 
     The keys are paths relative to ``openapi/examples``. In each example the first
-    path parameter is invalid and the others are valid. The real models write the
-    text, so it equals what the API answers to the same request.
+    path parameter is invalid and the others are valid. The real models and
+    ``format_validation_detail`` write the text.
     """
     examples: dict[str, dict[str, str]] = {}
     for route in routes:
         if route.path_params is None:
             continue
-        names = re.findall(r"\{(\w+)\}", route.path)
-        values = {name: _path_values(route, name) for name in names}
-        request = {
-            name: invalid if name == names[0] else valid
-            for name, (valid, invalid) in values.items()
-        }
+        schemas = route.path_params.model_json_schema()["properties"]
+        request: dict[str, str] = {}
+        for name in re.findall(r"\{(\w+)\}", route.path):
+            values = _path_values(schemas[name])
+            if values is None:
+                raise ContractError(
+                    f"{route.operation_id}: no example values for {{{name}}}"
+                )
+            valid, invalid = values
+            request[name] = valid if request else invalid
         try:
             route.path_params.model_validate(request)
         except ValidationError as error:

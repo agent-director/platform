@@ -27,7 +27,7 @@ const PROJECT_3 = "project-aexample0000000000000003";
 /**
  * Values for path parameters. The valid ones name what the examples describe, and
  * `byOperation` holds the exceptions, so a request and its example belong together.
- * The backend later seeds exactly these ids to check a recorded interaction.
+ * A check of the recorded contract must seed them, and must not seed the unknown ones.
  */
 export const EXAMPLE_IDS = {
 	valid: {
@@ -43,7 +43,15 @@ export const EXAMPLE_IDS = {
 		declineInvitation: { project_id: PROJECT_3 },
 		updateUser: { user_id: "user-aexample0000000000000003" },
 	} as Readonly<Partial<Record<OperationId, Readonly<Record<string, string>>>>>,
-	/** `path_error_examples` in `contracts.export_api` has the same two values. */
+	/** Well-formed values that no example has. The 404 of an operation uses them. */
+	unknown: {
+		project_id: "project-aexample0000000000000404",
+		user_id: "user-aexample0000000000000404",
+		identity_id: "ident-aexample0000000000000404",
+		job_id: "job-aexample0000000000000404",
+		slug: "no-such-model",
+	} as Readonly<Record<string, string>>,
+	/** `_path_values` in `contracts.export_api` has the same two values. */
 	invalid: { id: "not-an-id", slug: "Bad_Slug" },
 } as const;
 
