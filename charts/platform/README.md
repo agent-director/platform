@@ -424,6 +424,100 @@ kubectl get -n <ns> <name from above> -o jsonpath='{.data.tls\.crt}' | base64 -d
 
 A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the existing Secret, so it makes a new certificate under the same name every time. A node may then still hand a new pod the old copy. That server cannot join the others, although Kubernetes shows it as ready. Restart all four server Deployments, with the command under "Temporal configuration changes", to repair it.
 
+## Tokens for Temporal
+
+**Temporal does not check tokens yet, and no pod uses one.** Whoever reaches the frontend still controls Temporal, as "Temporal certificates" says. The full profile already decides who can get a token, so that such tokens are worth something when Temporal starts to ask for them. [ADR 016](../../docs/adr/016-service-tokens.md) gives the reasons.
+
+Kubernetes signs tokens for ServiceAccounts, for any purpose (*audience*) that the requester names. A permission in Temporal is written into that audience:
+
+```text
+<temporal>-frontend.<ns>.svc/g1-<32 random digits>/default:write
+ address                     generation            Temporal namespace and role
+```
+
+An admission rule refuses every request for such a token unless account, permission and requester are on its lists. The rule is a `ValidatingAdmissionPolicy` with a binding of the same name, `<temporal>-tokens-<hash>`, called `<rule>` below. Both belong to the whole cluster, so whoever installs the chart needs the right to create these two kinds. Find the name with:
+
+```sh
+kubectl get validatingadmissionpolicy \
+  -l app.kubernetes.io/component=token-rule,app.kubernetes.io/instance=<release>
+```
+
+If a release in another namespace has the same name, this lists both rules. The one with your namespace in its annotation `agent-director.io/temporal-audience-prefix` is yours.
+
+**Who may have which permission.** All three are for the Temporal namespace in `workers.temporalNamespace`, and a token lives at most one hour.
+
+| ServiceAccount | Role | Who gets the token |
+|---|---|---|
+| `<fullname>-workers`, if `workers.enabled` | `write` | The kubelet, for a pod that runs with this account |
+| `<temporal>-namespace`, if `temporal.server.config.namespaces.create` | `admin` | The kubelet, for a pod that runs with this account |
+| `<temporal>-operator` | `admin` | People who may create tokens for this account. No ServiceAccount, so no install pipeline that runs as one, unless it may impersonate a person |
+
+`<fullname>-workers` also exists in the kind profile, which has no rule. Three rights are as powerful as the permissions themselves. Whoever may create pods in the platform's namespace, or run commands in them, can use its accounts, so never run a sandbox there. A person who may create tokens there, for example with Kubernetes' role `edit`, can get the operator's. Whoever may impersonate a person or a node counts as that person or node.
+
+**Get the operator's token.** This prints it. Put your `workers.temporalNamespace` in place of `default`:
+
+```sh
+kubectl create token <temporal>-operator -n <ns> --duration 1h --audience "$(kubectl get \
+  validatingadmissionpolicy <rule> \
+  -o jsonpath='{.metadata.annotations.agent-director\.io/temporal-audience-prefix}')/default:admin"
+```
+
+A refusal names the rule: `… is forbidden: ValidatingAdmissionPolicy '<rule>' with binding '<rule>' denied request: …`. A pod whose token is refused stays in `ContainerCreating`, and its events show the same text.
+
+**Audiences that nobody in the cluster can get any more.** The rule refuses everything that starts with `<temporal>-frontend.<ns>.svc/` and is not on its lists. It also refuses every audience of the form `<name>:read`, `<name>:write`, `<name>:admin` or `<name>:worker`, in upper or lower case, when `<name>` has no `/` or `:`. Temporal would read such a text as a permission if its settings were ever incomplete. This also affects other programs, for example one that uses `repo:read`. Only `sandbox:read`, `sandbox:write`, `workspace:read` and `workspace:write` are let through, for OpenShell's logins. That is why `workers.temporalNamespace` must not be `sandbox` or `workspace`. It must not be `temporal-system` either, which is Temporal's own.
+
+**Changing `workers.temporalNamespace`.** The old namespace stays in Temporal with its workflows, but nobody can get a permission for it any more. Delete it in Temporal first if you do not need it.
+
+### Changing the generation
+
+A token cannot be withdrawn: not by deleting its pod, and not by deleting its account. The generation is the way to end all of them at once. Set `temporal.access.generation` to a number that you have never used and deploy. The chart then makes new random digits, and no older token fits any more. It keeps number and digits in the Secret `<temporal>-token-generation`, so a deploy with the same number changes nothing. Keep the new number in your values: a deploy that goes back to the old one makes new digits again.
+
+| Change the number after | Because |
+|---|---|
+| The first deploy with this rule, also after `temporal.enabled` was off or an older chart was installed | Helm creates the policy before its binding, and the binding needs about a second to work. The policy shows the generation, so a token could be made in that moment, valid for years |
+| Someone changed or deleted the policy or its binding, even for a moment | The same |
+| A change of the frontend Service's name or namespace (`temporal.nameOverride`, `temporal.fullnameOverride`, `nameOverride`, `fullnameOverride`, the release) | No rule protected the new address before |
+| `helm rollback` (do not use it) or a restore of the cluster's state | Both bring back an older Secret with older digits. A number that equals the restored one changes nothing, so compare the policy's annotation before and after |
+| A token was stolen | It works for up to an hour otherwise |
+
+**Always use two deploys: first make sure that the rule is whole, then change the number.** In a single deploy someone could read the new generation and use it before the rule is back. Only a throw-away test cluster may skip this.
+
+A changed number does not end a token with an audience like `temporal-system:admin` that was made while the rule was missing, because it contains no generation. Only a new signing key of the cluster does, once the old public key is no longer published.
+
+A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the Secret, so every deploy makes a new generation and ends every token.
+
+### Is the rule whole?
+
+A successful Helm deploy does not prove it. Helm leaves in place what someone added to the rule by hand. What someone removed comes back without a word. The script compares the `spec` of both objects with the installed release and changes nothing:
+
+```sh
+tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
+```
+
+| Answer | Exit status | Meaning |
+|---|---|---|
+| `same` | 0 | Policy and binding are those of the installed release. After failed upgrades, those of the last successful one and of every failed one since then count too. So this does not show that a new number is active: compare the policy's annotation |
+| `different` | 10 | It names the object, and says so if it is missing. Follow "Restoring the rule" |
+| `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule |
+
+Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. It needs the rights of the installer, because the API server fills in default values in a dry run.
+
+### Restoring the rule
+
+1. If one of the two objects is missing, deploy the installed release again. After any other change by hand, delete both first: `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`.
+2. Run the script. It must say `same`.
+3. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
+
+   ```sh
+   kubectl create token <temporal>-operator -n <ns> --audience <temporal>-frontend.<ns>.svc/rule-check
+   ```
+
+4. Change the number in a second deploy.
+
+**In an emergency.** Almost every new pod in the cluster needs a token, and the rule looks at each request. If it ever keeps unrelated pods from starting, delete the binding with `kubectl delete validatingadmissionpolicybinding <rule>`. From then on whoever may create tokens can get any of them, so restore the rule afterwards.
+
+**Way back.** Remove `temporal.access` from your values, because a chart from before this rule refuses it, and deploy that chart. It removes the rule, the Secret and the three accounts. For an upgrade to a chart with the rule, do not use `--reuse-values`, which leaves the new setting out. Pass your values file or use `--reset-then-reuse-values`.
+
 ## Ingress
 
 Caddy authenticates through its Tailscale plugin and **overwrites**

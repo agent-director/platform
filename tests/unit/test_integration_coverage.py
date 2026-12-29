@@ -82,6 +82,10 @@ ADMISSION_BINDING = "ValidatingAdmissionPolicyBinding"
 # revision in the message of the refusal. The rest of the policy must be equal.
 LIST_VARIABLE = "approved"
 REVISION = re.compile(r"\(list [0-9a-f]{12}\)")
+# Every render without a cluster makes new random digits for the audiences of Temporal's tokens. Only these 32 digits may
+# differ, and only in the rule for those tokens: the number in front of them, the accounts and the permissions are compared.
+TOKEN_RULE = re.compile(r"\S*temporal-tokens-[0-9a-f]{10}")
+GENERATION_DIGITS = re.compile(r"(?<=/)(g[0-9]+-)[0-9a-f]{32}(?=/)")
 POD_FIELDS = (
     "securityContext",
     "automountServiceAccountToken",
@@ -368,13 +372,16 @@ def field(document: Manifest, path: str) -> object:
 
 
 def admission_parts(document: Manifest) -> dict[str, object]:
-    """The whole spec of the image policy or its binding, without the list of images.
+    """The whole spec of an admission policy or its binding, without the image policy's list.
 
     A kind-only weakening, such as another failure policy, other rules or other actions, must
-    fail the guard. Only the value of the variable ``approved`` and the revision in the message
-    of the refusal may differ, because they come from the list.
+    fail the guard. In the image policy only the value of the variable ``approved`` and the
+    revision in the message of the refusal may differ, because they come from the list. In the
+    rule for Temporal's tokens only the random digits may.
     """
     spec: dict[str, Any] = copy.deepcopy(document["spec"])
+    if TOKEN_RULE.fullmatch(document["metadata"]["name"]):
+        spec = json.loads(GENERATION_DIGITS.sub(r"\1DIGITS", json.dumps(spec)))
     parts: dict[str, object] = {"spec keys": sorted(spec)}
     if document["kind"] == ADMISSION_POLICY:
         variables = spec.pop("variables", None) or []
@@ -832,6 +839,68 @@ def test_guard_reports_a_difference_between_the_renders(
     target[last] = value
     (problem,) = compare(charts, read_exemptions(REPO_ROOT / EXEMPTIONS_FILE))
     assert problem.startswith(f"{name}: {part} {DIFFERS}\n")
+
+
+def token_rule(rendered: list[RenderedChart]) -> Manifest:
+    """The integration run's rule for Temporal's tokens."""
+    platform = next(chart for chart in rendered if chart.name == "platform")
+    (rule,) = (
+        document
+        for (kind, name), document in by_identity(platform.integration).items()
+        if kind == ADMISSION_POLICY and TOKEN_RULE.fullmatch(name)
+    )
+    return rule
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "part"),
+    [
+        ("adm[i", "adm[", "spec.matchConditions"),
+        ("'sandbox:read', ", "", "spec.matchConditions"),
+        ("|platform-workers|", "|platform-other|", "variable forPods"),
+        ("/default:write", "/default:admin", "variable forPods"),
+        ("|platform-temporal-operator|", "|default|", "variable forPeople"),
+        ("system:node:", "system:", "variable node"),
+        ("system:serviceaccount:", "system:x:", "variable person"),
+        ("<= 3600", "<= 36000", "spec.validations"),
+        ('"Fail"', '"Ignore"', "spec.failurePolicy"),
+    ],
+)
+def test_guard_reports_a_change_of_the_rule_for_temporal_tokens(
+    rendered: list[RenderedChart], before: str, after: str, part: str
+) -> None:
+    charts = copy.deepcopy(rendered)
+    rule = token_rule(charts)
+    text = json.dumps(rule["spec"])
+    assert before in text
+    rule["spec"] = json.loads(text.replace(before, after))
+    (problem,) = compare(charts, read_exemptions(REPO_ROOT / EXEMPTIONS_FILE))
+    name = rule["metadata"]["name"]
+    assert problem.startswith(f"{ADMISSION_POLICY}/{name}: {part} {DIFFERS}\n")
+
+
+def test_guard_ignores_only_the_random_digits_of_the_generation(
+    rendered: list[RenderedChart],
+) -> None:
+    charts = copy.deepcopy(rendered)
+    exemptions = read_exemptions(REPO_ROOT / EXEMPTIONS_FILE)
+    rule = token_rule(charts)
+    spec = json.dumps(rule["spec"])
+    (generation,) = set(re.findall(r"/(g1-[0-9a-f]{32})/", spec))
+    rule["spec"] = json.loads(spec.replace(generation, f"g1-{'0' * 32}"))
+    assert compare(charts, exemptions) == []
+    # Another number, digits of another form, and the same digits in another policy are differences.
+    for other in (generation.replace("g1-", "g2-"), "g1-", f"g1-{'0' * 31}"):
+        rule["spec"] = json.loads(spec.replace(generation, other))
+        problems = compare(charts, exemptions)
+        assert [problem.split(" ")[1:3] for problem in problems] == [
+            ["variable", "forPods"],
+            ["variable", "forPeople"],
+        ], other
+    renamed = {**rule, "metadata": {"name": "platform-other-rule"}}
+    assert GENERATION_DIGITS.search(json.dumps(admission_parts(renamed))) is None
+    renamed["spec"] = json.loads(spec)
+    assert generation in json.dumps(admission_parts(renamed))
 
 
 def test_guard_accepts_the_list_and_the_revision_that_a_kind_deploy_changes(

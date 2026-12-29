@@ -317,6 +317,10 @@ temporal:
   tls:
     # Raise it and deploy to replace the certificates that Temporal's servers show each other, and their CA.
     revision: 1
+  access:
+    # Set another number, never used before, and deploy to end every token that anyone got for Temporal. See "Tokens for
+    # Temporal" in the README for when to do it.
+    generation: 1
   server:
     replicaCount: 1
     image:

@@ -1103,6 +1103,9 @@ TEMPORAL_SUFFIXES = (
     "history-headless",
     "matching-headless",
     "worker-headless",
+    "namespace",
+    "operator",
+    "token-generation",
 )
 
 
@@ -1935,6 +1938,7 @@ PLATFORM_PORTS = (
 SUBSTRATE_PORTS = ("ateapi.service.port", "database.port", "rustfs.port")
 BAD_PORTS = (0, 65536)
 BAD_DNS_LABELS = ("Bad_Name", "-leading", "trailing-", "")
+REFUSED_TEMPORAL_NAMESPACES = ("temporal-system", "sandbox", "workspace", "a/b")
 
 
 def rejected(chart: str, key: str, *values: Setting) -> list[tuple[str, str, Setting]]:
@@ -1966,7 +1970,10 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
     *(c for port in SUBSTRATE_PORTS for c in rejected(SUBSTRATE, port, *BAD_PORTS)),
     *rejected(PLATFORM, "database.port", 5544),
     *rejected(PLATFORM, "workers.temporalNamespace", *BAD_DNS_LABELS, "a" * 47),
+    # Temporal's own namespace, the two whose audiences the token rule lets through, and a slash, which ends the generation.
+    *rejected(PLATFORM, "workers.temporalNamespace", *REFUSED_TEMPORAL_NAMESPACES),
     *rejected(PLATFORM, "temporal.tls.revision", 0, -1, "1.5", "one", 2**53),
+    *rejected(PLATFORM, "temporal.access.generation", 0, -1, "1.5", "one", 2**53),
     *rejected(PLATFORM, "workers.substrateNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(PLATFORM, "rustfs.substrateNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(PLATFORM, "rustfs.snapshotBucket", "Invalid_Bucket", "ab", "a" * 64),
@@ -2222,6 +2229,7 @@ def test_cross_field_validation_rejects_invalid_profiles(
         (PLATFORM, "unifiedApi.unknownKey"),
         (PLATFORM, "temporal.unknownKey"),
         (PLATFORM, "temporal.tls.unknownKey"),
+        (PLATFORM, "temporal.access.unknownKey"),
         (SUBSTRATE, "unknownKey"),
         (SUBSTRATE, "ateapi.unknownKey"),
     ],
@@ -6096,3 +6104,432 @@ def test_vikunja_trusts_the_service_ca_on_openshift(chart_dir: str) -> None:
     assert environment(containers["vikunja-prepare"])["AWS_CA_BUNDLE"] == (
         "/etc/rustfs-ca/ca.crt"
     )
+
+
+# --- Who can get a token for Temporal ----------------------------------------------------
+
+TOKEN_POLICY = "ValidatingAdmissionPolicy"
+TOKEN_BINDING = "ValidatingAdmissionPolicyBinding"
+TOKEN_ADDRESS = f"{TEMPORAL_FRONTEND}.{NAMESPACE}.svc"
+TOKEN_PATTERN = "agent-director.io/temporal-permissions-pattern"
+TOKEN_PREFIX = "agent-director.io/temporal-audience-prefix"
+TOKEN_GENERATION = re.compile(r"g[1-9][0-9]*-[0-9a-f]{32}")
+TOKEN_SECRET = f"{RELEASE}-temporal-token-generation"
+TOKEN_NUMBER = "temporal.access.generation"
+WORKERS_OFF: dict[str, Setting] = {"workers.enabled": False}
+NAMESPACE_JOB_OFF: dict[str, Setting] = {
+    "temporal.server.config.namespaces.create": False
+}
+WORKERS_ACCOUNT = workload("workers")
+NAMESPACE_ACCOUNT = f"{RELEASE}-temporal-namespace"
+OPERATOR_ACCOUNT = f"{RELEASE}-temporal-operator"
+
+
+def one_of_kind(documents: list[Manifest], kind: str) -> Manifest:
+    (found,) = (document for document in documents if document["kind"] == kind)
+    return found
+
+
+def token_prefix(documents: list[Manifest]) -> str:
+    """<address>/<generation>, which every audience of this render starts with."""
+    return one_of_kind(documents, TOKEN_POLICY)["metadata"]["annotations"][TOKEN_PREFIX]
+
+
+def token_list(documents: list[Manifest], variable: str) -> list[str]:
+    """The entries of one of the rule's lists. No entry holds a quote, so CEL and JSON differ only in the quotes."""
+    variables = one_of_kind(documents, TOKEN_POLICY)["spec"]["variables"]
+    (expression,) = (
+        item["expression"] for item in variables if item["name"] == variable
+    )
+    return json.loads(expression.replace("'", '"'))
+
+
+def token_generation(documents: list[Manifest]) -> dict[str, str]:
+    data = resource(documents, "Secret", TOKEN_SECRET)["data"]
+    return {key: base64.b64decode(value).decode() for key, value in data.items()}
+
+
+def test_token_rule_is_exactly_the_one_that_was_tried_on_a_cluster(
+    chart_dir: str,
+) -> None:
+    """No unit test can evaluate CEL, so the whole rule is compared as text."""
+    documents = render(Path(chart_dir))
+    policy = one_of_kind(documents, TOKEN_POLICY)
+    prefix = token_prefix(documents)
+    spec = deepcopy(policy["spec"])
+    messages = [item.pop("message") for item in spec["validations"]]
+    assert spec == {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+            "resourceRules": [
+                {
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["serviceaccounts/token"],
+                }
+            ]
+        },
+        "matchConditions": [
+            {
+                "name": "concerns-temporal",
+                "expression": (
+                    f"object.spec.audiences.exists(a, a.startsWith('{TOKEN_ADDRESS}/') || "
+                    r"(a.matches(r'(?i)^[^:/]*:(read|wr[i\x{130}]te|adm[i\x{130}]n|worker)$') && "
+                    "!(a in ['sandbox:read', 'sandbox:write', 'workspace:read', 'workspace:write'])))"
+                ),
+            }
+        ],
+        "variables": [
+            {
+                "name": "wanted",
+                "expression": "request.namespace + '|' + request.name + '|' + object.spec.audiences[0]",
+            },
+            {
+                "name": "forPods",
+                "expression": (
+                    f"['{NAMESPACE}|{WORKERS_ACCOUNT}|{prefix}/default:write', "
+                    f"'{NAMESPACE}|{NAMESPACE_ACCOUNT}|{prefix}/default:admin']"
+                ),
+            },
+            {
+                "name": "forPeople",
+                "expression": f"['{NAMESPACE}|{OPERATOR_ACCOUNT}|{prefix}/default:admin']",
+            },
+            {
+                "name": "node",
+                "expression": (
+                    "'system:nodes' in request.userInfo.groups && "
+                    "request.userInfo.username.startsWith('system:node:') && "
+                    "has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod'"
+                ),
+            },
+            {
+                "name": "person",
+                "expression": (
+                    "!('system:nodes' in request.userInfo.groups) && "
+                    "!('system:serviceaccounts' in request.userInfo.groups) && "
+                    "!request.userInfo.username.startsWith('system:serviceaccount:')"
+                ),
+            },
+        ],
+        "validations": [
+            {
+                "expression": "object.spec.audiences.size() == 1",
+                "reason": "Forbidden",
+            },
+            {
+                "expression": "object.spec.expirationSeconds <= 3600",
+                "reason": "Forbidden",
+            },
+            {
+                "expression": (
+                    "(variables.node && variables.wanted in variables.forPods) || "
+                    "(variables.person && variables.wanted in variables.forPeople)"
+                ),
+                "reason": "Forbidden",
+            },
+        ],
+    }
+    # Each message names a section that the README has.
+    readme = (Path(chart_dir) / "README.md").read_text(encoding="utf-8")
+    assert "\n## Tokens for Temporal\n" in readme
+    assert messages == [
+        f'{reason}; see charts/platform/README.md, "Tokens for Temporal"'
+        for reason in (
+            "a token for Temporal must have exactly one audience",
+            "a token for Temporal may live at most one hour",
+            "this account may not have this permission in Temporal, or not for this requester",
+        )
+    ]
+
+
+def test_token_rule_is_bound_in_every_namespace_and_refuses(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    name = one_of_kind(documents, TOKEN_POLICY)["metadata"]["name"]
+    binding = one_of_kind(documents, TOKEN_BINDING)
+    assert binding["metadata"]["name"] == name
+    # Without matchResources the binding covers every request that the policy matches.
+    assert binding["spec"] == {
+        "policyName": name,
+        "validationActions": ["Deny", "Audit"],
+    }
+    # The README finds both objects with these labels.
+    for kind in (TOKEN_POLICY, TOKEN_BINDING):
+        labels = one_of_kind(documents, kind)["metadata"]["labels"]
+        assert labels == {
+            **TEMPORAL_LABELS,
+            "app.kubernetes.io/component": "token-rule",
+        }
+
+
+@pytest.mark.parametrize(
+    ("settings", "for_pods"),
+    [
+        ({}, [(WORKERS_ACCOUNT, "write"), (NAMESPACE_ACCOUNT, "admin")]),
+        (WORKERS_OFF, [(NAMESPACE_ACCOUNT, "admin")]),
+        (NAMESPACE_JOB_OFF, [(WORKERS_ACCOUNT, "write")]),
+        ({**WORKERS_OFF, **NAMESPACE_JOB_OFF}, []),
+    ],
+    ids=["default", "workers-off", "namespace-job-off", "both-off"],
+)
+def test_token_rule_lists_exactly_the_accounts_of_this_render(
+    chart_dir: str, settings: dict[str, Setting], for_pods: list[tuple[str, str]]
+) -> None:
+    documents = render(
+        Path(chart_dir), {**settings, "workers.temporalNamespace": "tenant-one"}
+    )
+    prefix = token_prefix(documents)
+    assert token_list(documents, "forPods") == [
+        f"{NAMESPACE}|{account}|{prefix}/tenant-one:{role}"
+        for account, role in for_pods
+    ]
+    assert token_list(documents, "forPeople") == [
+        f"{NAMESPACE}|{OPERATOR_ACCOUNT}|{prefix}/tenant-one:admin"
+    ]
+    accounts = [item for item in documents if item["kind"] == "ServiceAccount"]
+    assert {item["metadata"]["name"] for item in accounts} == {
+        workload("temporal-schema"),
+        OPERATOR_ACCOUNT,
+        *(account for account, _ in for_pods),
+    }
+    for account in accounts:
+        assert account["metadata"]["namespace"] == NAMESPACE
+        assert account["automountServiceAccountToken"] is False
+
+
+def test_token_rule_pattern_reads_exactly_the_granted_audiences(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"workers.temporalNamespace": "tenant-one"})
+    annotations = one_of_kind(documents, TOKEN_POLICY)["metadata"]["annotations"]
+    pattern, prefix = re.compile(annotations[TOKEN_PATTERN]), token_prefix(documents)
+    granted = [
+        entry.split("|")[2]
+        for variable in ("forPods", "forPeople")
+        for entry in token_list(documents, variable)
+    ]
+    read = [found.groupdict() for found in map(pattern.search, granted) if found]
+    assert read == [
+        {"namespace": "tenant-one", "role": "write"},
+        {"namespace": "tenant-one", "role": "admin"},
+        {"namespace": "tenant-one", "role": "admin"},
+    ]
+    # No account has this role by default, but Temporal knows it.
+    assert pattern.search(f"{prefix}/tenant-one:read")
+    address, generation = prefix.split("/")
+    refused = [
+        f"{address}/rule-check",
+        f"{address}/g1-{'0' * 32}/tenant-one:write",
+        f"{address.replace('.', 'x', 1)}/{generation}/tenant-one:write",
+        f"other.{address}/{generation}/tenant-one:write",
+        f"{prefix}/default:write",
+        f"{prefix}/tenant-one:worker",
+        f"{prefix}/tenant-one:write.",
+        f"{prefix}/tenant-one:WRITE",
+        "tenant-one:write",
+    ]
+    assert [text for text in refused if pattern.search(text)] == []
+
+
+def test_token_rule_uses_one_generation_in_the_whole_render(chart_dir: str) -> None:
+    chart = Path(chart_dir)
+    first, second = render(chart), render(chart)
+    generations: list[str] = []
+    for documents in (first, second):
+        address, generation = token_prefix(documents).split("/")
+        assert address == TOKEN_ADDRESS
+        assert TOKEN_GENERATION.fullmatch(generation)
+        policy = one_of_kind(documents, TOKEN_POLICY)
+        assert set(TOKEN_GENERATION.findall(json.dumps(policy))) == {generation}
+        stored = token_generation(documents)
+        assert stored == {
+            "number": "1",
+            "epoch": "0",
+            "digits": generation.removeprefix("g1-"),
+        }
+        generations.append(generation)
+    # Without a cluster no earlier value is known, and nobody can predict the new one.
+    assert generations[0] != generations[1]
+
+
+def test_token_rule_changes_with_the_number_and_nothing_else_does(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    before = cluster.upgrade(chart, {})
+    after = cluster.upgrade(chart, {TOKEN_NUMBER: 2})
+    old, new = (token_generation(documents)["digits"] for documents in (before, after))
+
+    def by_name(
+        documents: list[Manifest], digits: str
+    ) -> dict[tuple[str, str], Manifest]:
+        """With the digits of every render made equal, in clear and as a Secret stores them."""
+        text = json.dumps(documents).replace(digits, "D")
+        text = text.replace(base64.b64encode(digits.encode()).decode(), "D")
+        return {
+            (item["kind"], item["metadata"]["name"]): item for item in json.loads(text)
+        }
+
+    first, second = by_name(before, old), by_name(after, new)
+    assert first.keys() == second.keys()
+    policy = one_of_kind(before, TOKEN_POLICY)["metadata"]["name"]
+    changed = {identity for identity in first if first[identity] != second[identity]}
+    assert changed == {("Secret", TOKEN_SECRET), (TOKEN_POLICY, policy)}
+    # Names only: a failing comparison of the documents would print Secrets.
+    secrets_differ = {
+        key
+        for key, value in first["Secret", TOKEN_SECRET]["data"].items()
+        if second["Secret", TOKEN_SECRET]["data"][key] != value
+    }
+    assert secrets_differ == {"number"}
+    lowered = json.dumps(second[TOKEN_POLICY, policy]).replace("/g2-D", "/g1-D")
+    assert json.loads(lowered) == first[TOKEN_POLICY, policy]
+    assert "/g1-" not in json.dumps(second[TOKEN_POLICY, policy])
+
+
+@pytest.mark.parametrize(
+    ("steps", "values"),
+    [
+        # Each step is (number, epoch); the letters say which of the steps share their digits.
+        ([(1, 0), (1, 0), (1, 0)], "AAA"),
+        ([(1, 0), (2, 0), (2, 0)], "ABB"),
+        ([(2, 0), (1, 0)], "AB"),
+        ([(1, 0), (1, 1), (1, 1)], "ABB"),
+        # A sum of the two would not change here.
+        ([(2, 0), (1, 1)], "AB"),
+        ([(1, 0), (2, 0), (1, 0)], "ABC"),
+    ],
+    ids=["equal", "raised", "lowered", "epoch", "cancelling-out", "back-again"],
+)
+def test_token_rule_generation_is_new_whenever_a_number_changes(
+    chart_dir: str,
+    tmp_path: Path,
+    cluster: FakeCluster,
+    steps: list[tuple[int, int]],
+    values: str,
+) -> None:
+    chart = Path(chart_dir)
+    # No value sets the epoch, so a copy of the chart raises it.
+    raised = shutil.copytree(chart, tmp_path / "raised")
+    helpers = raised / "templates" / "_helpers.tpl"
+    source = helpers.read_text(encoding="utf-8")
+    epoch = '{{- define "platform.temporalTokenEpoch" -}}0{{- end -}}'
+    assert source.count(epoch) == 1
+    helpers.write_text(source.replace(epoch, epoch.replace("}0{", "}1{")))
+    seen: list[str] = []
+    for number, step_epoch in steps:
+        documents = cluster.upgrade(
+            raised if step_epoch else chart, {TOKEN_NUMBER: number}
+        )
+        stored = token_generation(documents)
+        assert (stored["number"], stored["epoch"]) == (str(number), str(step_epoch))
+        generation = f"g{number}-{stored['digits']}"
+        assert token_prefix(documents) == f"{TOKEN_ADDRESS}/{generation}"
+        seen.append(stored["digits"])
+    assert [seen.index(digits) for digits in seen] == [
+        values.index(letter) for letter in values
+    ]
+
+
+def test_token_rule_generation_cannot_be_guessed(chart_dir: str) -> None:
+    """Two renders differ even with four random digits, so only the source shows how many there are."""
+    source = (Path(chart_dir) / "templates/_helpers.tpl").read_text(encoding="utf-8")
+    assert source.count("$digits = ") == 1
+    assert source.count("{{- $digits = randAlphaNum 64 | sha256sum | trunc 32 -}}") == 1
+
+
+def test_token_rule_keeps_the_digits_of_a_restored_secret_with_the_same_number(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    """The reason why the README asks for a number that was never used."""
+    chart = Path(chart_dir)
+    old = token_generation(cluster.upgrade(chart, {}))
+    restored = cluster.objects["Secret", TOKEN_SECRET]
+    assert token_generation(cluster.upgrade(chart, {TOKEN_NUMBER: 2})) != old
+    cluster.objects["Secret", TOKEN_SECRET] = restored
+    assert token_generation(cluster.upgrade(chart, {TOKEN_NUMBER: 1})) == old
+
+
+def test_token_rule_takes_only_whole_numbers(chart_dir: str, tmp_path: Path) -> None:
+    chart = Path(chart_dir)
+    for wrong in (1.5, None):
+        stderr = render_error(chart, json_settings={TOKEN_NUMBER: wrong})
+        assert SCHEMA_ERROR in stderr and "/temporal/access" in stderr
+    # Helm reads a number in a values file as a float.
+    values = tmp_path / "values.yaml"
+    for number in (1000000, 2**53 - 1):
+        values.write_text(json.dumps({"temporal": {"access": {"generation": number}}}))
+        prefix = token_prefix(render(chart, values_files=[values]))
+        assert f"/g{number}-" in prefix
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [None, "", "0" * 31, "0" * 33, "A" * 32, "g" * 32, "0" * 32 + "\n"],
+    ids=["missing", "empty", "short", "long", "upper-case", "not-hex", "newline"],
+)
+def test_token_rule_replaces_digits_that_it_did_not_make(
+    chart_dir: str, cluster: FakeCluster, stored: str | None
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {})
+    data = cluster.objects["Secret", TOKEN_SECRET]["data"]
+    if stored is None:
+        del data["digits"]
+    else:
+        data["digits"] = base64.b64encode(stored.encode()).decode()
+    digits = token_generation(cluster.upgrade(chart, {}))["digits"]
+    assert digits != stored
+    assert re.fullmatch(r"[0-9a-f]{32}", digits)
+    # The control: digits of the right form are kept.
+    assert token_generation(cluster.upgrade(chart, {}))["digits"] == digits
+
+
+def test_token_rule_names_and_addresses_differ_between_installations(
+    chart_dir: str,
+) -> None:
+    chart = Path(chart_dir)
+    long_release = "r" * 53
+    installations = [
+        render(chart),
+        render(chart, namespace="lab-three"),
+        render(chart, release="heron"),
+        render(chart, {"temporal.nameOverride": "clock"}),
+        render(chart, release=long_release),
+        # The names of these two are equal once they are cut.
+        render(chart, release=long_release[:-1] + "s"),
+    ]
+    names = [
+        one_of_kind(documents, TOKEN_POLICY)["metadata"]["name"]
+        for documents in installations
+    ]
+    assert len(set(names)) == len(names)
+    assert max(map(len, names)) == 63
+    assert names[-1][:-10] == names[-2][:-10]
+    addresses = [token_prefix(documents).split("/")[0] for documents in installations]
+    # The last two are cut to one address, so they cannot share a namespace; Kubernetes refuses their Services.
+    assert len(set(addresses[:-1])) == len(addresses) - 1
+    # One Service has one address: a caller compares it with the name that it dials.
+    for documents, address in zip(installations, addresses, strict=True):
+        _, frontend = frontend_services(documents)
+        metadata = frontend["metadata"]
+        assert address == f"{metadata['name']}.{metadata['namespace']}.svc"
+
+
+@pytest.mark.parametrize("name", ["it's", "back\\slash", "two\nlines", "two\rlines"])
+@pytest.mark.parametrize("setting", ["temporal.fullnameOverride", "fullnameOverride"])
+def test_token_rule_refuses_a_name_that_would_end_its_text(
+    chart_dir: str, setting: str, name: str
+) -> None:
+    # The second setting reaches only the workers' account when Temporal has a name of its own.
+    names = {"temporal.fullnameOverride": "clock", setting: name}
+    stderr = render_error(Path(chart_dir), json_settings=names)
+    assert "cannot be written into the rule for Temporal's tokens" in stderr
+
+
+def test_token_rule_is_absent_from_the_kind_profile(chart_dir: str) -> None:
+    documents = render_profile(chart_dir, "kind")
+    kinds = {document["kind"] for document in documents}
+    assert not kinds & {TOKEN_POLICY, TOKEN_BINDING}
+    assert names_mentioning(documents, "token-generation") == []
+    # The workers' account is no part of the rule, so every profile with workers has it.
+    assert names_of(documents, "ServiceAccount") == {WORKERS_ACCOUNT}

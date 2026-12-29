@@ -30,6 +30,7 @@ from tests.integration.conftest import (
     lifecycle_values,
     parse_resources,
 )
+from tests.unit.test_chart_contracts import helm_template
 
 SUBSTRATE_USER_ANNOTATION = "agent-director.io/substrate-database-user"
 SUBSTRATE_DATABASE_ANNOTATION = "agent-director.io/substrate-database"
@@ -3411,3 +3412,383 @@ def test_help_names_the_policy_variables(harness: ScriptHarness) -> None:
     assert "IMAGE_POLICY_VALUES" in result.stdout
     assert "IMAGE_POLICY_ALLOW_TAGS" in result.stdout
     assert harness.commands == []
+
+
+# --- Is the live rule for Temporal's tokens the installed one? ----------------------------
+
+SAME, DIFFERENT, CANNOT_READ = 0, 10, 11
+TOKEN_POLICY = "ValidatingAdmissionPolicy"
+TOKEN_BINDING = "ValidatingAdmissionPolicyBinding"
+# A cluster and its Helm release as one JSON file. Like the API server, `create --dry-run=server` fills in defaults and
+# refuses a name that exists; like kubectl, every `create` fails for a kind that the cluster does not have.
+FAKE_RULE_TOOLS = r"""
+import json
+import os
+import subprocess
+import sys
+
+import yaml
+
+assert sys.argv[1:3] == ["exec", "--"]
+tool, *arguments = sys.argv[3:]
+if tool == "jq":
+    sys.exit(subprocess.run([tool, *arguments]).returncode)
+with open(os.environ["FAKE_CLUSTER"]) as file:
+    cluster = json.load(file)
+with open(os.environ["FAKE_LOG"], "a") as file:
+    file.write(json.dumps([tool, *arguments]) + "\n")
+command = " ".join([tool, *arguments])
+if any(text in command for text in cluster["fails"]):
+    sys.exit("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout")
+
+
+def option(name):
+    return arguments[arguments.index(name) + 1]
+
+
+KINDS = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+if tool == "helm":
+    assert option("--kube-context") == "unit-context"
+    assert option("--namespace") == "unit-namespace"
+    assert "unit-release" in arguments
+    if arguments[0] == "history":
+        history = [
+            {"revision": index, "status": item["status"]}
+            for index, item in enumerate(cluster["revisions"], start=1)
+        ]
+        print(json.dumps(history))
+    else:
+        assert arguments[:2] == ["get", "manifest"]
+        print(cluster["revisions"][int(option("--revision")) - 1]["manifest"])
+    sys.exit()
+assert tool == "kubectl" and option("--context") == "unit-context"
+if "get" in arguments:
+    assert "--ignore-not-found" in arguments
+    kind = next(kind for kind in KINDS if kind.lower() == option("get"))
+    found = cluster["live"].get(kind)
+    if found is not None and found["metadata"]["name"] == arguments[arguments.index("get") + 2]:
+        print(json.dumps(found))
+    sys.exit()
+assert "create" in arguments
+dry_run = next(item for item in arguments if item.startswith("--dry-run="))
+text = sys.stdin.read().strip()
+# kubectl reads YAML documents, or JSON objects that follow each other without a separator, and prints such objects.
+if text.startswith("{"):
+    text = "\n---\n".join(text.splitlines())
+documents = [item for item in yaml.safe_load_all(text) if item]
+if not documents:
+    sys.exit("error: no objects passed to create")
+for document in documents:
+    if document["kind"] not in KINDS:
+        sys.exit(f'error: no matches for kind "{document["kind"]}"')
+    if dry_run == "--dry-run=server":
+        if any(item["metadata"]["name"] == document["metadata"]["name"] for item in cluster["live"].values()):
+            sys.exit("Error from server (AlreadyExists)")
+        document["spec"].setdefault("matchPolicyDefault", "Equivalent")
+        document["metadata"]["uid"] = "made-by-the-server"
+for document in documents:
+    print(json.dumps(document, indent=4))
+"""
+
+
+class RuleCheck:
+    """``check-token-rule.sh`` against a release of the real chart, whose rule is live and unchanged at first."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        scripts = directory / "tools/scripts"
+        scripts.mkdir(parents=True)
+        shutil.copy(REPO_ROOT / "tools/scripts/check-token-rule.sh", scripts)
+        (directory / "bin").mkdir()
+        fake = directory / "bin/mise"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_RULE_TOOLS}", encoding="utf-8")
+        fake.chmod(0o755)
+        self.manifest = self.render()
+        self.name = self.rule(self.manifest)[TOKEN_POLICY]["metadata"]["name"]
+        self.cluster: dict[str, Any] = {
+            "fails": [],
+            "revisions": [{"status": "deployed", "manifest": self.manifest}],
+            "live": self.live(self.manifest),
+        }
+
+    @staticmethod
+    def render(**settings: str | int | bool | None) -> str:
+        result = helm_template(REPO_ROOT / "charts/platform", settings)
+        assert result.returncode == 0, result.stderr
+        # A kind that no cluster here knows, as a custom resource whose operator is gone, and a text that looks like a rule.
+        # They come first, so that the manifest can also end with the rule.
+        return (
+            "---\napiVersion: example.dev/v1\nkind: Unknown\nmetadata:\n  name: x\n"
+            "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"
+            "data:\n  text: |\n    ---\n    kind: ValidatingAdmissionPolicy\n"
+        ) + result.stdout
+
+    @staticmethod
+    def rule(manifest: str) -> dict[str, dict[str, Any]]:
+        return {
+            item["kind"]: item
+            for item in yaml.safe_load_all(manifest)
+            if item and item["kind"] in (TOKEN_POLICY, TOKEN_BINDING)
+        }
+
+    @classmethod
+    def live(cls, manifest: str) -> dict[str, dict[str, Any]]:
+        rule = cls.rule(manifest)
+        for item in rule.values():
+            item["spec"]["matchPolicyDefault"] = "Equivalent"
+            item["metadata"]["resourceVersion"] = "7"
+        return rule
+
+    def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        (self.directory / "cluster.json").write_text(json.dumps(self.cluster))
+        return subprocess.run(
+            [
+                "/bin/bash",
+                str(self.directory / "tools/scripts/check-token-rule.sh"),
+                *(
+                    arguments
+                    or ("unit-context", "unit-release", "unit-namespace", self.name)
+                ),
+            ],
+            env={
+                **os.environ,
+                "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
+                "FAKE_CLUSTER": str(self.directory / "cluster.json"),
+                "FAKE_LOG": str(self.directory / "log"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @property
+    def commands(self) -> list[list[str]]:
+        log = self.directory / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def rule_check(tmp_path: Path) -> RuleCheck:
+    return RuleCheck(tmp_path)
+
+
+def test_token_rule_check_says_same_and_changes_nothing(rule_check: RuleCheck) -> None:
+    result = rule_check.run()
+    assert (result.returncode, result.stderr) == (SAME, "")
+    assert result.stdout == (
+        f"same: {rule_check.name} is the rule of revision 1 of release unit-release\n"
+    )
+    for command in rule_check.commands:
+        # An API server that never answers must not hang the caller.
+        assert command[0] == "helm" or "--request-timeout=15s" in command
+        dry_run = {"--dry-run=client", "--dry-run=server"} & set(command)
+        assert command[0] == "helm" or "get" in command or dry_run, command
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value"),
+    [
+        (TOKEN_POLICY, "failurePolicy", "Ignore"),
+        (TOKEN_POLICY, "matchConditions", []),
+        (TOKEN_BINDING, "validationActions", ["Audit"]),
+        (TOKEN_BINDING, "matchResources", {"namespaceSelector": {}}),
+    ],
+)
+def test_token_rule_check_names_the_object_whose_spec_differs(
+    rule_check: RuleCheck, kind: str, path: str, value: object
+) -> None:
+    rule_check.cluster["live"][kind]["spec"][path] = value
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == (
+        f"different: {kind}/{rule_check.name} is not the one of release unit-release\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [(TOKEN_POLICY,), (TOKEN_BINDING,), (TOKEN_POLICY, TOKEN_BINDING)],
+    ids=["policy", "binding", "both"],
+)
+def test_token_rule_check_names_every_missing_object(
+    rule_check: RuleCheck, missing: tuple[str, ...]
+) -> None:
+    for kind in missing:
+        del rule_check.cluster["live"][kind]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout.splitlines() == [
+        f"different: {kind}/{rule_check.name} is missing" for kind in missing
+    ]
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [
+        "get validatingadmissionpolicy ",
+        "get validatingadmissionpolicybinding ",
+        "helm history",
+        "helm get manifest",
+        "--dry-run=client",
+        "--dry-run=server",
+        "",
+    ],
+)
+def test_token_rule_check_never_calls_a_failed_read_a_difference(
+    rule_check: RuleCheck, failing: str
+) -> None:
+    # Both objects are gone as well, which is only known once the cluster has answered.
+    rule_check.cluster |= {"fails": [failing], "live": {}}
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout.startswith("cannot read: ")
+    assert "i/o timeout" in result.stderr
+
+
+def test_token_rule_check_cannot_read_an_empty_history(rule_check: RuleCheck) -> None:
+    rule_check.cluster |= {"revisions": [], "live": {}}
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == "cannot read: the history of release unit-release\n"
+
+
+def test_token_rule_check_cannot_compare_a_release_without_the_rule(
+    rule_check: RuleCheck,
+) -> None:
+    reason = "cannot read: release unit-release holds no ValidatingAdmissionPolicy"
+    without = RuleCheck.render(
+        **{"temporal.enabled": False, "temporalDev.enabled": True}
+    )
+    rule_check.cluster |= {
+        "revisions": [{"status": "deployed", "manifest": without}],
+        "live": {},
+    }
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == f"{reason} named {rule_check.name}\n"
+    # Another rule in the release does not count.
+    rule_check.cluster["revisions"][0]["manifest"] = rule_check.manifest
+    result = rule_check.run("unit-context", "unit-release", "unit-namespace", "other")
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == f"{reason} named other\n"
+
+
+@pytest.mark.parametrize("kind", [TOKEN_POLICY, TOKEN_BINDING])
+def test_token_rule_check_needs_both_objects_in_the_release(
+    rule_check: RuleCheck, kind: str
+) -> None:
+    """A release that lost one of them would otherwise agree with a cluster that lost it too."""
+    documents = [
+        item
+        for item in yaml.safe_load_all(rule_check.manifest)
+        if item and item["kind"] != kind
+    ]
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    del rule_check.cluster["live"][kind]
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert "does not hold exactly one policy and one binding" in result.stdout
+
+
+def test_token_rule_check_reads_a_rule_at_the_end_of_the_manifest(
+    rule_check: RuleCheck,
+) -> None:
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    documents.sort(key=lambda item: item["kind"] in (TOKEN_POLICY, TOKEN_BINDING))
+    assert documents[-1]["kind"] == TOKEN_BINDING
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    assert rule_check.run().returncode == SAME
+
+
+def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
+    rule_check: RuleCheck,
+) -> None:
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    newest = RuleCheck.render(**{"temporal.access.generation": 3})
+    assert rule_check.name in newer and rule_check.name in newest
+    rule_check.cluster["revisions"] = [
+        {"status": "superseded", "manifest": RuleCheck.render()},
+        {"status": "deployed", "manifest": rule_check.manifest},
+        {"status": "failed", "manifest": newer},
+        {"status": "failed", "manifest": newest},
+    ]
+    for manifest, revision in ((rule_check.manifest, 2), (newer, 3), (newest, 4)):
+        rule_check.cluster["live"] = RuleCheck.live(manifest)
+        result = rule_check.run()
+        assert result.returncode == SAME, result.stdout
+        assert f"revision {revision} " in result.stdout
+    # An older revision than the deployed one does not count.
+    superseded = rule_check.cluster["revisions"][0]["manifest"]
+    rule_check.cluster["live"] = RuleCheck.live(superseded)
+    assert rule_check.run().returncode == DIFFERENT
+    # After a successful upgrade the older rule is a difference.
+    rule_check.cluster["revisions"][1]["status"] = "superseded"
+    rule_check.cluster["revisions"][3]["status"] = "deployed"
+    rule_check.cluster["live"] = RuleCheck.live(rule_check.manifest)
+    assert rule_check.run().returncode == DIFFERENT
+
+
+def test_token_rule_check_compares_with_the_last_rule_when_a_later_release_has_none(
+    rule_check: RuleCheck,
+) -> None:
+    without = RuleCheck.render(
+        **{"temporal.enabled": False, "temporalDev.enabled": True}
+    )
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": without})
+    assert rule_check.run().returncode == SAME
+    del rule_check.cluster["live"][TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
+
+
+def test_token_rule_check_prints_nothing_else_of_the_release(
+    rule_check: RuleCheck,
+) -> None:
+    """The manifest holds the release's Secrets."""
+    secrets_of_release = {
+        value
+        for item in yaml.safe_load_all(rule_check.manifest)
+        if item and item["kind"] == "Secret"
+        for value in {**item.get("data", {}), **item.get("stringData", {})}.values()
+        if len(str(value)) > 8
+    }
+    assert secrets_of_release
+    # No fake command contains the first text.
+    for failing in ("nothing fails", "--dry-run=client", "--dry-run=server"):
+        rule_check.cluster["fails"] = [failing]
+        result = rule_check.run()
+        leaked = [
+            value
+            for value in secrets_of_release
+            if str(value) in result.stdout + result.stderr
+        ]
+        assert not leaked
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("context",),
+        ("a",) * 5,
+        # kubectl takes an empty context for the current one.
+        ("", "release", "namespace", "name"),
+        ("context", "", "namespace", "name"),
+        ("context", "release", "", "name"),
+        ("context", "release", "namespace", ""),
+    ],
+)
+def test_token_rule_check_needs_an_explicit_target(
+    rule_check: RuleCheck, arguments: tuple[str, ...]
+) -> None:
+    result = rule_check.run(*arguments)
+    assert result.returncode == 2
+    assert result.stderr.startswith("Usage: ")
+    assert not (rule_check.directory / "log").exists()
+
+
+def test_token_rule_check_explains_itself(rule_check: RuleCheck) -> None:
+    result = rule_check.run("--help")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert "(10)" in result.stdout and "(11)" in result.stdout
+    assert not (rule_check.directory / "log").exists()

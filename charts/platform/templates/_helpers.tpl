@@ -312,6 +312,104 @@ issues no client certificates and is trusted by the whole cluster. Returns JSON.
 {{- $tls := include "platform.temporalInternodeTLS" . | fromJson -}}
 {{- printf "%s%s" $tls.caCert $tls.tlsCert | sha256sum -}}
 {{- end -}}
+{{/*
+Accounts whose pods or people may get a token for Temporal. The rule in temporal-token-rule.yaml compares exact names, so
+each name comes from here. Arg: root context.
+*/}}
+{{- define "platform.workersServiceAccount" -}}
+{{- include "platform.resourceName" (dict "root" . "component" "workers") -}}
+{{- end -}}
+{{- define "platform.temporalNamespaceServiceAccount" -}}
+{{- printf "%s-namespace" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{- define "platform.temporalOperatorServiceAccount" -}}
+{{- printf "%s-operator" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{/*
+Who may do what in Temporal, and the only place that says so: the lists of the rule and the pattern come from here.
+issuedTo is `pod` for a token that only the kubelet gets, for a running pod, and `person` for one that only people get.
+Returns JSON. Arg: root context.
+*/}}
+{{- define "platform.temporalGrants" -}}
+{{- $grants := list -}}
+{{- $common := dict "namespace" .Release.Namespace "temporalNamespace" .Values.workers.temporalNamespace -}}
+{{- if .Values.workers.enabled -}}
+{{- $grants = append $grants (merge (dict "serviceAccount" (include "platform.workersServiceAccount" .) "role" "write" "issuedTo" "pod") $common) -}}
+{{- end -}}
+{{- if .Values.temporal.server.config.namespaces.create -}}
+{{- $grants = append $grants (merge (dict "serviceAccount" (include "platform.temporalNamespaceServiceAccount" .) "role" "admin" "issuedTo" "pod") $common) -}}
+{{- end -}}
+{{- $grants = append $grants (merge (dict "serviceAccount" (include "platform.temporalOperatorServiceAccount" .) "role" "admin" "issuedTo" "person") $common) -}}
+{{- $grants | toJson -}}
+{{- end -}}
+{{/*
+A release raises this number to end every token for Temporal in every installation. It is compared by itself and never
+added to temporal.access.generation: one going up while the other goes down would cancel out.
+*/}}
+{{- define "platform.temporalTokenEpoch" -}}0{{- end -}}
+{{- define "platform.temporalTokenGenerationSecret" -}}
+{{- printf "%s-token-generation" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{/*
+What the Secret with the generation stores: number, epoch and digits. The digits are the stored ones, or new random ones
+if a number differs from its stored value, in either direction, or if the stored digits do not have the right form. So
+nobody can know the next generation in advance, and going back to an earlier number does not bring its digits back.
+Resolved once per render and cached in the root context, because the Secret and the rule must see the same digits.
+Returns JSON. Arg: root context.
+*/}}
+{{- define "platform.temporalTokenGenerationData" -}}
+{{- if not (hasKey . "_platformTemporalTokenGeneration") -}}
+{{- $number := .Values.temporal.access.generation | int64 | toString -}}
+{{- $epoch := include "platform.temporalTokenEpoch" . -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace (include "platform.temporalTokenGenerationSecret" .) -}}
+{{- $stored := $secret.data | default dict -}}
+{{- $digits := get $stored "digits" | b64dec -}}
+{{- $unchanged := and (eq (get $stored "number" | b64dec) $number) (eq (get $stored "epoch" | b64dec) $epoch) -}}
+{{- if not (and $unchanged (regexMatch "^[0-9a-f]{32}$" $digits)) -}}
+{{- $digits = randAlphaNum 64 | sha256sum | trunc 32 -}}
+{{- end -}}
+{{- $_ := set . "_platformTemporalTokenGeneration" (dict "number" $number "epoch" $epoch "digits" $digits) -}}
+{{- end -}}
+{{- get . "_platformTemporalTokenGeneration" | toJson -}}
+{{- end -}}
+{{- define "platform.temporalTokenGeneration" -}}
+{{- $data := include "platform.temporalTokenGenerationData" . | fromJson -}}
+{{- printf "g%s-%s" $data.number $data.digits -}}
+{{- end -}}
+{{/* What every audience for this Temporal starts with. Installations in one cluster share Kubernetes' signing key, so the address keeps their tokens apart. */}}
+{{- define "platform.temporalTokenAddress" -}}
+{{- printf "%s.%s.svc" (include "platform.temporalService" .) .Release.Namespace -}}
+{{- end -}}
+{{- define "platform.temporalAudiencePrefix" -}}
+{{- printf "%s/%s" (include "platform.temporalTokenAddress" .) (include "platform.temporalTokenGeneration" .) -}}
+{{- end -}}
+{{/* The audience that carries one permission. Call with (dict "root" $ "temporalNamespace" <name> "role" <role>). */}}
+{{- define "platform.temporalAudience" -}}
+{{- printf "%s/%s:%s" (include "platform.temporalAudiencePrefix" .root) .temporalNamespace .role -}}
+{{- end -}}
+{{/* The pattern with which Temporal can read namespace and role from such an audience. Arg: root context. */}}
+{{- define "platform.temporalPermissionsPattern" -}}
+{{- $namespaces := list -}}
+{{- range $grant := include "platform.temporalGrants" . | fromJsonArray -}}
+{{- $namespaces = append $namespaces (regexQuoteMeta $grant.temporalNamespace) -}}
+{{- end -}}
+{{- printf "^%s/(?P<namespace>%s):(?P<role>read|write|admin)$" (include "platform.temporalAudiencePrefix" . | regexQuoteMeta) (join "|" (uniq $namespaces)) -}}
+{{- end -}}
+{{/* A text as a CEL literal in single quotes. A quote, a backslash or a line break could change what the rule says. */}}
+{{- define "platform.celString" -}}
+{{- if regexMatch `['\\\r\n]` . -}}
+{{- fail (printf "%q cannot be written into the rule for Temporal's tokens: a name must not contain a single quote, a backslash or a line break" .) -}}
+{{- end -}}
+{{- squote . -}}
+{{- end -}}
+{{/*
+Name of the rule and its binding. They belong to the whole cluster, so the name ends in a hash of the release and its
+namespace. It has at most 63 characters: 45 of the Temporal name, 8 and 10. Arg: root context.
+*/}}
+{{- define "platform.temporalTokenRuleName" -}}
+{{- $installation := printf "%s/%s" .Release.Namespace .Release.Name -}}
+{{- printf "%s-tokens-%s" (include "platform.temporalFullname" .) (sha256sum $installation | trunc 10) -}}
+{{- end -}}
 {{/* nodeSelector/affinity/tolerations for a pod spec. Arg: .Values.temporal.server or .Values.temporal.schema. Call via `with include ... | trim`. */}}
 {{- define "platform.temporalScheduling" -}}
 {{- with .nodeSelector }}

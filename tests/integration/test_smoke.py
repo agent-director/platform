@@ -33,6 +33,8 @@ from tests.integration.conftest import (
     IntegrationEnvironment,
     Resource,
     connect_role,
+    helm_upgrade,
+    long_tool,
     migrator_pod_spec,
     parse_resources,
     required_value,
@@ -1702,49 +1704,6 @@ def _signed_records_bundle(
     )
 
 
-def _long_tool(
-    *arguments: str, timeout: int, check: bool = True
-) -> subprocess.CompletedProcess[str]:
-    """``run_tool`` for a command that may outlast its three-minute limit."""
-    result = subprocess.run(
-        ["mise", "exec", "--", *arguments],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    if check and result.returncode != 0:
-        raise AssertionError(
-            f"exit {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
-    return result
-
-
-def _helm_upgrade_restore(
-    contract: ClusterContract, chart_dir: str, *settings: str, timeout: int = 900
-) -> None:
-    _long_tool(
-        "helm",
-        "upgrade",
-        contract.release,
-        chart_dir,
-        "--namespace",
-        contract.namespace,
-        "--kube-context",
-        contract.context,
-        "--kubeconfig",
-        contract.kubeconfig,
-        "--reset-then-reuse-values",
-        *settings,
-        "--wait",
-        "--wait-for-jobs",
-        "--timeout",
-        f"{timeout}s",
-        timeout=timeout + 60,
-    )
-
-
 def _populated_tables(
     connection: psycopg.Connection[tuple[Any, ...]], tables: list[str]
 ) -> list[str]:
@@ -1882,7 +1841,7 @@ def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
         )
         assert f"COPIED {archive.stat().st_size}" in copied
 
-        _helm_upgrade_restore(contract, chart_dir, *restore_settings)
+        helm_upgrade(contract, chart_dir, *restore_settings)
 
         pod, terminated, line = _restore_status(integration_env)
         applied = re.compile(
@@ -1938,7 +1897,7 @@ def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
         contract.kubectl(
             "rollout", "restart", f"deployment/{deployment}", "--namespace", namespace
         )
-        _long_tool(
+        long_tool(
             "kubectl",
             "--context",
             contract.context,
@@ -1968,7 +1927,7 @@ def test_first_run_restore_applies_once_and_is_skipped_after_a_restart(
         assert again == imports
     finally:
         # The claim holds personal data, and a deleted claim would block scheduling while the value stays on.
-        _helm_upgrade_restore(
+        helm_upgrade(
             contract,
             chart_dir,
             "--set",
