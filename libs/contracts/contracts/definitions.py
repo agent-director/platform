@@ -815,11 +815,34 @@ class IntegrationDefinition(DefinitionBase):
     """A tool server that blocks can require.
 
     The slug `platform` is reserved for the tools the platform provides.
+
+    `provider` names the outside service whose account the tool signs in with. It
+    is absent for a tool that needs no account. Only a `platform_mcp` tool may set
+    it, because a tool in the sandbox never holds a credential.
     """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "properties": {"provider": {"not": {"type": "null"}}},
+                "required": ["provider"],
+            },
+            "then": {
+                "properties": {"kind": {"const": IntegrationKind.platform_mcp.value}}
+            },
+        }
+    )
 
     slug: _UnreservedSlug
     kind: IntegrationKind = Field(strict=False)
+    provider: Slug | None = None
     transport: IntegrationTransport
+
+    @model_validator(mode="after")
+    def _provider_needs_the_platform(self) -> Self:
+        if self.provider is not None and self.kind != IntegrationKind.platform_mcp:
+            raise ValueError("only a platform_mcp integration sets provider")
+        return self
 
 
 class LogicalModelDefinition(DefinitionBase):

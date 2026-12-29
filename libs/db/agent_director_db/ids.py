@@ -24,6 +24,8 @@ TABLE_ENTITY: Mapping[str, str] = MappingProxyType(
         "repo_bindings": "repo_binding",
         "integrations": "integration",
         "credentials": "credential",
+        "data_areas": "data_area",
+        "outside_accounts": "outside_account",
         "logical_models": "logical_model",
         "model_deployments": "model_deployment",
         "instruction_profiles": "instruction_profile",

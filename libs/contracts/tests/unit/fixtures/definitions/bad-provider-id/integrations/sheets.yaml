@@ -1,0 +1,8 @@
+schema_version: 1
+slug: sheets
+name: Sheets
+kind: platform_mcp
+provider: acct-aaaaaaaaaaaaaaaaaaaaaaaa
+transport:
+  kind: stdio
+  command: ["sheets-server"]

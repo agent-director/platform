@@ -52,6 +52,10 @@ integrations:
 
 The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
 
+### The provider of an integration
+
+`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. The account's provider must be exactly the same text, so toolkits that write `github` and `github-com` cannot share an account. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it: a tool with a wrong one needs a new integration. A later version can add a provider, but then every project that has bound the tool has to give it an account and a credential.
+
 ### Conditions on edges
 
 An edge's `condition` decides whether the edge is followed once the step it comes from has finished:
@@ -171,12 +175,12 @@ A `stdio` transport may set `image`, the container image that holds its `command
 
 ## Untrusted definitions
 
-Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the Kata sandbox, never in platform processes. The `command` of a `platform_mcp` integration runs on the platform. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|
-| `slug`, a workflow node's `key`, and every reference to one | 63 characters |
-| `name`, `provider`, `upstream_model`, `workspace_mode` | 256 characters |
+| `slug`, an integration's `provider`, a workflow node's `key`, and every reference to one | 63 characters |
+| `name`, a deployment's `provider`, `upstream_model`, `workspace_mode` | 256 characters |
 | each entry of `required_inputs` | 256 characters |
 | a tool reference | 63 characters for the integration, 128 for the tool, a major version up to 999999 |
 | `image` | 255 characters |
@@ -226,7 +230,7 @@ The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v
 
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
 
-The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
+The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, an `http` transport must leave `image` null, and only a `platform_mcp` integration may set `provider`. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that a slug, an integration's `provider` and the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the grammar of an edge's `condition`, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 
@@ -327,7 +331,7 @@ Whitespace at the ends of a display name or project name in a request is removed
 
 `contracts.admin_jobs` holds an administrator's export and import jobs. A request starts a job and returns 202; the client then reads the job until its state is final. `ADMIN_JOB_TRANSITIONS` lists the states that can follow each state.
 
-Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships and the configuration of integrations.
+Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships, the configuration of integrations, and outside accounts with the people they represent.
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
@@ -344,11 +348,13 @@ These rows of a bundle are grants:
 - a user who is a platform `admin` or `operator`, or the break-glass user;
 - a project membership with the role `admin`;
 - an identity that is linked to a user who already exists, or that is verified and linked to a new user with a privileged role, or that is a break-glass identity;
-- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project.
+- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project;
+- an integration bound to a project with an outside account: in the scope `credential` when it has a credential, and in the scope `account` when it has none yet. Either way `target.account` says who the tool acts as;
+- a project that gets a data area and then has more than one, listed once with all its areas (scope `account`).
 
-New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.
+New viewers and memberships with the role `member` or `observer` are not grants. Neither are a tool bound without an account, whatever its `access`, a new outside account or data area, the first area of a project, and a binding of an agent, block or workflow, although that may reach a tool which the project already binds, or any model which the agent or block names. All of these need no `allow_role_grants` and show only in `counts`, so review those too.
 
-`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
+`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` or `account` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
@@ -363,7 +369,7 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 
 **A catalog model wraps a definition and never repeats it.** `LogicalModelResource`, `LogicalModelCreate` and `LogicalModelUpdate` hold a `LogicalModelDefinition` in `definition`, so the secret guard, the limits and the endpoint URL rules above apply to a request as they do to a file. A new field of the definition appears in the API by itself, and `test_definition_fields_pinned` then fails, so that the change is noticed. The definition keeps its defaults in a response too, so its optional fields are optional in a generated client, which treats a missing one as its default.
 
-- **Credentials are named, never sent.** `deployment_credentials` holds the slug of a global credential, or null, for each deployment in the same order. `GET /api/credentials` lists the slugs. There is no route to create a credential or to read its secret.
+- **Credentials are named, never sent.** `deployment_credentials` holds the slug of a global credential, or null, for each deployment in the same order. A credential of an outside account, or one that was made for an integration, counts as missing, because a model is shared across projects. The 422 is the same as for a slug that does not exist, and `GET /api/credentials` lists only the slugs that a model can use: otherwise the platform would show whose accounts exist. There is no route to create a credential or to read its secret.
 - **An update replaces everything.** `PUT /api/catalog/models/{slug}` takes the whole definition, every credential, and in `expected_version` the `version` that the change is based on. If someone else has changed the model since, the request is a 409.
 - **A slug never changes.** `definition.slug` must equal the slug in the path. To rename a model, create a new one and delete the old one.
 - **The deployments of a model are a fallback chain with one set of settings.** The gateway tries them in order and sends the same body to each, so they need the same `extra_body` and the same effective `cache_enabled`: that of the deployment or, when it is null, that of the model. The comparison is of the serialized text, so `1` and `1.0` count as different.
@@ -371,7 +377,7 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 
 These last two rules apply to requests. An import writes to the database without them, so a response accepts a model that breaks them. One such model would otherwise make the whole list unreadable.
 
-**A definition crosses the API without text that matches the credential patterns of the value scan.** An import scans only the values of `query_params`, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised.
+**A definition crosses the API without text that matches the credential patterns of the value scan.** An import looks for such text only in the values of `query_params` and in the slug of a model, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised. An import refuses a model whose slug looks generated, and one named `redacted-slug`.
 
 `ReconcileStatus` says whether the gateway serves the current version of a model. After a change it is `pending` until the gateway has taken the change over, or `failed` with the reason in `last_error`. That is a code (`ReconcileErrorCode`) and the place of the deployment, never text, because the answer of a gateway or a provider can repeat a key. `drifted` means that the gateway was changed from outside the platform, which the platform undoes.
 

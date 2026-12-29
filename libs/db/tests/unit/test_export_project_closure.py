@@ -1,5 +1,6 @@
 """``--project``: the rows a project's bundle carries, and nothing of another project."""
 
+import copy
 import dataclasses
 from pathlib import Path
 from typing import Any
@@ -135,14 +136,16 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
     assert "ask" in blocks
     assert "beta-only" not in blocks
     # A tool that the project binds twice comes once, with both of its bindings.
-    assert _slugs(bundle, "integrations") == ["gh-http", "local-stdio"]
+    assert _slugs(bundle, "integrations") == ["gh-http", "local-stdio", "sheets-stdio"]
     assert [
         (row["name"], row["integration"], row["access"])
         for row in _load(bundle, "project_integration_bindings.yaml")
     ] == [
         ("a-tracker", "gh-http", "change"),
         ("gh-http", "gh-http", "read"),
+        ("gh-personal", "gh-http", "read"),
         ("local-stdio", "local-stdio", "read"),
+        ("sheets-stdio", "sheets-stdio", "read"),
     ]
     # The shared agent comes with its model, and the model with its credential.
     assert "reviewer" in _slugs(bundle, "agents")
@@ -157,6 +160,10 @@ def test_a_project_bundle_holds_the_project_and_what_it_binds(
     assert _slugs(bundle, "users", "login") == ["alice", "bob", "carol"]
     for kind in RECORD_KINDS:
         assert not list(bundle.glob(f"{kind.name}.*"))
+
+
+# It looks like a generated key, which the database holds no CHECK against.
+KEY_SLUG = "sk-" + "a1b2c3d4e5f6" * 3
 
 
 def test_a_project_bundle_follows_nested_workflows_and_overrides(
@@ -210,6 +217,13 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
         ),
         (
             "alpha",
+            f"UPDATE logical_models SET slug = '{KEY_SLUG}' WHERE slug = 'code-writer'",
+            "logical_models",
+            {"slug": KEY_SLUG},
+            r"logical_models\[\d\].*slug",
+        ),
+        (
+            "alpha",
             "UPDATE workflow_edges SET condition = 'free text' WHERE condition <> ''",
             "workflows",
             {
@@ -223,7 +237,12 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
             r"workflows\[0\]: edges\[1\]\.condition",
         ),
     ],
-    ids=["bare tool name", "reserved slug", "free text condition"],
+    ids=[
+        "bare tool name",
+        "reserved slug",
+        "model slug like a key",
+        "free text condition",
+    ],
 )
 def test_a_row_stored_under_an_older_rule_is_exported_and_refused_by_the_import(
     pair: Any,
@@ -701,7 +720,12 @@ def test_a_whole_bundle_that_names_a_project_is_refused(
     ("kind", "changes"),
     [
         ("variants", {}),
-        ("credentials", {"id": "cred-" + "z" * 24, "integration": None}),
+        (
+            "credentials",
+            {"id": "cred-" + "z" * 24, "integration": None, "account": None},
+        ),
+        ("data_areas", {}),
+        ("outside_accounts", {"id": "acct-" + "z" * 24}),
     ],
 )
 def test_an_unrelated_definition_of_another_owner_is_refused(
@@ -717,6 +741,34 @@ def test_an_unrelated_definition_of_another_owner_is_refused(
         # refers to the new row and it refers to nothing that is absent.
         row = next(row for row in rows if row.get("project") is None)
         rows.append({**row, "owner": "bob", "slug": "unrelated", **changes})
+
+    rewrite_rows(bundle, signer, f"{kind}.yaml", add)
+    with pytest.raises(ImportRejected) as error:
+        _dry(target, bundle, signer)
+    _claim(error, f"manifest: a row of {kind} is outside the named project")
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes"),
+    [
+        # A first area is no role grant, so nothing else would show or refuse it.
+        ("project_areas", {}),
+        ("project_integration_bindings", {}),
+        ("credentials", {"id": "cred-" + "z" * 24, "slug": "unrelated"}),
+        ("project_agent_bindings", {}),
+    ],
+)
+def test_a_row_of_another_project_of_the_owner_is_refused(
+    kind: str, changes: dict[str, Any], pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    _seed(source)
+    signer = Signer(tmp_path)
+    bundle = _export(source, signer, tmp_path / "alpha", "alpha")
+
+    def add(rows: list[Any]) -> None:
+        row = next(row for row in rows if row["project"] == "alpha")
+        rows.append({**copy.deepcopy(row), "project": "beta", **changes})
 
     rewrite_rows(bundle, signer, f"{kind}.yaml", add)
     with pytest.raises(ImportRejected) as error:

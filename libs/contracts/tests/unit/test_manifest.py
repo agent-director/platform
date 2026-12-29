@@ -806,7 +806,8 @@ def test_a_route_that_takes_a_login_does_not_show_who_has_an_account(
 
 
 # Every admin job route, reading included, is for platform admins: a job result
-# shows project names, memberships and the configuration of integrations.
+# shows project names, memberships, the configuration of integrations, and outside
+# accounts with the people they represent.
 ONE_JOB = "a user has at most one pending or running job"
 ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "createExport": (
@@ -842,7 +843,10 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         {202, 400, 404, 409, 410, 422, 503},
         (
             "allow_role_grants=true additionally requires platform.users.manage",
-            "applying a credential grant additionally requires platform.catalog.manage",
+            (
+                "applying a credential or account grant additionally requires "
+                "platform.catalog.manage"
+            ),
             ONE_JOB,
             "a bundle that is unknown, or that the caller may not use, is a 404",
             "expected_sha256 must equal the sha256 of the bundle (409)",
@@ -964,7 +968,11 @@ CATALOG_OWNER = (
     "installation; a record of another owner counts as missing"
 )
 MODEL_CONTENT = (
-    "each deployment credential must name an existing global credential (422)",
+    (
+        "each deployment credential must name an existing global credential; one that "
+        "belongs to an outside account, as every one made for an integration does, "
+        "counts as missing, and the answer does not say so (422)"
+    ),
     (
         "the host of each deployment must be one that the configuration of the "
         "platform allows for its provider and its credential (422)"
@@ -1055,7 +1063,13 @@ CATALOG_ROUTES: dict[
         "/api/credentials",
         CATALOG_VIEW,
         {200, 422},
-        (CATALOG_OWNER,),
+        (
+            CATALOG_OWNER,
+            (
+                "a credential that belongs to an outside account, as every one made "
+                "for an integration does, is left out"
+            ),
+        ),
     ),
     "listProjectModels": (
         "GET",

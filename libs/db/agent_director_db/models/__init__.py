@@ -1,6 +1,7 @@
 """Model registry: importing this package registers every table on ``Base.metadata``."""
 
 from agent_director_db.models import (
+    accounts,
     audit,
     bindings,
     catalogue,
@@ -13,6 +14,7 @@ from agent_director_db.models import (
 )
 
 __all__ = [
+    "accounts",
     "audit",
     "bindings",
     "catalogue",

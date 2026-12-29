@@ -122,23 +122,24 @@ class RuntimeRole:
 BASELINE_REVISION = "0001_baseline"
 
 # What the worker role may do: read the definitions a run executes and write
-# its runs and their events. It holds nothing on identities, credentials,
-# deployments, audit events or decisions. The listing is the whole grant: the
-# role gets no default privileges, so a table added later is out of its reach
-# until it is listed here. The listing carries no revision per privilege: it is
-# edited in place with the baseline until the first release. The runner holds
-# the role to the listing as it stands, so changing a released role's listing
-# needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS`` has),
-# or a database that lacks the change would be refused.
+# its runs and their events. It holds nothing on identities, credentials, outside
+# accounts, areas, deployments, audit events or decisions. The listing is the
+# whole grant: the role gets no default privileges, so a table added later is out
+# of its reach until it is listed here. The listing carries no revision per
+# privilege: it is edited in place with the baseline until the first release. The
+# runner holds the role to the listing as it stands, so changing a released role's
+# listing needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS``
+# has), or a database that lacks the change would be refused.
 #
 # The column lists are allow-lists, written out and never computed as "every
 # column but": a column that nobody lists stays out of the worker's reach for the
 # privilege that is limited to columns, one that a later change adds included.
 # Imported rows are trusted differently from native ones, so the worker neither
 # writes ``origin``, ``import_batch_id`` and ``imported_at`` nor chooses a
-# credential: it reads every column of a project's integration binding but
-# ``credential_id``. ``SELECT`` on the whole of ``runs`` and ``run_events`` reaches
-# a column added later; their ``INSERT`` and ``UPDATE`` do not.
+# credential or an account: it reads every column of a project's integration binding
+# but ``credential_id`` and ``account_id``, and ``credential_set`` tells it only
+# whether the binding has a credential. ``SELECT`` on the whole of ``runs`` and
+# ``run_events`` reaches a column added later; their ``INSERT`` and ``UPDATE`` do not.
 WORKER_TABLES: TableListing = {
     **dict.fromkeys(
         (
@@ -175,6 +176,7 @@ WORKER_TABLES: TableListing = {
                 "integration_id",
                 "name",
                 "access",
+                "credential_set",
                 "auto_created",
                 "config",
                 "version",
@@ -932,15 +934,29 @@ $body$
     REGISTERED_TRIGGERS.add((table, truncate_trigger))
 
 
-def make_immutable_columns(op: Any, table: str, columns: Sequence[str]) -> None:
-    """Reject any ``UPDATE`` that changes one of ``columns`` (null-safe)."""
+def make_immutable_columns(
+    op: Any, table: str, columns: Sequence[str], *, set_once: Sequence[str] = ()
+) -> None:
+    """Reject any ``UPDATE`` that changes one of ``columns`` (null-safe).
+
+    A ``set_once`` column may go from ``NULL`` to a value, and then never changes.
+    The trigger is named after the table, so one call names every column. A later
+    revision that adds one drops the trigger first and names them all again.
+    """
     column_names = list(columns)
     if not column_names:
         raise ValueError("make_immutable_columns needs at least one column")
+    quoted = [quote_identifier(column, "column name") for column in column_names]
+    quoted_once = [quote_identifier(column, "column name") for column in set_once]
     comparisons = " OR ".join(
-        f"NEW.{quote_identifier(column, 'column name')} "
-        f"IS DISTINCT FROM OLD.{quote_identifier(column, 'column name')}"
-        for column in column_names
+        [
+            *(f"NEW.{column} IS DISTINCT FROM OLD.{column}" for column in quoted),
+            *(
+                f"(OLD.{column} IS NOT NULL"
+                f" AND NEW.{column} IS DISTINCT FROM OLD.{column})"
+                for column in quoted_once
+            ),
+        ]
     )
     table_q = qualified_table(table)
     trigger = _derived_name(table, "", "_immutable_columns")
@@ -1193,19 +1209,20 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     """Restrict which credential a row's ``credential_id`` may name.
 
     ``rule`` is ``"integration_binding"`` (a project-scoped credential must belong
-    to the row's own ``project_id``, a global one is allowed in every project,
-    and a credential made for an integration may be used only with that
-    ``integration_id``) or ``"global_only"`` (only a global credential, for a row
-    that is shared across projects). A credential made for a definition is not
-    accepted for an override of it, nor the other way round: an override has a
+    to the row's own ``project_id``, a global one is allowed in every project, and a
+    credential made for an integration may be used only with that
+    ``integration_id``) or ``"global_only"`` (for a row that is shared across
+    projects: only a global credential that does not belong to an outside account,
+    because one person's account would serve every project; one that was made for an
+    integration always belongs to an account). A credential made for a definition is
+    not accepted for an override of it, nor the other way round: an override has a
     transport of its own, so the secret would go to another address. A missing
-    credential raises ``23503`` here rather than passing: the foreign key is
-    checked at the end of the statement, so a data-modifying CTE that wrote the
-    row before the credential would otherwise skip the rule. The compared columns
-    and the id of a credential never change (``make_immutable_columns``), and the
-    read takes ``FOR KEY SHARE``, the lock of the foreign key check, so another
-    session cannot delete the credential and store a different one under its id
-    before that check.
+    credential raises ``23503`` here rather than passing: the foreign key is checked
+    at the end of the statement, so a data-modifying CTE that wrote the row before
+    the credential would otherwise skip the rule. The compared columns and the id of
+    a credential never change (``make_immutable_columns``), and the read takes ``FOR
+    KEY SHARE``, the lock of the foreign key check, so another session cannot delete
+    the credential and store a different one under its id before that check.
     """
     conditions = {
         "integration_binding": (
@@ -1222,24 +1239,29 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
     if rule not in conditions:
         raise ValueError(f"unknown credential rule: {rule!r}")
     condition, message, event = conditions[rule]
-    integration_sql = ""
     if rule == "integration_binding":
-        integration_sql = """
+        extra_checks_sql = """
   IF c_integration IS NOT NULL
      AND c_integration IS DISTINCT FROM NEW.integration_id THEN
     RAISE EXCEPTION 'the credential was made for another integration'
       USING ERRCODE = 'P0001';
   END IF;"""
+    else:
+        extra_checks_sql = """
+  IF c_account IS NOT NULL THEN
+    RAISE EXCEPTION 'a credential of an outside account cannot be used here'
+      USING ERRCODE = 'P0001';
+  END IF;"""
     function = _create_trigger_function(
         op,
         _derived_name(table, "agent_director_", "_credential_scope"),
-        "  c_scope text;\n  c_project text;\n  c_integration text;",
+        "  c_scope text;\n  c_project text;\n  c_integration text;\n  c_account text;",
         f"""
   IF NEW.credential_id IS NULL THEN
     RETURN NEW;
   END IF;
-  SELECT c.scope, c.project_id, c.integration_id
-    INTO c_scope, c_project, c_integration
+  SELECT c.scope, c.project_id, c.integration_id, c.account_id
+    INTO c_scope, c_project, c_integration, c_account
     FROM public.credentials AS c WHERE c.id = NEW.credential_id FOR KEY SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'the credential named by % must exist first', TG_TABLE_NAME
@@ -1247,11 +1269,169 @@ def create_credential_scope_trigger(op: Any, table: str, *, rule: str) -> None:
   END IF;
   IF {condition} THEN
     RAISE EXCEPTION '{message}' USING ERRCODE = 'P0001';
-  END IF;{integration_sql}
+  END IF;{extra_checks_sql}
   RETURN NEW;""",
     )
     _create_trigger(
         op, table, _derived_name(table, "", "_credential_scope"), event, function
+    )
+
+
+# Shared by the triggers that check an account, in the order of their locks: the first
+# sets ``a_provider`` and ``a_area``, which the others need.
+_READ_ACCOUNT = """
+  SELECT a.provider, a.area_id INTO a_provider, a_area
+    FROM public.outside_accounts AS a WHERE a.id = NEW.account_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the account named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
+  END IF;"""
+_SAME_PROVIDER = """
+  SELECT i.provider INTO i_provider
+    FROM public.integrations AS i WHERE i.id = NEW.integration_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the integration named by % must exist first', TG_TABLE_NAME
+      USING ERRCODE = '23503';
+  END IF;
+  IF i_provider IS DISTINCT FROM a_provider THEN
+    RAISE EXCEPTION 'the account and the integration have different providers'
+      USING ERRCODE = 'P0001';
+  END IF;"""
+_PROJECT_HAS_AREA = """
+  PERFORM 1 FROM public.project_areas AS p
+    WHERE p.project_id = NEW.project_id AND p.area_id = a_area FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'the project does not have the area of the account'
+      USING ERRCODE = 'P0001';
+  END IF;"""
+
+
+def create_binding_account_trigger(op: Any, table: str) -> None:
+    """Restrict which account and credential an integration binding may name.
+
+    A binding without an account has no credential. Otherwise the integration's
+    provider is the account's, the credential (if any) belongs to the account, and
+    the project has the account's area.
+
+    The rows are read in the order credential, account, integration, project area,
+    each ``FOR KEY SHARE``. That is enough: a compared column never changes once it is
+    set, except the project and area of a ``project_areas`` row, which are its primary
+    key, so a change of them waits. It must not be stronger: the single-override
+    trigger locks an integration ``FOR NO KEY UPDATE`` afterwards, so two binders that
+    both held a ``FOR SHARE`` lock would wait for each other. A credential, account or
+    integration that does not exist raises ``23503`` here, because the foreign keys are
+    checked at the end of the statement. A project without the area breaks a rule
+    (``P0001``).
+    """
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_account"),
+        "  c_account text;\n  a_provider text;\n  a_area text;\n  i_provider text;",
+        f"""
+  IF NEW.account_id IS NULL THEN
+    IF NEW.credential_id IS NOT NULL THEN
+      RAISE EXCEPTION 'a binding without an account cannot have a credential'
+        USING ERRCODE = 'P0001';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.credential_id IS NOT NULL THEN
+    SELECT c.account_id INTO c_account
+      FROM public.credentials AS c WHERE c.id = NEW.credential_id FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'the credential named by % must exist first', TG_TABLE_NAME
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;{_READ_ACCOUNT}{_SAME_PROVIDER}
+  IF NEW.credential_id IS NOT NULL
+     AND c_account IS DISTINCT FROM NEW.account_id THEN
+    RAISE EXCEPTION 'the credential does not belong to the account'
+      USING ERRCODE = 'P0001';
+  END IF;{_PROJECT_HAS_AREA}
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_account"),
+        "BEFORE INSERT OR UPDATE OF account_id, credential_id, integration_id, project_id",
+        function,
+    )
+
+
+def create_credential_account_trigger(op: Any) -> None:
+    """Restrict which account a credential may name.
+
+    A credential of a project, or one made for an integration, has an account (two
+    CHECKs). For an integration it must be one of its provider, or no binding could
+    ever use the credential. For a project, the project needs the area of the
+    account, or a project export would carry an account of an area that the project
+    does not have. The trigger fires on ``INSERT`` only, because the compared
+    columns of a credential never change, and it reads the rows in the order of the
+    binding's trigger.
+    """
+    function = _create_trigger_function(
+        op,
+        "agent_director_credentials_account",
+        "  a_provider text;\n  a_area text;\n  i_provider text;",
+        f"""
+  IF NEW.account_id IS NULL THEN
+    RETURN NEW;
+  END IF;{_READ_ACCOUNT}
+  IF NEW.integration_id IS NOT NULL THEN{_SAME_PROVIDER}
+  END IF;
+  IF NEW.project_id IS NOT NULL THEN{_PROJECT_HAS_AREA}
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(op, "credentials", "credentials_account", "BEFORE INSERT", function)
+
+
+def create_area_in_use_trigger(op: Any) -> None:
+    """Refuse to take an area from a project that uses an account of it.
+
+    The trigger first locks its own row ``FOR UPDATE``, which waits for a binder
+    that has read the row ``FOR KEY SHARE`` and has not committed, and then looks
+    for bindings and project credentials with an account of the area. They all have
+    the owner of the row (composite foreign keys). The lookups of accounts and
+    credentials name it, so that they can use the indexes that start with it; the
+    lookup of bindings starts with the project.
+    """
+    function = _create_trigger_function(
+        op,
+        "agent_director_project_areas_in_use",
+        "",
+        """
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.project_id = OLD.project_id AND NEW.area_id = OLD.area_id THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+  PERFORM 1 FROM public.project_areas AS mine
+    WHERE mine.project_id = OLD.project_id AND mine.area_id = OLD.area_id FOR UPDATE;
+  IF EXISTS (
+    SELECT 1 FROM public.outside_accounts AS a
+    WHERE a.owner_id = OLD.owner_id AND a.area_id = OLD.area_id AND (
+      EXISTS (SELECT 1 FROM public.project_integration_bindings AS b
+              WHERE b.project_id = OLD.project_id AND b.account_id = a.id)
+      OR EXISTS (SELECT 1 FROM public.credentials AS c
+                 WHERE c.owner_id = OLD.owner_id
+                   AND c.project_id = OLD.project_id AND c.account_id = a.id))
+  ) THEN
+    RAISE EXCEPTION 'the project uses an account of this area'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        "project_areas",
+        "project_areas_in_use",
+        "BEFORE DELETE OR UPDATE OF project_id, area_id",
+        function,
     )
 
 

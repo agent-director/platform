@@ -11,13 +11,13 @@ they have no id aliases here. Adding a prefix is allowed. Renaming, removing or
 reusing one is not, because stored ids and database checks depend on it.
 
 Adding a prefix is also a schema change. The database's not-an-id CHECKs on
-every slug, login and node key, and its first-party id CHECKs, embed the
-registry as frozen literals, so one revision must rewrite them. It first
-refuses a database whose stored values already match ``<prefix>-<id body>``,
-then rewrites each constraint (the procedure is in CONTRIBUTING.md, "Adding an
-id prefix"). It is a breaking change for a definition author whose existing
-slug matches the new id shape: ``Slug`` is built from this registry, so that
-definition stops validating.
+every login and every column with the shape of a slug, and its first-party id
+CHECKs, embed the registry as frozen literals, so one revision must rewrite
+them. It first refuses a database whose stored values already match
+``<prefix>-<id body>``, then rewrites each constraint (the procedure is in
+CONTRIBUTING.md, "Adding an id prefix"). It is a breaking change for a definition
+author whose existing slug or ``provider`` matches the new id shape: ``Slug`` is
+built from this registry, so that definition stops validating.
 
 This module imports only the standard library and pydantic.
 """
@@ -37,6 +37,8 @@ FIRST_PARTY_PREFIXES: Mapping[str, str] = MappingProxyType(
         "repo_binding": "repo",
         "integration": "integ",
         "credential": "cred",
+        "data_area": "area",
+        "outside_account": "acct",
         "logical_model": "model",
         "model_deployment": "deploy",
         "instruction_profile": "profile",
@@ -132,6 +134,8 @@ ProjectId = Annotated[str, StringConstraints(pattern=_alias("project"))]
 RepoBindingId = Annotated[str, StringConstraints(pattern=_alias("repo_binding"))]
 IntegrationId = Annotated[str, StringConstraints(pattern=_alias("integration"))]
 CredentialId = Annotated[str, StringConstraints(pattern=_alias("credential"))]
+DataAreaId = Annotated[str, StringConstraints(pattern=_alias("data_area"))]
+OutsideAccountId = Annotated[str, StringConstraints(pattern=_alias("outside_account"))]
 LogicalModelId = Annotated[str, StringConstraints(pattern=_alias("logical_model"))]
 ModelDeploymentId = Annotated[
     str, StringConstraints(pattern=_alias("model_deployment"))

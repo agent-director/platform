@@ -590,6 +590,51 @@ def test_value_scan_rejects_secrets_in_command_and_inline_script(name: str) -> N
         )
 
 
+# The provider of an integration
+
+
+def _integration(**changes: Any) -> dict[str, Any]:
+    return SAMPLES["integrations"]() | {
+        "kind": "platform_mcp",
+        "transport": {"kind": "stdio", "command": ["server"]},
+        **changes,
+    }
+
+
+def test_an_integration_names_no_provider_unless_it_signs_in() -> None:
+    assert AuthoredIntegration.model_validate(_integration()).provider is None
+
+
+@pytest.mark.parametrize(
+    "transport",
+    [
+        {"kind": "stdio", "command": ["server"]},
+        {"kind": "http", "url": "https://mcp.example.com/"},
+    ],
+)
+def test_a_platform_integration_may_name_a_provider(transport: dict[str, Any]) -> None:
+    model = AuthoredIntegration.model_validate(
+        _integration(provider="slack", transport=transport)
+    )
+    assert model.provider == "slack"
+
+
+def test_a_sandbox_integration_cannot_name_a_provider() -> None:
+    with pytest.raises(
+        ValidationError, match="only a platform_mcp integration sets provider"
+    ):
+        AuthoredIntegration.model_validate(
+            _integration(kind="sandbox_mcp", provider="slack")
+        )
+    AuthoredIntegration.model_validate(_integration(kind="sandbox_mcp", provider=None))
+
+
+@pytest.mark.parametrize("provider", ["Slack", "", "a b", "acct-" + "a" * 24, 1])
+def test_a_provider_has_the_shape_of_a_slug(provider: object) -> None:
+    with pytest.raises(ValidationError, match="provider"):
+        AuthoredIntegration.model_validate(_integration(provider=provider))
+
+
 # Scan opt-out for an outer subclass
 
 

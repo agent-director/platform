@@ -9,7 +9,7 @@ A toolkit is one Git repository that builds up to three artifacts (a toolkit may
 | Artifact | Built from | How the platform uses it |
 |----------|------------|--------------------------|
 | Definitions | YAML files in `definitions/` | Ingested into the catalogue: integrations, logical models, instruction profiles, variants, agents, blocks and workflows |
-| MCP server image | `src/<module>/mcp/`, `images/mcp/Dockerfile` | Started inside a sandbox and spoken to over stdio, as declared by an `integration` definition |
+| MCP server image | `src/<module>/mcp/`, `images/mcp/Dockerfile` | Started where the `kind` of its `integration` definition says, inside a sandbox (`sandbox_mcp`) or on the platform (`platform_mcp`), and spoken to over stdio |
 | Nexus worker image | `src/<module>/nexus/`, `images/nexus/Dockerfile` | Run as a Temporal worker that serves a Nexus service to platform workflows |
 
 The generated repository tests all three without a platform: the Nexus service runs against Temporal's test environment, a recorded workflow history guards workflow determinism, and the MCP server is exercised through an in-memory FastMCP client. An optional `make test-e2e` runs the worker on a local kind cluster with the platform deployed.
@@ -39,6 +39,8 @@ requires:
   logical_models: [platform-default]
 ```
 
+An integration whose tool signs in to an outside service names that service in `provider`. Only a `platform_mcp` integration may do so, because the sandbox never holds a credential. The account is chosen when a project binds the tool; a toolkit never names one.
+
 The platform resolves declared references against its catalogue when the toolkit is ingested. A reference that is neither defined in the toolkit nor declared is an error.
 
 An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. No such tool exists yet, and the validator does not report an unknown one. The slug `platform` is reserved, so no integration may use it and no block may require it.
@@ -60,7 +62,7 @@ Always run the validator as `python -P -m contracts.validate`, as the Makefile d
 
 ### Trust boundary
 
-Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. `command` and `inline_script` run inside the platform's sandbox, never in a platform process. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
+Definitions are untrusted input. A third-party toolkit supplies commands, inline scripts and endpoint URLs that the platform later executes or contacts, so the models reject credentials, plain-HTTP and IP-literal endpoints, and oversized values, and the platform applies its own network policy on top. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the platform's sandbox, never in a platform process. The `command` of a `platform_mcp` integration runs on the platform. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. Do not put secrets in a definition: the validator rejects keys that look like credentials and values that look like well-known tokens.
 
 ## Images
 

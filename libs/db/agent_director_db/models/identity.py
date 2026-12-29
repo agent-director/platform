@@ -1,4 +1,4 @@
-"""Identity schema: users, surface identities, projects, members, repo bindings.
+"""Identity schema: users, surface identities, projects, their members, areas and repos.
 
 ``users`` is the owner principal and carries no ``owner_id``. Every other row is
 scoped to the owner that holds it, and every reference between owner-scoped rows
@@ -233,6 +233,39 @@ class ProjectMember(OwnerScoped, Timestamps, ImportProvenance, Base):
             ),
             PROJECT_ROLE.check("role", name="role_values"),
             Index("ix_project_members_owner_id", "owner_id"),
+        )
+
+
+class ProjectArea(OwnerScoped, Timestamps, ImportProvenance, Base):
+    """An area whose accounts a project may use. A join table, so it has no id.
+
+    A project without a row can bind no account. More than one row makes a mixed
+    project, whose tools may read in one area and write in another.
+    """
+
+    __tablename__ = "project_areas"
+
+    project_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+    area_id: Mapped[str] = mapped_column(IdText, primary_key=True)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(  # pyrefly: ignore[missing-override-decorator]
+        cls,
+    ) -> tuple[SchemaItem, ...]:
+        return (
+            *mixin_table_args(cls),
+            ForeignKeyConstraint(
+                ["owner_id", "project_id"],
+                ["projects.owner_id", "projects.id"],
+                ondelete="RESTRICT",
+            ),
+            ForeignKeyConstraint(
+                ["owner_id", "area_id"],
+                ["data_areas.owner_id", "data_areas.id"],
+                ondelete="RESTRICT",
+            ),
+            Index("ix_project_areas_owner_id", "owner_id"),
         )
 
 

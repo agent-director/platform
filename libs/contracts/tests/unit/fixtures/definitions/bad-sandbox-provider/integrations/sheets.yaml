@@ -1,0 +1,8 @@
+schema_version: 1
+slug: sheets
+name: Sheets
+kind: sandbox_mcp
+provider: google
+transport:
+  kind: stdio
+  command: ["sheets-server"]

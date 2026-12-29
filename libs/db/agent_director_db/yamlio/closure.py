@@ -2,7 +2,7 @@
 
 ``--project`` names one project by its slug (``<slug>`` or ``<owner login>/<slug>``,
 because slugs are unique only per owner). The bundle holds the project and the
-rows that belong to it (its members, repository bindings, risk profiles,
+rows that belong to it (its members, areas, repository bindings, risk profiles,
 bindings and project-scoped credentials), and then whatever those rows refer to,
 so the bundle imports on its own. The tool references in an agent's tool list are
 the exception: they are text, and neither export nor import resolves or follows
@@ -24,10 +24,12 @@ A ``withheld`` column is not followed and is written as its fixed value. So ever
 user is a viewer, no linked account (``user_identities``) is carried, and an audit
 row does not name the one its actor used.
 
+An outside account is carried when a binding or a project credential of the project
+names it, with its area and the user it represents. The database gives such an
+account only to a project that has its area.
+
 A shared definition comes along whole, with what it refers to, also when only another
-project binds that. One case is a deployment whose global credential was made for an
-integration: the integration and its transport are carried. The reference cannot be
-dropped, because a credential without an integration may be bound to any of them.
+project binds that.
 """
 
 from collections import defaultdict
