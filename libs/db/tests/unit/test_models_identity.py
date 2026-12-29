@@ -1131,6 +1131,23 @@ def test_the_check_helpers_pass_and_fail_correctly(fresh_db: DbEnv) -> None:
     with pytest.raises(AssertionError, match="no enum CHECK"):
         assert_enum_matches_check(fresh_db.owner, "gadgets", "id", Kind)
 
+    with connect(fresh_db.owner) as connection:
+        run_sql(
+            connection,
+            "ALTER TABLE public.gadgets ADD CONSTRAINT ck_gadgets_cross "
+            "CHECK (id = 1 OR kind IN ('a', 'b'))",
+        )
+    assert_enum_matches_check(fresh_db.owner, "gadgets", "kind", Kind)
+
+    with connect(fresh_db.owner) as connection:
+        run_sql(
+            connection,
+            "ALTER TABLE public.gadgets ADD CONSTRAINT ck_gadgets_kind_dup "
+            "CHECK (kind IN ('a', 'b'))",
+        )
+    with pytest.raises(AssertionError, match="two value lists"):
+        assert_enum_matches_check(fresh_db.owner, "gadgets", "kind", Kind)
+
 
 def test_the_structure_helpers_fail_on_a_table_that_breaks_the_rule() -> None:
     metadata = MetaData()

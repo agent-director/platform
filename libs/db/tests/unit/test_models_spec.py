@@ -11,6 +11,7 @@ import pytest
 from _concurrency_support import race
 from _error_support import check_name, error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
+from pydantic import ValidationError
 from schema_asserts import (
     assert_append_only,
     assert_check_rejects,
@@ -41,6 +42,7 @@ from agent_director_db.models.spec import (
     SpecArtifactPhase,
     Task,
 )
+from agent_director_db.yamlio.schemas import BundleTask
 from contracts import uids
 
 SPEC_TABLES = (
@@ -237,7 +239,8 @@ def test_the_enums_have_exactly_the_listed_values() -> None:
 
     assert values(enums.TaskOrigin) == {
         "operator",
-        "github_event",
+        "external_event",
+        "schedule",
         "supervisor",
         "agent",
     }
@@ -422,10 +425,14 @@ def test_append_only_tables_are_registered_by_the_revision(
 # --- tasks ---------------------------------------------------------------------------
 
 
-def test_only_an_operator_task_may_take_a_lighter_profile(world: World) -> None:
+def test_light_profiles_require_an_allowed_task_origin(world: World) -> None:
     lighter = [value for value in enums.WORKFLOW_PROFILE.values if value != "full"]
     assert len(lighter) == 3
-    for origin in ("github_event", "supervisor", "agent"):
+    light_allowed = ("operator", "external_event", "schedule")
+    full_only = ("supervisor", "agent")
+    assert set(light_allowed) | set(full_only) == set(enums.TASK_ORIGIN.values)
+
+    for origin in full_only:
         for profile in lighter:
             error = _fails(
                 world,
@@ -433,10 +440,48 @@ def test_only_an_operator_task_may_take_a_lighter_profile(world: World) -> None:
                     world.project, task_origin=o, workflow_profile=p
                 ),
             )
-            assert check_name(error) == "ck_tasks_light_profile_needs_operator"
+            assert check_name(error) == "ck_tasks_light_profile_allowed_origin"
+
     with connect(world.env) as connection:
-        Rows(connection, world.owner).task(world.project, workflow_profile="oneshot")
-        Rows(connection, world.owner).task(world.project, task_origin="agent")
+        rows = Rows(connection, world.owner)
+        for origin in light_allowed:
+            rows.task(world.project, task_origin=origin, workflow_profile="full")
+            for profile in lighter:
+                rows.task(world.project, task_origin=origin, workflow_profile=profile)
+        full_only_ids = {
+            origin: rows.task(
+                world.project, task_origin=origin, workflow_profile="full"
+            )
+            for origin in full_only
+        }
+        light_allowed_ids = {
+            origin: rows.task(
+                world.project, task_origin=origin, workflow_profile="full"
+            )
+            for origin in light_allowed
+        }
+
+    for task_id in full_only_ids.values():
+        for profile in lighter:
+            with (
+                connect(world.env) as connection,
+                pytest.raises(psycopg.errors.CheckViolation) as caught,
+            ):
+                run_sql(
+                    connection,
+                    "UPDATE tasks SET workflow_profile = %s WHERE id = %s",
+                    (profile, task_id),
+                )
+            assert check_name(caught.value) == "ck_tasks_light_profile_allowed_origin"
+
+    with connect(world.env) as connection:
+        for task_id in light_allowed_ids.values():
+            for profile in lighter:
+                run_sql(
+                    connection,
+                    "UPDATE tasks SET workflow_profile = %s WHERE id = %s",
+                    (profile, task_id),
+                )
 
 
 def test_a_root_task_is_its_own_lineage_root_in_one_insert(migrated_db: DbEnv) -> None:
@@ -647,6 +692,7 @@ def test_an_auto_advance_override_needs_its_attribution(world: World) -> None:
 
 def test_a_task_rejects_bad_enum_values(world: World) -> None:
     for column, value, constraint in (
+        ("task_origin", "github_event", "ck_tasks_task_origin_values"),
         ("task_origin", "robot", "ck_tasks_task_origin_values"),
         ("workflow_profile", "huge", "ck_tasks_workflow_profile_values"),
         ("change_class", "cosmetic", "ck_tasks_change_class_values"),
@@ -655,6 +701,37 @@ def test_a_task_rejects_bad_enum_values(world: World) -> None:
             world, lambda r, c=column, v=value: r.task(world.project, **{c: v})
         )
         assert check_name(error) == constraint
+
+
+def test_bundle_task_accepts_current_origins_and_rejects_github_event() -> None:
+    task_id = make_id("task")
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    base: dict[str, Any] = {
+        "id": task_id,
+        "owner": "alice",
+        "project": "demo",
+        "title": "triage",
+        "task_origin": "operator",
+        "workflow_profile": "full",
+        "workflow_profile_overridden_by": None,
+        "parent_task_id": None,
+        "lineage_root_id": task_id,
+        "change_class": None,
+        "auto_advance_questions_to_research_override": None,
+        "auto_advance_research_to_design_override": None,
+        "auto_advance_design_to_outline_override": None,
+        "auto_advance_outline_to_implement_override": None,
+        "auto_advance_overridden_by": None,
+        "created_at": now,
+        "updated_at": now,
+        "version": 1,
+    }
+    for origin in ("operator", "external_event", "schedule", "supervisor", "agent"):
+        row = BundleTask.model_validate({**base, "task_origin": origin})
+        assert row.task_origin == origin
+    for bad in ("github_event", "robot"):
+        with pytest.raises(ValidationError):
+            BundleTask.model_validate({**base, "task_origin": bad})
 
 
 def test_a_concurrent_parent_delete_makes_a_child_insert_wait_then_fail(

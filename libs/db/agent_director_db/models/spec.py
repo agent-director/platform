@@ -146,9 +146,15 @@ class Task(
             TASK_ORIGIN.check("task_origin", name="task_origin_values"),
             WORKFLOW_PROFILE.check("workflow_profile", name="workflow_profile_values"),
             CHANGE_CLASS.check("change_class", name="change_class_values"),
+            # The database cannot see whether a workflow is read-only, so this
+            # check restricts light profiles by origin only. Enforcing that
+            # external_event and schedule tasks use a light profile only for
+            # read-only workflows is not implemented here and belongs to
+            # standing task intake.
             CheckConstraint(
-                "workflow_profile = 'full' OR task_origin = 'operator'",
-                name="light_profile_needs_operator",
+                "workflow_profile = 'full' OR task_origin IN "
+                "('operator', 'external_event', 'schedule')",
+                name="light_profile_allowed_origin",
             ),
             CheckConstraint(
                 "parent_task_id IS NOT NULL OR lineage_root_id = id",
