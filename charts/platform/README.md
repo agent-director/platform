@@ -246,7 +246,7 @@ The image reference is the one of the running initContainer: `kubectl get deploy
    kubectl delete pod -n <ns> db-rustfs
    ```
 
-2. Decrypt on your workstation to a file, never a pipe, with the identity that matches a recipient: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status. Then check that `sha256sum restore.dump.age restore.dump` (on macOS `shasum -a 256 restore.dump.age restore.dump`) prints the `sha256(cipher)` and the `sha256(plain)` of the saved line, in that order. Stop if either differs.
+2. Make a new folder that only you can read and that is neither synced nor backed up, and change into it until step 5. Only `restore.dump`, the whole database in plain text, may be in it, because the folder is deleted at the end, also when you stop earlier. Everything else stays outside: the private key, the encrypted file, and any set that you take. Decrypt on your workstation to a file, never a pipe, with the identity that matches a recipient: `age -d -i <path of the private key> -o restore.dump <path of the encrypted file>`. Check the exit status. Then check that `sha256sum <path of the encrypted file> restore.dump` (on macOS `shasum -a 256` with the same files) prints the `sha256(cipher)` and the `sha256(plain)` of the saved line, in that order. Stop if either differs.
 3. Scale Vikunja to zero and wait until its pod is gone:
 
    ```sh
@@ -268,7 +268,7 @@ The image reference is the one of the running initContainer: `kubectl get deploy
    kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump && echo restored"
    ```
 
-   `kubectl exec` can exit `0` when it has lost the connection, so go by what the commands print and not by the exit code. The first must print the `sha256(plain)` of the receipt line, or the dump was cut off. If the second does not print `restored`, start again at step 4: the tracker would start on a half-filled database without an error. If it does, delete the pod.
+   `kubectl exec` can exit `0` when it has lost the connection, so go by what the commands print and not by the exit code. The first must print the `sha256(plain)` of the receipt line, or the dump was cut off. If the second does not print `restored`, start again at step 4: the tracker would start on a half-filled database without an error. Delete the pod and the folder of step 2 when `restored` has appeared, and also when you stop here: both hold the plain dump, and the pod holds the login of the owner.
 
 6. Scale Vikunja back to one with `kubectl scale`, so that nothing but the tracker changes during the restore. A deploy also sets the replica count back to one, but it applies the whole release.
 

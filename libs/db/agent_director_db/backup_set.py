@@ -69,7 +69,10 @@ _IDLE_LIMIT = "60s"
 # For ``upload.json``, for what ``set.json`` adds to ``facts.json``, and for the
 # rounding of every file to whole blocks.
 _SMALL_FILES_BYTES = 64 * 1024
-_SPACE_HINT = "give the volume of the backup more space"
+_SPACE_HINT = (
+    "give the volume of the backup more space, and raise "
+    f"{backup.SCRATCH_LIMIT_VARIABLE} if it is set"
+)
 _INSTALLATION_NAME = r"[a-z0-9-]{1,40}"
 _INSTALLATION = rf"^{_INSTALLATION_NAME}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"

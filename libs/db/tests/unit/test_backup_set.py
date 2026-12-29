@@ -1955,7 +1955,11 @@ def test_a_second_seal_without_new_dumps_keeps_the_finished_set(dumped: _Case) -
     [
         ("DB_BACKUP_AGE_RECIPIENTS", "", "DB_BACKUP_AGE_RECIPIENTS"),
         ("DB_BACKUP_SCRATCH_LIMIT_BYTES", "many", "positive integer"),
-        ("DB_BACKUP_SCRATCH_LIMIT_BYTES", "1", "more space"),
+        (
+            "DB_BACKUP_SCRATCH_LIMIT_BYTES",
+            "1",
+            "more space, and raise DB_BACKUP_SCRATCH_LIMIT_BYTES",
+        ),
     ],
 )
 def test_a_refused_setting_keeps_the_finished_set(
