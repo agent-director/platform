@@ -21,9 +21,32 @@ import {
 } from "./scenario.ts";
 import { server } from "./server.ts";
 
-const DOCUMENT = path.resolve(
-	import.meta.dirname,
-	"../../../../libs/contracts/openapi/unified-api.openapi.json",
+interface Operation {
+	readonly operationId: OperationId;
+	readonly parameters?: readonly {
+		readonly in: string;
+		readonly name: string;
+		readonly required?: boolean;
+	}[];
+	readonly requestBody?: object;
+	readonly responses: object;
+}
+
+const { paths } = JSON.parse(
+	fs.readFileSync(
+		path.resolve(
+			import.meta.dirname,
+			"../../../../libs/contracts/openapi/unified-api.openapi.json",
+		),
+		"utf8",
+	),
+) as { paths: Record<string, Record<string, Operation>> };
+
+/** The operations as the OpenAPI document describes them. */
+export const DOCUMENTED: ReadonlyMap<OperationId, Operation> = new Map(
+	Object.values(paths)
+		.flatMap((methods) => Object.values(methods))
+		.map((operation) => [operation.operationId, operation]),
 );
 
 type JsonBody<Id extends OperationId> = operations[Id] extends {
@@ -50,23 +73,6 @@ type ExampleRequests = {
 		readonly query?: Query<Id>;
 	};
 };
-
-interface Parameter {
-	readonly in: string;
-	readonly name: string;
-	readonly required?: boolean;
-}
-
-/** The names of the query parameters that the API requires for an operation. */
-function requiredQuery(operationId: OperationId): string[] {
-	const { method, path: template } = ROUTES[operationId];
-	const { paths } = JSON.parse(fs.readFileSync(DOCUMENT, "utf8"));
-	const parameters: Parameter[] =
-		paths[template][method.toLowerCase()].parameters ?? [];
-	return parameters
-		.filter((parameter) => parameter.in === "query" && parameter.required)
-		.map(({ name }) => name);
-}
 
 /** The query string of a request; a list becomes one entry for each item. */
 function queryString(query: object = {}): string {
@@ -157,17 +163,18 @@ export function testHandlers(
 			});
 
 		test(`${operationId} is requested with a body exactly when it has one`, () => {
-			// Exactly the routes with a request body document a 400.
-			const hasBody = scenarios.includes("400");
+			const hasBody = DOCUMENTED.get(operationId)?.requestBody !== undefined;
 			assert.equal(json !== undefined || form !== undefined, hasBody);
 		});
 
 		test(`${operationId} is requested with every query value it needs`, () => {
-			const needed = requiredQuery(operationId);
-			assert.deepEqual(
-				needed.filter((name) => !Object.hasOwn(query ?? {}, name)),
-				[],
+			const missing = DOCUMENTED.get(operationId)?.parameters?.filter(
+				(parameter) =>
+					parameter.in === "query" &&
+					parameter.required &&
+					!Object.hasOwn(query ?? {}, parameter.name),
 			);
+			assert.deepEqual(missing ?? [], []);
 		});
 
 		test(`${operationId} answers with a success by default`, async () => {

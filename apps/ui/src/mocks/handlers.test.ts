@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import type { HttpHandler } from "msw";
-import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
+import { ROUTES } from "../contracts/routes.gen.ts";
 import { legacyHandlers } from "./handlers/legacy.ts";
 import { handlers } from "./handlers.ts";
 import { examplePath, mockFetch, scenariosOf } from "./scenario.ts";
-import { startMockServer } from "./testing.ts";
+import { DOCUMENTED, startMockServer } from "./testing.ts";
 
 const uiRoot = path.resolve(import.meta.dirname, "../..");
 
@@ -66,28 +66,12 @@ test("uploadImportBundle refuses a broken multipart form", async () => {
 });
 
 test("the scenarios cover every documented status", () => {
-	const { paths } = JSON.parse(
-		fs.readFileSync(
-			path.join(
-				uiRoot,
-				"../../libs/contracts/openapi/unified-api.openapi.json",
-			),
-			"utf8",
-		),
-	) as {
-		paths: Record<
-			string,
-			Record<string, { operationId: OperationId; responses: object }>
-		>;
-	};
-	for (const operation of Object.values(paths).flatMap(Object.values)) {
-		const statuses = scenariosOf(operation.operationId).map(
-			(key) => key.split(".")[0],
-		);
+	for (const [operationId, { responses }] of DOCUMENTED) {
+		const statuses = scenariosOf(operationId).map((key) => key.split(".")[0]);
 		assert.deepEqual(
 			[...new Set(statuses)].sort(),
-			Object.keys(operation.responses).sort(),
-			operation.operationId,
+			Object.keys(responses).sort(),
+			operationId,
 		);
 	}
 });

@@ -115,8 +115,9 @@ function describesValue(branch, value, document) {
 
 /**
  * Collect the matching rules for a response body. Ids, times and cursors come from the
- * server, so they verify by shape. Everything else must be equal: also the keys and the
- * values of a map, which this does not enter.
+ * server, so they verify by shape. Every other recorded value must be equal, also the
+ * recorded entries of a map, which this does not enter. Pact ignores additional fields
+ * and additional keys of a map.
  */
 function matchingRules(schema, value, document, location = "$") {
 	if (value === null || value === undefined) return [];

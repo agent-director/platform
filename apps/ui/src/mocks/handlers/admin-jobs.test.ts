@@ -42,6 +42,7 @@ test("uploadImportBundle needs a form with a file in the part `bundle`", async (
 		[bundleForm("file"), "422.body"],
 		[text, "422.body"],
 		[new URLSearchParams({ bundle: "age" }), "415"],
+		[new Blob(["age"], { type: "multipart/mixed; boundary=x" }), "415"],
 		["age", "415"],
 		[null, "415"],
 	] as const;

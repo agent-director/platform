@@ -36,7 +36,7 @@ Never edit these files by hand, and never merge them by hand after a rebase. Run
 
 ## API mocks
 
-`src/mocks` answers every operation of the API with the examples of the contracts, also the operations that have no backend yet. It uses [Mock Service Worker](https://mswjs.io) (MSW): `server.ts` runs the mocks in Node for tests, and `browser.ts` runs them in a page. No page starts them yet. `public/mockServiceWorker.js` is the script that MSW needs in a browser; `.dockerignore` keeps it out of the image. MSW writes it, so do not edit it. After an update of `msw`, run this and commit the result, or a test fails:
+`src/mocks` answers every operation of the API with the examples of the contracts, including the operations that have no backend yet. It uses [Mock Service Worker](https://mswjs.io) (MSW): `server.ts` runs the mocks in Node for tests, and `browser.ts` runs them in a page. No page starts them yet. `public/mockServiceWorker.js` is the script that MSW needs in a browser; `.dockerignore` keeps it out of the image. MSW writes it, so do not edit it. After an update of `msw`, run this and commit the result, or a test fails:
 
 ```sh
 mise exec -- pnpm --filter platform-ui exec msw init public --save
@@ -92,7 +92,7 @@ Expect two more differences from the API: it will check who the caller is before
 - the 404, with an unknown id as the last path parameter or in the body;
 - the 422 of an invalid first path parameter.
 
-Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape and everything else exactly. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
+Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape, and every other recorded value must be equal. Fields and map keys that the API adds are ignored. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
 
 After you set a route to `implemented`, or change a mock or an example of such a route, record the contract again and commit it:
 

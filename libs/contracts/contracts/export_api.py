@@ -87,6 +87,7 @@ def example_files(directory: Path = OPENAPI_DIR / "examples") -> list[str]:
 def _path_values(schema: dict[str, Any]) -> tuple[str, str] | None:
     """Return a valid and an invalid value for the schema of a path parameter.
 
+    Return ``None`` when its pattern is neither that of an id nor that of a slug.
     ``EXAMPLE_IDS`` in ``apps/ui/src/mocks/scenario.ts`` has the same invalid values.
     """
     pattern = schema.get("pattern", "")

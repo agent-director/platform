@@ -278,6 +278,7 @@ test("ids, times and cursors match by shape, everything else exactly", () => {
 		combine: "AND",
 		matchers: [{ match: "regex", regex: value }],
 	});
+	assert.match(project.created_at, new RegExp(DATE_TIME));
 	// No rule for a slug, a null, an id without the pattern of an id, or a map.
 	assert.deepEqual(only(COMPLETE, DESCRIPTIONS[0]).response.matchingRules, {
 		body: {
@@ -331,6 +332,7 @@ test("only a primary 2xx, 404 or 422 of an implemented route is kept", () => {
 	const dropped = [
 		interaction("GET /api/projects", "listProjects:200.paged", {}),
 		interaction("GET /api/projects", "listProjects:401", {}),
+		interaction("GET /api/projects", "listProjects:409", {}),
 		interaction(`PATCH /api/projects/${ID}`, "updateProject:422.body", {}),
 		interaction(`DELETE /api/projects/${ID}`, "deleteProject:204", undefined),
 		interaction(`GET /api/projects/${ID}/file`, "download:200", "age"),
