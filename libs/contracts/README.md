@@ -52,6 +52,10 @@ integrations:
 
 The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
 
+### The provider of an integration
+
+`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. The account's provider must be exactly the same text, so toolkits that write `github` and `github-com` cannot share an account. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it: a tool with a wrong one needs a new integration. A later version can add a provider, but then every project that has bound the tool has to give it an account and a credential.
+
 ### Conditions on edges
 
 An edge's `condition` decides whether the edge is followed once the step it comes from has finished:
@@ -91,10 +95,6 @@ The language is a small part of [CEL](https://cel.dev). Functions, arithmetic, l
 In YAML, put a condition that starts with `!`, or holds ` #` or `: `, in double quotes, and use single quotes inside it: `condition: "!(output.verdict == 'approve')"`. Do the same for every condition of an edge written on one line with `{ }`.
 
 `contracts.conditions` holds the parser (`parse`), `evaluate`, and `applies`, which also covers an edge without a condition. They raise `ConditionError`. The validator and the database write path use `parse`. Nothing calls `evaluate` or `applies` yet: the platform does not run workflows from these definitions so far.
-
-### The provider of an integration
-
-`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. The account's provider must be exactly the same text, so toolkits that write `github` and `github-com` cannot share an account. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it: a tool with a wrong one needs a new integration. A later version can add a provider, but then every project that has bound the tool has to give it an account and a credential.
 
 ## Secret guard
 
@@ -175,7 +175,7 @@ A `stdio` transport may set `image`, the container image that holds its `command
 
 ## Untrusted definitions
 
-Definitions come from third parties. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the Kata sandbox, never in platform processes. An edge's `condition` is read by the platform's own parser and can only compare values.The `command` of a `platform_mcp` integration runs on the platform. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the Kata sandbox, never in platform processes. The `command` of a `platform_mcp` integration runs on the platform. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|
@@ -377,7 +377,7 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 
 These last two rules apply to requests. An import writes to the database without them, so a response accepts a model that breaks them. One such model would otherwise make the whole list unreadable.
 
-**A definition crosses the API without text that matches the credential patterns of the value scan.** An import scans only the values of `query_params`, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised. An import refuses a model whose slug looks generated, and one named `redacted-slug`.
+**A definition crosses the API without text that matches the credential patterns of the value scan.** An import looks for such text only in the values of `query_params` and in the slug of a model, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised. An import refuses a model whose slug looks generated, and one named `redacted-slug`.
 
 `ReconcileStatus` says whether the gateway serves the current version of a model. After a change it is `pending` until the gateway has taken the change over, or `failed` with the reason in `last_error`. That is a code (`ReconcileErrorCode`) and the place of the deployment, never text, because the answer of a gateway or a provider can repeat a key. `drifted` means that the gateway was changed from outside the platform, which the platform undoes.
 

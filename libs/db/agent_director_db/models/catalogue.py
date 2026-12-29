@@ -9,11 +9,10 @@ Every contracts limit has a database counterpart here, so a row the database
 accepts can be exported and imported again. The endpoint URL rule is built from
 the contracts constants; the other limits are literals, and the boundary test
 that runs each value through the database and the contracts model is their drift
-guard. The exceptions are the reserved integration slug, the syntax of an edge
-conditiona logical model's slug that
-looks like a generated key, and most limits inside JSONB values, such as the shape of
-a tool
-reference: only the write-time validation enforces them.
+guard. The exceptions are the reserved integration slug, a logical model's slug that
+looks like a generated key, the syntax of an edge condition, and most limits inside
+JSONB values, such as the shape of a tool reference: only the write-time validation
+enforces them.
 """
 
 from datetime import datetime
@@ -67,7 +66,8 @@ from agent_director_db.models.config_schemas import (
     register_text_list_guard,
     register_text_rule,
 )
-from contracts.conditions import ConditionError, parsecontracts.catalog import is_accepted_slug
+from contracts.catalog import is_accepted_slug
+from contracts.conditions import ConditionError, parse
 from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
