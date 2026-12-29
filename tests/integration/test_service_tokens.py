@@ -36,7 +36,7 @@ OPENSHELL_ADMIN = (OPENSHELL, f"{OPENSHELL}/admin", "workspace:read", "workspace
 
 @dataclass(frozen=True)
 class Answer:
-    """What the API server said to a token request. The token itself is dropped, so no failing test can print it."""
+    """What the API server said to a token request. The token itself is dropped, so no failing assertion prints it."""
 
     issued: bool
     problem: str

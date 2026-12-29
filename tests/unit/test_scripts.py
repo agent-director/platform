@@ -3638,26 +3638,42 @@ def test_token_rule_check_names_every_missing_object(
 
 
 @pytest.mark.parametrize(
-    "failing",
+    ("failing", "reason"),
     [
-        "get validatingadmissionpolicy ",
-        "get validatingadmissionpolicybinding ",
-        "helm history",
-        "helm get manifest",
-        "--dry-run=client",
-        "--dry-run=server",
-        "",
+        ("get validatingadmissionpolicy ", "the policy {name} in the cluster"),
+        ("get validatingadmissionpolicybinding ", "the binding {name} in the cluster"),
+        ("helm history", "the history of release unit-release"),
+        ("helm get manifest", "revision 1 of release unit-release"),
+        ("--dry-run=client", "the rule in revision 1 of release unit-release"),
+        (
+            "--dry-run=server",
+            "no dry run of the rule in revision 1 of release unit-release",
+        ),
+        ("", "the policy {name} in the cluster"),
     ],
 )
 def test_token_rule_check_never_calls_a_failed_read_a_difference(
-    rule_check: RuleCheck, failing: str
+    rule_check: RuleCheck, failing: str, reason: str
 ) -> None:
     # Both objects are gone as well, which is only known once the cluster has answered.
     rule_check.cluster |= {"fails": [failing], "live": {}}
     result = rule_check.run()
     assert result.returncode == CANNOT_READ, result.stderr
-    assert result.stdout.startswith("cannot read: ")
+    assert result.stdout == f"cannot read: {reason.format(name=rule_check.name)}\n"
     assert "i/o timeout" in result.stderr
+
+
+def test_token_rule_check_does_not_go_on_without_a_revision_that_it_cannot_read(
+    rule_check: RuleCheck,
+) -> None:
+    """The live rule is that of the first revision, so a comparison with the second alone would call it different."""
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": newer})
+    assert rule_check.run().returncode == SAME
+    rule_check.cluster["fails"] = ["--revision 1"]
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == "cannot read: revision 1 of release unit-release\n"
 
 
 def test_token_rule_check_cannot_read_an_empty_history(rule_check: RuleCheck) -> None:

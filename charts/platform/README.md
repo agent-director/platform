@@ -420,7 +420,7 @@ kubectl get -n <ns> <name from above> -o jsonpath='{.data.tls\.crt}' | base64 -d
 
 **If the new servers cannot start.** This applies to every deploy that changes the server pods, for example to an image that cannot be pulled. With one replica per server the old pods have already stopped, so Temporal stays down until a deploy succeeds. Correct the values and deploy again. Workflows wait until then.
 
-**Way back.** Write down `temporal.tls.revision` and remove `temporal.tls` and `temporal.access` from your values, because a chart from before these certificates refuses both. Then deploy that chart with its images. This works only while both charts have the same database schema; otherwise the older image refuses to start (see "Schema migrations"). Deploying the old chart restarts the servers without encryption, with a similar interruption, and removes the Secret, unless the deploy that created it had failed (see "After a failed deploy"). When you return to a chart with certificates, set a revision above the one you wrote down. Do not use `helm rollback`: besides the reasons under "Schema migrations", it would bring back a certificate that a renewal has replaced. `kubectl rollout undo` does not work either, because the old pods need ConfigMaps and a Secret that Helm has deleted.
+**Way back.** Write down `temporal.tls.revision` and remove `temporal.tls` and `temporal.access` from your values, because a chart from before these certificates refuses both. Then deploy that chart with its images. This works only while both charts have the same database schema; otherwise the older image refuses to start (see "Schema migrations"). Deploying the old chart restarts the servers without encryption, with a similar interruption, and removes the Secret, unless the deploy that created it had failed (see "After a failed deploy"). When you return to a chart with certificates, set a revision above the one you wrote down, and see "Changing the generation". Do not use `helm rollback`: besides the reasons under "Schema migrations", it would bring back a certificate that a renewal has replaced. `kubectl rollout undo` does not work either, because the old pods need ConfigMaps and a Secret that Helm has deleted.
 
 A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the existing Secret, so it makes a new certificate under the same name every time. A node may then still hand a new pod the old copy. That server cannot join the others, although Kubernetes shows it as ready. Restart all four server Deployments, with the command under "Temporal configuration changes", to repair it.
 
@@ -452,7 +452,7 @@ If a release in another namespace has the same name, this lists both rules. The 
 | `<temporal>-namespace`, if `temporal.server.config.namespaces.create` | `admin` | The kubelet, for a pod that runs with this account |
 | `<temporal>-operator` | `admin` | People who may create tokens for this account. No ServiceAccount, so no install pipeline that runs as one, unless it may impersonate a person |
 
-`<fullname>-workers` also exists in the kind profile, which has no rule. Three rights are as powerful as the permissions themselves. Whoever may create pods in the platform's namespace, or run commands in them, can use its accounts, so never run a sandbox there. A person who may create tokens there, for example with Kubernetes' role `edit`, can get the operator's. Whoever may impersonate a person or a node counts as that person or node.
+`<fullname>-workers` also exists in the kind profile, which has no rule. Some rights are as powerful as the permissions themselves. Whoever may create or change pods or workloads in the platform's namespace, run commands in its pods, or replace the ConfigMaps and Secrets that they read, can use its accounts, so never run a sandbox there. A person who may create tokens there, for example with Kubernetes' role `edit`, can get the operator's. Whoever may impersonate a person or a node counts as that person or node.
 
 **Get the operator's token.** This prints it. Put your `workers.temporalNamespace` in place of `default`:
 
@@ -482,6 +482,8 @@ A token cannot be withdrawn: not by deleting its pod, and not by deleting its ac
 
 **Always use two deploys: first make sure that the rule is whole, then change the number.** In a single deploy someone could read the new generation and use it before the rule is back. Only a throw-away test cluster may skip this.
 
+Whoever may write Secrets in the platform's namespace could put digits of their choice into the Secret before the number changes. If anyone but an administrator has or had this right, first take it away. Then delete the Secret `<temporal>-token-generation` right before the deploy that changes the number, because without it the chart always makes new digits.
+
 A changed number does not end a token with an audience like `temporal-system:admin` that was made while the rule was missing, because it contains no generation. Only a new signing key of the cluster does, once the old public key is no longer published.
 
 A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the Secret, so every deploy makes a new generation and ends every token.
@@ -500,25 +502,30 @@ tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
 | `different` | 10 | It names the object that is missing or changed, or says that policy and binding come from different revisions. Follow "Restoring the rule" |
 | `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule. After a failed `helm rollback`, Helm may no longer record which revision is installed. Then deploy again before you run the script |
 
-Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run.
+Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run. It also needs a Helm release. Where a tool applies the output of `helm template`, it can only say `cannot read`. There, compare the `spec` of both live objects with the manifest that the tool applied, here and under "Restoring the rule", and skip `helm history`. In the policy the API server adds `matchPolicy: Equivalent`, an empty `namespaceSelector` and `objectSelector`, and `scope: "*"`; these are no change. If you render the chart anew for this, the 32 digits differ as well. Any other difference counts as `different`.
 
 ### Restoring the rule
 
-1. If one of the two objects is missing, deploy the installed release again. After any other change by hand, delete both first: `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`.
-2. Run the script. It must say `same`.
-3. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
+1. Look at `helm history <release> -n <ns>`. If the last revision is `pending-…` and no deploy is running, Helm refuses every deploy. Settle that before you delete anything, or the cluster stays without the rule. Do not use `helm rollback` for it.
+2. Run the script and follow its answer:
+   - `same`: delete nothing and go on with step 4.
+   - `different`, and it names nothing but missing objects: deploy the installed release again.
+   - Any other `different`: delete both objects and then deploy: `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`.
+   - `cannot read`: delete nothing and remove the reason first. Check the names. After a failed `helm rollback`, deploy again. Only if that deploy fails because of a conflict on the policy or its binding, delete both and deploy once more.
+3. After a deploy, run the script again. It must say `same`.
+4. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
 
    ```sh
    kubectl create token <temporal>-operator -n <ns> --audience <temporal>-frontend.<ns>.svc/rule-check
    ```
 
-4. Change the number in a second deploy.
+5. Change the number in a second deploy.
 
 **In an emergency.** Almost every new pod in the cluster needs a token, and the rule looks at each request. If it ever keeps unrelated pods from starting, delete the binding with `kubectl delete validatingadmissionpolicybinding <rule>`. From then on whoever may create tokens or pods, in any namespace, can get any of them. The next deploy brings the binding back, and the problem with it. Restore the rule once the cause is gone.
 
 **Way back.** Remove `temporal.access` from your values, because a chart from before this rule refuses it, and deploy that chart. It removes the rule, the Secret and the three accounts, unless they are left over from a failed deploy. For an upgrade to a chart with the rule, do not use `--reuse-values`, which leaves the new setting out. Pass your values file or use `--reset-then-reuse-values`.
 
-**After a failed deploy.** Helm deletes only what the last successful release contained. If a deploy that created a rule failed and you then go back to a chart or a name without it, the rule stays, and so do its Secret and accounts. It goes on refusing audiences in the whole cluster. An uninstall does not remove it, and deleting the namespace never removes a rule. The command at the top of this section lists the rules of every release with this name. Without the `instance` label it lists all of them. **Delete a leftover only after a deploy or an uninstall has succeeded.** Until then `helm get manifest` shows the failed release, and the rule that it does not name can be the one that still protects Temporal. After a successful deploy, the rule to keep is the one that `helm get manifest <release> -n <ns>` contains. Delete another one of this installation with:
+**After a failed deploy.** After a failure Helm compares the next deploy with the last revision that it records as deployed, or with the failed one if there is none. So if a deploy that created a rule failed after an earlier one had succeeded, and you then go back to a chart or a name without that rule, Helm does not know it any more. The rule stays, with its Secret and accounts, and goes on refusing audiences in the whole cluster. A later uninstall does not remove it either, and deleting the namespace never removes a rule. The command at the top of this section lists the rules of every release with this name. Without the `instance` label it lists all of them. **Delete a leftover only after a deploy or an uninstall has succeeded.** Until then `helm get manifest` shows the failed release, and the rule that it does not name can be the one that still protects Temporal. After a successful deploy, the rule to keep is the one that `helm get manifest <release> -n <ns>` contains. Delete another one of this installation with:
 
 ```sh
 kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>

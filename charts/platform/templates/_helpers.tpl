@@ -353,7 +353,8 @@ added to temporal.access.generation: one going up while the other goes down woul
 {{/*
 What the Secret with the generation stores: number, epoch and digits. The digits are the stored ones, or new random ones
 if a number differs from its stored value, in either direction, or if the stored digits do not have the right form. So
-nobody can know the next generation in advance, and going back to an earlier number does not bring its digits back.
+nobody without write access to the Secret can know the next generation in advance, and going back to an earlier number
+does not bring its digits back.
 Resolved once per render and cached in the root context, because the Secret and the rule must see the same digits.
 Returns JSON. Arg: root context.
 */}}

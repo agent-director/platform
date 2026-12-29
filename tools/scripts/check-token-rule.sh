@@ -11,7 +11,7 @@ CANNOT_READ=11
 
 usage() {
     printf '%s\n' 'Usage: tools/scripts/check-token-rule.sh <context> <release> <namespace> <name>' \
-        'Compares the ValidatingAdmissionPolicy <name> and its binding of the same name with the installed Helm release.' \
+        'Compares the spec of the ValidatingAdmissionPolicy <name> and of its binding with the installed Helm release.' \
         'Prints "same" (exit status 0), "different" with the object (10), or "cannot read" with the reason (11).' \
         'It sees only the present: a change that was undone leaves no trace here.' \
         'It needs the right to read the release, and to get and create both kinds of object, because the API server fills in' \
