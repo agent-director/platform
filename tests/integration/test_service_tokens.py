@@ -254,6 +254,7 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
     account = f"system:serviceaccount:{rule.stranger}:{UNLISTED}"
     refused: dict[str, Answer] = {
         "a second audience": rule.ask(rule.operator, admin, "https://x.example"),
+        "a second audience first": rule.ask(rule.operator, "https://x.example", admin),
         "a second longer": rule.ask(rule.operator, admin, seconds=3601),
         "another role": rule.ask(rule.operator, rule.audience("write")),
         "another account": rule.ask("default", admin),
@@ -262,10 +263,22 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
         "a pod's permission for a person": rule.ask(
             rule.workers, rule.audience("write")
         ),
+        "the namespace Job's permission for a person": rule.ask(
+            f"{rule.temporal}-namespace", rule.audience("admin")
+        ),
         "a pod's permission for a false node": rule.ask(
             rule.workers,
             rule.audience("write"),
             options=(*masters, "--as-group=system:nodes"),
+        ),
+        "a pod's permission for a node without a pod": rule.ask(
+            rule.workers,
+            rule.audience("write"),
+            options=(
+                "--as=system:node:fake",
+                "--as-group=system:nodes",
+                "--as-group=system:masters",
+            ),
         ),
         "the operator's for the group of nodes": rule.ask(
             rule.operator, admin, options=(*masters, "--as-group=system:nodes")
