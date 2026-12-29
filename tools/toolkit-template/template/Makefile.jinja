@@ -15,7 +15,8 @@ SOURCE_URL ?= {{ repo_url }}
 # Image tag: `dev` or a release tag such as v1.2.3.
 VERSION ?= dev
 
-# Where `make validate-definitions` gets the platform validator and the JSON Schemas.
+# Where `make validate-definitions` gets the platform validator and the JSON Schemas{{ ', and
+# the targets for tools.json their rules' if include_mcp else '' }}.
 # Both default to the platform commit this repository was rendered from. The
 # backslash keeps Make from reading the # of the URL fragment as a comment.
 CONTRACTS_REF ?= {{ _copier_conf.vcs_ref_hash or '' }}
@@ -63,9 +64,25 @@ export CONTRACTS_REF CONTRACTS_SPEC SCHEMA_BASE
 export HISTORY FORCE
 {%- endif %}
 
-.PHONY: help lock lock-check require-lock test tools require-tools scan-secrets \
-	scan-secrets-staged validate-definitions check-version require-release \
-	build-image scan-local publish print-image-names
+# Shell commands that stop when it is unknown which platform commit to use.
+define require-contracts
+if [ -z "$${CONTRACTS_REF}" ]; then \
+	if [ "$(CONTRACTS_SPEC_ORIGIN)" = file ]; then \
+		echo "CONTRACTS_REF is empty and CONTRACTS_SPEC is not set. This repository was not rendered from a git checkout of the platform; set CONTRACTS_REF=<platform commit> or CONTRACTS_SPEC=<requirement>." >&2; \
+		exit 1; \
+	fi; \
+elif ! [[ "$${CONTRACTS_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$$ ]]; then \
+	echo "CONTRACTS_REF is not a valid git ref." >&2; \
+	exit 1; \
+fi
+endef
+
+.PHONY: help lock lock-check require-lock test check tools require-tools \
+	scan-secrets scan-secrets-staged validate-definitions check-version \
+	require-release build-image scan-local publish print-image-names
+{%- if include_mcp %}
+.PHONY: snapshot-tools check-tools
+{%- endif %}
 {%- if include_nexus %}
 .PHONY: record-history test-e2e
 {%- endif %}
@@ -75,10 +92,15 @@ help:
 		'make lock                 resolve dependencies into uv.lock' \
 		'make lock-check           fail when uv.lock is out of date' \
 		'make test                 run the test suite' \
+		'make check                run what CI runs before the secret scan' \
 {%- if include_nexus %}
 		'make record-history       record a workflow history for the replay test (HISTORY=name, FORCE=1)' \
 {%- endif %}
 		'make validate-definitions validate definitions/ against the platform contracts' \
+{%- if include_mcp %}
+		'make snapshot-tools       write the tools of the MCP server to tools.json' \
+		'make check-tools          check tools.json and the version of every tool' \
+{%- endif %}
 		'make tools                install pinned prek and betterleaks into .cache/bin' \
 		'make scan-secrets         scan the repository history for secrets' \
 		'make build-image          build the image{{ 's' if include_nexus and include_mcp else '' }}: {{ ((['Nexus worker'] if include_nexus else []) + (['MCP server'] if include_mcp else [])) | join(' and ') }}' \
@@ -100,6 +122,8 @@ lock-check:
 test: require-lock
 	uv run --locked pytest
 
+# The checks of the CI workflow's test job except the secret scan, in this order.
+check: lock-check test validate-definitions{{ ' check-tools' if include_mcp else '' }}
 {%- if include_nexus %}
 
 record-history: require-lock
@@ -130,17 +154,9 @@ validate-definitions:
 		exit 0; \
 	fi; \
 	[ -f uv.lock ] || { echo "uv.lock not found; run 'make lock' first." >&2; exit 1; }; \
-	if [ -z "$${CONTRACTS_REF}" ]; then \
-		if [ "$(CONTRACTS_SPEC_ORIGIN)" = file ]; then \
-			echo "CONTRACTS_REF is empty and CONTRACTS_SPEC is not set. This repository was not rendered from a git checkout of the platform; set CONTRACTS_REF=<platform commit> or CONTRACTS_SPEC=<requirement>." >&2; \
-			exit 1; \
-		fi; \
-		if [ "$(SCHEMA_BASE_ORIGIN)" = file ]; then \
-			echo "CONTRACTS_REF is empty and SCHEMA_BASE is not set; set CONTRACTS_REF=<platform commit> or SCHEMA_BASE=<schema url>." >&2; \
-			exit 1; \
-		fi; \
-	elif ! [[ "$${CONTRACTS_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$$ ]]; then \
-		echo "CONTRACTS_REF is not a valid git ref." >&2; \
+	$(require-contracts); \
+	if [ -z "$${CONTRACTS_REF}" ] && [ "$(SCHEMA_BASE_ORIGIN)" = file ]; then \
+		echo "CONTRACTS_REF is empty and SCHEMA_BASE is not set; set CONTRACTS_REF=<platform commit> or SCHEMA_BASE=<schema url>." >&2; \
 		exit 1; \
 	fi; \
 	status=0; \
@@ -154,6 +170,74 @@ validate-definitions:
 		uv run --locked check-jsonschema --schemafile "$$base/$$schema.json" "$${files[@]}" || status=1; \
 	done; \
 	exit "$$status"
+{%- if include_mcp %}
+
+# Shell commands that make a scratch directory, removed at the end, and give the
+# server a new workspace in it.
+define tools-scratch
+mkdir -p .cache; \
+scratch="$$(mktemp -d "$$PWD/.cache/tools.XXXXXX")"; \
+trap 'rm -rf "$$scratch"' EXIT; \
+mkdir "$$scratch/workspace"; \
+export TOOLKIT_WORKSPACE_ROOT="$$scratch/workspace"
+endef
+
+# tools.json lists the tools that this commit offers. Both targets start the server
+# over stdio and use the rules of the platform commit this repository was rendered
+# from.
+TOOL_LIST = uvx $(UVX_CACHE_FLAG) --from "$${CONTRACTS_SPEC}" python -P -m contracts.tool_list
+SERVER := uv run --locked toolkit-mcp-server
+
+snapshot-tools: require-lock
+	@set -euo pipefail; \
+	$(require-contracts); \
+	$(tools-scratch); \
+	$(TOOL_LIST) write tools.json -- $(SERVER)
+
+# Each tool is compared with tools.json at the release tags. Every release in the
+# history counts (--baseline), also a tag whose CI run failed, because Git cannot tell
+# whether something was published for it. A commit with a release tag must also fit the
+# releases of other branches (--beside) and those that are built on it (--later). One
+# that is built on it and has a higher number gives only a note (--later-note), because
+# it normally came later. The loop goes through these in the order of their numbers and
+# changes the option at the commit's own number, which is its highest release tag. A
+# tag without the file is skipped. One for a note that cannot be read is left to the
+# command, which says so. A shallow clone lacks the earlier tags, so the check would
+# pass there without comparing anything.
+check-tools: require-lock
+	@set -euo pipefail; \
+	[ -f tools.json ] || { echo "tools.json not found; run 'make snapshot-tools' first." >&2; exit 1; }; \
+	$(require-contracts); \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "The tools are compared with earlier releases, which needs a Git repository with its whole history. In a shallow clone, run 'git fetch --unshallow --tags' first." >&2; exit 1; }; \
+	$(tools-scratch); \
+	options=(); \
+	own=""; \
+	compare_with() { \
+		local option="$$1" tag found; \
+		while IFS= read -r tag; do \
+			[[ "$$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$$ ]] || continue; \
+			if [ "$$tag" = "$$own" ]; then option=--later-note; fi; \
+			[ ! -e "$$scratch/$$tag.json" ] || continue; \
+			found="$$(git ls-tree --name-only "refs/tags/$$tag" tools.json)"; \
+			[ -n "$$found" ] || continue; \
+			git cat-file blob "refs/tags/$$tag:./tools.json" > "$$scratch/$$tag.json" || [ "$$option" = --later-note ]; \
+			options+=("$$option" "$$scratch/$$tag.json"); \
+		done <<< "$$2"; \
+	}; \
+	if git rev-parse --verify --quiet HEAD > /dev/null; then \
+		tags="$$(git tag --no-column --list 'v[0-9]*' --merged HEAD)"; \
+		compare_with --baseline "$$tags"; \
+		tags="$$(git tag --no-column --list 'v[0-9]*' --points-at HEAD --sort=v:refname)"; \
+		own="$$(grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$$' <<< "$$tags" | tail -n 1 || true)"; \
+		if [ -n "$$own" ]; then \
+			tags="$$(git tag --no-column --list 'v[0-9]*' --no-merged HEAD --no-contains HEAD)"; \
+			compare_with --beside "$$tags"; \
+			tags="$$(git tag --no-column --list 'v[0-9]*' --contains HEAD --sort=v:refname)"; \
+			compare_with --later "$$tags"; \
+		fi; \
+	fi; \
+	$(TOOL_LIST) check tools.json $${options[@]+"$${options[@]}"} -- $(SERVER)
+{%- endif %}
 
 check-version:
 	@[[ "$${VERSION}" =~ ^(dev|v[0-9]+[.][0-9]+[.][0-9]+)$$ ]] || { echo "VERSION must be dev or vMAJOR.MINOR.PATCH." >&2; exit 1; }

@@ -58,7 +58,7 @@
     },
     "IntegrationRequirement": {
       "additionalProperties": false,
-      "description": "An integration a block requires, under a name of the block's own.\n\nA project meets the requirement with the integration it binds under the same\n`name`, so one block can require one integration twice under two names.\n`access` is what the block needs: `read`, or `change` for a tool that changes\nsomething outside the workspace.",
+      "description": "An integration a block requires, under a name of the block's own.\n\nA project meets the requirement with the integration it binds under the same\n`name`, so one block can require one integration twice under two names.\n`access` is what the block needs: `read`, or `change` for a tool that changes\nsomething outside the workspace. Neither `name` nor `integration` may be\n`platform`, which is reserved for tools the platform provides.",
       "properties": {
         "access": {
           "$ref": "#/$defs/IntegrationAccess",

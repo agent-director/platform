@@ -21,11 +21,11 @@ Two questions, `include_nexus` and `include_mcp`, both true by default, choose t
 | Left out | Not rendered |
 |----------|--------------|
 | `include_nexus=false` | `src/<module>/nexus`, `tests/nexus`, `images/nexus`, `deploy/`, `scripts/record_history.py`, `scripts/e2e-kind.sh`, the `temporalio` and `nexus-rpc` pins, the worker console script, and the `record-history` and `test-e2e` targets |
-| `include_mcp=false` | `src/<module>/mcp`, `tests/mcp`, `images/mcp`, the sample integration, the `fastmcp` pin, the server console script, the sample block's `integrations` entry, and the sample agent's tool entry |
+| `include_mcp=false` | `src/<module>/mcp`, `tests/mcp`, `images/mcp`, the sample integration, the `fastmcp` pin, the server console script, the `snapshot-tools` and `check-tools` targets, the sample block's `integrations` entry, and the sample agent's tool entry |
 
 The Makefile builds one list, `IMAGES`, and `build-image`, `scan-local`, `publish` and `print-image-names` loop over it. `print-image-names` prints `<name>-name=<image>` and `publish` writes `dist/<name>.digest` for the listed images only; the generated workflow reads those.
 
-To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, the integration definition, the `integrations` entries that name it and its entries in agents' tool lists. A list left without entries must be written as `[]`. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render.
+To change the answer later, run `copier update --data include_mcp=false` (or `include_nexus`, or `=true` to add one back). Template-owned files follow the new answer: the Makefile, `pyproject.toml`, `images/<name>/`, `deploy/` and `scripts/` are changed, deleted or restored. Your own files do not. After leaving an artifact out, delete by hand its `src/<module>/<name>` directory, its tests, and, for the MCP server, `tools.json`, the integration definition, the `integrations` entries that name it and its entries in agents' tool lists. A list left without entries must be written as `[]`. After adding one back, copy its `src/`, `tests/` and `definitions/` files from a fresh render, then run the `make` commands under "First run" in the README of that render.
 
 ## Definitions
 
@@ -43,6 +43,22 @@ The platform resolves declared references against its catalogue when the toolkit
 
 An agent names each tool it may call as `<integration>/<tool>@<major>`, for example `toolkit-core-fs/read_file@1`. The integration must be defined in the toolkit or declared in `definitions/requires.yaml`. The validator checks only that: it does not look for the tool or its major version. `platform/<tool>@<major>` names a tool the platform provides and needs no declaration. No such tool exists yet, and the validator does not report an unknown one. The slug `platform` is reserved, so no integration may use it and no block may require it.
 
+### Tool versions
+
+Every tool of the MCP server states its own version as `MAJOR.MINOR.PATCH` in `@mcp.tool(version="1.0.0")`, and agents name its major version. `make snapshot-tools` starts the server and writes what it offers to `tools.json`. `make check-tools` starts it again and fails when it cannot read the server's tools, when `tools.json` does not match them, or when the version of a tool does not fit the other releases. A tagged release runs the check before it publishes, and pushes no image when the check fails.
+
+Both run `contracts.tool_list` from the platform commit that the repository was rendered from. [`libs/contracts/README.md`](../../libs/contracts/README.md#tool-versions) has the rules and their limits.
+
+`tools.json` is committed for two reasons. A reviewer sees in the diff how a change alters what a model is told. And the file at each release tag is what later versions are compared with, without building or starting an old release.
+
+The check reads the file at the `vMAJOR.MINOR.PATCH` tags of the repository. A commit is compared with every release in its history, also with a tag whose CI run failed. A commit with a release tag must also fit the releases of other branches. Two branches can pass on their own and clash at release time. The second one then needs a higher tool version, or, if the tag of the first one was refused and nothing was published for it, that tag is deleted.
+
+A commit with a release tag must also fit the releases that are built on it, because their own check compares them with this commit. One with a higher number gives only a note: it normally came later, and a later mistake must not make an earlier release fail when its check is repeated. Git cannot tell this from an old commit that is tagged after the release built on it. CI then publishes, so create such a tag locally, run the check on that commit, and only then push the tag. Do not push it when the note names a published release.
+
+A release without the file is skipped, so a toolkit that adds the file later is checked from then on. A tag whose `tools.json` cannot be read stops the check, unless it is a release that gives only a note. If nothing was published for that tag, delete it. If something was, for example because the file had another purpose then, leave the tag out in the loop of `check-tools` in your Makefile. Copier merges updates with that change. Whoever repeats the check elsewhere leaves the tag out too.
+
+The platform does not trust `tools.json`. It comes from the same people as the server, and nothing ties it to the image that was published. Only a list read from the image itself shows what the image offers. A passed CI run proves nothing to others either, because a toolkit can change or switch off its CI. `contracts.tool_list.conformance_problems` repeats the check from the lists alone.
+
 ### Two layers of validation
 
 1. `contracts.validate` is authoritative. It checks every file against the platform's Pydantic models, including the credential guard and the limits, then checks that every slug reference resolves. `make validate-definitions` runs it from the platform commit the repository was rendered from.
@@ -55,6 +71,8 @@ make validate-definitions \
   CONTRACTS_SPEC="agent-director-contracts @ git+ssh://git@github.com/agent-director/platform.git@<commit>#subdirectory=libs/contracts" \
   SCHEMA_BASE="file:///path/to/platform/libs/contracts/schemas/v1"
 ```
+
+`make snapshot-tools` and `make check-tools` use `CONTRACTS_SPEC` too.
 
 Always run the validator as `python -P -m contracts.validate`, as the Makefile does. Without `-P`, Python imports modules from the directory being validated.
 
@@ -74,7 +92,7 @@ The sample integration names its image in `transport.image`, as `<image_registry
 
 ## Generated CI
 
-`.github/workflows/ci.yml` is a thin wrapper over the Makefile. Pull requests and pushes to `main` run the lock check, the tests, definition validation and a secret scan. A tag matching `v*` additionally runs `make publish`, which builds, scans and pushes the images.
+`.github/workflows/ci.yml` is a thin wrapper over the Makefile. Pull requests and pushes to `main` run `make check` and a secret scan. The workflow file is copied unchanged and cannot depend on the answers, so the Makefile decides what `make check` covers: the lock check, the tests, definition validation and, with an MCP server, the check of its tools. A tag matching `v*` additionally runs `make publish`, which builds, scans and pushes the images.
 
 - The workflow never uses `pull_request_target`, and its default permissions are read-only. Only the publish job can write packages, and it runs only for tags.
 - Every action is pinned to a full commit SHA, and checkout does not persist credentials.
@@ -114,11 +132,11 @@ Use `gh:agent-director/platform` instead for anonymous access. Copier asks for t
 
 The slug becomes the Python distribution name, the package name (with hyphens replaced by underscores) and the image name. It must be 2 to 50 characters, start with a letter, use only lowercase letters and digits separated by single hyphens, and not be a Python keyword, a standard library module name (such as `email` or `platform`), a module of the tests (such as `conftest`) or the name of a package that the template creates, depends on directly or commonly pulls in (such as `pydantic`). Any other name that clashes with an installed package shows up as a failing `make lock` or `make test`. The default image registry is `ghcr.io/` followed by the lowercase owner in the repository URL.
 
-First run, in `<destination>` (leave out `record-history` when `include_nexus` is false):
+First run, in `<destination>` (leave out `record-history` when `include_nexus` is false, and `snapshot-tools` when `include_mcp` is false):
 
 ```sh
 git init -b main
-make lock record-history test validate-definitions
+make lock record-history snapshot-tools test validate-definitions
 git add -A
 git commit -m "feat: initial toolkit"
 git remote add origin git@github.com:<owner>/<repository>.git
@@ -127,7 +145,7 @@ git push -u origin main
 
 The first `make record-history` or `make test` of the Nexus service downloads Temporal's test server, so it needs network access. `make record-history` runs once: it refuses to overwrite a history unless you pass `FORCE=1`.
 
-Then open the first pull request from a branch. The `uv.lock` file and the histories in `tests/nexus/histories/*.json` must be committed: the images build from the lock file, and the replay test needs a history. `make tools` installs `prek` and `betterleaks` into `.cache/bin/` on macOS arm64, Linux x86_64 and Linux arm64 only. On another platform, put both binaries in `.cache/bin/` yourself.
+Then open the first pull request from a branch. The `uv.lock` file, the histories in `tests/nexus/histories/*.json` and `tools.json` must be committed: the images build from the lock file, the replay test needs a history, and `make check` fails without `tools.json`. `make tools` installs `prek` and `betterleaks` into `.cache/bin/` on macOS arm64, Linux x86_64 and Linux arm64 only. On another platform, put both binaries in `.cache/bin/` yourself.
 
 To update later, from a clean branch:
 
@@ -135,7 +153,7 @@ To update later, from a clean branch:
 uvx copier==9.19.1 update --vcs-ref <commit>
 ```
 
-Resolve any conflicts, run `make lock test validate-definitions`, and commit the result. Check the pin changes against your code, as described above.
+Resolve any conflicts, run `make lock snapshot-tools test validate-definitions` (without `snapshot-tools` when there is no MCP server), and commit the result. Check the pin changes against your code, as described above. Every tool needs a `version` first. If `tools.json` changed, run `make check-tools` after the commit, because new pins can change how a tool is described.
 
 Always pass `--vcs-ref <commit>` to `copy` and `update`. Copier records the commit it rendered from in `.copier-answers.yml`, and the validator and the schemas come from that commit. Without `--vcs-ref`, Copier picks the newest `vMAJOR.MINOR.PATCH` tag of the platform, or the latest commit when there is no tag, and the commit you render from is then not the one you chose.
 

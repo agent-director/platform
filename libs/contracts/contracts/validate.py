@@ -229,8 +229,10 @@ def _sanitize(text: str) -> str:
     )
 
 
-@dataclass
-class _Loaded:
+@dataclass(frozen=True)
+class LoadedDefinition:
+    """A valid file: its kind (or ``requires``), its shown path and its model."""
+
     kind: str
     path: str
     model: AuthoringEnvelope | RequiresManifest
@@ -244,7 +246,7 @@ class _Run:
     def __init__(self) -> None:
         self.errors: dict[str, list[str]] = {}
         self.dropped: dict[str, int] = {}
-        self.loaded: list[_Loaded] = []
+        self.loaded: list[LoadedDefinition] = []
         self.files = 0
 
     def error(self, path: str, message: str) -> None:
@@ -317,7 +319,7 @@ class _Run:
                 self.error(shown, f"{where}: {message}" if where else message)
             self.drop(shown, len(errors) - MAX_ERRORS_PER_FILE)
             return
-        self.loaded.append(_Loaded(kind, shown, model))
+        self.loaded.append(LoadedDefinition(kind, shown, model))
 
     def entry_type(self, entry: Path, shown: str) -> str | None:
         """Classify a directory entry; None means it could not be inspected."""
@@ -431,20 +433,36 @@ class _Run:
                     need(item.path, "workflows", node.workflow)
 
 
-def validate_tree(root: Path, shown_root: str) -> tuple[int, list[tuple[str, str]]]:
-    """Validate the tree under ``root``; return the file count and the errors."""
+def _check_tree(root: Path, shown_root: str) -> _Run:
     run = _Run()
     try:
         is_directory = root.is_dir()
     except OSError:
         run.error(shown_root, "cannot read")
-        return 0, run.report()
+        return run
     if not is_directory:
         run.error(shown_root, "not a directory")
-        return 0, run.report()
+        return run
     run.discover(root, shown_root)
     if not run.errors:
         run.check_references()
+    return run
+
+
+def load_tree(root: Path) -> tuple[list[LoadedDefinition], list[tuple[str, str]]]:
+    """Validate the tree under ``root``; return its models and the errors.
+
+    The list of models is empty when there is any error. Paths and messages hold
+    names from the tree, so escape them before printing.
+    """
+    run = _check_tree(root, str(root))
+    errors = run.report()
+    return ([] if errors else run.loaded), errors
+
+
+def validate_tree(root: Path, shown_root: str) -> tuple[int, list[tuple[str, str]]]:
+    """Validate the tree under ``root``; return the file count and the errors."""
+    run = _check_tree(root, shown_root)
     return run.files, run.report()
 
 
