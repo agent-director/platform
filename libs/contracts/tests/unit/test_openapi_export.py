@@ -316,28 +316,19 @@ def test_the_manifest_document_describes_health() -> None:
     assert "ApiHealthResponse" in doc["components"]["schemas"]
 
 
-def _formats(node: object) -> set[str]:
+def _values_for_key(node: object, key: str) -> set[str]:
     if isinstance(node, dict):
-        own = {node["format"]} if isinstance(node.get("format"), str) else set()
-        return own.union(*(_formats(value) for value in node.values()))
+        own = {node[key]} if isinstance(node.get(key), str) else set()
+        return own.union(*(_values_for_key(value, key) for value in node.values()))
     if isinstance(node, list):
-        return set().union(*(_formats(value) for value in node))
+        return set().union(*(_values_for_key(value, key) for value in node))
     return set()
 
 
 def test_no_uuid_in_manifest_document(throwaway: dict[str, Any]) -> None:
     # Ids are prefixed text. The throwaway document proves that a UUID is found.
-    assert "uuid" in _formats(throwaway)
-    assert "uuid" not in _formats(build_openapi())
-
-
-def _patterns(node: object) -> set[str]:
-    if isinstance(node, dict):
-        own = {node["pattern"]} if isinstance(node.get("pattern"), str) else set()
-        return own.union(*(_patterns(value) for value in node.values()))
-    if isinstance(node, list):
-        return set().union(*(_patterns(value) for value in node))
-    return set()
+    assert "uuid" in _values_for_key(throwaway, "format")
+    assert "uuid" not in _values_for_key(build_openapi(), "format")
 
 
 def test_an_id_is_recognised_by_the_end_of_its_pattern() -> None:
@@ -345,7 +336,7 @@ def test_an_id_is_recognised_by_the_end_of_its_pattern() -> None:
     # a slug, which must be equal, by this ending. test_module_boundaries.py compares
     # the script's copy of it.
     ending = f"-{CUID2_BODY_PATTERN}$"
-    found = _patterns(build_openapi())
+    found = _values_for_key(build_openapi(), "pattern")
     ids = found & {id_pattern(prefix) for prefix in FIRST_PARTY_PREFIXES.values()}
     assert id_pattern("project") in ids
     assert {pattern for pattern in found if pattern.endswith(ending)} == ids

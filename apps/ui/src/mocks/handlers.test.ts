@@ -227,6 +227,20 @@ test("POST /api/config does not validate YAML syntax", async () => {
 	assert.equal(res.status, 200);
 });
 
+test("POST /v1/chat/completions requires X-Requested-With header", async () => {
+	const res = await fetch("http://localhost/v1/chat/completions", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			messages: [{ role: "user", content: "hello" }],
+			stream: false,
+		}),
+	});
+	assert.equal(res.status, 403);
+	const body = (await res.json()) as { detail: string };
+	assert.match(body.detail, /CSRF/);
+});
+
 test("POST /v1/chat/completions supports SSE stream and JSON completion", async () => {
 	const sseRes = await fetch("http://localhost/v1/chat/completions", {
 		method: "POST",

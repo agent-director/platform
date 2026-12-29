@@ -328,6 +328,16 @@ test("an empty request body is left out", () => {
 	assert.equal(Object.hasOwn(found.request, "body"), false);
 });
 
+test("falsy JSON request bodies are preserved", () => {
+	for (const body of [0, false, null]) {
+		const item = structuredClone(UPDATE);
+		item.request.body = body;
+		const found = only([LIST, READ, item, MISSING, INVALID], DESCRIPTIONS[2]);
+		assert.equal(Object.hasOwn(found.request, "body"), true);
+		assert.equal(found.request.body, body);
+	}
+});
+
 test("only a primary 2xx, 404 or 422 of an implemented route is kept", () => {
 	const dropped = [
 		interaction("GET /api/projects", "listProjects:200.paged", {}),

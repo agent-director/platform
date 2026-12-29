@@ -188,7 +188,7 @@ function buildInteraction({ request, response }, operation, document) {
 			path: request.path,
 			query: queryValues(request.query),
 			headers: pick(request.headers, REQUEST_HEADERS),
-			body: request.body || undefined,
+			body: request.body === "" ? undefined : request.body,
 		},
 		response: {
 			status,
