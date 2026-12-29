@@ -245,9 +245,10 @@ def assert_enum_matches_check(
         ).fetchall()
     # Match only standalone enum CHECKs, not cross-column CHECKs that also use
     # ``column IN (...)`` alongside another predicate.
+    col = re.escape(column)
     pattern = re.compile(
-        rf'^CHECK \(\("?{re.escape(column)}"? = ANY '
-        rf"\(ARRAY\[(?:'[^']*'::text(?:, )?)+\]\)\)\)$"
+        rf'^CHECK \(\((?:"{col}"|{col}) = ANY '
+        rf"\(ARRAY\['[^']*'::text(?:, '[^']*'::text)*\]\)\)\)$"
     )
     allowed: set[str] | None = None
     for (definition,) in rows:

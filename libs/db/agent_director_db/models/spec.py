@@ -150,7 +150,8 @@ class Task(
             # check restricts light profiles by origin only. Enforcing that
             # external_event and schedule tasks use a light profile only for
             # read-only workflows is not implemented here and belongs to
-            # standing task intake.
+            # standing task intake. A BEFORE UPDATE trigger on tasks blocks
+            # downgrading external_event and schedule tasks from full.
             CheckConstraint(
                 "workflow_profile = 'full' OR task_origin IN "
                 "('operator', 'external_event', 'schedule')",

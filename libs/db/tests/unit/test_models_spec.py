@@ -454,11 +454,20 @@ def test_light_profiles_require_an_allowed_task_origin(world: World) -> None:
             )
             for origin in full_only
         }
-        light_allowed_ids = {
+        operator_full_id = rows.task(
+            world.project, task_origin="operator", workflow_profile="full"
+        )
+        automated_full_ids = {
             origin: rows.task(
                 world.project, task_origin=origin, workflow_profile="full"
             )
-            for origin in light_allowed
+            for origin in ("external_event", "schedule")
+        }
+        automated_light_ids = {
+            origin: rows.task(
+                world.project, task_origin=origin, workflow_profile="oneshot"
+            )
+            for origin in ("external_event", "schedule")
         }
 
     for task_id in full_only_ids.values():
@@ -474,14 +483,50 @@ def test_light_profiles_require_an_allowed_task_origin(world: World) -> None:
                 )
             assert check_name(caught.value) == "ck_tasks_light_profile_allowed_origin"
 
-    with connect(world.env) as connection:
-        for task_id in light_allowed_ids.values():
-            for profile in lighter:
+    for task_id in automated_full_ids.values():
+        for profile in lighter:
+            with (
+                connect(world.env) as connection,
+                pytest.raises(
+                    psycopg.errors.RaiseException,
+                    match="cannot be downgraded from full",
+                ),
+            ):
                 run_sql(
                     connection,
                     "UPDATE tasks SET workflow_profile = %s WHERE id = %s",
                     (profile, task_id),
                 )
+
+    with connect(world.env) as connection:
+        for profile in lighter:
+            run_sql(
+                connection,
+                "UPDATE tasks SET workflow_profile = %s WHERE id = %s",
+                (profile, operator_full_id),
+            )
+        # Light external_event and schedule tasks may still escalate to full.
+        for task_id in automated_light_ids.values():
+            run_sql(
+                connection,
+                "UPDATE tasks SET workflow_profile = 'full' WHERE id = %s",
+                (task_id,),
+            )
+
+    # Once escalated to full, downgrading back to a light profile is rejected.
+    for task_id in automated_light_ids.values():
+        with (
+            connect(world.env) as connection,
+            pytest.raises(
+                psycopg.errors.RaiseException,
+                match="cannot be downgraded from full",
+            ),
+        ):
+            run_sql(
+                connection,
+                "UPDATE tasks SET workflow_profile = 'oneshot' WHERE id = %s",
+                (task_id,),
+            )
 
 
 def test_a_root_task_is_its_own_lineage_root_in_one_insert(migrated_db: DbEnv) -> None:
@@ -730,8 +775,9 @@ def test_bundle_task_accepts_current_origins_and_rejects_github_event() -> None:
         row = BundleTask.model_validate({**base, "task_origin": origin})
         assert row.task_origin == origin
     for bad in ("github_event", "robot"):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as caught:
             BundleTask.model_validate({**base, "task_origin": bad})
+        assert any(err["loc"] == ("task_origin",) for err in caught.value.errors())
 
 
 def test_a_concurrent_parent_delete_makes_a_child_insert_wait_then_fail(
@@ -1623,6 +1669,15 @@ def test_the_lineage_helper_rejects_an_unsafe_table() -> None:
     try:
         helpers.create_lineage_parent_trigger(recorder, "things")
         assert ("things", "things_lineage_parent") in helpers.REGISTERED_TRIGGERS
+        helpers.create_workflow_profile_no_downgrade_trigger(recorder, "things")
+        assert (
+            "things",
+            "things_workflow_profile_no_downgrade",
+        ) in helpers.REGISTERED_TRIGGERS
     finally:
         helpers.REGISTERED_TRIGGERS.intersection_update(before)
     assert all("public." in statement for statement in recorder.statements)
+
+    for unsafe in ("things; DROP TABLE users", 'th"ings', "public.things", ""):
+        with pytest.raises(ValueError):
+            helpers.create_workflow_profile_no_downgrade_trigger(recorder, unsafe)

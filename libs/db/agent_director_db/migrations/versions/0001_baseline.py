@@ -3119,6 +3119,7 @@ def _spec() -> None:
         "tasks",
         ["id", "lineage_root_id", "task_origin", "project_id", "parent_task_id"],
     )
+    helpers.create_workflow_profile_no_downgrade_trigger(op, "tasks")
     helpers.make_append_only(
         op,
         "spec_artifacts",
