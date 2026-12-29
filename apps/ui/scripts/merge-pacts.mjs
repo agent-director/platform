@@ -243,6 +243,14 @@ export function mergeInteractions(recorded, document) {
 		merged.set(key, { built, operation, status });
 	}
 
+	const requests = new Map();
+	for (const [key, { built }] of merged) {
+		const request = JSON.stringify(built.request);
+		const other = requests.get(request);
+		if (other) throw new Error(`${other} and ${key} have the same request`);
+		requests.set(request, key);
+	}
+
 	const missing = operations
 		.filter(isRecorded)
 		.flatMap(requiredKeys)

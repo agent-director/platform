@@ -3,6 +3,7 @@ import { after, afterEach, before, test } from "node:test";
 import type { HttpHandler } from "msw";
 import type { operations } from "../contracts/api.d.ts";
 import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
+import { EXAMPLES } from "./examples.gen.ts";
 import { startRecording } from "./pact.ts";
 import {
 	defaultScenario,
@@ -36,6 +37,8 @@ type Query<Id extends OperationId> = operations[Id]["parameters"] extends {
 type ExampleRequests = {
 	readonly [Id in OperationId]?: {
 		readonly json?: JsonBody<Id>;
+		/** The body for the 404, if the body names what is missing. */
+		readonly missing?: JsonBody<Id>;
 		readonly form?: () => FormData;
 		readonly query?: Query<Id>;
 	};
@@ -108,7 +111,7 @@ export function testHandlers(
 	startMockServer(testFile);
 
 	for (const operationId of handlers.map(operationOf)) {
-		const { method, path: template, params } = ROUTES[operationId];
+		const { method, params } = ROUTES[operationId];
 		const names = Object.keys(params);
 		const scenarios = scenariosOf(operationId);
 		/** The path with a value in every parameter that breaks its pattern. */
@@ -116,15 +119,16 @@ export function testHandlers(
 			operationId,
 			Object.fromEntries(names.map((name) => [name, "!"])),
 		);
-		const { json, form, query } = requests[operationId] ?? {};
+		const { json, missing, form, query } = requests[operationId] ?? {};
 		const send = (
 			path = examplePath(operationId),
 			headers: Record<string, string> = {},
+			body: unknown = json,
 		) =>
 			mockFetch(path + queryString(query), {
 				method,
 				headers,
-				json,
+				json: body,
 				body: form?.(),
 			});
 
@@ -147,8 +151,10 @@ export function testHandlers(
 				);
 				const path = examplePath(operationId, Object.fromEntries(unknown));
 				const label = key === "422" ? "422.body" : key;
-				const example = scenarios.includes(label) ? label : key;
-				await assertAnswer(await send(path), operationId, example, label);
+				const hasOwn = Object.hasOwn(EXAMPLES[operationId], label);
+				const body = key === "404" ? missing : undefined;
+				const response = await send(path, {}, body);
+				await assertAnswer(response, operationId, hasOwn ? label : key, label);
 			});
 		}
 
@@ -156,8 +162,7 @@ export function testHandlers(
 			test(`${operationId} refuses an invalid ${name}`, async () => {
 				const invalid = EXAMPLE_IDS.invalid[name === "slug" ? "slug" : "id"];
 				const path = examplePath(operationId, { [name]: invalid });
-				const isFirst = template.split("{")[1]?.startsWith(`${name}}`);
-				const label = isFirst ? "422" : "422.path";
+				const label = name === names[0] ? "422" : "422.path";
 				setScenario(operationId, "404"); // the path is checked before the scenario
 				await assertAnswer(await send(path), operationId, "422", label);
 			});
@@ -177,7 +182,7 @@ export function testHandlers(
 				];
 				for (const headers of failures) {
 					// CSRF is checked before the path.
-					for (const path of [undefined, badPath]) {
+					for (const path of new Set([examplePath(operationId), badPath])) {
 						const response = await send(path, headers);
 						await assertAnswer(response, operationId, "403");
 					}

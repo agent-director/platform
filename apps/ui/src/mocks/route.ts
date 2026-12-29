@@ -45,22 +45,20 @@ function answerInvalidInput(operationId: OperationId) {
  * about the first parameter alone, so every other case has a label with a suffix.
  */
 function pathErrorLabel(operationId: OperationId, params: PathParams) {
-	const { path, params: rules } = ROUTES[operationId];
-	const names = Array.from(path.matchAll(/\{(\w+)\}/g), ([, name]) => name);
-	const invalid = names.filter((name) => {
-		const pattern = rules[name]?.pattern;
+	const rules = Object.entries(ROUTES[operationId].params);
+	const invalid = rules.filter(([name, { pattern }]) => {
 		if (!pattern) throw new Error(`${operationId}: no pattern for {${name}}`);
 		return !new RegExp(pattern).test(String(params[name]));
 	});
 	if (invalid.length === 0) return undefined;
-	return invalid.length === 1 && invalid[0] === names[0] ? "422" : "422.path";
+	return invalid.length === 1 && invalid[0] === rules[0] ? "422" : "422.path";
 }
 
 /**
  * The mock of one operation of the API.
  *
- * It checks CSRF first and the path parameters second. Then it answers with the
- * selected example. It does not check the query or a JSON body.
+ * It checks CSRF first, the path parameters second and an upload third. Then it
+ * answers with the selected example. It does not check the query or a JSON body.
  */
 export function contractRoute(
 	operationId: OperationId,

@@ -113,7 +113,7 @@ test("a path parameter without a value or a pattern is an error", async () => {
 	>;
 	assert.throws(
 		() => examplePath("getProject", missing),
-		/no value for "project_id"/,
+		/getProject: .* no value for "project_id"/,
 	);
 
 	const { project_id } = params;

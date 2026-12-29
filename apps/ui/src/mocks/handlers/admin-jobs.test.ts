@@ -10,6 +10,12 @@ function bundleForm(part = "bundle"): FormData {
 	return form;
 }
 
+const importOf = (bundle_id: string) => ({
+	bundle_id,
+	expected_sha256: "b".repeat(64),
+	merge: true,
+});
+
 testHandlers(import.meta.filename, adminJobHandlers, {
 	createExport: {
 		json: {
@@ -18,11 +24,8 @@ testHandlers(import.meta.filename, adminJobHandlers, {
 		},
 	},
 	createImport: {
-		json: {
-			bundle_id: "bundle-aexample0000000000000001",
-			expected_sha256: "b".repeat(64),
-			merge: true,
-		},
+		json: importOf("bundle-aexample0000000000000001"),
+		missing: importOf("bundle-aexample0000000000000404"),
 	},
 	uploadImportBundle: { form: bundleForm },
 });
@@ -33,6 +36,7 @@ test("uploadImportBundle needs a form with a file in the part `bundle`", async (
 	const cases = [
 		[bundleForm("file"), "422.body"],
 		[text, "422.body"],
+		[new URLSearchParams({ bundle: "age" }), "415"],
 		["age", "415"],
 		[null, "415"],
 	] as const;
@@ -50,14 +54,17 @@ test("uploadImportBundle needs a form with a file in the part `bundle`", async (
 });
 
 test("downloadExport answers with a file", async () => {
-	const response = await mockFetch(examplePath("downloadExport"));
+	const job = "job-aexample0000000000000007";
+	const response = await mockFetch(
+		examplePath("downloadExport", { job_id: job }),
+	);
 	assert.equal(
 		response.headers.get("content-type"),
 		"application/octet-stream",
 	);
 	assert.equal(
 		response.headers.get("content-disposition"),
-		'attachment; filename="export-job-aexample0000000000000001.tar.age"',
+		`attachment; filename="export-${job}.tar.age"`,
 	);
 	assert.equal(response.headers.get("cache-control"), "no-store");
 	assert.equal(response.headers.get("x-content-type-options"), "nosniff");

@@ -8,13 +8,16 @@ function isSameOrigin(address: string): boolean {
 }
 
 /**
- * Return whether a request passes the CSRF check that the contract describes.
+ * Return whether a request passes the CSRF check of the mocks.
  *
- * An unsafe method needs `X-Platform-CSRF: 1` and a matching `Origin`, or a matching
- * `Referer` when there is no `Origin`. A browser writes both headers only when it
- * sends a request to the network, after the service worker, so a mock never sees
- * them there. It reads the address for `Referer` from `request.referrer` instead. In
- * Node that is `about:client`, which never matches.
+ * An unsafe method needs `X-Platform-CSRF: 1`, which the contract requires. It also
+ * needs a matching `Origin`, or a matching `Referer` when there is no `Origin`. The
+ * contract does not state that part, and this function protects nothing.
+ *
+ * A browser writes both headers only when it sends a request to the network, after the
+ * service worker, so a mock never sees them there. Only for that reason, a request
+ * with neither is judged by `request.referrer`. In Node that is `about:client`, which
+ * never matches. A real check must refuse a request with neither header.
  */
 export function requireCsrf(request: Request): boolean {
 	if (!UNSAFE_METHODS.has(request.method)) return true;

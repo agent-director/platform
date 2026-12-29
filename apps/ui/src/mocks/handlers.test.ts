@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import type { HttpHandler } from "msw";
 import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
 import { legacyHandlers } from "./handlers/legacy.ts";
 import { handlers } from "./handlers.ts";
@@ -28,13 +29,50 @@ test("every operation has one handler, and only legacy routes have another", () 
 	assert.deepEqual(mocked.sort(), operations.sort());
 });
 
+test("each file of contract handlers is tested as a whole", async () => {
+	const folder = path.join(import.meta.dirname, "handlers");
+	const tested: HttpHandler[] = [];
+	for (const file of fs.readdirSync(folder)) {
+		if (file.endsWith(".test.ts") || file === "legacy.ts") continue;
+		const source = fs.readFileSync(
+			path.join(folder, file.replace(".ts", ".test.ts")),
+			"utf8",
+		);
+		const exported: Record<string, HttpHandler[]> = await import(
+			path.join(folder, file)
+		);
+		for (const [name, group] of Object.entries(exported)) {
+			assert.match(
+				source,
+				new RegExp(`^testHandlers\\(import\\.meta\\.filename, ${name}\\b`, "m"),
+				file,
+			);
+			tested.push(...group);
+		}
+	}
+	const legacy = new Set<unknown>(legacyHandlers);
+	const untested = new Set(handlers.filter((handler) => !legacy.has(handler)));
+	for (const handler of tested) untested.delete(handler);
+	assert.deepEqual([...untested], []);
+});
+
 test("every operation answers as itself", async () => {
 	for (const [id, { method }] of Object.entries(ROUTES)) {
-		const path = examplePath(id as OperationId);
-		const response = await mockFetch(path, { method });
+		const url = examplePath(id as OperationId);
+		const response = await mockFetch(url, { method });
 		const key = response.headers.get(SCENARIO_KEY_HEADER);
 		assert.ok(key?.startsWith(`${id}:`), `${id} is answered by ${key}`);
 	}
+});
+
+// Not in admin-jobs.test.ts, because the recorder cannot read such a request.
+test("uploadImportBundle refuses a broken multipart form", async () => {
+	const type = "multipart/form-data; boundary=x";
+	const response = await mockFetch(examplePath("uploadImportBundle"), {
+		method: "POST",
+		body: new Blob(["age"], { type }),
+	});
+	assert.equal(response.status, 422);
 });
 
 test("the scenarios cover every documented status", () => {

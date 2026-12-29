@@ -21,7 +21,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -55,7 +55,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -83,7 +83,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -126,7 +126,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -173,7 +173,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -224,7 +224,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -304,7 +304,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -338,7 +338,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -381,7 +381,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "403.forbidden": {
@@ -411,7 +411,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -433,7 +433,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -459,7 +459,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -485,7 +485,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -2621,7 +2621,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -2662,7 +2662,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3363,7 +3363,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3397,7 +3397,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "429": {
@@ -3411,7 +3411,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3484,7 +3484,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3530,7 +3530,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3581,7 +3581,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3621,7 +3621,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -3658,7 +3658,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3688,7 +3688,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {

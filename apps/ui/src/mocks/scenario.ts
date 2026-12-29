@@ -118,7 +118,7 @@ export function examplePath(
 	return ROUTES[operationId].path.replaceAll(/\{(\w+)\}/g, (_, name) => {
 		const value = all[name];
 		if (value === undefined) {
-			throw new Error(`EXAMPLE_IDS has no value for "${name}"`);
+			throw new Error(`${operationId}: EXAMPLE_IDS has no value for "${name}"`);
 		}
 		return encodeURIComponent(value);
 	});

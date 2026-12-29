@@ -1,5 +1,5 @@
 import type { LogicalModelResource } from "../../contracts/index.ts";
-import { exampleFor } from "../scenario.ts";
+import { EXAMPLE_IDS, exampleFor } from "../scenario.ts";
 import { testHandlers } from "../testing.ts";
 import { catalogHandlers } from "./catalog.ts";
 
@@ -17,6 +17,15 @@ testHandlers(import.meta.filename, catalogHandlers, {
 	updateModel: {
 		json: {
 			definition: updated.definition,
+			deployment_credentials: updated.deployment_credentials,
+			expected_version: updated.version - 1,
+		},
+		// The slug in the body must equal the one in the path, also for a 404.
+		missing: {
+			definition: {
+				...updated.definition,
+				slug: EXAMPLE_IDS.unknown.slug ?? "",
+			},
 			deployment_credentials: updated.deployment_credentials,
 			expected_version: updated.version - 1,
 		},

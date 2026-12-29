@@ -135,7 +135,7 @@ Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `
 
 Two markers drive the merge:
 
-- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.no_display_name`. A 422 has a suffix unless an invalid first path parameter caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path. If the path of a 404 has parameters, the last one is a well-formed value that no example has, so such a request never has two answers.
+- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.observer`. A 422 has a suffix unless an invalid first path parameter caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path. The request of a 404 names something that no example has: the last path parameter, or an id in the body, is a well-formed unknown value. With the id of the example, one request would be recorded with both a 200 and a 404.
 - `x-status` is a field that every operation in the OpenAPI document must carry. It is `implemented` when the API has the route, and `planned` otherwise.
 
 The merge script:
@@ -148,8 +148,9 @@ The merge script:
 6. Writes the description (`GET /api/me -> 200`), the provider state (`getMe:200`), and Pact specification version 3.0.0, replacing what the adapter wrote.
 7. Converts query strings to the version 3 map form.
 8. Walks the response schema next to the body and adds matching rules: the field's own pattern for an id, a pattern for `date-time` values, and a type match for pagination cursors. An id is a field whose pattern ends with `-[a-z][a-z0-9]{23}$`; a test in `libs/contracts` keeps that true. Everything else must match exactly. That includes a slug, a null, the keys and values of a map, and an id inside a longer text such as `download_path`, so a provider state seeds the ids of the examples. Some requests create what another state seeds, so each interaction needs a freshly reset database.
-9. Removes identical interactions, fails if two different ones share a description, sorts interactions and object keys, and writes two-space JSON with a trailing newline.
+9. Removes identical interactions, and fails if two different ones share a description or if one request has two answers.
 10. Fails when an operation from step 4 lacks an interaction for one of its 2xx, 404 or 422 statuses. A 422 is needed only with a path parameter.
+11. Sorts interactions and object keys, and writes two-space JSON with a trailing newline.
 
 ### Identity headers in provider states
 A provider state names the situation the API must be in before a request is replayed, such as `getMe:200`. A handler in the tests sets it up.
@@ -279,7 +280,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 - Do not expect `Origin` or `Referer` in a browser. The browser adds them after the service worker, so the CSRF check of the mocks falls back to `request.referrer` (tested with MSW 3.0.10 in Chrome).
 - Record one request per scenario key. Give a 422 caused by the request body a suffix, such as `<operationId>:422.body`, so the merge script can leave it out.
 - Give each test file its own `pactOutDir`, and empty the parent folder before recording. The adapter names its file after the consumer and provider only, so test files that share a folder overwrite each other (read in its source).
-- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. The default is 200 ms. A slower request is left out of the recording, and `verifyTest()` does not report every such case (read in its source), so the merge script fails when a required interaction is missing. `pact.ts` uses 1000 ms. MSW reports a request only when its answer is ready, so a slow handler does not count.
+- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. It limits the time between two events of MSW: a request found its handler, and its answer was sent. The handler has already run by then, so a slow handler does not count. The default is 200 ms; `pact.ts` uses 1000 ms. A request over the limit is left out of the recording, and `verifyTest()` does not report every such case (read in its source), so the merge script fails when a required interaction is missing.
 - Pass the adapter a silent `logger`; it logs every match by default.
 
 **For the contract verification tests:**

@@ -65,7 +65,7 @@ The test next to each file except `legacy.ts` calls `testHandlers`, which tests 
 
 ### Scenarios
 
-A mock answers with the first success. A scenario is a key of `EXAMPLES`, `<status>` or `<status>.<variant>`:
+A mock answers with the first success. To get another answer, select a scenario. That is a key of `EXAMPLES`, `<status>` or `<status>.<variant>`, or the status of a success without a JSON body, such as `204`:
 
 ```ts
 setScenario("getMe", "200.observer"); // until resetScenarios()
@@ -80,7 +80,7 @@ A mock checks two things itself, before it looks at the scenario:
 - **CSRF:** a `POST`, `PUT`, `PATCH` or `DELETE` needs `X-Platform-CSRF: 1`, and its `Origin`, or else its `Referer`, must match the page. Otherwise the answer is the 403 `csrf_failed`. A browser adds both headers only after the service worker, so there the mock reads `request.referrer`, and a page with the referrer policy `no-referrer` gets the 403. In Node, `mockFetch` sends the headers. The handlers in `legacy.ts` check `X-Requested-With` instead, as the API does today.
 - **Path parameters:** a value that breaks its pattern gives the 422 of the operation. A slug in the form of an id passes, although the API refuses it, because the pattern does not show that rule.
 
-It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. The upload of a bundle needs a multipart form (else 415) with a file in the part `bundle` (else 422).
+It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. If the operation has the example `422.body`, that is the answer, because its example `422` is about the path. The upload of a bundle needs a multipart form (else 415) with a file in the part `bundle` (else 422).
 
 Expect two more differences from the API: it will check who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
 
@@ -106,4 +106,19 @@ mise exec -- pnpm exec nx run ui:pact-record
 
 - Every operation of the contracts has a mock, so a page needs no backend.
 - Send `X-Platform-CSRF: 1` with every `POST`, `PUT`, `PATCH` and `DELETE`.
-- In development only, call `await worker.start()` with the `worker` of `browser.ts` before the first request.
+- Start the mocks in development only, once, and before the first request:
+
+  ```ts
+  let started: Promise<unknown> | undefined;
+
+  export function startMocks() {
+  	if (process.env.NODE_ENV === "development" && typeof window !== "undefined") {
+  		started ??= import("../mocks/browser.ts").then(({ worker }) =>
+  			worker.start(),
+  		);
+  	}
+  	return started;
+  }
+  ```
+
+  Await it in an effect of a client component. Each part is needed. Next.js also compiles such a component for the server, where `msw/browser` does not exist: that needs the dynamic import and the check of `window`. React runs an effect twice in development, and a second `start()` is an error. The check of `NODE_ENV` keeps the mocks out of the production bundle.

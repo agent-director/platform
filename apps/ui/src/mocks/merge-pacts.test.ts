@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -229,7 +230,7 @@ const UPDATE = interaction(
 	{ requestBody: { goals: "x" } },
 );
 const MISSING = interaction(
-	`PATCH /api/projects/${ID}`,
+	"PATCH /api/projects/project-aexample0000000000000404",
 	"updateProject:404",
 	{ detail: "no" },
 	{ requestBody: { goals: "x" } },
@@ -267,7 +268,7 @@ test("an interaction is built from an allowlist", () => {
 			body: { goals: "x" },
 			headers: { "content-type": "application/json", "x-platform-csrf": "1" },
 			method: "PATCH",
-			path: `/api/projects/${ID}`,
+			path: "/api/projects/project-aexample0000000000000404",
 		},
 		response: {
 			body: { detail: "no" },
@@ -382,6 +383,13 @@ test("a recording that contradicts itself or the document is refused", () => {
 		/PATCH \/api\/projects\/\{project_id\} -> 200: two different/,
 	);
 
+	const sameRequest = structuredClone(MISSING);
+	sameRequest.request.path = UPDATE.request.path;
+	assert.throws(
+		() => descriptionsOf([LIST, READ, UPDATE, sameRequest, INVALID]),
+		/updateProject:200 and updateProject:404 have the same request/,
+	);
+
 	const wrongKey = interaction("GET /api/projects", "updateProject:200", {});
 	assert.throws(
 		() => descriptionsOf([wrongKey]),
@@ -452,5 +460,23 @@ test("a failed test run gives no contract", () => {
 	assert.throws(recording({ status: 1 }), /the tests failed/);
 	assert.throws(recording({ status: null }), /the tests failed/);
 	assert.throws(recording({ error: new Error("no pnpm") }), /no pnpm/);
-	assert.throws(recording({ status: 0 }), /no recording of getHealth:200/);
+	assert.throws(recording({ status: 0 }), /no recording of .*getHealth:200/);
+});
+
+test("the command fails when the tests fail or the mode is unknown", () => {
+	const bin = path.join(fragmentDir, "bin");
+	fs.mkdirSync(bin);
+	fs.writeFileSync(path.join(bin, "pnpm"), "#!/bin/sh\nexit 1\n", {
+		mode: 0o755,
+	});
+	const run = (...args: string[]) =>
+		spawnSync(process.execPath, [script, ...args], {
+			encoding: "utf8",
+			env: { ...process.env, PATH: bin },
+		});
+	const failed = run("check");
+	assert.equal(failed.status, 1);
+	assert.match(failed.stderr, /the tests failed/);
+	assert.equal(run("verify").status, 2);
+	assert.equal(run().status, 2);
 });
