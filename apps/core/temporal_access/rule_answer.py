@@ -5,12 +5,10 @@ without side effects so both the Temporal token guard and other callers can shar
 fail-closed rule-verification check.
 """
 
-from __future__ import annotations
-
 import json
 import re
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 _DENIAL_RE = re.compile(
     r"^[^:\n]+ is forbidden: ValidatingAdmissionPolicy '([^']+)' "
@@ -19,7 +17,7 @@ _DENIAL_RE = re.compile(
 _MAX_NAME_LOG_LEN = 128
 
 
-class RuleVerdict(Enum):
+class RuleVerdict(StrEnum):
     """Outcome of asking Kubernetes for a forbidden probe audience."""
 
     REFUSED = "refused"
@@ -27,7 +25,7 @@ class RuleVerdict(Enum):
     UNKNOWN = "unknown"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RuleAnswer:
     """Structured result of classifying a TokenRequest response."""
 
@@ -36,9 +34,10 @@ class RuleAnswer:
     other_policy: str | None = None
 
 
-def _safe_label(value: str) -> str:
+def safe_label(value: str, max_len: int = _MAX_NAME_LOG_LEN) -> str:
+    """Strip non-printable/non-ASCII characters and bound length for safe logging."""
     cleaned = "".join(ch for ch in value if 0x20 <= ord(ch) <= 0x7E)
-    return cleaned[:_MAX_NAME_LOG_LEN]
+    return cleaned[:max_len]
 
 
 def classify_rule_answer(
@@ -118,22 +117,15 @@ def classify_rule_answer(
             reason="refused by admission rule",
         )
 
-    safe_policy = _safe_label(matched_policy)
-    safe_binding = _safe_label(matched_binding)
-    if matched_policy == policy:
-        return RuleAnswer(
-            verdict=RuleVerdict.UNKNOWN,
-            reason=(
-                f"HTTP 403: denied by policy '{safe_policy}' "
-                f"with another binding '{safe_binding}'"
-            ),
-            other_policy=safe_policy,
-        )
+    safe_policy = safe_label(matched_policy)
+    safe_binding = safe_label(matched_binding)
+    detail = (
+        f"policy '{safe_policy}' with another binding '{safe_binding}'"
+        if matched_policy == policy
+        else f"another policy '{safe_policy}' with binding '{safe_binding}'"
+    )
     return RuleAnswer(
         verdict=RuleVerdict.UNKNOWN,
-        reason=(
-            f"HTTP 403: denied by another policy '{safe_policy}' "
-            f"with binding '{safe_binding}'"
-        ),
+        reason=f"HTTP 403: denied by {detail}",
         other_policy=safe_policy,
     )

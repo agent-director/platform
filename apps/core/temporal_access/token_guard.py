@@ -31,13 +31,12 @@ States and probes (served on ``--port``, default 8086):
   old (regardless of API server reachability), 503 otherwise.
 """
 
-from __future__ import annotations
-
 import argparse
 import http.client
 import json
 import logging
 import os
+import select
 import signal
 import socket
 import ssl
@@ -46,13 +45,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, override
+from typing import Any, TypeGuard, override
 from urllib.parse import urlsplit
 
-from temporal_access.rule_answer import RuleVerdict, classify_rule_answer
+from temporal_access.rule_answer import RuleVerdict, classify_rule_answer, safe_label
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,10 @@ class _TokenFileError(Exception):
     """Raised when the guard's own ServiceAccount token cannot be read or validated."""
 
 
+class _CAFileError(Exception):
+    """Raised when the cluster CA bundle cannot be read or parsed."""
+
+
 class _JWKSError(Exception):
     """Raised when a fetched JWKS payload is invalid or has no usable key."""
 
@@ -90,9 +94,8 @@ class _ResponseSizeError(Exception):
     """Raised when an HTTP response body exceeds its allowed size limit."""
 
 
-def _safe_label(value: str) -> str:
-    cleaned = "".join(ch for ch in value if 0x20 <= ord(ch) <= 0x7E)
-    return cleaned[:_MAX_LABEL_LEN]
+def _non_empty_str(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value)
 
 
 def _validate_path_segment(value: str, name: str) -> str:
@@ -130,7 +133,7 @@ def _parse_api_server(url: str) -> tuple[str, int]:
     return parsed.hostname, port
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuardConfig:
     """Validated runtime configuration for ``TokenGuard``."""
 
@@ -233,6 +236,48 @@ def _read_token(path: Path) -> str:
     return token
 
 
+def _classify_jwk(entry: object) -> tuple[bool, str | None]:
+    """Return ``(is_usable, unsupported_label)`` for one JWK dictionary entry."""
+    if not isinstance(entry, dict) or not _non_empty_str(entry.get("kid")):
+        return False, None
+    use = entry.get("use")
+    if use is not None and use != "sig":
+        return False, None
+
+    kty = entry.get("kty")
+    alg = entry.get("alg")
+    if kty == "RSA":
+        if (
+            _non_empty_str(entry.get("n"))
+            and _non_empty_str(entry.get("e"))
+            and (alg is None or alg == "RS256")
+        ):
+            return True, None
+        if isinstance(alg, str) and alg != "RS256":
+            return False, safe_label(alg, _MAX_LABEL_LEN) or None
+        return False, None
+
+    if kty == "EC":
+        crv = entry.get("crv")
+        if crv == "P-256":
+            if (
+                _non_empty_str(entry.get("x"))
+                and _non_empty_str(entry.get("y"))
+                and (alg is None or alg == "ES256")
+            ):
+                return True, None
+            if isinstance(alg, str) and alg != "ES256":
+                return False, safe_label(alg, _MAX_LABEL_LEN) or None
+            return False, None
+        if _non_empty_str(crv):
+            return False, safe_label(crv, _MAX_LABEL_LEN) or None
+        return False, None
+
+    if _non_empty_str(kty):
+        return False, safe_label(kty, _MAX_LABEL_LEN) or None
+    return False, None
+
+
 def _validate_jwks(raw: bytes) -> tuple[bytes, list[str]]:
     """Validate JWKS bytes; require at least one RSA or P-256 key with a ``kid``."""
     try:
@@ -244,61 +289,24 @@ def _validate_jwks(raw: bytes) -> tuple[bytes, list[str]]:
         raise _JWKSError("JWKS response has no keys list")
 
     usable = 0
-    unsupported: list[str] = []
+    unsupported: set[str] = set()
     for entry in data["keys"]:
-        if not isinstance(entry, dict):
-            continue
-        kid = entry.get("kid")
-        if not isinstance(kid, str) or not kid:
-            continue
-        use = entry.get("use")
-        if use is not None and use != "sig":
-            continue
-        kty = entry.get("kty")
-        alg = entry.get("alg")
-        if kty == "RSA":
-            n_val = entry.get("n")
-            e_val = entry.get("e")
-            if (
-                isinstance(n_val, str)
-                and n_val
-                and isinstance(e_val, str)
-                and e_val
-                and (alg is None or alg == "RS256")
-            ):
-                usable += 1
-            elif isinstance(alg, str) and alg != "RS256":
-                unsupported.append(_safe_label(alg))
-        elif kty == "EC":
-            crv = entry.get("crv")
-            x_val = entry.get("x")
-            y_val = entry.get("y")
-            if (
-                crv == "P-256"
-                and isinstance(x_val, str)
-                and x_val
-                and isinstance(y_val, str)
-                and y_val
-                and (alg is None or alg == "ES256")
-            ):
-                usable += 1
-            elif crv == "P-256" and isinstance(alg, str) and alg != "ES256":
-                unsupported.append(_safe_label(alg))
-            elif isinstance(crv, str) and crv:
-                unsupported.append(_safe_label(crv))
-        elif isinstance(kty, str) and kty:
-            unsupported.append(_safe_label(kty))
+        is_usable, label = _classify_jwk(entry)
+        if is_usable:
+            usable += 1
+        elif label is not None:
+            unsupported.add(label)
 
-    unsupported = [label for label in unsupported if label]
+    sorted_unsupported = sorted(unsupported)
     if usable == 0:
-        if unsupported:
-            curves = ", ".join(sorted(set(unsupported)))
+        if sorted_unsupported:
+            curves = ", ".join(sorted_unsupported)
             raise _JWKSError(
                 f"JWKS has no usable RSA or P-256 key with kid (unsupported: {curves})"
             )
         raise _JWKSError("JWKS has no usable RSA or P-256 key with kid")
 
-    return raw, sorted(set(unsupported))
+    return raw, sorted_unsupported
 
 
 def _atomic_write(path: Path, data: bytes, *, mode: int = 0o644) -> None:
@@ -317,21 +325,32 @@ def _atomic_write(path: Path, data: bytes, *, mode: int = 0o644) -> None:
             os.fchmod(handle.fileno(), mode)
         os.replace(tmp_path, path)
     except Exception:
-        try:
+        with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
+
+
+def _build_ssl_context(ca_file: Path) -> ssl.SSLContext:
+    try:
+        return ssl.create_default_context(cafile=str(ca_file))
+    except ssl.SSLError as exc:
+        reason = getattr(exc, "reason", None) or type(exc).__name__
+        raise _CAFileError(f"invalid CA file: {reason}") from None
+    except OSError as exc:
+        raise _CAFileError(
+            f"cannot read CA file: {exc.strerror or type(exc).__name__}"
+        ) from None
 
 
 def _describe_error(exc: Exception) -> str:
     """Format an exception without ever leaking request headers or tokens."""
-    if isinstance(exc, (_TokenFileError, _JWKSError, _ResponseSizeError)):
+    if isinstance(exc, (_TokenFileError, _CAFileError, _JWKSError, _ResponseSizeError)):
         return str(exc)
     if isinstance(exc, ssl.SSLCertVerificationError):
         return f"TLS certificate verification failed: {exc.verify_message}"
     if isinstance(exc, ssl.SSLError):
-        return f"TLS error: {exc.reason or type(exc).__name__}"
+        reason = getattr(exc, "reason", None) or type(exc).__name__
+        return f"TLS error: {reason}"
     if isinstance(exc, TimeoutError):
         return "request timed out (check networkPolicy.kubeApiServer.cidrs)"
     if isinstance(exc, socket.gaierror):
@@ -347,6 +366,130 @@ def _describe_error(exc: Exception) -> str:
     if isinstance(exc, http.client.HTTPException):
         return f"HTTP protocol error: {type(exc).__name__}"
     return f"unexpected error: {type(exc).__name__}"
+
+
+def _handshake_with_deadline(
+    wrapped: ssl.SSLSocket, deadline: float, stop: threading.Event
+) -> None:
+    """Drive TLS handshake non-blockingly so both deadline and stop abort promptly."""
+    empty: tuple[socket.socket, ...] = ()
+    wrapped.setblocking(False)
+    while True:
+        if stop.is_set():
+            raise OSError("shutdown requested")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request timed out")
+        try:
+            wrapped.do_handshake()
+            return
+        except ssl.SSLWantReadError:
+            select.select((wrapped,), empty, empty, min(remaining, 0.25))
+        except ssl.SSLWantWriteError:
+            select.select(empty, (wrapped,), empty, min(remaining, 0.25))
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection enforcing a single monotonic deadline and stop-event abort."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        deadline: float,
+        context: ssl.SSLContext,
+        stop: threading.Event,
+        on_socket: Callable[[socket.socket | None], None],
+    ) -> None:
+        remaining = max(deadline - time.monotonic(), 0.001)
+        super().__init__(host, port, timeout=remaining, context=context)
+        self._deadline = deadline
+        self._ssl_context = context
+        self._stop = stop
+        self._on_socket = on_socket
+
+    @override
+    def connect(self) -> None:
+        if self._stop.is_set():
+            raise OSError("shutdown requested")
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        last_err: OSError | None = None
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            if self._stop.is_set():
+                raise OSError("shutdown requested")
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request timed out")
+            raw_sock: socket.socket | None = None
+            wrapped: ssl.SSLSocket | None = None
+            try:
+                raw_sock = socket.socket(af, socktype, proto)
+                raw_sock.settimeout(remaining)
+                self._on_socket(raw_sock)
+                if self._stop.is_set():
+                    raise OSError("shutdown requested")
+                raw_sock.connect(sockaddr)
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("request timed out")
+                raw_sock.settimeout(remaining)
+                wrapped = self._ssl_context.wrap_socket(
+                    raw_sock,
+                    server_hostname=self.host,
+                    do_handshake_on_connect=False,
+                )
+                self._on_socket(wrapped)
+                _handshake_with_deadline(wrapped, self._deadline, self._stop)
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("request timed out")
+                wrapped.settimeout(remaining)
+                self.sock = wrapped
+                return
+            except OSError as exc:
+                last_err = exc
+                self._on_socket(None)
+                if wrapped is not None:
+                    with suppress(OSError):
+                        wrapped.close()
+                elif raw_sock is not None:
+                    with suppress(OSError):
+                        raw_sock.close()
+                if self._stop.is_set() or isinstance(exc, (TimeoutError, ssl.SSLError)):
+                    raise
+        if last_err is not None:
+            raise last_err
+        raise OSError("getaddrinfo returned an empty list")
+
+
+def _read_response_body(
+    resp: http.client.HTTPResponse,
+    sock: socket.socket | None,
+    deadline: float,
+    max_bytes: int,
+) -> bytes:
+    """Read an HTTP response body under a total monotonic deadline and byte limit."""
+    chunks: list[bytes] = []
+    total = 0
+    while not resp.isclosed():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request timed out")
+        if sock is not None and sock.fileno() != -1:
+            sock.settimeout(remaining)
+        chunk = resp.read1(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _ResponseSizeError("response exceeded maximum allowed size")
+        chunks.append(chunk)
+
+    if resp.length is not None and resp.length > 0:
+        raise http.client.IncompleteRead(b"".join(chunks), resp.length)
+
+    return b"".join(chunks)
 
 
 class TokenGuard:
@@ -375,6 +518,9 @@ class TokenGuard:
         self._last_201_log: float | None = None
         self._last_change_n_log: float | None = None
         self._last_unsupported_curves: tuple[str, ...] = ()
+        self._persisted_state: tuple[str, bool] | None = None
+        self._last_jwks_bytes: bytes | None = None
+        self._active_sock: socket.socket | None = None
 
         self._server: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
@@ -405,6 +551,7 @@ class TokenGuard:
     def _load_persisted_state(self) -> None:
         """Restore fail-closed state from disk so restarts survive API outages."""
         keys_ok = False
+        loaded_keys: bytes | None = None
         try:
             if self.config.keys_file.is_file():
                 with self.config.keys_file.open("rb") as handle:
@@ -412,8 +559,10 @@ class TokenGuard:
                 if len(raw_keys) <= _MAX_JWKS_BYTES:
                     _validate_jwks(raw_keys)
                     keys_ok = True
+                    loaded_keys = raw_keys
         except (OSError, _JWKSError):
             keys_ok = False
+            loaded_keys = None
 
         state_data: dict[str, Any] | None = None
         try:
@@ -433,36 +582,55 @@ class TokenGuard:
 
         with self._lock:
             self._keys_ready = keys_ok
+            self._last_jwks_bytes = loaded_keys
             if state_data is None:
                 return
             rule = str(state_data["rule"])
             change_gen = bool(state_data["change_generation"])
-            self._rule_state = rule
             self._change_generation = change_gen or (rule == "issued")
             ready = rule == "refused" and keys_ok
+            if ready or rule == "issued":
+                self._rule_state = rule
+                if change_gen == self._change_generation:
+                    self._persisted_state = (rule, self._change_generation)
             self._started = ready
             self._ready = ready
 
     def _persist_state(self, rule: str, change_generation: bool) -> None:
+        desired = (rule, change_generation)
+        if self._persisted_state == desired and self.config.state_file.is_file():
+            return
         payload = json.dumps(
             {"rule": rule, "change_generation": change_generation},
             sort_keys=True,
         ).encode("utf-8")
         try:
             _atomic_write(self.config.state_file, payload, mode=0o600)
+            self._persisted_state = desired
         except OSError as exc:
+            self._persisted_state = None
             detail = exc.strerror or type(exc).__name__
             if rule == "issued":
                 try:
                     self.config.state_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                logger.error(
-                    "Could not persist issued guard state (removed stale state): %s",
-                    detail,
-                )
+                except OSError as unlink_exc:
+                    unlink_detail = unlink_exc.strerror or type(unlink_exc).__name__
+                    logger.error(
+                        "Could not persist issued guard state (%s) and could not "
+                        "remove stale state file (%s)",
+                        detail,
+                        unlink_detail,
+                    )
+                else:
+                    logger.error(
+                        "Could not persist issued guard state (removed stale state): %s",
+                        detail,
+                    )
             else:
                 logger.warning("Could not persist guard state: %s", detail)
+
+    def _set_active_socket(self, sock: socket.socket | None) -> None:
+        self._active_sock = sock
 
     def _https_request(
         self,
@@ -470,12 +638,11 @@ class TokenGuard:
         path: str,
         *,
         body: bytes | None = None,
-        content_type: str | None = None,
         max_bytes: int,
         drop_body_on_status: int | None = None,
     ) -> tuple[int, bytes]:
         token = _read_token(self.config.token_file)
-        ctx = ssl.create_default_context(cafile=str(self.config.ca_file))
+        ctx = _build_ssl_context(self.config.ca_file)
         host, port = self.config.api_host_port
         deadline = time.monotonic() + self.config.request_timeout
 
@@ -484,14 +651,16 @@ class TokenGuard:
             "Accept": "application/json",
             "Connection": "close",
         }
-        if content_type is not None:
-            headers["Content-Type"] = content_type
+        if body is not None:
+            headers["Content-Type"] = "application/json"
 
-        conn = http.client.HTTPSConnection(
+        conn = _DeadlineHTTPSConnection(
             host,
             port,
-            timeout=self.config.request_timeout,
+            deadline=deadline,
             context=ctx,
+            stop=self._stop,
+            on_socket=self._set_active_socket,
         )
         resp: http.client.HTTPResponse | None = None
         try:
@@ -507,27 +676,9 @@ class TokenGuard:
             if drop_body_on_status is not None and resp.status == drop_body_on_status:
                 return resp.status, b""
 
-            chunks: list[bytes] = []
-            total = 0
-            while not resp.isclosed():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("request timed out")
-                if sock is not None and sock.fileno() != -1:
-                    sock.settimeout(remaining)
-                chunk = resp.read1(_READ_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise _ResponseSizeError("response exceeded maximum allowed size")
-                chunks.append(chunk)
-
-            if resp.length is not None and resp.length > 0:
-                raise http.client.IncompleteRead(b"".join(chunks), resp.length)
-
-            return resp.status, b"".join(chunks)
+            return resp.status, _read_response_body(resp, sock, deadline, max_bytes)
         finally:
+            self._set_active_socket(None)
             if resp is not None:
                 resp.close()
             conn.close()
@@ -551,7 +702,6 @@ class TokenGuard:
             "POST",
             path,
             body=req_body,
-            content_type="application/json",
             max_bytes=_MAX_STATUS_BYTES,
             drop_body_on_status=201,
         )
@@ -575,21 +725,24 @@ class TokenGuard:
             raise _JWKSError(f"HTTP {status}")
         return _validate_jwks(resp_body)
 
-    def run_once(self) -> float:
-        """Execute one round of rule check and JWKS fetch; return next sleep seconds."""
-        now = self._clock()
-        rule_ok = False
-        keys_ok = False
+    def _log_throttled_error(
+        self, last_logged: float | None, now: float, message: str
+    ) -> float:
+        if last_logged is None or (now - last_logged) >= ERROR_REPEAT_SECONDS:
+            logger.error(message)
+            return now
+        return last_logged
 
-        # Job 1: verify admission rule
+    def _run_rule_check(self, now: float) -> bool:
         try:
             verdict, reason = self._check_rule()
-        except Exception as exc:  # noqa: BLE001 — unexpected errors must not crash the guard
+        except Exception as exc:  # noqa: BLE001 -- unexpected errors must not crash the guard
+            if self._stop.is_set():
+                return False
             verdict = RuleVerdict.UNKNOWN
             reason = _describe_error(exc)
 
         if verdict is RuleVerdict.REFUSED:
-            rule_ok = True
             if self._rule_errors.clear():
                 logger.info("Token admission rule check recovered")
             self._last_201_log = None
@@ -600,16 +753,16 @@ class TokenGuard:
                     self._ready = True
                 change_gen = self._change_generation
             self._persist_state("refused", change_gen)
-            if change_gen and (
-                self._last_change_n_log is None
-                or (now - self._last_change_n_log) >= ERROR_REPEAT_SECONDS
-            ):
-                self._last_change_n_log = now
-                logger.error(
+            if change_gen:
+                self._last_change_n_log = self._log_throttled_error(
+                    self._last_change_n_log,
+                    now,
                     "The token admission rule was missing: change N in a second "
-                    'deploy (see "Restoring the rule" in charts/platform/README.md)'
+                    'deploy (see "Restoring the rule" in charts/platform/README.md)',
                 )
-        elif verdict is RuleVerdict.ISSUED:
+            return True
+
+        if verdict is RuleVerdict.ISSUED:
             self._rule_errors.clear()
             self._last_change_n_log = None
             with self._lock:
@@ -618,29 +771,29 @@ class TokenGuard:
                 self._ready = False
                 self._change_generation = True
             self._persist_state("issued", True)
-            if (
-                self._last_201_log is None
-                or (now - self._last_201_log) >= ERROR_REPEAT_SECONDS
-            ):
-                self._last_201_log = now
-                logger.error(
-                    "Token admission rule is missing or warn-only (HTTP 201); "
-                    'marking not ready. Follow "Restoring the rule" in '
-                    "charts/platform/README.md and change N in a second deploy"
-                )
-        else:
-            level = self._rule_errors.record(reason, now)
-            if level is not None:
-                logger.log(level, "Token admission rule status unknown: %s", reason)
+            self._last_201_log = self._log_throttled_error(
+                self._last_201_log,
+                now,
+                "Token admission rule is missing or warn-only (HTTP 201); "
+                'marking not ready. Follow "Restoring the rule" in '
+                "charts/platform/README.md and change N in a second deploy",
+            )
+            return False
 
-        if self._stop.is_set():
-            return FAST_INTERVAL_SECONDS
+        level = self._rule_errors.record(reason, now)
+        if level is not None:
+            logger.log(level, "Token admission rule status unknown: %s", reason)
+        return False
 
-        # Job 2: fetch JWKS keys
+    def _run_keys_fetch(self, now: float) -> bool:
         try:
             jwks_bytes, unsupported = self._fetch_keys()
-            _atomic_write(self.config.keys_file, jwks_bytes, mode=0o644)
-            keys_ok = True
+            if (
+                jwks_bytes != self._last_jwks_bytes
+                or not self.config.keys_file.is_file()
+            ):
+                _atomic_write(self.config.keys_file, jwks_bytes, mode=0o644)
+                self._last_jwks_bytes = jwks_bytes
             unsupported_tuple = tuple(unsupported)
             if unsupported_tuple and unsupported_tuple != self._last_unsupported_curves:
                 logger.warning(
@@ -655,11 +808,27 @@ class TokenGuard:
                 if self._rule_state == "refused":
                     self._started = True
                     self._ready = True
-        except Exception as exc:  # noqa: BLE001 — unexpected errors must not crash the guard
+            return True
+        except Exception as exc:  # noqa: BLE001 -- unexpected errors must not crash the guard
+            if self._stop.is_set():
+                return False
             key_reason = _describe_error(exc)
             level = self._keys_errors.record(key_reason, now)
             if level is not None:
                 logger.log(level, "JWKS key fetch failed: %s", key_reason)
+            return False
+
+    def run_once(self) -> float:
+        """Execute one round of rule check and JWKS fetch; return next sleep seconds."""
+        now = self._clock()
+        rule_ok = self._run_rule_check(now)
+        if self._stop.is_set():
+            return FAST_INTERVAL_SECONDS
+
+        with self._lock:
+            rule_verified = self._rule_state == "refused"
+
+        keys_ok = self._run_keys_fetch(now) if rule_verified else False
 
         with self._lock:
             self._last_completed_round = self._clock()
@@ -747,6 +916,12 @@ class TokenGuard:
 
     def request_stop(self) -> None:
         self._stop.set()
+        sock = self._active_sock
+        if sock is not None:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
 
     def run_forever(self) -> None:
         self.start_http_server()
@@ -754,7 +929,7 @@ class TokenGuard:
             while not self._stop.is_set():
                 try:
                     interval = self.run_once()
-                except Exception as exc:  # noqa: BLE001 — loop must keep running
+                except Exception as exc:  # noqa: BLE001 -- loop must keep running
                     logger.error(
                         "Unexpected error in guard loop: %s",
                         type(exc).__name__,
@@ -860,12 +1035,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = parse_args(argv)
     guard = TokenGuard(config)
 
+    # Self-pipe keeps the signal handler lock-free so SIGTERM/SIGINT arriving while
+    # the main thread holds threading.Event's internal lock cannot self-deadlock.
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+
+    def _watch_stop_pipe() -> None:
+        try:
+            data = os.read(read_fd, 1)
+            if data:
+                guard.request_stop()
+        except OSError:
+            pass
+
+    watcher = threading.Thread(target=_watch_stop_pipe, daemon=True)
+    watcher.start()
+
     def _handle_signal(_signum: int, _frame: Any) -> None:
-        guard.request_stop()
+        with suppress(OSError):
+            os.write(write_fd, b"\x01")
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    guard.run_forever()
+    try:
+        guard.run_forever()
+    finally:
+        with suppress(OSError):
+            os.close(write_fd)
+        watcher.join(timeout=1.0)
+        with suppress(OSError):
+            os.close(read_fd)
     return 0
 
 

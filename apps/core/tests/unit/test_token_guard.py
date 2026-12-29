@@ -1,11 +1,10 @@
 """Unit tests for temporal_access.rule_answer and temporal_access.token_guard."""
 
-from __future__ import annotations
-
 import base64
 import http.client
 import json
 import logging
+import os
 import signal
 import socket
 import ssl
@@ -13,12 +12,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Any, override
+from typing import Any, Self, override
 
 import pytest
 from cryptography import x509
@@ -26,8 +26,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
-from temporal_access.rule_answer import RuleVerdict, classify_rule_answer
+from temporal_access.rule_answer import RuleVerdict, classify_rule_answer, safe_label
 from temporal_access.token_guard import (
+    _MAX_JWKS_BYTES,
+    _MAX_PROBE_CONNECTIONS,
+    _MAX_STATE_BYTES,
+    _MAX_STATUS_BYTES,
+    _MAX_TOKEN_BYTES,
     ALIVE_STALE_SECONDS,
     ERROR_ESCALATE_SECONDS,
     ERROR_REPEAT_SECONDS,
@@ -36,6 +41,11 @@ from temporal_access.token_guard import (
     REQUEST_TIMEOUT_SECONDS,
     GuardConfig,
     TokenGuard,
+    _atomic_write,
+    _CAFileError,
+    _describe_error,
+    _JWKSError,
+    _validate_jwks,
     build_parser,
     parse_args,
 )
@@ -197,6 +207,8 @@ class _StubResponse:
     hang_event: threading.Event | None = None
     hang_body_event: threading.Event | None = None
     drip_delay: float = 0.0
+    pre_body_delay: float = 0.0
+    request_arrived: threading.Event | None = None
 
 
 class _FakeAPIServer:
@@ -240,6 +252,8 @@ class _FakeAPIServer:
                     else:
                         resp = _StubResponse(404, b"not found")
 
+                if resp.request_arrived is not None:
+                    resp.request_arrived.set()
                 if resp.hang_event is not None:
                     resp.hang_event.wait(timeout=30.0)
                     return
@@ -253,11 +267,17 @@ class _FakeAPIServer:
                     self.send_header("Content-Length", str(len(resp.body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if resp.pre_body_delay > 0.0:
+                    if resp.hang_body_event is not None:
+                        if resp.hang_body_event.wait(timeout=resp.pre_body_delay):
+                            return
+                    else:
+                        time.sleep(resp.pre_body_delay)
                 if resp.hang_body_event is not None and resp.drip_delay == 0.0:
                     resp.hang_body_event.wait(timeout=30.0)
                     return
                 if resp.drip_delay > 0.0:
-                    try:
+                    with suppress(OSError):
                         for idx in range(len(resp.body)):
                             if (
                                 resp.hang_body_event is not None
@@ -271,15 +291,11 @@ class _FakeAPIServer:
                                     break
                             else:
                                 time.sleep(resp.drip_delay)
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        pass
                     return
                 if resp.body:
-                    try:
+                    with suppress(OSError):
                         self.wfile.write(resp.body)
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        pass
 
             def do_POST(self) -> None:
                 self._handle("POST")
@@ -300,6 +316,12 @@ class _FakeAPIServer:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5.0)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 class _ManualClock:
@@ -332,6 +354,7 @@ def _make_config(
     port: int = 0,
     request_timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> GuardConfig:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     ca_file = tmp_path / "ca.crt"
     ca_file.write_bytes(ca.ca_pem)
     token_file = tmp_path / "token"
@@ -461,42 +484,47 @@ def test_rule_answer_other_statuses_are_unknown(status: int, body: bytes) -> Non
 def test_startup_requires_both_refusal_and_key_file(
     tmp_path: Path, test_ca: _TestCA
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
-        # First: refusal works, keys return 500 -> neither started nor ready.
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        # First: refusal works, keys return 500 -> neither started nor ready,
+        # state persisted as "refused", keys file absent.
         api.jwks_response = _StubResponse(500, b"error")
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
         guard.run_once()
         assert not guard.is_started
         assert not guard.is_ready
+        assert json.loads(cfg.state_file.read_text())["rule"] == "refused"
+        assert not cfg.keys_file.exists()
 
-        # Second: keys work, rule returns 503 -> still neither started nor ready on fresh guard.
+        # Second: keys endpoint healthy, rule returns 503 -> still neither started
+        # nor ready on fresh guard, and keys are NOT fetched/written before rule verifies.
         (tmp_path / "g2").mkdir(exist_ok=True)
         cfg2 = _make_config(tmp_path / "g2", test_ca, api.url)
+        api.requests.clear()
         api.token_response = _StubResponse(503, b"starting")
         api.jwks_response = _StubResponse(200, _jwks_bytes(_rsa_jwk("k1")))
         guard2 = TokenGuard(cfg2)
         guard2.run_once()
         assert not guard2.is_started
         assert not guard2.is_ready
+        assert not cfg2.state_file.exists()
+        assert not cfg2.keys_file.exists()
+        assert not any(r["path"] == "/openid/v1/jwks" for r in api.requests)
 
-        # Third: both work -> started and ready.
+        # Third: both work -> started, ready, and keys written.
         api.token_response = _StubResponse(403, _recorded_refusal())
         guard2.run_once()
         assert guard2.is_started
         assert guard2.is_ready
-    finally:
-        api.close()
+        assert cfg2.keys_file.is_file()
 
 
 def test_ready_to_201_to_not_ready_to_refusal_to_ready_and_logs_change_n(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
     clock = _ManualClock()
     issued_secret = "eyJhbGciOiJSUzI1NiJ9.ISSUED_TOKEN_SHOULD_NOT_LEAK.sig"
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg, clock=clock)
 
@@ -559,8 +587,6 @@ def test_ready_to_201_to_not_ready_to_refusal_to_ready_and_logs_change_n(
 
         assert issued_secret not in caplog.text
         assert "guard-bearer-secret-token-xyz" not in caplog.text
-    finally:
-        api.close()
 
 
 # ---------------------------------------------------------------------------
@@ -578,14 +604,11 @@ def _dead_api_url() -> str:
 def test_restart_while_api_away_restores_refused_state(
     tmp_path: Path, test_ca: _TestCA
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         first = TokenGuard(cfg)
         first.run_once()
         assert first.is_started and first.is_ready
-    finally:
-        api.close()
 
     # Restart against an unreachable API server using the same keys/state dir
     cfg_down = replace(cfg, port=0, api_server=_dead_api_url())
@@ -637,9 +660,8 @@ def test_unexpected_exception_does_not_end_loop_and_hides_message(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
     clock = _ManualClock()
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg, clock=clock)
         leaked_msg = "SUPER_SECRET_HEADER_LEAK_12345"
@@ -654,8 +676,6 @@ def test_unexpected_exception_does_not_end_loop_and_hides_message(
         assert "RuntimeError" in caplog.text
         assert leaked_msg not in caplog.text
         assert guard.is_alive
-    finally:
-        api.close()
 
 
 def test_alive_turns_503_after_5_minutes_without_round_and_stays_200_when_api_away(
@@ -695,8 +715,7 @@ def test_alive_turns_503_after_5_minutes_without_round_and_stays_200_when_api_aw
 def test_other_policy_and_prefix_policy_logged_and_not_counted(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
 
@@ -717,8 +736,6 @@ def test_other_policy_and_prefix_policy_logged_and_not_counted(
             guard.run_once()
         assert not guard.is_started
         assert "unrelated-policy" in caplog.text
-    finally:
-        api.close()
 
 
 def test_connection_failure_names_kube_api_server_cidrs_and_escalates_at_15m(
@@ -761,9 +778,8 @@ def test_connection_failure_names_kube_api_server_cidrs_and_escalates_at_15m(
 def test_keys_refused_for_longer_logs_error_and_keeps_old_file(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
     clock = _ManualClock(start=1000.0)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg, clock=clock)
         guard.run_once()
@@ -783,8 +799,6 @@ def test_keys_refused_for_longer_logs_error_and_keeps_old_file(
 
         assert cfg.keys_file.read_bytes() == original
         assert guard.is_ready
-    finally:
-        api.close()
 
 
 # ---------------------------------------------------------------------------
@@ -812,8 +826,7 @@ def test_bad_jwks_leaves_old_file_intact(
     bad_response: _StubResponse,
     expect_log: str | None,
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
         guard.run_once()
@@ -828,15 +841,12 @@ def test_bad_jwks_leaves_old_file_intact(
         assert cfg.keys_file.stat().st_ino == old_inode
         if expect_log is not None:
             assert expect_log in caplog.text
-    finally:
-        api.close()
 
 
 def test_new_valid_key_replaces_file_atomically(
     tmp_path: Path, test_ca: _TestCA
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
         guard.run_once()
@@ -854,16 +864,15 @@ def test_new_valid_key_replaces_file_atomically(
             p.name for p in cfg.keys_file.parent.iterdir() if p.name.endswith(".tmp")
         ]
         assert leftovers == []
-    finally:
-        api.close()
 
 
 def test_redirect_leaves_old_key_file_and_second_host_gets_no_request(
     tmp_path: Path, test_ca: _TestCA
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path, name="api")
-    second = _FakeAPIServer(test_ca, tmp_path, name="second")
-    try:
+    with (
+        _FakeAPIServer(test_ca, tmp_path, name="api") as api,
+        _FakeAPIServer(test_ca, tmp_path, name="second") as second,
+    ):
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
         guard.run_once()
@@ -879,9 +888,6 @@ def test_redirect_leaves_old_key_file_and_second_host_gets_no_request(
 
         assert cfg.keys_file.read_bytes() == old_bytes
         assert second.requests == []
-    finally:
-        api.close()
-        second.close()
 
 
 # ---------------------------------------------------------------------------
@@ -890,22 +896,25 @@ def test_redirect_leaves_old_key_file_and_second_host_gets_no_request(
 
 
 def test_untrusted_ca_is_refused(
-    tmp_path: Path, test_ca: _TestCA, other_ca: _TestCA
+    tmp_path: Path,
+    test_ca: _TestCA,
+    other_ca: _TestCA,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    api = _FakeAPIServer(other_ca, tmp_path, name="untrusted")
-    try:
+    with _FakeAPIServer(other_ca, tmp_path, name="untrusted") as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
-        guard.run_once()
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
         assert not guard.is_started
+        assert not guard.is_ready
         assert not cfg.keys_file.exists()
-    finally:
-        api.close()
+        assert api.requests == []
+        assert "TLS certificate verification failed" in caplog.text
 
 
 def test_token_file_is_reread_on_every_try(tmp_path: Path, test_ca: _TestCA) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url, token_text="token-one\n")
         guard = TokenGuard(cfg)
         guard.run_once()
@@ -916,27 +925,63 @@ def test_token_file_is_reread_on_every_try(tmp_path: Path, test_ca: _TestCA) -> 
         auth_headers = [r["auth"] for r in api.requests]
         assert "Bearer token-one" in auth_headers
         assert "Bearer token-two" in auth_headers
-    finally:
-        api.close()
 
 
-def test_hanging_server_stops_at_timeout(tmp_path: Path, test_ca: _TestCA) -> None:
+@pytest.mark.parametrize(
+    ("mode", "request_timeout", "max_elapsed"),
+    [
+        ("hang_headers", 0.3, 1.2),
+        ("slow_drip", 0.35, 1.2),
+        ("delay_then_stall", 0.8, 1.15),
+    ],
+)
+def test_request_timeout_enforced_across_hang_drip_and_stall(
+    tmp_path: Path,
+    test_ca: _TestCA,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    request_timeout: float,
+    max_elapsed: float,
+) -> None:
+    """Proves total request_timeout is enforced on header hang, slow drip, and mid-body stall."""
     assert REQUEST_TIMEOUT_SECONDS == 12.0
-    api = _FakeAPIServer(test_ca, tmp_path)
     release = threading.Event()
-    try:
-        api.token_response = _StubResponse(200, b"", hang_event=release)
-        api.jwks_response = _StubResponse(200, b"", hang_event=release)
-        cfg = _make_config(tmp_path, test_ca, api.url, request_timeout=0.3)
-        guard = TokenGuard(cfg)
-        t0 = time.monotonic()
-        guard.run_once()
-        elapsed = time.monotonic() - t0
-        assert elapsed < 3.0
-        assert not guard.is_started
-    finally:
-        release.set()
-        api.close()
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        try:
+            if mode == "hang_headers":
+                api.token_response = _StubResponse(200, b"", hang_event=release)
+            elif mode == "slow_drip":
+                api.jwks_response = _StubResponse(
+                    200,
+                    b"{" + b" " * 500 + b"}",
+                    hang_body_event=release,
+                    drip_delay=0.08,
+                )
+            else:
+                # Consume 0.5s before the first byte, then stall 10s; without per-read
+                # sock.settimeout(remaining), timeout would be ~1.3s (> 1.15s).
+                api.jwks_response = _StubResponse(
+                    200,
+                    b"{" + b" " * 50,
+                    hang_body_event=release,
+                    pre_body_delay=0.5,
+                    drip_delay=10.0,
+                )
+            cfg = _make_config(
+                tmp_path, test_ca, api.url, request_timeout=request_timeout
+            )
+            guard = TokenGuard(cfg)
+            t0 = time.monotonic()
+            with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+                guard.run_once()
+            elapsed = time.monotonic() - t0
+
+            assert elapsed < max_elapsed
+            assert not guard.is_started
+            assert not cfg.keys_file.exists()
+            assert "request timed out" in caplog.text
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize(
@@ -954,8 +999,7 @@ def test_guard_token_never_leaks_even_when_malformed_or_empty(
     caplog: pytest.LogCaptureFixture,
     bad_token: str,
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url, token_text=bad_token)
         guard = TokenGuard(cfg)
         with caplog.at_level(logging.DEBUG, logger="temporal_access.token_guard"):
@@ -965,8 +1009,6 @@ def test_guard_token_never_leaks_even_when_malformed_or_empty(
         assert "secret-part-two" not in caplog.text
         assert "X-Injected" not in caplog.text
         assert api.requests == []
-    finally:
-        api.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1019,51 +1061,59 @@ def test_cli_arguments_and_help() -> None:
     assert cfg.keys_file == Path("/run/temporal-token-keys/jwks.json")
 
 
+def _spawn_guard(
+    tmp_path: Path, ca: _TestCA, api_url: str, token_text: str
+) -> tuple[subprocess.Popen[str], int]:
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_bytes(ca.ca_pem)
+    token_file = tmp_path / "token"
+    token_file.write_text(token_text, encoding="utf-8")
+    keys_file = tmp_path / "keys" / "jwks.json"
+    keys_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        probe_port = s.getsockname()[1]
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "temporal_access.token_guard",
+            "--audience",
+            AUDIENCE,
+            "--policy",
+            POLICY,
+            "--binding",
+            BINDING,
+            "--namespace",
+            NAMESPACE,
+            "--service-account",
+            SERVICE_ACCOUNT,
+            "--keys-file",
+            str(keys_file),
+            "--port",
+            str(probe_port),
+            "--api-server",
+            api_url,
+            "--token-file",
+            str(token_file),
+            "--ca-file",
+            str(ca_file),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc, probe_port
+
+
 def test_sigterm_ends_process_within_two_seconds(
     tmp_path: Path, test_ca: _TestCA
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
-        ca_file = tmp_path / "ca.crt"
-        ca_file.write_bytes(test_ca.ca_pem)
-        token_file = tmp_path / "token"
-        token_file.write_text("proc-secret-token-999\n", encoding="utf-8")
-        keys_file = tmp_path / "keys" / "jwks.json"
-        keys_file.parent.mkdir(parents=True, exist_ok=True)
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            probe_port = s.getsockname()[1]
-
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "temporal_access.token_guard",
-                "--audience",
-                AUDIENCE,
-                "--policy",
-                POLICY,
-                "--binding",
-                BINDING,
-                "--namespace",
-                NAMESPACE,
-                "--service-account",
-                SERVICE_ACCOUNT,
-                "--keys-file",
-                str(keys_file),
-                "--port",
-                str(probe_port),
-                "--api-server",
-                api.url,
-                "--token-file",
-                str(token_file),
-                "--ca-file",
-                str(ca_file),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        proc, probe_port = _spawn_guard(
+            tmp_path, test_ca, api.url, "proc-secret-token-999\n"
         )
         try:
             # Wait until /ready responds 200
@@ -1095,15 +1145,12 @@ def test_sigterm_ends_process_within_two_seconds(
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5.0)
-    finally:
-        api.close()
 
 
 def test_request_payload_permissions_and_mixed_curves(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         # Encryption-only key is not usable for signing
         enc_only = {**_rsa_jwk("enc-1"), "use": "enc"}
         api.jwks_response = _StubResponse(200, _jwks_bytes(enc_only))
@@ -1139,8 +1186,15 @@ def test_request_payload_permissions_and_mixed_curves(
             caplog.clear()
             guard.run_once()
             assert "P-384" not in caplog.text
-    finally:
-        api.close()
+
+            # Changing the unsupported curve set re-logs the new set
+            caplog.clear()
+            mixed_p521 = _jwks_bytes(
+                _rsa_jwk("rsa-good"), _ec_jwk(ec.SECP521R1(), "P-521", "ec-521")
+            )
+            api.jwks_response = _StubResponse(200, mixed_p521)
+            guard.run_once()
+            assert "P-521" in caplog.text
 
 
 def test_module_help_exits_zero() -> None:
@@ -1161,87 +1215,31 @@ def test_201_drops_body_unread_even_when_body_hangs(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Proves HTTP 201 never reads the response body (fails if drop_body_on_status is removed)."""
-    api = _FakeAPIServer(test_ca, tmp_path)
     release = threading.Event()
-    try:
-        cfg = _make_config(tmp_path, test_ca, api.url, request_timeout=1.5)
-        guard = TokenGuard(cfg)
-        guard.run_once()
-        assert guard.is_ready
-
-        # 201 headers sent immediately, body hangs until release is set
-        api.token_response = _StubResponse(
-            201,
-            b"x" * 100_000,
-            hang_body_event=release,
-        )
-        t0 = time.monotonic()
-        with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        try:
+            cfg = _make_config(tmp_path, test_ca, api.url, request_timeout=1.5)
+            guard = TokenGuard(cfg)
             guard.run_once()
-        elapsed = time.monotonic() - t0
+            assert guard.is_ready
 
-        assert not guard.is_started
-        assert not guard.is_ready
-        assert elapsed < 0.8
-        assert "Restoring the rule" in caplog.text
-    finally:
-        release.set()
-        api.close()
+            # 201 headers sent immediately, body hangs until release is set
+            api.token_response = _StubResponse(
+                201,
+                b"x" * 100_000,
+                hang_body_event=release,
+            )
+            t0 = time.monotonic()
+            with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
+                guard.run_once()
+            elapsed = time.monotonic() - t0
 
-
-def test_slow_drip_body_respects_total_request_timeout(
-    tmp_path: Path, test_ca: _TestCA
-) -> None:
-    """Proves read1() enforces the total request_timeout deadline on slow-drip responses."""
-    api = _FakeAPIServer(test_ca, tmp_path)
-    stop_drip = threading.Event()
-    try:
-        api.jwks_response = _StubResponse(
-            200,
-            b"{" + b" " * 500 + b"}",
-            hang_body_event=stop_drip,
-            drip_delay=0.08,
-        )
-        cfg = _make_config(tmp_path, test_ca, api.url, request_timeout=0.35)
-        guard = TokenGuard(cfg)
-        t0 = time.monotonic()
-        guard.run_once()
-        elapsed = time.monotonic() - t0
-
-        assert elapsed < 1.5
-        assert not guard.is_started
-        assert not cfg.keys_file.exists()
-    finally:
-        stop_drip.set()
-        api.close()
-
-
-def test_one_byte_then_stall_respects_remaining_deadline(
-    tmp_path: Path, test_ca: _TestCA
-) -> None:
-    """Proves sock.settimeout(remaining) applies even with Connection: close."""
-    api = _FakeAPIServer(test_ca, tmp_path)
-    stop_stall = threading.Event()
-    try:
-        # Sends 1 byte immediately, then stalls for 10s (> 2x request_timeout=0.6s)
-        api.jwks_response = _StubResponse(
-            200,
-            b"{" + b" " * 50,
-            hang_body_event=stop_stall,
-            drip_delay=10.0,
-        )
-        cfg = _make_config(tmp_path, test_ca, api.url, request_timeout=0.6)
-        guard = TokenGuard(cfg)
-        t0 = time.monotonic()
-        guard.run_once()
-        elapsed = time.monotonic() - t0
-
-        # Must time out near 0.6s, not 1.2s+
-        assert elapsed < 1.1
-        assert not guard.is_started
-    finally:
-        stop_stall.set()
-        api.close()
+            assert not guard.is_started
+            assert not guard.is_ready
+            assert elapsed < 0.8
+            assert "Restoring the rule" in caplog.text
+        finally:
+            release.set()
 
 
 def test_non_vap_webhook_spoofing_refusal_substring_is_unknown() -> None:
@@ -1267,8 +1265,7 @@ def test_non_vap_webhook_spoofing_refusal_substring_is_unknown() -> None:
 def test_restart_with_change_generation_true_keeps_logging_change_n(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
         cfg.state_file.write_text(
@@ -1280,40 +1277,63 @@ def test_restart_with_change_generation_true_keeps_logging_change_n(
         with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
             restarted.run_once()
         assert "change N" in caplog.text
-    finally:
-        api.close()
+        assert json.loads(cfg.state_file.read_text())["change_generation"] is True
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "corrupt_keys",
+        "bad_schema",
+        "oversized_keys",
+        "oversized_state",
+        "non_bool_change_generation",
+    ],
+)
 def test_restart_with_corrupt_keys_or_bad_state_schema_fails_closed(
-    tmp_path: Path, test_ca: _TestCA
+    tmp_path: Path, test_ca: _TestCA, case: str
 ) -> None:
-    for case in ("corrupt_keys", "bad_schema"):
-        sub = tmp_path / case
-        sub.mkdir()
-        cfg = _make_config(sub, test_ca, _dead_api_url())
-        if case == "corrupt_keys":
-            cfg.keys_file.write_bytes(b"not-json")
-            cfg.state_file.write_text(
-                json.dumps({"rule": "refused", "change_generation": False}),
-                encoding="utf-8",
-            )
-        else:
-            cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
-            cfg.state_file.write_text(
-                json.dumps({"rule": "other", "change_generation": False}),
-                encoding="utf-8",
-            )
-        guard = TokenGuard(cfg)
-        assert not guard.is_started
-        assert not guard.is_ready
+    cfg = _make_config(tmp_path, test_ca, _dead_api_url())
+    if case == "corrupt_keys":
+        cfg.keys_file.write_bytes(b"not-json")
+        cfg.state_file.write_text(
+            json.dumps({"rule": "refused", "change_generation": False}),
+            encoding="utf-8",
+        )
+    elif case == "bad_schema":
+        cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
+        cfg.state_file.write_text(
+            json.dumps({"rule": "other", "change_generation": False}),
+            encoding="utf-8",
+        )
+    elif case == "oversized_keys":
+        cfg.keys_file.write_bytes(b" " * (_MAX_JWKS_BYTES + 1))
+        cfg.state_file.write_text(
+            json.dumps({"rule": "refused", "change_generation": False}),
+            encoding="utf-8",
+        )
+    elif case == "oversized_state":
+        cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
+        cfg.state_file.write_bytes(b" " * (_MAX_STATE_BYTES + 1))
+    else:
+        cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
+        cfg.state_file.write_text(
+            json.dumps({"rule": "refused", "change_generation": "true"}),
+            encoding="utf-8",
+        )
+    guard = TokenGuard(cfg)
+    assert not guard.is_started
+    assert not guard.is_ready
+    guard.run_once()
+    assert not guard.is_started
+    assert not guard.is_ready
 
 
 def test_error_log_reason_change_escalation_and_recovery(
     tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
     clock = _ManualClock(start=1000.0)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg, clock=clock)
         with caplog.at_level(logging.INFO, logger="temporal_access.token_guard"):
@@ -1334,10 +1354,16 @@ def test_error_log_reason_change_escalation_and_recovery(
                 for r in caplog.records
             )
 
-            # Escalation at 15 min logs ERROR even when < 10 min since last log
+            # Repeat at 10 min logs WARNING
             caplog.clear()
             clock.advance(ERROR_REPEAT_SECONDS)  # t = +610s -> WARNING repeat
             guard.run_once()
+            assert any(
+                r.levelno == logging.WARNING and "HTTP 429" in r.message
+                for r in caplog.records
+            )
+
+            # Escalation at 15 min logs ERROR even when < 10 min since last log
             caplog.clear()
             clock.advance(
                 300.0
@@ -1348,6 +1374,12 @@ def test_error_log_reason_change_escalation_and_recovery(
                 for r in caplog.records
             )
 
+            # Immediate next round after escalation does not spam ERROR
+            caplog.clear()
+            clock.advance(5.0)
+            guard.run_once()
+            assert not caplog.records
+
             # Recovery logs INFO
             caplog.clear()
             api.token_response = _StubResponse(403, _recorded_refusal())
@@ -1357,15 +1389,12 @@ def test_error_log_reason_change_escalation_and_recovery(
                 r.levelno == logging.INFO and "recovered" in r.message
                 for r in caplog.records
             )
-    finally:
-        api.close()
 
 
 def test_run_forever_survives_exception_and_probe_endpoints(
     tmp_path: Path, test_ca: _TestCA, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    api = _FakeAPIServer(test_ca, tmp_path)
-    try:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
         cfg = _make_config(tmp_path, test_ca, api.url)
         guard = TokenGuard(cfg)
         real_run_once = guard.run_once
@@ -1404,5 +1433,596 @@ def test_run_forever_survives_exception_and_probe_endpoints(
         assert not t.is_alive()
         assert calls == 2
         assert guard.is_started and guard.is_ready
+
+
+# ---------------------------------------------------------------------------
+# 9. Security, resilience, validation, and edge-case regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_keys_not_fetched_or_written_while_rule_is_missing_201(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    """Proves Job 2 never fetches or refreshes keys when the admission rule returned 201."""
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        # Startup with 201: keys must never be fetched or written
+        api.token_response = _StubResponse(201, b'{"status":{"token":"secret"}}')
+        cfg = _make_config(tmp_path / "fresh", test_ca, api.url)
+        guard = TokenGuard(cfg)
+        guard.run_once()
+        assert not guard.is_started
+        assert not guard.is_ready
+        assert not cfg.keys_file.exists()
+        assert not any(r["path"] == "/openid/v1/jwks" for r in api.requests)
+
+        # Running healthy -> rule disappears (201): keys must not be refreshed while missing
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        cfg2 = _make_config(tmp_path / "running", test_ca, api.url)
+        guard2 = TokenGuard(cfg2)
+        guard2.run_once()
+        assert guard2.is_ready
+        old_bytes = cfg2.keys_file.read_bytes()
+
+        api.requests.clear()
+        api.token_response = _StubResponse(201, b'{"status":{"token":"secret"}}')
+        api.jwks_response = _StubResponse(200, _jwks_bytes(_rsa_jwk("rotated-key")))
+        guard2.run_once()
+        assert not guard2.is_ready
+        assert cfg2.keys_file.read_bytes() == old_bytes
+        assert not any(r["path"] == "/openid/v1/jwks" for r in api.requests)
+
+
+def test_sigterm_during_hanging_request_ends_process_within_two_seconds(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    """Proves SIGTERM aborts an in-flight hanging HTTPS request within 2s (not 12s)."""
+    arrived = threading.Event()
+    release = threading.Event()
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        api.token_response = _StubResponse(
+            200, b"", hang_event=release, request_arrived=arrived
+        )
+        proc, _probe_port = _spawn_guard(
+            tmp_path, test_ca, api.url, "proc-secret-token-inflight\n"
+        )
+        try:
+            assert arrived.wait(timeout=10.0), "Guard never sent TokenRequest"
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0
+            assert rc == 0
+            out, err = proc.communicate(timeout=2.0)
+            assert "proc-secret-token-inflight" not in out
+            assert "proc-secret-token-inflight" not in err
+        finally:
+            release.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+
+def test_missing_ca_file_reports_ca_error_not_network_policy(
+    tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        cfg = replace(cfg, ca_file=tmp_path / "does-not-exist.crt")
+        guard = TokenGuard(cfg)
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert not guard.is_started
+        assert "cannot read CA file" in caplog.text
+        assert "networkPolicy.kubeApiServer.cidrs" not in caplog.text
+
+
+def test_persist_state_oserror_unlinks_stale_state_on_201_and_warns_on_refused(
+    tmp_path: Path,
+    test_ca: _TestCA,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        guard = TokenGuard(cfg)
+        guard.run_once()
+        assert cfg.state_file.is_file()
+
+        def fail_write(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("temporal_access.token_guard._atomic_write", fail_write)
+
+        # HTTP 201 with write failure -> stale state file removed so restart fails closed
+        api.token_response = _StubResponse(201, b'{"status":{"token":"secret"}}')
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert not cfg.state_file.exists()
+        assert any(
+            r.levelno == logging.ERROR and "removed stale state" in r.message
+            for r in caplog.records
+        )
+        restarted = TokenGuard(replace(cfg, api_server=_dead_api_url()))
+        assert not restarted.is_started
+        assert not restarted.is_ready
+
+        # HTTP 201 when both write and unlink fail -> accurate error log
+        caplog.clear()
+        cfg.state_file.write_text(
+            json.dumps({"rule": "refused", "change_generation": False}),
+            encoding="utf-8",
+        )
+        orig_unlink = Path.unlink
+
+        def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+            if self == cfg.state_file:
+                raise OSError("read-only fs")
+            orig_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", fail_unlink)
+        with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert any(
+            r.levelno == logging.ERROR
+            and "could not remove stale state file" in r.message
+            for r in caplog.records
+        )
+
+        # Refused with write failure -> WARNING logged
+        caplog.clear()
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert any(
+            r.levelno == logging.WARNING
+            and "Could not persist guard state" in r.message
+            for r in caplog.records
+        )
+
+
+def test_unchanged_keys_and_state_skip_redundant_atomic_writes(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        guard = TokenGuard(cfg)
+        guard.run_once()
+        keys_ino = cfg.keys_file.stat().st_ino
+        state_ino = cfg.state_file.stat().st_ino
+
+        # Second identical round must not rewrite keys_file or state_file
+        guard.run_once()
+        assert cfg.keys_file.stat().st_ino == keys_ino
+        assert cfg.state_file.stat().st_ino == state_ino
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_msg"),
+    [
+        ({"audience": ""}, "audience"),
+        ({"audience": "has space"}, "audience"),
+        ({"policy": "bad\nname"}, "policy"),
+        ({"binding": ""}, "binding"),
+        ({"namespace": "ns/sub"}, "namespace"),
+        ({"namespace": ".."}, "namespace"),
+        ({"service_account": "sa?x=1"}, "service-account"),
+        ({"api_server": "http://kubernetes.default.svc"}, "api-server"),
+        ({"api_server": "https://user@kubernetes.default.svc"}, "api-server"),
+        ({"api_server": "https://kubernetes.default.svc/extra"}, "api-server"),
+        ({"api_server": "https://kubernetes.default.svc?q=1"}, "api-server"),
+        ({"port": -1}, "port"),
+        ({"port": 65536}, "port"),
+        ({"request_timeout": 0.0}, "request_timeout"),
+    ],
+)
+def test_guard_config_validation_rejects_invalid_inputs(
+    tmp_path: Path, kwargs: dict[str, Any], expected_msg: str
+) -> None:
+    base: dict[str, Any] = {
+        "audience": AUDIENCE,
+        "policy": POLICY,
+        "binding": BINDING,
+        "namespace": NAMESPACE,
+        "service_account": SERVICE_ACCOUNT,
+        "keys_file": tmp_path / "jwks.json",
+    }
+    base.update(kwargs)
+    with pytest.raises(ValueError, match=expected_msg):
+        GuardConfig(**base)
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--port", "0"],
+        ["--port", "65536"],
+        ["--api-server", "http://insecure.local"],
+    ],
+)
+def test_parse_args_rejects_invalid_cli_flags(extra_args: list[str]) -> None:
+    base = [
+        "--audience",
+        AUDIENCE,
+        "--policy",
+        POLICY,
+        "--binding",
+        BINDING,
+        "--namespace",
+        NAMESPACE,
+        "--service-account",
+        SERVICE_ACCOUNT,
+        "--keys-file",
+        "/run/temporal-token-keys/jwks.json",
+    ]
+    with pytest.raises(SystemExit):
+        parse_args(base + extra_args)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_substr", "forbidden_substr"),
+    [
+        (b"\xff\xfe", "not valid JSON", None),
+        (b"[]", "no keys list", None),
+        (b'{"keys": "not-a-list"}', "no keys list", None),
+        (b'{"keys": ["not-a-dict"]}', "no usable", None),
+        (_jwks_bytes({**_rsa_jwk("r1"), "alg": "RS384"}), "RS384", None),
+        (_jwks_bytes({"kty": "RSA", "kid": "r2", "n": "abc"}), "no usable", None),
+        (
+            _jwks_bytes({**_ec_jwk(ec.SECP256R1(), "P-256", "e1"), "alg": "ES384"}),
+            "ES384",
+            None,
+        ),
+        (
+            _jwks_bytes({"kty": "EC", "crv": "P-256", "kid": "e2", "x": "abc"}),
+            "no usable",
+            "P-256",
+        ),
+        (_jwks_bytes({"kty": "OKP", "kid": "o1"}), "OKP", None),
+    ],
+)
+def test_validate_jwks_rejects_malformed_and_unsupported_keys(
+    raw: bytes, expected_substr: str, forbidden_substr: str | None
+) -> None:
+    with pytest.raises(_JWKSError, match=expected_substr) as exc_info:
+        _validate_jwks(raw)
+    if forbidden_substr is not None:
+        assert f"unsupported: {forbidden_substr}" not in str(exc_info.value)
+
+
+def test_validate_jwks_accepts_omitted_use_and_rsa_omitted_alg() -> None:
+    key = _rsa_jwk("rsa-minimal")
+    key.pop("use")
+    key.pop("alg")
+    raw = _jwks_bytes(key)
+    validated, unsupported = _validate_jwks(raw)
+    assert validated == raw
+    assert unsupported == []
+
+
+def test_oversized_responses_rejected_fail_closed(
+    tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        guard = TokenGuard(cfg)
+        guard.run_once()
+        old_bytes = cfg.keys_file.read_bytes()
+
+        # Oversized 403 body alone
+        api.token_response = _StubResponse(403, b"x" * (_MAX_STATUS_BYTES + 100))
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert (
+            "Token admission rule status unknown: response exceeded maximum allowed size"
+            in caplog.text
+        )
+
+        # Oversized JWKS body alone
+        caplog.clear()
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        api.jwks_response = _StubResponse(200, b"x" * (_MAX_JWKS_BYTES + 100))
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert (
+            "JWKS key fetch failed: response exceeded maximum allowed size"
+            in caplog.text
+        )
+        assert cfg.keys_file.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("case", ["missing", "directory", "oversized", "non_ascii"])
+def test_read_token_error_branches(
+    tmp_path: Path,
+    test_ca: _TestCA,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        if case == "missing":
+            cfg.token_file.unlink()
+        elif case == "directory":
+            cfg.token_file.unlink()
+            cfg.token_file.mkdir()
+        elif case == "oversized":
+            cfg.token_file.write_bytes(b"a" * (_MAX_TOKEN_BYTES + 1))
+        else:
+            cfg.token_file.write_bytes(b"\xff\xfe\xfd")
+
+        guard = TokenGuard(cfg)
+        with caplog.at_level(logging.WARNING, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert not guard.is_started
+        assert api.requests == []
+        assert "token file" in caplog.text
+
+
+def test_restart_with_issued_and_change_generation_false_forces_change_n(
+    tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        cfg.keys_file.write_bytes(_jwks_bytes(_rsa_jwk("k1")))
+        cfg.state_file.write_text(
+            json.dumps({"rule": "issued", "change_generation": False}),
+            encoding="utf-8",
+        )
+        guard = TokenGuard(cfg)
+        assert not guard.is_started
+        assert not guard.is_ready
+        with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
+            guard.run_once()
+        assert guard.is_ready
+        assert "change N" in caplog.text
+        assert json.loads(cfg.state_file.read_text())["change_generation"] is True
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("kind", "Other"),
+        ("status", "Success"),
+        ("reason", "Unauthorized"),
+        ("code", 200),
+        ("message", None),
+    ],
+)
+def test_classify_rule_answer_rejects_each_invalid_status_field(
+    field_name: str, bad_value: Any
+) -> None:
+    payload = json.loads(_recorded_refusal().decode("utf-8"))
+    payload[field_name] = bad_value
+    ans = classify_rule_answer(
+        403, json.dumps(payload).encode("utf-8"), POLICY, BINDING
+    )
+    assert ans.verdict is RuleVerdict.UNKNOWN
+    assert ans.reason == "HTTP 403: non-Status forbidden response"
+
+
+def test_classify_rule_answer_edge_cases() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        classify_rule_answer(403, b"{}", policy="", binding=BINDING)
+    with pytest.raises(ValueError, match="non-empty"):
+        classify_rule_answer(403, b"{}", policy=POLICY, binding="")
+
+    assert (
+        classify_rule_answer(403, b"\xff\xfe", POLICY, BINDING).verdict
+        is RuleVerdict.UNKNOWN
+    )
+    assert (
+        classify_rule_answer(403, b"[]", POLICY, BINDING).verdict is RuleVerdict.UNKNOWN
+    )
+
+    # Denial without trailing colon (exact end of string)
+    no_colon = json.dumps(
+        {
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": "Forbidden",
+            "code": 403,
+            "message": (
+                f'serviceaccounts "{SERVICE_ACCOUNT}" is forbidden: '
+                f"ValidatingAdmissionPolicy '{POLICY}' with binding '{BINDING}' denied request"
+            ),
+        }
+    ).encode("utf-8")
+    assert (
+        classify_rule_answer(403, no_colon, POLICY, BINDING).verdict
+        is RuleVerdict.REFUSED
+    )
+
+    # Same policy, different binding reports other_policy == POLICY
+    diff_binding = classify_rule_answer(
+        403, _recorded_refusal(policy=POLICY, binding="other-binding"), POLICY, BINDING
+    )
+    assert diff_binding.verdict is RuleVerdict.UNKNOWN
+    assert diff_binding.other_policy == POLICY
+
+    # safe_label strips control chars and truncates
+    assert safe_label("a\nb\x00c\x7fd", max_len=3) == "abc"
+
+
+def test_probe_server_connection_limit_and_slot_release(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    cfg = _make_config(tmp_path, test_ca, _dead_api_url())
+    guard = TokenGuard(cfg)
+    guard.start_http_server()
+    held: list[socket.socket] = []
+    try:
+        port = guard.server_port
+        for _ in range(_MAX_PROBE_CONNECTIONS):
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            held.append(s)
+        # Allow server thread to accept and acquire all slots
+        time.sleep(0.25)
+
+        # 17th connection should be closed promptly without hanging
+        extra = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            extra.settimeout(1.0)
+            try:
+                data = extra.recv(16)
+                assert data == b""
+            except ConnectionResetError:
+                pass
+        finally:
+            extra.close()
+
+        for s in held:
+            s.close()
+        held.clear()
+
+        # After releasing held sockets, /alive responds 200 again
+        deadline = time.monotonic() + 3.0
+        ok = False
+        while time.monotonic() < deadline:
+            try:
+                if _probe(port, "/alive")[0] == 200:
+                    ok = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        assert ok
     finally:
-        api.close()
+        for s in held:
+            s.close()
+        guard.stop_http_server()
+
+
+def test_atomic_write_cleans_up_temp_file_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "jwks.json"
+    target.write_bytes(b"original")
+
+    def fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        _atomic_write(target, b"replacement")
+
+    assert target.read_bytes() == b"original"
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_describe_error_covers_network_tls_and_http_types() -> None:
+    assert "DNS resolution failed" in _describe_error(socket.gaierror(-2, "not known"))
+    assert "TLS error" in _describe_error(ssl.SSLError("WRONG_VERSION_NUMBER"))
+    assert "HTTP protocol error" in _describe_error(http.client.BadStatusLine("bad"))
+    assert "cannot read CA file" in _describe_error(
+        _CAFileError("cannot read CA file: missing")
+    )
+
+
+def test_201_log_rate_limit_and_stop_before_job2(
+    tmp_path: Path, test_ca: _TestCA, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = _ManualClock(start=1000.0)
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        guard = TokenGuard(cfg, clock=clock)
+        api.token_response = _StubResponse(201, b'{"status":{"token":"secret"}}')
+
+        with caplog.at_level(logging.ERROR, logger="temporal_access.token_guard"):
+            guard.run_once()
+            assert len(caplog.records) == 1
+
+            caplog.clear()
+            clock.advance(30.0)
+            guard.run_once()
+            assert not caplog.records
+
+            clock.advance(ERROR_REPEAT_SECONDS)
+            guard.run_once()
+            assert len(caplog.records) == 1
+
+        # Request stop before run_once: skips Job 2 cleanly
+        api.requests.clear()
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        guard.request_stop()
+        assert guard.run_once() == FAST_INTERVAL_SECONDS
+        assert not any(r["path"] == "/openid/v1/jwks" for r in api.requests)
+
+
+def test_sigterm_during_hanging_tls_handshake_ends_process_within_two_seconds(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    """Proves SIGTERM aborts a stalled TLS handshake (before ServerHello) within 2s."""
+    connected = threading.Event()
+    release = threading.Event()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+
+    def _accept_and_hang() -> None:
+        try:
+            conn, _addr = listener.accept()
+            connected.set()
+            try:
+                release.wait(timeout=15.0)
+            finally:
+                conn.close()
+        except OSError:
+            pass
+
+    server_thread = threading.Thread(target=_accept_and_hang, daemon=True)
+    server_thread.start()
+    proc, _probe_port = _spawn_guard(
+        tmp_path, test_ca, f"https://127.0.0.1:{port}", "proc-secret-tls-hang\n"
+    )
+    try:
+        assert connected.wait(timeout=10.0), "Guard never initiated TLS handshake"
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        assert rc == 0
+        out, err = proc.communicate(timeout=2.0)
+        assert "proc-secret-tls-hang" not in out
+        assert "proc-secret-tls-hang" not in err
+    finally:
+        release.set()
+        listener.close()
+        server_thread.join(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def test_restart_with_refused_state_and_missing_keys_does_not_become_ready_on_unknown_rule(
+    tmp_path: Path, test_ca: _TestCA
+) -> None:
+    """Persisted 'refused' without valid keys must re-verify the rule before fetching keys."""
+    with _FakeAPIServer(test_ca, tmp_path) as api:
+        api.token_response = _StubResponse(503, b"starting")
+        api.jwks_response = _StubResponse(200, _jwks_bytes(_rsa_jwk("k1")))
+        cfg = _make_config(tmp_path, test_ca, api.url)
+        cfg.state_file.write_text(
+            json.dumps({"rule": "refused", "change_generation": False}),
+            encoding="utf-8",
+        )
+
+        guard = TokenGuard(cfg)
+        assert not guard.is_started
+        assert not guard.is_ready
+
+        guard.run_once()
+        assert not guard.is_started
+        assert not guard.is_ready
+        assert not cfg.keys_file.exists()
+        assert not any(r["path"] == "/openid/v1/jwks" for r in api.requests)
+
+        # Once a live refusal succeeds, keys are fetched and guard becomes ready
+        api.token_response = _StubResponse(403, _recorded_refusal())
+        guard.run_once()
+        assert guard.is_started
+        assert guard.is_ready
+        assert cfg.keys_file.is_file()
