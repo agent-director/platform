@@ -40,46 +40,89 @@ export PROFILE=${PROFILE:-kind} IMAGE_TAG=${IMAGE_TAG:-local}
 export MOCK_TAILNET=true
 export CADDY_IMAGE=${CADDY_IMAGE:-ghcr.io/agent-director/caddy-tailscale:$IMAGE_TAG}
 
-set -m
 OWNED_PID=
 OWNED_GROUP=
+OWNED_FIFO_DIR=
 KIND_LISTING=
 
-stop_owned_group() {
-    local group="$1" attempt alive=true
-    if ! kill -0 -- "-$group" 2>/dev/null; then return 0; fi
-    kill -TERM -- "-$group" 2>/dev/null || true
-    for ((attempt=0; attempt<50; attempt++)); do
-        if ! kill -0 -- "-$group" 2>/dev/null; then alive=false; break; fi
-        sleep 0.1
-    done
-    if [[ "$alive" == true ]]; then
-        kill -KILL -- "-$group" 2>/dev/null || true
-        for ((attempt=0; attempt<50; attempt++)); do
-            if ! kill -0 -- "-$group" 2>/dev/null; then alive=false; break; fi
-            sleep 0.1
-        done
-    fi
-    if [[ "$alive" == true ]]; then
-        printf 'Owned process group %s did not exit after bounded cancellation.\n' "$group" >&2
+_target_alive() {
+    local mode="$1" id="$2" pgid stat ps_out
+    if [[ "$mode" == group ]]; then
+        kill -0 -- "-$id" 2>/dev/null || return 1
+        ps_out=$(ps -eo pgid=,stat= 2>/dev/null) || return 0
+        while read -r pgid stat; do
+            if [[ "$pgid" == "$id" && "${stat#Z}" == "$stat" ]]; then
+                return 0
+            fi
+        done <<< "$ps_out"
         return 1
     fi
-    wait "$group" 2>/dev/null || true
+    kill -0 "$id" 2>/dev/null || return 1
+    stat=$(ps -o stat= -p "$id" 2>/dev/null || true)
+    stat=${stat//[[:space:]]/}
+    [[ -n "$stat" && "${stat#Z}" == "$stat" ]]
+}
+
+stop_owned() {
+    local mode="$1" id="$2" label="child" sig attempt alive=true
+    if [[ "$mode" == group ]]; then label="process group"; fi
+    if ! _target_alive "$mode" "$id"; then
+        if [[ "$mode" == group ]]; then wait "$id" 2>/dev/null || true; fi
+        return 0
+    fi
+    for sig in TERM KILL; do
+        if [[ "$mode" == group ]]; then
+            kill "-$sig" -- "-$id" 2>/dev/null || true
+        else
+            kill "-$sig" "$id" 2>/dev/null || true
+        fi
+        for ((attempt=0; attempt<50; attempt++)); do
+            if ! _target_alive "$mode" "$id"; then alive=false; break 2; fi
+            sleep 0.1
+        done
+    done
+    if [[ "$alive" == true ]]; then
+        printf 'Owned %s %s did not exit after bounded cancellation.\n' "$label" "$id" >&2
+        return 1
+    fi
+    if [[ "$mode" == group ]]; then wait "$id" 2>/dev/null || true; fi
+}
+
+stop_unconfirmed_child() {
+    local pid="$1" pgid status=0
+    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null || true)
+    pgid=${pgid//[[:space:]]/}
+    if [[ "$pgid" == "$pid" ]]; then
+        stop_owned group "$pid" || return 1
+        return 0
+    fi
+    stop_owned pid "$pid" || status=1
+    # Re-check before reaping: if the child isolated itself before exiting,
+    # also stop any grandchildren left in that group.
+    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null || true)
+    pgid=${pgid//[[:space:]]/}
+    if [[ "$pgid" == "$pid" ]]; then
+        stop_owned group "$pid" || status=1
+    else
+        wait "$pid" 2>/dev/null || true
+    fi
+    return "$status"
 }
 
 cleanup() {
-    local status=$? group pgid
+    local status=$? pid
     trap - EXIT INT TERM
-    for group in $OWNED_GROUP $(jobs -p); do
-        pgid=$(ps -o pgid= -p "$group" 2>/dev/null || true)
-        pgid=${pgid//[[:space:]]/}
-        if [[ -n "$pgid" && "$pgid" != "$group" ]]; then
-            printf 'Refusing to signal non-isolated child group %s.\n' "$group" >&2
-            status=1
-            continue
-        fi
-        stop_owned_group "$group" || status=1
-    done
+    exec 3<&- 2>/dev/null || true
+    if [[ -n "$OWNED_GROUP" ]]; then
+        stop_owned group "$OWNED_GROUP" || status=1
+    elif [[ -n "$OWNED_PID" ]]; then
+        stop_unconfirmed_child "$OWNED_PID" || status=1
+    else
+        for pid in $(jobs -p); do
+            stop_unconfirmed_child "$pid" || status=1
+        done
+    fi
+    if [[ -n "$OWNED_FIFO_DIR" ]]; then rm -rf "$OWNED_FIFO_DIR"; fi
     if [[ -n "$KIND_LISTING" ]]; then rm -f "$KIND_LISTING"; fi
     exit "$status"
 }
@@ -87,16 +130,48 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Isolate each child synchronously from the child side so only one process calls
+# setpgrp and group ownership is confirmed before the command executes.
 run_owned() {
-    "$@" &
+    local ready_fifo ready_pgid="" attempt status=0
+    if [[ -z "$OWNED_FIFO_DIR" ]]; then
+        mkdir -p "$INTEGRATION_DIR"
+        OWNED_FIFO_DIR=$(mktemp -d "$INTEGRATION_DIR/run-owned.XXXXXXXX")
+    fi
+    ready_fifo="$OWNED_FIFO_DIR/ready"
+    mkfifo "$ready_fifo"
+    exec 3<>"$ready_fifo"
+    perl -e '
+        setpgrp(0, 0) or die "setpgrp failed: $!\n";
+        getpgrp(0) == $$ or die "pgrp mismatch\n";
+        open(my $fh, ">&=", 9) or die "ready fd failed: $!\n";
+        print $fh "$$\n" or die "ready write failed: $!\n";
+        close($fh) or die "ready close failed: $!\n";
+        $SIG{INT} = "DEFAULT";
+        $SIG{QUIT} = "DEFAULT";
+        exec { $ARGV[0] } @ARGV;
+        my $err = $!;
+        warn "exec $ARGV[0] failed: $err\n";
+        exit($err == 2 ? 127 : 126);
+    ' -- "$@" 3<&- 9>"$ready_fifo" &
     OWNED_PID=$!
+    for ((attempt=0; attempt<30; attempt++)); do
+        if IFS= read -r -t 1 ready_pgid <&3; then break; fi
+        if ! _target_alive pid "$OWNED_PID"; then
+            IFS= read -r -t 1 ready_pgid <&3 || true
+            break
+        fi
+    done
+    exec 3<&-
+    rm -f "$ready_fifo"
+    if [[ "$ready_pgid" != "$OWNED_PID" ]]; then
+        if [[ -n "$OWNED_PID" ]]; then stop_unconfirmed_child "$OWNED_PID" || true; fi
+        OWNED_PID=
+        fail 'Operational child was not isolated in its own group.'
+    fi
     OWNED_GROUP=$OWNED_PID
-    local pgid status=0
-    pgid=$(ps -o pgid= -p "$OWNED_PID" 2>/dev/null || true)
-    pgid=${pgid//[[:space:]]/}
-    [[ -z "$pgid" || "$pgid" == "$OWNED_GROUP" ]] || fail 'Operational child was not isolated in its own group.'
     wait "$OWNED_PID" || status=$?
-    stop_owned_group "$OWNED_GROUP" || status=1
+    stop_owned group "$OWNED_GROUP" || status=1
     OWNED_PID=
     OWNED_GROUP=
     return "$status"
