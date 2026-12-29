@@ -1,6 +1,7 @@
 """Lifecycle failure paths use fake tools only; they never touch a real cluster."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
@@ -4006,6 +4007,24 @@ def test_token_rule_check_needs_both_objects_in_the_release(
     assert "does not hold exactly one policy and one binding" in result.stdout
 
 
+@pytest.mark.parametrize("kind", [TOKEN_POLICY, TOKEN_BINDING])
+def test_token_rule_check_refuses_duplicate_objects_in_the_release(
+    rule_check: RuleCheck, kind: str
+) -> None:
+    """A revision with two policies or two bindings of the same name is ambiguous."""
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    duplicate = next(
+        item
+        for item in documents
+        if item["kind"] == kind and item["metadata"]["name"] == rule_check.name
+    )
+    documents.append(duplicate)
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert "does not hold exactly one policy and one binding" in result.stdout
+
+
 def test_token_rule_check_reads_a_rule_at_the_end_of_the_manifest(
     rule_check: RuleCheck,
 ) -> None:
@@ -4119,26 +4138,40 @@ def test_token_rule_check_compares_with_the_last_rule_when_a_later_release_has_n
     assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
 
 
+def _secret_values(manifest: str) -> set[str]:
+    candidates: list[str] = []
+    for item in yaml.safe_load_all(manifest):
+        if not item or item["kind"] != "Secret":
+            continue
+        for value in item.get("data", {}).values():
+            raw = str(value)
+            candidates.append(raw)
+            candidates.append(base64.b64decode(raw).decode("utf-8", errors="ignore"))
+        candidates.extend(str(value) for value in item.get("stringData", {}).values())
+    return {value for value in candidates if len(value) > 8}
+
+
 def test_token_rule_check_prints_nothing_else_of_the_release(
     rule_check: RuleCheck,
 ) -> None:
     """The manifest holds the release's Secrets."""
-    secrets_of_release = {
-        value
-        for item in yaml.safe_load_all(rule_check.manifest)
-        if item and item["kind"] == "Secret"
-        for value in {**item.get("data", {}), **item.get("stringData", {})}.values()
-        if len(str(value)) > 8
-    }
+    secrets_of_release = _secret_values(rule_check.manifest)
     assert secrets_of_release
     # No fake command contains the first text.
-    for failing in ("nothing fails", "--dry-run=client", "--dry-run=server"):
+    for failing, expected_code in (
+        ("nothing fails", SAME),
+        ("--dry-run=client", CANNOT_READ),
+        ("--dry-run=server", CANNOT_READ),
+    ):
         rule_check.cluster["fails"] = [failing]
         result = rule_check.run()
+        assert result.returncode == expected_code, result.stdout + result.stderr
+        if expected_code == CANNOT_READ:
+            assert result.stdout.startswith("cannot read: "), result.stdout
         leaked = [
             value
             for value in secrets_of_release
-            if str(value) in result.stdout + result.stderr
+            if value in result.stdout + result.stderr
         ]
         assert not leaked
 
@@ -4153,6 +4186,15 @@ def test_token_rule_check_prints_nothing_else_of_the_release(
         ("context", "", "namespace", "name"),
         ("context", "release", "", "name"),
         ("context", "release", "namespace", ""),
+        # Leading dashes would be parsed as flags by kubectl or helm.
+        ("-context", "release", "namespace", "name"),
+        ("context", "--release", "namespace", "name"),
+        ("context", "release", "-n", "name"),
+        ("context", "release", "namespace", "--all-namespaces"),
+        # Help flags with extra arguments must not silently exit 0.
+        ("--help", "extra"),
+        ("-h", "release", "namespace", "name"),
+        ("--help", "release", "namespace", "name"),
     ],
 )
 def test_token_rule_check_needs_an_explicit_target(
@@ -4164,8 +4206,9 @@ def test_token_rule_check_needs_an_explicit_target(
     assert not (rule_check.directory / "log").exists()
 
 
-def test_token_rule_check_explains_itself(rule_check: RuleCheck) -> None:
-    result = rule_check.run("--help")
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_token_rule_check_explains_itself(rule_check: RuleCheck, flag: str) -> None:
+    result = rule_check.run(flag)
     assert (result.returncode, result.stderr) == (0, "")
     assert "(10)" in result.stdout and "(11)" in result.stdout
     assert not (rule_check.directory / "log").exists()

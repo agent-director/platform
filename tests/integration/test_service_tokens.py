@@ -254,6 +254,7 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
     account = f"system:serviceaccount:{rule.stranger}:{UNLISTED}"
     refused: dict[str, Answer] = {
         "a second audience": rule.ask(rule.operator, admin, "https://x.example"),
+        "a second audience first": rule.ask(rule.operator, "https://x.example", admin),
         "a second longer": rule.ask(rule.operator, admin, seconds=3601),
         "another role": rule.ask(rule.operator, rule.audience("write")),
         "another account": rule.ask("default", admin),
@@ -261,6 +262,9 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
         "another generation": rule.ask(rule.operator, other_generation),
         "a pod's permission for a person": rule.ask(
             rule.workers, rule.audience("write")
+        ),
+        "the namespace Job's permission for a person": rule.ask(
+            f"{rule.temporal}-namespace", admin
         ),
         "a pod's permission for a false node": rule.ask(
             rule.workers,
@@ -301,6 +305,23 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
     assert problems == {}
     assert rule.ask(rule.operator, admin).issued
     assert rule.ask(rule.operator, admin, options=masters).issued
+
+
+def test_a_node_without_a_pod_is_refused_before_the_rule(rule: TokenRule) -> None:
+    """NodeRestriction runs before ValidatingAdmissionPolicy and rejects unbound node tokens first."""
+    answer = rule.ask(
+        rule.workers,
+        rule.audience("write"),
+        options=(
+            "--as=system:node:fake",
+            "--as-group=system:nodes",
+            "--as-group=system:masters",
+        ),
+    )
+    assert not answer.issued
+    assert "is forbidden: node requested token not bound to a pod" in answer.problem, (
+        answer.problem
+    )
 
 
 @pytest.mark.parametrize(
