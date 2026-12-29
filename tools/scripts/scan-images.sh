@@ -318,10 +318,12 @@ scan_local() {
     local selection="${IMAGE:-${1:-affected}}"
     local diff_files=""
     if [[ "$selection" == "affected" ]]; then
-        local base_ref
+        local base_ref committed_files dirty_files
         base_ref="$(git rev-parse --verify -q upstream/main 2>/dev/null || git rev-parse --verify -q origin/main 2>/dev/null || true)"
-        if [[ -n "$base_ref" ]]; then
-            diff_files="$( { git diff --name-only "$base_ref"...HEAD 2>/dev/null || true; git status --porcelain | awk '{print $NF}'; } | sort -u )"
+        if [[ -n "$base_ref" ]] \
+            && committed_files="$(git diff --name-only "$base_ref"...HEAD 2>/dev/null)" \
+            && dirty_files="$(git status --porcelain | awk '{print $NF}')"; then
+            diff_files="$(printf '%s\n%s\n' "$committed_files" "$dirty_files" | awk 'NF' | sort -u)"
         else
             selection="all"
         fi

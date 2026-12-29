@@ -3958,6 +3958,52 @@ def test_scan_local_scans_all_images_when_only_branch_upstream_exists(
         assert f"PASS {expected_image}" in run.proc.stdout
 
 
+def test_scan_local_scans_all_images_when_git_diff_has_no_merge_base(
+    tmp_path: Path,
+) -> None:
+    """When origin/main exists but git diff fails (no merge base), scan-local scans all images."""
+    repo = tmp_path / "repo"
+    origin = tmp_path / "origin.git"
+    repo.mkdir()
+    _git(tmp_path, "init", "--bare", str(origin))
+    _git(repo, "init", "-b", "main")
+
+    (repo / "tools/scripts").mkdir(parents=True)
+    for rel in (
+        "Makefile",
+        "trivy.yaml",
+        "trivy-image-secrets.yaml",
+        "tools/scripts/images.py",
+        "tools/scripts/scan-images.sh",
+    ):
+        shutil.copy2(ROOT / rel, repo / rel)
+    for name in ("unified-api", "sandbox"):
+        img_dir = repo / "images" / name
+        img_dir.mkdir(parents=True)
+        (img_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+
+    # Switch to an unrelated orphan history so origin/main exists but
+    # `git diff --name-only origin/main...HEAD` exits 128 (no merge base).
+    _git(repo, "checkout", "--orphan", "unrelated")
+    _git(repo, "commit", "-m", "unrelated root")
+    assert _git(repo, "status", "--porcelain") == ""
+
+    run = _run_scan(
+        tmp_path,
+        command="scan-local",
+        env={**GIT_ENV, "GIT_DIR": None, "GIT_INDEX_FILE": None},
+    )
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert "No image or runtime dependency files modified" not in run.proc.stdout
+    for expected_image in ("unified-api", "sandbox"):
+        assert f"PASS {expected_image}" in run.proc.stdout
+
+
 def test_trivy_yaml_cache_dir_takes_effect_without_env_var(tmp_path: Path) -> None:
     """trivy.yaml must direct Trivy to .cache/trivy even when TRIVY_CACHE_DIR is unset."""
     shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
