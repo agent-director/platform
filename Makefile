@@ -12,7 +12,7 @@ NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,db,repo-tests
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).
 NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform kube-linter checkov
 # renovate: datasource=pypi depName=checkov
-CHECKOV_VERSION ?= 3.4.14
+CHECKOV_VERSION ?= 3.4.15
 # Public test recipient: dbMigrator.backupEncryption.recipients needs at least one entry, so every charts/platform render passes it.
 PLATFORM_CI := -f charts/platform/ci/test-recipient-values.yaml
 POLICY_CI := -f charts/image-policy/ci/test-images-values.yaml
