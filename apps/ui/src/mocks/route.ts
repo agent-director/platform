@@ -11,7 +11,9 @@ import {
 
 interface RouteOptions {
 	/** The status that refuses the body of a request. Read the body from a clone. */
-	readonly refuse?: (request: Request) => Promise<"415" | "422" | undefined>;
+	readonly refuse?: (
+		request: Request,
+	) => Promise<"400" | "415" | "422" | undefined>;
 	/** The body and headers of a success that is not JSON. */
 	readonly download?: (params: PathParams) => {
 		body: Uint8Array<ArrayBuffer>;

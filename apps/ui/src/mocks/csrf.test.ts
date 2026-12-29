@@ -70,6 +70,7 @@ test("a Referer counts only without an Origin", () => {
 test("without both headers the referrer of the request counts, as in a browser", () => {
 	assert.equal(passes({}), false);
 	assert.equal(passes({}, { referrer: `${own}/projects` }), true);
+	assert.equal(passes({}, { referrer: `${foreign}/` }), false);
 	assert.equal(passes({}, { referrer: "" }), false);
 	assert.equal(passes({ Referer: "" }, { referrer: `${own}/` }), false);
 	assert.equal(passes({ Origin: foreign }, { referrer: `${own}/` }), false);

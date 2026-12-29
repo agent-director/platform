@@ -26,10 +26,6 @@ export function startRecording(
 			consumer: "platform-ui",
 			providers: { "unified-api": ["/api/", "/health"] },
 			pactOutDir: path.join(fragmentDir, path.basename(testFile)),
-			// The longest time between two events of MSW: a request found its handler, and
-			// its answer was sent. The handler has already run by then. The adapter also
-			// keeps the process alive for this long after the last request.
-			timeout: 1000,
 			logger: {
 				debug: ignore,
 				info: ignore,

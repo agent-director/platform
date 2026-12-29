@@ -280,7 +280,7 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 - Do not expect `Origin` or `Referer` in a browser. The browser adds them after the service worker, so the CSRF check of the mocks falls back to `request.referrer` (tested with MSW 3.0.10 in Chrome).
 - Record one request per scenario key. Give a 422 caused by the request body a suffix, such as `<operationId>:422.body`, so the merge script can leave it out.
 - Give each test file its own `pactOutDir`, and empty the parent folder before recording. The adapter names its file after the consumer and provider only, so test files that share a folder overwrite each other (read in its source).
-- Raise the adapter's `timeout`, and call `verifyTest()` before `writeToFile()`. It limits the time between two events of MSW: a request found its handler, and its answer was sent. The handler has already run by then, so a slow handler does not count. The default is 200 ms; `pact.ts` uses 1000 ms. A request over the limit is left out of the recording, and `verifyTest()` does not report every such case (read in its source), so the merge script fails when a required interaction is missing.
+- Call `verifyTest()` before `writeToFile()`. It does not report every request that is missing (read in its source), so the merge script fails when a required interaction is missing. The adapter's `timeout` can stay at its default: it starts when the handler has already run.
 - Pass the adapter a silent `logger`; it logs every match by default.
 
 **For the contract verification tests:**

@@ -382,7 +382,8 @@ def resolve_examples(
     for the 403 of an unsafe route.
 
     The primary 422 of a route with a path parameter shows an invalid path. When such a
-    route also has a query or a body, the shared 422 is its variant `body`.
+    route also has a query or a body, the shared 422 is its variant `body`,
+    unless the route has a file of its own for that variant.
 
     Raises `ContractError` naming every status with a JSON body that has no
     example, and every file that no route uses.

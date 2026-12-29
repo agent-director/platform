@@ -62,7 +62,7 @@ test("uploadImportBundle refuses a broken multipart form", async () => {
 		method: "POST",
 		body: new Blob(["age"], { type }),
 	});
-	assert.equal(response.status, 422);
+	assert.equal(response.status, 400);
 });
 
 test("the scenarios cover every documented status", () => {

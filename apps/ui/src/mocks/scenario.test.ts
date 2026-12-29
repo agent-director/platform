@@ -94,6 +94,11 @@ test("a path names what its example describes", () => {
 	]);
 });
 
+test("a person accepts and declines the same example invitation", () => {
+	const project = (id: OperationId) => examplePath(id).split("/")[4];
+	assert.equal(project("declineInvitation"), project("acceptInvitation"));
+});
+
 test("no example has an unknown id", () => {
 	const text = JSON.stringify(EXAMPLES);
 	assert.deepEqual(

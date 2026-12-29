@@ -71,7 +71,7 @@ A mock answers with the first success. To get another answer, select a scenario.
 setScenario("getMe", "200.observer"); // until resetScenarios()
 ```
 
-Call `resetScenarios()` in `afterEach`. For a single request, for example from a development tool, send the header `x-mock-scenario: 200.observer` instead. An unknown scenario is an error.
+The functions are in `scenario.ts`. In a test file, call `startMockServer()` from `testing.ts`: it starts and stops the mocks and resets the scenarios after each test. For a single request, for example from a development tool, send the header `x-mock-scenario: 200.observer` instead. An unknown scenario is an error.
 
 The mocks keep no state. A `POST` does not change what a later `GET` returns, and an operation returns the same example for every id, filter and page.
 
@@ -80,9 +80,9 @@ Every mock checks two things itself, before it looks at the scenario:
 - **CSRF:** a `POST`, `PUT`, `PATCH` or `DELETE` needs `X-Platform-CSRF: 1`, and its `Origin`, or else its `Referer`, must match the page. Otherwise the answer is the 403 `csrf_failed`. A browser adds both headers only after the service worker, so there the mock reads `request.referrer`, and a page with the referrer policy `no-referrer` gets the 403. In Node, `mockFetch` sends the headers. The handlers in `legacy.ts` check `X-Requested-With` instead, as the API does today.
 - **Path parameters:** a value that breaks its pattern gives the 422 of the operation. A slug in the form of an id passes, although the API refuses it, because the pattern does not show that rule.
 
-It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. If the operation has the example `422.body`, that is the answer, because its example `422` is about the path. The mock of the bundle upload is the one exception: before it looks at the scenario, it also checks that the body is a multipart form (else 415) with a file in the part `bundle` (else 422).
+It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. If the operation has the example `422.body`, that is the answer, because its example `422` is about the path. The mock of the bundle upload is the one exception: before it looks at the scenario, it also checks that the body is a multipart form (else 415) that can be read (else 400) and has a file in the part `bundle` (else 422).
 
-Expect two more differences from the API: it will check who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
+Expect two more differences from the API: it will check who the caller is before it checks the path, and, unlike MSW, it may refuse a slash at the end of a path.
 
 ### The recorded contract
 
