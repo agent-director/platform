@@ -3235,9 +3235,12 @@ def test_every_entry_names_a_packaged_revision() -> None:
         ),
     }
     assert named <= known
+    chain = list(reversed([revision.revision for revision in script.walk_revisions()]))
     for role in helpers.RUNTIME_ROLES:
         if role.tables is None:
             continue
+        indices = [chain.index(revision) for revision in role.tables]
+        assert indices == sorted(indices)
         for revision in role.tables:
             assert role.revision in migrate.applied_revisions(script, revision)
 
@@ -3352,7 +3355,7 @@ def test_worker_column_upgrade_refuses_missing_extra_and_unknown_revision(
         ),
         (
             {"9999_ghost": {"ghost_table": ("SELECT",)}},
-            runtime_grants.RELATIONS,
+            runtime_grants.MISSING_TABLES,
         ),
     ):
         _with_worker_revisions(monkeypatch, ghost_tables)

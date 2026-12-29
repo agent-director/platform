@@ -11,10 +11,11 @@ applies Alembic, verifies the stored revision, re-asserts the grants again and
 checks the runtime roles once more. An empty database is marked before its first
 revision, and a schema without a mark once it is at head.
 
-Alembic checks the roles inside the transaction of the last revision
-(``migrations/env.py``), so a refusal rolls that revision back. Because the
-lock and the DDL share a session, losing the session rolls the DDL back
-together with the lock.
+Alembic checks the roles inside each applied revision's transaction
+(``migrations/env.py``; deferred to head when a later revision introduces a new
+runtime role), so a refusal rolls that revision back. Because the lock and the
+DDL share a session, losing the session rolls the DDL back together with the
+lock.
 """
 
 import contextlib

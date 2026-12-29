@@ -125,6 +125,7 @@ MEMBERSHIP = "membership in another role"
 OWNERSHIP = "ownership of objects"
 ATTRIBUTES = "role attributes"
 SETTINGS = "settings that can switch off triggers"
+MISSING_TABLES = "missing listed tables"
 PUBLIC = "PUBLIC"
 
 # The order of the kinds in the gaps, and so of the statements: the default
@@ -147,6 +148,7 @@ _KIND_ORDER = (
     ATTRIBUTES,
     SETTINGS,
     UNCOMPARED,
+    MISSING_TABLES,
 )
 
 # The revisions whose entries of the ``helpers`` lists apply; ``None`` is all.
@@ -799,7 +801,7 @@ def _relation_gaps(
         found.add(kind, ("relation", name), statements)
     if role.tables is not None:
         for missing_table in sorted(set(role.tables) - tables):
-            found.add(RELATIONS, ("relation", missing_table))
+            found.add(MISSING_TABLES, ("relation", missing_table))
     return tables
 
 

@@ -1050,6 +1050,11 @@ def test_cross_revision_protection_requires_revoke(
     with pytest.raises(ValueError, match="taken away from every runtime role"):
         helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
     assert op.statements == []
+    with pytest.raises(ValueError, match="taken away from every runtime role"):
+        helpers.narrowed_runtime_roles()
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION]) == {
+        "platform_narrow": {"runs": ("SELECT", "UPDATE")}
+    }
 
     # Revoking UPDATE in rev2 makes the listing valid.
     _narrowed_role_revisions(

@@ -668,14 +668,18 @@ def narrowed_runtime_roles(
     """The resolved name of each runtime role with ``tables``, with its merged listing.
 
     With ``revisions``, only the roles those revisions introduced, and for each
-    role only the privileges listed under those revisions. The order and the
-    refusals are those of ``runtime_roles``.
+    role only the privileges listed under those revisions. Validates that no
+    merged privilege is revoked by a protected table active in ``revisions``.
+    The order and the refusals are those of ``runtime_roles``.
     """
-    return {
-        name: merged_tables(role.tables, revisions)
-        for name, role in _resolved_roles(revisions)
-        if role.tables is not None
-    }
+    result: dict[str, TableListing] = {}
+    for name, role in _resolved_roles(revisions):
+        if role.tables is None:
+            continue
+        merged = merged_tables(role.tables, revisions)
+        _check_protected_tables(merged, revisions)
+        result[name] = merged
+    return result
 
 
 def _grantees(roles: Sequence[str], what: str = "runtime role name") -> str:
@@ -1016,8 +1020,9 @@ def grant_narrowed_roles(op: Operations, revision: str) -> None:
     whose ``RuntimeRole.revision`` equals ``revision``, it also grants
     ``EXECUTE`` on every CHECK function that exists then, in one more
     statement. A revision calls this last, once its tables, columns and
-    functions exist; a later revision that adds a narrowed role or changes a
-    narrowed role's privileges calls it too. A revision that neither introduces
+    functions exist (or before dropping a column or table whose privileges it
+    revokes in the same revision); a later revision that adds a narrowed role
+    or changes a narrowed role's privileges calls it too. A revision that neither introduces
     a narrowed role nor lists changes for one executes nothing. Nothing is
     executed before every listing is checked: ``ValueError`` for an empty
     revision or table listing, for a privilege outside

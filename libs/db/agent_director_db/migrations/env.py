@@ -16,6 +16,7 @@ from agent_director_db.migrate import (
     create_migration_engine,
     reassert_baseline_grants,
 )
+from agent_director_db.migrations import helpers
 
 config = context.config
 target_metadata = Base.metadata
@@ -57,9 +58,12 @@ def _check_applied_revision(
             f"unexpected multiple heads ({listed}) while applying a revision"
         )
     current = str(next(iter(heads)))
-    runtime_grants.verify_runtime_role_grants(
-        connection, applied_revisions(context.script, current)
-    )
+    applied = applied_revisions(context.script, current)
+    if any(role.revision not in applied for role in helpers.RUNTIME_ROLES):
+        # A later revision introduces a new runtime role; older DDL helpers
+        # still name every role in RUNTIME_ROLES, so defer verification to head.
+        return
+    runtime_grants.verify_runtime_role_grants(connection, applied)
 
 
 def _run(connection: Connection) -> None:
