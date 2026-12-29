@@ -50,6 +50,7 @@ from agent_director_db.models.runs import PAYLOAD_MAX_BYTES, Run, RunEvent
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio.import_ import import_bundle
 from contracts import uids
+from contracts.run_events import RUN_EVENT_PAYLOADS, RunEventType
 
 RUN_TABLES = ("runs", "run_events")
 RECORD_TABLES = ("run_events", "decisions", "audit_events")
@@ -872,6 +873,51 @@ def test_a_run_event_payload_is_guarded_at_every_depth() -> None:
     ghp = "ghp_" + "a" * 36
     good = {"output": ghp, "nested": {"node_key": "n1", "credential_ref": "c"}, "n": 3}
     assert validate_row(RunEvent, {"payload": good})["payload"] == good
+
+
+_EVENT_ERROR: dict[str, object] = {
+    "code": "step_failed",
+    "definitions": [],
+    "nodes": ["a/b"],
+    "exit_code": 1,
+}
+_RUN_EVENT_EXAMPLES: dict[RunEventType, dict[str, object]] = {
+    RunEventType.run_started: {
+        "request_mac": "key-1:" + "0123456789abcdef" * 4,
+        "definitions": [
+            {
+                "kind": "workflows",
+                "slug": "main-flow",
+                "id": "workflow-a" + "1" * 23,
+                "version": 3,
+            }
+        ],
+    },
+    RunEventType.run_refused: {
+        "error": {"code": "invalid_reference", "definitions": [], "nodes": []},
+        "fields": ["task_id", "parent_run_id"],
+    },
+    RunEventType.run_succeeded: {},
+    RunEventType.run_failed: {"error": _EVENT_ERROR},
+    RunEventType.run_cancelled: {"request_mac": "key-1:" + "f" * 64},
+    RunEventType.step_started: {},
+    RunEventType.step_succeeded: {"attempts": 2, "output_bytes": 10},
+    RunEventType.step_failed: {"attempts": 0, "output_bytes": 0, "error": _EVENT_ERROR},
+    RunEventType.step_skipped: {},
+    RunEventType.turn_finished: {"turn": 1, "tool_calls": 0},
+}
+
+
+@pytest.mark.parametrize("event_type", sorted(RUN_EVENT_PAYLOADS))
+def test_a_payload_of_every_event_type_comes_back_unchanged_from_the_row_check(
+    event_type: RunEventType,
+) -> None:
+    assert event_type in _RUN_EVENT_EXAMPLES, "add an example for the new event type"
+    example = _RUN_EVENT_EXAMPLES[event_type]
+    model = RUN_EVENT_PAYLOADS[event_type]
+    stored = model.model_validate(example).model_dump(mode="json", exclude_none=True)
+    assert stored == example
+    assert validate_row(RunEvent, {"payload": example})["payload"] == example
 
 
 def test_a_run_event_payload_is_validated_on_orm_write(world: World) -> None:

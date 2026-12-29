@@ -272,6 +272,7 @@ def test_owner_indexes_exist_only_on_tables_without_an_owner_unique(
         "agent_instruction_profiles",
         "agent_variants",
         "block_integration_requirements",
+        "project_areas",
         "project_members",
         "spec_artifact_phases",
     }

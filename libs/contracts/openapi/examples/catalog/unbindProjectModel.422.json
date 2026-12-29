@@ -1,0 +1,4 @@
+{
+  "code": "validation_failed",
+  "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+}

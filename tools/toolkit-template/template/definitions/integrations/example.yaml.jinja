@@ -24,6 +24,12 @@ description: Echo tool and about resource served by this toolkit.
 # platform_mcp (on the platform).
 kind: sandbox_mcp
 
+# Optional, and only for platform_mcp. The outside service whose account the tool
+# signs in with, in the same form as the slug. Spell it as other toolkits do, because
+# only an account with exactly this provider fits. Leave it out for a tool that needs
+# no account. Once the platform has stored it, it cannot change.
+#provider: github
+
 transport:
   # How a client reaches the server. A stdio transport starts `command` and speaks
   # MCP over its stdin and stdout. An http transport connects to `url`.
@@ -31,7 +37,7 @@ transport:
 
   # stdio only: the program and its arguments, 1 to 64 elements of at most 4096
   # characters each. The first element, the program, must not be blank. It runs
-  # inside the sandbox. A check of a release may also start it once, in a container
+  # where `kind` says. A check of a release may also start it once, in a container
   # without network, so it must start without network or credentials.
   # toolkit-mcp-server is the console script that pyproject.toml defines for this
   # repository's server.

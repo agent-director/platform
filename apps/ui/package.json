@@ -13,20 +13,26 @@
     "contracts:types": "node scripts/generate-contracts.mjs"
   },
   "dependencies": {
-    "lucide-react": "1.89.0",
+    "lucide-react": "1.91.0",
     "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "sharp": "0.35.6"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
-    "@types/react": "19.3.3",
+    "@pactflow/pact-msw-adapter": "4.0.3",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "autoprefixer": "10.7.1",
     "msw": "3.0.10",
-    "postcss": "8.5.34",
+    "postcss": "8.5.35",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2"
+  },
+  "msw": {
+    "workerDirectory": [
+      "public"
+    ]
   }
 }

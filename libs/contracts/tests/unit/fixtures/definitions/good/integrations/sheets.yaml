@@ -1,0 +1,8 @@
+schema_version: 1
+slug: sheets
+name: Sheets
+kind: platform_mcp
+provider: google
+transport:
+  kind: http
+  url: https://mcp.example.com/sheets

@@ -162,6 +162,15 @@ def _check_slug(slug: str) -> str:
     return slug
 
 
+def is_accepted_slug(slug: str) -> bool:
+    """Whether a model may be stored under ``slug``, by the rule of a request."""
+    try:
+        _check_slug(slug)
+    except ValueError:
+        return False
+    return True
+
+
 _ShownSlug = Annotated[Slug, AfterValidator(_show_slug)]
 _SubmittedSlug = Annotated[Slug, AfterValidator(_check_slug)]
 
@@ -295,7 +304,9 @@ class LogicalModelWriteBase(BaseModel):
     deployment_credentials: list[_SubmittedSlug | None] = Field(
         description=(
             "The slug of the global credential of each deployment, in the order of "
-            "`definition.deployments`; null for a deployment without one."
+            "`definition.deployments`; null for a deployment without one. A "
+            "credential that belongs to an outside account, or was made for an "
+            "integration, counts as missing."
         )
     )
 
@@ -537,7 +548,10 @@ class CredentialSummary(BaseModel):
     )
     credential_type: CredentialType
     scope: Literal["global"] = Field(
-        description="Credentials of a single project are not listed."
+        description=(
+            "Credentials of a single project are not listed, and neither are those of "
+            "an outside account or made for an integration, which a model cannot use."
+        )
     )
     rotated_at: AwareDatetime | None = Field(
         description="When the secret was last replaced; null if never."

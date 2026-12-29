@@ -243,9 +243,16 @@ def assert_enum_matches_check(
             "AND c.relname = %s",
             (table,),
         ).fetchall()
+    # Match only standalone enum CHECKs, not cross-column CHECKs that also use
+    # ``column IN (...)`` alongside another predicate.
+    col = re.escape(column)
+    pattern = re.compile(
+        rf'^CHECK \(\((?:"{col}"|{col}) = ANY '
+        rf"\(ARRAY\['[^']*'::text(?:, '[^']*'::text)*\]\)\)\)$"
+    )
     allowed: set[str] | None = None
     for (definition,) in rows:
-        if re.search(rf"\b{re.escape(column)}\b = ANY \(ARRAY\[", definition):
+        if pattern.fullmatch(definition):
             assert allowed is None, f"{table}.{column} has two value lists"
             allowed = set(re.findall(r"'([^']*)'::text", definition))
     assert allowed is not None, f"{table}.{column} has no enum CHECK"

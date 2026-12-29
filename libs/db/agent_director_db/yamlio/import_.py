@@ -26,13 +26,33 @@ with a finite value, so a wait ends in ``LockConflict`` and never hangs):
 2. ``users`` rows that receive an inserted identity, ``FOR UPDATE``, in id order;
 3. those users' ``project_members`` rows, ``FOR SHARE``, in ``(project_id, user_id)``
    order;
-4. target ``credentials`` rows that an inserted deployment or binding uses,
+4. ``users`` rows that an account in the grant list represents, ``FOR SHARE``, in id
+   order: a login cannot change, and an audited write by the user does not wait;
+5. target ``credentials`` rows that an inserted deployment or binding uses,
    ``FOR SHARE``, in id order;
-5. target ``integrations`` rows that an inserted binding with a credential uses,
+6. target ``outside_accounts`` rows that an inserted binding or credential uses, then
+   the target's ``data_areas`` rows of every account that such a row uses, also one that
+   the bundle adds, and those that a project which receives an area gets or has
+   already, ``FOR SHARE``, in id order;
+7. target ``integrations`` rows that an inserted binding with an account uses,
    ``FOR SHARE``, in id order;
-6. target ``logical_models`` rows that an inserted binding gives to a project,
+8. target ``logical_models`` rows that an inserted binding gives to a project,
    ``FOR UPDATE``, in id order, so that no deployment can be added to them;
-7. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order.
+9. those models' ``model_deployments`` rows, ``FOR SHARE``, in id order;
+10. table by table, the target's definitions that an inserted binding binds, ``FOR KEY
+    SHARE``, and then the globals that these or an inserted override refer to,
+    ``FOR NO KEY UPDATE``, each in id order. The triggers take the same locks in the
+    same order during the inserts;
+11. target ``projects`` rows that receive an area, ``FOR UPDATE``, in id order, so that
+    no other session can add one, and then their ``project_areas`` rows, ``FOR SHARE``,
+    so that none is taken away or exchanged. They come last, because a session that
+    binds a definition locks that and its global first, and then, through the foreign
+    keys, the project and the owner's ``users`` row.
+
+This order does not rule out every deadlock: another session can hold a row of a later
+step and wait for one of an earlier step, or lock two rows of one step the other way
+round. That ends in ``LockConflict`` or in an error of that session.
+"Lock order" in ``libs/db/README.md`` has examples.
 
 Users that the bundle names only as an owner or a member are not locked: a
 ``FOR UPDATE`` on the installation's owner would block every audited API write
@@ -657,60 +677,63 @@ def _apply(engine: Engine, bundle: _Bundle, options: _Options) -> ImportReport:
         connection.close()
 
 
-def _lock_rows(connection: Connection, targets: LockTargets, held: set[str]) -> bool:
-    """Lock what ``targets`` names and has not been locked yet; report whether anything was."""
-    users = [item for item in targets.users if item not in held]
-    credentials = [item for item in targets.credentials if item not in held]
-    integrations = [item for item in targets.integrations if item not in held]
-    models = [item for item in targets.models if item not in held]
-    if users:
+# The rows that are locked together with a row that they belong to.
+_DEPENDENT_LOCKS: Final[Mapping[tuple[str, str], str]] = {
+    ("users", "UPDATE"): (
+        "SELECT 1 FROM project_members WHERE user_id = ANY(:ids) "
+        'ORDER BY project_id COLLATE "C", user_id COLLATE "C" FOR SHARE'
+    ),
+    ("logical_models", "UPDATE"): (
+        "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
+        'ORDER BY id COLLATE "C" FOR SHARE'
+    ),
+    ("projects", "UPDATE"): (
+        "SELECT 1 FROM project_areas WHERE project_id = ANY(:ids) "
+        'ORDER BY project_id COLLATE "C", area_id COLLATE "C" FOR SHARE'
+    ),
+}
+
+
+def _lock_rows(
+    connection: Connection, targets: LockTargets, held: set[tuple[str, str, str]]
+) -> bool:
+    """Lock what ``targets`` names and has not been locked yet; report whether anything was.
+
+    ``held`` holds the table, strength and id of each lock, because one row can need
+    several. The order below is the lock order in the module docstring.
+    """
+    order: list[tuple[str, str, tuple[str, ...]]] = [
+        ("users", "UPDATE", targets.users),
+        ("users", "SHARE", targets.represented_users),
+        ("credentials", "SHARE", targets.credentials),
+        ("outside_accounts", "SHARE", targets.accounts),
+        ("data_areas", "SHARE", targets.areas),
+        ("integrations", "SHARE", targets.integrations),
+        ("logical_models", "UPDATE", targets.models),
+    ]
+    for item in targets.definitions:
+        order.append((item.table, "KEY SHARE", item.bound))
+        order.append((item.table, "NO KEY UPDATE", item.overridden))
+    order.append(("projects", "UPDATE", targets.projects))
+
+    locked = False
+    for table, strength, ids in order:
+        wanted = [item for item in ids if (table, strength, item) not in held]
+        if not wanted:
+            continue
         connection.execute(
             text(
-                'SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR UPDATE"
+                f"SELECT id FROM {table} WHERE id = ANY(:ids) "
+                f'ORDER BY id COLLATE "C" FOR {strength}'
             ),
-            {"ids": users},
+            {"ids": wanted},
         )
-        connection.execute(
-            text(
-                "SELECT 1 FROM project_members WHERE user_id = ANY(:ids) "
-                'ORDER BY project_id COLLATE "C", user_id COLLATE "C" FOR SHARE'
-            ),
-            {"ids": users},
-        )
-    if credentials:
-        connection.execute(
-            text(
-                'SELECT id FROM credentials WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR SHARE"
-            ),
-            {"ids": credentials},
-        )
-    if integrations:
-        connection.execute(
-            text(
-                'SELECT id FROM integrations WHERE id = ANY(:ids) ORDER BY id COLLATE "C" '
-                "FOR SHARE"
-            ),
-            {"ids": integrations},
-        )
-    if models:
-        connection.execute(
-            text(
-                "SELECT id FROM logical_models WHERE id = ANY(:ids) "
-                'ORDER BY id COLLATE "C" FOR UPDATE'
-            ),
-            {"ids": models},
-        )
-        connection.execute(
-            text(
-                "SELECT id FROM model_deployments WHERE logical_model_id = ANY(:ids) "
-                'ORDER BY id COLLATE "C" FOR SHARE'
-            ),
-            {"ids": models},
-        )
-    held.update(users, credentials, integrations, models)
-    return bool(users or credentials or integrations or models)
+        dependents = _DEPENDENT_LOCKS.get((table, strength))
+        if dependents is not None:
+            connection.execute(text(dependents), {"ids": wanted})
+        held.update((table, strength, item) for item in wanted)
+        locked = True
+    return locked
 
 
 def _lock_empty_target(connection: Connection) -> list[str]:
@@ -742,7 +765,7 @@ def _apply_locked(
         snapshot, existing = Snapshot(), frozenset[Any]()
         conflicts = _lock_empty_target(connection)
     else:
-        held: set[str] = set()
+        held: set[tuple[str, str, str]] = set()
         for _ in range(_LOCK_PASSES):
             try:
                 snapshot = read_snapshot(connection)

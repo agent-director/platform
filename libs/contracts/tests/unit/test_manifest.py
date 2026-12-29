@@ -127,8 +127,8 @@ def violations(route: Route, others: Sequence[Route] = ()) -> list[str]:
     fields: list[str] = []
     if route.path_params is not None:
         fields = published_names(route.path_params)
-    if set(placeholders) != set(fields):
-        found.append("path placeholders must equal the path_params fields")
+    if placeholders != fields:
+        found.append("path placeholders must be the path_params fields in order")
 
     if route.auth == "human" and not route.permissions:
         found.append("a human route names a permission")
@@ -368,20 +368,30 @@ BROKEN_ROUTES = [
             responses={200: ItemOut, **errors(404, 422)},
         ),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="placeholder-not-a-field",
     ),
     pytest.param(
         make_route(path="/items/{item_id}", responses={200: ItemOut, **errors(404)}),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="placeholder-without-path-params",
     ),
     pytest.param(
         make_route(path_params=ItemPath, responses={200: ItemOut, **errors(404, 422)}),
         [],
-        "path placeholders must equal the path_params fields",
+        "path placeholders must be the path_params fields in order",
         id="path-params-without-placeholder",
+    ),
+    pytest.param(
+        make_route(
+            path="/items/{b}/parts/{a}",
+            path_params=create_model("PartPath", a=(UUID, ...), b=(UUID, ...)),
+            responses={200: ItemOut, **errors(404, 422)},
+        ),
+        [],
+        "path placeholders must be the path_params fields in order",
+        id="path-params-in-another-order",
     ),
     pytest.param(
         make_route(auth="human", responses={200: ItemOut, **errors(401, 403, 429)}),
@@ -439,7 +449,7 @@ def test_a_path_field_is_matched_by_its_alias() -> None:
     responses = {200: ItemOut, **errors(404, 422)}
     assert violations(
         make_route(path="/items/{item_id}", path_params=model, responses=responses)
-    ) == ["path placeholders must equal the path_params fields"]
+    ) == ["path placeholders must be the path_params fields in order"]
     assert not violations(
         make_route(path="/items/{itemId}", path_params=model, responses=responses)
     )
@@ -806,7 +816,8 @@ def test_a_route_that_takes_a_login_does_not_show_who_has_an_account(
 
 
 # Every admin job route, reading included, is for platform admins: a job result
-# shows project names, memberships and the configuration of integrations.
+# shows project names, memberships, the configuration of integrations, and outside
+# accounts with the people they represent.
 ONE_JOB = "a user has at most one pending or running job"
 ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
     "createExport": (
@@ -842,7 +853,10 @@ ADMIN_JOB_ROUTES: dict[str, tuple[str, str, set[int], tuple[str, ...]]] = {
         {202, 400, 404, 409, 410, 422, 503},
         (
             "allow_role_grants=true additionally requires platform.users.manage",
-            "applying a credential grant additionally requires platform.catalog.manage",
+            (
+                "applying a credential or account grant additionally requires "
+                "platform.catalog.manage"
+            ),
             ONE_JOB,
             "a bundle that is unknown, or that the caller may not use, is a 404",
             "expected_sha256 must equal the sha256 of the bundle (409)",
@@ -964,7 +978,11 @@ CATALOG_OWNER = (
     "installation; a record of another owner counts as missing"
 )
 MODEL_CONTENT = (
-    "each deployment credential must name an existing global credential (422)",
+    (
+        "each deployment credential must name an existing global credential; one that "
+        "belongs to an outside account, as every one made for an integration does, "
+        "counts as missing, and the answer does not say so (422)"
+    ),
     (
         "the host of each deployment must be one that the configuration of the "
         "platform allows for its provider and its credential (422)"
@@ -1055,7 +1073,13 @@ CATALOG_ROUTES: dict[
         "/api/credentials",
         CATALOG_VIEW,
         {200, 422},
-        (CATALOG_OWNER,),
+        (
+            CATALOG_OWNER,
+            (
+                "a credential that belongs to an outside account, as every one made "
+                "for an integration does, is left out"
+            ),
+        ),
     ),
     "listProjectModels": (
         "GET",

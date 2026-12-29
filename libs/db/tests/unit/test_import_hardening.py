@@ -383,6 +383,8 @@ def test_merge_conflicts_name_the_natural_key_and_the_credential_id(
     assert "credentials: alice/-/gh-token" in conflicts  # a global credential
     assert "credentials: alice/alpha/gh-token" in conflicts  # a project credential
     assert any(item.startswith("credentials: id=cred-") for item in conflicts)
+    assert any(item.startswith("outside_accounts: id=acct-") for item in conflicts)
+    assert "project_areas: alice/alpha/work" in conflicts
     assert "repo_bindings: alice/alpha#position=0" in conflicts
     assert "repo_bindings: alice/alpha/app" in conflicts
     # A tool binding is named by its own name, not by the tool it binds.
@@ -391,7 +393,9 @@ def test_merge_conflicts_name_the_natural_key_and_the_credential_id(
     } == {
         "project_integration_bindings: alice/alpha/a-tracker",
         "project_integration_bindings: alice/alpha/gh-http",
+        "project_integration_bindings: alice/alpha/gh-personal",
         "project_integration_bindings: alice/alpha/local-stdio",
+        "project_integration_bindings: alice/alpha/sheets-stdio",
         "project_integration_bindings: alice/omega/gh-http",
     }
     error = _rejected(
@@ -488,7 +492,7 @@ def test_a_dry_run_lists_every_grant_with_every_key(pair: Any, tmp_path: Path) -
     for entry in report.role_grants:
         assert set(entry) == set(ENTRY_KEYS)
     scopes = {entry["scope"] for entry in report.role_grants}
-    assert scopes == {"platform", "project", "identity", "credential"}
+    assert scopes == {"platform", "project", "identity", "credential", "account"}
     uses = {
         entry["used_by"]
         for entry in report.role_grants
@@ -663,11 +667,12 @@ def test_a_binding_name_that_moves_to_another_tool_changes_the_hash(
 
     def same_transport(rows: list[Any]) -> None:
         tools = {row["slug"]: row for row in rows}
-        tools["local-stdio"]["transport"] = copy.deepcopy(tools["gh-http"]["transport"])
+        for field in ("kind", "provider", "transport"):
+            tools["shared-tool"][field] = copy.deepcopy(tools["gh-http"][field])
 
     def rebind(rows: list[Any]) -> None:
         (row,) = [row for row in rows if row["name"] == "a-tracker"]
-        row["integration"] = "local-stdio"
+        row["integration"] = "shared-tool"
 
     def grant() -> tuple[Any, str | None]:
         report = _run(target, bundle, signer)
@@ -680,7 +685,7 @@ def test_a_binding_name_that_moves_to_another_tool_changes_the_hash(
     rewrite_rows(bundle, signer, "project_integration_bindings.yaml", rebind)
     after, after_hash = grant()
     assert before["integration"] == "gh-http"
-    assert after == {**before, "integration": "local-stdio"}
+    assert after == {**before, "integration": "shared-tool"}
     assert before_hash != after_hash
 
 

@@ -21,20 +21,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The secret scan reads the whole history.
+          # The secret scan reads the whole history, and the check of an MCP server's
+          # tools reads the release tags.
           fetch-depth: 0
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.15"
           enable-cache: false
 
       - name: Install pinned tools
         run: make tools
 
-      - name: Check the lock file, run the tests and validate the definitions
-        run: make lock-check test validate-definitions
+      # This file is the same for every toolkit. The Makefile knows which artifacts
+      # this one has, so it decides what the check covers.
+      - name: Run the checks
+        run: make check
 
       - name: Scan the history for secrets
         run: make scan-secrets
@@ -78,7 +81,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.15"
           enable-cache: false
 
       - name: Set up Trivy

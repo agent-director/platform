@@ -287,11 +287,13 @@ def test_the_grant_example_shows_every_scope_and_a_model_binding() -> None:
         "project",
         "identity",
         "credential",
+        "account",
     }
     uses = [item["used_by"] for item in grants if item["used_by"] is not None]
     assert uses == [
         "model_deployments:alice@example.com/platform-default/0",
         "project_logical_model_bindings:alice@example.com/payments/platform-default/0",
+        "project_integration_bindings:alice@example.com/payments/tracker",
     ]
 
 

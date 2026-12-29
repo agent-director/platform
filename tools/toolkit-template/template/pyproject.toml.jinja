@@ -10,7 +10,7 @@ dependencies = [
     "nexus-rpc==1.6.0",
 {%- endif %}
 {%- if include_mcp %}
-    "fastmcp==4.2.7",
+    "fastmcp==4.2.9",
 {%- endif %}
 ]
 
@@ -23,7 +23,7 @@ toolkit-mcp-server = "{{ module_name }}.mcp.server:main"
 {%- endif %}
 
 [build-system]
-requires = ["uv_build==0.13.10"]
+requires = ["uv_build==0.13.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]

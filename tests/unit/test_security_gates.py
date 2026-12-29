@@ -488,6 +488,8 @@ def test_ui_workspace_and_ignore_files_enforce_relocated_paths() -> None:
         ".mcp.json",
         ".nx/",
         "hack",
+        # The browser mocks are for development, so no image serves their worker.
+        "apps/ui/public/mockServiceWorker.js",
     } <= dockerignore_lines
     assert not any(line.startswith("frontend/") for line in dockerignore_lines)
 
@@ -1214,6 +1216,19 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "nodeWorkspace" in ui_proj["targets"]["test"]["inputs"]
     assert f"{codegen}/generate.mjs" in ui_proj["targets"]["lint"]["inputs"]
     assert ui_pkg["scripts"]["contracts:types"] == "node scripts/generate-contracts.mjs"
+
+    # The committed contract must come from the mocks as they are now.
+    merge = "mise exec -- node apps/ui/scripts/merge-pacts.mjs"
+    record = ui_proj["targets"]["pact-record"]
+    check = ui_proj["targets"]["pact-check"]
+    assert (record["command"], record["cache"]) == (f"{merge} record", False)
+    assert (check["command"], check["cache"]) == (f"{merge} check", True)
+    assert {
+        "default",
+        "^default",
+        "nodeWorkspace",
+        "{projectRoot}/pacts/**",
+    } <= set(check["inputs"])
     makefile = (ROOT / "Makefile").read_text()
     recipe = makefile.partition("\ncontracts-export:\n")[2].partition("\n\n")[0]
     assert "pnpm --filter platform-ui run contracts:types" in recipe
@@ -1277,9 +1292,14 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         for name, path in project_paths.items()
     }
 
-    assert {"lint", "format-check", "typecheck", "test", "build"} <= set(
-        make_var("NX_CI_TARGETS")
-    )
+    assert {
+        "lint",
+        "format-check",
+        "typecheck",
+        "test",
+        "build",
+        "pact-check",
+    } <= set(make_var("NX_CI_TARGETS"))
     python_projects = (
         "core",
         "sandbox-exec",

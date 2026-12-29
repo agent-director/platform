@@ -287,7 +287,7 @@ def check_project_claim(
                 if kind.name == "projects"
                 else getattr(row, "project", None)
             )
-            # A credential with no project is a global one that a deployment uses.
+            # A credential with no project is a global one, for a deployment or a tool.
             if row_project is None and kind.name == "credentials":
                 continue
             if row_project != slug:

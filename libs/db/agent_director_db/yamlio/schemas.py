@@ -44,6 +44,7 @@ from pydantic import (
 
 from agent_director_db.base import EARLIEST_TIME, END_OF_TIME
 from agent_director_db.enums import (
+    ACCOUNT_KIND,
     ACTOR_KIND,
     APPROVAL_ACTION,
     ARTIFACT_CLASS,
@@ -112,6 +113,7 @@ from contracts.uids import (
     BindingId,
     BlockId,
     CredentialId,
+    DataAreaId,
     DecisionId,
     DormantSymbolId,
     GradeOutcomeId,
@@ -119,6 +121,7 @@ from contracts.uids import (
     IntegrationId,
     LogicalModelId,
     OperatorGradeId,
+    OutsideAccountId,
     PolicyId,
     PolicyRevisionId,
     ProjectId,
@@ -181,6 +184,7 @@ WorkflowProfileValue = Annotated[str, AfterValidator(_member_of(WORKFLOW_PROFILE
 SurfaceValue = Annotated[str, AfterValidator(_member_of(USER_IDENTITY_SURFACE))]
 CredentialScopeValue = Annotated[str, AfterValidator(_member_of(CREDENTIAL_SCOPE))]
 CredentialTypeValue = Annotated[str, AfterValidator(_member_of(CREDENTIAL_TYPE))]
+AccountKindValue = Annotated[str, AfterValidator(_member_of(ACCOUNT_KIND))]
 PolicyLayerValue = Annotated[str, AfterValidator(_member_of(POLICY_LAYER))]
 RiskTierValue = Annotated[str, AfterValidator(_member_of(RISK_TIER))]
 AudienceValue = Annotated[str, AfterValidator(_member_of(AUDIENCE))]
@@ -241,6 +245,30 @@ class BundleUserIdentity(BundleModel):
     updated_at: Timestamp
 
 
+class BundleDataArea(BundleModel):
+    id: DataAreaId | None = None
+    owner: str
+    slug: Slug
+    name: Name
+    created_at: Timestamp
+    updated_at: Timestamp
+    version: int
+
+
+class BundleOutsideAccount(BundleModel):
+    id: OutsideAccountId | None = None
+    owner: str
+    slug: Slug
+    name: Name
+    provider: Slug
+    kind: AccountKindValue
+    represents: str | None
+    area: Slug
+    created_at: Timestamp
+    updated_at: Timestamp
+    version: int
+
+
 class BundleProject(BundleModel):
     id: ProjectId | None = None
     owner: str
@@ -258,6 +286,14 @@ class BundleProject(BundleModel):
     created_at: Timestamp
     updated_at: Timestamp
     version: int
+
+
+class BundleProjectArea(BundleModel):
+    owner: str
+    project: Slug
+    area: Slug
+    created_at: Timestamp
+    updated_at: Timestamp
 
 
 class BundleProjectMember(BundleModel):
@@ -291,6 +327,7 @@ class BundleCredential(BundleModel):
     scope: CredentialScopeValue
     credential_type: CredentialTypeValue
     integration: Slug | None
+    account: Slug | None
     rotated_at: Timestamp | None
     revoked_at: Timestamp | None
     created_at: Timestamp
@@ -414,7 +451,7 @@ def binding_model(entity: str) -> type[BaseModel]:
     """The bundle model of ``project_<entity>_bindings`` for a binding entity table.
 
     The reference field is the entity column without ``_id``; an integration
-    binding also carries its name, its access and its credential.
+    binding also carries its name, its access, its account and its credential.
     """
     binding = BINDING_ENTITIES[entity]
     reference = entity_column(binding.__tablename__).removesuffix("_id")
@@ -432,6 +469,7 @@ def binding_model(entity: str) -> type[BaseModel]:
     if entity == "integrations":
         fields["name"] = (Slug, ...)
         fields["access"] = (IntegrationAccess, Field(strict=False))
+        fields["account"] = (Slug | None, ...)
         fields["credential_ref"] = (BundleCredentialRef | None, ...)
     return create_model(  # type: ignore[call-overload]
         f"Bundle{binding.__name__}", __base__=BundleModel, **fields

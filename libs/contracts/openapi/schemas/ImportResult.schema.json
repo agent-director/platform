@@ -24,10 +24,10 @@
     "JsonValue": {},
     "RoleGrant": {
       "additionalProperties": false,
-      "description": "One row of a bundle that gives someone privileged access.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
+      "description": "One grant: a row that gives someone privileged access, or a project that ends up with several areas.\n\n`role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.",
       "properties": {
         "break_glass": {
-          "description": "Whether the grant concerns the break-glass user or identity.",
+          "description": "Whether the grant concerns the break-glass user or identity, also as the user whom the account of a tool or credential represents.",
           "title": "Break Glass",
           "type": "boolean"
         },
@@ -64,7 +64,7 @@
               "type": "null"
             }
           ],
-          "description": "The account that is linked to the user, as `<surface>:<id>`.",
+          "description": "The sign-in identity that is linked to the user, as `<surface>:<id>`.",
           "title": "Identity"
         },
         "login": {
@@ -76,7 +76,7 @@
               "type": "null"
             }
           ],
-          "description": "The user who gains access; null for a credential.",
+          "description": "The user who gains access. In the scope `account`, for a tool bound to an account without a credential, the user whom the account represents, if any, and null for a project with several areas. Null in the scope `credential`: there `target.account.represents` names that user, if any.",
           "title": "Login"
         },
         "memberships": {
@@ -103,7 +103,7 @@
               "type": "null"
             }
           ],
-          "description": "The login of the owner of the project.",
+          "description": "The login of the owner of the project; set for a project admin and for a project with several areas.",
           "title": "Project Owner"
         },
         "project_slug": {
@@ -140,7 +140,8 @@
             "platform",
             "project",
             "identity",
-            "credential"
+            "credential",
+            "account"
           ],
           "title": "Scope",
           "type": "string"
@@ -168,7 +169,7 @@
               "type": "null"
             }
           ],
-          "description": "Where the credential is sent: the endpoint of a model deployment, or for a binding of an integration, the integration's slug and transport and the binding's configuration and access.",
+          "description": "Where the credential is sent or what the account is used for: the endpoint of a model deployment, or for a binding of an integration, the integration's slug and transport, the binding's configuration and access, and the `account` with its id, slug, provider, kind, area and the login it represents. For a credential itself, the `account` it belongs to, if any. For a project with several areas, the slugs of all its `areas` after the import.",
           "title": "Target"
         },
         "used_by": {
@@ -180,7 +181,7 @@
               "type": "null"
             }
           ],
-          "description": "The row that sends the credential somewhere, as `<table>:<key>`; null for the credential itself.",
+          "description": "The row that sends the credential somewhere or uses the account, as `<table>:<key>`; null for the credential itself and for a project with several areas.",
           "title": "Used By"
         },
         "verified": {
@@ -254,7 +255,7 @@
       "type": "string"
     },
     "role_grants": {
-      "description": "Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; and a row that adds or uses a credential. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.",
+      "description": "Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; a row that adds or uses a credential; a tool bound to an outside account; and a project that gets an area and then has more than one, so that its data may mix. New viewers and project members who are not admins, a tool bound without an account, a new account or area, the first area of a project, and a binding of an agent, block or workflow are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.",
       "items": {
         "$ref": "#/$defs/RoleGrant"
       },

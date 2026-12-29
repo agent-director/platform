@@ -1,0 +1,4 @@
+{
+  "code": "validation_failed",
+  "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
+}

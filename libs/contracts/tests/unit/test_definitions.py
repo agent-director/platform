@@ -524,6 +524,34 @@ def test_exemption_does_not_cover_a_plain_mapping_named_inputs() -> None:
         Holder.model_validate({"inputs": {"api_key": "v"}})
 
 
+class _SchemaHolder(GuardedModel):
+    __free_key_fields__ = frozenset({"spec"})
+
+    spec: dict[str, Any]
+    other: dict[str, Any] | None = None
+
+
+class _SchemaHolders(GuardedModel):
+    holders: list[_SchemaHolder]
+    spec: dict[str, Any] | None = None
+
+
+def test_a_model_can_name_a_field_with_free_keys() -> None:
+    holder = {"spec": _inputs_with_token_property()}
+    assert _SchemaHolder.model_validate(holder)
+    assert _SchemaHolders.model_validate({"holders": [holder]})
+
+
+def test_free_keys_are_free_only_below_the_named_field() -> None:
+    free = _inputs_with_token_property()
+    with pytest.raises(ValidationError, match="secret-like key at other"):
+        _SchemaHolder.model_validate({"spec": {}, "other": free})
+    with pytest.raises(ValidationError, match="secret-like key at spec"):
+        _SchemaHolders.model_validate({"holders": [], "spec": free})
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        _SchemaHolder.model_validate({"spec": {"token": "https://u:p@h"}})
+
+
 def test_values_inside_contract_inputs_are_still_screened() -> None:
     userinfo = "https://u:p@h"
     with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
@@ -588,6 +616,51 @@ def test_value_scan_rejects_secrets_in_command_and_inline_script(name: str) -> N
             SAMPLES["integrations"]()
             | {"transport": {"kind": "stdio", "command": ["srv", secret]}}
         )
+
+
+# The provider of an integration
+
+
+def _integration(**changes: Any) -> dict[str, Any]:
+    return SAMPLES["integrations"]() | {
+        "kind": "platform_mcp",
+        "transport": {"kind": "stdio", "command": ["server"]},
+        **changes,
+    }
+
+
+def test_an_integration_names_no_provider_unless_it_signs_in() -> None:
+    assert AuthoredIntegration.model_validate(_integration()).provider is None
+
+
+@pytest.mark.parametrize(
+    "transport",
+    [
+        {"kind": "stdio", "command": ["server"]},
+        {"kind": "http", "url": "https://mcp.example.com/"},
+    ],
+)
+def test_a_platform_integration_may_name_a_provider(transport: dict[str, Any]) -> None:
+    model = AuthoredIntegration.model_validate(
+        _integration(provider="slack", transport=transport)
+    )
+    assert model.provider == "slack"
+
+
+def test_a_sandbox_integration_cannot_name_a_provider() -> None:
+    with pytest.raises(
+        ValidationError, match="only a platform_mcp integration sets provider"
+    ):
+        AuthoredIntegration.model_validate(
+            _integration(kind="sandbox_mcp", provider="slack")
+        )
+    AuthoredIntegration.model_validate(_integration(kind="sandbox_mcp", provider=None))
+
+
+@pytest.mark.parametrize("provider", ["Slack", "", "a b", "acct-" + "a" * 24, 1])
+def test_a_provider_has_the_shape_of_a_slug(provider: object) -> None:
+    with pytest.raises(ValidationError, match="provider"):
+        AuthoredIntegration.model_validate(_integration(provider=provider))
 
 
 # Scan opt-out for an outer subclass

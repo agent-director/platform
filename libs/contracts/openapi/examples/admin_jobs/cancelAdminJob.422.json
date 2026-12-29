@@ -1,0 +1,4 @@
+{
+  "code": "validation_failed",
+  "detail": "job_id: String should match pattern '^job-[a-z][a-z0-9]{23}$'"
+}
