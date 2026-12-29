@@ -966,6 +966,8 @@ def test_a_route_with_a_path_and_other_input_has_two_validation_errors() -> None
 
     own = resolve_examples(routes, [*files, "catalog/sent.422.body.json"])
     assert own["sent"]["422.body"] == "examples/catalog/sent.422.body.json"
+    alone = [f"catalog/sent.{key}.json" for key in ("200", "422", "422.body")]
+    assert resolve_examples(routes[1:2], alone)["sent"] == own["sent"]
 
     with pytest.raises(ContractError, match=r"missing example: sent 422\.body"):
         resolve_examples(routes, [name for name in files if "_errors" not in name])

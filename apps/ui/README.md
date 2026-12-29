@@ -56,7 +56,7 @@ Each file in `src/mocks/handlers` holds the operations of one part of the API:
 | `usage.ts` | `usage` |
 | `legacy.ts` | None: `/api/config` and `/v1/chat/completions`, which the prototype page uses |
 
-To add an operation, add `http.<method>("<path>", contractRoute("<operationId>"))` to the file of its domain. Write the path as a double-quoted string, with `:name` for a parameter, because `tests/unit/test_module_boundaries.py` reads the source. That test fails when a route of the manifest has no handler or more than one. Two tables in `scenario.ts` may need an entry, and a test names the operation that lacks one:
+To add an operation, add `http.<method>("<path>", contractRoute("<operationId>"))` to the file of its domain. A new file needs a test next to it and an entry in `handlers.ts`. Write the path as a double-quoted string, with `:name` for a parameter, because `tests/unit/test_module_boundaries.py` reads the source. That test fails when a route of the manifest has no handler or more than one. Two tables in `scenario.ts` may need an entry, and a test names the operation that lacks one:
 
 - `SUCCESS_WITHOUT_EXAMPLE`, if the success has no JSON body;
 - `EXAMPLE_IDS`, if the path has a new parameter, or if the example describes another id than the usual one.

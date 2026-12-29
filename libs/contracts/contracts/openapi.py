@@ -416,7 +416,7 @@ def resolve_examples(
                 shared = _shared_error(route, status)
                 if shared in available:
                     found["422.body"] = shared
-                else:
+                elif "body" not in variants.get(stem, {}):
                     problems.append(f"missing example: {route.operation_id} 422.body")
             for variant, name in variants.get(stem, {}).items():
                 found[f"{status}.{variant}"] = name

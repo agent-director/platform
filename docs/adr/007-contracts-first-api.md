@@ -19,7 +19,7 @@ Two version pins made this uncertain. `apps/ui` uses MSW 3, while the compatibil
 ## Decision: Contract Rules
 
 ### Source of the document
-The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component and an index of the examples, to `libs/contracts/openapi`. The files are committed.
+The OpenAPI 3.1 document is assembled from `libs/contracts`, not generated from the FastAPI app. `contracts.manifest.ROUTES` lists every route with its models, status codes, authentication, permissions and status. `contracts.openapi.build_openapi` turns the list into the document, and `python -m contracts.export_api` writes it, with one self-contained JSON Schema per component, the 422 example of each route with a path parameter and an index of the examples, to `libs/contracts/openapi`. The files are committed.
 
 The document is assembled for three reasons:
 
@@ -135,7 +135,7 @@ Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `
 
 Two markers drive the merge:
 
-- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.observer`. A 422 has a suffix unless an invalid first path parameter caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path. The request of a 404 names something that no example has: the last path parameter, or an id in the body, is a well-formed unknown value. With the id of the example, one request would be recorded with both a 200 and a 404.
+- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.observer`. A 422 has a suffix unless an invalid first path parameter alone caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path. The request of a 404 names something that no example has: the last path parameter, or an id in the body, is a well-formed unknown value. With the id of the example, one request would be recorded with both a 200 and a 404.
 - `x-status` is a field that every operation in the OpenAPI document must carry. It is `implemented` when the API has the route, and `planned` otherwise.
 
 The merge script:
