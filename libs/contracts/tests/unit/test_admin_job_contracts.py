@@ -455,7 +455,7 @@ GRANTS = [
     ),
     grant(
         "credential",
-        credential_ref=f"{OWNER}/payments/gateway",
+        credential_ref=f"{OWNER}/spare",
         credential_id=CREDENTIAL,
     ),
     grant(

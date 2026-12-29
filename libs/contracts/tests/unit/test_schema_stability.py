@@ -505,6 +505,8 @@ FIRST_PARTY_SNAPSHOT = {
     "repo_binding": "repo",
     "integration": "integ",
     "credential": "cred",
+    "data_area": "area",
+    "outside_account": "acct",
     "logical_model": "model",
     "model_deployment": "deploy",
     "instruction_profile": "profile",

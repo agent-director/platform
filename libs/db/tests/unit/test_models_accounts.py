@@ -378,6 +378,38 @@ def test_an_account_is_only_for_a_tool_of_its_provider(world: World) -> None:
     assert OTHER_PROVIDER in str(error)
 
 
+def test_an_override_is_checked_for_its_own_provider(world: World) -> None:
+    """It may name another provider than the tool that it replaces, or none."""
+    with _transaction(world.env) as connection:
+        builder = Builder(connection, world.owner)
+        shared = builder.integration(name="same", is_global=True, provider=PROVIDER)
+        slack = builder.integration(name="same", overrides_id=shared, provider="slack")
+        plain = builder.integration(name="same", overrides_id=shared)
+        account = builder.account(world.area, provider="slack")
+    for integration, wrong in (
+        (slack, world.account),
+        (plain, world.account),
+        (plain, account),
+        (shared, account),
+    ):
+        bind = _bind(world, integration=integration, account_id=wrong)
+        _refused(world, bind, OTHER_PROVIDER)
+        _refused(
+            world,
+            lambda b, i=integration, a=wrong: b.credential(
+                integration_id=i, account_id=a
+            ),
+            OTHER_PROVIDER,
+        )
+    credential = _stored(
+        world, lambda b: b.credential(integration_id=slack, account_id=account)
+    )
+    _stored(
+        world,
+        _bind(world, integration=slack, account_id=account, credential_id=credential),
+    )
+
+
 def test_a_credential_is_used_only_with_its_own_account(world: World) -> None:
     other = _stored(world, lambda b: b.account(world.area))
     for account in (other, None):
@@ -575,6 +607,23 @@ def test_a_project_credential_needs_the_area_of_its_account(world: World) -> Non
     _stored(world, _project_credential(world))
 
 
+def test_a_project_credential_for_a_tool_passes_both_checks(world: World) -> None:
+    elsewhere = _stored(world, lambda b: b.account(b.area()))
+    slack = _stored(world, lambda b: b.account(world.area, provider="slack"))
+
+    def credential(account: str) -> Callable[[Builder], str]:
+        return lambda b: b.credential(
+            scope="project",
+            project=world.project,
+            integration_id=world.integration,
+            account_id=account,
+        )
+
+    _refused(world, credential(elsewhere), NO_AREA)
+    _refused(world, credential(slack), OTHER_PROVIDER)
+    _stored(world, credential(world.account))
+
+
 @pytest.mark.parametrize(
     ("table", "use"),
     [
@@ -636,6 +685,27 @@ def test_a_mixed_project_can_lose_the_area_it_does_not_use(world: World) -> None
     assert scalar(world.env, count_of.format(another)) == 0
     error = error_of_sql(world.env, *_remove_area(world))
     assert IN_USE in str(error)
+
+
+@pytest.mark.parametrize(
+    ("condition", "message"),
+    [("", IN_USE), (" AND EXISTS (SELECT 1 FROM gone)", NO_AREA)],
+    ids=["binds first", "removes first"],
+)
+def test_one_statement_cannot_bind_an_account_and_remove_its_area(
+    condition: str, message: str, world: World
+) -> None:
+    binding = _stored(world, _bind(world, account_id=None))
+    removal, params = _remove_area(world)
+    error = error_of_sql(
+        world.env,
+        f"WITH gone AS ({removal} RETURNING 1)"
+        " UPDATE project_integration_bindings SET account_id = %s"
+        f" WHERE id = %s{condition}",
+        [*params, world.account, binding],
+    )
+    assert error.sqlstate == "P0001"
+    assert message in str(error)
 
 
 # --- Concurrency -------------------------------------------------------------------------

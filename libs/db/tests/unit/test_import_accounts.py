@@ -1131,10 +1131,15 @@ def test_an_import_locks_an_overridden_tool_before_the_project(
         tmp_path,
         {"project_areas": _areas_of("beta", "work"), BINDINGS: _bind_an_override},
     )
-    reports: list[ImportReport] = []
-    thread = threading.Thread(
-        target=lambda: reports.append(_apply(target, bundle, signer, merge=True))
-    )
+    outcomes: list[bool | ImportRejected] = []
+
+    def apply() -> None:
+        try:
+            outcomes.append(_apply(target, bundle, signer, merge=True).applied)
+        except ImportRejected as error:
+            outcomes.append(error)
+
+    thread = threading.Thread(target=apply)
     with connect(target.owner, autocommit=False) as other:
         run_sql(
             other,
@@ -1148,5 +1153,5 @@ def test_an_import_locks_an_overridden_tool_before_the_project(
             other.commit()
             thread.join(30)
     assert not thread.is_alive()
-    assert [report.applied for report in reports] == [True]
+    assert outcomes == [True]
     assert scalar(target.owner, f"SELECT count(*) FROM {BINDINGS}") == 2
