@@ -23,6 +23,8 @@ CONTEXT=$1
 RELEASE=$2
 NAMESPACE=$3
 NAME=$4
+# Some of these variables win over helm's --kube-context, and the release could come from another cluster than the rule.
+unset "${!HELM_KUBE@}"
 
 cannot_read() { printf 'cannot read: %s\n' "$*"; exit "$CANNOT_READ"; }
 kube() { run kubectl --context "$CONTEXT" --request-timeout=15s "$@"; }
@@ -55,7 +57,7 @@ read_revision() {
         || cannot_read "the rule in revision $revision of release $RELEASE"
     [[ -n "$documents" ]] || return 0
     RULE=$(printf '%s\n' "$documents" | kube create --dry-run=server -o json -f - | run jq -cS '{kind, spec}' | LC_ALL=C sort) \
-        || cannot_read "the API server refused a dry run of the rule in revision $revision of release $RELEASE"
+        || cannot_read "no dry run of the rule in revision $revision of release $RELEASE"
     run jq -es 'map(.kind) == ["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"]' <<< "$RULE" > /dev/null \
         || cannot_read "revision $revision of release $RELEASE does not hold exactly one policy and one binding named $NAME"
 }
@@ -68,12 +70,13 @@ LIVE_BINDING=$(kube get validatingadmissionpolicybinding "$NAME" --ignore-not-fo
 
 HISTORY=$(release history -o json) || cannot_read "the history of release $RELEASE"
 # The last deployed revision and every later one, newest first. After a failed upgrade the cluster may hold the rule of any
-# of them, and each is whole.
-REVISIONS=$(run jq -er '(map(select(.status == "deployed").revision) | max // 0) as $deployed
-    | map(.revision | select(. >= $deployed)) | sort | reverse | .[]' <<< "$HISTORY") \
+# of them, and each is whole. A failed rollback leaves no deployed revision, only the one that it superseded.
+REVISIONS=$(run jq -er 'def last($status): map(select(.status == $status).revision) | max;
+    (last("deployed") // last("superseded") // 0) as $first
+    | map(.revision | select(. >= $first)) | sort | reverse | .[]' <<< "$HISTORY") \
     || cannot_read "the history of release $RELEASE"
 
-WANTED=
+ACCEPTED=$'\n'
 for revision in $REVISIONS; do
     read_revision "$revision"
     [[ -n "$RULE" ]] || continue
@@ -81,18 +84,18 @@ for revision in $REVISIONS; do
         printf 'same: %s is the rule of revision %s of release %s\n' "$NAME" "$revision" "$RELEASE"
         exit 0
     fi
-    WANTED=${WANTED:-$RULE}
+    ACCEPTED+=$RULE$'\n'
 done
-[[ -n "$WANTED" ]] || cannot_read "release $RELEASE holds no ValidatingAdmissionPolicy named $NAME"
+[[ "$ACCEPTED" != $'\n' ]] || cannot_read "release $RELEASE holds no ValidatingAdmissionPolicy named $NAME"
 
 report() {
-    local kind="$1" wanted="$2" live="$3"
+    local kind="$1" live="$2"
     if [[ -z "$live" ]]; then
         printf 'different: %s/%s is missing\n' "$kind" "$NAME"
-    elif [[ "$live" != "$wanted" ]]; then
+    elif [[ "$ACCEPTED" != *$'\n'"$live"$'\n'* ]]; then
         printf 'different: %s/%s is not the one of release %s\n' "$kind" "$NAME" "$RELEASE"
     fi
 }
-report ValidatingAdmissionPolicy "${WANTED%%$'\n'*}" "$LIVE_POLICY"
-report ValidatingAdmissionPolicyBinding "${WANTED#*$'\n'}" "$LIVE_BINDING"
+FOUND=$(report ValidatingAdmissionPolicy "$LIVE_POLICY"; report ValidatingAdmissionPolicyBinding "$LIVE_BINDING")
+printf '%s\n' "${FOUND:-different: the policy and the binding $NAME belong to different revisions of release $RELEASE}"
 exit "$DIFFERENT"

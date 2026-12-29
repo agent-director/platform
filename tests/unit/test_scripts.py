@@ -3449,6 +3449,7 @@ def option(name):
 KINDS = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
 if tool == "helm":
     assert option("--kube-context") == "unit-context"
+    assert not [name for name in os.environ if name.startswith("HELM_KUBE")]
     assert option("--namespace") == "unit-namespace"
     assert "unit-release" in arguments
     if arguments[0] == "history":
@@ -3539,7 +3540,9 @@ class RuleCheck:
             item["metadata"]["resourceVersion"] = "7"
         return rule
 
-    def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, *arguments: str, **environment: str
+    ) -> subprocess.CompletedProcess[str]:
         (self.directory / "cluster.json").write_text(json.dumps(self.cluster))
         return subprocess.run(
             [
@@ -3553,6 +3556,7 @@ class RuleCheck:
             env={
                 **os.environ,
                 "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
+                **environment,
                 "FAKE_CLUSTER": str(self.directory / "cluster.json"),
                 "FAKE_LOG": str(self.directory / "log"),
             },
@@ -3572,8 +3576,15 @@ def rule_check(tmp_path: Path) -> RuleCheck:
     return RuleCheck(tmp_path)
 
 
-def test_token_rule_check_says_same_and_changes_nothing(rule_check: RuleCheck) -> None:
-    result = rule_check.run()
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"HELM_KUBEAPISERVER": "https://other.example", "HELM_KUBETOKEN": "x"}],
+    ids=["plain", "helm-variables"],
+)
+def test_token_rule_check_says_same_and_changes_nothing(
+    rule_check: RuleCheck, environment: dict[str, str]
+) -> None:
+    result = rule_check.run(**environment)
     assert (result.returncode, result.stderr) == (SAME, "")
     assert result.stdout == (
         f"same: {rule_check.name} is the rule of revision 1 of release unit-release\n"
@@ -3726,6 +3737,54 @@ def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
     rule_check.cluster["revisions"][3]["status"] = "deployed"
     rule_check.cluster["live"] = RuleCheck.live(rule_check.manifest)
     assert rule_check.run().returncode == DIFFERENT
+
+
+def test_token_rule_check_ignores_older_rules_after_a_failed_rollback(
+    rule_check: RuleCheck,
+) -> None:
+    """Helm then marks the revision that was deployed as superseded, like all the older ones."""
+    rules = [
+        RuleCheck.render(**{"temporal.access.generation": number})
+        for number in (1, 2, 3)
+    ]
+    rule_check.cluster["revisions"] = [
+        {"status": status, "manifest": manifest}
+        for status, manifest in (
+            *(("superseded", manifest) for manifest in rules),
+            # The rollback to the second revision.
+            ("failed", rules[1]),
+        )
+    ]
+    for manifest, expected in zip(rules, (DIFFERENT, SAME, SAME), strict=True):
+        rule_check.cluster["live"] = RuleCheck.live(manifest)
+        assert rule_check.run().returncode == expected
+    # Without any success, every failed install counts.
+    for revision in rule_check.cluster["revisions"]:
+        revision["status"] = "failed"
+    rule_check.cluster["live"] = RuleCheck.live(rules[0])
+    assert rule_check.run().returncode == SAME
+
+
+def test_token_rule_check_never_blames_an_object_of_an_accepted_revision(
+    rule_check: RuleCheck,
+) -> None:
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    (binding,) = (item for item in documents if item["kind"] == TOKEN_BINDING)
+    binding["spec"]["validationActions"] = ["Deny"]
+    newer = yaml.safe_dump_all(documents).replace("/g1-", "/g2-")
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": newer})
+    # The policy is that of the deployed revision, and the binding that of the failed one.
+    rule_check.cluster["live"][TOKEN_BINDING] = RuleCheck.live(newer)[TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == (
+        f"different: the policy and the binding {rule_check.name} belong to different "
+        "revisions of release unit-release\n"
+    )
+    del rule_check.cluster["live"][TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
 
 
 def test_token_rule_check_compares_with_the_last_rule_when_a_later_release_has_none(

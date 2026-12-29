@@ -859,7 +859,7 @@ def wait_pod_phase(
 def long_tool(
     *arguments: str, timeout: int, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    """``run_tool`` for a command that may outlast its three-minute limit."""
+    """``run_tool`` for a long command. A failure shows what the command printed."""
     result = subprocess.run(
         ["mise", "exec", "--", *arguments],
         cwd=REPO_ROOT,

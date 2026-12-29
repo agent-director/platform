@@ -24,7 +24,7 @@ We tried the rule with Temporal 1.32.3 on OpenShift 5.1.0-rc.2 (Kubernetes 1.37.
 All installations in a cluster share Kubernetes' signing key. The address contains the Service and the namespace, so a token for one Temporal does not fit another.
 
 ### The generation is random
-Temporal never asks whether a token was withdrawn. What ends a token early is an audience that no longer fits, so the audience contains a generation. While the rule is missing, for example because someone deleted it, anyone who may create tokens could make some that live for years. With a plain counter they could also make them for the next numbers. The generation therefore has 32 random hexadecimal digits, which the chart makes anew whenever the number changes, up or down. An earlier number does not bring its digits back.
+Temporal never asks whether a token was withdrawn. What ends a token early is an audience that no longer fits, so the audience contains a generation. While the rule is missing, for example because someone deleted it, anyone who may create tokens or pods, in any namespace, could get some that live for years. With a plain counter they could also get them for the next numbers. The generation therefore has 32 random hexadecimal digits, which the chart makes anew whenever the number changes, up or down. An earlier number does not bring its digits back.
 
 Beside the operator's number the chart has one of its own, the epoch. A release can raise it to end the older tokens of every installation. The two are compared one by one, because in a sum one could cancel out the other.
 
@@ -44,7 +44,7 @@ It applies to the whole cluster, but its lists must match the accounts and the n
 ## Consequences
 - **Positive:** No server to run, no password to store, and no key of our own.
 - **Positive:** While the rule is active, an account can get only the permission on the list, whoever asks.
-- **Negative:** The rule is what stands between the right to create tokens and every permission. Whoever may change admission policies can switch it off. That right equals cluster administration.
+- **Negative:** The rule is what stands between the right to create tokens or pods, in any namespace, and every permission. Whoever may change admission policies can switch it off. That right equals cluster administration.
 - **Negative:** Nothing in the cluster notices when the rule is missing or changed. `tools/scripts/check-token-rule.sh` compares it with the installed release when someone runs it, and it cannot see a change that was undone.
 - **Negative:** After every gap the operator has to restore the rule and then change the number, in two deploys.
 - **Negative:** Whoever may create pods in the platform's namespace can act as every account there. Whoever may impersonate a person can get the operator's token.
