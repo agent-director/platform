@@ -264,7 +264,7 @@ def test_the_rule_refuses_everything_that_is_not_on_its_lists(rule: TokenRule) -
             rule.workers, rule.audience("write")
         ),
         "the namespace Job's permission for a person": rule.ask(
-            f"{rule.temporal}-namespace", rule.audience("admin")
+            f"{rule.temporal}-namespace", admin
         ),
         "a pod's permission for a false node": rule.ask(
             rule.workers,

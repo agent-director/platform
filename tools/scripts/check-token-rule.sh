@@ -17,7 +17,7 @@ usage() {
         'It needs the right to read the release, and to get and create both kinds of object, because the API server fills in' \
         'their defaults in a dry run. Nothing is created.'
 }
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; exit 0; fi
+if [[ $# -eq 1 && ("$1" == --help || "$1" == -h) ]]; then usage; exit 0; fi
 if [[ $# -ne 4 || -z "$1" || -z "$2" || -z "$3" || -z "$4" ]]; then usage >&2; exit 2; fi
 for arg in "$1" "$2" "$3" "$4"; do
     case "$arg" in -*) usage >&2; exit 2 ;; esac

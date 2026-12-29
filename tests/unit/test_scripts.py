@@ -3893,25 +3893,24 @@ def test_token_rule_check_compares_with_the_last_rule_when_a_later_release_has_n
     assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
 
 
-def test_token_rule_check_prints_nothing_else_of_the_release(
-    rule_check: RuleCheck,
-) -> None:
-    """The manifest holds the release's Secrets."""
-    secrets_of_release: set[str] = set()
-    for item in yaml.safe_load_all(rule_check.manifest):
+def _secret_values(manifest: str) -> set[str]:
+    candidates: list[str] = []
+    for item in yaml.safe_load_all(manifest):
         if not item or item["kind"] != "Secret":
             continue
         for value in item.get("data", {}).values():
             raw = str(value)
-            if len(raw) > 8:
-                secrets_of_release.add(raw)
-            decoded = base64.b64decode(raw).decode("utf-8", errors="ignore")
-            if len(decoded) > 8:
-                secrets_of_release.add(decoded)
-        for value in item.get("stringData", {}).values():
-            raw = str(value)
-            if len(raw) > 8:
-                secrets_of_release.add(raw)
+            candidates.append(raw)
+            candidates.append(base64.b64decode(raw).decode("utf-8", errors="ignore"))
+        candidates.extend(str(value) for value in item.get("stringData", {}).values())
+    return {value for value in candidates if len(value) > 8}
+
+
+def test_token_rule_check_prints_nothing_else_of_the_release(
+    rule_check: RuleCheck,
+) -> None:
+    """The manifest holds the release's Secrets."""
+    secrets_of_release = _secret_values(rule_check.manifest)
     assert secrets_of_release
     # No fake command contains the first text.
     for failing, expected_code in (
@@ -3947,6 +3946,10 @@ def test_token_rule_check_prints_nothing_else_of_the_release(
         ("context", "--release", "namespace", "name"),
         ("context", "release", "-n", "name"),
         ("context", "release", "namespace", "--all-namespaces"),
+        # Help flags with extra arguments must not silently exit 0.
+        ("--help", "extra"),
+        ("-h", "release", "namespace", "name"),
+        ("--help", "release", "namespace", "name"),
     ],
 )
 def test_token_rule_check_needs_an_explicit_target(
@@ -3958,8 +3961,9 @@ def test_token_rule_check_needs_an_explicit_target(
     assert not (rule_check.directory / "log").exists()
 
 
-def test_token_rule_check_explains_itself(rule_check: RuleCheck) -> None:
-    result = rule_check.run("--help")
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_token_rule_check_explains_itself(rule_check: RuleCheck, flag: str) -> None:
+    result = rule_check.run(flag)
     assert (result.returncode, result.stderr) == (0, "")
     assert "(10)" in result.stdout and "(11)" in result.stdout
     assert not (rule_check.directory / "log").exists()
