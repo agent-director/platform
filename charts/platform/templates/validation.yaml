@@ -87,3 +87,34 @@
 {{- fail "caddyConfig must contain the shipped `handle /ready` block inside its `:8080` listener, and no other mention of /ready; otherwise the pod could be Ready without a tailnet. Copy the block unchanged from caddyTailscale.caddyConfig in the chart's values.yaml; only whole comment lines and other white space may differ. No other `{...}`, a block or a placeholder, may stand before it in that listener" }}
 {{- end }}
 {{- end }}
+{{- if not .Values.sandboxedContainers.enabled }}
+{{- /* Deleting a live KataConfig reboots a single-node server. Check each custom resource's CRD first so clusters without OLM or Kata do not fail lookup discovery. */}}
+{{- $kataChecks := list
+  (dict "crd" "" "apiVersion" "v1" "kind" "Namespace" "namespace" "" "name" "openshift-sandboxed-containers-operator")
+  (dict "crd" "operatorgroups.operators.coreos.com" "apiVersion" "operators.coreos.com/v1" "kind" "OperatorGroup" "namespace" "openshift-sandboxed-containers-operator" "name" "openshift-sandboxed-containers-operator")
+  (dict "crd" "subscriptions.operators.coreos.com" "apiVersion" "operators.coreos.com/v1alpha1" "kind" "Subscription" "namespace" "openshift-sandboxed-containers-operator" "name" "sandboxed-containers-operator")
+  (dict "crd" "kataconfigs.kataconfiguration.openshift.io" "apiVersion" "kataconfiguration.openshift.io/v1" "kind" "KataConfig" "namespace" "" "name" "cluster-kataconfig")
+-}}
+{{- $unprotectedKata := list -}}
+{{- range $spec := $kataChecks }}
+{{- $crdPresent := true -}}
+{{- if $spec.crd }}
+{{- $crdPresent = not (empty (lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" $spec.crd)) -}}
+{{- end }}
+{{- if $crdPresent }}
+{{- $live := lookup $spec.apiVersion $spec.kind $spec.namespace $spec.name -}}
+{{- if $live }}
+{{- $meta := $live.metadata | default dict -}}
+{{- $labels := $meta.labels | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- $owned := and (eq (index $labels "app.kubernetes.io/managed-by" | default "") "Helm") (eq (index $annotations "meta.helm.sh/release-name" | default "") $.Release.Name) (eq (index $annotations "meta.helm.sh/release-namespace" | default "") $.Release.Namespace) -}}
+{{- if and $owned (ne (index $annotations "helm.sh/resource-policy" | default "") "keep") }}
+{{- $unprotectedKata = append $unprotectedKata (printf "%s/%s" $spec.kind $spec.name) -}}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $unprotectedKata }}
+{{- fail (printf "sandboxedContainers.enabled is false, but this release owns Kata resources without helm.sh/resource-policy=keep (%s); upgrading would delete them and reboot a single-node server. Annotate all four so Kata stays in place, then re-run the upgrade:\n  kubectl annotate --overwrite namespace/openshift-sandboxed-containers-operator kataconfig.kataconfiguration.openshift.io/cluster-kataconfig helm.sh/resource-policy=keep\n  kubectl annotate --overwrite -n openshift-sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator helm.sh/resource-policy=keep" (join ", " $unprotectedKata)) }}
+{{- end }}
+{{- end }}

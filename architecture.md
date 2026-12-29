@@ -44,7 +44,7 @@ Some of these paths cannot run until the workflows are on `main`: the attested p
 
 ## Backing-service lifecycle
 
-This change preserves the current chart layout. The upstream Zalando `postgres-operator` (`2.0.3`) is installed directly from its Helm repository using `charts/postgres-operator-values.yaml`. The platform chart owns PostgreSQL/RustFS, application workloads, Langfuse, the task tracker, and the selected Temporal profile. Planned infrastructure extraction is not performed here.
+This change preserves the current chart layout. The upstream Zalando `postgres-operator` (`2.0.3`) is installed directly from its Helm repository using `charts/postgres-operator-values.yaml`. The platform chart owns PostgreSQL/RustFS, application workloads, Langfuse, the task tracker, and the selected Temporal profile. OpenShift Sandboxed Containers (`sandboxedContainers.enabled`) stays in the chart, off by default, because enabling or removing `KataConfig` reboots a single-node server and no sandbox uses it. Planned infrastructure extraction is not performed here.
 
 Provider versions, packaged CRDs and the validation schemas in `.schemas/` must agree (`make update-schemas`). The schemas of built-in kinds have the Kubernetes version of `KIND_NODE_IMAGE` in `deploy.sh`. Lint reads only `.schemas/` and downloads nothing, so a kind without a schema there is an error. Dependency updates are deliberate maintenance operations, not automatic setup side effects.
 
