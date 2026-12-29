@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml==6.0.4"]
+# dependencies = ["pyyaml==6.0.5"]
 # ///
 """Update version-matched CRDs, kubeconform validation schemas, and substrate chart upstream-version annotation."""
 
