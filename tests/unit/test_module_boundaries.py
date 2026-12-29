@@ -26,6 +26,7 @@ CONTROL_PLANE_MODULES = {
     "director",
     "git_remote",
     "repo_scan",
+    "run_state",
     "temporal_access",
 }
 SANDBOX_MODULES = {"sandbox_exec"}
@@ -178,11 +179,13 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "repo_scan"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "run_state"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
         ("libs/contracts/contracts/schemas.py", "repo_scan"),
+        ("libs/contracts/contracts/schemas.py", "run_state"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
@@ -190,6 +193,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
         ("libs/db/agent_director_db/engine.py", "repo_scan"),
+        ("libs/db/agent_director_db/engine.py", "run_state"),
         ("libs/db/agent_director_db/engine.py", "temporal_access"),
         ("libs/contracts/contracts/schemas.py", "temporal_access"),
     ):
@@ -240,6 +244,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 "apps/core/director",
                 "apps/core/git_remote",
                 "apps/core/repo_scan",
+                "apps/core/run_state",
                 "apps/core/unified_api",
                 "apps/core/orchestrator",
                 "apps/core/temporal_access",
