@@ -111,6 +111,11 @@ export function testHandlers(
 		const { method, path: template, params } = ROUTES[operationId];
 		const names = Object.keys(params);
 		const scenarios = scenariosOf(operationId);
+		/** The path with a value in every parameter that breaks its pattern. */
+		const badPath = examplePath(
+			operationId,
+			Object.fromEntries(names.map((name) => [name, "!"])),
+		);
 		const { json, form, query } = requests[operationId] ?? {};
 		const send = (
 			path = examplePath(operationId),
@@ -160,9 +165,7 @@ export function testHandlers(
 
 		if (names.length > 1) {
 			test(`${operationId} refuses two invalid path parameters`, async () => {
-				const invalid = names.map((name) => [name, "!"]);
-				const path = examplePath(operationId, Object.fromEntries(invalid));
-				await assertAnswer(await send(path), operationId, "422", "422.path");
+				await assertAnswer(await send(badPath), operationId, "422", "422.path");
 			});
 		}
 
@@ -172,10 +175,8 @@ export function testHandlers(
 					{ "X-Platform-CSRF": "" },
 					{ Origin: "https://evil.example" },
 				];
-				// CSRF is checked before the path.
-				const invalid = names.map((name) => [name, "!"]);
-				const badPath = examplePath(operationId, Object.fromEntries(invalid));
 				for (const headers of failures) {
+					// CSRF is checked before the path.
 					for (const path of [undefined, badPath]) {
 						const response = await send(path, headers);
 						await assertAnswer(response, operationId, "403");

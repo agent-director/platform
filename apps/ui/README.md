@@ -82,14 +82,14 @@ A mock checks two things itself, before it looks at the scenario:
 
 It does not check a query or a JSON body. Select the scenario `422` to test how a page shows such an error. The upload of a bundle needs a multipart form (else 415) with a file in the part `bundle` (else 422).
 
-The API differs in two more ways: it checks who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
+Expect two more differences from the API: it will check who the caller is before it checks the path, and it need not accept a slash at the end of a path, as MSW does.
 
 ### The recorded contract
 
 `pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and for each of them:
 
 - the primary example of each 2xx status;
-- the 404, for a path that ends in an unknown id;
+- the 404; if the path has parameters, the last one is an unknown id;
 - the 422 of an invalid first path parameter.
 
 Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape and everything else exactly. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
