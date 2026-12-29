@@ -4,10 +4,12 @@ Imported only by the backup path; the base package never needs ``pyrage``.
 """
 
 import base64
+import errno
 import hashlib
 import importlib
 import os
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,16 @@ class FileDigests:
 
     sha256_hex: str
     md5_b64: str
+
+
+@dataclass(frozen=True)
+class EncryptedFile:
+    """Plaintext and ciphertext digests and sizes from one encryption pass."""
+
+    plain_sha256: str
+    plain_bytes: int
+    cipher: FileDigests
+    cipher_bytes: int
 
 
 def parse_recipients(raw: str) -> tuple[str, ...]:
@@ -73,16 +85,40 @@ def recipient_fingerprint(recipient: str) -> str:
 
 
 class _HashingReader:
-    """A binary reader that hashes everything read through it."""
+    """A binary reader that hashes and counts everything read through it."""
 
     def __init__(self, source: BinaryIO) -> None:
         self._source = source
         self.sha256 = hashlib.sha256()
+        self.size = 0
 
     def read(self, size: int = -1, /) -> bytes:
         chunk = self._source.read(size)
         self.sha256.update(chunk)
+        self.size += len(chunk)
         return chunk
+
+
+class _HashingWriter:
+    """A binary writer that hashes and counts everything written through it."""
+
+    def __init__(self, sink: BinaryIO) -> None:
+        self._sink = sink
+        self.sha256 = hashlib.sha256()
+        # MD5 is the S3 Content-MD5 wire format, not a security control.
+        self.md5 = hashlib.md5(usedforsecurity=False)
+        self.size = 0
+
+    def write(self, data: bytes | bytearray | memoryview, /) -> int:
+        written = self._sink.write(data)
+        view = memoryview(data)[:written]
+        self.sha256.update(view)
+        self.md5.update(view)
+        self.size += written
+        return written
+
+    def flush(self) -> None:
+        self._sink.flush()
 
 
 def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
@@ -97,28 +133,57 @@ def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
     return plain_bytes + header + _AGE_TAG * (chunks + 1)
 
 
-def encrypt_file(plain: Path, cipher: Path, recipients: Sequence[str]) -> str:
-    """Stream ``plain`` into the new file ``cipher`` and return the plaintext SHA-256.
+def _open_regular_read(path: Path, *, dir_fd: int | None = None) -> int:
+    """Open ``path`` for reading without following symlinks or blocking on FIFOs."""
+    target: Path | str = path.name if dir_fd is not None else path
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
-    ``cipher`` is created exclusively with mode ``0600`` and removed again when
-    encryption fails.
+
+def encrypt_file(
+    plain: Path,
+    cipher: Path,
+    recipients: Sequence[str],
+    *,
+    plain_dir_fd: int | None = None,
+    cipher_dir_fd: int | None = None,
+) -> EncryptedFile:
+    """Stream ``plain`` into the new file ``cipher`` and return both digests and sizes.
+
+    ``plain`` is opened without following symlinks and must be a regular file.
+    ``cipher`` is created exclusively with mode ``0600``. After an error the caller
+    removes it, because only the caller knows whether the path still names its folder.
     """
     parsed = [_x25519.Recipient.from_str(entry) for entry in recipients]
     if not parsed:
         raise BackupNotConfigured(RECIPIENTS_VARIABLE)
-    descriptor = os.open(
-        cipher,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        _PRIVATE_FILE_MODE,
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as writer, plain.open("rb") as source:
+    cipher_target: Path | str = cipher.name if cipher_dir_fd is not None else cipher
+    with os.fdopen(_open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
+        cipher_fd = os.open(
+            cipher_target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            _PRIVATE_FILE_MODE,
+            dir_fd=cipher_dir_fd,
+        )
+        with os.fdopen(cipher_fd, "wb") as sink:
             reader = _HashingReader(source)
+            writer = _HashingWriter(sink)
             _pyrage.encrypt_io(reader, writer, parsed)
-    except BaseException:
-        cipher.unlink(missing_ok=True)
-        raise
-    return reader.sha256.hexdigest()
+    digests = FileDigests(
+        writer.sha256.hexdigest(), base64.b64encode(writer.md5.digest()).decode()
+    )
+    return EncryptedFile(
+        plain_sha256=reader.sha256.hexdigest(),
+        plain_bytes=reader.size,
+        cipher=digests,
+        cipher_bytes=writer.size,
+    )
 
 
 def digest_file(path: Path) -> FileDigests:

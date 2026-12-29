@@ -1,8 +1,9 @@
-"""``director-db``: migration, definitions and records export/import, first-run restore.
+"""``director-db``: migration, export/import, first-run restore, backup sets.
 
 Exit codes: 0 success, 1 error, 2 invalid arguments, 75 lock, row-lock,
 readiness or database availability failure that a retry can clear
-(``EX_TEMPFAIL``).
+(``EX_TEMPFAIL``). When Ctrl-C, ``SIGHUP``, ``SIGQUIT`` or ``SIGTERM`` stops a
+``backup`` command, it cleans up and exits 130, 129, 131 or 143.
 Optional operational dependencies are imported only by the subcommands that
 need them. Logging goes to stderr; neither the connection URL nor the
 environment is ever logged.
@@ -27,17 +28,20 @@ from sqlalchemy.exc import DBAPIError
 from agent_director_db import migrate, vikunja
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
+    DEFAULT_VIKUNJA_DATABASE,
     BackupHook,
     LazyBackupHook,
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout, transient_error
+from agent_director_db.termination import run_until_signal
 from agent_director_db.yamlio.errors import OUTPUT_EXISTS_MESSAGE, ImportRejected
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_TEMPFAIL = 75
 DEFAULT_LOCK_TIMEOUT_S = 120
+DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
 
 _VERSION_COLUMN_LENGTH = 32
 _REVISION_NUMBER = re.compile(r"^(\d{4})_")
@@ -52,6 +56,25 @@ def _configure_logging() -> None:
         format="level=%(levelname)s logger=%(name)s msg=%(message)r",
         force=True,
     )
+
+
+def _settle_stderr() -> None:
+    """Keep the exit code when the log cannot be written.
+
+    Python flushes ``stderr`` when it ends, and exits 120 when that fails.
+    """
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.flush()
+    except OSError:
+        target = sys.stderr.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != target:
+            try:
+                os.dup2(devnull, target)
+            finally:
+                os.close(devnull)
 
 
 def _describe(exc: BaseException) -> str:
@@ -372,6 +395,20 @@ def _parse_positive_seconds(value: str) -> float:
     return parsed
 
 
+def _parse_folder(value: str) -> Path:
+    if not value:
+        # An unset shell variable. As a path it would mean the current folder.
+        raise argparse.ArgumentTypeError("expected the path of a folder")
+    # A relative path can start with "-", which pg_restore would take for an option.
+    return Path(value).absolute()
+
+
+def _parse_name(value: str) -> str:
+    if not value:
+        raise argparse.ArgumentTypeError("expected a name")
+    return value
+
+
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
     def build_backup() -> BackupHook:
         # Imported here so runs that need no backup never load the ops extra.
@@ -413,9 +450,142 @@ def _cmd_vikunja_provision(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_backup_dump(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup_set
+
+    with backup_set.Folder(args.work) as work:
+        facts = run_until_signal(
+            lambda: backup_set.dump_set(
+                os.environ,
+                work,
+                installation=args.installation,
+                vikunja_credentials=args.vikunja_credentials,
+                vikunja_database=args.vikunja_database,
+                lock_timeout_s=args.lock_timeout,
+                dump_timeout_s=args.dump_timeout,
+            ),
+            cleanup=work.discard,
+        )
+    # Logged, not printed: a line that cannot be written must not fail a finished run.
+    for name, database in facts.databases.items():
+        _logger.info(
+            "dumped %s at %s: %d tables", name, database.revision, len(database.tables)
+        )
+    return EXIT_OK
+
+
+def _cmd_backup_seal(args: argparse.Namespace) -> int:
+    from agent_director_db import backup_set
+
+    with backup_set.Folder(args.work) as work, backup_set.Folder(args.out) as out:
+
+        def discard() -> None:
+            out.discard()
+            work.discard()
+
+        manifest = run_until_signal(
+            lambda: backup_set.seal_set(
+                os.environ, work, out, keep_plain=args.keep_plain
+            ),
+            cleanup=discard,
+        )
+    _logger.info("sealed %d files for %s", len(manifest.files), manifest.prefix)
+    return EXIT_OK
+
+
+def _add_backup_parser(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]",
+) -> None:
+    backup_parser = commands.add_parser(
+        "backup", help="back up the platform and Vikunja databases as one set"
+    )
+    backup_commands = backup_parser.add_subparsers(dest="backup_command", required=True)
+
+    dump = backup_commands.add_parser(
+        "dump",
+        help="dump both databases and count and hash every table; writes plain files",
+    )
+    dump.add_argument(
+        "--work",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="private folder for the plain dumps; created with, or set to, mode 0700",
+    )
+    dump.add_argument(
+        "--installation",
+        required=True,
+        metavar="NAME",
+        help="name of this installation: 1 to 40 lowercase letters, digits or '-'",
+    )
+    vikunja_source = dump.add_mutually_exclusive_group(required=True)
+    vikunja_source.add_argument(
+        "--vikunja-credentials",
+        type=_parse_folder,
+        metavar="DIR",
+        help="folder with the files 'username' and 'password' of Vikunja's owner",
+    )
+    vikunja_source.add_argument(
+        "--no-vikunja", action="store_true", help="back up the platform database only"
+    )
+    dump.add_argument(
+        "--vikunja-database",
+        type=_parse_name,
+        default=DEFAULT_VIKUNJA_DATABASE,
+        metavar="NAME",
+        help="name of Vikunja's database, on the platform's server "
+        f"(default {DEFAULT_VIKUNJA_DATABASE}); without effect with --no-vikunja",
+    )
+    dump.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_BACKUP_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for a running migration, and for a table lock "
+        f"(default {DEFAULT_BACKUP_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    dump.add_argument(
+        "--dump-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_DUMP_TIMEOUT_S,
+        metavar="SECONDS",
+        help="one time budget for both databases: pg_dump, the digests and "
+        f"pg_restore --list (default {DEFAULT_DUMP_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    dump.set_defaults(handler=_cmd_backup_dump, action="backup dump")
+
+    seal = backup_commands.add_parser(
+        "seal",
+        help="encrypt the dumped files and, without --keep-plain, delete them; "
+        "needs no database",
+    )
+    seal.add_argument(
+        "--work",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="the folder 'backup dump' wrote",
+    )
+    seal.add_argument(
+        "--out",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="private folder for the encrypted files and upload.json; created "
+        "with, or set to, mode 0700 where the file system allows that",
+    )
+    seal.add_argument(
+        "--keep-plain",
+        action="store_true",
+        help="leave the plain dumps and facts.json in the work folder on success",
+    )
+    seal.set_defaults(handler=_cmd_backup_seal, action="backup seal")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="director-db", description="Agent Director database migrations."
+        prog="director-db", description="Agent Director database operations."
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -581,6 +751,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     restore.set_defaults(handler=_cmd_first_run_restore)
 
+    _add_backup_parser(commands)
+
     vikunja_parser = commands.add_parser(
         "vikunja", help="Vikunja task tracker database operations"
     )
@@ -647,6 +819,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    finally:
+        _settle_stderr()
+
+
+def _main(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if getattr(args, "offline", False) and (args.apply or args.merge):

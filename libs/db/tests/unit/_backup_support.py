@@ -3,12 +3,13 @@
 import importlib
 import os
 import stat
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_director_db.backup import BackupConfig
+from agent_director_db.backup import BackupConfig, child_environment
 from agent_director_db.backup_types import BackupUploadError
 
 AGE_HEADER = b"age-encryption.org/v1"
@@ -93,3 +94,27 @@ def backup_environment(
 
 def backup_config(environ: Mapping[str, str]) -> BackupConfig:
     return BackupConfig.from_environment(environ)
+
+
+def restore_archive(dump: Path, target: Mapping[str, str], bin_dir: Path) -> None:
+    """Load ``dump`` as the owner into the empty database that ``target`` names."""
+    tool = str(bin_dir / "pg_restore")
+    listing = subprocess.run(
+        [tool, "-l", str(dump)], capture_output=True, text=True, check=True
+    ).stdout
+    entries = dump.with_name(f"{dump.name}.list")
+    entries.write_text(
+        "\n".join(
+            line for line in listing.splitlines() if " SCHEMA - public" not in line
+        ),
+        encoding="utf-8",
+    )
+    options = ["-L", str(entries), "--no-owner", "--exit-on-error"]
+    done = subprocess.run(
+        [tool, *options, "-d", target["PGDATABASE"], str(dump)],
+        env=child_environment({**target, "PATH": str(bin_dir)}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr

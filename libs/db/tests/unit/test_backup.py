@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -16,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import pytest
 from _backup_support import (
     AGE_HEADER,
@@ -56,8 +58,10 @@ from agent_director_db.backup_types import (
     BackupTimeoutError,
     BackupUploadError,
     BackupVerificationError,
+    DumpBlockedError,
     LazyBackupHook,
 )
+from agent_director_db.locks import SERVER_KEEPALIVES
 
 _BACKUP_VARIABLES = (
     "DB_BACKUP_S3_ENDPOINT",
@@ -93,14 +97,14 @@ def _scratch(environ: Mapping[str, str]) -> Path:
 
 
 class RunSpy:
-    """Delegates to the real ``subprocess.run`` and records every call."""
+    """Delegates to the real ``_run_process`` and records every call."""
 
     def __init__(
         self,
         override: Callable[[list[str]], "subprocess.CompletedProcess[str] | None"]
         | None = None,
     ) -> None:
-        self._real = subprocess.run
+        self._real = backup._run_process
         self._override = override
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
         self.dump_modes: list[int] = []
@@ -123,7 +127,7 @@ class RunSpy:
 
 def _spy(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> RunSpy:
     spy = RunSpy(**kwargs)
-    monkeypatch.setattr(backup.subprocess, "run", spy)
+    monkeypatch.setattr(backup, "_run_process", spy)
     return spy
 
 
@@ -131,6 +135,13 @@ def _completed(
     argv: list[str], returncode: int = 0, stdout: str = "", stderr: str = ""
 ) -> "subprocess.CompletedProcess[str]":
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def _fake_tool(directory: Path, command: str) -> str:
+    tool = directory / "pg_dump"
+    tool.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8")
+    tool.chmod(0o700)
+    return str(tool)
 
 
 def _hook(
@@ -607,6 +618,66 @@ def test_subprocess_calls_use_an_absolute_tool_a_list_argv_and_a_clean_environme
     assert not any(arg.startswith(("--exclude", "--dbname", "-d")) for arg in dump_argv)
 
 
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("moment", ["__init__", "communicate"])
+def test_a_signal_never_leaves_a_tool_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    started: list[subprocess.Popen[str]] = []
+    real = getattr(subprocess.Popen, moment)
+
+    def interrupted(
+        process: "subprocess.Popen[str]", *args: Any, **options: Any
+    ) -> Any:
+        if moment == "__init__":
+            real(process, *args, **options)
+        started.append(process)
+        signal.raise_signal(signal.SIGTERM)
+        return None if moment == "__init__" else real(process, *args, **options)
+
+    monkeypatch.setattr(subprocess.Popen, moment, interrupted)
+    with pytest.raises(SystemExit) as caught:
+        termination.run_until_signal(
+            lambda: backup.dump_database(
+                _fake_tool(tmp_path, "exec /bin/sleep 30"),
+                tmp_path / "x.dump",
+                {},
+                backup.Budget(60),
+            ),
+            cleanup=lambda: None,
+        )
+    assert caught.value.code == 143
+    assert [process.returncode for process in started] == [-signal.SIGKILL]
+
+
+def test_a_pg_dump_that_cannot_tell_its_version_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(BackupPreflightError, match="pg_dump --version failed"):
+        backup.client_major(_fake_tool(tmp_path, "exit 1"), {}, backup.Budget(60))
+
+
+def test_a_tool_that_exceeds_the_budget_is_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[subprocess.Popen[str]] = []
+    real = subprocess.Popen.communicate
+
+    def communicate(
+        process: "subprocess.Popen[str]", *args: Any, **options: Any
+    ) -> Any:
+        started.append(process)
+        return real(process, *args, **options)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    with pytest.raises(BackupTimeoutError, match="pg_dump exceeded"):
+        backup.dump_database(
+            _fake_tool(tmp_path, "exec /bin/sleep 30"),
+            tmp_path / "x.dump",
+            {},
+            backup.Budget(0.5),
+        )
+    assert [process.returncode for process in started] == [-signal.SIGKILL]
+
+
 def test_a_non_local_host_defaults_to_verify_full_for_the_child_processes() -> None:
     env = backup.child_environment(
         {"PATH": "/bin", "PGHOST": "db.internal", "PGUSER": "platform", "HOME": "/x"}
@@ -681,6 +752,27 @@ def test_a_failed_listing_encrypts_and_uploads_nothing(
         _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
     assert writer.puts == []
     assert list(_scratch(environ).iterdir()) == []
+
+
+@pytest.mark.parametrize("damage", ["truncated_header", "corrupt_bytes"])
+def test_verify_archive_rejects_a_real_damaged_dump(
+    environ: dict[str, str], tmp_path: Path, damage: str
+) -> None:
+    pg_dump = backup.resolve_tool("pg_dump", environ.get("PATH"))
+    pg_restore = backup.resolve_tool("pg_restore", environ.get("PATH"))
+    dump = tmp_path / "platform.dump"
+    backup.dump_database(pg_dump, dump, environ, backup.Budget(60))
+    raw = dump.read_bytes()
+    assert raw.startswith(b"PGDMP")
+    damaged = tmp_path / f"{damage}.dump"
+    if damage == "truncated_header":
+        damaged.write_bytes(raw[:16])
+    else:
+        damaged.write_bytes(b"PGDMP" + b"\xff" * 64)
+    with pytest.raises(BackupVerificationError, match="pg_restore --list exited"):
+        backup.verify_archive(
+            pg_restore, damaged, "alembic_version", environ, backup.Budget(60)
+        )
 
 
 def test_a_toc_without_alembic_version_is_refused(
@@ -787,14 +879,131 @@ def test_a_failed_pg_dump_reports_one_line_and_leaves_no_files(
     assert list(_scratch(environ).iterdir()) == []
 
 
+def test_only_a_dump_of_a_snapshot_can_be_blocked_by_a_waiting_session(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked = (
+        "pg_dump: error: query failed: ERROR:  canceling statement due to statement "
+        "timeout\npg_dump: detail: Query was: LOCK TABLE public.tasks IN ACCESS SHARE "
+        "MODE\n"
+    )
+
+    def lock_wait_ends(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        Path(argv[-1].removeprefix("--file=")).write_bytes(b"partial")
+        return _completed(argv, returncode=1, stderr=blocked)
+
+    spy = _spy(monkeypatch, override=lock_wait_ends)
+    target = tmp_path / "platform.dump"
+    budget = backup.Budget(60)
+    with pytest.raises(DumpBlockedError):
+        backup.dump_database(
+            "/bin/pg_dump", target, environ, budget, snapshot="00000003-1"
+        )
+    with pytest.raises(BackupVerificationError, match="statement timeout"):
+        backup.dump_database("/bin/pg_dump", target, environ, budget)
+    with_snapshot, without = spy.tool_calls("pg_dump")
+    assert "--snapshot=00000003-1" in with_snapshot
+    assert "--lock-wait-timeout=10000" in with_snapshot
+    assert not any(a.startswith(("--snapshot", "--lock-wait")) for a in without)
+
+
+def test_the_server_probes_a_pg_dump_that_reads_a_snapshot(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        failed = "--compress=zstd:3" in argv
+        return _completed(argv, returncode=int(failed), stderr="no zstd")
+
+    spy = _spy(monkeypatch, override=no_zstd)
+    environ["PGOPTIONS"] = "-c work_mem=5MB"
+    target, budget = tmp_path / "platform.dump", backup.Budget(60)
+    backup.dump_database("/bin/pg_dump", target, environ, budget)
+    backup.dump_database("/bin/pg_dump", target, environ, budget, snapshot="00000003-1")
+    plain, plain_again, first, second = (
+        options["env"]["PGOPTIONS"] for _, options in spy.calls
+    )
+    assert plain == plain_again == "-c work_mem=5MB"
+    assert first == second
+    # That limit would also end a healthy dump that waits for a slow disk.
+    assert "tcp_user_timeout" not in first
+    expected = {"work_mem": "5MB", **SERVER_KEEPALIVES}
+    with psycopg.connect(
+        host=environ["PGHOST"],
+        port=int(environ["PGPORT"]),
+        dbname=environ["PGDATABASE"],
+        user=environ["PGUSER"],
+        sslmode="disable",
+        options=first,
+    ) as connection:
+        found = {}
+        for name in expected:
+            row = connection.execute("SELECT current_setting(%s)", (name,)).fetchone()
+            assert row is not None
+            found[name] = row[0]
+    assert found == expected
+
+
+def test_a_budget_may_be_longer_than_python_can_wait(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    tool = _fake_tool(tmp_path, "exit 0")
+    backup.dump_database(tool, tmp_path / "x.dump", environ, backup.Budget(1e10))
+
+
+def test_a_tool_sees_no_other_variable_of_this_process(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "of-this-process")
+    seen = tmp_path / "seen"
+    tool = _fake_tool(tmp_path, f'/usr/bin/env > "{seen}"')
+    backup.dump_database(tool, tmp_path / "x.dump", environ, backup.Budget(60))
+    found = seen.read_text(encoding="utf-8")
+    assert f"PGDATABASE={environ['PGDATABASE']}" in found
+    assert "AWS_" not in found
+    assert "DB_BACKUP_" not in found
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        (
+            "pg_dump: error: query failed: ERROR:  permission denied for table tasks\n"
+            "pg_dump: detail: Query was: LOCK TABLE public.tasks IN ACCESS SHARE MODE\n"
+        ),
+        'pg_dump: error: connection to server at "db" failed: timeout expired\n',
+    ],
+)
+def test_another_error_of_a_dump_of_a_snapshot_is_not_a_lock_wait(
+    environ: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+) -> None:
+    def fail(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        return _completed(argv, returncode=1, stderr=stderr)
+
+    _spy(monkeypatch, override=fail)
+    with pytest.raises(BackupVerificationError):
+        backup.dump_database(
+            "/bin/pg_dump",
+            tmp_path / "platform.dump",
+            environ,
+            backup.Budget(60),
+            snapshot="00000003-1",
+        )
+
+
 def test_a_client_without_zstd_falls_back_to_default_compression(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts: list[list[str]] = []
+    left_over = 16 * 1024**2  # far more than the dump of an almost empty database
 
     def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str] | None":
         if "--compress=zstd:3" in argv:
             attempts.append(argv)
+            # The second attempt must write over what the first one left.
+            Path(argv[-1].removeprefix("--file=")).write_bytes(b"x" * left_over)
             return _completed(
                 argv,
                 returncode=1,
@@ -807,9 +1016,33 @@ def test_a_client_without_zstd_falls_back_to_default_compression(
     _hook(environ, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
     assert len(attempts) == 1
     assert len(writer.puts) == 1
+    assert len(writer.puts[0].data) < left_over
     final = [a for a in spy.tool_calls("pg_dump") if a[1:2] != ["--version"]][-1]
     assert not any(arg.startswith("--compress") for arg in final)
     assert "--schema=public" in final
+
+
+def test_the_fallback_without_zstd_dumps_the_same_snapshot(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_zstd(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        if any(a.startswith("--compress") for a in argv):
+            return _completed(argv, returncode=1, stderr="ZSTD unsupported")
+        Path(argv[-1].removeprefix("--file=")).write_bytes(b"PGDMP")
+        return _completed(argv)
+
+    spy = _spy(monkeypatch, override=no_zstd)
+    backup.dump_database(
+        "/bin/pg_dump",
+        tmp_path / "platform.dump",
+        environ,
+        backup.Budget(60),
+        snapshot="00000003-1",
+    )
+    calls = spy.tool_calls("pg_dump")
+    assert len(calls) == 2
+    assert all("--snapshot=00000003-1" in argv for argv in calls)
+    assert all("--lock-wait-timeout=10000" in argv for argv in calls)
 
 
 def test_an_expired_dump_budget_is_a_timeout_error_before_any_upload(
@@ -1311,6 +1544,23 @@ class _TimedWriter:
             return
         self.clock.advance(min(self.cost, stall_s) if self.stall_bounded else self.cost)
         raise BackupUploadError("refused")
+
+
+def test_the_removal_of_old_runs_counts_against_the_budget(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(backup, "_monotonic", clock)
+
+    def slow(_self: object) -> None:
+        clock.advance(100)
+
+    monkeypatch.setattr(backup.PgDumpBackup, "_clear_stale_runs", slow)
+    spy = _spy(monkeypatch)
+    _budget_hook(environ, MemoryWriter(), 150).before_upgrade(
+        packaged_head(), _NEXT_REVISION
+    )
+    assert _timeouts(spy)[0] == 50
 
 
 def test_upload_attempts_share_the_remaining_budget_and_stop_when_it_is_spent(
