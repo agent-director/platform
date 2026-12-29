@@ -57,12 +57,14 @@ test("each file of contract handlers is tested as a whole", async () => {
 
 // Not in admin-jobs.test.ts, because the recorder cannot read such a request.
 test("uploadImportBundle refuses a broken multipart form", async () => {
-	const type = "multipart/form-data; boundary=x";
-	const response = await mockFetch(examplePath("uploadImportBundle"), {
-		method: "POST",
-		body: new Blob(["age"], { type }),
-	});
-	assert.equal(response.status, 400);
+	for (const type of ["multipart/form-data", "Multipart/Form-Data"]) {
+		const response = await mockFetch(examplePath("uploadImportBundle"), {
+			method: "POST",
+			headers: { "Content-Type": `${type}; boundary=x` },
+			body: "age",
+		});
+		assert.equal(response.status, 400, type);
+	}
 });
 
 test("the scenarios cover every documented status", () => {

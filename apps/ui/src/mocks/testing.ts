@@ -5,7 +5,6 @@ import { after, afterEach, before, test } from "node:test";
 import type { HttpHandler } from "msw";
 import type { operations } from "../contracts/api.d.ts";
 import { type OperationId, ROUTES } from "../contracts/routes.gen.ts";
-import { EXAMPLES } from "./examples.gen.ts";
 import { startRecording } from "./pact.ts";
 import {
 	defaultScenario,
@@ -168,13 +167,13 @@ export function testHandlers(
 		});
 
 		test(`${operationId} is requested with every query value it needs`, () => {
-			const missing = DOCUMENTED.get(operationId)?.parameters?.filter(
+			const absent = DOCUMENTED.get(operationId)?.parameters?.filter(
 				(parameter) =>
 					parameter.in === "query" &&
 					parameter.required &&
 					!Object.hasOwn(query ?? {}, parameter.name),
 			);
-			assert.deepEqual(missing ?? [], []);
+			assert.deepEqual(absent ?? [], []);
 		});
 
 		test(`${operationId} answers with a success by default`, async () => {
@@ -189,10 +188,10 @@ export function testHandlers(
 				const unknown = last ? { [last]: EXAMPLE_IDS.unknown[last] } : {};
 				const path = examplePath(operationId, unknown);
 				const label = key === "422" ? "422.body" : key;
-				const hasOwn = Object.hasOwn(EXAMPLES[operationId], label);
 				const body = key === "404" ? missing : undefined;
 				const response = await send(path, {}, body);
-				await assertAnswer(response, operationId, hasOwn ? label : key, label);
+				const answered = scenarios.includes(label) ? label : key;
+				await assertAnswer(response, operationId, answered, label);
 			});
 		}
 

@@ -1,4 +1,4 @@
-"""Export the OpenAPI document, its JSON Schemas and the index of the examples.
+"""Export the OpenAPI document, its schemas, the example index and the 422 examples.
 
 Usage: ``python -m contracts.export_api [--check]``
 
@@ -182,7 +182,8 @@ def _check(out_dir: Path, files: dict[str, bytes]) -> int:
 def main(argv: Sequence[str] | None = None, *, out_dir: Path = OPENAPI_DIR) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m contracts.export_api",
-        description="Export the OpenAPI document, its schemas and the example index.",
+        description="Export the OpenAPI document, its schemas, the example index and"
+        " the 422 examples.",
     )
     parser.add_argument(
         "--check",

@@ -457,6 +457,22 @@ test("a failed test run gives no contract", () => {
 	assert.throws(recording({ status: 0 }), /no recording of .*getHealth:200/);
 });
 
+test("the folder with the recordings is removed", () => {
+	let folder = "";
+	const spawn = (
+		_: string,
+		__: string[],
+		{ env }: { env: NodeJS.ProcessEnv },
+	) => {
+		folder = env.PACT_FRAGMENT_DIR ?? "";
+		assert.ok(fs.existsSync(folder));
+		return { status: 1 };
+	};
+	assert.throws(() => recordContract(spawn), /the tests failed/);
+	assert.notEqual(folder, "");
+	assert.equal(fs.existsSync(folder), false);
+});
+
 test("the command fails when the tests fail", () => {
 	const bin = path.join(fragmentDir, "bin");
 	fs.mkdirSync(bin);

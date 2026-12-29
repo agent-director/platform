@@ -4,7 +4,11 @@ import { EXAMPLES } from "./examples.gen.ts";
 /** Selects the scenario of one request. For development tools, not for pages. */
 export const SCENARIO_HEADER = "x-mock-scenario";
 
-/** Names the scenario that a mock answered with, as `<operationId>:<key>`. */
+/**
+ * Labels an answer as `<operationId>:<label>`. The label is the scenario, except that a
+ * 422 with another cause than an invalid first path parameter alone has `422.body`
+ * or `422.path`.
+ */
 export const SCENARIO_KEY_HEADER = "x-mock-scenario-key";
 
 /** The operations whose success has no JSON body and so no example. */
@@ -125,8 +129,8 @@ export function examplePath(
 }
 
 /**
- * `fetch` for tests. It sends the `Origin` that a browser would send and, for an
- * unsafe method, the CSRF header. `json` becomes the request body.
+ * `fetch` for tests. It sends the `Origin` of the page and, for an unsafe method, the
+ * CSRF header. `json` becomes the request body.
  */
 export function mockFetch(
 	path: string,

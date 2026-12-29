@@ -92,7 +92,8 @@ function resolve(schema, document) {
 }
 
 /**
- * Whether a branch of an `anyOf` or `oneOf` can describe a value. Two branches with
+ * Whether a branch of an `anyOf` or `oneOf` can describe a text, a list or an object.
+ * No other value has a matching rule, so for those the answer is no. Two branches with
  * objects are told apart by their constant properties.
  */
 function describesValue(branch, value, document) {
@@ -192,7 +193,7 @@ function buildInteraction({ request, response }, operation, document) {
 		response: {
 			status,
 			headers: pick(response.headers, RESPONSE_HEADERS),
-			body: response.body || undefined,
+			body: response.body,
 			matchingRules:
 				rules.length > 0 ? { body: Object.fromEntries(rules) } : undefined,
 		},
@@ -230,7 +231,8 @@ export function mergeInteractions(recorded, document) {
 				`${operationId}: the ${KEY_HEADER} header is ${key ?? "missing"}`,
 			);
 		}
-		// A key with a suffix is a further example, or a 422 that the path did not cause.
+		// A key with a suffix is a further example, or a 422 with another cause than
+		// an invalid first path parameter alone.
 		const status = key.slice(operationId.length + 1);
 		if (!isRecorded(operation) || !RECORDED_STATUS.test(status)) continue;
 		if (Number(status) !== response.status) {
