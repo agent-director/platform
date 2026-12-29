@@ -236,9 +236,9 @@ scan_image() {
 
     mkdir -p .cache/trivy/reports
     local full_report lib_report os_report secret_rules scan_log scan_status=0
-    full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX.json)"
-    lib_report="$(mktemp .cache/trivy/reports/lib.XXXXXXXX.json)"
-    os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX.json)"
+    full_report="$(mktemp .cache/trivy/reports/full.XXXXXXXX)"
+    lib_report="$(mktemp .cache/trivy/reports/lib.XXXXXXXX)"
+    os_report="$(mktemp .cache/trivy/reports/os.XXXXXXXX)"
     secret_rules="$(mktemp .cache/trivy/reports/secrets.XXXXXXXX)"
     scan_log="$(mktemp .cache/trivy/reports/log.XXXXXXXX)"
     trap "discard_evidence; rm -f '$full_report' '$lib_report' '$os_report' '$secret_rules' '$scan_log'" EXIT
@@ -319,7 +319,7 @@ scan_local() {
     local diff_files=""
     if [[ "$selection" == "affected" ]]; then
         local base_ref
-        base_ref="$(git rev-parse --verify -q upstream/main 2>/dev/null || git rev-parse --verify -q origin/main 2>/dev/null || git rev-parse --verify -q @{upstream} 2>/dev/null || true)"
+        base_ref="$(git rev-parse --verify -q upstream/main 2>/dev/null || git rev-parse --verify -q origin/main 2>/dev/null || true)"
         if [[ -n "$base_ref" ]]; then
             diff_files="$( { git diff --name-only "$base_ref"...HEAD 2>/dev/null || true; git status --porcelain | awk '{print $NF}'; } | sort -u )"
         else

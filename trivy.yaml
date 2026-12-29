@@ -6,7 +6,8 @@ exit-code: 1
 severity:
   - HIGH
   - CRITICAL
-cache-dir: .cache/trivy
+cache:
+  dir: .cache/trivy
 vulnerability:
   ignore-unfixed: true
 pkg-types:

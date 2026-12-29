@@ -419,7 +419,8 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
     assert trivy["vulnerability"]["ignore-unfixed"] is True
     assert set(trivy["pkg-types"]) == {"os", "library"}
     assert trivy["exit-code"] == 1
-    assert trivy["cache-dir"] == ".cache/trivy"
+    assert "cache-dir" not in trivy
+    assert trivy["cache"]["dir"] == ".cache/trivy"
     assert "db" not in trivy
     assert _makefile_var("TRIVY_REPO_SKIP_DIRS").split(",") == [
         ".cache",
@@ -2798,14 +2799,17 @@ def _run_scan(
             commands.append(line)
         else:
             commands[-1] += "\n" + line
+    reports_dir = repo / ".cache/trivy/reports"
     return _ScanRun(
-        proc, commands, list((repo / ".cache/trivy/reports").glob("*.json"))
+        proc,
+        commands,
+        list(reports_dir.iterdir()) if reports_dir.exists() else [],
     )
 
 
 def _scan_commands(run: _ScanRun, evidence: str | None = None) -> list[str]:
     """The logged commands, without the random names of the temporary reports."""
-    lines = [re.sub(r"\.[A-Za-z0-9]{8}(\.json| )", r".TMP\1", line) for line in run.log]
+    lines = [re.sub(r"\.[A-Za-z0-9]{8}(?=\s|$)", ".TMP", line) for line in run.log]
     return [
         line.replace(evidence, "<evidence>") if evidence else line for line in lines
     ]
@@ -2820,23 +2824,20 @@ def _gate_commands(ref: str = _SCAN_REF, flags: str = "") -> list[str]:
         f"trivy image --config trivy.yaml{extra} --debug --cache-backend memory "
         f"--scanners vuln,secret --secret-config {reports}/secrets.TMP "
         "--pkg-types os,library --severity HIGH,CRITICAL --exit-code 0 "
-        f"--format json --output {reports}/full.TMP.json {ref}"
+        f"--format json --output {reports}/full.TMP {ref}"
     )
     lib_gate = (
         f"{convert.format('vuln,secret')} --severity HIGH,CRITICAL --exit-code 1 "
-        f"{reports}/lib.TMP.json"
+        f"{reports}/lib.TMP"
     )
-    os_high = (
-        f"{convert.format('vuln')} --severity HIGH --exit-code 0 {reports}/os.TMP.json"
-    )
+    os_high = f"{convert.format('vuln')} --severity HIGH --exit-code 0 {reports}/os.TMP"
     os_gate = (
-        f"{convert.format('vuln')} --severity CRITICAL --exit-code 1 "
-        f"{reports}/os.TMP.json"
+        f"{convert.format('vuln')} --severity CRITICAL --exit-code 1 {reports}/os.TMP"
     )
     return [
         image,
-        f"jq {jq.format('!=')} {reports}/full.TMP.json",
-        f"jq {jq.format('==')} {reports}/full.TMP.json",
+        f"jq {jq.format('!=')} {reports}/full.TMP",
+        f"jq {jq.format('==')} {reports}/full.TMP",
         lib_gate,
         os_high,
         os_gate,
@@ -3905,6 +3906,231 @@ def test_makefile_scan_local_affected_selection_and_ci_sequential_wait(
     )
     assert unknown.returncode == 2
     assert "ERROR: Unknown image selection: does-not-exist" in unknown.stderr
+
+
+def test_scan_local_scans_all_images_when_only_branch_upstream_exists(
+    tmp_path: Path,
+) -> None:
+    """Without upstream/main or origin/main, scan-local must not diff against @{upstream}."""
+    repo = tmp_path / "repo"
+    origin = tmp_path / "origin.git"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    subprocess.run(
+        ["git", "init", "--bare", str(origin)],
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "init", "-b", "feature"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+    )
+
+    shutil.copy2(ROOT / "Makefile", repo / "Makefile")
+    for name in ("trivy.yaml", "trivy-image-secrets.yaml"):
+        shutil.copy2(ROOT / name, repo / name)
+    (repo / "tools/scripts").mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/scripts/images.py", repo / "tools/scripts/images.py")
+    shutil.copy2(
+        ROOT / "tools/scripts/scan-images.sh", repo / "tools/scripts/scan-images.sh"
+    )
+    for name in ("unified-api", "sandbox"):
+        img_dir = repo / "images" / name
+        img_dir.mkdir(parents=True)
+        (img_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(origin)],
+        cwd=repo,
+        env=git_env,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "push", "-u", "origin", "feature"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    # Modify a Dockerfile, commit, and push so @{upstream} == HEAD and the tree is clean.
+    (repo / "images/sandbox/Dockerfile").write_text(
+        "FROM scratch\nLABEL test=1\n", encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "add", "images/sandbox/Dockerfile"], cwd=repo, env=git_env, check=True
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "change sandbox"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push"], cwd=repo, env=git_env, check=True, capture_output=True
+    )
+
+    fake_mise = _write_fake_scan_mise(tmp_path)
+    report_path = tmp_path / "clean-report.json"
+    report_path.write_text(json.dumps({"Results": []}), encoding="utf-8")
+    log_path = tmp_path / "scan.log"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TRIVY_", "SCAN_EVIDENCE_"))
+        and k not in ("IMAGE_REF", "IMAGE")
+    }
+    env.update(
+        FAKE_SCAN_LOG=str(log_path),
+        FAKE_TRIVY_REPORT=str(report_path),
+        FAKE_REPO_ROOT=str(repo),
+        REAL_JQ=_tool_binary("jq"),
+        REAL_PYTHON=sys.executable,
+        MISE=str(fake_mise),
+        CI="true",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+    )
+
+    result = subprocess.run(
+        [str(repo / "tools/scripts/scan-images.sh"), "scan-local"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "No image or runtime dependency files modified" not in result.stdout
+    for expected_image in ("unified-api", "sandbox"):
+        assert f"PASS {expected_image}" in result.stdout
+
+
+def test_trivy_yaml_cache_dir_takes_effect_without_env_var(tmp_path: Path) -> None:
+    """trivy.yaml must direct Trivy to .cache/trivy even when TRIVY_CACHE_DIR is unset."""
+    shutil.copy2(ROOT / "trivy.yaml", tmp_path / "trivy.yaml")
+    db_dir = tmp_path / ".cache/trivy/db"
+    db_dir.mkdir(parents=True)
+    sentinel_updated = "2026-01-02T03:04:05Z"
+    (db_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "Version": 2,
+                "NextUpdate": "2099-01-01T00:00:00Z",
+                "UpdatedAt": sentinel_updated,
+                "DownloadedAt": sentinel_updated,
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRIVY_")}
+    env["HOME"] = str(empty_home)
+    env["XDG_CACHE_HOME"] = str(empty_home / ".cache")
+
+    proc = subprocess.run(
+        [
+            _tool_binary("trivy"),
+            "version",
+            "--config",
+            "trivy.yaml",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(proc.stdout)
+    assert info.get("VulnerabilityDB", {}).get("UpdatedAt") == sentinel_updated
+
+
+def test_scan_image_mktemp_templates_expand_under_bsd_mktemp(tmp_path: Path) -> None:
+    """BSD mktemp only expands trailing X's; parallel scans must not collide."""
+    bsd_bin = tmp_path / "bsd-bin"
+    bsd_bin.mkdir()
+    mktemp_shim = bsd_bin / "mktemp"
+    mktemp_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, random, string, sys\n"
+        "template = sys.argv[-1]\n"
+        "if template.endswith('XXXXXX'):\n"
+        "    prefix = template.rstrip('X')\n"
+        "    n = len(template) - len(prefix)\n"
+        "    for _ in range(100):\n"
+        "        suffix = ''.join(random.choices(string.ascii_letters + string.digits, k=n))\n"
+        "        path = prefix + suffix\n"
+        "        try:\n"
+        "            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)\n"
+        "            os.close(fd)\n"
+        "            print(path)\n"
+        "            sys.exit(0)\n"
+        "        except FileExistsError:\n"
+        "            continue\n"
+        "    sys.exit(1)\n"
+        "# BSD mktemp does not expand non-trailing X's.\n"
+        "try:\n"
+        "    fd = os.open(template, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)\n"
+        "    os.close(fd)\n"
+        "    print(template)\n"
+        "except FileExistsError:\n"
+        "    print(f'mktemp: mkstemp failed on {template}: File exists', file=sys.stderr)\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    mktemp_shim.chmod(0o755)
+    shim_path = f"{bsd_bin}{os.pathsep}{os.environ['PATH']}"
+
+    run = _run_scan(tmp_path, env={"PATH": shim_path})
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert all("XXXXXXXX" not in line for line in run.log), run.log
+
+    # Two parallel scan-local workers must both succeed without colliding on report files.
+    parallel_root = tmp_path / "parallel"
+    parallel_root.mkdir()
+    # Pre-seed literal unexpanded names so any non-expanding template collides deterministically.
+    reports_dir = parallel_root / "repo/.cache/trivy/reports"
+    reports_dir.mkdir(parents=True)
+    for literal in ("full.XXXXXXXX.json", "lib.XXXXXXXX.json", "os.XXXXXXXX.json"):
+        (reports_dir / literal).touch()
+
+    parallel = _run_local_scan(parallel_root, "scan-local", PATH=shim_path)
+    assert parallel.proc.returncode == 0, parallel.proc.stdout + parallel.proc.stderr
+    assert "PASS frontend" in parallel.proc.stdout
+    assert "PASS sandbox" in parallel.proc.stdout
+    assert all("XXXXXXXX" not in line for line in parallel.log), parallel.log
 
 
 def test_ripwire_toolchain_makefile_and_graphify_nx_mcp_removal() -> None:
