@@ -82,12 +82,15 @@ def test_round_trip_for_every_recipient_and_reports_the_plain_digest(
     plain.write_bytes(payload)
     cipher = tmp_path / "plain.bin.age"
 
-    digest = backup_crypto.encrypt_file(
+    encrypted = backup_crypto.encrypt_file(
         plain, cipher, [str(first.to_public()), str(second.to_public())]
     )
 
-    assert digest == hashlib.sha256(payload).hexdigest()
+    assert encrypted.plain_sha256 == hashlib.sha256(payload).hexdigest()
+    assert encrypted.plain_bytes == len(payload)
     data = cipher.read_bytes()
+    assert encrypted.cipher_bytes == len(data)
+    assert encrypted.cipher == backup_crypto.digest_file(cipher)
     assert data.startswith(AGE_HEADER)
     assert b"PGDMP" not in data
     assert decrypt(data, first) == payload

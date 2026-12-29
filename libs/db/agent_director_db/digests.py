@@ -129,8 +129,11 @@ def _milliseconds(seconds: float) -> str:
 
 
 def _limit_statement(connection: Connection, seconds: float) -> None:
-    if math.isfinite(seconds):
-        _set_local(connection, "statement_timeout", _milliseconds(seconds))
+    _set_local(
+        connection,
+        "statement_timeout",
+        _milliseconds(seconds) if math.isfinite(seconds) else "0",
+    )
 
 
 def _lock_tables(connection: Connection, names: list[str]) -> None:
@@ -146,7 +149,7 @@ def _table_digest(connection: Connection, name: str) -> TableDigest:
         connection,
         sql.SQL(
             "SELECT count(*), "
-            "coalesce(sum(hashtextextended((t.*)::text, 0)::numeric), 0)::text "
+            "coalesce(sum(hashtextextended((t.*)::text, 0)), 0)::text "
             "FROM ONLY {} AS t"
         ).format(sql.Identifier("public", name)),
     ).one()

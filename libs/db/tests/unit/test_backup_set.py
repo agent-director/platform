@@ -184,11 +184,11 @@ def _names(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir()} if directory.exists() else set()
 
 
-def _ignore_mode(path: Path, mode: int) -> None:
-    """Stand in for ``chmod`` on a mount that keeps no permissions."""
+def _ignore_mode(fd: int, mode: int) -> None:
+    """Stand in for ``fchmod`` on a mount that keeps no permissions."""
 
 
-def _refuse_mode(path: Path, mode: int) -> None:
+def _refuse_mode(fd: int, mode: int) -> None:
     raise PermissionError(errno.EPERM, "Operation not permitted")
 
 
@@ -399,6 +399,20 @@ def test_a_restored_set_holds_what_it_describes_despite_later_writes(
     engine.dispose()
     assert digests.compare(facts, restored) == []
     assert restored.tables["written"].rows == 1
+
+
+def test_a_restored_vikunja_dump_matches_its_recorded_digests(
+    case: _Case, scratch_db: DbEnv, pg_server: PgServer
+) -> None:
+    facts = case.dump().databases["vikunja"]
+    restore_archive(case.work / "vikunja.dump", scratch_db.owner, pg_server.bin_dir)
+    engine = create_sync(scratch_db.owner)
+    with engine.connect() as raw:
+        restored = digests.snapshot_digests(
+            raw.execution_options(isolation_level="AUTOCOMMIT"), lock_timeout_s=30
+        )
+    engine.dispose()
+    assert digests.compare(facts, restored) == []
 
 
 def test_a_migration_of_vikunja_during_its_dump_is_not_in_the_facts(
@@ -707,14 +721,13 @@ def test_the_server_frees_the_migration_lock_of_a_frozen_dump(
         frozen.append(wait_until(lambda: holders() == 0))
 
     if moment == "before the transaction":
-        client_major = backup.client_major
+        real_snapshot = backup_set.snapshot_digests
 
-        def version(*arguments: Any) -> int:
-            major = client_major(*arguments)
+        def snapshot(*arguments: Any, **options: Any) -> digests.DatabaseDigests:
             freeze()
-            return major
+            return real_snapshot(*arguments, **options)
 
-        monkeypatch.setattr(backup, "client_major", version)
+        monkeypatch.setattr(backup_set, "snapshot_digests", snapshot)
     elif moment == "after its start":
         run = digests._run
 
@@ -1358,8 +1371,8 @@ def test_facts_that_cannot_be_written_leave_nothing(
             facts.databases["platform"], backup_set._ServerFacts("1", 180007), _NOW
         )
 
-    def write(path: Path, model: Any) -> None:
-        real(path, model)
+    def write(path: Path, model: Any, **options: Any) -> None:
+        real(path, model, **options)
         raise OSError("disk full")
 
     monkeypatch.setattr(backup_set._Dumper, "dump", dump)
@@ -1493,11 +1506,18 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
             described.databases["platform"], backup_set._ServerFacts("1", 180007), _NOW
         )
 
-    def encrypt(_source: Path, target: Path, _recipients: object) -> str:
+    def encrypt(
+        _source: Path, target: Path, _recipients: object, **_options: Any
+    ) -> backup_crypto.EncryptedFile:
         target.write_bytes(b"cipher")
         if fails:
             raise BackupVerificationError("no")
-        return "0" * 64
+        return backup_crypto.EncryptedFile(
+            plain_sha256="0" * 64,
+            plain_bytes=5,
+            cipher=backup_crypto.digest_file(target),
+            cipher_bytes=6,
+        )
 
     monkeypatch.setattr(backup_set._Dumper, "dump", dump)
     monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
@@ -1579,16 +1599,16 @@ def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
         folders[option] = tmp_path / "link"
         folders[option].symlink_to(real)
     elif why == "another user":
-        require = backup_set._require_own_directory
+        open_own = backup_set._open_own_directory
 
-        def refuse(path: Path) -> None:
+        def refuse(path: Path) -> int:
             if path == real:
                 raise BackupSetError("belongs to another user")
-            require(path)
+            return open_own(path)
 
-        monkeypatch.setattr(backup_set, "_require_own_directory", refuse)
+        monkeypatch.setattr(backup_set, "_open_own_directory", refuse)
     elif why == "its mode cannot be changed":
-        monkeypatch.setattr(Path, "chmod", _ignore_mode)
+        monkeypatch.setattr(backup_set.os, "fchmod", _ignore_mode)
     else:
         folders["--work"] = real / "work"
     real.mkdir()
@@ -1648,7 +1668,7 @@ def test_a_mount_that_keeps_no_modes_must_not_hold_plain_data(
     folder = tmp_path / "work"
     folder.mkdir()
     folder.chmod(mode)
-    monkeypatch.setattr(Path, "chmod", chmod)
+    monkeypatch.setattr(backup_set.os, "fchmod", chmod)
     backup_set._private_directory(folder)
     refused = (
         pytest.raises(BackupSetError, match="cannot be made private")
@@ -1867,8 +1887,10 @@ def test_a_seal_whose_folder_was_replaced_touches_only_its_own_files(
     calls: list[str] = []
     moved: list[Path] = []
 
-    def encrypt(source: Path, *arguments: Any) -> str:
-        result = real(source, *arguments)
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        result = real(source, *arguments, **options)
         calls.append(source.name)
         if len(calls) == files:
             # Only the check of the next step may notice.
@@ -1898,8 +1920,10 @@ def test_a_seal_whose_work_folder_is_gone_reports_no_success(
     real = backup_crypto.encrypt_file
     moved = dumped.work.with_name("moved")
 
-    def encrypt(source: Path, *arguments: Any) -> str:
-        result = real(source, *arguments)
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        result = real(source, *arguments, **options)
         if source.name == "set.json":
             dumped.work.rename(moved)
         return result
@@ -2031,8 +2055,8 @@ def test_only_the_encrypted_files_and_last_the_manifest_enter_the_output_folder(
     def watch(module: Any, name: str) -> None:
         real = getattr(module, name)
 
-        def watched(*arguments: Any) -> Any:
-            result = real(*arguments)
+        def watched(*arguments: Any, **options: Any) -> Any:
+            result = real(*arguments, **options)
             created.extend(_names(dumped.out) - set(created))
             return result
 
@@ -2110,7 +2134,7 @@ def test_the_output_folder_may_be_on_a_mount_that_keeps_no_modes(
 ) -> None:
     dumped.out.mkdir()
     dumped.out.chmod(0o755)
-    monkeypatch.setattr(Path, "chmod", chmod)
+    monkeypatch.setattr(backup_set.os, "fchmod", chmod)
     dumped.seal()
     assert _names(dumped.out) == _SEALED
 
@@ -2148,11 +2172,13 @@ def test_a_failure_in_any_encryption_leaves_nothing(
     real = backup_crypto.encrypt_file
     calls: list[Path] = []
 
-    def encrypt(plain: Path, cipher: Path, recipients: tuple[str, ...]) -> str:
+    def encrypt(
+        plain: Path, cipher: Path, recipients: tuple[str, ...], **options: Any
+    ) -> backup_crypto.EncryptedFile:
         calls.append(plain)
         if len(calls) == failing:
             raise OSError("disk full")
-        return real(plain, cipher, recipients)
+        return real(plain, cipher, recipients, **options)
 
     monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
     dumped.out.mkdir(mode=0o700)
@@ -2204,8 +2230,8 @@ def test_a_failure_while_describing_the_set_leaves_nothing(
 ) -> None:
     real = backup_set._write_private
 
-    def write(path: Path, model: Any) -> None:
-        real(path, model)
+    def write(path: Path, model: Any, **options: Any) -> None:
+        real(path, model, **options)
         if path.name == failing:
             raise OSError("disk full")
 
@@ -2282,9 +2308,11 @@ def test_a_plain_dump_goes_as_soon_as_it_is_encrypted(
     real = backup_crypto.encrypt_file
     before: dict[str, set[str]] = {}
 
-    def encrypt(source: Path, *arguments: Any) -> str:
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
         before[source.name] = _names(dumped.work)
-        return real(source, *arguments)
+        return real(source, *arguments, **options)
 
     monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
     dumped.seal(keep_plain=keep_plain)
@@ -2367,6 +2395,30 @@ def test_the_output_folder_must_not_hold_the_work_folder(
         _seal_set(dumped.sealing(), work, out)
     assert _names(dumped.work) == set()
     assert stat.S_IMODE(out.stat().st_mode) == 0o755
+
+
+def test_the_work_folder_must_not_hold_the_output_folder(dumped: _Case) -> None:
+    nested = dumped.work / "sealed"
+    with pytest.raises(BackupSetError, match="must not hold the output folder"):
+        _seal_set(dumped.sealing(), dumped.work, nested)
+    assert _names(dumped.work) == set()
+    assert not nested.exists()
+
+
+@pytest.mark.parametrize("name", ["facts.json", "platform.dump"])
+def test_a_symlinked_plain_file_inside_work_is_refused(
+    dumped: _Case, tmp_path_factory: pytest.TempPathFactory, name: str
+) -> None:
+    outside = tmp_path_factory.mktemp("outside") / name
+    outside.write_bytes((dumped.work / name).read_bytes())
+    target = dumped.work / name
+    target.unlink()
+    target.symlink_to(outside)
+    with pytest.raises(BackupSetError):
+        dumped.seal()
+    assert _names(dumped.work) == set()
+    assert _names(dumped.out) == set()
+    assert outside.exists()
 
 
 @pytest.mark.usefixtures("stray_signals")

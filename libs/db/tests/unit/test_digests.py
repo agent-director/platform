@@ -384,7 +384,11 @@ def test_the_session_survives_a_long_dump_whatever_the_database_sets(
 ) -> None:
     _notes(fresh_db.owner)
     with connect(fresh_db.owner) as connection:
-        for name in ("idle_in_transaction_session_timeout", "transaction_timeout"):
+        for name in (
+            "idle_in_transaction_session_timeout",
+            "transaction_timeout",
+            "statement_timeout",
+        ):
             connection.execute(
                 sql.SQL("ALTER DATABASE {} SET {} = '2s'").format(
                     sql.Identifier(fresh_db.database), sql.Identifier(name)

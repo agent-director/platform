@@ -824,12 +824,11 @@ class PgDumpBackup:
         verify_archive(pg_restore, plain, self._version_table, self._environ, budget)
         self._check_cipher_fits(plain.stat().st_size)
 
-        plain_sha256 = backup_crypto.encrypt_file(
-            plain, cipher, self._config.recipients
-        )
+        encrypted = backup_crypto.encrypt_file(plain, cipher, self._config.recipients)
         plain.unlink()
         budget.remaining("the upload")
-        digests = backup_crypto.digest_file(cipher)
+        digests = encrypted.cipher
+        plain_sha256 = encrypted.plain_sha256
 
         stamp = self._clock().strftime(STAMP_FORMAT)
         database = self._environ["PGDATABASE"]

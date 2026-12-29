@@ -120,6 +120,9 @@ def test_heads_and_help_open_no_database_connection() -> None:
     assert "usage: director-db" in helped.stdout
     for argv in (
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["backup", "--help"],
+        ["backup", "dump", "--help"],
+        ["backup", "seal", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -328,6 +331,9 @@ def test_heads_and_help_never_create_an_engine(
     for argv in (
         ["--help"],
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["backup", "--help"],
+        ["backup", "dump", "--help"],
+        ["backup", "seal", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],

@@ -10,6 +10,7 @@ Imported lazily by the CLI, because it needs the ``ops`` extra.
 """
 
 import contextlib
+import errno
 import fcntl
 import logging
 import os
@@ -209,23 +210,36 @@ _PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
 _SEALED_FILES: Final = (UPLOAD_FILE, *get_args(SealedName))
 
 
-def _require_own_directory(path: Path) -> None:
+def _open_own_directory(path: Path) -> int:
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise BackupSetError(f"{path} is not a directory") from None
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
-    if not stat.S_ISDIR(info.st_mode):
-        raise BackupSetError(f"{path} is not a directory")
-    if info.st_uid != os.geteuid():
-        raise BackupSetError(
-            f"{path} belongs to another user; use a folder of your own, such as one "
-            "below it"
-        )
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise BackupSetError(
+                f"{path} belongs to another user; use a folder of your own, such as "
+                "one below it"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _require_own_directory(path: Path) -> None:
+    os.close(_open_own_directory(path))
 
 
 def _require_apart(work: Path, out: Path) -> None:
-    if work.resolve().is_relative_to(out.resolve()):
+    work_real, out_real = work.resolve(), out.resolve()
+    if work_real.is_relative_to(out_real):
         raise BackupSetError("the output folder must not hold the work folder")
+    if out_real.is_relative_to(work_real):
+        raise BackupSetError("the work folder must not hold the output folder")
 
 
 def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
@@ -237,17 +251,22 @@ def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
     try:
         with contextlib.suppress(FileExistsError):
             path.mkdir(mode=0o700)
-        _require_own_directory(path)
-        if stat.S_IMODE(path.lstat().st_mode) != 0o700:
+    except OSError as exc:
+        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+    fd = _open_own_directory(path)
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             with contextlib.suppress(OSError):
-                path.chmod(0o700)
-        if for_plain_data and path.lstat().st_mode & 0o077:
+                os.fchmod(fd, 0o700)
+        if for_plain_data and os.fstat(fd).st_mode & 0o077:
             raise BackupSetError(
                 f"{path} cannot be made private; use a folder on a file system "
                 "that keeps permissions"
             )
     except OSError as exc:
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+    finally:
+        os.close(fd)
 
 
 class Folder:
@@ -267,6 +286,11 @@ class Folder:
 
     def __enter__(self) -> Self:
         return self
+
+    @property
+    def fd(self) -> int:
+        assert self._descriptor is not None
+        return self._descriptor
 
     def __exit__(self, *_: object) -> None:
         if self._descriptor is not None:
@@ -356,8 +380,11 @@ class Folder:
             _logger.error("cleaning up after an error failed: %s", exc)
 
 
-def _write_private(path: Path, model: BaseModel) -> None:
-    with os.fdopen(os.open(path, _PRIVATE_FILE, 0o600), "wb") as handle:
+def _write_private(path: Path, model: BaseModel, *, dir_fd: int | None = None) -> None:
+    target: Path | str = path.name if dir_fd is not None else path
+    with os.fdopen(
+        os.open(target, _PRIVATE_FILE, 0o600, dir_fd=dir_fd), "wb"
+    ) as handle:
         handle.write(model.model_dump_json(indent=2).encode() + b"\n")
 
 
@@ -365,8 +392,17 @@ def _credential(directory: Path, name: str) -> str:
     """One line from a mounted Secret's file. Errors name the file, never its content."""
     path = directory / name
     try:
-        with path.open("rb") as handle:
-            data = handle.read(_MAX_CREDENTIAL_BYTES + 1)
+        # Kubernetes Secret mounts are symlinks into ..data, so omit O_NOFOLLOW.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise BackupConfigError(f"cannot read {path}: not a regular file")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(_MAX_CREDENTIAL_BYTES + 1)
+        finally:
+            if fd != -1:
+                os.close(fd)
     except OSError as exc:
         raise BackupConfigError(f"cannot read {path}: {exc.strerror}") from None
     try:
@@ -450,8 +486,9 @@ def _limit_idle_session(connection: Connection) -> None:
     for name, value in (
         ("idle_session_timeout", _IDLE_LIMIT),
         ("idle_in_transaction_session_timeout", _IDLE_LIMIT),
-        # A shorter value of the database would switch the one above off.
+        # Shorter values of the database or role would end these statements early.
         ("transaction_timeout", "0"),
+        ("statement_timeout", "0"),
     ):
         connection.exec_driver_sql(f"SET {name} = '{value}'")
 
@@ -487,10 +524,15 @@ class _Dumper:
         self._budget: backup.Budget | None = None
 
     def dump(self, source: _Source) -> _Dumped:
-        # Both first of all, so that a missing one costs no dump and holds no lock.
+        # Check local tools before connecting or taking the migration lock.
         path = source.environ.get("PATH")
         pg_dump = backup.resolve_tool("pg_dump", path)
         pg_restore = backup.resolve_tool("pg_restore", path)
+        client = backup.client_major(
+            pg_dump,
+            source.environ,
+            self._budget or backup.Budget(self._dump_timeout_s),
+        )
         engine = _create_engine(source.environ)
         try:
             with engine.connect() as raw:
@@ -506,7 +548,9 @@ class _Dumper:
                         # Not earlier, so that waiting for a migration does not count.
                         self._budget = backup.Budget(self._dump_timeout_s)
                     budget = self._budget
-                    dumped = self._dump_locked(source, connection, pg_dump, budget)
+                    dumped = self._dump_locked(
+                        source, connection, pg_dump, client, budget
+                    )
         finally:
             engine.dispose()
         # Not earlier, so that a waiting migration can go on.
@@ -524,9 +568,9 @@ class _Dumper:
         source: _Source,
         connection: Connection,
         pg_dump: str,
+        client: int,
         budget: backup.Budget,
     ) -> _Dumped:
-        client = backup.client_major(pg_dump, source.environ, budget)
         target = self._folder.path / _dump_name(source.name)
         taken_at: datetime | None = None
         revision: str | None = None
@@ -674,7 +718,7 @@ def dump_set(
             databases={name: dumped.facts for name, dumped in results.items()},
         )
         folder.require()
-        _write_private(work / FACTS_FILE, facts)
+        _write_private(work / FACTS_FILE, facts, dir_fd=folder.fd)
     except BaseException:
         folder.discard()
         raise
@@ -699,43 +743,69 @@ def _recipients(environ: Mapping[str, str]) -> tuple[str, ...]:
     return recipients
 
 
-def _read_facts(work: Path) -> SetFacts:
+def _read_facts(work_folder: Folder) -> tuple[SetFacts, int]:
     try:
-        with (work / FACTS_FILE).open("rb") as handle:
-            raw = handle.read(_MAX_FACTS_BYTES + 1)
+        fd = os.open(
+            FACTS_FILE,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=work_folder.fd,
+        )
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise BackupSetError(f"cannot read {FACTS_FILE}: not a regular file")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(_MAX_FACTS_BYTES + 1)
+        finally:
+            if fd != -1:
+                os.close(fd)
     except OSError as exc:
         raise BackupSetError(f"cannot read {FACTS_FILE}: {exc.strerror}") from None
     if len(raw) > _MAX_FACTS_BYTES:
         raise BackupSetError(f"{FACTS_FILE} is larger than {_MAX_FACTS_BYTES} bytes")
-    return parse_facts(raw)
+    return parse_facts(raw), len(raw)
+
+
+def _regular_size(folder: Folder, name: str) -> int:
+    try:
+        info = os.stat(name, dir_fd=folder.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise BackupSetError(f"{name} is missing from {folder.path}") from None
+    except OSError as exc:
+        raise BackupSetError(
+            f"cannot use {name} in {folder.path}: {exc.strerror}"
+        ) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise BackupSetError(f"{name} in {folder.path} is not a regular file")
+    return info.st_size
 
 
 def _check_space(
     environ: Mapping[str, str],
-    work: Path,
-    out: Path,
-    plain: Iterable[Path],
+    out_folder: Folder,
+    facts_bytes: int,
+    plain_sizes: Iterable[int],
     recipients: tuple[str, ...],
 ) -> None:
     dumps = sum(
-        backup_crypto.max_cipher_bytes(path.stat().st_size, recipients)
-        for path in plain
+        backup_crypto.max_cipher_bytes(size, recipients) for size in plain_sizes
     )
     # ``set.json`` is about as large as ``facts.json``. Both folders may be on one
     # volume, which then holds it in plain text and encrypted.
-    needed = dumps + 2 * (work / FACTS_FILE).stat().st_size + _SMALL_FILES_BYTES
-    limit = backup.scratch_limit(environ, out)
+    needed = dumps + 2 * facts_bytes + _SMALL_FILES_BYTES
+    limit = backup.scratch_limit(environ, out_folder.path)
     if not environ.get(backup.SCRATCH_LIMIT_VARIABLE):
         # An earlier set goes before the new one is written.
-        limit += sum(
-            path.lstat().st_size
-            for path in map(out.joinpath, _SEALED_FILES)
-            if path.exists()
-        )
+        for name in _SEALED_FILES:
+            with contextlib.suppress(OSError):
+                limit += os.stat(
+                    name, dir_fd=out_folder.fd, follow_symlinks=False
+                ).st_size
     if needed > limit:
         raise BackupPreflightError(
             f"the encrypted set needs {needed} bytes, above the {limit} byte limit "
-            f"of {out}; {_SPACE_HINT}"
+            f"of {out_folder.path}; {_SPACE_HINT}"
         )
 
 
@@ -748,14 +818,14 @@ class _Input:
     plain: Mapping[DatabaseName, Path]
 
 
-def _read_input(environ: Mapping[str, str], work: Path, out: Path) -> _Input:
+def _read_input(
+    environ: Mapping[str, str], work_folder: Folder, out_folder: Folder
+) -> _Input:
     recipients = _recipients(environ)
-    facts = _read_facts(work)
-    plain = {name: work / _dump_name(name) for name in facts.databases}
-    for path in plain.values():
-        if not path.is_file():
-            raise BackupSetError(f"{path.name} is missing from {work}")
-    _check_space(environ, work, out, plain.values(), recipients)
+    facts, facts_bytes = _read_facts(work_folder)
+    plain = {name: work_folder.path / _dump_name(name) for name in facts.databases}
+    plain_sizes = [_regular_size(work_folder, path.name) for path in plain.values()]
+    _check_space(environ, out_folder, facts_bytes, plain_sizes, recipients)
     return _Input(recipients, facts, plain)
 
 
@@ -765,31 +835,36 @@ def _seal(
     recipients, facts, plain = given.recipients, given.facts, given.plain
     work, out = work_folder.path, out_folder.path
 
-    def encrypt(source: Path) -> tuple[str, UploadFile]:
-        """The SHA-256 of ``source``, and its encrypted file in ``out``."""
+    def encrypt(source: Path) -> tuple[backup_crypto.EncryptedFile, UploadFile]:
+        """The encryption metadata of ``source``, and its entry in ``upload.json``."""
         work_folder.require()
         out_folder.require()
         cipher = out / f"{source.name}.age"
-        plain_sha256 = backup_crypto.encrypt_file(source, cipher, recipients)
+        encrypted = backup_crypto.encrypt_file(
+            source,
+            cipher,
+            recipients,
+            plain_dir_fd=work_folder.fd,
+            cipher_dir_fd=out_folder.fd,
+        )
         out_folder.sync(cipher.name)
-        digests = backup_crypto.digest_file(cipher)
         file = {
             "name": cipher.name,
-            "sha256": digests.sha256_hex,
-            "md5": digests.md5_b64,
+            "sha256": encrypted.cipher.sha256_hex,
+            "md5": encrypted.cipher.md5_b64,
         }
-        return plain_sha256, UploadFile.model_validate(file)
+        return encrypted, UploadFile.model_validate(file)
 
     dumps: list[UploadFile] = []
     databases: dict[DatabaseName, SealedDatabase] = {}
     for name, path in plain.items():
-        plain_sha256, sealed = encrypt(path)
+        encrypted, sealed = encrypt(path)
         dumps.append(sealed)
         databases[name] = SealedDatabase(
             **dict(facts.databases[name]),
-            plain_bytes=path.stat().st_size,
-            plain_sha256=plain_sha256,
-            cipher_bytes=(out / sealed.name).stat().st_size,
+            plain_bytes=encrypted.plain_bytes,
+            plain_sha256=encrypted.plain_sha256,
+            cipher_bytes=encrypted.cipher_bytes,
             cipher_sha256=sealed.sha256,
         )
         if not keep_plain:
@@ -798,7 +873,9 @@ def _seal(
     # In the work folder, so that nothing readable is ever in the output folder.
     description = work / SET_FILE
     work_folder.require()
-    _write_private(description, BackupSet(**header, databases=databases))
+    _write_private(
+        description, BackupSet(**header, databases=databases), dir_fd=work_folder.fd
+    )
     _, sealed_description = encrypt(description)
     stamp = facts.taken_at.astimezone(UTC).strftime(backup.STAMP_FORMAT)
     manifest = UploadManifest(
@@ -812,7 +889,7 @@ def _seal(
     )
     work_folder.require()
     out_folder.require()
-    _write_private(out / UPLOAD_FILE, manifest)
+    _write_private(out / UPLOAD_FILE, manifest, dir_fd=out_folder.fd)
     out_folder.sync(UPLOAD_FILE)
     return manifest
 
@@ -843,7 +920,7 @@ def seal_set(
         _require_apart(work, out)
         _private_directory(out)
         out_folder.hold()
-        given = _read_input(environ, work, out)
+        given = _read_input(environ, work_folder, out_folder)
         out_folder.claim(_SEALED_FILES)
         out_folder.clear()
         work_folder.remove((SET_FILE,))

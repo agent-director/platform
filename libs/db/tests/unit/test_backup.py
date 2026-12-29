@@ -754,6 +754,27 @@ def test_a_failed_listing_encrypts_and_uploads_nothing(
     assert list(_scratch(environ).iterdir()) == []
 
 
+@pytest.mark.parametrize("damage", ["truncated_header", "corrupt_bytes"])
+def test_verify_archive_rejects_a_real_damaged_dump(
+    environ: dict[str, str], tmp_path: Path, damage: str
+) -> None:
+    pg_dump = backup.resolve_tool("pg_dump", environ.get("PATH"))
+    pg_restore = backup.resolve_tool("pg_restore", environ.get("PATH"))
+    dump = tmp_path / "platform.dump"
+    backup.dump_database(pg_dump, dump, environ, backup.Budget(60))
+    raw = dump.read_bytes()
+    assert raw.startswith(b"PGDMP")
+    damaged = tmp_path / f"{damage}.dump"
+    if damage == "truncated_header":
+        damaged.write_bytes(raw[:16])
+    else:
+        damaged.write_bytes(b"PGDMP" + b"\xff" * 64)
+    with pytest.raises(BackupVerificationError, match="pg_restore --list exited"):
+        backup.verify_archive(
+            pg_restore, damaged, "alembic_version", environ, backup.Budget(60)
+        )
+
+
 def test_a_toc_without_alembic_version_is_refused(
     environ: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
