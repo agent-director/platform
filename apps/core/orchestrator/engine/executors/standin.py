@@ -5,25 +5,23 @@ Accepts every ``BlockKind`` and follows ``parameters["standin"]``:
 ``block.command`` or ``block.inline_script``.
 """
 
-from __future__ import annotations
-
 import asyncio
 import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
-from typing import Final
+from typing import Final, get_args
 
-from pydantic import JsonValue
-
+from contracts.definitions import BlockDefinition
 from contracts.enums import BlockKind
 from contracts.run_events import RunError, RunErrorCode
 from orchestrator.engine.executors import (
+    FrozenJsonValue,
     Registry,
-    StepBlock,
     StepRequest,
     StepResult,
+    StepStatus,
     default_registry,
     validate_timeout,
 )
@@ -43,65 +41,73 @@ SleepFn = Callable[[float], Awaitable[None]]
 def _parse_seconds(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, int) and not 0 <= value <= MAX_TIMEOUT_SECONDS:
+        return None
     seconds = float(value)
-    if not math.isfinite(seconds) or seconds < 0:
+    if not math.isfinite(seconds) or not 0 <= seconds <= MAX_TIMEOUT_SECONDS:
         return None
     return seconds
 
 
-def _build_failed_error(raw: object) -> tuple[RunError, str | None]:
+def _executor_error_pair(detail: str) -> tuple[RunError, str, bool]:
+    return RunError(code=RunErrorCode.executor_error), detail, True
+
+
+def _executor_error_result(detail: str) -> StepResult:
+    return StepResult(
+        status="failed",
+        error=RunError(code=RunErrorCode.executor_error),
+        detail=detail,
+    )
+
+
+_OUTCOME_UNKNOWN_DETAIL: Final = (
+    "standin error code 'outcome_unknown' requires status 'unknown'"
+)
+
+
+def _parse_error_code(raw_code: str) -> RunErrorCode | None:
+    try:
+        return RunErrorCode(raw_code)
+    except ValueError:
+        return None
+
+
+def _build_failed_error(raw: object) -> tuple[RunError, str | None, bool]:
+    """Return ``(error, detail, is_invalid_spec)`` for ``status='failed'``."""
     if raw is None:
-        return RunError(code=RunErrorCode.step_failed), None
+        return RunError(code=RunErrorCode.step_failed), None, False
     if isinstance(raw, str):
-        try:
-            code = RunErrorCode(raw)
-        except ValueError:
-            return RunError(code=RunErrorCode.step_failed), raw
+        code = _parse_error_code(raw)
+        if code is None:
+            return RunError(code=RunErrorCode.step_failed), raw, False
         if code == RunErrorCode.outcome_unknown:
-            return (
-                RunError(code=RunErrorCode.executor_error),
-                "standin error code 'outcome_unknown' requires status 'unknown'",
-            )
-        return RunError(code=code), None
+            return _executor_error_pair(_OUTCOME_UNKNOWN_DETAIL)
+        return RunError(code=code), None, False
     if isinstance(raw, Mapping):
         raw_code = raw.get("code", RunErrorCode.step_failed.value)
         if not isinstance(raw_code, str):
-            return (
-                RunError(code=RunErrorCode.executor_error),
-                "standin error.code must be a string",
-            )
-        try:
-            code = RunErrorCode(raw_code)
-        except ValueError:
-            return (
-                RunError(code=RunErrorCode.executor_error),
-                "standin error.code is not a known RunErrorCode",
+            return _executor_error_pair("standin error.code must be a string")
+        code = _parse_error_code(raw_code)
+        if code is None:
+            return _executor_error_pair(
+                "standin error.code is not a known RunErrorCode"
             )
         if code == RunErrorCode.outcome_unknown:
-            return (
-                RunError(code=RunErrorCode.executor_error),
-                "standin error code 'outcome_unknown' requires status 'unknown'",
-            )
+            return _executor_error_pair(_OUTCOME_UNKNOWN_DETAIL)
         raw_exit = raw.get("exit_code")
         exit_code: int | None = None
         if raw_exit is not None:
             if type(raw_exit) is not int or not -(2**31) <= raw_exit < 2**32:
-                return (
-                    RunError(code=RunErrorCode.executor_error),
-                    "standin error.exit_code must be a 32-bit integer",
+                return _executor_error_pair(
+                    "standin error.exit_code must be a 32-bit integer"
                 )
             exit_code = raw_exit
         raw_detail = raw.get("detail")
         if raw_detail is not None and not isinstance(raw_detail, str):
-            return (
-                RunError(code=RunErrorCode.executor_error),
-                "standin error.detail must be a string",
-            )
-        return RunError(code=code, exit_code=exit_code), raw_detail
-    return (
-        RunError(code=RunErrorCode.executor_error),
-        "standin error must be a string or an object",
-    )
+            return _executor_error_pair("standin error.detail must be a string")
+        return RunError(code=code, exit_code=exit_code), raw_detail, False
+    return _executor_error_pair("standin error must be a string or an object")
 
 
 def _extract_unknown_detail(raw: object) -> str | None:
@@ -123,7 +129,7 @@ class StandinExecutor:
         self._sleep = sleep
 
     def timeout(
-        self, block: StepBlock, parameters: Mapping[str, JsonValue]
+        self, block: BlockDefinition, parameters: Mapping[str, FrozenJsonValue]
     ) -> timedelta:
         del block  # Never inspect command or inline_script.
         spec = parameters.get("standin")
@@ -143,51 +149,54 @@ class StandinExecutor:
         if spec is None:
             return StepResult(status="succeeded", output={})
         if not isinstance(spec, Mapping):
-            return StepResult(
-                status="failed",
-                error=RunError(code=RunErrorCode.executor_error),
-                detail="standin parameter must be an object",
-            )
+            return _executor_error_result("standin parameter must be an object")
 
         raw_seconds = spec.get("seconds", 0)
         seconds = _parse_seconds(raw_seconds)
         if seconds is None:
-            return StepResult(
-                status="failed",
-                error=RunError(code=RunErrorCode.executor_error),
-                detail="standin seconds must be a non-negative finite number",
+            return _executor_error_result(
+                "standin seconds must be a non-negative finite number"
             )
 
         status = spec.get("status", "succeeded")
-        if status not in ("succeeded", "failed", "unknown"):
-            return StepResult(
-                status="failed",
-                error=RunError(code=RunErrorCode.executor_error),
-                detail="standin status must be 'succeeded', 'failed', or 'unknown'",
+        if status not in get_args(StepStatus):
+            return _executor_error_result(
+                "standin status must be 'succeeded', 'failed', or 'unknown'"
             )
 
         raw_output = spec.get("output", {})
-        if not isinstance(raw_output, Mapping) or any(
-            not isinstance(key, str) for key in raw_output
-        ):
-            return StepResult(
-                status="failed",
-                error=RunError(code=RunErrorCode.executor_error),
-                detail="standin output must be a JSON object",
+        if not isinstance(raw_output, Mapping):
+            return _executor_error_result("standin output must be a JSON object")
+
+        if status == "unknown" and raw_output:
+            return _executor_error_result(
+                "standin status 'unknown' must not include output"
             )
+
+        failed_error: RunError | None = None
+        failed_detail: str | None = None
+        if status == "failed":
+            failed_error, failed_detail, invalid_spec = _build_failed_error(
+                spec.get("error")
+            )
+            if invalid_spec:
+                return StepResult(
+                    status="failed",
+                    error=failed_error,
+                    detail=failed_detail,
+                )
 
         if seconds > 0:
             await self._sleep(seconds)
 
         if status == "succeeded":
-            return StepResult(status="succeeded", output=dict(raw_output))
+            return StepResult(status="succeeded", output=raw_output)
         if status == "failed":
-            error, detail = _build_failed_error(spec.get("error"))
             return StepResult(
                 status="failed",
-                output=dict(raw_output),
-                error=error,
-                detail=detail,
+                output=raw_output,
+                error=failed_error,
+                detail=failed_detail,
             )
         return StepResult(
             status="unknown",
@@ -209,7 +218,7 @@ def registry_from_environment(
     if raw in (None, "", "false"):
         return registry
     if raw == "true":
-        registry.register(StandinExecutor(), replace=True)
+        registry.register(StandinExecutor(), replace=False)
         logger.warning(
             "Stand-in step executor is enabled via %s; do not use in production",
             STANDIN_ENV_VAR,

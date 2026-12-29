@@ -51,7 +51,7 @@ To add an executor:
    - Make `release(run_id)` safe to call more than once.
    - Deduplicate outside actions atomically with `request.idempotency_key` (`<run_id>:<node_path>`) or `request.action_id` (`<task_id|run_id>/<workflow_slug>/<node_path>`, plus `child_action_id(action_id, n)` for multiple actions).
 2. Register the executor in `default_registry()` in `apps/core/orchestrator/engine/executors/__init__.py`.
-3. Add a unit test in `apps/core/tests/unit/` that calls `executor_conformance.check_idempotent(executor, request, observe)` covering repeat-after-finish, cancel-and-repeat, and overlapping concurrent attempts (`test_executors.py` enforces this for every executor in `default_registry()`).
+3. Add a unit test in `apps/core/tests/unit/` that awaits `executor_conformance.check_idempotent(executor, request, observe, ...)` covering repeat-after-finish, cancel-and-repeat (including post-effect cancellation via `post_effect_gate`), and overlapping concurrent attempts (with `reset` and `EffectGate` for stateful executors; `test_executors.py` enforces this for every executor in `default_registry()`).
 
 For tests and local kind verification only, `orchestrator.engine.executors.standin.registry_from_environment()` registers `StandinExecutor` when `WORKER_STANDIN_EXECUTOR=true` and logs a warning. The stand-in accepts every `BlockKind`, follows `parameters["standin"]` (`{status, output, seconds, error}`), and never reads or runs `block.command` or `block.inline_script`.
 
