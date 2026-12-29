@@ -187,10 +187,11 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
     # The worker role holds the privileges its listing names on the tables the
     # listing names, and nothing on any other table, view or sequence. A
     # privilege on some columns only is no table privilege.
+    worker_tables = helpers.merged_tables(helpers.WORKER_TABLES)
     for privilege in TABLE_PRIVILEGES:
         listed = {
             table
-            for table, privileges in helpers.WORKER_TABLES.items()
+            for table, privileges in worker_tables.items()
             if privilege in privileges
         }
         if privilege == "SELECT":
@@ -226,7 +227,7 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
     for index, privilege in enumerate(COLUMN_PRIVILEGES, start=2):
         held_columns = {(row[0], row[1]) for row in columns if row[index]}
         listed_columns: set[tuple[str, str]] = set()
-        for table, entries in helpers.WORKER_TABLES.items():
+        for table, entries in worker_tables.items():
             for entry in entries:
                 if isinstance(entry, helpers.ColumnPrivilege):
                     if entry.privilege == privilege:

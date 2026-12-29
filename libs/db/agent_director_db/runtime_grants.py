@@ -16,10 +16,10 @@ an append-only or delete-guarded table, the privileges of a view and the
 columns an append-only table may still update. A narrowed role (one whose
 ``RuntimeRole`` lists ``tables``) is held to something else: no default
 privileges, and on each table, view or sequence exactly the privileges its
-listing names, on the whole table or on the columns it names, or none for an
-object or a column it does not list. It is checked like any runtime role for
-``alembic_version`` and for ``EXECUTE`` on the CHECK functions. The listing
-carries no revision per privilege (see ``WORKER_TABLES``).
+per-revision ``tables`` listings name for the applied revisions, on the whole
+table or on the columns they name, or none for an object or a column they do
+not list. It is checked like any runtime role for ``alembic_version`` and for
+``EXECUTE`` on the CHECK functions.
 
 The tables the helpers protect are the ones listed in ``APPEND_ONLY_TABLES`` and
 ``DELETE_GUARDED_TABLES``, whichever triggers they still have, and a table made
