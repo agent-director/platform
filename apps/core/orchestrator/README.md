@@ -2,9 +2,11 @@
 
 The `orchestrator` package (`apps/core/orchestrator/` in the `agent-director-core` workspace package) runs a Temporal worker with `AgentWorkflow`, `CIPipelineWorkflow`, `PMStandupWorkflow` and the `execute_block` activity. These workflows currently return representative placeholder results; they do not execute real CI pipelines, standups or LLM calls. `make dev-temporal` starts a host-local Temporal CLI dev server (`127.0.0.1:7233`, UI `8233`) for local interactive workflow development; LangGraph-backed state remains future work.
 
+`orchestrator.engine` holds the graph outline (`outline`) and the planner that decides which steps of a graph run next (`planner`). No workflow uses them yet. Both do no I/O and can be imported inside the Temporal sandbox.
+
 ## Runtime configuration
 
-Run `mise exec -- uv run --locked -m orchestrator.temporal_worker` after setting the required `TEMPORAL_URL=host:port` (for example `TEMPORAL_URL=127.0.0.1:7233` against `make dev-temporal`, which listens on `127.0.0.1:7233` with UI on `8233`). Unit tests live in `test_orchestrator.py`, `test_failures.py` and `test_schema_gate.py` in `apps/core/tests/unit/` and run via `make pytest-unit` or `mise exec -- uv run --locked pytest apps/core/tests/unit`. The typed `WorkerSettings` boundary rejects missing or malformed addresses; Helm supplies the Service endpoint for the selected kind-CLI or full-server profile.
+Run `mise exec -- uv run --locked -m orchestrator.temporal_worker` after setting the required `TEMPORAL_URL=host:port` (for example `TEMPORAL_URL=127.0.0.1:7233` against `make dev-temporal`, which listens on `127.0.0.1:7233` with UI on `8233`). Unit tests live in `test_orchestrator.py`, `test_failures.py`, `test_schema_gate.py`, `test_outline.py`, `test_planner.py` and `test_engine_in_temporal.py` in `apps/core/tests/unit/` and run via `make pytest-unit` or `mise exec -- uv run --locked pytest apps/core/tests/unit`. The typed `WorkerSettings` boundary rejects missing or malformed addresses; Helm supplies the Service endpoint for the selected kind-CLI or full-server profile.
 
 - `TEMPORAL_NAMESPACE`: defaults to `default`.
 - `TEMPORAL_TASK_QUEUE`: defaults to `agent-task-queue`; clients must use the same queue.

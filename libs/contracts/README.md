@@ -304,6 +304,81 @@ The tool reference and `image` shapes are exported as `pattern`, with `uniqueIte
 
 JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the grammar of an edge's `condition`, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
 
+## Run events
+
+A run records an event when it or one of its steps starts, ends or is skipped, and after each turn of an agent. No run records events yet. The records export and import already handle event rows, without these models. The names below, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
+
+The event type is stored beside the payload and is not part of it. `RUN_EVENT_PAYLOADS` maps each `RunEventType` to its payload model. To write an event, store `payload.model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload with the model of its type.
+
+| Type | Payload fields |
+|------|----------------|
+| `run.started` | `definitions`: up to 350 of `{kind, slug, id, version}`, the definitions that the run resolved before it started; `request_mac` |
+| `run.refused` | `error`; `fields`, the request fields that could not be resolved (`task_id`, `parent_run_id`), set exactly when the code is `invalid_reference`; `request_mac` |
+| `run.cancelled` | `request_mac` |
+| `run.failed` | `error`; `request_mac` |
+| `run.succeeded`, `step.started`, `step.skipped` | none |
+| `step.succeeded` | `attempts`, `output_bytes` |
+| `step.failed` | `attempts`, `output_bytes`, `error` |
+| `turn.finished` | `turn` (1 or more), `tool_calls` |
+
+`error` holds a [code](#error-codes) and [a few typed fields](#what-an-error-may-hold), none of them free text. The path of the step that an event is about is stored in the event's own node key. In a payload, only `error.nodes` holds paths of steps.
+
+`request_mac` is the keyed fingerprint of the request to start the run. Only the first event of a run carries it, and that event can be any of `run.started`, `run.refused`, `run.cancelled` or `run.failed`, because a run can end before it starts. It is missing when the run was closed from outside before it recorded anything. A payload does not know its position, so the code that writes the event decides. It is `<key id>:<64 lowercase hex digits>`, and the key id is 1 to 64 letters, digits, `.`, `_` or `-`.
+
+`run.started` lists at most 350 definitions (`MAX_RUN_DEFINITIONS`). With the longest names, that fills about 61,000 of the 65,536 bytes that a payload in the table may take.
+
+Every payload model forbids unknown fields and credential-like field names, as the definition models do, and refuses an unknown error code, so a reader on an older release cannot read an event that has a newer field or code. Later changes may only add event types, optional fields and error codes.
+
+These models describe the stored form. An API response defines its own models and leaves out `request_mac`.
+
+### Error codes
+
+| Code | Meaning |
+|------|---------|
+| `no_executor` | Nothing can run one of the workflow's block kinds |
+| `not_bound` | The project may not use a definition that the workflow needs |
+| `definition_changed` | The workflow is no longer at the requested version |
+| `invalid_reference` | The task or parent run is missing or belongs to another project |
+| `cycle` | The workflow's edges form a loop |
+| `too_large` | The workflow has too many steps, edges or definitions |
+| `too_deep` | Workflows are nested too deeply |
+| `project_archived` | The project is archived |
+| `step_failed` | A step's own work failed. On a `run.failed` event, no edge handled the failure either |
+| `executor_error` | The code that runs the step broke, as opposed to the step's own work failing |
+| `timed_out` | A step ran longer than its limit |
+| `outcome_unknown` | Nobody can tell whether a step's outside action happened, so the step is not repeated and no edge handles it |
+| `output_too_large` | A step's output, or all outputs of the run together, exceeded the limit |
+| `turn_limit` | An agent step used all its turns |
+| `fork_source_gone` | The details of the run to continue from were deleted |
+| `interrupted` | The run was open when the platform was restored from a backup |
+| `history_lost` | The workflow server no longer knows the run |
+| `terminated` | The run was ended in the workflow server, by an operator or by its time limit |
+| `engine_error` | The run engine itself failed |
+
+### What an error may hold
+
+The payload models have no field for free text, such as the text of an exception, a command's output or a server's answer. Such text can hold a credential in a form that no pattern knows, and events are not encrypted. It belongs in an encrypted object, named in the event's `payload_object_key`.
+
+The models only define this. Nothing enforces it yet where data is stored: the `run_events` table and the records import accept a payload that was not validated with these models.
+
+An event of a refusal or a failure says what went wrong in `error`, whose fields are optional except `code`:
+
+| Field | Content |
+|-------|---------|
+| `code` | A `RunErrorCode` value. A reader turns it into text |
+| `definitions` | `{kind, slug}` of the definitions that the error is about, the first 20 |
+| `nodes` | The paths of the steps involved, such as the steps of a loop, the first 20; a path has at most 5 levels |
+| `exit_code` | How a command ended, negative for a signal |
+| `exception` | The name of an exception type. `RunError.from_exception(code, error)` takes only that from an exception, and leaves out a name that is not a plain identifier or that looks like a credential |
+
+Build a payload with its constructor or `model_validate`. `model_construct` and `model_copy(update=...)` skip every check.
+
+`scrub_message` is a second line of defence for text that is shown or logged. It replaces known credential formats with `[removed]`, drops everything after a name such as `password` or `authorization` that announces a value, and cuts the text to 500 characters. Pass the whole text to it: a token that was cut first may no longer be recognised. Its docstring lists what it removes and the main gaps. It cannot catch everything, so it is no reason to store outside text unencrypted.
+
+### Other run types
+
+`RunRequest` is the request to start a run: ids for the run, owner, project and workflow, the workflow version, an optional task and parent run, and the caller's `input`. `input` belongs to the caller, so it may hold any key, even one that names a credential. It is refused when it holds a NUL, a lone surrogate, a number that is not finite or an integer of more than 64 bits, or when it is nested deeper than 64 levels (`MAX_INPUT_DEPTH`). It is private to the run, so it must never go into an event or a database row, and it is left out of `repr`. Temporal stores the arguments of a workflow unencrypted unless a data converter encrypts them, and the worker's data converter does not. `ObjectRef(key, mac, size)` names a stored object and its fingerprint.
+
 ## API contracts
 
 `contracts.manifest.ROUTES` lists every route of the browser-facing API, and the OpenAPI 3.1 document and JSON Schemas are assembled from it. `LEGACY_UNMANIFESTED` lists the routes that the API serves but the manifest deliberately does not describe. `docs/adr/007-contracts-first-api.md` records the reasons.
