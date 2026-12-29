@@ -61,7 +61,7 @@ To add an operation, add `http.<method>("<path>", contractRoute("<operationId>")
 - `SUCCESS_WITHOUT_EXAMPLE`, if the success has no JSON body;
 - `EXAMPLE_IDS`, if the path has a new parameter, or if the example describes another id than the usual one.
 
-If the example leaves out an id that the path has, add the operation to the list in `scenario.test.ts`.
+If the example does not contain a parameter of the path, add the operation and the parameter to the list in `scenario.test.ts`.
 
 The test next to each file except `legacy.ts` calls `testHandlers`, which tests every scenario, the CSRF check and each path parameter of the handlers in it. An operation with a request body or a required query needs a valid one there. The types check its fields, but not patterns or lengths. If a 404 is about something that the body names, such as the bundle of an import, add a second body as `missing` and give it an unknown id.
 
@@ -88,7 +88,7 @@ Expect two more differences from the API: it will check who the caller is before
 
 ### The recorded contract
 
-`pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and for each of them:
+`pacts/platform-ui-unified-api.json` lists requests with the response that the web interface expects, in the Pact format. It is recorded from the mocks by their tests and is there to check the real API. It holds only operations with the status `implemented`, and of their answers only these:
 
 - the primary example of each 2xx status;
 - the 404, with an unknown id as the last path parameter or in the body;
@@ -96,7 +96,7 @@ Expect two more differences from the API: it will check who the caller is before
 
 Other errors and further examples are left out, and so are uploads and downloads. Ids, times and cursors match by shape. Every other recorded value must be equal, also an id that is a key of a map or part of a longer text. Fields and map keys that the API adds are ignored. [ADR 007](../../docs/adr/007-contracts-first-api.md#merging-recordings) has all rules.
 
-After you set a route to `implemented`, or change a mock or an example of such a route, record the contract again and commit it:
+After you set a route to `implemented`, or change a mock or an example of such a route, run `make contracts-export`, record the contract again and commit both:
 
 ```sh
 mise exec -- pnpm exec nx run ui:pact-record

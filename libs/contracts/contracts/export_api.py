@@ -7,9 +7,9 @@ Writes ``unified-api.openapi.json``, ``schemas/<Name>.schema.json``,
 ``libs/contracts/openapi`` with sorted keys and a trailing newline, so the output is
 deterministic. Each schema file is self-contained: everything it refers to is copied
 into its ``$defs``. Schema files for components that no longer exist are deleted. The
-index maps each operation to its example files. Every other file in ``examples/`` is
-read and never changed, and nothing is written when a documented response has no
-example or a file belongs to no route.
+index maps each operation to its example files. No other file in ``examples/`` is
+changed, and nothing is written when a documented response has no example or a file
+belongs to no route.
 With ``--check`` nothing is written; the exit status is 1 when the files differ
 from what the manifest and the examples produce.
 """

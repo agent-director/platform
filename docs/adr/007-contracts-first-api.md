@@ -94,7 +94,7 @@ Example payloads live in `libs/contracts/openapi/examples/<domain>/<operationId>
 
 Most errors look the same on every route, so a route needs its own file only for a success and for an error that says something specific. Every other error uses the shared `examples/_errors/<status>.json`. The 403 has two shared files: a failed CSRF check for a route with an unsafe method, and a missing permission for a `GET` route.
 
-A route with a path parameter has its own 422, which the export generates by giving the path model an invalid first parameter. `contracts.format_validation_detail` writes the text, which names the pattern of that parameter. When such a route also has a query or a body, the index lists the shared 422 as its variant `422.body`, because the first example does not fit an error in a form.
+A route with a path parameter has its own 422, which the export generates by giving the path model an invalid first parameter. `contracts.format_validation_detail` writes the text, which names the pattern of that parameter. When such a route also has a query or a body, the index has a second example, `422.body`, because the first one does not fit an error in a form. It is the shared 422, unless the route has a file of its own for it.
 
 The export changes no other file in `examples/`. It writes `libs/contracts/openapi/examples.index.json`, which lists the resolved file of every operation and status. The lookup rule therefore exists once, in Python, and a consumer in another language reads the index. The export fails when a documented response has no example or when a file belongs to no route.
 
@@ -135,7 +135,7 @@ Both crash because `ts.factory` or `ts.SyntaxKind` is missing. A prerelease of `
 
 Two markers drive the merge:
 
-- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.observer`. A 422 has a suffix unless an invalid first path parameter alone caused it, because only that one has the text of the example: `.body` when a test selected it or an upload has no file, and `.path` for any other invalid path. The request of a 404 names something that no example has: the last path parameter, or an id in the body, is a well-formed unknown value. With the id of the example, one request would be recorded with both a 200 and a 404.
+- `x-mock-scenario-key` is a response header that the mock of every contract route sets. Its value is `<operationId>:<status>`, such as `getMe:200`. An extra example for the same status adds a suffix: `getMe:200.observer`. The 422 of a path has no suffix if only the first parameter is invalid, because only that one has the text of the example, and `.path` otherwise. The 422 of a query or a body has `.body`, or the suffix of its own example: `createUser:422.login_reserved`. The request of a 404 names something that no example has: the last path parameter, or an id in the body, is a well-formed unknown value. With the id of the example, one request would be recorded with both a 200 and a 404.
 - `x-status` is a field that every operation in the OpenAPI document must carry. It is `implemented` when the API has the route, and `planned` otherwise.
 
 The merge script:

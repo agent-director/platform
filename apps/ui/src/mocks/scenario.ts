@@ -5,9 +5,8 @@ import { EXAMPLES } from "./examples.gen.ts";
 export const SCENARIO_HEADER = "x-mock-scenario";
 
 /**
- * Labels an answer as `<operationId>:<label>`. The label is the scenario, except that a
- * 422 with another cause than an invalid first path parameter alone has `422.body`
- * or `422.path`.
+ * Labels an answer as `<operationId>:<label>`. The label is the key of the scenario. For
+ * a refused request and for the scenario `422`, `route.ts` chooses it.
  */
 export const SCENARIO_KEY_HEADER = "x-mock-scenario-key";
 
