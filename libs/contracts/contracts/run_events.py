@@ -2,8 +2,8 @@
 
 The payload models have no field for free text. The text of an exception, a command
 or a server can hold a credential in a form that no pattern knows, and events are
-stored unencrypted, so it belongs in an encrypted object. Nothing enforces this where
-events are stored: the database accepts a payload that was not validated here.
+stored unencrypted, so it belongs in an encrypted object. The database write path
+and the records import validate every event against these models.
 
 A run records an event when it or one of its steps starts, ends or is skipped, and
 after each turn of an agent. The event type is stored beside the payload, not inside
@@ -24,10 +24,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import StrEnum
 from itertools import accumulate
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Self, TypeVar
+from typing import Annotated, Any, Final, Literal, Self, TypeVar
 
 from pydantic import (
     AfterValidator,
+    BaseModel,
     ConfigDict,
     Field,
     StringConstraints,
@@ -551,8 +552,39 @@ _Item = TypeVar("_Item")
 
 # The pattern of `Slug` without its anchors.
 _SLUG = "[a-z0-9][a-z0-9-]{0,62}"
-_NodePath = Annotated[str, StringConstraints(pattern=f"^{_SLUG}(?:/{_SLUG}){{0,4}}$")]
+_NODE_PATH_PATTERN = f"^{_SLUG}(?:/{_SLUG}){{0,4}}$"
+_NODE_PATH_RE = re.compile(_NODE_PATH_PATTERN)
+NodePath = Annotated[str, StringConstraints(pattern=_NODE_PATH_PATTERN)]
+_NodePath = NodePath
 _TYPE_NAME = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+
+RUN_OBJECT_KEY_MAX_LEN: Final = 512
+_RUN_OBJECT_KEY_RE = re.compile(rf"^runs/(run-{CUID2_BODY_PATTERN})/([a-z0-9/_.-]+)$")
+
+
+def is_node_path(value: str) -> bool:
+    """Return whether `value` is a valid step path (1 to 5 slash-separated slugs)."""
+    return isinstance(value, str) and _NODE_PATH_RE.fullmatch(value) is not None
+
+
+def is_run_object_key(value: str, run_id: str | None = None) -> bool:
+    """Return whether `value` is a valid object storage key for a run.
+
+    Keys have the form `runs/<run_id>/<name>` with no traversal segments. When
+    `run_id` is given, the key must belong to that run.
+    """
+    if not isinstance(value, str) or len(value) > RUN_OBJECT_KEY_MAX_LEN:
+        return False
+    if ".." in value:
+        return False
+    match = _RUN_OBJECT_KEY_RE.fullmatch(value)
+    if match is None:
+        return False
+    key_run_id, name = match.group(1), match.group(2)
+    if run_id is not None and key_run_id != run_id:
+        return False
+    return not any(segment in {"", ".", ".."} for segment in name.split("/"))
+
 
 RunReferenceField = Literal["task_id", "parent_run_id"]
 
@@ -763,3 +795,73 @@ RUN_EVENT_PAYLOADS: Mapping[RunEventType, type[_EventPayload]] = MappingProxyTyp
     }
 )
 """The payload model of each event type."""
+
+
+def validate_event_payload(
+    event_type: RunEventType, payload: _EventPayload | Mapping[str, Any]
+) -> _EventPayload:
+    """Validate `payload` against the model for `event_type`.
+
+    A Pydantic model instance is dumped first so an instance built with
+    `model_construct` or `model_copy(update=...)` cannot bypass validation.
+    """
+    model_cls = RUN_EVENT_PAYLOADS[event_type]
+    if isinstance(payload, BaseModel):
+        raw: dict[str, Any] = payload.model_dump(mode="python", warnings=False)
+        # Include any attributes injected on a model_construct instance.
+        for key, value in payload.__dict__.items():
+            if key not in raw:
+                raw[key] = value
+        if payload.model_extra:
+            for key, value in payload.model_extra.items():
+                if key not in raw:
+                    raw[key] = value
+        return model_cls.model_validate(raw)
+    if isinstance(payload, Mapping):
+        return model_cls.model_validate(dict(payload))
+    raise ValueError("event payload must be a mapping or payload model")
+
+
+class RunEventRecord(GuardedModel):
+    """One event to append to a run's ordered event stream.
+
+    The payload is always validated against `RUN_EVENT_PAYLOADS[event_type]` from
+    its dumped form, so a payload built with `model_construct` is refused.
+    """
+
+    model_config = ConfigDict(frozen=True, revalidate_instances="always")
+
+    seq: _Positive
+    event_type: RunEventType
+    node_key: NodePath | None = None
+    payload: _EventPayload
+    payload_object_key: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_event_payload(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        raw_type = data.get("event_type")
+        if raw_type is None:
+            return data
+        try:
+            event_type = RunEventType(raw_type)
+        except ValueError:
+            return data
+        raw_payload = data.get("payload")
+        if raw_payload is None:
+            return data
+        validated = validate_event_payload(event_type, raw_payload)
+        updated = dict(data)
+        updated["event_type"] = event_type
+        updated["payload"] = validated
+        return updated
+
+    @model_validator(mode="after")
+    def _check_object_key(self) -> Self:
+        if self.payload_object_key is not None and not is_run_object_key(
+            self.payload_object_key
+        ):
+            raise ValueError("payload_object_key is not a valid run object key")
+        return self

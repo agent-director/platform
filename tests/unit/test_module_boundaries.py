@@ -390,3 +390,60 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
         == ConfigUpdateResponse.model_json_schema()["properties"].keys()
     )
     assert HealthResponse().status == "ok"
+
+
+_RAW_RUN_EVENTS_INSERT_RE = re.compile(
+    r"\binsert\s+into\s+(?:public\.)?\"?run_events\"?\b", re.IGNORECASE
+)
+_RUN_EVENTS_WRITE_ALLOWED_FILES = {
+    "libs/db/agent_director_db/run_store.py",
+}
+_RUN_EVENTS_WRITE_ALLOWED_PREFIXES = ("libs/db/agent_director_db/yamlio/",)
+
+
+def _writes_run_events(py_file: Path) -> bool:
+    source = py_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(py_file))
+    for node in ast.walk(tree):
+        # Raw SQL string literal containing INSERT INTO run_events.
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _RAW_RUN_EVENTS_INSERT_RE.search(node.value)
+        ):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # ORM construction: RunEvent(...)
+        if (isinstance(func, ast.Name) and func.id == "RunEvent") or (
+            isinstance(func, ast.Attribute) and func.attr == "RunEvent"
+        ):
+            return True
+        # Core insert(RunEvent), insert(RunEvent.__table__), insert(...["run_events"])
+        if (isinstance(func, ast.Name) and func.id in {"insert", "pg_insert"}) or (
+            isinstance(func, ast.Attribute) and func.attr == "insert"
+        ):
+            call_src = ast.get_source_segment(source, node) or ""
+            if "RunEvent" in call_src or "run_events" in call_src:
+                return True
+    return False
+
+
+def test_only_run_store_and_yamlio_write_run_events() -> None:
+    """Every production write to ``run_events`` goes through ``run_store.py`` or ``yamlio/``."""
+    offenders: list[str] = []
+    for root_dir in ("libs", "apps"):
+        for py_file in _python_files_under(root_dir):
+            rel = py_file.relative_to(REPO_ROOT).as_posix()
+            if "/tests/" in rel:
+                continue
+            if rel in _RUN_EVENTS_WRITE_ALLOWED_FILES or rel.startswith(
+                _RUN_EVENTS_WRITE_ALLOWED_PREFIXES
+            ):
+                continue
+            if _writes_run_events(py_file):
+                offenders.append(rel)
+    assert not offenders, (
+        f"run_events may only be written in run_store.py and yamlio/: {offenders}"
+    )

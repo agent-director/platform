@@ -1666,10 +1666,17 @@ def test_a_bundle_with_too_many_files_is_refused_naming_pg_dump(
 
 
 def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> None:
-    # A record file is limited in bytes, but the YAML reader steps one character at a
-    # time, which tracemalloc makes slow. A long text of characters that take four
-    # bytes in UTF-8 fills a file with few steps: 4,700 bytes, about 19 rows to 96 KiB.
-    payload = "\N{GRINNING FACE}" * 1175
+    # A record file is limited in bytes, so each event carries a valid
+    # run.started payload with 30 definitions (~3.4 KiB per row, ~28 rows per 96 KiB).
+    definitions = [
+        {
+            "kind": "blocks",
+            "slug": f"block-{'a' * 50}-{idx:02d}",
+            "id": make_id("block"),
+            "version": 1,
+        }
+        for idx in range(30)
+    ]
     rows = [
         {
             "id": make_id("event"),
@@ -1677,8 +1684,8 @@ def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> 
             "project_id": project,
             "run_id": run_id,
             "seq": 100 + number,
-            "event_type": "bulk",
-            "payload": {"text": payload, "n": number},
+            "event_type": "run.started",
+            "payload": {"definitions": definitions},
         }
         for number in range(count)
     ]

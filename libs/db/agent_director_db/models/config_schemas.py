@@ -42,6 +42,11 @@ from contracts.definitions import (
     is_forbidden_key,
     scan_secret_values,
 )
+from contracts.run_events import (
+    RunEventType,
+    is_run_object_key,
+    validate_event_payload,
+)
 
 __all__ = [
     "MAX_JSON_DEPTH",
@@ -55,7 +60,7 @@ __all__ = [
     "IntegrationBindingConfig",
     "PrescanFacts",
     "RowValidationError",
-    "RunEventPayload",
+    "RunEventRow",
     "StageFacts",
     "StageObject",
     "ValidationCommand",
@@ -65,6 +70,7 @@ __all__ = [
     "is_forbidden_key",
     "is_login",
     "is_not_an_id",
+    "is_run_event_type",
     "json_depth_exceeds",
     "register_config_schema",
     "register_login",
@@ -128,15 +134,39 @@ class EmptyBindingConfig(GuardedModel):
     """The config of a binding that has none: only ``{}`` is accepted."""
 
 
-class RunEventPayload(GuardedModel):
-    """The payload of a run event: free-form, but guarded.
+_RUN_EVENT_TYPE_VALUES: Final = frozenset(member.value for member in RunEventType)
 
-    The event vocabulary belongs to the producer, so any field is accepted. A key
-    that names a credential and a URL with userinfo are rejected at every depth;
-    values are not scanned for credential-shaped tokens.
+
+def is_run_event_type(value: str) -> bool:
+    """Return whether ``value`` is a registered ``RunEventType``."""
+    return value in _RUN_EVENT_TYPE_VALUES
+
+
+class RunEventRow(GuardedModel):
+    """A ``run_events`` row, validated against ``RUN_EVENT_PAYLOADS[event_type]``.
+
+    The payload is re-validated from its plain JSON form against the strict model
+    for ``event_type`` and stored in canonical form (``exclude_none=True``), so
+    no free-text field or unvalidated instance can be written. When ``run_id`` is
+    present, ``payload_object_key`` must belong to that run.
     """
 
-    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
+    event_type: RunEventType
+    payload: dict[str, Any]
+    run_id: str | None = None
+    payload_object_key: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_event(self) -> Self:
+        validated = validate_event_payload(self.event_type, self.payload)
+        object.__setattr__(
+            self, "payload", validated.model_dump(mode="json", exclude_none=True)
+        )
+        if self.payload_object_key is not None and not is_run_object_key(
+            self.payload_object_key, self.run_id
+        ):
+            raise ValueError("payload_object_key does not belong to this run")
+        return self
 
 
 class AuditDetails(GuardedModel):

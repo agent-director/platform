@@ -515,7 +515,6 @@ def test_a_free_form_column_refuses_what_json_cannot_carry() -> None:
         ("PrRiskEvaluation", "stage_facts"),
         ("ProjectRiskProfile", "error_budget_policy"),
         ("ProjectRiskProfile", "prescan_facts"),
-        ("RunEvent", "payload"),
         ("StratumCalibrationState", "e_process_state"),
     }
 
