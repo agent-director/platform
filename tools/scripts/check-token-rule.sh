@@ -14,8 +14,8 @@ usage() {
         'Compares the ValidatingAdmissionPolicy <name> and its binding of the same name with the installed Helm release.' \
         'Prints "same" (exit status 0), "different" with the object (10), or "cannot read" with the reason (11).' \
         'It sees only the present: a change that was undone leaves no trace here.' \
-        'It needs the right to read the release and to create both kinds of object, because the API server fills in their' \
-        'defaults in a dry run. Nothing is created.'
+        'It needs the right to read the release, and to get and create both kinds of object, because the API server fills in' \
+        'their defaults in a dry run. Nothing is created.'
 }
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; exit 0; fi
 if [[ $# -ne 4 || -z "$1" || -z "$2" || -z "$3" || -z "$4" ]]; then usage >&2; exit 2; fi
@@ -69,12 +69,13 @@ LIVE_BINDING=$(kube get validatingadmissionpolicybinding "$NAME" --ignore-not-fo
     || cannot_read "the binding $NAME in the cluster"
 
 HISTORY=$(release history -o json) || cannot_read "the history of release $RELEASE"
-# The last deployed revision and every later one, newest first. After a failed upgrade the cluster may hold the rule of any
-# of them, and each is whole. A failed rollback leaves no deployed revision, only the one that it superseded.
-REVISIONS=$(run jq -er 'def last($status): map(select(.status == $status).revision) | max;
-    (last("deployed") // last("superseded") // 0) as $first
-    | map(.revision | select(. >= $first)) | sort | reverse | .[]' <<< "$HISTORY") \
-    || cannot_read "the history of release $RELEASE"
+# The deployed revision and every later one: after a failed upgrade the cluster may hold the rule of any of them, and each
+# is whole. Without a deployed revision, all of them count if none was superseded. Otherwise, for example after a failed
+# rollback, the history does not tell which revision the cluster had before, so there is no answer.
+REVISIONS=$(run jq -er '(map(select(.status == "deployed").revision) | max) as $deployed
+    | if $deployed == null and any(.[]; .status == "superseded") then empty
+      else map(.revision | select(. >= ($deployed // 0)))[] end' <<< "$HISTORY") \
+    || cannot_read "no deployed revision in the history of release $RELEASE; after a failed rollback, deploy again first"
 
 ACCEPTED=$'\n'
 for revision in $REVISIONS; do

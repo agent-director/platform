@@ -3417,6 +3417,10 @@ def test_help_names_the_policy_variables(harness: ScriptHarness) -> None:
 # --- Is the live rule for Temporal's tokens the installed one? ----------------------------
 
 SAME, DIFFERENT, CANNOT_READ = 0, 10, 11
+NO_DEPLOYED_REVISION = (
+    "cannot read: no deployed revision in the history of release unit-release; "
+    "after a failed rollback, deploy again first\n"
+)
 TOKEN_POLICY = "ValidatingAdmissionPolicy"
 TOKEN_BINDING = "ValidatingAdmissionPolicyBinding"
 # A cluster and its Helm release as one JSON file. Like the API server, `create --dry-run=server` fills in defaults and
@@ -3660,7 +3664,7 @@ def test_token_rule_check_cannot_read_an_empty_history(rule_check: RuleCheck) ->
     rule_check.cluster |= {"revisions": [], "live": {}}
     result = rule_check.run()
     assert result.returncode == CANNOT_READ, result.stderr
-    assert result.stdout == "cannot read: the history of release unit-release\n"
+    assert result.stdout == NO_DEPLOYED_REVISION
 
 
 def test_token_rule_check_cannot_compare_a_release_without_the_rule(
@@ -3705,8 +3709,12 @@ def test_token_rule_check_reads_a_rule_at_the_end_of_the_manifest(
     rule_check: RuleCheck,
 ) -> None:
     documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
-    documents.sort(key=lambda item: item["kind"] in (TOKEN_POLICY, TOKEN_BINDING))
-    assert documents[-1]["kind"] == TOKEN_BINDING
+    # The binding comes first here, unlike in the chart.
+    order = (TOKEN_BINDING, TOKEN_POLICY)
+    documents.sort(
+        key=lambda item: order.index(item["kind"]) if item["kind"] in order else -1
+    )
+    assert [item["kind"] for item in documents[-2:]] == list(order)
     rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
     assert rule_check.run().returncode == SAME
 
@@ -3721,7 +3729,8 @@ def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
         {"status": "superseded", "manifest": RuleCheck.render()},
         {"status": "deployed", "manifest": rule_check.manifest},
         {"status": "failed", "manifest": newer},
-        {"status": "failed", "manifest": newest},
+        # An upgrade that was interrupted.
+        {"status": "pending-upgrade", "manifest": newest},
     ]
     for manifest, revision in ((rule_check.manifest, 2), (newer, 3), (newest, 4)):
         rule_check.cluster["live"] = RuleCheck.live(manifest)
@@ -3739,30 +3748,37 @@ def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
     assert rule_check.run().returncode == DIFFERENT
 
 
-def test_token_rule_check_ignores_older_rules_after_a_failed_rollback(
-    rule_check: RuleCheck,
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        ("superseded", "superseded", "failed"),
+        # A second failed rollback supersedes the first one, which never was installed.
+        ("superseded", "superseded", "superseded", "failed"),
+        ("failed", "superseded", "failed"),
+    ],
+    ids=["rollback", "two-rollbacks", "never-installed"],
+)
+def test_token_rule_check_gives_no_answer_after_a_failed_rollback(
+    rule_check: RuleCheck, statuses: tuple[str, ...]
 ) -> None:
-    """Helm then marks the revision that was deployed as superseded, like all the older ones."""
-    rules = [
-        RuleCheck.render(**{"temporal.access.generation": number})
-        for number in (1, 2, 3)
-    ]
+    """Helm may then mark no revision as deployed. A guess could blame a whole rule or accept an old one."""
     rule_check.cluster["revisions"] = [
-        {"status": status, "manifest": manifest}
-        for status, manifest in (
-            *(("superseded", manifest) for manifest in rules),
-            # The rollback to the second revision.
-            ("failed", rules[1]),
-        )
+        {"status": status, "manifest": rule_check.manifest} for status in statuses
     ]
-    for manifest, expected in zip(rules, (DIFFERENT, SAME, SAME), strict=True):
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == NO_DEPLOYED_REVISION
+
+
+def test_token_rule_check_accepts_every_failed_install(rule_check: RuleCheck) -> None:
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    rule_check.cluster["revisions"] = [
+        {"status": "failed", "manifest": manifest}
+        for manifest in (rule_check.manifest, newer)
+    ]
+    for manifest in (rule_check.manifest, newer):
         rule_check.cluster["live"] = RuleCheck.live(manifest)
-        assert rule_check.run().returncode == expected
-    # Without any success, every failed install counts.
-    for revision in rule_check.cluster["revisions"]:
-        revision["status"] = "failed"
-    rule_check.cluster["live"] = RuleCheck.live(rules[0])
-    assert rule_check.run().returncode == SAME
+        assert rule_check.run().returncode == SAME
 
 
 def test_token_rule_check_never_blames_an_object_of_an_accepted_revision(

@@ -269,6 +269,7 @@ workers:
     repository: ghcr.io/agent-director/platform-worker
     tag: ""
     pullPolicy: Always
+  # Not temporal-system, sandbox or workspace. "Tokens for Temporal" in the README gives the reason.
   temporalNamespace: default
   taskQueue: agent-task-queue
   health:

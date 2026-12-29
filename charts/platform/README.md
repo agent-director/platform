@@ -498,9 +498,9 @@ tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
 |---|---|---|
 | `same` | 0 | Policy and binding are those of the installed release. After failed upgrades, those of the last successful one and of every failed one since then count too. So this does not show that a new number is active: compare the policy's annotation |
 | `different` | 10 | It names the object that is missing or changed, or says that policy and binding come from different revisions. Follow "Restoring the rule" |
-| `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule |
+| `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule. After a failed `helm rollback`, Helm may no longer record which revision is installed. Then deploy again before you run the script |
 
-Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. It needs the rights of the installer, because the API server fills in default values in a dry run.
+Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run.
 
 ### Restoring the rule
 
@@ -518,7 +518,7 @@ Any other status means that the script itself failed. It sees only the present, 
 
 **Way back.** Remove `temporal.access` from your values, because a chart from before this rule refuses it, and deploy that chart. It removes the rule, the Secret and the three accounts, unless they are left over from a failed deploy. For an upgrade to a chart with the rule, do not use `--reuse-values`, which leaves the new setting out. Pass your values file or use `--reset-then-reuse-values`.
 
-**After a failed deploy.** Helm deletes only what the last successful release contained. If a deploy that created a rule failed and you then go back to a chart or a name without it, the rule stays, and so do its Secret and accounts. It goes on refusing audiences in the whole cluster. An uninstall does not remove it, and deleting the namespace never removes a rule. The command at the top of this section lists every rule. The rule of the installed release is the one that `helm get manifest <release> -n <ns>` contains, so keep that one. Delete a leftover with:
+**After a failed deploy.** Helm deletes only what the last successful release contained. If a deploy that created a rule failed and you then go back to a chart or a name without it, the rule stays, and so do its Secret and accounts. It goes on refusing audiences in the whole cluster. An uninstall does not remove it, and deleting the namespace never removes a rule. The command at the top of this section lists the rules of every release with this name. Without the `instance` label it lists all of them. **Delete a leftover only after a deploy or an uninstall has succeeded.** Until then `helm get manifest` shows the failed release, and the rule that it does not name can be the one that still protects Temporal. After a successful deploy, the rule to keep is the one that `helm get manifest <release> -n <ns>` contains. Delete another one of this installation with:
 
 ```sh
 kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>
