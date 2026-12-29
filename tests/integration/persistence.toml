@@ -131,6 +131,14 @@ owner = "1.7"
 
 [[store]]
 kind = "secret"
+name = "platform-temporal-token-generation"
+namespace = "platform"
+fate = "lost"
+reason = "the chart makes a new generation, and a new cluster signs tokens with another key anyway"
+owner = "1.2b"
+
+[[store]]
+kind = "secret"
 name = "platform-db-backup-writer"
 namespace = "platform"
 fate = "lost"
